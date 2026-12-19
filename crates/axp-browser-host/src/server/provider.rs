@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireActionOp, WireObservation};
 use axp_browser_proto::{
-    BROWSER_ACT, BROWSER_CLOSE, BROWSER_FIND, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_WAIT,
+    ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_CLOSE, BROWSER_FIND, BROWSER_OBSERVE,
+    BROWSER_OPEN, BROWSER_WAIT,
 };
 use axp_core::{Error as AxpError, InProcessOutput, InProcessProvider, InvocationContext};
 use serde_json::{Value, json};
@@ -14,6 +15,7 @@ use crate::adapter::{ActRequest, EngineAdapter};
 use crate::cache::ObserveConsistency;
 use crate::control::ControlArbiter;
 use crate::error::HostError;
+use crate::receipts::DispatchDecision;
 use crate::server::state::{BrowserServerState, TabRecord, decode_hex_opaque_ref};
 
 const DEFAULT_MAX_NODES: u32 = 256;
@@ -133,7 +135,9 @@ fn register_act<A: EngineAdapter + 'static>(
             "opaque_ref": { "type": "string" },
             "action": { "type": "string", "enum": ["activate", "focus", "input_text"] },
             "text": { "type": "string" },
-            "expected_control_generation": { "type": "integer", "minimum": 0 }
+            "expected_control_generation": { "type": "integer", "minimum": 0 },
+            "op_id": { "type": "string" },
+            "op_seq": { "type": "integer", "minimum": 0 }
         },
         "required": ["opaque_ref", "action"],
         "additionalProperties": false
@@ -386,6 +390,8 @@ async fn handle_act<A: EngineAdapter + 'static>(
     let ref_hex = require_str(params, "opaque_ref")?;
     let op = parse_action_op(params)?;
     let expected_control_gen = optional_u64(params, "expected_control_generation")?;
+    let op_id = optional_str(params, "op_id")?;
+    let op_seq = optional_u64(params, "op_seq")?.unwrap_or(0);
 
     let token = decode_hex_opaque_ref(ref_hex).map_err(map_host_err)?;
     let payload = token
@@ -408,32 +414,125 @@ async fn handle_act<A: EngineAdapter + 'static>(
         .check_agent_dispatch(expected_control_gen)
         .map_err(map_host_err)?;
 
-    let outcome = state
-        .adapter()
-        .act(ActRequest {
-            frame_id: payload.frame_id,
-            origin_id: payload.origin_id,
-            document_epoch: payload.document_epoch,
-            control_generation: tab.arbiter.control_generation(),
-            slot_index: payload.slot_index,
-            slot_generation: payload.slot_generation,
-            op,
-        })
-        .await
-        .map_err(map_host_err)?;
+    let request = ActRequest {
+        frame_id: payload.frame_id,
+        origin_id: payload.origin_id,
+        document_epoch: payload.document_epoch,
+        control_generation: tab.arbiter.control_generation(),
+        slot_index: payload.slot_index,
+        slot_generation: payload.slot_generation,
+        op,
+    };
+
+    if let Some(op_id) = op_id {
+        return execute_act_with_receipt(state, &tab, request, op_id, op_seq).await;
+    }
+
+    let outcome = state.adapter().act(request).await.map_err(map_host_err)?;
     state
-        .update_tab_watermark(
-            payload.tab_id,
-            tab.document_epoch,
-            outcome.mutation_seq,
-            None,
-        )
+        .update_tab_watermark(tab.tab_id, tab.document_epoch, outcome.mutation_seq, None)
         .await;
     InProcessOutput::json(&json!({
         "applied": outcome.applied,
         "mutation_seq": outcome.mutation_seq,
         "detail": outcome.detail,
     }))
+}
+
+async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    request: ActRequest,
+    op_id: &str,
+    op_seq: u64,
+) -> Result<InProcessOutput, AxpError> {
+    match state
+        .receipts()
+        .begin_dispatch(op_id, op_seq)
+        .map_err(map_host_err)?
+    {
+        DispatchDecision::Existing(receipt) => {
+            return InProcessOutput::json(&json!({
+                "applied": receipt.status == ActionStatus::Verified,
+                "mutation_seq": tab.mutation_seq,
+                "detail": receipt.reason,
+                "replayed": true,
+                "receipt": receipt,
+            }));
+        }
+        DispatchDecision::RejectedExpired { op_seq, watermark } => {
+            return Err(invalid_params(format!(
+                "expired op_seq {op_seq} <= evicted watermark {watermark}"
+            )));
+        }
+        DispatchDecision::Proceed => {}
+    }
+
+    match state.adapter().act(request).await {
+        Ok(outcome) => {
+            state
+                .update_tab_watermark(tab.tab_id, tab.document_epoch, outcome.mutation_seq, None)
+                .await;
+            let status = if outcome.applied {
+                ActionStatus::Verified
+            } else {
+                ActionStatus::Failed
+            };
+            let receipt = ActionReceipt {
+                op_id: op_id.to_owned(),
+                op_seq,
+                status,
+                reason: outcome.detail.clone(),
+                document_epoch: tab.document_epoch,
+            };
+            state
+                .receipts()
+                .record_outcome(receipt.clone())
+                .map_err(map_host_err)?;
+            InProcessOutput::json(&json!({
+                "applied": outcome.applied,
+                "mutation_seq": outcome.mutation_seq,
+                "detail": outcome.detail,
+                "replayed": false,
+                "receipt": receipt,
+            }))
+        }
+        Err(HostError::TransportClosed) => {
+            let reason = HostError::TransportClosed.to_string();
+            let receipt = ActionReceipt {
+                op_id: op_id.to_owned(),
+                op_seq,
+                status: ActionStatus::OutcomeUnknown,
+                reason: Some(reason.clone()),
+                document_epoch: tab.document_epoch,
+            };
+            state
+                .receipts()
+                .record_outcome(receipt.clone())
+                .map_err(map_host_err)?;
+            InProcessOutput::json(&json!({
+                "applied": false,
+                "mutation_seq": tab.mutation_seq,
+                "detail": reason,
+                "replayed": false,
+                "receipt": receipt,
+            }))
+        }
+        Err(err) => {
+            let receipt = ActionReceipt {
+                op_id: op_id.to_owned(),
+                op_seq,
+                status: ActionStatus::Failed,
+                reason: Some(err.to_string()),
+                document_epoch: tab.document_epoch,
+            };
+            state
+                .receipts()
+                .record_outcome(receipt)
+                .map_err(map_host_err)?;
+            Err(map_host_err(err))
+        }
+    }
 }
 
 async fn handle_wait<A: EngineAdapter + 'static>(

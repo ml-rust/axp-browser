@@ -73,4 +73,8 @@ pub enum HostError {
     /// AXP runtime or transport policy initialization error.
     #[error("server error: {0}")]
     Server(String),
+
+    /// Durable receipt ledger storage or serialization error.
+    #[error("receipt ledger error: {0}")]
+    Storage(String),
 }

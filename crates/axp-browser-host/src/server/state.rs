@@ -12,6 +12,7 @@ use zeroize::Zeroize;
 use crate::adapter::EngineAdapter;
 use crate::control::ControlArbiter;
 use crate::error::HostError;
+use crate::receipts::ReceiptLedger;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -78,6 +79,7 @@ impl TabSnapshot {
 /// Shared state owned by the in-process `browser.*` AXP provider and state provider.
 pub struct BrowserServerState<A: EngineAdapter + 'static> {
     adapter: Arc<A>,
+    receipts: Arc<ReceiptLedger>,
     session_key: SessionKey,
     session_id: u64,
     tabs: Mutex<HashMap<u64, TabRecord>>,
@@ -88,11 +90,21 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
 }
 
 impl<A: EngineAdapter + 'static> BrowserServerState<A> {
-    /// Create server state backed by `adapter` with a freshly generated CSPRNG `SessionKey`.
+    /// Create server state backed by `adapter` with a freshly generated CSPRNG `SessionKey`
+    /// and an in-memory `redb` receipt ledger.
     ///
     /// Uses fixed `session_id = 1` (single-session host scope) until per-AXP-session key
     /// isolation lands.
     pub fn new(adapter: Arc<A>) -> Result<Self, HostError> {
+        let receipts = Arc::new(ReceiptLedger::in_memory()?);
+        Self::with_receipt_ledger(adapter, receipts)
+    }
+
+    /// Create server state backed by `adapter` and a caller-supplied durable [`ReceiptLedger`].
+    pub fn with_receipt_ledger(
+        adapter: Arc<A>,
+        receipts: Arc<ReceiptLedger>,
+    ) -> Result<Self, HostError> {
         let mut key_bytes = [0u8; 32];
         if let Err(err) = getrandom::fill(&mut key_bytes) {
             key_bytes.zeroize();
@@ -102,6 +114,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         key_bytes.zeroize();
         Ok(Self {
             adapter,
+            receipts,
             session_key,
             session_id: 1,
             tabs: Mutex::new(HashMap::new()),
@@ -110,6 +123,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             rev: AtomicU64::new(1),
             state_store: StdMutex::new(None),
         })
+    }
+
+    /// Borrow the durable action receipt ledger.
+    #[must_use]
+    pub fn receipts(&self) -> &ReceiptLedger {
+        &self.receipts
     }
 
     /// Attach a [`HostStateStore`] so tab updates emit `state.subscribe` notifications.

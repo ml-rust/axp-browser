@@ -723,3 +723,188 @@ fn decode_chunked_body(mut input: &str) -> String {
     }
     out
 }
+
+#[test]
+fn b12_receipt_ledger_survives_restart_and_marks_in_flight_unknown() -> TestResult {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{DispatchDecision, ReceiptLedger};
+    use axp_browser_proto::ActionStatus;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("axp-receipt-test-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let db_path = dir.join("receipts.redb");
+
+    // First process instance writes an in-flight Dispatched entry and crashes before outcome.
+    {
+        let ledger = ReceiptLedger::open(&db_path)?;
+        assert_eq!(
+            ledger.begin_dispatch("op-crash-1", 10)?,
+            DispatchDecision::Proceed
+        );
+    }
+
+    // Reopen on restart, recover in-flight operations, and verify replay never re-dispatches.
+    {
+        let ledger = ReceiptLedger::open(&db_path)?;
+        let recovered = ledger.recover_in_flight()?;
+        assert_eq!(recovered, vec!["op-crash-1".to_owned()]);
+
+        let replay = ledger.begin_dispatch("op-crash-1", 10)?;
+        match replay {
+            DispatchDecision::Existing(receipt) => {
+                assert_eq!(receipt.op_id, "op-crash-1");
+                assert_eq!(receipt.op_seq, 10);
+                assert_eq!(receipt.status, ActionStatus::OutcomeUnknown);
+            }
+            other => return Err(format!("expected Existing(OutcomeUnknown), got {other:?}").into()),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn b12_receipt_ledger_rejects_expired_op_seq_at_or_below_watermark() -> TestResult {
+    use axp_browser_host::{DispatchDecision, ReceiptLedger};
+    use axp_browser_proto::{ActionReceipt, ActionStatus};
+
+    let ledger = ReceiptLedger::in_memory()?;
+    assert_eq!(ledger.begin_dispatch("op-1", 1)?, DispatchDecision::Proceed);
+    ledger.record_outcome(ActionReceipt {
+        op_id: "op-1".to_owned(),
+        op_seq: 1,
+        status: ActionStatus::Verified,
+        reason: None,
+        document_epoch: 1,
+    })?;
+    assert_eq!(ledger.begin_dispatch("op-2", 5)?, DispatchDecision::Proceed);
+
+    let pruned = ledger.prune_through_seq(5)?;
+    assert_eq!(pruned, 2);
+    assert_eq!(ledger.evicted_watermark(), 5);
+
+    assert_eq!(
+        ledger.begin_dispatch("op-unknown-old", 3)?,
+        DispatchDecision::RejectedExpired {
+            op_seq: 3,
+            watermark: 5,
+        }
+    );
+    assert_eq!(
+        ledger.begin_dispatch("op-unknown-eq", 5)?,
+        DispatchDecision::RejectedExpired {
+            op_seq: 5,
+            watermark: 5,
+        }
+    );
+    assert_eq!(
+        ledger.begin_dispatch("op-fresh", 6)?,
+        DispatchDecision::Proceed
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unix_socket_browser_act_op_id_replays_idempotently() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/idempotent" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+
+    srv.adapter.script_mutation(
+        frame_id,
+        vec![WireNodeEntry {
+            slot_index: 1,
+            slot_generation: 1,
+            parent_slot: 0,
+            role: "button".to_string(),
+            label: "Pay".to_string(),
+            value: None,
+            bounds: [0.0, 0.0, 80.0, 32.0],
+        }],
+        &[],
+    )?;
+
+    let found = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.find",
+        json!({ "tab_id": tab_id, "query": "Pay", "limit": 1 }),
+    )
+    .await?;
+    let opaque_ref = found["result"]["matches"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let first = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": opaque_ref,
+            "action": "activate",
+            "op_id": "pay-once-1",
+            "op_seq": 1
+        }),
+    )
+    .await?;
+    assert_eq!(first["status"], "exited", "first act failed: {first}");
+    assert_eq!(first["result"]["applied"], true);
+    assert_eq!(first["result"]["replayed"], false);
+    assert_eq!(first["result"]["receipt"]["status"], "verified");
+    let seq_after_first = first["result"]["mutation_seq"]
+        .as_u64()
+        .ok_or("missing mutation_seq")?;
+
+    // Replaying the same op_id returns the persisted receipt without dispatching again.
+    let replay = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": opaque_ref,
+            "action": "activate",
+            "op_id": "pay-once-1",
+            "op_seq": 1
+        }),
+    )
+    .await?;
+    assert_eq!(replay["status"], "exited", "replay act failed: {replay}");
+    assert_eq!(replay["result"]["applied"], true);
+    assert_eq!(replay["result"]["replayed"], true);
+    assert_eq!(replay["result"]["receipt"]["status"], "verified");
+    assert_eq!(
+        replay["result"]["mutation_seq"]
+            .as_u64()
+            .ok_or("missing replay mutation_seq")?,
+        seq_after_first
+    );
+    assert_eq!(
+        srv.adapter.watermark(frame_id).await?.mutation_seq,
+        seq_after_first
+    );
+
+    shutdown_test_unix_server(srv).await
+}

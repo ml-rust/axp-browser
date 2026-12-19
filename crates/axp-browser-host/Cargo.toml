@@ -19,6 +19,7 @@ axp-core = { workspace = true }
 axp-proto = { workspace = true }
 axp-transport = { workspace = true }
 getrandom = { workspace = true }
+redb = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
