@@ -12,10 +12,12 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+axp-browser-ipc = { workspace = true }
 axp-browser-present = { workspace = true }
 axp-browser-proto = { workspace = true }
 axp-proto = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

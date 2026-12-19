@@ -1,0 +1,633 @@
+//! `SocketPairAdapter` multiplexing `EngineAdapter` calls over framed Unix IPC.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axp_browser_ipc::{
+    FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError, RendererToHost,
+    WireNodeRef, WireObservation, WireRequest, WireResponse,
+};
+use tokio::sync::{Mutex, oneshot};
+
+use crate::adapter::{
+    ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
+};
+use crate::cache::{ObservationCache, ObserveConsistency};
+use crate::error::HostError;
+use crate::validity::NodeValidityTable;
+
+#[derive(Debug, Default)]
+struct PendingState {
+    closed: Option<String>,
+    waiters: HashMap<u64, oneshot::Sender<Result<RendererToHost, HostError>>>,
+}
+
+struct PendingGuard {
+    pending: Arc<Mutex<PendingState>>,
+    request_id: u64,
+    armed: bool,
+}
+
+impl PendingGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut pending) = self.pending.try_lock() {
+            pending.waiters.remove(&self.request_id);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pending = Arc::clone(&self.pending);
+            let request_id = self.request_id;
+            handle.spawn(async move {
+                pending.lock().await.waiters.remove(&request_id);
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FrameMeta {
+    tab_id: u64,
+    origin_id: u64,
+    document_epoch: u64,
+}
+
+#[derive(Debug, Default)]
+struct AdapterState {
+    frames: HashMap<u64, FrameMeta>,
+    validity: NodeValidityTable,
+    cache: ObservationCache,
+}
+
+/// Host-side `EngineAdapter` backed by a connected `FramedTransport` `socketpair`.
+pub struct SocketPairAdapter {
+    next_request_id: AtomicU64,
+    writer: Arc<Mutex<FramedWriter>>,
+    pending: Arc<Mutex<PendingState>>,
+    state: Arc<Mutex<AdapterState>>,
+}
+
+impl SocketPairAdapter {
+    /// Construct a `SocketPairAdapter` and spawn its background response mux task.
+    #[must_use]
+    pub fn new(transport: FramedTransport) -> Self {
+        let (reader, writer) = transport.into_split();
+        let pending: Arc<Mutex<PendingState>> = Arc::new(Mutex::new(PendingState::default()));
+        let pending_bg = Arc::clone(&pending);
+        tokio::spawn(async move {
+            run_mux_reader(reader, pending_bg).await;
+        });
+        Self {
+            next_request_id: AtomicU64::new(1),
+            writer: Arc::new(Mutex::new(writer)),
+            pending,
+            state: Arc::new(Mutex::new(AdapterState::default())),
+        }
+    }
+
+    /// Perform the host handshake and return a ready `SocketPairAdapter`.
+    pub async fn connect(
+        mut transport: FramedTransport,
+        build_id: &str,
+    ) -> Result<Self, HostError> {
+        transport.handshake_host(build_id).await.map_err(map_ipc)?;
+        Ok(Self::new(transport))
+    }
+
+    /// Register expected frame identity metadata before observing a pre-existing frame.
+    pub async fn register_frame(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        origin_id: u64,
+        document_epoch: u64,
+    ) {
+        let mut state = self.state.lock().await;
+        state.frames.insert(
+            frame_id,
+            FrameMeta {
+                tab_id,
+                origin_id,
+                document_epoch,
+            },
+        );
+    }
+
+    /// Observe `frame_id` honoring `ObserveConsistency` against the local cache.
+    pub async fn observe_with_consistency(
+        &self,
+        frame_id: u64,
+        consistency: ObserveConsistency,
+        max_nodes: u32,
+    ) -> Result<WireObservation, HostError> {
+        match consistency {
+            ObserveConsistency::Cached => {
+                if let Some(cached) = self.state.lock().await.cache.get(frame_id) {
+                    return Ok(WireObservation::Patch(cached.patch.clone()));
+                }
+                self.observe(frame_id, None, max_nodes).await
+            }
+            ObserveConsistency::Consistent | ObserveConsistency::Settled => {
+                let wm = self.watermark(frame_id).await?;
+                {
+                    let mut state = self.state.lock().await;
+                    if let Some(cached) =
+                        state
+                            .cache
+                            .get_if_fresh(frame_id, wm.document_epoch, wm.mutation_seq)
+                    {
+                        return Ok(WireObservation::Patch(cached.patch.clone()));
+                    }
+                    state.cache.invalidate_frame(frame_id);
+                }
+                self.observe(frame_id, None, max_nodes).await
+            }
+        }
+    }
+
+    /// Return the number of live entries stored in the host `NodeValidityTable` for `frame_id`.
+    pub async fn validity_len(&self, frame_id: u64) -> usize {
+        self.state.lock().await.validity.frame_len(frame_id)
+    }
+
+    async fn call(&self, command: HostToRenderer) -> Result<RendererToHost, HostError> {
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self.pending.lock().await;
+            if pending.closed.is_some() {
+                return Err(HostError::TransportClosed);
+            }
+            pending.waiters.insert(request_id, tx);
+        }
+        let mut guard = PendingGuard {
+            pending: Arc::clone(&self.pending),
+            request_id,
+            armed: true,
+        };
+
+        let request = WireRequest {
+            request_id,
+            command,
+        };
+        let send_result = self.writer.lock().await.send_request(&request).await;
+        if let Err(err) = send_result {
+            self.pending.lock().await.waiters.remove(&request_id);
+            guard.disarm();
+            return Err(map_ipc(err));
+        }
+
+        let result = rx.await;
+        guard.disarm();
+        result.map_err(|_| HostError::TransportClosed)?
+    }
+
+    async fn cleanup_tab(&self, tab_id: u64) {
+        let mut state = self.state.lock().await;
+        state.cache.invalidate_tab(tab_id);
+        let removed: Vec<u64> = state
+            .frames
+            .iter()
+            .filter_map(|(&fid, meta)| (meta.tab_id == tab_id).then_some(fid))
+            .collect();
+        for fid in removed {
+            state.frames.remove(&fid);
+            state.validity.remove_frame(fid);
+        }
+    }
+
+    async fn record_frame_nav(&self, nav: &NavigatedState) {
+        let mut state = self.state.lock().await;
+        state.frames.insert(
+            nav.frame_id,
+            FrameMeta {
+                tab_id: nav.tab_id,
+                origin_id: nav.origin_id,
+                document_epoch: nav.document_epoch,
+            },
+        );
+        state.cache.invalidate_frame(nav.frame_id);
+    }
+
+    async fn validate_and_cache_observation(
+        &self,
+        frame_id: u64,
+        observation: WireObservation,
+    ) -> Result<WireObservation, HostError> {
+        if let WireObservation::Patch(ref patch) = observation {
+            let mut state = self.state.lock().await;
+            let meta = state
+                .frames
+                .get(&frame_id)
+                .copied()
+                .ok_or(HostError::UnknownFrame(frame_id))?;
+            state.validity.apply_and_check_patch(
+                frame_id,
+                meta.origin_id,
+                meta.document_epoch,
+                patch,
+            )?;
+            state.cache.insert(meta.tab_id, patch.clone());
+        }
+        Ok(observation)
+    }
+}
+
+impl EngineAdapter for SocketPairAdapter {
+    async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
+        let reply = self
+            .call(HostToRenderer::OpenUrl {
+                tab_id,
+                url: url.to_string(),
+            })
+            .await?;
+        let nav = expect_navigated(reply)?;
+        self.record_frame_nav(&nav).await;
+        Ok(nav)
+    }
+
+    async fn navigate(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        url: &str,
+    ) -> Result<NavigatedState, HostError> {
+        let reply = self
+            .call(HostToRenderer::Navigate {
+                tab_id,
+                frame_id,
+                url: url.to_string(),
+            })
+            .await?;
+        let nav = expect_navigated(reply)?;
+        self.record_frame_nav(&nav).await;
+        Ok(nav)
+    }
+
+    async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
+        let reply = self.call(HostToRenderer::Watermark { frame_id }).await?;
+        match reply {
+            RendererToHost::Watermark {
+                frame_id,
+                document_epoch,
+                mutation_seq,
+                cursor,
+            } => Ok(WatermarkState {
+                frame_id,
+                document_epoch,
+                mutation_seq,
+                cursor,
+            }),
+            RendererToHost::Error { code, message } => {
+                Err(HostError::RendererError { code, message })
+            }
+            _ => Err(HostError::UnexpectedReply("Watermark")),
+        }
+    }
+
+    async fn observe(
+        &self,
+        frame_id: u64,
+        since_cursor: Option<u64>,
+        max_nodes: u32,
+    ) -> Result<WireObservation, HostError> {
+        let reply = self
+            .call(HostToRenderer::Observe {
+                frame_id,
+                since_cursor,
+                max_nodes,
+            })
+            .await?;
+        match reply {
+            RendererToHost::Observation(observation) => {
+                self.validate_and_cache_observation(frame_id, observation)
+                    .await
+            }
+            RendererToHost::Error { code, message } => {
+                Err(HostError::RendererError { code, message })
+            }
+            _ => Err(HostError::UnexpectedReply("Observation")),
+        }
+    }
+
+    async fn find(
+        &self,
+        frame_id: u64,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<WireNodeRef>, HostError> {
+        let reply = self
+            .call(HostToRenderer::Find {
+                frame_id,
+                query: query.to_string(),
+                limit,
+            })
+            .await?;
+        match reply {
+            RendererToHost::FindResult { matches, .. } => Ok(matches),
+            RendererToHost::Error { code, message } => {
+                Err(HostError::RendererError { code, message })
+            }
+            _ => Err(HostError::UnexpectedReply("FindResult")),
+        }
+    }
+
+    async fn act(&self, request: ActRequest) -> Result<ActionResult, HostError> {
+        let reply = self
+            .call(HostToRenderer::Act {
+                frame_id: request.frame_id,
+                origin_id: request.origin_id,
+                document_epoch: request.document_epoch,
+                control_generation: request.control_generation,
+                slot_index: request.slot_index,
+                slot_generation: request.slot_generation,
+                op: request.op,
+            })
+            .await?;
+        match reply {
+            RendererToHost::ActionOutcome {
+                applied,
+                mutation_seq,
+                detail,
+            } => Ok(ActionResult {
+                applied,
+                mutation_seq,
+                detail,
+            }),
+            RendererToHost::Error { code, message } => {
+                Err(HostError::RendererError { code, message })
+            }
+            _ => Err(HostError::UnexpectedReply("ActionOutcome")),
+        }
+    }
+
+    async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
+        let reply = self
+            .call(HostToRenderer::PushControlGeneration { control_generation })
+            .await?;
+        match reply {
+            RendererToHost::ControlGenAck { control_generation } => Ok(control_generation),
+            RendererToHost::Error { code, message } => {
+                Err(HostError::RendererError { code, message })
+            }
+            _ => Err(HostError::UnexpectedReply("ControlGenAck")),
+        }
+    }
+
+    async fn capture(
+        &self,
+        frame_id: u64,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<CaptureResult, HostError> {
+        let reply = self
+            .call(HostToRenderer::Capture {
+                frame_id,
+                max_width,
+                max_height,
+            })
+            .await?;
+        match reply {
+            RendererToHost::CaptureFrame {
+                width,
+                height,
+                rgba,
+            } => Ok(CaptureResult {
+                width,
+                height,
+                rgba,
+            }),
+            RendererToHost::Error { code, message } => {
+                Err(HostError::RendererError { code, message })
+            }
+            _ => Err(HostError::UnexpectedReply("CaptureFrame")),
+        }
+    }
+
+    async fn close(&self, tab_id: u64) -> Result<(), HostError> {
+        let reply = match self.call(HostToRenderer::Close { tab_id }).await {
+            Ok(reply) => reply,
+            Err(HostError::TransportClosed) => {
+                self.cleanup_tab(tab_id).await;
+                return Err(HostError::TransportClosed);
+            }
+            Err(err) => return Err(err),
+        };
+        match reply {
+            RendererToHost::Closed { .. } => {
+                self.cleanup_tab(tab_id).await;
+                Ok(())
+            }
+            RendererToHost::Error { code, message } => {
+                Err(HostError::RendererError { code, message })
+            }
+            _ => Err(HostError::UnexpectedReply("Closed")),
+        }
+    }
+}
+
+/// Child-side IPC loop serving `WireRequest` messages via `adapter`.
+pub async fn serve_renderer_loop<A: EngineAdapter>(
+    mut transport: FramedTransport,
+    adapter: A,
+) -> Result<(), HostError> {
+    loop {
+        let request = match transport.recv_request().await {
+            Ok(req) => req,
+            Err(IpcError::TransportClosed) => return Ok(()),
+            Err(err) => return Err(map_ipc(err)),
+        };
+        let reply = dispatch_command(&adapter, request.command).await;
+        let response = WireResponse {
+            request_id: request.request_id,
+            reply,
+        };
+        if let Err(err) = transport.send_response(&response).await {
+            if matches!(err, IpcError::TransportClosed) {
+                return Ok(());
+            }
+            return Err(map_ipc(err));
+        }
+    }
+}
+
+async fn run_mux_reader(mut reader: FramedReader, pending: Arc<Mutex<PendingState>>) {
+    loop {
+        match reader.recv_response().await {
+            Ok(response) => {
+                if let Some(tx) = pending.lock().await.waiters.remove(&response.request_id) {
+                    let _ = tx.send(Ok(response.reply));
+                }
+            }
+            Err(err) => {
+                let is_closed = matches!(err, IpcError::TransportClosed);
+                let err_msg = err.to_string();
+                let mut pending = pending.lock().await;
+                pending.closed = Some(err_msg.clone());
+                for (_, tx) in pending.waiters.drain() {
+                    let mapped = if is_closed {
+                        HostError::TransportClosed
+                    } else {
+                        HostError::Ipc(err_msg.clone())
+                    };
+                    let _ = tx.send(Err(mapped));
+                }
+                return;
+            }
+        }
+    }
+}
+
+async fn dispatch_command<A: EngineAdapter>(
+    adapter: &A,
+    command: HostToRenderer,
+) -> RendererToHost {
+    let result = match command {
+        HostToRenderer::OpenUrl { tab_id, url } => {
+            adapter.open_url(tab_id, &url).await.map(nav_to_wire)
+        }
+        HostToRenderer::Navigate {
+            tab_id,
+            frame_id,
+            url,
+        } => adapter
+            .navigate(tab_id, frame_id, &url)
+            .await
+            .map(nav_to_wire),
+        HostToRenderer::Watermark { frame_id } => {
+            adapter
+                .watermark(frame_id)
+                .await
+                .map(|wm| RendererToHost::Watermark {
+                    frame_id: wm.frame_id,
+                    document_epoch: wm.document_epoch,
+                    mutation_seq: wm.mutation_seq,
+                    cursor: wm.cursor,
+                })
+        }
+        HostToRenderer::Observe {
+            frame_id,
+            since_cursor,
+            max_nodes,
+        } => adapter
+            .observe(frame_id, since_cursor, max_nodes)
+            .await
+            .map(RendererToHost::Observation),
+        HostToRenderer::Find {
+            frame_id,
+            query,
+            limit,
+        } => adapter
+            .find(frame_id, &query, limit)
+            .await
+            .map(|matches| RendererToHost::FindResult { frame_id, matches }),
+        HostToRenderer::Act {
+            frame_id,
+            origin_id,
+            document_epoch,
+            control_generation,
+            slot_index,
+            slot_generation,
+            op,
+        } => adapter
+            .act(ActRequest {
+                frame_id,
+                origin_id,
+                document_epoch,
+                control_generation,
+                slot_index,
+                slot_generation,
+                op,
+            })
+            .await
+            .map(|outcome| RendererToHost::ActionOutcome {
+                applied: outcome.applied,
+                mutation_seq: outcome.mutation_seq,
+                detail: outcome.detail,
+            }),
+        HostToRenderer::PushControlGeneration { control_generation } => adapter
+            .push_control_generation(control_generation)
+            .await
+            .map(|cg| RendererToHost::ControlGenAck {
+                control_generation: cg,
+            }),
+        HostToRenderer::Capture {
+            frame_id,
+            max_width,
+            max_height,
+        } => adapter
+            .capture(frame_id, max_width, max_height)
+            .await
+            .map(|frame| RendererToHost::CaptureFrame {
+                width: frame.width,
+                height: frame.height,
+                rgba: frame.rgba,
+            }),
+        HostToRenderer::Close { tab_id } => adapter
+            .close(tab_id)
+            .await
+            .map(|()| RendererToHost::Closed { tab_id }),
+    };
+
+    match result {
+        Ok(reply) => reply,
+        Err(err) => host_error_to_wire(err),
+    }
+}
+
+fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
+    RendererToHost::Navigated {
+        tab_id: nav.tab_id,
+        frame_id: nav.frame_id,
+        origin_id: nav.origin_id,
+        document_epoch: nav.document_epoch,
+        url: nav.url,
+    }
+}
+
+fn expect_navigated(reply: RendererToHost) -> Result<NavigatedState, HostError> {
+    match reply {
+        RendererToHost::Navigated {
+            tab_id,
+            frame_id,
+            origin_id,
+            document_epoch,
+            url,
+        } => Ok(NavigatedState {
+            tab_id,
+            frame_id,
+            origin_id,
+            document_epoch,
+            url,
+        }),
+        RendererToHost::Error { code, message } => Err(HostError::RendererError { code, message }),
+        _ => Err(HostError::UnexpectedReply("Navigated")),
+    }
+}
+
+fn host_error_to_wire(err: HostError) -> RendererToHost {
+    let code = match err {
+        HostError::StaleControlGeneration { .. } => 1,
+        HostError::UnknownFrame(_) => 2,
+        HostError::InvalidPatch(_) => 3,
+        _ => 4,
+    };
+    RendererToHost::Error {
+        code,
+        message: err.to_string(),
+    }
+}
+
+fn map_ipc(err: IpcError) -> HostError {
+    match err {
+        IpcError::TransportClosed => HostError::TransportClosed,
+        other => HostError::Ipc(other.to_string()),
+    }
+}

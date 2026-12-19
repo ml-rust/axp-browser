@@ -24,4 +24,33 @@ pub enum HostError {
     /// Frame identifier was not found in the host `FrameTree`.
     #[error("unknown frame id: {0}")]
     UnknownFrame(u64),
+
+    /// Projection patch failed host `NodeValidityTable` checks.
+    #[error("invalid projection patch: {0}")]
+    InvalidPatch(String),
+
+    /// Framed IPC or wire codec error.
+    #[error("ipc error: {0}")]
+    Ipc(String),
+
+    /// Renderer IPC transport closed before a reply arrived.
+    #[error("renderer ipc transport closed")]
+    TransportClosed,
+
+    /// Renderer replied with a message variant incompatible with the request.
+    #[error("unexpected renderer reply: expected {0}")]
+    UnexpectedReply(&'static str),
+
+    /// Renderer returned an explicit error reply.
+    #[error("renderer error ({code}): {message}")]
+    RendererError {
+        /// Numeric renderer error code.
+        code: u32,
+        /// Human-readable renderer error detail.
+        message: String,
+    },
+
+    /// Fault injected by a test adapter.
+    #[error("injected adapter fault: {0}")]
+    FaultInjected(String),
 }
