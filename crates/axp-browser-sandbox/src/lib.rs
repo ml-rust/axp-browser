@@ -10,7 +10,9 @@ mod profile;
 #[cfg(target_os = "linux")]
 mod seccomp;
 
-pub use apply::{SandboxApplyOptions, SandboxReport, apply_renderer_sandbox};
+pub use apply::{
+    SandboxApplyOptions, SandboxReport, apply_renderer_sandbox, parse_proc_status_threads,
+};
 pub use error::SandboxError;
 pub use landlock::{LandlockStatus, apply_empty_landlock_ruleset};
 pub use profile::{

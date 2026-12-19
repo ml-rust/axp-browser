@@ -5,7 +5,7 @@ use crate::error::SandboxError;
 /// Maximum inherited file descriptors allowed inside a sandboxed renderer.
 pub const DEFAULT_MAX_OPEN_FDS: u32 = 16;
 
-/// Kernel setup stages executed in exact order inside renderer `pre_exec`.
+/// Kernel setup stages executed in exact order post-`exec` in the single-threaded child process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxStage {
     /// Isolate user, network, and mount namespaces (`CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS`).
@@ -55,6 +55,12 @@ impl Default for RendererLimits {
 pub struct SandboxProfile {
     /// Whether `AF_UNIX` socket creation is denied by the seccomp filter.
     pub deny_unix_sockets: bool,
+    /// Whether `mmap`/`mprotect` may request `PROT_EXEC` for JIT compilation.
+    ///
+    /// Defaults to `false` (interpreter-only profile) so untrusted renderer
+    /// processes cannot map writable+executable pages. Enabling `true` widens
+    /// the `seccomp-bpf` surface for JIT engines and requires explicit opt-in.
+    pub allow_jit: bool,
     /// Resource limits applied to the renderer child.
     pub limits: RendererLimits,
 }
@@ -63,6 +69,7 @@ impl Default for SandboxProfile {
     fn default() -> Self {
         Self {
             deny_unix_sockets: true,
+            allow_jit: false,
             limits: RendererLimits::default(),
         }
     }
@@ -119,7 +126,7 @@ mod tests {
     fn allowing_unix_sockets_is_rejected() {
         let profile = SandboxProfile {
             deny_unix_sockets: false,
-            limits: RendererLimits::default(),
+            ..SandboxProfile::default()
         };
         assert!(profile.check().is_err());
     }

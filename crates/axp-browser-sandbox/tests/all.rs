@@ -1,7 +1,8 @@
 //! Consolidated integration smoke tests for `axp-browser-sandbox`.
 
 use axp_browser_sandbox::{
-    KERNEL_SETUP_ORDER, RendererLimits, SandboxApplyOptions, SandboxProfile, SandboxStage,
+    KERNEL_SETUP_ORDER, SandboxApplyOptions, SandboxProfile, SandboxStage,
+    parse_proc_status_threads,
 };
 
 #[test]
@@ -31,7 +32,37 @@ fn seccomp_filter_compiles_for_strict_profile_and_rejects_unix_sockets() {
 
     let insecure = SandboxProfile {
         deny_unix_sockets: false,
-        limits: RendererLimits::default(),
+        ..SandboxProfile::default()
     };
     assert!(axp_browser_sandbox::build_renderer_seccomp_filter(&insecure).is_err());
+
+    let jit_profile = SandboxProfile {
+        allow_jit: true,
+        ..SandboxProfile::default()
+    };
+    let jit_program = axp_browser_sandbox::build_renderer_seccomp_filter(&jit_profile)
+        .expect("jit profile must compile a seccomp-bpf program");
+    assert!(!jit_program.is_empty());
+    // Default interpreter-only profile compiles extra BPF instructions restricting PROT_EXEC.
+    assert!(program.len() > jit_program.len());
+}
+
+#[test]
+fn parse_proc_status_threads_enforces_single_threaded() {
+    assert_eq!(
+        parse_proc_status_threads("Name:\taxp-renderer\nThreads:\t1\n"),
+        Ok(1)
+    );
+    assert!(parse_proc_status_threads("Name:\taxp-renderer\nThreads:\t2\n").is_err());
+    assert!(parse_proc_status_threads("Name:\taxp-renderer\nThreads:\t0\n").is_err());
+    assert!(parse_proc_status_threads("Name:\taxp-renderer\n").is_err());
+}
+
+#[test]
+fn apply_options_with_expected_parent_pid() {
+    let default_opts = SandboxApplyOptions::strict();
+    assert_eq!(default_opts.expected_parent_pid, None);
+
+    let bound_opts = default_opts.with_expected_parent_pid(4242);
+    assert_eq!(bound_opts.expected_parent_pid, Some(4242));
 }

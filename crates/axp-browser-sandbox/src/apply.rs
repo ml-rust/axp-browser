@@ -17,6 +17,9 @@ pub struct SandboxApplyOptions {
     pub close_extra_fds: bool,
     /// Compile and install the default-deny `seccomp-bpf` filter last.
     pub install_seccomp: bool,
+    /// Optional parent PID checked immediately after `PR_SET_PDEATHSIG(SIGKILL)` to close the
+    /// parent-exit race window.
+    pub expected_parent_pid: Option<u32>,
 }
 
 impl SandboxApplyOptions {
@@ -29,7 +32,16 @@ impl SandboxApplyOptions {
             enable_landlock: true,
             close_extra_fds: true,
             install_seccomp: true,
+            expected_parent_pid: None,
         }
+    }
+
+    /// Require `getppid()` to match `expected_parent_pid` immediately after
+    /// `PR_SET_PDEATHSIG(SIGKILL)`.
+    #[must_use]
+    pub const fn with_expected_parent_pid(mut self, expected_parent_pid: u32) -> Self {
+        self.expected_parent_pid = Some(expected_parent_pid);
+        self
     }
 
     /// Return the enabled sandbox stages in canonical [`KERNEL_SETUP_ORDER`].
@@ -96,12 +108,49 @@ pub fn apply_renderer_sandbox(
     }
 }
 
+/// Parse `Threads:` from `/proc/self/status` and require a single-threaded process (`1`).
+///
+/// Rejects values other than `1` so `seccomp-bpf` installation cannot leave sibling threads
+/// unsandboxed.
+pub fn parse_proc_status_threads(status: &str) -> Result<u32, SandboxError> {
+    for line in status.lines() {
+        if let Some(raw) = line.strip_prefix("Threads:") {
+            let count = raw.trim().parse::<u32>().map_err(|_| {
+                SandboxError::InvalidProfile("invalid Threads count in /proc/self/status")
+            })?;
+            if count != 1 {
+                return Err(SandboxError::InvalidProfile(
+                    "renderer sandbox requires a single-threaded process (Threads: 1)",
+                ));
+            }
+            return Ok(count);
+        }
+    }
+    Err(SandboxError::InvalidProfile(
+        "missing Threads line in /proc/self/status",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn assert_single_threaded() -> Result<(), SandboxError> {
+    let status =
+        std::fs::read_to_string("/proc/self/status").map_err(|err| SandboxError::Syscall {
+            stage: "assert_single_threaded",
+            errno: err.raw_os_error().unwrap_or(libc::EIO),
+        })?;
+    let _ = parse_proc_status_threads(&status)?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn apply_linux(
     profile: &SandboxProfile,
     options: &SandboxApplyOptions,
     max_kept_fd: u32,
 ) -> Result<SandboxReport, SandboxError> {
+    // Assert single-threaded before pivot_root or Landlock hides /proc/self/status.
+    assert_single_threaded()?;
+
     let mut report = SandboxReport {
         stages_applied: Vec::with_capacity(KERNEL_SETUP_ORDER.len()),
         landlock_status: None,
@@ -128,7 +177,7 @@ fn apply_linux(
                 report.stages_applied.push("close_extra_fds");
             }
             SandboxStage::DropPrivileges => {
-                drop_privileges()?;
+                drop_privileges(options.expected_parent_pid)?;
                 report.stages_applied.push("drop_privileges");
             }
             SandboxStage::InstallSeccomp if options.install_seccomp => {
@@ -286,7 +335,7 @@ fn close_extra_fds(max_kept_fd: u32) -> Result<(), SandboxError> {
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn drop_privileges() -> Result<(), SandboxError> {
+fn drop_privileges(expected_parent_pid: Option<u32>) -> Result<(), SandboxError> {
     // SAFETY: `PR_CAP_AMBIENT` with `PR_CAP_AMBIENT_CLEAR_ALL` takes integer arguments only.
     let rc = unsafe {
         libc::prctl(
@@ -323,6 +372,16 @@ fn drop_privileges() -> Result<(), SandboxError> {
     let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
     if rc != 0 {
         return Err(last_syscall_error("drop_privileges.pdeathsig"));
+    }
+
+    if let Some(expected) = expected_parent_pid {
+        // SAFETY: `getppid` takes no arguments and always succeeds.
+        let ppid = unsafe { libc::getppid() };
+        if ppid <= 0 || ppid as u32 != expected {
+            return Err(SandboxError::InvalidProfile(
+                "parent exited before PR_SET_PDEATHSIG completed",
+            ));
+        }
     }
 
     Ok(())

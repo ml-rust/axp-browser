@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule, TargetArch,
+};
 
 use crate::error::SandboxError;
 use crate::profile::SandboxProfile;
@@ -49,16 +52,39 @@ const ALLOWED_SYSCALLS: &[i64] = &[
     libc::SYS_exit_group,
 ];
 
+/// Build a `seccomp-bpf` rule allowing `mmap`/`mprotect` only when `PROT_EXEC` is clear.
+fn allow_non_exec_prot_rule() -> Result<SeccompRule, SandboxError> {
+    let cond = SeccompCondition::new(
+        2,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::MaskedEq(libc::PROT_EXEC as u64),
+        0,
+    )
+    .map_err(|err| SandboxError::Seccomp(err.to_string()))?;
+    SeccompRule::new(vec![cond]).map_err(|err| SandboxError::Seccomp(err.to_string()))
+}
+
 /// Compile a default-deny `seccomp-bpf` filter for the supplied renderer profile.
 ///
 /// Checks `profile` invariants before compiling so `AF_UNIX` socket creation is
 /// always denied.
+///
+/// Under the default interpreter-only profile (`allow_jit == false`), `mmap` and
+/// `mprotect` reject calls with `PROT_EXEC` set. Setting `allow_jit == true`
+/// permits `PROT_EXEC` mappings for JIT engines and widens the attack surface.
 pub fn build_renderer_seccomp_filter(profile: &SandboxProfile) -> Result<BpfProgram, SandboxError> {
     profile.check()?;
 
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     for &syscall_nr in ALLOWED_SYSCALLS {
-        rules.insert(syscall_nr, Vec::new());
+        let syscall_rules = if !profile.allow_jit
+            && (syscall_nr == libc::SYS_mmap || syscall_nr == libc::SYS_mprotect)
+        {
+            vec![allow_non_exec_prot_rule()?]
+        } else {
+            Vec::new()
+        };
+        rules.insert(syscall_nr, syscall_rules);
     }
 
     let arch = TargetArch::try_from(std::env::consts::ARCH)
