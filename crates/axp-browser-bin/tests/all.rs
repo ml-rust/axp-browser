@@ -1,10 +1,547 @@
-//! Consolidated integration smoke tests for `axp-browser-bin`.
+//! Consolidated integration tests for `axp-browser-bin`.
 
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axp_browser_bin::run_from;
+use axp_browser_engine_core::CoreRenderer;
+use axp_browser_host::{
+    BROWSER_CAPABILITIES, SocketPairAdapter, build_browser_app_state,
+    serve_browser_unix_with_shutdown,
+};
+use axp_browser_ipc::FramedTransport;
+use axp_browser_net::sha256_hex;
+use axp_browser_present::{
+    DamageRect, SidebandClient, SidebandFrameMeta, SidebandServer, ViewerInputEvent,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, UnixStream};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const DEMO_BUILD_ID: &str = "axp-browser-m4-demo";
+const PORTAL_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<style>
+  header { position: sticky; top: 0; background-color: #102030; color: #ffffff; height: 48px; }
+  .row { display: block; height: 40px; }
+  button { display: block; width: 160px; height: 32px; }
+</style>
+</head>
+<body>
+  <header>Supplier Portal</header>
+  <main>
+    <div class="row">P-101 bracket tolerance 0.10 mm</div>
+    <div class="row">P-104 flange tolerance 0.02 mm</div>
+    <button type="button">Download STEP</button>
+  </main>
+</body>
+</html>
+"#;
+
+struct LiveStack {
+    dir: PathBuf,
+    socket_path: PathBuf,
+    portal_url: String,
+    host_shutdown_tx: oneshot::Sender<()>,
+    portal_shutdown_tx: oneshot::Sender<()>,
+    host_task: JoinHandle<std::io::Result<()>>,
+    renderer_task: JoinHandle<()>,
+    portal_task: JoinHandle<()>,
+}
 
 #[test]
 fn version_command_exits_zero() {
     assert_eq!(run_from(["axp-browser", "version"]), ExitCode::SUCCESS);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_supplier_portal_end_to_end_demo_with_takeover_and_step_transfer() -> TestResult {
+    let stack = spawn_live_stack().await?;
+    let (sid, token) = open_v1_session(&stack.socket_path).await?;
+
+    let opened = run_cap_job(
+        &stack.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": stack.portal_url }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited", "browser.open failed: {opened}");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+
+    let opaque_ref = find_part_ref(&stack.socket_path, &sid, &token, tab_id).await?;
+    let surface_token =
+        verify_takeover_and_block_act(&stack.socket_path, &sid, &token, tab_id, &opaque_ref)
+            .await?;
+    verify_capture_and_sideband(&stack.socket_path, &sid, &token, tab_id, &surface_token).await?;
+    verify_resume_and_step_transfer(&stack.socket_path, &sid, &token, tab_id).await?;
+
+    let closed = run_cap_job(
+        &stack.socket_path,
+        &sid,
+        &token,
+        "browser.close",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    assert_eq!(closed["status"], "exited", "browser.close failed: {closed}");
+    assert_eq!(closed["result"]["closed"], true);
+
+    shutdown_live_stack(stack).await
+}
+
+async fn find_part_ref(
+    socket_path: &Path,
+    sid: &str,
+    token: &str,
+    tab_id: u64,
+) -> TestResult<String> {
+    let found = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.find",
+        json!({ "tab_id": tab_id, "query": "P-104", "limit": 5 }),
+    )
+    .await?;
+    assert_eq!(found["status"], "exited", "browser.find failed: {found}");
+    let matches = found["result"]["matches"]
+        .as_array()
+        .ok_or("missing matches")?;
+    let entry = matches.first().ok_or("P-104 match missing")?;
+    let opaque_ref = entry["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+    assert_eq!(opaque_ref.len(), 128);
+    Ok(opaque_ref)
+}
+
+async fn verify_takeover_and_block_act(
+    socket_path: &Path,
+    sid: &str,
+    token: &str,
+    tab_id: u64,
+    opaque_ref: &str,
+) -> TestResult<String> {
+    let takeover = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "request_control" }),
+    )
+    .await?;
+    assert_eq!(
+        takeover["status"], "exited",
+        "request_control failed: {takeover}"
+    );
+    assert_eq!(takeover["result"]["owner"], "human");
+    assert_eq!(takeover["result"]["renderer_synced"], true);
+    let control_gen = takeover["result"]["control_generation"]
+        .as_u64()
+        .ok_or("missing control_generation")?;
+    assert!(control_gen >= 1, "control_generation must bump on takeover");
+    let surface_token = takeover["result"]["surface_token"]
+        .as_str()
+        .ok_or("missing surface_token")?
+        .to_owned();
+    assert_eq!(surface_token.len(), 64);
+
+    let blocked = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.act",
+        json!({ "opaque_ref": opaque_ref, "action": "activate" }),
+    )
+    .await?;
+    assert_eq!(
+        blocked["status"], "failed",
+        "agent browser.act must be rejected during human control: {blocked}"
+    );
+    Ok(surface_token)
+}
+
+async fn verify_capture_and_sideband(
+    socket_path: &Path,
+    sid: &str,
+    token: &str,
+    tab_id: u64,
+    surface_token: &str,
+) -> TestResult {
+    let captured = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.capture",
+        json!({
+            "tab_id": tab_id,
+            "expected_viewport_rev": 0,
+            "scale": 1.0
+        }),
+    )
+    .await?;
+    assert_eq!(
+        captured["status"], "exited",
+        "browser.capture failed: {captured}"
+    );
+    let width = captured["result"]["width"]
+        .as_u64()
+        .ok_or("missing capture width")?;
+    let height = captured["result"]["height"]
+        .as_u64()
+        .ok_or("missing capture height")?;
+    let digest = captured["result"]["digest_hex"]
+        .as_str()
+        .ok_or("missing digest_hex")?;
+    assert!(width > 0 && height > 0, "capture dimensions must be > 0");
+    assert_eq!(digest.len(), 64, "capture digest must be sha256 hex");
+
+    #[cfg(target_os = "linux")]
+    verify_sideband_memfd_transfer(surface_token).await?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = surface_token;
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn verify_sideband_memfd_transfer(surface_token: &str) -> TestResult {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let uid = std::fs::metadata("/proc/self")?.uid();
+    let (host_stream, viewer_stream) = UnixStream::pair()?;
+    let expected_token = surface_token.to_owned();
+    let auth_task = tokio::spawn(async move {
+        SidebandServer::authenticate_viewer(host_stream, &expected_token, uid).await
+    });
+
+    let mut client = SidebandClient::connect_authenticated(viewer_stream, surface_token).await?;
+    let mut server = auth_task.await??;
+
+    let rgba: Vec<u8> = vec![
+        16, 32, 48, 255, 255, 255, 255, 255, 20, 40, 60, 255, 0, 128, 255, 255,
+    ];
+    let meta = SidebandFrameMeta {
+        frame_id: 1,
+        viewport_revision: 0,
+        width: 2,
+        height: 2,
+        damage: DamageRect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        },
+        byte_len: rgba.len() as u64,
+    };
+
+    server.send_frame(&meta, &rgba).await?;
+    let (recv_meta, fd) = client.recv_frame().await?;
+    assert_eq!(recv_meta, meta);
+    let mut file = std::fs::File::from(fd);
+    let mut received_bytes = Vec::new();
+    file.read_to_end(&mut received_bytes)?;
+    assert_eq!(received_bytes, rgba);
+
+    let ack = ViewerInputEvent::AckFrame {
+        frame_id: meta.frame_id,
+    };
+    client.send_input(&ack).await?;
+    assert_eq!(server.recv_input().await?, ack);
+    Ok(())
+}
+
+async fn verify_resume_and_step_transfer(
+    socket_path: &Path,
+    sid: &str,
+    token: &str,
+    tab_id: u64,
+) -> TestResult {
+    let resumed = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "resume" }),
+    )
+    .await?;
+    assert_eq!(resumed["status"], "exited", "resume failed: {resumed}");
+    assert_eq!(resumed["result"]["owner"], "agent");
+    assert_eq!(resumed["result"]["renderer_synced"], true);
+
+    let step_payload = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('P-104',(0.,0.,0.));\nENDSEC;\nEND-ISO-10303-21;\n";
+    let committed = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.transfer",
+        json!({
+            "action": "stage_and_commit",
+            "transfer_id": "m4-step-p104",
+            "filename": "P-104.step",
+            "data": step_payload
+        }),
+    )
+    .await?;
+    assert_eq!(
+        committed["status"], "exited",
+        "browser.transfer failed: {committed}"
+    );
+    assert_eq!(committed["result"]["filename"], "P-104.step");
+    assert_eq!(
+        committed["result"]["sha256_hex"],
+        sha256_hex(step_payload.as_bytes())
+    );
+    let published = committed["result"]["path"]
+        .as_str()
+        .ok_or("missing published path")?;
+    let published_path = Path::new(published);
+    assert_eq!(std::fs::read_to_string(published_path)?, step_payload);
+    if let Some(root) = published_path.parent().and_then(Path::parent) {
+        let _ = std::fs::remove_dir_all(root);
+    }
+    Ok(())
+}
+
+async fn spawn_live_stack() -> TestResult<LiveStack> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let (portal_url, portal_shutdown_tx, portal_task) = spawn_portal_server().await?;
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("axp-m4-demo-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("axp.sock");
+
+    let (host_tx, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let _ = renderer.serve_loop(renderer_tx, DEMO_BUILD_ID).await;
+    });
+    let adapter = SocketPairAdapter::connect(host_tx, DEMO_BUILD_ID).await?;
+    let app_state = build_browser_app_state(Arc::new(adapter))?;
+    let (host_shutdown_tx, host_shutdown_rx) = oneshot::channel::<()>();
+    let server_path = socket_path.clone();
+    let host_task = tokio::spawn(async move {
+        serve_browser_unix_with_shutdown(&server_path, app_state, async move {
+            let _ = host_shutdown_rx.await;
+        })
+        .await
+    });
+
+    for _ in 0..50 {
+        if UnixStream::connect(&socket_path).await.is_ok() {
+            return Ok(LiveStack {
+                dir,
+                socket_path,
+                portal_url,
+                host_shutdown_tx,
+                portal_shutdown_tx,
+                host_task,
+                renderer_task,
+                portal_task,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Err("unix socket never became ready".into())
+}
+
+async fn spawn_portal_server() -> TestResult<(String, oneshot::Sender<()>, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PORTAL_HTML}",
+            PORTAL_HTML.len()
+        );
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((format!("http://{addr}/portal"), shutdown_tx, task))
+}
+
+async fn shutdown_live_stack(stack: LiveStack) -> TestResult {
+    let _ = stack.host_shutdown_tx.send(());
+    let _ = stack.portal_shutdown_tx.send(());
+    stack.host_task.await??;
+    let _ = tokio::time::timeout(Duration::from_secs(2), stack.renderer_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), stack.portal_task).await;
+    assert!(
+        !stack.socket_path.exists(),
+        "socket file should be cleaned up"
+    );
+    let _ = std::fs::remove_dir_all(&stack.dir);
+    Ok(())
+}
+
+async fn open_v1_session(socket_path: &Path) -> TestResult<(String, String)> {
+    let caps: Vec<String> = BROWSER_CAPABILITIES
+        .iter()
+        .map(|cap| format!("tool:{cap}"))
+        .collect();
+    let open = unix_rpc(
+        socket_path,
+        "session.open",
+        json!({
+            "protocol_version": "1.0.0",
+            "sandbox_tier": "dev-none",
+            "capabilities": caps,
+        }),
+    )
+    .await?;
+    assert!(open.get("error").is_none(), "session.open error: {open}");
+    let sid = open["result"]["session_id"]
+        .as_str()
+        .ok_or("missing session_id")?
+        .to_owned();
+    let token = open["result"]["cap_token"]
+        .as_str()
+        .ok_or("missing cap_token")?
+        .to_owned();
+    Ok((sid, token))
+}
+
+async fn run_cap_job(
+    socket_path: &Path,
+    sid: &str,
+    token: &str,
+    name: &str,
+    params: Value,
+) -> TestResult<Value> {
+    let start = unix_rpc(
+        socket_path,
+        "job.start",
+        json!({
+            "session_id": sid,
+            "cap_token": token,
+            "kind": "capability",
+            "name": name,
+            "params": params,
+        }),
+    )
+    .await?;
+    assert!(start.get("error").is_none(), "job.start {name}: {start}");
+    let jid = start["result"]["job_id"]
+        .as_str()
+        .ok_or("missing job_id")?
+        .to_owned();
+
+    let mut terminal_status = String::new();
+    for _ in 0..100 {
+        let status = unix_rpc(
+            socket_path,
+            "job.status",
+            json!({ "session_id": sid, "cap_token": token, "job_id": jid }),
+        )
+        .await?;
+        let disc = status["result"]["status"]["status"].as_str().unwrap_or("");
+        if matches!(disc, "exited" | "killed" | "failed") {
+            terminal_status = disc.to_owned();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!terminal_status.is_empty(), "job {name} timed out");
+
+    let sse = unix_http_get(
+        socket_path,
+        &format!("/job/attach?session_id={sid}&job_id={jid}"),
+        Some(token),
+    )
+    .await?;
+    let mut result_val = Value::Null;
+    for line in sse.lines() {
+        if let Some(data) = line.strip_prefix("data:")
+            && let Ok(frame) = serde_json::from_str::<Value>(data.trim())
+            && frame["kind"] == "result"
+        {
+            result_val = frame["value"].clone();
+        }
+    }
+    Ok(json!({ "status": terminal_status, "result": result_val }))
+}
+
+async fn unix_rpc(socket_path: &Path, method: &str, params: Value) -> TestResult<Value> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let resp_body = unix_http_exchange(socket_path, req.as_bytes()).await?;
+    Ok(serde_json::from_str(&resp_body)?)
+}
+
+async fn unix_http_get(socket_path: &Path, path: &str, bearer: Option<&str>) -> TestResult<String> {
+    let auth = bearer.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n");
+    unix_http_exchange(socket_path, req.as_bytes()).await
+}
+
+async fn unix_http_exchange(socket_path: &Path, request: &[u8]) -> TestResult<String> {
+    let mut stream = UnixStream::connect(socket_path).await?;
+    stream.write_all(request).await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let text = String::from_utf8(raw)?;
+    let (headers, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or("missing http header separator")?;
+    let is_chunked = headers.lines().any(|l| {
+        l.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
+    if is_chunked {
+        Ok(decode_chunked_body(body))
+    } else {
+        Ok(body.to_owned())
+    }
+}
+
+fn decode_chunked_body(mut input: &str) -> String {
+    let mut out = String::new();
+    while let Some((size_line, rest)) = input.split_once("\r\n") {
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        if size == 0 || rest.len() < size {
+            break;
+        }
+        out.push_str(&rest[..size]);
+        input = rest[size..].strip_prefix("\r\n").unwrap_or(&rest[size..]);
+    }
+    out
 }

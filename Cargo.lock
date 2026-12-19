@@ -93,6 +93,8 @@ dependencies = [
  "axp-browser-engine-core",
  "axp-browser-host",
  "axp-browser-ipc",
+ "axp-browser-net",
+ "axp-browser-present",
  "axp-browser-proto",
  "clap",
  "serde",
