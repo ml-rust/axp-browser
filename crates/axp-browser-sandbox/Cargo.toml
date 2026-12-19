@@ -14,5 +14,10 @@ categories.workspace = true
 [dependencies]
 thiserror = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = { workspace = true }
+libc = { workspace = true }
+seccompiler = { workspace = true }
+
 [lints]
 workspace = true
