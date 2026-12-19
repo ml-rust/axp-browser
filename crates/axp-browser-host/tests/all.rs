@@ -62,7 +62,7 @@ async fn socketpair_observe_cached_vs_consistent_catches_mutation() -> Result<()
         serve_renderer_loop(renderer_tx, renderer).await
     });
 
-    let host = SocketPairAdapter::connect(host_tx, "axpb-test").await?;
+    let host = SocketPairAdapter::connect_loopback(host_tx, "axpb-test").await?;
     let nav = host.open_url(1, "https://example.test").await?;
     assert_eq!(nav.document_epoch, 1);
 
@@ -224,7 +224,7 @@ async fn push_control_generation_blocks_stale_act_on_renderer() -> Result<(), Ho
         serve_renderer_loop(renderer_tx, renderer).await
     });
 
-    let host = SocketPairAdapter::connect(host_tx, "axpb-test").await?;
+    let host = SocketPairAdapter::connect_loopback(host_tx, "axpb-test").await?;
     let nav = host.open_url(1, "https://fence.test").await?;
     let ack = host.push_control_generation(2).await?;
     assert_eq!(ack, 2);
@@ -278,7 +278,7 @@ async fn ipc_drop_fails_in_flight_act_cleanly() -> Result<(), HostError> {
         drop(renderer_tx);
     });
 
-    let host = SocketPairAdapter::connect(host_tx, "axpb-test").await?;
+    let host = SocketPairAdapter::connect_loopback(host_tx, "axpb-test").await?;
     let err = host
         .act(ActRequest {
             frame_id: 1,
@@ -1415,4 +1415,51 @@ async fn browser_query_returns_signed_refs_usable_with_act() -> TestResult {
     assert_eq!(acted["result"]["applied"], true);
 
     shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test]
+async fn socket_adapter_with_public_only_network_client_blocks_loopback_before_dial() -> TestResult
+{
+    use axp_browser_net::{IpFilterPolicy, NetworkClient, NetworkClientConfig};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let target_url = format!("http://127.0.0.1:{port}/");
+
+    let (mut host_tx, mut renderer_tx) = FramedTransport::pair()?;
+    let renderer = InProcessTestAdapter::new();
+    let server = tokio::spawn(async move {
+        renderer_tx
+            .handshake_renderer("axpb-test")
+            .await
+            .expect("renderer handshake");
+        serve_renderer_loop(renderer_tx, renderer).await
+    });
+
+    host_tx.handshake_host("axpb-test").await?;
+    let net_client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::PublicOnly,
+        ..NetworkClientConfig::default()
+    })?;
+    let host = SocketPairAdapter::with_network_client(host_tx, net_client);
+
+    let err = host
+        .open_url(1, &target_url)
+        .await
+        .expect_err("PublicOnly NetworkClient must reject loopback before dialing");
+    assert!(
+        matches!(err, HostError::RendererError { code: 4, ref message } if message.contains("SSRF policy rejected") && message.contains("127.0.0.1")),
+        "unexpected error: {err:?}"
+    );
+
+    let accept_result =
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await;
+    assert!(
+        accept_result.is_err(),
+        "loopback listener must not receive a connection when SSRF policy blocks"
+    );
+
+    drop(host);
+    server.await??;
+    Ok(())
 }

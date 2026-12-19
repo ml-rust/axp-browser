@@ -174,7 +174,7 @@ async fn execute_fixture(portal: &str, fixture: BenchFixture) -> Result<BenchSum
     let renderer_task = tokio::spawn(async move {
         let _ = renderer.serve_loop(renderer_tx, BENCH_BUILD_ID).await;
     });
-    let adapter = SocketPairAdapter::connect(host_tx, BENCH_BUILD_ID)
+    let adapter = SocketPairAdapter::connect_loopback(host_tx, BENCH_BUILD_ID)
         .await
         .map_err(|e| e.to_string())?;
 

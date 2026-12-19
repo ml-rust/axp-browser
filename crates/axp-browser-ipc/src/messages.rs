@@ -12,6 +12,12 @@ use crate::limits::{MAX_FRAME_BYTES, MAX_NODES_PER_PATCH, MAX_TREE_DEPTH};
 /// Sentinel `parent_slot` indicating a root semantic node with no parent.
 pub const NO_PARENT_SLOT: u32 = u32::MAX;
 
+/// Maximum payload bytes permitted in a single `SubresourceChunk` IPC message (1 MiB).
+pub const MAX_SUBRESOURCE_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Maximum concurrent in-flight subresource chunks permitted per stream.
+pub const MAX_SUBRESOURCE_CREDITS: u32 = 4;
+
 /// Action operation dispatched from the host to a renderer target node.
 // SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
 // all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
@@ -132,6 +138,28 @@ pub enum HostToRenderer {
     Close {
         /// Host-assigned tab identifier.
         tab_id: u64,
+    },
+    /// Deliver HTTP response headers for a host-brokered subresource stream.
+    SubresourceHeaders {
+        /// Stream identifier matching `RendererToHost::SubresourceFetchRequest`.
+        stream_id: u64,
+        /// Numeric HTTP status code.
+        status: u16,
+        /// Sanitized HTTP response headers.
+        headers: Vec<(String, String)>,
+        /// Optional `Content-Length` hint in bytes.
+        total_len: Option<u64>,
+    },
+    /// Deliver a bounded chunk of response body bytes for a subresource stream.
+    SubresourceChunk {
+        /// Stream identifier matching `RendererToHost::SubresourceFetchRequest`.
+        stream_id: u64,
+        /// Zero-based sequential chunk index within the stream.
+        seq: u32,
+        /// Raw response bytes (at most `MAX_SUBRESOURCE_CHUNK_BYTES`).
+        bytes: Vec<u8>,
+        /// `true` when this chunk terminates the response body.
+        eof: bool,
     },
 }
 
@@ -333,6 +361,28 @@ pub enum RendererToHost {
         /// Closed tab identifier.
         tab_id: u64,
     },
+    /// Renderer request asking the host network layer to stream a subresource.
+    SubresourceFetchRequest {
+        /// Renderer-assigned stream identifier.
+        stream_id: u64,
+        /// Frame identifier initiating the fetch.
+        frame_id: u64,
+        /// Control generation token fencing stale renderer requests.
+        control_generation: u64,
+        /// Target subresource URL.
+        url: String,
+        /// HTTP method name.
+        method: String,
+        /// Request headers supplied by the renderer.
+        headers: Vec<(String, String)>,
+        /// Maximum response body bytes accepted for this stream.
+        max_body_bytes: u32,
+    },
+    /// Cancel an in-flight host-brokered subresource stream.
+    SubresourceCancel {
+        /// Stream identifier to abort.
+        stream_id: u64,
+    },
     /// Typed renderer-side error reply.
     Error {
         /// Numeric error code.
@@ -467,8 +517,33 @@ impl WireProjectionPatch {
     }
 }
 
-/// Serialize a `WireRequest` enforcing `MAX_FRAME_BYTES`.
+fn check_request_limits(command: &HostToRenderer) -> Result<(), IpcError> {
+    if let HostToRenderer::SubresourceChunk { bytes, .. } = command
+        && bytes.len() > MAX_SUBRESOURCE_CHUNK_BYTES
+    {
+        return Err(IpcError::FrameTooLarge {
+            limit: MAX_SUBRESOURCE_CHUNK_BYTES,
+            actual: bytes.len(),
+        });
+    }
+    Ok(())
+}
+
+fn check_archived_request_limits(command: &ArchivedHostToRenderer) -> Result<(), IpcError> {
+    if let ArchivedHostToRenderer::SubresourceChunk { bytes, .. } = command
+        && bytes.len() > MAX_SUBRESOURCE_CHUNK_BYTES
+    {
+        return Err(IpcError::FrameTooLarge {
+            limit: MAX_SUBRESOURCE_CHUNK_BYTES,
+            actual: bytes.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Serialize a `WireRequest` enforcing `MAX_FRAME_BYTES` and `MAX_SUBRESOURCE_CHUNK_BYTES`.
 pub fn encode_checked_request(request: &WireRequest) -> Result<Vec<u8>, IpcError> {
+    check_request_limits(&request.command)?;
     let bytes = rkyv::to_bytes::<RkyvError>(request).map_err(|e| IpcError::Codec(e.to_string()))?;
     ensure_frame_size(bytes.len())?;
     Ok(bytes.to_vec())
@@ -479,8 +554,11 @@ pub fn decode_checked_request(bytes: &[u8]) -> Result<WireRequest, IpcError> {
     let aligned = copy_aligned(bytes)?;
     let archived = rkyv::access::<ArchivedWireRequest, RkyvError>(&aligned)
         .map_err(|e| IpcError::Codec(e.to_string()))?;
-    rkyv::deserialize::<WireRequest, RkyvError>(archived)
-        .map_err(|e| IpcError::Codec(e.to_string()))
+    check_archived_request_limits(&archived.command)?;
+    let request = rkyv::deserialize::<WireRequest, RkyvError>(archived)
+        .map_err(|e| IpcError::Codec(e.to_string()))?;
+    check_request_limits(&request.command)?;
+    Ok(request)
 }
 
 /// Serialize a `WireResponse` enforcing `MAX_FRAME_BYTES`, `MAX_NODES_PER_PATCH`, and `MAX_TREE_DEPTH`.

@@ -5,12 +5,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axp_browser_ipc::{
-    FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError, MAX_FRAME_BYTES,
-    RendererToHost, WireNodeRef, WireObservation, WireRequest, WireResponse,
+    FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError, RendererToHost,
+    WireNodeRef, WireObservation, WireRequest, WireResponse,
 };
-use axp_browser_net::LoopbackHttpClient;
+use axp_browser_net::NetworkClient;
 use tokio::sync::{Mutex, oneshot};
 
+use super::net_bridge::{
+    OriginTuple, build_default_network_client, build_loopback_network_client, execute_host_post,
+    fetch_document_html, parse_origin, require_network_client, should_fetch_url,
+};
 use crate::adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
 };
@@ -53,16 +57,6 @@ impl Drop for PendingGuard {
     }
 }
 
-const MAX_IPC_HTML_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
-const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OriginTuple {
-    scheme: String,
-    host: String,
-    port: u16,
-}
-
 #[derive(Debug, Clone)]
 struct FrameMeta {
     tab_id: u64,
@@ -84,12 +78,41 @@ pub struct SocketPairAdapter {
     writer: Arc<Mutex<FramedWriter>>,
     pending: Arc<Mutex<PendingState>>,
     state: Arc<Mutex<AdapterState>>,
+    net_client: Result<NetworkClient, String>,
+    fetch_https: bool,
 }
 
 impl SocketPairAdapter {
-    /// Construct a `SocketPairAdapter` and spawn its background response mux task.
+    /// Construct a fail-closed `SocketPairAdapter` with the default `PublicOnly` `NetworkClient`.
+    ///
+    /// Fetches both `http://` and `https://` document URLs through the strict SSRF-filtered client.
     #[must_use]
     pub fn new(transport: FramedTransport) -> Self {
+        Self::build_with_net_client(transport, build_default_network_client(), true)
+    }
+
+    /// Construct a `SocketPairAdapter` allowing loopback HTTP for local fixtures and tests.
+    ///
+    /// Fetches `http://` document URLs through an `AllowLoopback` client and passes `html: None`
+    /// for `https://` URLs so synthetic test domains do not trigger DNS lookups.
+    #[must_use]
+    pub fn for_loopback(transport: FramedTransport) -> Self {
+        Self::build_with_net_client(transport, build_loopback_network_client(), false)
+    }
+
+    /// Construct a `SocketPairAdapter` with an explicit caller-supplied `NetworkClient`.
+    ///
+    /// Fetches both `http://` and `https://` document URLs through `net_client`.
+    #[must_use]
+    pub fn with_network_client(transport: FramedTransport, net_client: NetworkClient) -> Self {
+        Self::build_with_net_client(transport, Ok(net_client), true)
+    }
+
+    fn build_with_net_client(
+        transport: FramedTransport,
+        net_client: Result<NetworkClient, String>,
+        fetch_https: bool,
+    ) -> Self {
         let (reader, writer) = transport.into_split();
         let pending: Arc<Mutex<PendingState>> = Arc::new(Mutex::new(PendingState::default()));
         let pending_bg = Arc::clone(&pending);
@@ -101,16 +124,27 @@ impl SocketPairAdapter {
             writer: Arc::new(Mutex::new(writer)),
             pending,
             state: Arc::new(Mutex::new(AdapterState::default())),
+            net_client,
+            fetch_https,
         }
     }
 
-    /// Perform the host handshake and return a ready `SocketPairAdapter`.
+    /// Perform the host handshake and return a fail-closed `PublicOnly` `SocketPairAdapter`.
     pub async fn connect(
         mut transport: FramedTransport,
         build_id: &str,
     ) -> Result<Self, HostError> {
         transport.handshake_host(build_id).await.map_err(map_ipc)?;
         Ok(Self::new(transport))
+    }
+
+    /// Perform the host handshake and return a loopback-enabled `SocketPairAdapter` for tests.
+    pub async fn connect_loopback(
+        mut transport: FramedTransport,
+        build_id: &str,
+    ) -> Result<Self, HostError> {
+        transport.handshake_host(build_id).await.map_err(map_ipc)?;
+        Ok(Self::for_loopback(transport))
     }
 
     /// Wrap an already-handshaked Unix stream in non-blocking mode and start the mux reader.
@@ -179,6 +213,14 @@ impl SocketPairAdapter {
     /// Return the number of live entries stored in the host `NodeValidityTable` for `frame_id`.
     pub async fn validity_len(&self, frame_id: u64) -> usize {
         self.state.lock().await.validity.frame_len(frame_id)
+    }
+
+    async fn fetch_html_for_url(&self, url: &str) -> Result<Option<String>, HostError> {
+        if !should_fetch_url(url, self.fetch_https) {
+            return Ok(None);
+        }
+        let client = require_network_client(&self.net_client)?;
+        fetch_document_html(client, url, self.fetch_https).await
     }
 
     async fn call(&self, command: HostToRenderer) -> Result<RendererToHost, HostError> {
@@ -300,7 +342,7 @@ impl SocketPairAdapter {
 
 impl EngineAdapter for SocketPairAdapter {
     async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
-        let html = fetch_loopback_html_if_http(url).await?;
+        let html = self.fetch_html_for_url(url).await?;
         let reply = self
             .call(HostToRenderer::OpenUrl {
                 tab_id,
@@ -319,7 +361,7 @@ impl EngineAdapter for SocketPairAdapter {
         frame_id: u64,
         url: &str,
     ) -> Result<NavigatedState, HostError> {
-        let html = fetch_loopback_html_if_http(url).await?;
+        let html = self.fetch_html_for_url(url).await?;
         let reply = self
             .call(HostToRenderer::Navigate {
                 tab_id,
@@ -429,7 +471,8 @@ impl EngineAdapter for SocketPairAdapter {
                 mutation_seq,
             } => {
                 self.check_post_same_origin(request.frame_id, &url).await?;
-                execute_host_post(&url, &payload_json, mutation_seq).await
+                let client = require_network_client(&self.net_client)?;
+                execute_host_post(client, &url, &payload_json, mutation_seq).await
             }
             RendererToHost::Error { code, message } => {
                 Err(HostError::RendererError { code, message })
@@ -647,6 +690,9 @@ async fn dispatch_command<A: EngineAdapter>(
             .close(tab_id)
             .await
             .map(|()| RendererToHost::Closed { tab_id }),
+        HostToRenderer::SubresourceHeaders { .. } | HostToRenderer::SubresourceChunk { .. } => {
+            Err(HostError::UnexpectedReply("SubresourceStream"))
+        }
     };
 
     match result {
@@ -703,87 +749,4 @@ fn map_ipc(err: IpcError) -> HostError {
         IpcError::TransportClosed => HostError::TransportClosed,
         other => HostError::Ipc(other.to_string()),
     }
-}
-
-async fn fetch_loopback_html_if_http(url: &str) -> Result<Option<String>, HostError> {
-    if !url
-        .get(..7)
-        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-    {
-        return Ok(None);
-    }
-    let html = LoopbackHttpClient::with_max_body_bytes(MAX_IPC_HTML_BYTES)
-        .get_text(url)
-        .await
-        .map_err(|err| HostError::RendererError {
-            code: 4,
-            message: err.to_string(),
-        })?;
-    Ok(Some(html))
-}
-
-async fn execute_host_post(
-    url: &str,
-    payload_json: &str,
-    mutation_seq: u64,
-) -> Result<ActionResult, HostError> {
-    let payload: serde_json::Value =
-        serde_json::from_str(payload_json).map_err(|err| HostError::RendererError {
-            code: 4,
-            message: format!("invalid JSON payload from renderer: {err}"),
-        })?;
-    let resp = LoopbackHttpClient::with_max_body_bytes(MAX_POST_RESPONSE_BYTES)
-        .post_json(url, &payload)
-        .await
-        .map_err(|err| HostError::RendererError {
-            code: 4,
-            message: err.to_string(),
-        })?;
-    let detail = format!("http {}: {}", resp.status, resp.body);
-    let applied = (200..300).contains(&resp.status);
-    Ok(ActionResult {
-        applied,
-        mutation_seq,
-        detail: Some(detail),
-    })
-}
-
-fn parse_origin(raw_url: &str) -> Option<OriginTuple> {
-    let (scheme, rest) = raw_url.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let default_port = match scheme.as_str() {
-        "http" => 80,
-        "https" => 443,
-        _ => return None,
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    let (host_raw, port) = if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open.find(']')?;
-        let host = &after_open[..close];
-        let tail = &after_open[close + 1..];
-        let port = if tail.is_empty() {
-            default_port
-        } else {
-            tail.strip_prefix(':')?.parse::<u16>().ok()?
-        };
-        (host, port)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        (h, p.parse::<u16>().ok()?)
-    } else {
-        (authority, default_port)
-    };
-    if host_raw.is_empty() {
-        return None;
-    }
-    let host_lower = host_raw.to_ascii_lowercase();
-    let host = if host_lower == "localhost" {
-        "127.0.0.1".to_owned()
-    } else {
-        host_lower
-    };
-    Some(OriginTuple { scheme, host, port })
 }

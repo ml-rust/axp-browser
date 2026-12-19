@@ -17,6 +17,7 @@ use crate::js::{
 };
 use crate::layout::{HitTestOutcome, LayoutTree, Viewport, compute_layout};
 use crate::project::{find_wire_refs_with_layout, project_snapshot_with_layout};
+use crate::subresource::SubresourceBuffer;
 
 /// Canonical IME or input trace event recorded during `InputText`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +56,7 @@ pub struct CoreRenderer {
     next_frame_id: u64,
     next_origin_id: u64,
     live_control_generation: u64,
+    subresources: SubresourceBuffer,
 }
 
 impl Default for CoreRenderer {
@@ -72,6 +74,7 @@ impl CoreRenderer {
             next_frame_id: 0,
             next_origin_id: 0,
             live_control_generation: 0,
+            subresources: SubresourceBuffer::default(),
         }
     }
 
@@ -238,6 +241,20 @@ impl CoreRenderer {
                 self.frames.retain(|_, frame| frame.tab_id != tab_id);
                 Ok(RendererToHost::Closed { tab_id })
             }
+            HostToRenderer::SubresourceHeaders {
+                stream_id,
+                status,
+                headers,
+                total_len,
+            } => Ok(self
+                .subresources
+                .record_headers(stream_id, status, headers, total_len)),
+            HostToRenderer::SubresourceChunk {
+                stream_id,
+                seq,
+                bytes,
+                eof,
+            } => Ok(self.subresources.append_chunk(stream_id, seq, bytes, eof)),
         };
 
         result.unwrap_or_else(error_to_reply)

@@ -23,6 +23,8 @@ pub struct ChildRendererConfig {
     pub sandbox: bool,
     /// Timeout enforced while waiting for the child to complete its IPC handshake.
     pub open_timeout: Duration,
+    /// Whether the host adapter may fetch loopback `http://` targets for local fixtures/tests.
+    pub allow_loopback: bool,
 }
 
 /// Handle owning a spawned renderer child process.
@@ -130,6 +132,10 @@ pub async fn spawn_renderer_child(
     })?
     .map_err(|err| HostError::Ipc(err.to_string()))?;
 
-    let adapter = SocketPairAdapter::new(transport);
+    let adapter = if config.allow_loopback {
+        SocketPairAdapter::for_loopback(transport)
+    } else {
+        SocketPairAdapter::new(transport)
+    };
     Ok((adapter, handle))
 }

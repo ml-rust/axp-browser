@@ -33,6 +33,9 @@ pub enum Command {
         /// Apply strict Linux renderer isolation (requires `--multiprocess`).
         #[arg(long)]
         sandbox: bool,
+        /// Allow host fetches to loopback `http://` targets for local fixtures or tests.
+        #[arg(long)]
+        allow_loopback: bool,
     },
     /// Run the core renderer benchmark runner against a loopback portal fixture.
     BenchCore {
@@ -98,7 +101,8 @@ where
             socket,
             multiprocess,
             sandbox,
-        } => crate::serve::run_serve(socket, multiprocess, sandbox),
+            allow_loopback,
+        } => crate::serve::run_serve(socket, multiprocess, sandbox, allow_loopback),
     }
 }
 
@@ -118,6 +122,7 @@ mod tests {
                 socket: Some(PathBuf::from("/tmp/axp.sock")),
                 multiprocess: false,
                 sandbox: false,
+                allow_loopback: false,
             }
         );
         let serve_mp = Cli::try_parse_from([
@@ -127,6 +132,7 @@ mod tests {
             "/tmp/axp.sock",
             "--multiprocess",
             "--sandbox",
+            "--allow-loopback",
         ])?;
         assert_eq!(
             serve_mp.command,
@@ -134,6 +140,7 @@ mod tests {
                 socket: Some(PathBuf::from("/tmp/axp.sock")),
                 multiprocess: true,
                 sandbox: true,
+                allow_loopback: true,
             }
         );
         let bench = Cli::try_parse_from([

@@ -17,7 +17,12 @@ const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const MULTIPROCESS_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Run the native AXP v1.0 Unix-socket browser host until interrupted.
-pub fn run_serve(socket: Option<PathBuf>, multiprocess: bool, sandbox: bool) -> ExitCode {
+pub fn run_serve(
+    socket: Option<PathBuf>,
+    multiprocess: bool,
+    sandbox: bool,
+    allow_loopback: bool,
+) -> ExitCode {
     if sandbox && !multiprocess {
         eprintln!(
             "axp-browser serve: --sandbox requires --multiprocess (in-process mode cannot isolate the host)"
@@ -37,7 +42,12 @@ pub fn run_serve(socket: Option<PathBuf>, multiprocess: bool, sandbox: bool) -> 
     };
 
     let socket_path = resolve_socket_path(socket);
-    match runtime.block_on(serve_until_ctrl_c(socket_path, multiprocess, sandbox)) {
+    match runtime.block_on(serve_until_ctrl_c(
+        socket_path,
+        multiprocess,
+        sandbox,
+        allow_loopback,
+    )) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("axp-browser serve failed: {err}");
@@ -67,22 +77,28 @@ async fn serve_until_ctrl_c(
     socket_path: PathBuf,
     multiprocess: bool,
     sandbox: bool,
+    allow_loopback: bool,
 ) -> Result<(), String> {
     if multiprocess {
-        serve_multiprocess(socket_path, sandbox).await
+        serve_multiprocess(socket_path, sandbox, allow_loopback).await
     } else {
-        serve_in_process(socket_path).await
+        serve_in_process(socket_path, allow_loopback).await
     }
 }
 
-async fn serve_in_process(socket_path: PathBuf) -> Result<(), String> {
+async fn serve_in_process(socket_path: PathBuf, allow_loopback: bool) -> Result<(), String> {
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
     let mut renderer_task = tokio::spawn(async move {
         let _ = renderer.serve_loop(renderer_tx, SERVE_BUILD_ID).await;
     });
 
-    let adapter = match SocketPairAdapter::connect(host_tx, SERVE_BUILD_ID).await {
+    let adapter_res = if allow_loopback {
+        SocketPairAdapter::connect_loopback(host_tx, SERVE_BUILD_ID).await
+    } else {
+        SocketPairAdapter::connect(host_tx, SERVE_BUILD_ID).await
+    };
+    let adapter = match adapter_res {
         Ok(adapter) => adapter,
         Err(err) => {
             renderer_task.abort();
@@ -116,7 +132,11 @@ async fn serve_in_process(socket_path: PathBuf) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-async fn serve_multiprocess(socket_path: PathBuf, sandbox: bool) -> Result<(), String> {
+async fn serve_multiprocess(
+    socket_path: PathBuf,
+    sandbox: bool,
+    allow_loopback: bool,
+) -> Result<(), String> {
     use axp_browser_host::{ChildRendererConfig, SupervisedRenderer};
 
     let binary = std::env::current_exe()
@@ -125,6 +145,7 @@ async fn serve_multiprocess(socket_path: PathBuf, sandbox: bool) -> Result<(), S
         binary,
         sandbox,
         open_timeout: MULTIPROCESS_OPEN_TIMEOUT,
+        allow_loopback,
     };
     let supervisor = Arc::new(
         SupervisedRenderer::start(config)
@@ -147,7 +168,11 @@ async fn serve_multiprocess(socket_path: PathBuf, sandbox: bool) -> Result<(), S
 }
 
 #[cfg(not(unix))]
-async fn serve_multiprocess(_socket_path: PathBuf, _sandbox: bool) -> Result<(), String> {
+async fn serve_multiprocess(
+    _socket_path: PathBuf,
+    _sandbox: bool,
+    _allow_loopback: bool,
+) -> Result<(), String> {
     Err("--multiprocess is only supported on Unix platforms".to_owned())
 }
 

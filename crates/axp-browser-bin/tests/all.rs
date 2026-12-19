@@ -146,6 +146,7 @@ async fn spawn_multiprocess_daemon() -> TestResult<(DaemonGuard, PathBuf)> {
         .arg("--socket")
         .arg(&socket_path)
         .arg("--multiprocess")
+        .arg("--allow-loopback")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -529,7 +530,7 @@ async fn spawn_live_stack() -> TestResult<LiveStack> {
     let renderer_task = tokio::spawn(async move {
         let _ = renderer.serve_loop(renderer_tx, DEMO_BUILD_ID).await;
     });
-    let adapter = SocketPairAdapter::connect(host_tx, DEMO_BUILD_ID).await?;
+    let adapter = SocketPairAdapter::connect_loopback(host_tx, DEMO_BUILD_ID).await?;
     let app_state = build_browser_app_state(Arc::new(adapter))?;
     let (host_shutdown_tx, host_shutdown_rx) = oneshot::channel::<()>();
     let server_path = socket_path.clone();
@@ -650,6 +651,7 @@ async fn multiprocess_renderer_child_executes_js_handles_actions_and_exits_clean
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: false,
         open_timeout: Duration::from_secs(5),
+        allow_loopback: true,
     };
     let (adapter, mut child) = spawn_renderer_child(&config).await?;
     assert_ne!(child.pid(), std::process::id());
@@ -720,6 +722,7 @@ async fn supervised_renderer_recovers_from_crash_and_reconciles_receipt_ledger()
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: false,
         open_timeout: Duration::from_secs(5),
+        allow_loopback: true,
     };
     let supervisor = SupervisedRenderer::start(config).await?;
     let old_pid = supervisor.pid().await.ok_or("missing initial child pid")?;
@@ -833,6 +836,7 @@ async fn multiprocess_sideband_takeover_streams_memfd_and_preserves_live_state()
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: false,
         open_timeout: Duration::from_secs(5),
+        allow_loopback: true,
     };
     let supervisor = SupervisedRenderer::start(config).await?;
     assert_ne!(

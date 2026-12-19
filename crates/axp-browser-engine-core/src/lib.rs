@@ -8,6 +8,7 @@ mod js;
 mod layout;
 mod project;
 mod raster;
+mod subresource;
 
 pub use css::{
     BoxEdges, Color, ComputedStyle, Display, Length, Position, StyleMap, Visibility, compute_styles,

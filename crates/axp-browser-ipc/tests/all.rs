@@ -2,9 +2,9 @@
 
 use axp_browser_ipc::{
     FrameHeader, FramedTransport, Handshake, HostToRenderer, IpcError, MAX_FRAME_BYTES,
-    MAX_NODES_PER_PATCH, MAX_TREE_DEPTH, MessageTag, NO_PARENT_SLOT, RendererToHost, WireActionOp,
-    WireNodeEntry, WireObservation, WireProjectionPatch, WireRequest, WireResponse,
-    decode_checked_patch, encode_checked_patch,
+    MAX_NODES_PER_PATCH, MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_CREDITS, MAX_TREE_DEPTH,
+    MessageTag, NO_PARENT_SLOT, RendererToHost, WireActionOp, WireNodeEntry, WireObservation,
+    WireProjectionPatch, WireRequest, WireResponse, decode_checked_patch, encode_checked_patch,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
@@ -266,5 +266,76 @@ fn inheritable_socketpair_and_adopt_inherited_stream_validation() -> std::io::Re
     let mut buf = [0u8; 4];
     child.read_exact(&mut buf)?;
     assert_eq!(&buf, b"ping");
+    Ok(())
+}
+
+#[test]
+fn subresource_streaming_messages_round_trip_and_respect_frame_cap() -> Result<(), IpcError> {
+    assert_eq!(MAX_SUBRESOURCE_CHUNK_BYTES, 1024 * 1024);
+    assert_eq!(MAX_SUBRESOURCE_CREDITS, 4);
+
+    let fetch_req = WireResponse {
+        request_id: 100,
+        reply: RendererToHost::SubresourceFetchRequest {
+            stream_id: 7,
+            frame_id: 3,
+            control_generation: 2,
+            url: "https://example.test/app.js".to_owned(),
+            method: "GET".to_owned(),
+            headers: vec![("accept".to_owned(), "*/*".to_owned())],
+            max_body_bytes: MAX_SUBRESOURCE_CHUNK_BYTES as u32,
+        },
+    };
+    let encoded = fetch_req.encode_checked()?;
+    assert_eq!(WireResponse::decode_checked(&encoded)?, fetch_req);
+
+    let cancel_req = WireResponse {
+        request_id: 101,
+        reply: RendererToHost::SubresourceCancel { stream_id: 7 },
+    };
+    let encoded = cancel_req.encode_checked()?;
+    assert_eq!(WireResponse::decode_checked(&encoded)?, cancel_req);
+
+    let headers_cmd = WireRequest {
+        request_id: 102,
+        command: HostToRenderer::SubresourceHeaders {
+            stream_id: 7,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/javascript".to_owned())],
+            total_len: Some(MAX_SUBRESOURCE_CHUNK_BYTES as u64),
+        },
+    };
+    let encoded = headers_cmd.encode_checked()?;
+    assert_eq!(WireRequest::decode_checked(&encoded)?, headers_cmd);
+
+    let chunk_cmd = WireRequest {
+        request_id: 103,
+        command: HostToRenderer::SubresourceChunk {
+            stream_id: 7,
+            seq: 0,
+            bytes: vec![0xAB; MAX_SUBRESOURCE_CHUNK_BYTES],
+            eof: true,
+        },
+    };
+    let encoded = chunk_cmd.encode_checked()?;
+    assert!(encoded.len() <= MAX_FRAME_BYTES);
+    assert_eq!(WireRequest::decode_checked(&encoded)?, chunk_cmd);
+
+    let oversized_chunk = WireRequest {
+        request_id: 104,
+        command: HostToRenderer::SubresourceChunk {
+            stream_id: 7,
+            seq: 1,
+            bytes: vec![0u8; MAX_SUBRESOURCE_CHUNK_BYTES + 1],
+            eof: false,
+        },
+    };
+    assert!(matches!(
+        oversized_chunk.encode_checked(),
+        Err(IpcError::FrameTooLarge {
+            limit: MAX_SUBRESOURCE_CHUNK_BYTES,
+            ..
+        })
+    ));
     Ok(())
 }
