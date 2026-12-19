@@ -14,8 +14,8 @@ pub use css::{
     BoxEdges, Color, ComputedStyle, Display, Length, Position, StyleMap, Visibility, compute_styles,
 };
 pub use dom::{
-    HTML_CHUNK_BYTES, NO_NODE, NodeKind, NodeSlot, SlabDom, parse_html_chunked,
-    utf8_to_utf16_offset, utf16_to_utf8_offset,
+    HTML_CHUNK_BYTES, NO_NODE, NodeKind, NodeSlot, ShadowMode, ShadowRootMeta, SlabDom,
+    parse_html_chunked, utf8_to_utf16_offset, utf16_to_utf8_offset,
 };
 pub use engine::{CoreRenderer, ImeTraceEvent};
 pub use error::CoreEngineError;

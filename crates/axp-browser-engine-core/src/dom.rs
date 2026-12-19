@@ -15,6 +15,24 @@ pub const HTML_CHUNK_BYTES: usize = 64 * 1024;
 /// Sentinel indicating no parent node slot.
 pub const NO_NODE: u32 = u32::MAX;
 
+/// Encapsulation mode for an attached shadow root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowMode {
+    /// Shadow root is exposed via `element.shadowRoot` and semantic projection.
+    Open,
+    /// Shadow root is hidden from `element.shadowRoot` and semantic projection.
+    Closed,
+}
+
+/// Metadata describing an attached shadow root and its host element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowRootMeta {
+    /// Encapsulation mode (`open` or `closed`).
+    pub mode: ShadowMode,
+    /// Host element slot index owning this shadow root.
+    pub host_slot: u32,
+}
+
 /// Structural node classification inside `SlabDom`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeKind {
@@ -25,6 +43,8 @@ pub enum NodeKind {
         /// Element tag name.
         tag: String,
     },
+    /// Attached shadow root node with encapsulation mode.
+    ShadowRoot(ShadowMode),
     /// Merged character data text node.
     Text(String),
     /// HTML comment node.
@@ -50,6 +70,10 @@ pub struct NodeSlot {
     pub value: Option<String>,
     /// Whether the control is currently disabled.
     pub disabled: bool,
+    /// Attached shadow root slot index, if this element is a shadow host.
+    pub shadow_root: Option<u32>,
+    /// Host element slot index, if this node is a shadow root.
+    pub shadow_host: Option<u32>,
 }
 
 impl NodeSlot {
@@ -208,6 +232,8 @@ impl SlabDom {
             attrs,
             value,
             disabled,
+            shadow_root: None,
+            shadow_host: None,
         });
         self.live_count = self.live_count.saturating_add(1);
         slot_index
@@ -287,6 +313,9 @@ impl SlabDom {
             else {
                 continue;
             };
+            if let Some(sr) = slot.shadow_root {
+                stack.push(sr);
+            }
             stack.extend(slot.children);
             self.free_list.push(slot_index);
             self.live_count = self.live_count.saturating_sub(1);
@@ -342,6 +371,62 @@ impl SlabDom {
         None
     }
 
+    /// Attach a shadow root with `mode` to `host_slot`.
+    ///
+    /// Returns `None` for the document root, non-element slots, or hosts that already
+    /// have an attached shadow root.
+    pub fn attach_shadow(&mut self, host_slot: u32, mode: ShadowMode) -> Option<u32> {
+        if host_slot == self.document_slot {
+            return None;
+        }
+        let host = self.get(host_slot)?;
+        if !matches!(host.kind, NodeKind::Element { .. }) || host.shadow_root.is_some() {
+            return None;
+        }
+        let root_slot = self.alloc_slot(NodeKind::ShadowRoot(mode), Vec::new());
+        if let Some(root) = self.get_mut(root_slot) {
+            root.shadow_host = Some(host_slot);
+        }
+        if let Some(host_mut) = self.get_mut(host_slot) {
+            host_mut.shadow_root = Some(root_slot);
+        }
+        Some(root_slot)
+    }
+
+    /// Return the attached shadow root slot and mode for `host_slot`, if any.
+    #[must_use]
+    pub fn shadow_root(&self, host_slot: u32) -> Option<(u32, ShadowMode)> {
+        let host = self.get(host_slot)?;
+        let root_idx = host.shadow_root?;
+        let root = self.get(root_idx)?;
+        match root.kind {
+            NodeKind::ShadowRoot(mode) => Some((root_idx, mode)),
+            _ => None,
+        }
+    }
+
+    /// Return `true` if `slot` is a closed shadow root or lies inside one.
+    #[must_use]
+    pub fn is_inside_closed_shadow(&self, slot: u32) -> bool {
+        const MAX_PARENT_HOPS: usize = 512;
+        let mut current = slot;
+        let mut hops = 0usize;
+        while current != NO_NODE {
+            if hops >= MAX_PARENT_HOPS {
+                return true;
+            }
+            let Some(node) = self.get(current) else {
+                return false;
+            };
+            if matches!(node.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
+                return true;
+            }
+            current = node.parent;
+            hops = hops.saturating_add(1);
+        }
+        false
+    }
+
     /// Collect concatenated descendant text content for `slot_index`.
     #[must_use]
     pub fn text_content(&self, slot_index: u32) -> String {
@@ -358,7 +443,7 @@ impl SlabDom {
             visited = visited.saturating_add(1);
             match &slot.kind {
                 NodeKind::Text(text) => out.push_str(text),
-                NodeKind::Element { .. } | NodeKind::Document => {
+                NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
                     for &child in slot.children.iter().rev() {
                         stack.push(child);
                     }

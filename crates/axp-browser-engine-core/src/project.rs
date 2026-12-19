@@ -8,7 +8,7 @@ use axp_browser_ipc::{
 };
 
 use crate::css::{Display, StyleMap, Visibility};
-use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
+use crate::dom::{NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::layout::LayoutTree;
 
 /// Reference to a matching slot inside a `SlabDom`.
@@ -77,10 +77,14 @@ pub fn project_snapshot(
         let Some(slot) = dom.get(slot_idx) else {
             continue;
         };
+        if is_inert_subtree(slot) {
+            continue;
+        }
         if !should_emit_slot(slot) {
-            for &child in slot.children.iter().rev() {
-                stack.push((child, parent_slot, depth));
-            }
+            push_projected_children(dom, slot, parent_slot, depth, &mut stack);
+            continue;
+        }
+        if dom.is_inside_closed_shadow(slot_idx) {
             continue;
         }
         let effective_parent = if parent_slot == NO_PARENT_SLOT || included.contains(&parent_slot) {
@@ -93,9 +97,13 @@ pub fn project_snapshot(
         nodes.push(entry);
 
         if depth < MAX_TREE_DEPTH {
-            for &child in slot.children.iter().rev() {
-                stack.push((child, slot.slot_index, depth.saturating_add(1)));
-            }
+            push_projected_children(
+                dom,
+                slot,
+                slot.slot_index,
+                depth.saturating_add(1),
+                &mut stack,
+            );
         }
     }
 
@@ -150,10 +158,14 @@ pub fn project_snapshot_with_layout(
         let is_hidden = styles
             .get(&slot_idx)
             .is_some_and(|s| s.visibility == Visibility::Hidden);
+        if is_inert_subtree(slot) {
+            continue;
+        }
         if is_hidden || !should_emit_slot(slot) {
-            for &child in slot.children.iter().rev() {
-                stack.push((child, parent_slot, depth));
-            }
+            push_projected_children(dom, slot, parent_slot, depth, &mut stack);
+            continue;
+        }
+        if dom.is_inside_closed_shadow(slot_idx) {
             continue;
         }
         let effective_parent = if parent_slot == NO_PARENT_SLOT || included.contains(&parent_slot) {
@@ -169,9 +181,13 @@ pub fn project_snapshot_with_layout(
         nodes.push(entry);
 
         if depth < MAX_TREE_DEPTH {
-            for &child in slot.children.iter().rev() {
-                stack.push((child, slot.slot_index, depth.saturating_add(1)));
-            }
+            push_projected_children(
+                dom,
+                slot,
+                slot.slot_index,
+                depth.saturating_add(1),
+                &mut stack,
+            );
         }
     }
 
@@ -203,8 +219,27 @@ pub fn find_nodes(dom: &SlabDom, query: &FindQuery) -> FindPage {
     let mut matched_total = 0usize;
     let mut page: Vec<NodeSlotRef> = Vec::with_capacity(limit.min(64));
     let mut has_more = false;
+    let mut stack = vec![dom.document_slot()];
 
-    for slot in dom.iter_slots() {
+    while let Some(slot_idx) = stack.pop() {
+        let Some(slot) = dom.get(slot_idx) else {
+            continue;
+        };
+        if is_inert_subtree(slot) || dom.is_inside_closed_shadow(slot_idx) {
+            continue;
+        }
+        if let Some((sr_idx, ShadowMode::Open)) = dom.shadow_root(slot_idx) {
+            if shadow_root_has_slot(dom, sr_idx) {
+                for &child in slot.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+            stack.push(sr_idx);
+        } else {
+            for &child in slot.children.iter().rev() {
+                stack.push(child);
+            }
+        }
         if !should_emit_slot(slot) {
             continue;
         }
@@ -223,7 +258,7 @@ pub fn find_nodes(dom: &SlabDom, query: &FindQuery) -> FindPage {
         if let Some(ref want_text) = text_needle {
             let haystack = match &slot.kind {
                 NodeKind::Text(t) => t.to_ascii_lowercase(),
-                _ => dom.text_content(slot.slot_index).to_ascii_lowercase(),
+                _ => visible_text_content(dom, slot.slot_index).to_ascii_lowercase(),
             };
             if !haystack.contains(want_text) && !label.to_ascii_lowercase().contains(want_text) {
                 continue;
@@ -272,7 +307,7 @@ pub fn find_wire_refs(
         if out.len() >= cap {
             break;
         }
-        if !should_emit_slot(slot) {
+        if !should_emit_slot(slot) || dom.is_inside_closed_shadow(slot.slot_index) {
             continue;
         }
         let matches = matches_wire_query(dom, slot, &needle);
@@ -322,6 +357,11 @@ pub fn find_wire_refs_with_layout(
         let is_hidden = styles
             .get(&slot_idx)
             .is_some_and(|s| s.visibility == Visibility::Hidden);
+        if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed))
+            || dom.is_inside_closed_shadow(slot_idx)
+        {
+            continue;
+        }
         if !is_hidden && should_emit_slot(slot) && matches_wire_query(dom, slot, &needle) {
             out.push(WireNodeRef {
                 frame_id,
@@ -331,8 +371,17 @@ pub fn find_wire_refs_with_layout(
                 slot_generation: slot.generation,
             });
         }
-        for &child in slot.children.iter().rev() {
-            stack.push(child);
+        if let Some((sr_idx, ShadowMode::Open)) = dom.shadow_root(slot.slot_index) {
+            if shadow_root_has_slot(dom, sr_idx) {
+                for &child in slot.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+            stack.push(sr_idx);
+        } else {
+            for &child in slot.children.iter().rev() {
+                stack.push(child);
+            }
         }
     }
     out
@@ -374,10 +423,88 @@ fn matches_wire_query(dom: &SlabDom, slot: &NodeSlot, needle: &str) -> bool {
     }
 }
 
+fn push_projected_children(
+    dom: &SlabDom,
+    slot: &NodeSlot,
+    parent_slot: u32,
+    depth: usize,
+    stack: &mut Vec<(u32, u32, usize)>,
+) {
+    if let Some((sr_idx, mode)) = dom.shadow_root(slot.slot_index)
+        && mode == ShadowMode::Open
+    {
+        if shadow_root_has_slot(dom, sr_idx) {
+            for &child in slot.children.iter().rev() {
+                stack.push((child, parent_slot, depth));
+            }
+        }
+        stack.push((sr_idx, parent_slot, depth));
+        return;
+    }
+    for &child in slot.children.iter().rev() {
+        stack.push((child, parent_slot, depth));
+    }
+}
+
+fn shadow_root_has_slot(dom: &SlabDom, root_idx: u32) -> bool {
+    let mut stack = vec![root_idx];
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= 4_096 {
+            break;
+        }
+        let Some(node) = dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if node.tag().is_some_and(|t| t.eq_ignore_ascii_case("slot")) {
+            return true;
+        }
+        for &child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn is_inert_subtree(slot: &NodeSlot) -> bool {
+    matches!(&slot.kind, NodeKind::Element { tag } if matches!(tag.as_str(), "script" | "style" | "meta"))
+        || matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed))
+}
+
+fn visible_text_content(dom: &SlabDom, slot_index: u32) -> String {
+    let mut out = String::new();
+    let mut stack = vec![slot_index];
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= 65_536 {
+            break;
+        }
+        let Some(slot) = dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if is_inert_subtree(slot) {
+            continue;
+        }
+        match &slot.kind {
+            NodeKind::Text(text) => out.push_str(text),
+            NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
+                for &child in slot.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+            NodeKind::Comment(_) => {}
+        }
+    }
+    out
+}
+
 fn should_emit_slot(slot: &NodeSlot) -> bool {
     match &slot.kind {
         NodeKind::Document => true,
         NodeKind::Element { tag } => !matches!(tag.as_str(), "script" | "style" | "meta"),
+        NodeKind::ShadowRoot(_) => false,
         NodeKind::Text(text) => !text.trim().is_empty(),
         NodeKind::Comment(_) => false,
     }
@@ -386,6 +513,7 @@ fn should_emit_slot(slot: &NodeSlot) -> bool {
 fn semantic_role(slot: &NodeSlot) -> &'static str {
     match &slot.kind {
         NodeKind::Document => "document",
+        NodeKind::ShadowRoot(_) => "shadow-root",
         NodeKind::Text(_) => "text",
         NodeKind::Comment(_) => "comment",
         NodeKind::Element { tag } => match tag.as_str() {
@@ -406,6 +534,9 @@ fn semantic_role(slot: &NodeSlot) -> &'static str {
 fn build_label_for_map(dom: &SlabDom) -> HashMap<&str, String> {
     let mut map: HashMap<&str, String> = HashMap::new();
     for slot in dom.iter_slots() {
+        if dom.is_inside_closed_shadow(slot.slot_index) {
+            continue;
+        }
         if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("label"))
             && let Some(for_id) = slot.attr("for")
             && !for_id.is_empty()
@@ -433,6 +564,7 @@ fn accessible_label(dom: &SlabDom, slot: &NodeSlot, label_map: &HashMap<&str, St
     }
     match &slot.kind {
         NodeKind::Document => "document".to_owned(),
+        NodeKind::ShadowRoot(_) => String::new(),
         NodeKind::Text(text) => truncate_label(text.trim()),
         NodeKind::Comment(_) => String::new(),
         NodeKind::Element { tag } => {

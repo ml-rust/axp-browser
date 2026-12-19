@@ -725,3 +725,158 @@ fn wpt_accname_forms_history_rejects_cross_origin_and_protocol_relative() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 6. Shadow DOM
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wpt_shadow_dom_open_root_exposes_controls_and_shadow_root_getter() {
+    let html = r#"<!doctype html><html><body>
+        <div id="open-host"><span slot="label">Approve Public Spec</span></div>
+        <script>
+            const host = document.getElementById('open-host');
+            const sr = host.attachShadow({ mode: 'open' });
+            sr.innerHTML = '<button id="public-control" type="button"><slot name="label"></slot></button>';
+            const same = host.shadowRoot === sr;
+            const docLeak = document.querySelector('#public-control');
+            const scoped = sr.querySelector('#public-control');
+            console.log(
+                sr.mode,
+                host.shadowRoot !== null,
+                host.shadowRoot.host.id,
+                docLeak === null,
+                scoped !== null && scoped.id === 'public-control',
+                sr.children.length,
+                same
+            );
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok(), "unexpected script error: {outcome:?}");
+    assert_eq!(
+        outcome.unwrap_or_default().console_logs,
+        vec!["open true open-host true true 1 false".to_owned()]
+    );
+
+    let patch = project_snapshot(&dom, 1, 1, 1, 1, 1, 64);
+    assert!(check_patch_limits(&patch).is_ok());
+    assert!(patch.nodes.iter().any(|n| n.role == "button"));
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|n| n.label.contains("Approve Public Spec"))
+    );
+
+    let found = find_nodes(
+        &dom,
+        &FindQuery {
+            role: Some("button".to_owned()),
+            name: Some("public-control".to_owned()),
+            text: None,
+            limit: 8,
+            cursor: 0,
+        },
+    );
+    assert_eq!(found.matches.len(), 1);
+}
+
+#[test]
+fn wpt_shadow_dom_closed_root_hides_shadow_root_and_private_nodes_from_projection() {
+    let html = r#"<!doctype html><html><body>
+        <div id="closed-host"></div>
+        <script>
+            const host = document.getElementById('closed-host');
+            const sr = host.attachShadow({ mode: 'closed' });
+            sr.innerHTML = '<div id="private-secret" data-secret="SECRET-CLOSED-1234">Private Secret</div>';
+            console.log(
+                sr.mode,
+                host.shadowRoot === null,
+                document.getElementById('private-secret') === null,
+                document.querySelector('#private-secret') === null,
+                sr.querySelector('#private-secret') !== null
+            );
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok(), "unexpected script error: {outcome:?}");
+    assert_eq!(
+        outcome.unwrap_or_default().console_logs,
+        vec!["closed true true true true".to_owned()]
+    );
+
+    let patch = project_snapshot(&dom, 1, 1, 1, 1, 1, 64);
+    assert!(check_patch_limits(&patch).is_ok());
+    assert!(
+        !patch
+            .nodes
+            .iter()
+            .any(|n| n.label.contains("private-secret") || n.label.contains("Private Secret"))
+    );
+
+    let found = find_nodes(
+        &dom,
+        &FindQuery {
+            role: None,
+            name: Some("private-secret".to_owned()),
+            text: None,
+            limit: 8,
+            cursor: 0,
+        },
+    );
+    assert!(found.matches.is_empty());
+
+    let found_text = find_nodes(
+        &dom,
+        &FindQuery {
+            role: None,
+            name: None,
+            text: Some("Private Secret".to_owned()),
+            limit: 8,
+            cursor: 0,
+        },
+    );
+    assert!(found_text.matches.is_empty());
+}
+
+#[test]
+fn wpt_shadow_dom_rejects_duplicate_attach_and_invalid_mode() {
+    let duplicate = r#"<!doctype html><html><body><div id="h"></div><script>
+        const h = document.getElementById('h');
+        h.attachShadow({ mode: 'open' });
+        h.attachShadow({ mode: 'closed' });
+    </script></body></html>"#;
+    assert!(matches!(
+        execute_document_scripts(&mut parse_html_chunked(duplicate), JsLimits::default()),
+        Err(CoreEngineError::Script(_))
+    ));
+
+    let invalid_mode = r#"<!doctype html><html><body><div id="h"></div><script>
+        document.getElementById('h').attachShadow({ mode: 'secret' });
+    </script></body></html>"#;
+    assert!(matches!(
+        execute_document_scripts(&mut parse_html_chunked(invalid_mode), JsLimits::default()),
+        Err(CoreEngineError::Script(_))
+    ));
+
+    let append_closed = r#"<!doctype html><html><body><div id="h"></div><script>
+        const closedSr = document.getElementById('h').attachShadow({ mode: 'closed' });
+        document.body.appendChild(closedSr);
+    </script></body></html>"#;
+    assert!(matches!(
+        execute_document_scripts(&mut parse_html_chunked(append_closed), JsLimits::default()),
+        Err(CoreEngineError::Script(_))
+    ));
+
+    let insert_closed = r#"<!doctype html><html><body><div id="h"></div><script>
+        const closedSr = document.getElementById('h').attachShadow({ mode: 'closed' });
+        document.body.insertBefore(closedSr, null);
+    </script></body></html>"#;
+    assert!(matches!(
+        execute_document_scripts(&mut parse_html_chunked(insert_closed), JsLimits::default()),
+        Err(CoreEngineError::Script(_))
+    ));
+}

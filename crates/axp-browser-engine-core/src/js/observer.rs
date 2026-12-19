@@ -516,12 +516,11 @@ pub(crate) fn element_insert_before(
     };
 
     let outcome = with_bridge(context, |state| {
-        if state
-            .dom
-            .get_checked(new_child.slot, new_child.generation)
-            .is_none()
-        {
+        let Some(new_node) = state.dom.get_checked(new_child.slot, new_child.generation) else {
             return Err("insertBefore target child is stale or removed");
+        };
+        if matches!(new_node.kind, NodeKind::ShadowRoot(_)) {
+            return Err("HierarchyRequestError: cannot insert a ShadowRoot as a child");
         }
         if parent.slot == new_child.slot {
             return Err("HierarchyRequestError: cannot insert an element before itself");

@@ -4,6 +4,7 @@ mod dom_bridge;
 mod element;
 mod observer;
 mod runtime;
+mod shadow;
 mod web_apis;
 
 pub use runtime::{JsLimits, JsRunOutcome, execute_document_scripts};

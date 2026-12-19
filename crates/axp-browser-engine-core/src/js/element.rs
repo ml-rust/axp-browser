@@ -14,6 +14,7 @@ use crate::js::observer::{
     element_get_tag_name, element_insert_before, element_set_id, element_submit,
     record_attribute_mutation, record_child_list_mutation,
 };
+use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
 use crate::js::web_apis::{element_get_class_list, element_remove_attribute};
 
 const MAX_PARENT_HOPS: usize = 512;
@@ -65,6 +66,7 @@ struct ElementAccessors {
     tag_name_get: boa_engine::object::builtins::JsFunction,
     id_get: boa_engine::object::builtins::JsFunction,
     id_set: boa_engine::object::builtins::JsFunction,
+    shadow_root_get: boa_engine::object::builtins::JsFunction,
 }
 
 fn build_getter(
@@ -109,6 +111,7 @@ fn build_element_accessors(context: &mut Context) -> ElementAccessors {
         tag_name_get: build_getter(context, "tagName", element_get_tag_name),
         id_get,
         id_set,
+        shadow_root_get: build_getter(context, "shadowRoot", element_get_shadow_root),
     }
 }
 
@@ -167,6 +170,12 @@ fn attach_element_accessors(builder: &mut ObjectInitializer<'_>, accessors: Elem
             js_string!("id"),
             Some(accessors.id_get),
             Some(accessors.id_set),
+            attrs,
+        )
+        .accessor(
+            js_string!("shadowRoot"),
+            Some(accessors.shadow_root_get),
+            None,
             attrs,
         );
 }
@@ -255,6 +264,11 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
             NativeFunction::from_fn_ptr(element_submit),
             js_string!("submit"),
             0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_attach_shadow),
+            js_string!("attachShadow"),
+            1,
         );
     attach_element_accessors(&mut builder, accessors);
     builder.build()
@@ -502,7 +516,7 @@ fn element_remove(this: &JsValue, _args: &[JsValue], context: &mut Context) -> J
     Ok(JsValue::undefined())
 }
 
-fn element_append_child(
+pub(crate) fn element_append_child(
     this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
@@ -512,12 +526,11 @@ fn element_append_child(
     let child = read_handle_from_value(&child_val)
         .ok_or_else(|| JsNativeError::typ().with_message("appendChild requires a DOM element"))?;
     let outcome = with_bridge(context, |state| {
-        if state
-            .dom
-            .get_checked(child.slot, child.generation)
-            .is_none()
-        {
+        let Some(child_node) = state.dom.get_checked(child.slot, child.generation) else {
             return Err("appendChild target child is stale or removed");
+        };
+        if matches!(child_node.kind, NodeKind::ShadowRoot(_)) {
+            return Err("HierarchyRequestError: cannot append a ShadowRoot as a child");
         }
         if parent.slot == child.slot {
             return Err("HierarchyRequestError: cannot append an element to itself");

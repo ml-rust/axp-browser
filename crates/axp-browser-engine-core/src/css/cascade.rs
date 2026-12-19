@@ -72,7 +72,7 @@ fn walk_cascade(
     };
 
     let style = match &slot.kind {
-        NodeKind::Document => ComputedStyle::default(),
+        NodeKind::Document | NodeKind::ShadowRoot(_) => ComputedStyle::default(),
         NodeKind::Comment(_) => {
             return;
         }

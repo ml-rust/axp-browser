@@ -11,7 +11,7 @@ use boa_engine::{
 use boa_gc::GcRefCell;
 use url::Url;
 
-use crate::dom::{NodeKind, NodeSlot, SlabDom};
+use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::observer::{drain_mutation_observers, record_attribute_mutation};
@@ -132,6 +132,9 @@ pub(crate) fn find_first_matching(
             continue;
         };
         visited = visited.saturating_add(1);
+        if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
+            continue;
+        }
         if matches!(slot.kind, NodeKind::Element { .. }) && predicate(slot) {
             return Some(ElementHandle {
                 slot: slot.slot_index,
@@ -162,6 +165,9 @@ pub(crate) fn find_all_matching(
             continue;
         };
         visited = visited.saturating_add(1);
+        if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
+            continue;
+        }
         if matches!(slot.kind, NodeKind::Element { .. }) && predicate(slot) {
             results.push(ElementHandle {
                 slot: slot.slot_index,
