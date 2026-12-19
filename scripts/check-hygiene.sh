@@ -34,6 +34,7 @@ ALLOWED_WORKSPACE_DEPS: dict[str, set[str]] = {
         "axp-browser-projection",
         "axp-browser-present",
     },
+    "axp-browser-client": {"axp-browser-proto"},
     "axp-browser-bin": {
         "axp-browser-proto",
         "axp-browser-ipc",
@@ -122,6 +123,15 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "hyper",
         "hyper-util",
         "reqwest",
+    },
+    "axp-browser-client": {
+        "axp-browser-engine-core",
+        "axp-browser-host",
+        "axp-browser-ipc",
+        "axp-browser-net",
+        "axp-browser-present",
+        "axp-browser-projection",
+        "axp-browser-sandbox",
     },
 }
 

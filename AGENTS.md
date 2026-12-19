@@ -27,6 +27,7 @@ Enforced automatically by `scripts/check-hygiene.sh`. Never break these layer bo
 | `axp-browser-projection` | `axp-browser-proto` | Zero JS, paint, Skia, WebRender, net, IPC, sandbox, or host deps |
 | `axp-browser-present` | `axp-browser-proto`, `axp-browser-ipc` | Zero engine, host, or net deps |
 | `axp-browser-host` | `axp-browser-proto`, `axp-browser-ipc`, `axp-browser-sandbox`, `axp-browser-net`, `axp-browser-projection`, `axp-browser-present` | Never parse untrusted HTML, CSS, JS, or image bytes in the host process |
+| `axp-browser-client` | `axp-browser-proto` | Leaf SDK crate; zero engine, host, net, sandbox, IPC, projection, or present deps |
 | `axp-browser-bin` | Any library crate | Leaf binary only; no library crate may depend on it |
 
 ## Safety & Error Discipline

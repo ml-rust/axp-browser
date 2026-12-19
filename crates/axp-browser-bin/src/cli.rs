@@ -54,6 +54,9 @@ pub enum Command {
         /// Apply the strict Linux renderer sandbox before serving IPC.
         #[arg(long)]
         sandbox: bool,
+        /// Expected host parent PID verified after `PR_SET_PDEATHSIG(SIGKILL)`.
+        #[arg(long)]
+        parent_pid: Option<u32>,
     },
     /// Connect to a live presentation sideband, receive sealed frames, and optionally dump PPM.
     Viewer {
@@ -109,9 +112,11 @@ where
         Command::BenchCore { portal, fixture } => {
             crate::bench_core::run_bench_core(&portal, &fixture)
         }
-        Command::RendererChild { ipc_fd, sandbox } => {
-            crate::renderer_child::run_renderer_child(ipc_fd, sandbox)
-        }
+        Command::RendererChild {
+            ipc_fd,
+            sandbox,
+            parent_pid,
+        } => crate::renderer_child::run_renderer_child(ipc_fd, sandbox, parent_pid),
         Command::Serve {
             socket,
             multiprocess,
@@ -215,6 +220,38 @@ mod tests {
                 token: "tok-123".to_owned(),
                 dump_ppm: Some(PathBuf::from("/tmp/frame.ppm")),
                 max_frames: 5,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_renderer_child_with_optional_parent_pid() -> Result<(), clap::Error> {
+        let minimal = Cli::try_parse_from(["axp-browser", "renderer-child", "--ipc-fd", "3"])?;
+        assert_eq!(
+            minimal.command,
+            Command::RendererChild {
+                ipc_fd: 3,
+                sandbox: false,
+                parent_pid: None,
+            }
+        );
+
+        let full = Cli::try_parse_from([
+            "axp-browser",
+            "renderer-child",
+            "--ipc-fd",
+            "3",
+            "--sandbox",
+            "--parent-pid",
+            "4242",
+        ])?;
+        assert_eq!(
+            full.command,
+            Command::RendererChild {
+                ipc_fd: 3,
+                sandbox: true,
+                parent_pid: Some(4242),
             }
         );
         Ok(())

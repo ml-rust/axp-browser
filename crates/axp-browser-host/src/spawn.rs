@@ -94,6 +94,8 @@ pub async fn spawn_renderer_child(
     cmd.arg("renderer-child")
         .arg("--ipc-fd")
         .arg(child_fd.as_raw_fd().to_string())
+        .arg("--parent-pid")
+        .arg(std::process::id().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());

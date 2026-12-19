@@ -5,8 +5,8 @@ use std::process::ExitCode;
 /// Adopt the inherited IPC socket descriptor, optionally apply the Linux sandbox,
 /// and serve `CoreRenderer` commands until the host closes the transport.
 #[cfg(unix)]
-pub fn run_renderer_child(ipc_fd: i32, sandbox: bool) -> ExitCode {
-    match run_renderer_child_inner(ipc_fd, sandbox) {
+pub fn run_renderer_child(ipc_fd: i32, sandbox: bool, parent_pid: Option<u32>) -> ExitCode {
+    match run_renderer_child_inner(ipc_fd, sandbox, parent_pid) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("axp-browser renderer-child failed: {err}");
@@ -17,13 +17,17 @@ pub fn run_renderer_child(ipc_fd: i32, sandbox: bool) -> ExitCode {
 
 /// Reject `renderer-child` on non-Unix platforms.
 #[cfg(not(unix))]
-pub fn run_renderer_child(_ipc_fd: i32, _sandbox: bool) -> ExitCode {
+pub fn run_renderer_child(_ipc_fd: i32, _sandbox: bool, _parent_pid: Option<u32>) -> ExitCode {
     eprintln!("axp-browser renderer-child requires a Unix platform");
     ExitCode::from(1)
 }
 
 #[cfg(unix)]
-fn run_renderer_child_inner(ipc_fd: i32, sandbox: bool) -> Result<(), String> {
+fn run_renderer_child_inner(
+    ipc_fd: i32,
+    sandbox: bool,
+    parent_pid: Option<u32>,
+) -> Result<(), String> {
     use std::os::fd::AsRawFd as _;
 
     use axp_browser_engine_core::CoreRenderer;
@@ -39,7 +43,10 @@ fn run_renderer_child_inner(ipc_fd: i32, sandbox: bool) -> Result<(), String> {
 
     if sandbox {
         let profile = SandboxProfile::default();
-        let options = SandboxApplyOptions::strict();
+        let options = match parent_pid {
+            Some(ppid) => SandboxApplyOptions::strict().with_expected_parent_pid(ppid),
+            None => SandboxApplyOptions::strict(),
+        };
         let raw_fd = u32::try_from(stream.as_raw_fd())
             .map_err(|_| "adopted ipc fd is negative".to_owned())?;
         let max_kept_fd = raw_fd.max(2);
