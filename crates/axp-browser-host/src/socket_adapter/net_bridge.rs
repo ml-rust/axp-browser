@@ -14,6 +14,7 @@ use crate::error::HostError;
 pub(crate) const MAX_IPC_HTML_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
 const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_SUBRESOURCE_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_SUBRESOURCES: usize = 4;
 
 pub(crate) struct FetchedSubresource {
     pub(crate) kind: WireSubresourceKind,
@@ -92,11 +93,14 @@ pub(crate) async fn fetch_document_html(
     }
     let mut request = NetworkRequest::get(url);
     request.max_body_bytes = Some(MAX_IPC_HTML_BYTES);
+    let profile_id = client
+        .attached_cookie_profile()
+        .unwrap_or_else(|| "default".to_owned());
     let origin_str = parse_origin(url)
         .as_ref()
         .map_or_else(|| "default".to_owned(), format_origin);
-    request.cookie_context = Some(("default".to_owned(), origin_str.clone()));
-    let key = SingleFlightKey::new("default", origin_str, url);
+    request.cookie_context = Some((profile_id.clone(), origin_str.clone()));
+    let key = SingleFlightKey::new(profile_id, origin_str, url);
     let resp =
         client
             .send_deduped_get(key, request)
@@ -136,6 +140,9 @@ pub(crate) async fn execute_host_post(
         code: 4,
         message: format!("failed to serialize JSON payload: {err}"),
     })?;
+    let profile_id = client
+        .attached_cookie_profile()
+        .unwrap_or_else(|| "default".to_owned());
     let origin_str = initiator_origin
         .clone()
         .or_else(|| parse_origin(url).as_ref().map(format_origin))
@@ -146,7 +153,7 @@ pub(crate) async fn execute_host_post(
         headers: vec![("content-type".to_owned(), "application/json".to_owned())],
         body: Some(body),
         max_body_bytes: Some(MAX_POST_RESPONSE_BYTES),
-        cookie_context: Some(("default".to_owned(), origin_str)),
+        cookie_context: Some((profile_id, origin_str)),
         cors_request_origin: initiator_origin,
     };
     let resp = client
@@ -179,10 +186,11 @@ pub(crate) fn parse_origin(raw_url: &str) -> Option<OriginTuple> {
     };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
         return None;
     }
-    let (host_raw, port) = if let Some(after_open) = authority.strip_prefix('[') {
+    let (host_raw, port) = if let Some(after_open) = host_port.strip_prefix('[') {
         let close = after_open.find(']')?;
         let host = &after_open[..close];
         let tail = &after_open[close + 1..];
@@ -192,10 +200,10 @@ pub(crate) fn parse_origin(raw_url: &str) -> Option<OriginTuple> {
             tail.strip_prefix(':')?.parse::<u16>().ok()?
         };
         (host, port)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
         (h, p.parse::<u16>().ok()?)
     } else {
-        (authority, default_port)
+        (host_port, default_port)
     };
     if host_raw.is_empty() {
         return None;
@@ -244,6 +252,34 @@ pub(crate) fn check_same_origin_post(
     Ok(src)
 }
 
+async fn fetch_single_subresource(
+    client: NetworkClient,
+    hint: WireSubresourceHint,
+    resolved: String,
+    cookie_origin: String,
+    page_origin: Option<String>,
+) -> Option<FetchedSubresource> {
+    let profile_id = client
+        .attached_cookie_profile()
+        .unwrap_or_else(|| "default".to_owned());
+    let mut request = NetworkRequest::get(&resolved);
+    request.max_body_bytes = Some(MAX_SUBRESOURCE_BYTES);
+    request.cookie_context = Some((profile_id.clone(), cookie_origin.clone()));
+    request.cors_request_origin = page_origin;
+    let key = SingleFlightKey::new(profile_id, cookie_origin, &resolved);
+    let resp = client.send_deduped_get(key, request).await.ok()?;
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
+    let content_type = response_content_type(&resp.headers).map(str::to_owned);
+    Some(FetchedSubresource {
+        kind: hint.kind,
+        raw_url: hint.raw_url,
+        content_type,
+        body: resp.body.clone(),
+    })
+}
+
 pub(crate) async fn fetch_page_subresources(
     client: &NetworkClient,
     base_url: &str,
@@ -255,34 +291,46 @@ pub(crate) async fn fetch_page_subresources(
     }
     let page_origin = parse_origin(base_url).as_ref().map(format_origin);
     let cookie_origin = page_origin.clone().unwrap_or_else(|| "default".to_owned());
-    let mut fetched = Vec::new();
-    for hint in hints {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBRESOURCES));
+    let mut join_set = tokio::task::JoinSet::new();
+    let total = hints.len();
+
+    for (idx, hint) in hints.into_iter().enumerate() {
         let Some(resolved) = resolve_subresource_url(base_url, &hint.raw_url) else {
             continue;
         };
         if !should_fetch_url(&resolved, fetch_https) {
             continue;
         }
-        let mut request = NetworkRequest::get(&resolved);
-        request.max_body_bytes = Some(MAX_SUBRESOURCE_BYTES);
-        request.cookie_context = Some(("default".to_owned(), cookie_origin.clone()));
-        request.cors_request_origin = page_origin.clone();
-        let key = SingleFlightKey::new("default", cookie_origin.clone(), &resolved);
-        let Ok(resp) = client.send_deduped_get(key, request).await else {
-            continue;
-        };
-        if !(200..300).contains(&resp.status) {
-            continue;
-        }
-        let content_type = response_content_type(&resp.headers).map(str::to_owned);
-        fetched.push(FetchedSubresource {
-            kind: hint.kind,
-            raw_url: hint.raw_url,
-            content_type,
-            body: resp.body.clone(),
+        let permit_sem = Arc::clone(&semaphore);
+        let client_clone = client.clone();
+        let cookie_origin_clone = cookie_origin.clone();
+        let page_origin_clone = page_origin.clone();
+        join_set.spawn(async move {
+            let Ok(_permit) = permit_sem.acquire_owned().await else {
+                return (idx, None);
+            };
+            let fetched = fetch_single_subresource(
+                client_clone,
+                hint,
+                resolved,
+                cookie_origin_clone,
+                page_origin_clone,
+            )
+            .await;
+            (idx, fetched)
         });
     }
-    fetched
+
+    let mut ordered: Vec<Option<FetchedSubresource>> = (0..total).map(|_| None).collect();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((idx, Some(item))) = joined
+            && let Some(slot) = ordered.get_mut(idx)
+        {
+            *slot = Some(item);
+        }
+    }
+    ordered.into_iter().flatten().collect()
 }
 
 pub(crate) fn build_subresource_headers(
@@ -472,7 +520,18 @@ pub(crate) fn check_subresource_ack(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_subresource_url;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{
+        OriginTuple, build_loopback_network_client, fetch_page_subresources, parse_origin,
+        resolve_subresource_url,
+    };
 
     #[test]
     fn resolve_subresource_url_resolves_absolute_protocol_root_and_relative() {
@@ -504,5 +563,120 @@ mod tests {
         assert_eq!(resolve_subresource_url(base, "javascript:void(0)"), None);
         assert_eq!(resolve_subresource_url(base, "   "), None);
         assert_eq!(resolve_subresource_url("about:blank", "a.png"), None);
+    }
+
+    #[test]
+    fn parse_origin_strips_userinfo_and_normalizes() {
+        assert_eq!(
+            parse_origin("http://user:pass@Example.COM:80/secret"),
+            Some(OriginTuple {
+                scheme: "http".to_owned(),
+                host: "example.com".to_owned(),
+                port: 80,
+            })
+        );
+        assert_eq!(
+            parse_origin("https://alice@Example.COM:8443/app"),
+            Some(OriginTuple {
+                scheme: "https".to_owned(),
+                host: "example.com".to_owned(),
+                port: 8443,
+            })
+        );
+        assert_eq!(
+            parse_origin("http://user:pass@[::1]:80/a"),
+            Some(OriginTuple {
+                scheme: "http".to_owned(),
+                host: "::1".to_owned(),
+                port: 80,
+            })
+        );
+        assert_eq!(
+            parse_origin("http://a@b@Example.COM/path"),
+            Some(OriginTuple {
+                scheme: "http".to_owned(),
+                host: "example.com".to_owned(),
+                port: 80,
+            })
+        );
+        assert_eq!(parse_origin("http://user@"), None);
+    }
+
+    async fn serve_staggered_subresources(
+        listener: TcpListener,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    ) {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let active_c = Arc::clone(&active);
+            let max_c = Arc::clone(&max_active);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let idx: usize = path
+                    .strip_prefix("/s")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                max_c.fetch_max(cur, Ordering::SeqCst);
+                let delay_ms = 60u64.saturating_sub((idx as u64).saturating_mul(10));
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                active_c.fetch_sub(1, Ordering::SeqCst);
+                let body = format!("body-{idx}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_runs_in_parallel_and_preserves_order() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(serve_staggered_subresources(
+            listener,
+            Arc::clone(&active),
+            Arc::clone(&max_active),
+        ));
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let base_url = format!("http://{addr}/index.html");
+        let hints: Vec<WireSubresourceHint> = (0..6)
+            .map(|i| WireSubresourceHint {
+                kind: WireSubresourceKind::Image,
+                raw_url: format!("/s{i}"),
+            })
+            .collect();
+
+        let fetched = fetch_page_subresources(&client, &base_url, hints, false).await;
+        server.abort();
+
+        assert_eq!(fetched.len(), 6);
+        for (i, item) in fetched.iter().enumerate() {
+            assert_eq!(item.raw_url, format!("/s{i}"));
+            assert_eq!(item.body, format!("body-{i}").into_bytes());
+        }
+        let peak = max_active.load(Ordering::SeqCst);
+        assert!(peak >= 2, "expected parallel fetches, observed peak={peak}");
+        assert!(
+            peak <= 4,
+            "expected concurrency cap of 4, observed peak={peak}"
+        );
     }
 }

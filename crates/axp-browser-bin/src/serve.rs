@@ -1,6 +1,6 @@
 //! Native AXP v1.0 Unix-socket server command (`axp-browser serve`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +10,7 @@ use axp_browser_host::{
     SocketPairAdapter, build_browser_app_state, serve_browser_unix_with_shutdown,
 };
 use axp_browser_ipc::FramedTransport;
+use axp_browser_net::CookieJar;
 
 const SERVE_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
 const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -22,6 +23,8 @@ pub fn run_serve(
     multiprocess: bool,
     sandbox: bool,
     allow_loopback: bool,
+    data_dir: Option<PathBuf>,
+    profile: String,
 ) -> ExitCode {
     if sandbox && !multiprocess {
         eprintln!(
@@ -47,6 +50,8 @@ pub fn run_serve(
         multiprocess,
         sandbox,
         allow_loopback,
+        data_dir,
+        profile,
     )) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -73,30 +78,60 @@ pub fn resolve_socket_path(socket: Option<PathBuf>) -> PathBuf {
     PathBuf::from(format!("/tmp/axp-browser-{uid}")).join("axp.sock")
 }
 
+fn open_cookie_jar(
+    data_dir: Option<&Path>,
+    profile: &str,
+) -> Result<Option<Arc<std::sync::Mutex<CookieJar>>>, String> {
+    let Some(dir) = data_dir else {
+        return Ok(None);
+    };
+    let storage_path = dir.join("storage.redb");
+    let jar = CookieJar::open_persistent(&storage_path, profile).map_err(|err| {
+        format!(
+            "failed to open persistent cookie store at {}: {err}",
+            storage_path.display()
+        )
+    })?;
+    Ok(Some(Arc::new(std::sync::Mutex::new(jar))))
+}
+
 async fn serve_until_ctrl_c(
     socket_path: PathBuf,
     multiprocess: bool,
     sandbox: bool,
     allow_loopback: bool,
+    data_dir: Option<PathBuf>,
+    profile: String,
 ) -> Result<(), String> {
     if multiprocess {
-        serve_multiprocess(socket_path, sandbox, allow_loopback).await
+        serve_multiprocess(socket_path, sandbox, allow_loopback, data_dir, profile).await
     } else {
-        serve_in_process(socket_path, allow_loopback).await
+        serve_in_process(socket_path, allow_loopback, data_dir, profile).await
     }
 }
 
-async fn serve_in_process(socket_path: PathBuf, allow_loopback: bool) -> Result<(), String> {
+async fn serve_in_process(
+    socket_path: PathBuf,
+    allow_loopback: bool,
+    data_dir: Option<PathBuf>,
+    profile: String,
+) -> Result<(), String> {
+    let cookie_jar = open_cookie_jar(data_dir.as_deref(), &profile)?;
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
     let mut renderer_task = tokio::spawn(async move {
         let _ = renderer.serve_loop(renderer_tx, SERVE_BUILD_ID).await;
     });
 
-    let adapter_res = if allow_loopback {
-        SocketPairAdapter::connect_loopback(host_tx, SERVE_BUILD_ID).await
-    } else {
-        SocketPairAdapter::connect(host_tx, SERVE_BUILD_ID).await
+    let adapter_res = match cookie_jar {
+        Some(jar) => {
+            SocketPairAdapter::connect_with_cookie_jar(host_tx, SERVE_BUILD_ID, allow_loopback, jar)
+                .await
+        }
+        None if allow_loopback => {
+            SocketPairAdapter::connect_loopback(host_tx, SERVE_BUILD_ID).await
+        }
+        None => SocketPairAdapter::connect(host_tx, SERVE_BUILD_ID).await,
     };
     let adapter = match adapter_res {
         Ok(adapter) => adapter,
@@ -136,9 +171,12 @@ async fn serve_multiprocess(
     socket_path: PathBuf,
     sandbox: bool,
     allow_loopback: bool,
+    data_dir: Option<PathBuf>,
+    profile: String,
 ) -> Result<(), String> {
     use axp_browser_host::{ChildRendererConfig, MultiProcessEngine};
 
+    let cookie_jar = open_cookie_jar(data_dir.as_deref(), &profile)?;
     let binary = std::env::current_exe()
         .map_err(|err| format!("failed to resolve current executable: {err}"))?;
     let config = ChildRendererConfig {
@@ -147,7 +185,10 @@ async fn serve_multiprocess(
         open_timeout: MULTIPROCESS_OPEN_TIMEOUT,
         allow_loopback,
     };
-    let engine = Arc::new(MultiProcessEngine::new(config));
+    let engine = match cookie_jar {
+        Some(jar) => Arc::new(MultiProcessEngine::with_cookie_jar(config, profile, jar)),
+        None => Arc::new(MultiProcessEngine::with_profile_id(config, profile)),
+    };
     let app_state = build_browser_app_state(Arc::clone(&engine)).map_err(|err| err.to_string())?;
 
     let shutdown = async {
@@ -167,6 +208,8 @@ async fn serve_multiprocess(
     _socket_path: PathBuf,
     _sandbox: bool,
     _allow_loopback: bool,
+    _data_dir: Option<PathBuf>,
+    _profile: String,
 ) -> Result<(), String> {
     Err("--multiprocess is only supported on Unix platforms".to_owned())
 }

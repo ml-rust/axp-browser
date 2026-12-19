@@ -1,7 +1,18 @@
 //! Cookie types, `Set-Cookie` header parsing, and IMF-fixdate timestamp parsing.
 
+use url::{Host, Url};
+
 /// Maximum permitted combined byte length for a cookie name and value.
 pub const MAX_COOKIE_BYTES: usize = 4_096;
+
+pub(super) const PUBLIC_SUFFIXES: &str = concat!(
+    "com org net io gov edu mil int dev app ai co uk au jp nz br cn de fr nl my sg xyz info me ",
+    "co.uk org.uk ac.uk gov.uk net.uk com.au net.au org.au edu.au gov.au ",
+    "co.jp or.jp ne.jp ac.jp go.jp co.nz net.nz org.nz com.br net.br org.br ",
+    "com.cn net.cn org.cn com.my net.my org.my gov.my edu.my ",
+    "com.sg net.sg org.sg gov.sg edu.sg co.in co.za co.kr com.hk com.tw ",
+    "github.io pages.dev vercel.app amazonaws.com",
+);
 
 /// `SameSite` cross-site request attachment policy for a [`Cookie`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,4 +218,57 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+/// Derive the schemeful site (`<scheme>://<eTLD+1>`) for `SameSite` comparison.
+pub(super) fn schemeful_site(raw: &str) -> String {
+    let Ok(url) = Url::parse(raw) else {
+        return raw.to_ascii_lowercase();
+    };
+    let Some(host_str) = url.host_str() else {
+        return raw.to_ascii_lowercase();
+    };
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = host_str.trim_end_matches('.').to_ascii_lowercase();
+    let is_ip = matches!(url.host(), Some(Host::Ipv4(_) | Host::Ipv6(_)));
+    if is_ip || host == "localhost" || !host.contains('.') {
+        return format!("{scheme}://{host}");
+    }
+    let registrable = registrable_domain(&host);
+    format!("{scheme}://{registrable}")
+}
+
+fn registrable_domain(host: &str) -> &str {
+    let longest_suffix = PUBLIC_SUFFIXES
+        .split_ascii_whitespace()
+        .filter(|suffix| {
+            *suffix == host
+                || host
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+        .max_by_key(|suffix| suffix.len());
+
+    if let Some(suffix) = longest_suffix {
+        if host == suffix {
+            return host;
+        }
+        let Some(before_dot) = host
+            .strip_suffix(suffix)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+        else {
+            return host;
+        };
+        return match before_dot.rfind('.') {
+            Some(dot_idx) => host.get(dot_idx + 1..).unwrap_or(host),
+            None => host,
+        };
+    }
+
+    let mut dots = host.rmatch_indices('.');
+    let _last_dot = dots.next();
+    match dots.next() {
+        Some((second_last_dot, _)) => host.get(second_last_dot + 1..).unwrap_or(host),
+        None => host,
+    }
 }

@@ -1791,6 +1791,123 @@ async fn verify_stale_rejection_and_human_edit(
 }
 
 #[cfg(unix)]
+async fn spawn_cookie_echo_server() -> TestResult<(String, oneshot::Sender<()>, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let set_body = "<!doctype html><html><body><p>cookie-set</p></body></html>";
+        let set_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: session=axp-w8-persist; Path=/; Max-Age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{set_body}",
+            set_body.len()
+        );
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 1024];
+                    while buf.len() < 4096 {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&buf);
+                    let req_line = req_text.lines().next().unwrap_or("");
+                    if req_line.starts_with("GET /set ") {
+                        let _ = stream.write_all(set_resp.as_bytes()).await;
+                    } else {
+                        let cookie_val = req_text
+                            .lines()
+                            .skip(1)
+                            .find_map(|line| {
+                                let (name, val) = line.split_once(':')?;
+                                name.trim()
+                                    .eq_ignore_ascii_case("cookie")
+                                    .then(|| val.trim().to_owned())
+                            })
+                            .unwrap_or_default();
+                        let echo_body = format!(
+                            "<!doctype html><html><body><p id=\"cookie\">{cookie_val}</p></body></html>"
+                        );
+                        let echo_resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{echo_body}",
+                            echo_body.len()
+                        );
+                        let _ = stream.write_all(echo_resp.as_bytes()).await;
+                    }
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((format!("http://{addr}"), shutdown_tx, task))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_cookie_persists_across_engine_restart_e2e() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    use axp_browser_host::{ChildRendererConfig, EngineAdapter, MultiProcessEngine};
+    use axp_browser_ipc::WireObservation;
+
+    let (base_url, shutdown_tx, server_task) = spawn_cookie_echo_server().await?;
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "axp-mp-cookie-persist-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let storage_path = dir.join("storage.redb");
+
+    let config = ChildRendererConfig {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: false,
+        open_timeout: Duration::from_secs(10),
+        allow_loopback: true,
+    };
+
+    {
+        let engine =
+            MultiProcessEngine::open_persistent(config.clone(), "persist-profile", &storage_path)?;
+        let _nav = engine.open_url(1, &format!("{base_url}/set")).await?;
+        engine.close(1).await?;
+        drop(engine);
+    }
+
+    let engine = MultiProcessEngine::open_persistent(config, "persist-profile", &storage_path)?;
+    let nav = engine.open_url(1, &format!("{base_url}/echo")).await?;
+    let WireObservation::Patch(patch) = engine.observe(nav.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation from /echo".into());
+    };
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("session=axp-w8-persist")),
+        "expected persisted cookie in /echo observation: {:?}",
+        patch.nodes
+    );
+
+    let _ = engine.close(1).await;
+    drop(engine);
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn spawn_html_server(
     html: &'static str,
     path: &str,

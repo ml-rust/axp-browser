@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axp_browser_ipc::{
     FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError,
-    MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost, WireNodeRef, WireObservation, WireRequest,
-    WireResponse,
+    MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_HINTS, RendererToHost, WireNodeRef,
+    WireObservation, WireRequest, WireResponse,
 };
 use axp_browser_net::{CookieJar, NetworkClient};
 use tokio::sync::{Mutex, oneshot};
@@ -74,6 +74,7 @@ struct AdapterState {
 pub struct SocketPairAdapter {
     next_request_id: AtomicU64,
     next_stream_id: AtomicU64,
+    subresource_errors: AtomicU64,
     writer: Arc<Mutex<FramedWriter>>,
     pending: Arc<Mutex<PendingState>>,
     state: Arc<Mutex<AdapterState>>,
@@ -143,6 +144,7 @@ impl SocketPairAdapter {
         Self {
             next_request_id: AtomicU64::new(1),
             next_stream_id: AtomicU64::new(1),
+            subresource_errors: AtomicU64::new(0),
             writer: Arc::new(Mutex::new(writer)),
             pending,
             state: Arc::new(Mutex::new(AdapterState::default())),
@@ -258,6 +260,12 @@ impl SocketPairAdapter {
     /// Return the number of live entries stored in the host `NodeValidityTable` for `frame_id`.
     pub async fn validity_len(&self, frame_id: u64) -> usize {
         self.state.lock().await.validity.frame_len(frame_id)
+    }
+
+    /// Return the number of subresource push attempts that failed over IPC.
+    #[must_use]
+    pub fn subresource_error_count(&self) -> u64 {
+        self.subresource_errors.load(Ordering::Relaxed)
     }
 
     /// Push a host-fetched subresource response over the live IPC transport in bounded chunks.
@@ -415,20 +423,25 @@ impl SocketPairAdapter {
     }
 
     async fn finish_navigation(&self, reply: RendererToHost) -> Result<NavigatedState, HostError> {
-        let (nav, subresources) = expect_navigated(reply)?;
+        let (nav, mut subresources) = expect_navigated(reply)?;
         self.record_frame_nav(&nav).await;
         if subresources.is_empty() {
             return Ok(nav);
         }
+        subresources.truncate(MAX_SUBRESOURCE_HINTS);
         if let Ok(client) = &self.net_client {
             let fetched =
                 fetch_page_subresources(client, &nav.url, subresources, self.fetch_https).await;
             for item in fetched {
                 let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
                 let headers = build_subresource_headers(&item, nav.frame_id);
-                let _ = self
+                if self
                     .push_subresource_with_headers(stream_id, headers, &item.body)
-                    .await;
+                    .await
+                    .is_err()
+                {
+                    self.subresource_errors.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         Ok(nav)
@@ -774,5 +787,133 @@ fn map_ipc(err: IpcError) -> HostError {
     match err {
         IpcError::TransportClosed => HostError::TransportClosed,
         other => HostError::Ipc(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axp_browser_ipc::{
+        FramedTransport, HostToRenderer, MAX_SUBRESOURCE_HINTS, RendererToHost, WireResponse,
+        WireSubresourceHint, WireSubresourceKind,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::SocketPairAdapter;
+    use crate::adapter::EngineAdapter;
+
+    async fn spawn_ok_http_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    async fn run_fake_child(
+        mut child: FramedTransport,
+        url: String,
+        hint_count: usize,
+        accept_subresources: bool,
+    ) -> usize {
+        let mut header_count = 0usize;
+        while let Ok(req) = child.recv_request().await {
+            let reply = match req.command {
+                HostToRenderer::OpenUrl { tab_id, .. } => {
+                    let subresources = (0..hint_count)
+                        .map(|i| WireSubresourceHint {
+                            kind: WireSubresourceKind::Image,
+                            raw_url: format!("/r{i}"),
+                        })
+                        .collect();
+                    RendererToHost::Navigated {
+                        tab_id,
+                        frame_id: 1,
+                        origin_id: 1,
+                        document_epoch: 1,
+                        url: url.clone(),
+                        subresources,
+                    }
+                }
+                HostToRenderer::SubresourceHeaders { .. } => {
+                    header_count += 1;
+                    RendererToHost::ActionOutcome {
+                        applied: accept_subresources,
+                        mutation_seq: 1,
+                        detail: (!accept_subresources).then(|| "rejected".to_owned()),
+                    }
+                }
+                HostToRenderer::SubresourceChunk { .. } => RendererToHost::ActionOutcome {
+                    applied: accept_subresources,
+                    mutation_seq: 1,
+                    detail: None,
+                },
+                _ => RendererToHost::Error {
+                    code: 4,
+                    message: "unexpected command".to_owned(),
+                },
+            };
+            let resp = WireResponse {
+                request_id: req.request_id,
+                reply,
+            };
+            if child.send_response(&resp).await.is_err() {
+                break;
+            }
+        }
+        header_count
+    }
+
+    #[tokio::test]
+    async fn finish_navigation_clamps_subresource_hints_to_max() {
+        let (addr, server) = spawn_ok_http_server().await;
+        let url = format!("http://{addr}/");
+        let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::for_loopback(host_transport);
+        let child_task = tokio::spawn(run_fake_child(
+            child_transport,
+            url.clone(),
+            MAX_SUBRESOURCE_HINTS + 10,
+            true,
+        ));
+
+        let nav = adapter.open_url(1, &url).await.expect("open_url succeeds");
+        assert_eq!(nav.frame_id, 1);
+        assert_eq!(adapter.subresource_error_count(), 0);
+
+        drop(adapter);
+        let pushed_streams = child_task.await.expect("child task joins");
+        server.abort();
+        assert_eq!(pushed_streams, MAX_SUBRESOURCE_HINTS);
+    }
+
+    #[tokio::test]
+    async fn finish_navigation_counts_subresource_push_errors() {
+        let (addr, server) = spawn_ok_http_server().await;
+        let url = format!("http://{addr}/");
+        let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::for_loopback(host_transport);
+        let child_task = tokio::spawn(run_fake_child(child_transport, url.clone(), 2, false));
+
+        let _ = adapter.open_url(1, &url).await.expect("open_url succeeds");
+        assert_eq!(adapter.subresource_error_count(), 2);
+
+        drop(adapter);
+        let pushed_streams = child_task.await.expect("child task joins");
+        server.abort();
+        assert_eq!(pushed_streams, 2);
     }
 }

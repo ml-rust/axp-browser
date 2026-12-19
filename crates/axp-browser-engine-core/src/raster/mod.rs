@@ -5,5 +5,6 @@ mod glyphs;
 
 pub(crate) use backend::render_boxes_rgba;
 pub use backend::{
-    MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, PaintContext, RasterFrame, render_rgba_with_resources,
+    MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, PaintContext, RasterFrame, render_rgba_with_font_resolver,
+    render_rgba_with_resources,
 };

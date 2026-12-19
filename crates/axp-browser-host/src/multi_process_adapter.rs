@@ -71,12 +71,42 @@ impl MultiProcessEngine {
     /// Construct a new [`MultiProcessEngine`] using `config` and an explicit `profile_id`.
     #[must_use]
     pub fn with_profile_id(config: ChildRendererConfig, profile_id: impl Into<String>) -> Self {
+        Self::with_cookie_jar(
+            config,
+            profile_id,
+            Arc::new(std::sync::Mutex::new(CookieJar::new())),
+        )
+    }
+
+    /// Construct a new [`MultiProcessEngine`] sharing a caller-supplied [`CookieJar`].
+    #[must_use]
+    pub fn with_cookie_jar(
+        config: ChildRendererConfig,
+        profile_id: impl Into<String>,
+        cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
+    ) -> Self {
         Self {
             config,
             profile_id: profile_id.into(),
-            cookie_jar: Arc::new(std::sync::Mutex::new(CookieJar::new())),
+            cookie_jar,
             state: Mutex::new(MultiProcessState::new()),
         }
+    }
+
+    /// Construct a new [`MultiProcessEngine`] backed by a persistent `storage.redb` [`CookieJar`].
+    pub fn open_persistent(
+        config: ChildRendererConfig,
+        profile_id: impl Into<String>,
+        storage_path: &std::path::Path,
+    ) -> Result<Self, HostError> {
+        let profile_id = profile_id.into();
+        let jar = CookieJar::open_persistent(storage_path, &profile_id)
+            .map_err(|err| HostError::Server(err.to_string()))?;
+        Ok(Self::with_cookie_jar(
+            config,
+            profile_id,
+            Arc::new(std::sync::Mutex::new(jar)),
+        ))
     }
 
     /// Return the OS process ID currently hosting `frame_id`, if mapped and alive.

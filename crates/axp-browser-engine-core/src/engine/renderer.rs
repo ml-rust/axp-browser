@@ -11,7 +11,7 @@ use crate::images::DecodedImageCache;
 use crate::js::{JsLimits, JsRunOutcome, eval_script_on_dom_with_partial};
 use crate::layout::{LayoutTree, compute_layout};
 use crate::project::{find_wire_refs_with_layout, project_snapshot_with_layout};
-use crate::raster::{PaintContext, render_rgba_with_resources};
+use crate::raster::{PaintContext, render_rgba_with_font_resolver};
 use crate::subresource::{CompletedSubresource, SubresourceBuffer};
 
 use super::frame_state::{
@@ -355,20 +355,23 @@ impl CoreRenderer {
             .frames
             .get(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let font_style = primary_document_font_style(&frame.dom);
+        let doc_font_style = primary_document_font_style(&frame.dom);
         let paint_ctx = PaintContext {
             font_bytes: self.active_font_for_style(
-                font_style.family.as_deref(),
-                font_style.weight,
-                font_style.italic,
+                doc_font_style.family.as_deref(),
+                doc_font_style.weight,
+                doc_font_style.italic,
             ),
             images: Some(&self.image_cache),
         };
-        let raster = render_rgba_with_resources(
+        let raster = render_rgba_with_font_resolver(
             &frame.dom,
             &frame.layout,
             &frame.styles,
             &paint_ctx,
+            |fam, weight, italic| {
+                self.active_font_for_style(fam.or(doc_font_style.family.as_deref()), weight, italic)
+            },
             max_width,
             max_height,
         )?;
@@ -1068,6 +1071,104 @@ mod tests {
             assert!(
                 dark_pixels > 0,
                 "expected glyph pixels when capture resolves bold italic font from slot 1"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_two_weight_slab(regular: &[u8], bold: &[u8]) -> axp_browser_ipc::SharedFontSlab {
+        use axp_browser_ipc::{SharedFontSlab, SharedFontSlabBuilder};
+
+        let mut builder = SharedFontSlabBuilder::new();
+        builder
+            .add_font("DejaVu Sans", 400, false, regular)
+            .expect("add regular slot 0");
+        builder
+            .add_font("DejaVu Sans", 700, false, bold)
+            .expect("add bold slot 1");
+        SharedFontSlab::from_fd(builder.seal_to_memfd().expect("seal slab")).expect("map slab")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_resolves_per_element_font_slots_from_shared_font_slab() {
+        let regular_font = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").ok();
+        let bold_font = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf").ok();
+        let html = r#"<!doctype html><html><head><style>
+            #regular { position: absolute; left: 20px; top: 20px; width: 300px; height: 80px; font-size: 36px; color: rgb(0, 0, 0); }
+            #bold { position: absolute; left: 20px; top: 400px; width: 300px; height: 80px; font-size: 36px; color: rgb(0, 0, 0); }
+        </style></head><body style="font-family: 'DejaVu Sans', sans-serif;">
+            <div id="regular">HELLO</div>
+            <div id="bold" style="font-weight: bold">HELLO</div>
+        </body></html>"#;
+
+        let bold_bytes = bold_font
+            .as_deref()
+            .or(regular_font.as_deref())
+            .unwrap_or(b"BOLD-PLACEHOLDER-TTF");
+        let mut renderer = CoreRenderer::new();
+        renderer.set_font_slab(build_two_weight_slab(b"NOT-A-VALID-TTF", bold_bytes));
+        assert_ne!(
+            renderer.active_font_for_style(Some("DejaVu Sans"), 400, false),
+            renderer.active_font_for_style(Some("DejaVu Sans"), 700, false)
+        );
+
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/per-elem-font", Some(html))
+            .expect("open per-elem doc")
+        else {
+            panic!("expected Navigated");
+        };
+        let RendererToHost::CaptureFrame {
+            width,
+            height,
+            rgba,
+        } = renderer
+            .capture(frame_id, 640, 360)
+            .expect("capture per-elem doc")
+        else {
+            panic!("expected CaptureFrame");
+        };
+        assert_eq!((width, height), (640, 360));
+
+        let count_dark = |slice: &[u8]| -> usize {
+            slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] < 200 && px[1] < 200 && px[2] < 200)
+                .count()
+        };
+        let split_byte = (180 * 640 * 4) as usize;
+        if bold_font.is_some() || regular_font.is_some() {
+            assert_eq!(
+                count_dark(&rgba[..split_byte]),
+                0,
+                "expected regular element to hit invalid slot 0"
+            );
+            assert!(
+                count_dark(&rgba[split_byte..]) > 0,
+                "expected bold element to resolve valid bold slot 1"
+            );
+        }
+
+        if let (Some(reg_ttf), Some(bold_ttf)) = (regular_font.as_deref(), bold_font.as_deref()) {
+            renderer.set_font_slab(build_two_weight_slab(reg_ttf, bold_ttf));
+            let RendererToHost::CaptureFrame {
+                rgba: both_rgba, ..
+            } = renderer
+                .capture(frame_id, 640, 360)
+                .expect("capture dual font doc")
+            else {
+                panic!("expected CaptureFrame");
+            };
+            let top_dark = count_dark(&both_rgba[..split_byte]);
+            let bottom_dark = count_dark(&both_rgba[split_byte..]);
+            assert!(top_dark > 0, "expected regular element glyph pixels");
+            assert!(bottom_dark > 0, "expected bold element glyph pixels");
+            assert_ne!(
+                top_dark, bottom_dark,
+                "expected distinct glyph coverage from regular vs bold font slots"
             );
         }
     }

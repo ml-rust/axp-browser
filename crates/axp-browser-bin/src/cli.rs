@@ -36,6 +36,12 @@ pub enum Command {
         /// Allow host fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Optional directory for persistent `storage.redb` cookie storage (defaults to in-memory).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Profile identifier for storage and site isolation.
+        #[arg(long, default_value = "default")]
+        profile: String,
     },
     /// Run the core renderer benchmark runner against a loopback portal fixture.
     BenchCore {
@@ -122,7 +128,16 @@ where
             multiprocess,
             sandbox,
             allow_loopback,
-        } => crate::serve::run_serve(socket, multiprocess, sandbox, allow_loopback),
+            data_dir,
+            profile,
+        } => crate::serve::run_serve(
+            socket,
+            multiprocess,
+            sandbox,
+            allow_loopback,
+            data_dir,
+            profile,
+        ),
         Command::Viewer {
             sideband,
             token,
@@ -149,6 +164,8 @@ mod tests {
                 multiprocess: false,
                 sandbox: false,
                 allow_loopback: false,
+                data_dir: None,
+                profile: "default".to_owned(),
             }
         );
         let serve_mp = Cli::try_parse_from([
@@ -159,6 +176,10 @@ mod tests {
             "--multiprocess",
             "--sandbox",
             "--allow-loopback",
+            "--data-dir",
+            "/tmp/axp-data",
+            "--profile",
+            "work",
         ])?;
         assert_eq!(
             serve_mp.command,
@@ -167,6 +188,8 @@ mod tests {
                 multiprocess: true,
                 sandbox: true,
                 allow_loopback: true,
+                data_dir: Some(PathBuf::from("/tmp/axp-data")),
+                profile: "work".to_owned(),
             }
         );
         let bench = Cli::try_parse_from([

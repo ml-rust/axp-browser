@@ -9,7 +9,7 @@ use vello_cpu::{
 };
 
 use crate::css::{Color, StyleMap};
-use crate::dom::{NodeKind, SlabDom};
+use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::images::{DecodedImage, DecodedImageCache};
 use crate::layout::{LayoutBox, LayoutTree, Viewport};
@@ -50,6 +50,42 @@ pub struct RasterFrame {
     pub rgba: Vec<u8>,
 }
 
+/// Render `layout` over `dom` using `vello_cpu`, resolving per-element fonts via `resolve_font`.
+///
+/// Enforces [`MAX_CAPTURE_DIM`] and [`MAX_CAPTURE_BYTES`] before allocating any render buffer.
+/// Sensitive controls (`type="password"`, `autocomplete="cc-*"`, `[data-axp-sensitive]`,
+/// `-webkit-text-security`) are always overpainted with opaque `[0x18, 0x18, 0x18, 0xFF]`.
+pub fn render_rgba_with_font_resolver<'f, F>(
+    dom: &SlabDom,
+    layout: &LayoutTree,
+    _styles: &StyleMap,
+    paint_ctx: &PaintContext<'_>,
+    resolve_font: F,
+    max_width: u32,
+    max_height: u32,
+) -> Result<RasterFrame, CoreEngineError>
+where
+    F: Fn(Option<&str>, u16, bool) -> Option<&'f [u8]>,
+{
+    let (width, height) = checked_target_dims(max_width, max_height)?;
+    let font = match paint_ctx.font_bytes {
+        Some(bytes) => FontRef::new(bytes).ok(),
+        None => None,
+    };
+    let resources = SceneResources {
+        dom: Some(dom),
+        font: font.as_ref(),
+        resolve_font: Some(&resolve_font),
+        images: paint_ctx.images,
+    };
+    let rgba = render_scene(layout.boxes(), layout.viewport(), &resources, width, height)?;
+    Ok(RasterFrame {
+        width,
+        height,
+        rgba,
+    })
+}
+
 /// Render `layout` over `dom` using `vello_cpu` and optional font/image resources.
 ///
 /// Enforces [`MAX_CAPTURE_DIM`] and [`MAX_CAPTURE_BYTES`] before allocating any render buffer.
@@ -58,30 +94,20 @@ pub struct RasterFrame {
 pub fn render_rgba_with_resources(
     dom: &SlabDom,
     layout: &LayoutTree,
-    _styles: &StyleMap,
+    styles: &StyleMap,
     paint_ctx: &PaintContext<'_>,
     max_width: u32,
     max_height: u32,
 ) -> Result<RasterFrame, CoreEngineError> {
-    let (width, height) = checked_target_dims(max_width, max_height)?;
-    let font = match paint_ctx.font_bytes {
-        Some(bytes) => FontRef::new(bytes).ok(),
-        None => None,
-    };
-    let rgba = render_scene(
-        layout.boxes(),
-        layout.viewport(),
-        Some(dom),
-        font.as_ref(),
-        paint_ctx.images,
-        width,
-        height,
-    )?;
-    Ok(RasterFrame {
-        width,
-        height,
-        rgba,
-    })
+    render_rgba_with_font_resolver(
+        dom,
+        layout,
+        styles,
+        paint_ctx,
+        |_, _, _| paint_ctx.font_bytes,
+        max_width,
+        max_height,
+    )
 }
 
 /// Render `boxes` within `viewport` into a bounded RGBA8 buffer.
@@ -99,10 +125,25 @@ pub(crate) fn render_boxes_rgba(
     if checked_byte_len(width, height).is_err() {
         return (0, 0, Vec::new());
     }
-    match render_scene(boxes, viewport, None, None, None, width, height) {
+    let empty = SceneResources {
+        dom: None,
+        font: None,
+        resolve_font: None,
+        images: None,
+    };
+    match render_scene(boxes, viewport, &empty, width, height) {
         Ok(rgba) => (width, height, rgba),
         Err(_) => (0, 0, Vec::new()),
     }
+}
+
+type FontResolver<'a, 'f> = &'a dyn Fn(Option<&str>, u16, bool) -> Option<&'f [u8]>;
+
+struct SceneResources<'a, 'b, 'f> {
+    dom: Option<&'a SlabDom>,
+    font: Option<&'a FontRef<'b>>,
+    resolve_font: Option<FontResolver<'a, 'f>>,
+    images: Option<&'a DecodedImageCache>,
 }
 
 fn checked_target_dims(max_width: u32, max_height: u32) -> Result<(u32, u32), CoreEngineError> {
@@ -133,9 +174,7 @@ fn checked_byte_len(width: u32, height: u32) -> Result<usize, CoreEngineError> {
 fn render_scene(
     boxes: &[LayoutBox],
     viewport: Viewport,
-    dom: Option<&SlabDom>,
-    font: Option<&FontRef<'_>>,
-    images: Option<&DecodedImageCache>,
+    scene_resources: &SceneResources<'_, '_, '_>,
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, CoreEngineError> {
@@ -167,7 +206,7 @@ fn render_scene(
         } else {
             false
         };
-        paint_single_box(&mut ctx, b, rect, scale_min, dom, font, images);
+        paint_single_box(&mut ctx, b, rect, scale_min, scene_resources);
         if pushed_clip {
             ctx.pop_clip();
         }
@@ -201,9 +240,7 @@ fn paint_single_box(
     b: &LayoutBox,
     rect: KRect,
     scale_min: f32,
-    dom: Option<&SlabDom>,
-    font: Option<&FontRef<'_>>,
-    images: Option<&DecodedImageCache>,
+    resources: &SceneResources<'_, '_, '_>,
 ) {
     let radius = if b.border_radius.is_finite() {
         f64::from(b.border_radius.max(0.0) * scale_min).min(0.5 * rect.width().min(rect.height()))
@@ -218,7 +255,7 @@ fn paint_single_box(
         fill_rect_or_rounded(ctx, rect, radius);
     }
 
-    if let (Some(dom), Some(images)) = (dom, images)
+    if let (Some(dom), Some(images)) = (resources.dom, resources.images)
         && let Some(slot) = dom.get(b.slot_index)
         && slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("img"))
         && let Some(src) = slot.attr("src")
@@ -245,30 +282,193 @@ fn paint_single_box(
     }
 
     if b.is_text
-        && let (Some(dom), Some(font)) = (dom, font)
+        && let Some(dom) = resources.dom
         && let Some(slot) = dom.get(b.slot_index)
         && let NodeKind::Text(ref text) = slot.kind
         && !text.trim().is_empty()
     {
-        let fg = b.color.unwrap_or(DEFAULT_TEXT_COLOR);
-        if let Some(paint) = color_with_opacity(fg, b.opacity) {
-            let font_px = (b.font_size.max(6.0) * scale_min).min(256.0);
-            let ascent = scaled_ascent(font, font_px).min(rect.height());
-            let mut path = BezPath::new();
-            if append_text_run(
-                font,
-                text,
-                font_px,
-                rect.x0,
-                rect.y0 + ascent,
-                rect.x1,
-                &mut path,
-            ) {
-                ctx.set_paint(paint);
-                ctx.fill_path(&path);
-            }
+        if let Some(ref elem_font) = resolve_element_font(dom, b.slot_index, resources.resolve_font)
+        {
+            paint_text_with_font(ctx, elem_font, text, b, rect, scale_min);
+        } else if let Some(default_font) = resources.font {
+            paint_text_with_font(ctx, default_font, text, b, rect, scale_min);
         }
     }
+}
+
+fn paint_text_with_font(
+    ctx: &mut RenderContext,
+    font: &FontRef<'_>,
+    text: &str,
+    b: &LayoutBox,
+    rect: KRect,
+    scale_min: f32,
+) {
+    let fg = b.color.unwrap_or(DEFAULT_TEXT_COLOR);
+    let Some(paint) = color_with_opacity(fg, b.opacity) else {
+        return;
+    };
+    let font_px = (b.font_size.max(6.0) * scale_min).min(256.0);
+    let ascent = scaled_ascent(font, font_px).min(rect.height());
+    let mut path = BezPath::new();
+    if append_text_run(
+        font,
+        text,
+        font_px,
+        rect.x0,
+        rect.y0 + ascent,
+        rect.x1,
+        &mut path,
+    ) {
+        ctx.set_paint(paint);
+        ctx.fill_path(&path);
+    }
+}
+
+#[derive(Default)]
+struct InlineFontStyle<'a> {
+    family: Option<&'a str>,
+    weight: Option<u16>,
+    italic: Option<bool>,
+}
+
+impl InlineFontStyle<'_> {
+    fn has_any(&self) -> bool {
+        self.family.is_some() || self.weight.is_some() || self.italic.is_some()
+    }
+}
+
+fn resolve_element_font<'f>(
+    dom: &SlabDom,
+    slot_index: u32,
+    resolve_font: Option<FontResolver<'_, 'f>>,
+) -> Option<FontRef<'f>> {
+    let resolver = resolve_font?;
+    let style = element_inline_font_style(dom, slot_index);
+    if !style.has_any() {
+        return None;
+    }
+    let weight = style.weight.unwrap_or(400);
+    let italic = style.italic.unwrap_or(false);
+    let bytes = resolver(style.family, weight, italic)?;
+    FontRef::new(bytes).ok()
+}
+
+fn element_inline_font_style(dom: &SlabDom, slot_index: u32) -> InlineFontStyle<'_> {
+    let mut out = InlineFontStyle::default();
+    let mut cur = slot_index;
+    for _ in 0..64 {
+        if cur == NO_NODE {
+            break;
+        }
+        let Some(slot) = dom.get(cur) else {
+            break;
+        };
+        if slot
+            .tag()
+            .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("html"))
+        {
+            break;
+        }
+        if let Some(style_attr) = slot.attr("style") {
+            let parsed = parse_inline_font_decls(style_attr);
+            if out.family.is_none() {
+                out.family = parsed.family;
+            }
+            if out.weight.is_none() {
+                out.weight = parsed.weight;
+            }
+            if out.italic.is_none() {
+                out.italic = parsed.italic;
+            }
+            if out.family.is_some() && out.weight.is_some() && out.italic.is_some() {
+                break;
+            }
+        }
+        cur = slot.parent;
+    }
+    out
+}
+
+fn parse_inline_font_decls(decls: &str) -> InlineFontStyle<'_> {
+    let mut out = InlineFontStyle::default();
+    for decl in decls.split(';') {
+        let Some((prop, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = prop.trim();
+        if prop.eq_ignore_ascii_case("font-family") {
+            if let Some(family) = parse_primary_font_family(raw_val) {
+                out.family = Some(family);
+            }
+        } else if prop.eq_ignore_ascii_case("font-weight") {
+            if let Some(weight) = parse_font_weight(raw_val) {
+                out.weight = Some(weight);
+            }
+        } else if prop.eq_ignore_ascii_case("font-style")
+            && let Some(italic) = parse_font_style(raw_val)
+        {
+            out.italic = Some(italic);
+        }
+    }
+    out
+}
+
+fn parse_primary_font_family(raw_val: &str) -> Option<&str> {
+    let without_important = strip_css_important(raw_val.trim());
+    let first = without_important.split(',').next()?.trim();
+    let unquoted = first
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| first.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(first)
+        .trim();
+    (!unquoted.is_empty()).then_some(unquoted)
+}
+
+fn parse_font_weight(raw_val: &str) -> Option<u16> {
+    let value = strip_css_important(raw_val.trim()).trim();
+    if value.eq_ignore_ascii_case("bold") || value.eq_ignore_ascii_case("bolder") {
+        return Some(700);
+    }
+    if value.eq_ignore_ascii_case("normal") {
+        return Some(400);
+    }
+    if value.eq_ignore_ascii_case("lighter") {
+        return Some(300);
+    }
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|weight| (100..=900).contains(weight))
+}
+
+fn parse_font_style(raw_val: &str) -> Option<bool> {
+    let value = strip_css_important(raw_val.trim())
+        .split_ascii_whitespace()
+        .next()?;
+    if value.eq_ignore_ascii_case("italic") || value.eq_ignore_ascii_case("oblique") {
+        return Some(true);
+    }
+    if value.eq_ignore_ascii_case("normal") {
+        return Some(false);
+    }
+    None
+}
+
+fn strip_css_important(value: &str) -> &str {
+    let trimmed = value.trim_end();
+    if let Some(idx) = trimmed.len().checked_sub(9)
+        && trimmed
+            .get(idx..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("important"))
+        && let Some(before) = trimmed
+            .get(..idx)
+            .and_then(|head| head.trim_end().strip_suffix('!'))
+    {
+        return before.trim_end();
+    }
+    trimmed
 }
 
 fn fill_rect_or_rounded(ctx: &mut RenderContext, rect: KRect, radius: f64) {
@@ -356,4 +556,59 @@ fn project_box_rect(
     let x1 = rx1.max(0.0).min(f64::from(img_w));
     let y1 = ry1.max(0.0).min(f64::from(img_h));
     (x1 > x0 && y1 > y0).then_some(KRect::new(x0, y0, x1, y1))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use crate::css::compute_styles;
+    use crate::dom::parse_html_chunked;
+    use crate::layout::compute_layout;
+
+    use super::*;
+
+    #[test]
+    fn render_rgba_with_font_resolver_queries_inline_font_styles() {
+        let html = r#"<!doctype html><html><head><style>
+            div { position: absolute; left: 10px; width: 120px; height: 30px; font-size: 16px; }
+            #a { top: 10px; }
+            #b { top: 50px; }
+            #c { top: 90px; }
+        </style></head><body style="font-family: 'DejaVu Sans';">
+            <div id="a">Regular</div>
+            <div id="b" style="font-weight: bold;">Bold</div>
+            <div id="c" style="font-family: 'Liberation Sans', sans-serif; font-weight: 600; font-style: oblique 12deg;"><span>Nested</span></div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let layout = compute_layout(&dom, &styles, Viewport::default());
+        let calls: RefCell<Vec<(Option<String>, u16, bool)>> = RefCell::new(Vec::new());
+
+        let frame = render_rgba_with_font_resolver(
+            &dom,
+            &layout,
+            &styles,
+            &PaintContext::default(),
+            |family, weight, italic| {
+                calls
+                    .borrow_mut()
+                    .push((family.map(ToOwned::to_owned), weight, italic));
+                None
+            },
+            320,
+            240,
+        )
+        .expect("render with resolver");
+
+        assert_eq!((frame.width, frame.height), (320, 240));
+        let recorded = calls.into_inner();
+        assert_eq!(
+            recorded,
+            vec![
+                (None, 700, false),
+                (Some("Liberation Sans".to_owned()), 600, true),
+            ]
+        );
+    }
 }

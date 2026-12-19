@@ -168,6 +168,16 @@ impl NetworkClient {
         self
     }
 
+    /// Return the persistent profile ID attached to the configured [`CookieJar`], if any.
+    #[must_use]
+    pub fn attached_cookie_profile(&self) -> Option<String> {
+        let jar = self.cookie_jar.as_ref()?;
+        jar.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .attached_profile()
+            .map(str::to_owned)
+    }
+
     /// Return the active client configuration.
     #[must_use]
     pub const fn config(&self) -> &NetworkClientConfig {

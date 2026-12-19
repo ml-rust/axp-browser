@@ -13,19 +13,10 @@ use super::codec::{
     COOKIE_MANIFEST_TOP_SITE, COOKIE_STORAGE_KEY, decode_cookie_bucket, encode_cookie_bucket,
     escape_field, read_cookie_manifest,
 };
-use super::parse::{Cookie, MAX_COOKIE_BYTES, SameSite};
+use super::parse::{Cookie, MAX_COOKIE_BYTES, PUBLIC_SUFFIXES, SameSite, schemeful_site};
 
 /// Maximum permitted cookies stored for a single `(profile_id, top_site, origin)` key.
 pub const MAX_COOKIES_PER_ORIGIN: usize = 180;
-
-const PUBLIC_SUFFIXES: &str = concat!(
-    "com org net io gov edu mil int dev app ai co uk au jp nz br cn de fr nl my sg xyz info me ",
-    "co.uk org.uk ac.uk gov.uk net.uk com.au net.au org.au edu.au gov.au ",
-    "co.jp or.jp ne.jp ac.jp go.jp co.nz net.nz org.nz com.br net.br org.br ",
-    "com.cn net.cn org.cn com.my net.my org.my gov.my edu.my ",
-    "com.sg net.sg org.sg gov.sg edu.sg co.in co.za co.kr com.hk com.tw ",
-    "github.io pages.dev vercel.app amazonaws.com",
-);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PartitionKey {
@@ -91,6 +82,14 @@ impl CookieJar {
         let mut jar = Self::load_from_storage(&storage, profile_id)?;
         jar.backing = Some((profile_id.to_owned(), storage));
         Ok(jar)
+    }
+
+    /// Return the persistent profile ID attached to this cookie jar, if any.
+    #[must_use]
+    pub fn attached_profile(&self) -> Option<&str> {
+        self.backing
+            .as_ref()
+            .map(|(profile_id, _)| profile_id.as_str())
     }
 
     /// Persist all non-expired cookies for `profile_id` into `storage`.
@@ -271,8 +270,7 @@ impl CookieJar {
         is_https: bool,
         is_top_level_safe_navigation: bool,
     ) -> Option<String> {
-        let is_cross_site =
-            normalize_partition_component(top_site) != normalize_partition_component(origin);
+        let is_cross_site = schemeful_site(top_site) != schemeful_site(origin);
         let parts: Vec<String> = self
             .cookies_for(profile_id, top_site, origin)
             .into_iter()
@@ -868,6 +866,175 @@ mod tests {
 
         drop(reopened);
         let _ = std::fs::remove_file(&db_path);
+        Ok(())
+    }
+
+    #[test]
+    fn same_site_allows_subdomains_sharing_etld_plus_one() -> Result<(), NetError> {
+        let mut jar = CookieJar::new();
+        let mut strict = Cookie::new("strict", "1");
+        strict.same_site = SameSite::Strict;
+        let lax = Cookie::new("lax", "2");
+
+        for cookie in [strict, lax] {
+            jar.set_cookie(
+                "p1",
+                "https://app.example.com",
+                "https://api.example.com",
+                cookie,
+            )?;
+        }
+
+        assert_eq!(
+            jar.cookie_header_for_request(
+                "p1",
+                "https://app.example.com",
+                "https://api.example.com",
+                "/",
+                true,
+                false,
+            )
+            .as_deref(),
+            Some("strict=1; lax=2")
+        );
+        assert_eq!(
+            jar.cookie_header_for_request(
+                "p1",
+                "https://app.example.com",
+                "https://api.example.com",
+                "/",
+                true,
+                true,
+            )
+            .as_deref(),
+            Some("strict=1; lax=2")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_site_blocks_strict_on_scheme_mismatch() -> Result<(), NetError> {
+        let mut jar = CookieJar::new();
+        let mut strict = Cookie::new("strict", "1");
+        strict.same_site = SameSite::Strict;
+        let lax = Cookie::new("lax", "2");
+
+        for cookie in [strict, lax] {
+            jar.set_cookie("p1", "http://example.com", "https://example.com", cookie)?;
+        }
+
+        assert_eq!(
+            jar.cookie_header_for_request(
+                "p1",
+                "http://example.com",
+                "https://example.com",
+                "/",
+                true,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            jar.cookie_header_for_request(
+                "p1",
+                "http://example.com",
+                "https://example.com",
+                "/",
+                true,
+                true,
+            )
+            .as_deref(),
+            Some("lax=2")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_site_respects_multi_label_public_suffixes() -> Result<(), NetError> {
+        let mut jar = CookieJar::new();
+        let mut strict = Cookie::new("strict", "1");
+        strict.same_site = SameSite::Strict;
+        let lax = Cookie::new("lax", "2");
+
+        for cookie in [strict.clone(), lax.clone()] {
+            jar.set_cookie("p1", "https://a.co.uk", "https://b.co.uk", cookie)?;
+        }
+        assert_eq!(
+            jar.cookie_header_for_request(
+                "p1",
+                "https://a.co.uk",
+                "https://b.co.uk",
+                "/",
+                true,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            jar.cookie_header_for_request(
+                "p1",
+                "https://a.co.uk",
+                "https://b.co.uk",
+                "/",
+                true,
+                true,
+            )
+            .as_deref(),
+            Some("lax=2")
+        );
+
+        for cookie in [strict, lax] {
+            jar.set_cookie("p1", "https://x.a.co.uk", "https://y.a.co.uk", cookie)?;
+        }
+        assert_eq!(
+            jar.cookie_header_for_request(
+                "p1",
+                "https://x.a.co.uk",
+                "https://y.a.co.uk",
+                "/",
+                true,
+                false,
+            )
+            .as_deref(),
+            Some("strict=1; lax=2")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_site_treats_platform_public_suffix_subdomains_as_cross_site() -> Result<(), NetError> {
+        let mut jar = CookieJar::new();
+        let mut strict = Cookie::new("strict", "1");
+        strict.same_site = SameSite::Strict;
+        let lax = Cookie::new("lax", "2");
+
+        for cookie in [strict, lax] {
+            jar.set_cookie("p1", "https://a.github.io", "https://b.github.io", cookie)?;
+        }
+
+        assert_eq!(
+            jar.cookie_header_for_request(
+                "p1",
+                "https://a.github.io",
+                "https://b.github.io",
+                "/",
+                true,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            jar.cookie_header_for_request(
+                "p1",
+                "https://a.github.io",
+                "https://b.github.io",
+                "/",
+                true,
+                true,
+            )
+            .as_deref(),
+            Some("lax=2")
+        );
         Ok(())
     }
 }
