@@ -20,9 +20,14 @@ name = "axp-browser"
 path = "src/main.rs"
 
 [dependencies]
+axp-browser-engine-core = { workspace = true }
 axp-browser-host = { workspace = true }
+axp-browser-ipc = { workspace = true }
 axp-browser-proto = { workspace = true }
 clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

@@ -28,6 +28,15 @@ pub enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Run the core renderer benchmark runner against a loopback portal fixture.
+    BenchCore {
+        /// Loopback portal base URL (e.g. `http://127.0.0.1:8080`).
+        #[arg(long)]
+        portal: String,
+        /// Fixture identifier (`B01`, `B02`, or `B03`).
+        #[arg(long)]
+        fixture: String,
+    },
     /// Print browser and AXP protocol version details.
     Version,
 }
@@ -64,6 +73,7 @@ where
             );
             ExitCode::SUCCESS
         }
+        Command::BenchCore { portal, fixture } => crate::bench::run_bench_core(&portal, &fixture),
         Command::Serve { socket } => {
             let target = socket.map_or_else(
                 || "default local socket".to_owned(),
@@ -91,6 +101,21 @@ mod tests {
             serve.command,
             Command::Serve {
                 socket: Some(PathBuf::from("/tmp/axp.sock"))
+            }
+        );
+        let bench = Cli::try_parse_from([
+            "axp-browser",
+            "bench-core",
+            "--portal",
+            "http://127.0.0.1:9999",
+            "--fixture",
+            "B01",
+        ])?;
+        assert_eq!(
+            bench.command,
+            Command::BenchCore {
+                portal: "http://127.0.0.1:9999".to_owned(),
+                fixture: "B01".to_owned(),
             }
         );
         Ok(())

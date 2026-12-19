@@ -22,6 +22,7 @@ ALLOWED_WORKSPACE_DEPS: dict[str, set[str]] = {
     "axp-browser-proto": set(),
     "axp-browser-sandbox": set(),
     "axp-browser-ipc": {"axp-browser-proto"},
+    "axp-browser-engine-core": {"axp-browser-proto", "axp-browser-ipc"},
     "axp-browser-net": {"axp-browser-proto"},
     "axp-browser-projection": {"axp-browser-proto"},
     "axp-browser-present": {"axp-browser-proto", "axp-browser-ipc"},
@@ -36,6 +37,7 @@ ALLOWED_WORKSPACE_DEPS: dict[str, set[str]] = {
     "axp-browser-bin": {
         "axp-browser-proto",
         "axp-browser-ipc",
+        "axp-browser-engine-core",
         "axp-browser-sandbox",
         "axp-browser-net",
         "axp-browser-projection",
@@ -99,6 +101,22 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "libservo",
         "html5ever",
         "cssparser",
+    },
+    "axp-browser-engine-core": {
+        "axp-browser-host",
+        "axp-browser-net",
+        "axp-browser-sandbox",
+        "axp-browser-present",
+        "axp-browser-projection",
+        "axp-core",
+        "axp-transport",
+        "axp-sandbox",
+        "servo",
+        "libservo",
+        "mozjs",
+        "v8",
+        "skia",
+        "webrender",
     },
 }
 
