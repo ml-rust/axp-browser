@@ -14,6 +14,7 @@ categories.workspace = true
 [dependencies]
 axp-browser-ipc = { workspace = true }
 bytes = { workspace = true }
+cssparser = { workspace = true }
 html5ever = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }

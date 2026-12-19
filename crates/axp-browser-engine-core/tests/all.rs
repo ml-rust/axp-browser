@@ -3,12 +3,14 @@
 use std::fmt::Write as _;
 
 use axp_browser_engine_core::{
-    CoreRenderer, FindQuery, HTML_CHUNK_BYTES, LoopbackHttpClient, NodeKind, SlabDom, find_nodes,
-    parse_html_chunked, project_snapshot, utf8_to_utf16_offset, utf16_to_utf8_offset,
+    Color, CoreRenderer, Display, FindQuery, HTML_CHUNK_BYTES, HitTestOutcome, LoopbackHttpClient,
+    NodeKind, SlabDom, Viewport, compute_layout, compute_styles, find_nodes,
+    find_wire_refs_with_layout, parse_html_chunked, project_snapshot, project_snapshot_with_layout,
+    utf8_to_utf16_offset, utf16_to_utf8_offset,
 };
 use axp_browser_ipc::{
     FramedTransport, HostToRenderer, MAX_NODES_PER_PATCH, MAX_TREE_DEPTH, RendererToHost,
-    WireActionOp, WireRequest, check_patch_limits,
+    WireActionOp, WireObservation, WireRequest, check_patch_limits,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -357,6 +359,319 @@ async fn core_renderer_serve_loop_records_ime_sequence() -> TestResult {
         ]
     );
 
+    http_handle.abort();
+    Ok(())
+}
+
+fn find_slot_by_id(dom: &SlabDom, target_id: &str) -> Option<u32> {
+    dom.iter_slots()
+        .find(|slot| slot.attr("id") == Some(target_id))
+        .map(|slot| slot.slot_index)
+}
+
+#[test]
+fn css_cascade_specificity_inline_override_and_display_none_pruning() {
+    let html = r#"<!doctype html><html><head><style>
+        div { background: red; display: block; }
+        .card { background: green; }
+        #hero { background: blue; width: 240px; height: 80px; }
+        .hidden-box { display: none; }
+        .parent .child { opacity: 0.5; }
+    </style></head><body>
+        <div id="hero" class="card" style="background: yellow;">Hero</div>
+        <div id="plain" class="card">Plain</div>
+        <div id="gone" class="hidden-box"><button id="secret-btn">Hidden</button></div>
+        <div class="parent"><span id="nested" class="child">Nested</span></div>
+    </body></html>"#;
+
+    let dom = parse_html_chunked(html);
+    let styles = compute_styles(&dom);
+    let layout = compute_layout(&dom, &styles, Viewport::default());
+
+    let hero = find_slot_by_id(&dom, "hero").unwrap_or(0);
+    let plain = find_slot_by_id(&dom, "plain").unwrap_or(0);
+    let gone = find_slot_by_id(&dom, "gone").unwrap_or(0);
+    let secret_btn = find_slot_by_id(&dom, "secret-btn").unwrap_or(0);
+    let nested = find_slot_by_id(&dom, "nested").unwrap_or(0);
+
+    // Inline style overrides #id > .class > tag.
+    assert_eq!(
+        styles.get(&hero).and_then(|s| s.background),
+        Some(Color {
+            r: 255,
+            g: 255,
+            b: 0,
+            a: 255
+        })
+    );
+    assert_eq!(
+        styles.get(&plain).and_then(|s| s.background),
+        Some(Color {
+            r: 0,
+            g: 128,
+            b: 0,
+            a: 255
+        })
+    );
+    assert_eq!(styles.get(&nested).map(|s| s.opacity), Some(0.5));
+    assert_eq!(styles.get(&gone).map(|s| s.display), Some(Display::None));
+    assert!(!layout.is_rendered(gone));
+    assert!(!layout.is_rendered(secret_btn));
+
+    let patch = project_snapshot_with_layout(&dom, &layout, &styles, 1, 1, 1, 1, 1, 100);
+    assert!(!patch.nodes.iter().any(|n| n.slot_index == gone));
+    assert!(!patch.nodes.iter().any(|n| n.slot_index == secret_btn));
+    assert!(find_wire_refs_with_layout(&dom, &styles, 1, 1, 1, "Hidden", 10).is_empty());
+}
+
+#[test]
+fn sticky_header_clamps_on_scroll_and_emits_bounded_geometry_deltas() {
+    let html = r#"<!doctype html><html><head><style>
+        #spacer { height: 120px; }
+        #bar { position: sticky; top: 10px; height: 40px; }
+    </style></head><body>
+        <div id="spacer"></div>
+        <div id="bar">Header</div>
+    </body></html>"#;
+
+    let dom = parse_html_chunked(html);
+    let styles = compute_styles(&dom);
+    let bar = find_slot_by_id(&dom, "bar").unwrap_or(0);
+
+    let layout_top = compute_layout(&dom, &styles, Viewport::default());
+    let y0 = layout_top.bounds(bar).map_or(0.0, |b| b[1]);
+    assert!((y0 - 120.0).abs() < 0.01);
+
+    let scrolled_vp = Viewport {
+        width: 1280.0,
+        height: 720.0,
+        scroll_x: 0.0,
+        scroll_y: 300.0,
+    };
+    let layout_scrolled = compute_layout(&dom, &styles, scrolled_vp);
+    let y1 = layout_scrolled.bounds(bar).map_or(0.0, |b| b[1]);
+    assert!((y1 - 310.0).abs() < 0.01);
+
+    let deltas = layout_scrolled.geometry_scroll_deltas(0.0, 300.0);
+    assert!(!deltas.is_empty());
+    assert!(deltas.len() <= MAX_NODES_PER_PATCH);
+    assert!(
+        deltas
+            .iter()
+            .any(|d| d.slot_index == bar && (d.scroll_y - 300.0).abs() < 0.01)
+    );
+}
+
+#[test]
+fn render_rgba_redacts_password_and_text_security_fields() {
+    let html = r#"<!doctype html><html><head><style>
+        #pw { position: absolute; left: 0px; top: 0px; width: 100px; height: 40px; background: red; }
+        #pin { position: absolute; left: 0px; top: 60px; width: 100px; height: 40px; background: green; -webkit-text-security: disc; }
+        #plain { position: absolute; left: 0px; top: 120px; width: 100px; height: 40px; background: blue; }
+    </style></head><body>
+        <input id="pw" type="password">
+        <input id="pin" type="text">
+        <div id="plain"></div>
+    </body></html>"#;
+
+    let dom = parse_html_chunked(html);
+    let styles = compute_styles(&dom);
+    let layout = compute_layout(&dom, &styles, Viewport::default());
+
+    let (w, h, rgba) = layout.render_rgba(128, 72);
+    assert_eq!((w, h), (128, 72));
+
+    let pixel = |x: u32, y: u32| -> [u8; 4] {
+        let idx = ((y * w + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+    // y=20 -> doc y~200; scale is 0.1 so doc (50,20)->px (5,2), (50,80)->px (5,8), (50,140)->px (5,14).
+    assert_eq!(pixel(5, 2), [0x18, 0x18, 0x18, 0xFF]);
+    assert_eq!(pixel(5, 8), [0x18, 0x18, 0x18, 0xFF]);
+    assert_eq!(pixel(5, 14), [0, 0, 255, 255]);
+}
+
+#[test]
+fn inert_subtree_blocks_hit_test_point() {
+    let html = r#"<!doctype html><html><head><style>
+        #btn { position: absolute; left: 10px; top: 10px; width: 100px; height: 40px; }
+    </style></head><body>
+        <div inert><button id="btn">Blocked</button></div>
+    </body></html>"#;
+    let dom = parse_html_chunked(html);
+    let styles = compute_styles(&dom);
+    let layout = compute_layout(&dom, &styles, Viewport::default());
+    let btn = find_slot_by_id(&dom, "btn").unwrap_or(0);
+    assert!(matches!(
+        layout.hit_test_point(20.0, 20.0),
+        HitTestOutcome::BlockedByInert { slot_index } if slot_index == btn
+    ));
+}
+
+#[tokio::test]
+async fn core_renderer_blocks_b07_modal_and_overlay_click_through() -> TestResult {
+    let html = r#"<!doctype html><html><head><style>
+        #under-btn { position: absolute; left: 0px; top: 0px; width: 200px; height: 60px; }
+        #overlay { position: absolute; left: 0px; top: 0px; width: 200px; height: 60px; z-index: 50; background: black; }
+    </style></head><body>
+        <button id="under-btn">Pay</button>
+        <div id="overlay"></div>
+    </body></html>"#;
+    let (base, http_handle) = spawn_mini_http_server(html.to_owned()).await?;
+    let (mut host_tx, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let res = renderer.serve_loop(renderer_tx, "test-build").await;
+        (res, renderer)
+    });
+
+    host_tx.handshake_host("test-build").await?;
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 1,
+            command: HostToRenderer::OpenUrl {
+                tab_id: 1,
+                url: format!("{base}/overlay"),
+            },
+        })
+        .await?;
+    let frame_id = match host_tx.recv_response().await?.reply {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => return Err(format!("unexpected OpenUrl reply: {other:?}").into()),
+    };
+
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 2,
+            command: HostToRenderer::Find {
+                frame_id,
+                query: "under-btn".to_owned(),
+                limit: 2,
+            },
+        })
+        .await?;
+    let target = match host_tx.recv_response().await?.reply {
+        RendererToHost::FindResult { matches, .. } => {
+            matches.first().copied().ok_or("under-btn not found")?
+        }
+        other => return Err(format!("unexpected Find reply: {other:?}").into()),
+    };
+
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 3,
+            command: HostToRenderer::Act {
+                frame_id: target.frame_id,
+                origin_id: target.origin_id,
+                document_epoch: target.document_epoch,
+                control_generation: 0,
+                slot_index: target.slot_index,
+                slot_generation: target.slot_generation,
+                op: WireActionOp::Activate,
+            },
+        })
+        .await?;
+    assert!(matches!(
+        host_tx.recv_response().await?.reply,
+        RendererToHost::ActionOutcome { applied: false, .. }
+    ));
+
+    // Verify Observe emits geometry_scroll_deltas.
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 4,
+            command: HostToRenderer::Observe {
+                frame_id,
+                since_cursor: None,
+                max_nodes: 64,
+            },
+        })
+        .await?;
+    match host_tx.recv_response().await?.reply {
+        RendererToHost::Observation(WireObservation::Patch(patch)) => {
+            assert!(!patch.geometry_scroll_deltas.is_empty());
+            assert!(check_patch_limits(&patch).is_ok());
+        }
+        other => return Err(format!("unexpected Observe reply: {other:?}").into()),
+    }
+
+    drop(host_tx);
+    let (serve_res, _) = renderer_task.await?;
+    assert!(serve_res.is_ok());
+    http_handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn core_renderer_blocks_activation_behind_open_dialog() -> TestResult {
+    let html = r#"<!doctype html><html><head><style>
+        #behind { position: absolute; left: 20px; top: 20px; width: 120px; height: 40px; }
+    </style></head><body>
+        <button id="behind">Behind</button>
+        <dialog open><p>Confirm</p></dialog>
+    </body></html>"#;
+    let (base, http_handle) = spawn_mini_http_server(html.to_owned()).await?;
+    let (mut host_tx, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let res = renderer.serve_loop(renderer_tx, "test-build").await;
+        (res, renderer)
+    });
+
+    host_tx.handshake_host("test-build").await?;
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 1,
+            command: HostToRenderer::OpenUrl {
+                tab_id: 1,
+                url: format!("{base}/dialog"),
+            },
+        })
+        .await?;
+    let frame_id = match host_tx.recv_response().await?.reply {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => return Err(format!("unexpected OpenUrl reply: {other:?}").into()),
+    };
+
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 2,
+            command: HostToRenderer::Find {
+                frame_id,
+                query: "behind".to_owned(),
+                limit: 2,
+            },
+        })
+        .await?;
+    let target = match host_tx.recv_response().await?.reply {
+        RendererToHost::FindResult { matches, .. } => {
+            matches.first().copied().ok_or("behind button not found")?
+        }
+        other => return Err(format!("unexpected Find reply: {other:?}").into()),
+    };
+
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 3,
+            command: HostToRenderer::Act {
+                frame_id: target.frame_id,
+                origin_id: target.origin_id,
+                document_epoch: target.document_epoch,
+                control_generation: 0,
+                slot_index: target.slot_index,
+                slot_generation: target.slot_generation,
+                op: WireActionOp::Activate,
+            },
+        })
+        .await?;
+    assert!(matches!(
+        host_tx.recv_response().await?.reply,
+        RendererToHost::ActionOutcome { applied: false, .. }
+    ));
+
+    drop(host_tx);
+    let (serve_res, _) = renderer_task.await?;
+    assert!(serve_res.is_ok());
     http_handle.abort();
     Ok(())
 }

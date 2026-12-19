@@ -9,10 +9,12 @@ use axp_browser_ipc::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
+use crate::css::{StyleMap, compute_styles};
+use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
 use crate::http::LoopbackHttpClient;
-use crate::project::{find_wire_refs, project_snapshot};
+use crate::layout::{HitTestOutcome, LayoutTree, Viewport, compute_layout};
+use crate::project::{find_wire_refs_with_layout, project_snapshot_with_layout};
 
 /// Canonical IME or input trace event recorded during `InputText`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +38,9 @@ struct FrameState {
     mutation_seq: u64,
     cursor: u64,
     dom: SlabDom,
+    styles: StyleMap,
+    layout: LayoutTree,
+    viewport: Viewport,
     ime_events: Vec<ImeTraceEvent>,
     ime_seq: u64,
     ime_cancelled: bool,
@@ -85,6 +90,18 @@ impl CoreRenderer {
     #[must_use]
     pub fn dom(&self, frame_id: u64) -> Option<&SlabDom> {
         self.frames.get(&frame_id).map(|f| &f.dom)
+    }
+
+    /// Return a reference to the computed `StyleMap` for `frame_id`.
+    #[must_use]
+    pub fn styles(&self, frame_id: u64) -> Option<&StyleMap> {
+        self.frames.get(&frame_id).map(|f| &f.styles)
+    }
+
+    /// Return a reference to the computed `LayoutTree` for `frame_id`.
+    #[must_use]
+    pub fn layout(&self, frame_id: u64) -> Option<&LayoutTree> {
+        self.frames.get(&frame_id).map(|f| &f.layout)
     }
 
     /// Return recorded IME trace events for `frame_id`.
@@ -191,6 +208,9 @@ impl CoreRenderer {
     ) -> Result<RendererToHost, CoreEngineError> {
         let html = self.http.get_text(url).await?;
         let dom = parse_html_chunked(&html);
+        let viewport = Viewport::default();
+        let styles = compute_styles(&dom);
+        let layout = compute_layout(&dom, &styles, viewport);
         self.next_frame_id = self.next_frame_id.saturating_add(1);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let frame_id = self.next_frame_id;
@@ -204,6 +224,9 @@ impl CoreRenderer {
             mutation_seq: 1,
             cursor: 1,
             dom,
+            styles,
+            layout,
+            viewport,
             ime_events: Vec::new(),
             ime_seq: 0,
             ime_cancelled: false,
@@ -229,6 +252,9 @@ impl CoreRenderer {
         }
         let html = self.http.get_text(url).await?;
         let dom = parse_html_chunked(&html);
+        let viewport = Viewport::default();
+        let styles = compute_styles(&dom);
+        let layout = compute_layout(&dom, &styles, viewport);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let origin_id = self.next_origin_id;
         let frame = self
@@ -242,6 +268,9 @@ impl CoreRenderer {
         frame.mutation_seq = 1;
         frame.cursor = frame.cursor.saturating_add(1);
         frame.dom = dom;
+        frame.styles = styles;
+        frame.layout = layout;
+        frame.viewport = viewport;
         frame.ime_events.clear();
         frame.ime_seq = 0;
         frame.ime_cancelled = false;
@@ -284,8 +313,10 @@ impl CoreRenderer {
                 mutation_seq: frame.mutation_seq,
             }));
         }
-        let patch = project_snapshot(
+        let patch = project_snapshot_with_layout(
             &frame.dom,
+            &frame.layout,
+            &frame.styles,
             frame.frame_id,
             frame.origin_id,
             frame.document_epoch,
@@ -306,8 +337,9 @@ impl CoreRenderer {
             .frames
             .get(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let matches = find_wire_refs(
+        let matches = find_wire_refs_with_layout(
             &frame.dom,
+            &frame.styles,
             frame.frame_id,
             frame.origin_id,
             frame.document_epoch,
@@ -339,26 +371,14 @@ impl CoreRenderer {
                 .frames
                 .get(&frame_id)
                 .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-            if frame.origin_id != origin_id || frame.document_epoch != document_epoch {
-                return Ok(RendererToHost::ActionOutcome {
-                    applied: false,
-                    mutation_seq: frame.mutation_seq,
-                    detail: Some("stale frame identity".to_owned()),
-                });
-            }
-            let Some(slot) = frame.dom.get_checked(slot_index, slot_generation) else {
-                return Ok(RendererToHost::ActionOutcome {
-                    applied: false,
-                    mutation_seq: frame.mutation_seq,
-                    detail: Some("stale or unknown slot generation".to_owned()),
-                });
-            };
-            if slot.disabled {
-                return Ok(RendererToHost::ActionOutcome {
-                    applied: false,
-                    mutation_seq: frame.mutation_seq,
-                    detail: Some("target node is disabled".to_owned()),
-                });
+            if let Some(rejection) = validate_act_target(
+                frame,
+                origin_id,
+                document_epoch,
+                slot_index,
+                slot_generation,
+            ) {
+                return Ok(rejection);
             }
             (frame.url.clone(), frame.mutation_seq)
         };
@@ -366,19 +386,8 @@ impl CoreRenderer {
         match op {
             WireActionOp::InputText { text } => self.apply_input_text(frame_id, slot_index, text),
             WireActionOp::Activate => self.apply_activate(frame_id, slot_index, &frame_url).await,
-            WireActionOp::Focus | WireActionOp::Scroll { .. } => {
-                let frame = self
-                    .frames
-                    .get_mut(&frame_id)
-                    .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-                frame.mutation_seq = frame.mutation_seq.saturating_add(1);
-                frame.cursor = frame.cursor.saturating_add(1);
-                Ok(RendererToHost::ActionOutcome {
-                    applied: true,
-                    mutation_seq: frame.mutation_seq,
-                    detail: None,
-                })
-            }
+            WireActionOp::Focus => self.apply_focus(frame_id),
+            WireActionOp::Scroll { dx, dy } => self.apply_scroll(frame_id, dx, dy),
         }
         .or_else(|err| match err {
             CoreEngineError::ActionRejected(msg) => Ok(RendererToHost::ActionOutcome {
@@ -387,6 +396,42 @@ impl CoreRenderer {
                 detail: Some(msg),
             }),
             other => Err(other),
+        })
+    }
+
+    fn apply_focus(&mut self, frame_id: u64) -> Result<RendererToHost, CoreEngineError> {
+        let frame = self
+            .frames
+            .get_mut(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
+        Ok(RendererToHost::ActionOutcome {
+            applied: true,
+            mutation_seq: frame.mutation_seq,
+            detail: None,
+        })
+    }
+
+    fn apply_scroll(
+        &mut self,
+        frame_id: u64,
+        dx: f32,
+        dy: f32,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        let frame = self
+            .frames
+            .get_mut(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        frame.viewport.scroll_x = (frame.viewport.scroll_x + dx).max(0.0);
+        frame.viewport.scroll_y = (frame.viewport.scroll_y + dy).max(0.0);
+        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
+        Ok(RendererToHost::ActionOutcome {
+            applied: true,
+            mutation_seq: frame.mutation_seq,
+            detail: None,
         })
     }
 
@@ -436,6 +481,7 @@ impl CoreRenderer {
                 .frames
                 .get(&frame_id)
                 .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+            check_activation_hit_test(frame, slot_index)?;
             build_activation_post(frame, slot_index, frame_url)?
         };
 
@@ -469,17 +515,89 @@ impl CoreRenderer {
         max_width: u32,
         max_height: u32,
     ) -> Result<RendererToHost, CoreEngineError> {
-        if !self.frames.contains_key(&frame_id) {
-            return Err(CoreEngineError::UnknownFrame(frame_id));
-        }
-        let width = max_width.min(1);
-        let height = max_height.min(1);
+        let frame = self
+            .frames
+            .get(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let (width, height, rgba) = frame.layout.render_rgba(max_width, max_height);
         Ok(RendererToHost::CaptureFrame {
             width,
             height,
-            rgba: vec![255u8; (width * height * 4) as usize],
+            rgba,
         })
     }
+}
+
+fn validate_act_target(
+    frame: &FrameState,
+    origin_id: u64,
+    document_epoch: u64,
+    slot_index: u32,
+    slot_generation: u32,
+) -> Option<RendererToHost> {
+    let detail = if frame.origin_id != origin_id || frame.document_epoch != document_epoch {
+        Some("stale frame identity")
+    } else if let Some(slot) = frame.dom.get_checked(slot_index, slot_generation) {
+        if slot.disabled {
+            Some("target node is disabled")
+        } else if !frame.layout.is_rendered(slot_index) {
+            Some("target node is hidden or not rendered")
+        } else {
+            None
+        }
+    } else {
+        Some("stale or unknown slot generation")
+    }?;
+    Some(RendererToHost::ActionOutcome {
+        applied: false,
+        mutation_seq: frame.mutation_seq,
+        detail: Some(detail.to_owned()),
+    })
+}
+
+fn check_activation_hit_test(frame: &FrameState, slot_index: u32) -> Result<(), CoreEngineError> {
+    let Some(bounds) = frame.layout.bounds(slot_index) else {
+        return Err(CoreEngineError::ActionRejected(
+            "target node has no layout box".to_owned(),
+        ));
+    };
+    let cx = bounds[0] + bounds[2] * 0.5;
+    let cy = bounds[1] + bounds[3] * 0.5;
+    match frame.layout.hit_test_point(cx, cy) {
+        HitTestOutcome::Hit { slot_index: hit } => {
+            if hit == slot_index || is_descendant_of(&frame.dom, hit, slot_index) {
+                Ok(())
+            } else {
+                Err(CoreEngineError::ActionRejected(format!(
+                    "target occluded by node {hit}"
+                )))
+            }
+        }
+        HitTestOutcome::BlockedByInert {
+            slot_index: blocker,
+        } => Err(CoreEngineError::ActionRejected(format!(
+            "target blocked by inert or disabled node {blocker}"
+        ))),
+        HitTestOutcome::Miss => Err(CoreEngineError::ActionRejected(
+            "target hit test missed".to_owned(),
+        )),
+    }
+}
+
+fn is_descendant_of(dom: &SlabDom, candidate: u32, ancestor: u32) -> bool {
+    let mut current = candidate;
+    let mut hops = 0usize;
+    while current != NO_NODE && hops < 512 {
+        let Some(slot) = dom.get(current) else {
+            return false;
+        };
+        if slot.parent == ancestor {
+            return true;
+        }
+        current = slot.parent;
+        hops = hops.saturating_add(1);
+    }
+    false
 }
 
 fn record_ime_sequence(frame: &mut FrameState, text: &str) {

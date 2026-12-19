@@ -1,11 +1,17 @@
 //! Lightweight HTML5/DOM core renderer backend (`R1` Candidate B) for `axp-browser`.
 
+mod css;
 mod dom;
 mod engine;
 mod error;
 mod http;
+mod layout;
 mod project;
+mod raster;
 
+pub use css::{
+    BoxEdges, Color, ComputedStyle, Display, Length, Position, StyleMap, Visibility, compute_styles,
+};
 pub use dom::{
     HTML_CHUNK_BYTES, NO_NODE, NodeKind, NodeSlot, SlabDom, parse_html_chunked,
     utf8_to_utf16_offset, utf16_to_utf8_offset,
@@ -13,4 +19,9 @@ pub use dom::{
 pub use engine::{CoreRenderer, ImeTraceEvent};
 pub use error::CoreEngineError;
 pub use http::{HttpResponse, LoopbackHttpClient, MAX_HTTP_BODY_BYTES};
-pub use project::{FindPage, FindQuery, NodeSlotRef, find_nodes, find_wire_refs, project_snapshot};
+pub use layout::{HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout};
+pub use project::{
+    FindPage, FindQuery, NodeSlotRef, find_nodes, find_wire_refs, find_wire_refs_with_layout,
+    project_snapshot, project_snapshot_with_layout,
+};
+pub use raster::{MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM};

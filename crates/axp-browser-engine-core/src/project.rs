@@ -7,7 +7,9 @@ use axp_browser_ipc::{
     WireProjectionPatch,
 };
 
+use crate::css::{Display, StyleMap, Visibility};
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
+use crate::layout::LayoutTree;
 
 /// Reference to a matching slot inside a `SlabDom`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +111,84 @@ pub fn project_snapshot(
     }
 }
 
+/// Project a bounded snapshot `WireProjectionPatch` using resolved styles and layout geometry.
+///
+/// Prunes `Display::None` subtrees, omits `Visibility::Hidden` nodes, emits real
+/// layout bounds, and attaches bounded `geometry_scroll_deltas`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn project_snapshot_with_layout(
+    dom: &SlabDom,
+    layout: &LayoutTree,
+    styles: &StyleMap,
+    frame_id: u64,
+    origin_id: u64,
+    document_epoch: u64,
+    cursor: u64,
+    mutation_seq: u64,
+    max_nodes: u32,
+) -> WireProjectionPatch {
+    let cap = (max_nodes as usize).clamp(1, MAX_NODES_PER_PATCH);
+    let mut nodes: Vec<WireNodeEntry> = Vec::new();
+    let mut included: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<(u32, u32, usize)> = vec![(dom.document_slot(), NO_PARENT_SLOT, 1)];
+
+    while let Some((slot_idx, parent_slot, depth)) = stack.pop() {
+        if nodes.len() >= cap || depth > MAX_TREE_DEPTH {
+            continue;
+        }
+        let Some(slot) = dom.get(slot_idx) else {
+            continue;
+        };
+        if let Some(style) = styles.get(&slot_idx)
+            && style.display == Display::None
+        {
+            continue;
+        }
+        let is_hidden = styles
+            .get(&slot_idx)
+            .is_some_and(|s| s.visibility == Visibility::Hidden);
+        if is_hidden || !should_emit_slot(slot) {
+            for &child in slot.children.iter().rev() {
+                stack.push((child, parent_slot, depth));
+            }
+            continue;
+        }
+        let effective_parent = if parent_slot == NO_PARENT_SLOT || included.contains(&parent_slot) {
+            parent_slot
+        } else {
+            NO_PARENT_SLOT
+        };
+        let mut entry = build_wire_entry(dom, slot, effective_parent, nodes.len());
+        if let Some(bounds) = layout.bounds(slot.slot_index) {
+            entry.bounds = bounds;
+        }
+        included.insert(slot.slot_index);
+        nodes.push(entry);
+
+        if depth < MAX_TREE_DEPTH {
+            for &child in slot.children.iter().rev() {
+                stack.push((child, slot.slot_index, depth.saturating_add(1)));
+            }
+        }
+    }
+
+    let vp = layout.viewport();
+    let geometry_scroll_deltas = layout.geometry_scroll_deltas(vp.scroll_x, vp.scroll_y);
+
+    WireProjectionPatch {
+        frame_id,
+        origin_id,
+        document_epoch,
+        cursor,
+        mutation_seq,
+        is_snapshot: true,
+        nodes,
+        removed_slots: Vec::new(),
+        geometry_scroll_deltas,
+    }
+}
+
 /// Execute a paged search across the entire `SlabDom`.
 #[must_use]
 pub fn find_nodes(dom: &SlabDom, query: &FindQuery) -> FindPage {
@@ -201,6 +281,55 @@ pub fn find_wire_refs(
                 slot_index: slot.slot_index,
                 slot_generation: slot.generation,
             });
+        }
+    }
+    out
+}
+
+/// Convert a string IPC `Find` query into bounded `WireNodeRef` matches, skipping
+/// `Display::None` subtrees and `Visibility::Hidden` nodes.
+#[must_use]
+pub fn find_wire_refs_with_layout(
+    dom: &SlabDom,
+    styles: &StyleMap,
+    frame_id: u64,
+    origin_id: u64,
+    document_epoch: u64,
+    query_str: &str,
+    limit: u32,
+) -> Vec<WireNodeRef> {
+    let trimmed = query_str.trim();
+    let needle = trimmed.to_ascii_lowercase();
+    let cap = (limit as usize).clamp(1, MAX_NODES_PER_PATCH);
+    let mut out = Vec::new();
+    let mut stack = vec![dom.document_slot()];
+
+    while let Some(slot_idx) = stack.pop() {
+        if out.len() >= cap {
+            break;
+        }
+        let Some(slot) = dom.get(slot_idx) else {
+            continue;
+        };
+        if let Some(style) = styles.get(&slot_idx)
+            && style.display == Display::None
+        {
+            continue;
+        }
+        let is_hidden = styles
+            .get(&slot_idx)
+            .is_some_and(|s| s.visibility == Visibility::Hidden);
+        if !is_hidden && should_emit_slot(slot) && matches_wire_query(dom, slot, &needle) {
+            out.push(WireNodeRef {
+                frame_id,
+                origin_id,
+                document_epoch,
+                slot_index: slot.slot_index,
+                slot_generation: slot.generation,
+            });
+        }
+        for &child in slot.children.iter().rev() {
+            stack.push(child);
         }
     }
     out
