@@ -1,0 +1,37 @@
+# Internal planning, research, and agent session state
+.agents/
+.claude/
+research/
+plans/
+devlog/
+
+# Rust build artifacts
+/target/
+/target-*/
+fuzz/target/
+
+# Machine-local cargo config (copy from .cargo/config.toml.example)
+.cargo/*
+!.cargo/config.toml.example
+
+# Editor, OS, and scratch files
+.DS_Store
+*.swp
+*.swo
+*~
+*.tmp
+*.log
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Benchmark and profiling scratch
+bench-results/
+perf.data
+perf.data.*
+*.perf.data
+flamegraph*.svg

@@ -1,0 +1,16 @@
+# Copy this file to `.cargo/config.toml` (gitignored) for local builds.
+# Keep build artifacts and large test scratch on fast local storage.
+# Never commit `.cargo/config.toml` or a `Cargo.lock` generated with local
+# `[patch.crates-io]` overrides.
+
+[build]
+target-dir = "/mnt/target-shared/axp-browser"
+
+[env]
+TMPDIR = "/mnt/tmp"
+
+# Uncomment to test against a local sibling checkout of `axp`:
+# [patch.crates-io]
+# axp-proto = { path = "../axp/crates/axp-proto" }
+# axp-core = { path = "../axp/crates/axp-core" }
+# axp-transport = { path = "../axp/crates/axp-transport" }

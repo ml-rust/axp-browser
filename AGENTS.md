@@ -1,0 +1,54 @@
+# AGENTS.md
+
+Workspace rules for `axp-browser` — standalone, multi-process Rust browser serving AXP v1.0 natively with on-demand visual presentation.
+
+## Module-Root Wiring Only
+
+- `src/lib.rs` and `src/**/mod.rs` hold ONLY crate/module docs, `mod` declarations, and `pub use` re-exports.
+- NEVER place `fn`, `struct`, `enum`, `trait`, `impl`, `const`, `static`, `type`, `union`, or `macro_rules!` in `lib.rs` or `mod.rs`. Put them in focused sibling files and re-export from the root.
+- Keep `crates/axp-browser-bin/src/main.rs` at `<= 30` lines, delegating directly to `axp_browser_bin::run`.
+
+## File & Function Size Caps
+
+- Keep every non-test `.rs` source module under `crates/` at `<= 800` lines (excluding inline `#[cfg(test)]` blocks). Split growing modules into directory modules (`foo/mod.rs`) early.
+- Keep every function at `<= 100` lines and cognitive complexity `<= 25` (enforced via `clippy.toml` and workspace lints).
+
+## Crate Dependency DAG
+
+Enforced automatically by `scripts/check-hygiene.sh`. Never break these layer boundaries:
+
+| Crate | Allowed workspace deps | Hard prohibitions |
+| --- | --- | --- |
+| `axp-browser-proto` | None | Zero engine, host, IPC, net, sandbox, or `axp-proto` `preview` deps |
+| `axp-browser-sandbox` | None | Zero workspace deps; Linux renderer isolation only |
+| `axp-browser-ipc` | `axp-browser-proto` | Wire framing, `rkyv`+`bytecheck`, `SCM_RIGHTS` only |
+| `axp-browser-net` | `axp-browser-proto` | Zero engine, projection, present, or host deps; never parse HTML/CSS/JS/images |
+| `axp-browser-projection` | `axp-browser-proto` | Zero JS, paint, Skia, WebRender, net, IPC, sandbox, or host deps |
+| `axp-browser-present` | `axp-browser-proto`, `axp-browser-ipc` | Zero engine, host, or net deps |
+| `axp-browser-host` | `axp-browser-proto`, `axp-browser-ipc`, `axp-browser-sandbox`, `axp-browser-net`, `axp-browser-projection`, `axp-browser-present` | Never parse untrusted HTML, CSS, JS, or image bytes in the host process |
+| `axp-browser-bin` | Any library crate | Leaf binary only; no library crate may depend on it |
+
+## Safety & Error Discipline
+
+- `unsafe_code = "deny"` applies workspace-wide. `#[allow(unsafe_code)]` is allowed ONLY inside `crates/axp-browser-ipc` and `crates/axp-browser-sandbox`. Every `unsafe` block requires a `// SAFETY:` comment.
+- NEVER use `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or `unreachable!()` in non-test library code. Return typed `thiserror` errors.
+- Document every public item (`missing_docs = "warn"` with `-D warnings` in CI).
+- Depend only on stable `axp-proto 1.0` capabilities (`default-features = false` on `axp-core` and `axp-transport`).
+
+## Public Repo Hygiene
+
+- Write `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, PR bodies, and commit messages in plain, public-readable English about user-facing behavior and impact.
+- NEVER put internal file paths (`crates/...`, `src/...`), internal Rust symbol names, `.agents/`, `.claude/`, `CLAUDE.md`, `AGENTS.md`, or machine-local paths in public docs, `CHANGELOG.md`, PR bodies, or commit messages.
+- NEVER commit `.cargo/config.toml` or a `Cargo.lock` generated with local `[patch.crates-io]` overrides.
+
+## Build & Validation Gates
+
+- Copy `.cargo/config.toml.example` to `.cargo/config.toml` so `target-dir` and `TMPDIR` live under `/mnt` (never `/`, `/tmp`, or `/data`).
+- Keep at most one consolidated integration test binary per crate (`tests/all.rs`), with helper/topic modules in subdirectories (`tests/<group>/mod.rs`).
+- Run gates in order before committing:
+  1. `bash scripts/check-hygiene.sh`
+  2. `cargo clippy --workspace --all-targets -- -D warnings`
+  3. `cargo nextest run --workspace`
+  4. `cargo test --workspace --doc`
+  5. `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  6. `cargo fmt --all -- --check`
