@@ -361,7 +361,7 @@ async fn shutdown_test_unix_server(server: TestUnixServer) -> TestResult {
 }
 
 async fn open_v1_session(socket_path: &std::path::Path) -> TestResult<(String, String)> {
-    let caps: Vec<String> = axp_browser_host::M1_BROWSER_CAPABILITIES
+    let caps: Vec<String> = axp_browser_host::BROWSER_CAPABILITIES
         .iter()
         .map(|cap| format!("tool:{cap}"))
         .collect();
@@ -389,7 +389,6 @@ async fn open_v1_session(socket_path: &std::path::Path) -> TestResult<(String, S
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unix_socket_axp_v1_index_state_and_shutdown() -> TestResult {
-    use axp_browser_host::M1_BROWSER_CAPABILITIES;
     use serde_json::json;
 
     let srv = spawn_test_unix_server().await?;
@@ -408,7 +407,7 @@ async fn unix_socket_axp_v1_index_state_and_shutdown() -> TestResult {
         .iter()
         .filter_map(|item| item["name"].as_str())
         .collect();
-    for expected in M1_BROWSER_CAPABILITIES {
+    for expected in axp_browser_host::BROWSER_CAPABILITIES {
         assert!(
             caps.contains(expected),
             "missing capability {expected} in {caps:?}"
@@ -906,5 +905,210 @@ async fn unix_socket_browser_act_op_id_replays_idempotently() -> TestResult {
         seq_after_first
     );
 
+    shutdown_test_unix_server(srv).await
+}
+
+async fn setup_control_test_tab(
+    srv: &TestUnixServer,
+    sid: &str,
+    token: &str,
+) -> TestResult<(u64, u64, String)> {
+    use serde_json::json;
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        sid,
+        token,
+        "browser.open",
+        json!({ "url": "https://example.test/control" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+    let initial_gen = opened["result"]["control_generation"]
+        .as_u64()
+        .ok_or("missing control_generation")?;
+
+    srv.adapter.script_mutation(
+        frame_id,
+        vec![WireNodeEntry {
+            slot_index: 1,
+            slot_generation: 1,
+            parent_slot: 0,
+            role: "button".to_string(),
+            label: "Confirm".to_string(),
+            value: None,
+            bounds: [0.0, 0.0, 80.0, 32.0],
+        }],
+        &[],
+    )?;
+    let found = run_cap_job(
+        &srv.socket_path,
+        sid,
+        token,
+        "browser.find",
+        json!({ "tab_id": tab_id, "query": "Confirm", "limit": 1 }),
+    )
+    .await?;
+    let opaque_ref = found["result"]["matches"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+    Ok((tab_id, initial_gen, opaque_ref))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b11_unix_socket_control_takeover_revokes_and_resume_restores() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let (tab_id, initial_gen, opaque_ref) = setup_control_test_tab(&srv, &sid, &token).await?;
+
+    // Human takeover bumps generation, syncs renderer fence, and mints 32-byte hex token.
+    let takeover = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "request_control" }),
+    )
+    .await?;
+    assert_eq!(takeover["status"], "exited", "takeover failed: {takeover}");
+    assert_eq!(takeover["result"]["owner"], "human");
+    assert_eq!(takeover["result"]["renderer_synced"], true);
+    let human_gen = takeover["result"]["control_generation"]
+        .as_u64()
+        .ok_or("missing human control_generation")?;
+    assert_eq!(human_gen, initial_gen + 1);
+    assert_eq!(srv.adapter.live_control_generation(), human_gen);
+    let surface_token = takeover["result"]["surface_token"]
+        .as_str()
+        .ok_or("missing surface_token")?;
+    assert_eq!(surface_token.len(), 64);
+
+    // Subsequent agent action fails while human holds control.
+    let blocked = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({ "opaque_ref": opaque_ref, "action": "activate" }),
+    )
+    .await?;
+    assert_eq!(
+        blocked["status"], "failed",
+        "act must fail under human control: {blocked}"
+    );
+
+    // Resuming releases human control, bumps generation, and restores agent dispatch.
+    let resumed = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "resume" }),
+    )
+    .await?;
+    assert_eq!(resumed["status"], "exited", "resume failed: {resumed}");
+    assert_eq!(resumed["result"]["owner"], "agent");
+    assert_eq!(resumed["result"]["renderer_synced"], true);
+    let resumed_gen = resumed["result"]["control_generation"]
+        .as_u64()
+        .ok_or("missing resumed control_generation")?;
+    assert_eq!(resumed_gen, human_gen + 1);
+    assert_eq!(srv.adapter.live_control_generation(), resumed_gen);
+
+    let after = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({ "opaque_ref": opaque_ref, "action": "activate" }),
+    )
+    .await?;
+    assert_eq!(
+        after["status"], "exited",
+        "act after resume failed: {after}"
+    );
+    assert_eq!(after["result"]["applied"], true);
+
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b09_unix_socket_browser_transfer_commit_and_cancel() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let payload = "axp-transfer-payload-bytes";
+    let committed = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.transfer",
+        json!({
+            "action": "stage_and_commit",
+            "transfer_id": "dl-unix-1",
+            "filename": "../downloads/spec.txt",
+            "data": payload
+        }),
+    )
+    .await?;
+    assert_eq!(committed["status"], "exited", "commit failed: {committed}");
+    assert_eq!(committed["result"]["transfer_id"], "dl-unix-1");
+    assert_eq!(committed["result"]["filename"], "spec.txt");
+    assert_eq!(committed["result"]["bytes"], payload.len() as u64);
+    assert_eq!(
+        committed["result"]["sha256_hex"],
+        axp_browser_net::sha256_hex(payload.as_bytes())
+    );
+    let published_path = committed["result"]["path"]
+        .as_str()
+        .ok_or("missing published path")?;
+    let published_path = std::path::Path::new(published_path);
+    assert_eq!(std::fs::read_to_string(published_path)?, payload);
+
+    let published_dir = published_path
+        .parent()
+        .ok_or("missing published parent dir")?;
+    let cancelled = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.transfer",
+        json!({
+            "action": "cancel",
+            "transfer_id": "dl-unix-cancel",
+            "filename": "abort.txt"
+        }),
+    )
+    .await?;
+    assert_eq!(cancelled["status"], "exited", "cancel failed: {cancelled}");
+    assert_eq!(cancelled["result"]["cancelled"], true);
+
+    let has_cancelled_artifact = std::fs::read_dir(published_dir)?
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains("dl-unix-cancel")
+        });
+    assert!(
+        !has_cancelled_artifact,
+        "cancelled transfer must not publish any file"
+    );
+
+    if let Some(root) = published_dir.parent() {
+        let _ = std::fs::remove_dir_all(root);
+    }
     shutdown_test_unix_server(srv).await
 }

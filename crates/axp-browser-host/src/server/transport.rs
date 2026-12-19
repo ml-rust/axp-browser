@@ -10,7 +10,7 @@ use axp_transport::{AppState, ServerPolicy};
 
 use crate::adapter::EngineAdapter;
 use crate::error::HostError;
-use crate::server::provider::{M1_BROWSER_CAPABILITIES, build_browser_provider};
+use crate::server::provider::{BROWSER_CAPABILITIES, build_browser_provider};
 use crate::server::state::BrowserServerState;
 use crate::server::state_provider::BrowserStateProvider;
 
@@ -37,7 +37,7 @@ pub fn build_browser_app_state<A: EngineAdapter + 'static>(
     adapter: Arc<A>,
 ) -> Result<AppState, HostError> {
     let (runtime, _state) = build_browser_runtime(adapter)?;
-    let default_caps: Vec<axp_proto::Capability> = M1_BROWSER_CAPABILITIES
+    let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
         .iter()
         .map(|cap| axp_proto::Capability(format!("tool:{cap}")))
         .collect();

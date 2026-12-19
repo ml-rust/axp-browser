@@ -13,6 +13,7 @@ categories.workspace = true
 
 [dependencies]
 axp-browser-ipc = { workspace = true }
+axp-browser-net = { workspace = true }
 axp-browser-present = { workspace = true }
 axp-browser-proto = { workspace = true }
 axp-core = { workspace = true }

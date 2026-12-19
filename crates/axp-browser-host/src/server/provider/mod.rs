@@ -1,0 +1,7 @@
+//! In-process AXP `browser.*` provider registering all `M1` and `M2b` capabilities.
+
+mod control_transfer;
+mod handlers;
+mod schemas;
+
+pub use schemas::{BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider};

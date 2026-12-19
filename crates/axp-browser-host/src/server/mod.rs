@@ -5,8 +5,11 @@ mod state;
 mod state_provider;
 mod transport;
 
-pub use provider::{M1_BROWSER_CAPABILITIES, build_browser_provider};
-pub use state::{BrowserServerState, TabRecord, TabSnapshot, decode_hex_opaque_ref, encode_hex};
+pub use provider::{BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider};
+pub use state::{
+    BrowserServerState, TabRecord, TabSnapshot, decode_hex_opaque_ref, encode_hex,
+    mint_surface_token,
+};
 pub use state_provider::BrowserStateProvider;
 pub use transport::{
     build_browser_app_state, build_browser_runtime, serve_browser_unix,

@@ -1,20 +1,25 @@
 //! Shared state and `OpaqueRef` hex helpers for the AXP browser host server.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use axp_browser_net::{TransferBroker, TransferLimits};
 use axp_browser_proto::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
 use axp_core::HostStateStore;
 use tokio::sync::Mutex;
 use zeroize::Zeroize;
 
+use crate::activation::UserActivationState;
 use crate::adapter::EngineAdapter;
 use crate::control::ControlArbiter;
 use crate::error::HostError;
 use crate::receipts::ReceiptLedger;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+const SURFACE_TOKEN_BYTES: usize = 32;
 
 /// Mutable server-side record for a single open browser tab.
 #[derive(Debug, Clone)]
@@ -35,6 +40,8 @@ pub struct TabRecord {
     pub cursor: u64,
     /// Per-tab human/agent control arbiter.
     pub arbiter: ControlArbiter,
+    /// Ephemeral CSPRNG token bound to the currently attached visual surface, if any.
+    pub surface_token: Option<String>,
 }
 
 /// Lock-friendly read-only snapshot of a tab exported to `BrowserStateProvider`.
@@ -80,6 +87,9 @@ impl TabSnapshot {
 pub struct BrowserServerState<A: EngineAdapter + 'static> {
     adapter: Arc<A>,
     receipts: Arc<ReceiptLedger>,
+    transfer_broker: Mutex<TransferBroker>,
+    upload_root: PathBuf,
+    activation: StdMutex<UserActivationState>,
     session_key: SessionKey,
     session_id: u64,
     tabs: Mutex<HashMap<u64, TabRecord>>,
@@ -112,9 +122,17 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         }
         let session_key = SessionKey::from_bytes(key_bytes);
         key_bytes.zeroize();
+        let transfer_dir = default_transfer_root()?;
+        let upload_root = transfer_dir.join("uploads");
+        create_dir_0700(&upload_root)?;
+        let transfer_broker = TransferBroker::new(transfer_dir, TransferLimits::default())
+            .map_err(|err| HostError::Storage(err.to_string()))?;
         Ok(Self {
             adapter,
             receipts,
+            transfer_broker: Mutex::new(transfer_broker),
+            upload_root,
+            activation: StdMutex::new(UserActivationState::new()),
             session_key,
             session_id: 1,
             tabs: Mutex::new(HashMap::new()),
@@ -129,6 +147,31 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn receipts(&self) -> &ReceiptLedger {
         &self.receipts
+    }
+
+    /// Override the host-allowlisted upload root directory (created with mode `0o700` on Unix).
+    pub fn with_upload_root(mut self, upload_root: PathBuf) -> Result<Self, HostError> {
+        create_dir_0700(&upload_root)?;
+        self.upload_root = upload_root;
+        Ok(self)
+    }
+
+    /// Return the host-allowlisted upload root directory for `browser.transfer` `check_upload`.
+    #[must_use]
+    pub fn upload_root(&self) -> &Path {
+        &self.upload_root
+    }
+
+    /// Borrow the async-guarded [`TransferBroker`] for `browser.transfer`.
+    #[must_use]
+    pub fn transfer_broker(&self) -> &Mutex<TransferBroker> {
+        &self.transfer_broker
+    }
+
+    /// Borrow the host-owned [`UserActivationState`] table.
+    #[must_use]
+    pub fn activation(&self) -> &StdMutex<UserActivationState> {
+        &self.activation
     }
 
     /// Attach a [`HostStateStore`] so tab updates emit `state.subscribe` notifications.
@@ -207,6 +250,26 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         self.notify_tab_changed(tab_id, revision);
     }
 
+    /// Mutate an existing tab record under the tab lock, refresh its snapshot, and emit events.
+    pub async fn mutate_tab<F, R>(&self, tab_id: u64, f: F) -> Result<R, HostError>
+    where
+        F: FnOnce(&mut TabRecord) -> R,
+    {
+        let revision = self.next_rev();
+        let (result, snapshot) = {
+            let mut tabs = self.tabs.lock().await;
+            let tab = tabs.get_mut(&tab_id).ok_or(HostError::UnknownTab(tab_id))?;
+            let result = f(tab);
+            let snapshot = TabSnapshot::from_record(tab, revision);
+            (result, snapshot)
+        };
+        if let Ok(mut snaps) = self.snapshots.lock() {
+            snaps.insert(tab_id, snapshot);
+        }
+        self.notify_tab_changed(tab_id, revision);
+        Ok(result)
+    }
+
     /// Return a cloned `TabRecord` for `tab_id`.
     pub async fn get_tab(&self, tab_id: u64) -> Result<TabRecord, HostError> {
         self.tabs
@@ -246,18 +309,28 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
 
     /// Remove a tab record and emit removal events on the attached `HostStateStore`.
     pub async fn remove_tab(&self, tab_id: u64) -> bool {
-        let removed = self.tabs.lock().await.remove(&tab_id).is_some();
+        let removed_root_frame = self
+            .tabs
+            .lock()
+            .await
+            .remove(&tab_id)
+            .map(|tab| tab.root_frame_id);
         if let Ok(mut snaps) = self.snapshots.lock() {
             snaps.remove(&tab_id);
         }
-        if removed {
+        if let Some(root_frame_id) = removed_root_frame {
+            if let Ok(mut activation) = self.activation.lock() {
+                activation.remove_frame(root_frame_id);
+            }
             let revision = self.next_rev();
             if let Some(store) = self.clone_state_store() {
                 store.notify_removed(format!("browser://tabs/{tab_id}/summary"), revision);
                 store.notify_removed(format!("browser://tabs/{tab_id}/rev"), revision);
             }
+            true
+        } else {
+            false
         }
-        removed
     }
 
     /// Return a sorted list of snapshots for all currently open tabs.
@@ -295,6 +368,43 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             );
         }
     }
+}
+
+/// Mint a fresh 32-byte CSPRNG visual surface token encoded as lowercase hex.
+pub fn mint_surface_token() -> Result<String, HostError> {
+    let mut raw = [0u8; SURFACE_TOKEN_BYTES];
+    if let Err(err) = getrandom::fill(&mut raw) {
+        raw.zeroize();
+        return Err(HostError::Entropy(err.to_string()));
+    }
+    let hex = encode_hex(&raw);
+    raw.zeroize();
+    Ok(hex)
+}
+
+fn create_dir_0700(path: &Path) -> Result<(), HostError> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|err| HostError::Storage(err.to_string()))
+}
+
+fn default_transfer_root() -> Result<PathBuf, HostError> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| dur.as_nanos());
+    let path = std::env::temp_dir().join(format!(
+        "axp-browser-transfers-{}-{nonce}",
+        std::process::id()
+    ));
+    create_dir_0700(&path)?;
+    Ok(path)
 }
 
 /// Encode raw bytes as a lowercase hexadecimal string.

@@ -1,6 +1,7 @@
 //! Trusted browser host coordinating AXP `1.0` sessions, authoritative
 //! `FrameTree` ownership, human/agent control arbitration, and brokered services.
 
+mod activation;
 mod adapter;
 mod cache;
 mod control;
@@ -11,6 +12,7 @@ mod server;
 mod socket_adapter;
 mod validity;
 
+pub use activation::{TRANSIENT_ACTIVATION_WINDOW, UserActivationState};
 pub use adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, InProcessTestAdapter, NavigatedState,
     WatermarkState,
@@ -21,9 +23,10 @@ pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
 pub use receipts::{DispatchDecision, HOT_RECEIPT_CAPACITY, ReceiptLedger};
 pub use server::{
-    BrowserServerState, BrowserStateProvider, M1_BROWSER_CAPABILITIES, TabRecord, TabSnapshot,
-    build_browser_app_state, build_browser_provider, build_browser_runtime, decode_hex_opaque_ref,
-    encode_hex, serve_browser_unix, serve_browser_unix_with_shutdown,
+    BROWSER_CAPABILITIES, BrowserServerState, BrowserStateProvider, M1_BROWSER_CAPABILITIES,
+    TabRecord, TabSnapshot, build_browser_app_state, build_browser_provider, build_browser_runtime,
+    decode_hex_opaque_ref, encode_hex, mint_surface_token, serve_browser_unix,
+    serve_browser_unix_with_shutdown,
 };
 pub use socket_adapter::{SocketPairAdapter, serve_renderer_loop};
 pub use validity::{MAX_VALIDITY_NODES, NO_PARENT, NodeValidityTable, ValidityEntry};

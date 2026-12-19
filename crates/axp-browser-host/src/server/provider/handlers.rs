@@ -1,14 +1,10 @@
-//! In-process AXP `browser.*` provider registering all six `M1` capabilities.
+//! Core `M1` capability handlers (`open`, `observe`, `find`, `act`, `wait`, `close`).
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireActionOp, WireObservation};
-use axp_browser_proto::{
-    ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_CLOSE, BROWSER_FIND, BROWSER_OBSERVE,
-    BROWSER_OPEN, BROWSER_WAIT,
-};
-use axp_core::{Error as AxpError, InProcessOutput, InProcessProvider, InvocationContext};
+use axp_browser_proto::{ActionReceipt, ActionStatus};
+use axp_core::{Error as AxpError, InProcessOutput, InvocationContext};
 use serde_json::{Value, json};
 
 use crate::adapter::{ActRequest, EngineAdapter};
@@ -16,6 +12,10 @@ use crate::cache::ObserveConsistency;
 use crate::control::ControlArbiter;
 use crate::error::HostError;
 use crate::receipts::DispatchDecision;
+use crate::server::provider::schemas::{
+    invalid_params, map_host_err, optional_str, optional_u32, optional_u64, require_str,
+    require_u64,
+};
 use crate::server::state::{BrowserServerState, TabRecord, decode_hex_opaque_ref};
 
 const DEFAULT_MAX_NODES: u32 = 256;
@@ -24,188 +24,7 @@ const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5_000;
 const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-/// Stable `M1` capability identifiers registered by [`build_browser_provider`].
-pub const M1_BROWSER_CAPABILITIES: &[&str] = &[
-    BROWSER_OPEN,
-    BROWSER_OBSERVE,
-    BROWSER_FIND,
-    BROWSER_ACT,
-    BROWSER_WAIT,
-    BROWSER_CLOSE,
-];
-
-/// Build the in-process `"browser"` provider wired to `state`.
-pub fn build_browser_provider<A: EngineAdapter + 'static>(
-    state: Arc<BrowserServerState<A>>,
-) -> Result<InProcessProvider, HostError> {
-    let builder = InProcessProvider::builder("browser");
-    let builder = register_open(builder, Arc::clone(&state));
-    let builder = register_observe(builder, Arc::clone(&state));
-    let builder = register_find(builder, Arc::clone(&state));
-    let builder = register_act(builder, Arc::clone(&state));
-    let builder = register_wait(builder, Arc::clone(&state));
-    let builder = register_close(builder, state);
-    builder
-        .build()
-        .map_err(|err| HostError::Server(err.to_string()))
-}
-
-fn register_open<A: EngineAdapter + 'static>(
-    builder: axp_core::InProcessProviderBuilder,
-    state: Arc<BrowserServerState<A>>,
-) -> axp_core::InProcessProviderBuilder {
-    let schema = json!({
-        "type": "object",
-        "properties": { "url": { "type": "string" } },
-        "required": ["url"],
-        "additionalProperties": false
-    });
-    builder.capability(
-        BROWSER_OPEN,
-        "Open a URL in a new browser tab and return its handle.",
-        "browser.open(url: string): object",
-        schema,
-        move |params, _ctx| {
-            let state = Arc::clone(&state);
-            Box::pin(async move { handle_open(&state, params).await })
-        },
-    )
-}
-
-fn register_observe<A: EngineAdapter + 'static>(
-    builder: axp_core::InProcessProviderBuilder,
-    state: Arc<BrowserServerState<A>>,
-) -> axp_core::InProcessProviderBuilder {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "tab_id": { "type": "integer", "minimum": 1 },
-            "consistency": { "type": "string", "enum": ["cached", "consistent", "settled"] },
-            "since_cursor": { "type": "integer", "minimum": 0 },
-            "max_nodes": { "type": "integer", "minimum": 1, "maximum": 4096 }
-        },
-        "required": ["tab_id"],
-        "additionalProperties": false
-    });
-    builder.capability(
-        BROWSER_OBSERVE,
-        "Observe bounded semantic nodes for an open browser tab.",
-        "browser.observe(tab_id: integer, consistency?: string, max_nodes?: integer): object",
-        schema,
-        move |params, _ctx| {
-            let state = Arc::clone(&state);
-            Box::pin(async move { handle_observe(&state, params).await })
-        },
-    )
-}
-
-fn register_find<A: EngineAdapter + 'static>(
-    builder: axp_core::InProcessProviderBuilder,
-    state: Arc<BrowserServerState<A>>,
-) -> axp_core::InProcessProviderBuilder {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "tab_id": { "type": "integer", "minimum": 1 },
-            "query": { "type": "string" },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 256 }
-        },
-        "required": ["tab_id", "query"],
-        "additionalProperties": false
-    });
-    builder.capability(
-        BROWSER_FIND,
-        "Search semantic nodes in a tab and return opaque element refs.",
-        "browser.find(tab_id: integer, query: string, limit?: integer): object",
-        schema,
-        move |params, _ctx| {
-            let state = Arc::clone(&state);
-            Box::pin(async move { handle_find(&state, params).await })
-        },
-    )
-}
-
-fn register_act<A: EngineAdapter + 'static>(
-    builder: axp_core::InProcessProviderBuilder,
-    state: Arc<BrowserServerState<A>>,
-) -> axp_core::InProcessProviderBuilder {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "opaque_ref": { "type": "string" },
-            "action": { "type": "string", "enum": ["activate", "focus", "input_text"] },
-            "text": { "type": "string" },
-            "expected_control_generation": { "type": "integer", "minimum": 0 },
-            "op_id": { "type": "string" },
-            "op_seq": { "type": "integer", "minimum": 0 }
-        },
-        "required": ["opaque_ref", "action"],
-        "additionalProperties": false
-    });
-    builder.capability(
-        BROWSER_ACT,
-        "Execute an authenticated action on a sealed opaque element ref.",
-        "browser.act(opaque_ref: string, action: string, text?: string): object",
-        schema,
-        move |params, _ctx| {
-            let state = Arc::clone(&state);
-            Box::pin(async move { handle_act(&state, params).await })
-        },
-    )
-}
-
-fn register_wait<A: EngineAdapter + 'static>(
-    builder: axp_core::InProcessProviderBuilder,
-    state: Arc<BrowserServerState<A>>,
-) -> axp_core::InProcessProviderBuilder {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "tab_id": { "type": "integer", "minimum": 1 },
-            "min_mutation_seq": { "type": "integer", "minimum": 0 },
-            "query": { "type": "string" },
-            "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 30000 }
-        },
-        "required": ["tab_id"],
-        "additionalProperties": false
-    });
-    builder.capability(
-        BROWSER_WAIT,
-        "Wait until a tab reaches a mutation sequence or query match.",
-        "browser.wait(tab_id: integer, min_mutation_seq?: integer, query?: string): object",
-        schema,
-        move |params, ctx| {
-            let state = Arc::clone(&state);
-            Box::pin(async move { handle_wait(&state, params, ctx).await })
-        },
-    )
-}
-
-fn register_close<A: EngineAdapter + 'static>(
-    builder: axp_core::InProcessProviderBuilder,
-    state: Arc<BrowserServerState<A>>,
-) -> axp_core::InProcessProviderBuilder {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "tab_id": { "type": "integer", "minimum": 1 }
-        },
-        "required": ["tab_id"],
-        "additionalProperties": false
-    });
-    builder.capability(
-        BROWSER_CLOSE,
-        "Close an open browser tab and discard its host state.",
-        "browser.close(tab_id: integer): object",
-        schema,
-        move |params, _ctx| {
-            let state = Arc::clone(&state);
-            Box::pin(async move { handle_close(&state, params).await })
-        },
-    )
-}
-
-async fn handle_open<A: EngineAdapter + 'static>(
+pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
@@ -233,6 +52,7 @@ async fn handle_open<A: EngineAdapter + 'static>(
         mutation_seq: 1,
         cursor: 0,
         arbiter,
+        surface_token: None,
     };
     state.upsert_tab(record).await;
     InProcessOutput::json(&json!({
@@ -245,7 +65,7 @@ async fn handle_open<A: EngineAdapter + 'static>(
     }))
 }
 
-async fn handle_observe<A: EngineAdapter + 'static>(
+pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
@@ -341,7 +161,7 @@ async fn handle_observe<A: EngineAdapter + 'static>(
     }
 }
 
-async fn handle_find<A: EngineAdapter + 'static>(
+pub(crate) async fn handle_find<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
@@ -383,7 +203,7 @@ async fn handle_find<A: EngineAdapter + 'static>(
     }))
 }
 
-async fn handle_act<A: EngineAdapter + 'static>(
+pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
@@ -535,7 +355,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
     }
 }
 
-async fn handle_wait<A: EngineAdapter + 'static>(
+pub(crate) async fn handle_wait<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
     ctx: InvocationContext,
@@ -597,7 +417,7 @@ async fn handle_wait<A: EngineAdapter + 'static>(
     }
 }
 
-async fn handle_close<A: EngineAdapter + 'static>(
+pub(crate) async fn handle_close<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
@@ -640,62 +460,5 @@ fn parse_action_op(params: &Value) -> Result<WireActionOp, AxpError> {
         other => Err(invalid_params(format!(
             "unsupported action `{other}`; expected activate, focus, or input_text"
         ))),
-    }
-}
-
-fn require_str<'a>(params: &'a Value, field: &str) -> Result<&'a str, AxpError> {
-    params
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_params(format!("missing or non-string field `{field}`")))
-}
-
-fn optional_str<'a>(params: &'a Value, field: &str) -> Result<Option<&'a str>, AxpError> {
-    match params.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(invalid_params(format!("field `{field}` must be a string"))),
-    }
-}
-
-fn require_u64(params: &Value, field: &str) -> Result<u64, AxpError> {
-    params
-        .get(field)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| invalid_params(format!("missing or non-integer field `{field}`")))
-}
-
-fn optional_u64(params: &Value, field: &str) -> Result<Option<u64>, AxpError> {
-    match params.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(val) => val.as_u64().map(Some).ok_or_else(|| {
-            invalid_params(format!("field `{field}` must be a non-negative integer"))
-        }),
-    }
-}
-
-fn optional_u32(params: &Value, field: &str) -> Result<Option<u32>, AxpError> {
-    match optional_u64(params, field)? {
-        None => Ok(None),
-        Some(raw) => u32::try_from(raw)
-            .map(Some)
-            .map_err(|_| invalid_params(format!("field `{field}` exceeds u32::MAX"))),
-    }
-}
-
-fn invalid_params(reason: impl Into<String>) -> AxpError {
-    AxpError::InvalidParams {
-        reason: reason.into(),
-    }
-}
-
-fn map_host_err(err: HostError) -> AxpError {
-    match err {
-        HostError::InvalidParams(reason) | HostError::Protocol(reason) => {
-            AxpError::InvalidParams { reason }
-        }
-        other => AxpError::ExecutionFailed {
-            reason: other.to_string(),
-        },
     }
 }
