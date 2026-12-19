@@ -16,6 +16,8 @@ mod spawn;
 #[cfg(unix)]
 mod supervisor;
 mod validity;
+#[cfg(target_os = "linux")]
+mod viewer;
 
 pub use activation::{TRANSIENT_ACTIVATION_WINDOW, UserActivationState};
 pub use adapter::{
@@ -42,3 +44,7 @@ pub use spawn::{
 #[cfg(unix)]
 pub use supervisor::SupervisedRenderer;
 pub use validity::{MAX_VALIDITY_NODES, NO_PARENT, NodeValidityTable, ValidityEntry};
+#[cfg(target_os = "linux")]
+pub use viewer::{
+    TakeoverSnapshot, ViewerBridge, attach_and_takeover, publish_live_frame, release_to_agent,
+};

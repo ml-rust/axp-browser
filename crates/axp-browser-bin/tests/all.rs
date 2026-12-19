@@ -634,6 +634,277 @@ async fn supervised_renderer_recovers_from_crash_and_reconciles_receipt_ledger()
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+const TAKEOVER_PORTAL_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<style>
+  header { display: block; background-color: #102030; color: #ffffff; height: 48px; }
+  input { display: block; width: 220px; height: 32px; }
+  button { display: block; width: 160px; height: 32px; }
+  #status { display: block; height: 24px; }
+</style>
+</head>
+<body>
+  <header>Supplier Quote Portal</header>
+  <div id="status">draft-ready</div>
+  <input id="po-input" type="text" value="PO-000" aria-label="PO Number" />
+  <button id="save" type="button">Save Draft</button>
+  <script>
+    var el = document.getElementById("status");
+    if (el) {
+      el.textContent = "js-live";
+    }
+  </script>
+</body>
+</html>
+"#;
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_sideband_takeover_streams_memfd_and_preserves_live_state() -> TestResult {
+    use axp_browser_host::{
+        ChildRendererConfig, ControlArbiter, EngineAdapter, SupervisedRenderer,
+        attach_and_takeover, release_to_agent,
+    };
+    use axp_browser_ipc::WireObservation;
+    use axp_browser_present::PresentationMode;
+    use axp_browser_proto::ControlOwner;
+
+    let (url, shutdown_tx, server_task) =
+        spawn_html_server(TAKEOVER_PORTAL_HTML, "/takeover-live").await?;
+    let config = ChildRendererConfig {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: false,
+        open_timeout: Duration::from_secs(5),
+    };
+    let supervisor = SupervisedRenderer::start(config).await?;
+    assert_ne!(
+        supervisor.pid().await.ok_or("missing child pid")?,
+        std::process::id()
+    );
+
+    let (nav, input_ref, button_ref) = prepare_draft_page(&supervisor, &url).await?;
+    let (mut server, mut client) = open_authenticated_sideband("m4-live-sideband-token").await?;
+    let mut arbiter = ControlArbiter::default();
+    let snap = attach_and_takeover(
+        &supervisor,
+        &mut arbiter,
+        nav.frame_id,
+        0,
+        &server,
+        320,
+        240,
+    )
+    .await?;
+    assert!(
+        snap.takeover_ms <= 250,
+        "warm takeover exceeded 250ms budget: {}ms",
+        snap.takeover_ms
+    );
+    assert_eq!(snap.control_generation, 1);
+    assert_eq!(arbiter.owner(), ControlOwner::Human);
+    assert_eq!(arbiter.mode(), PresentationMode::HumanControl);
+
+    verify_received_memfd_and_ack(&mut server, &mut client, nav.frame_id, &snap).await?;
+    verify_stale_rejection_and_human_edit(&supervisor, &arbiter, &nav, &input_ref, &button_ref, 1)
+        .await?;
+
+    let resumed_gen = release_to_agent(&supervisor, &mut arbiter, false).await?;
+    assert_eq!(resumed_gen, 2);
+    assert_eq!(arbiter.owner(), ControlOwner::Agent);
+    arbiter.check_agent_dispatch(Some(resumed_gen))?;
+
+    let WireObservation::Patch(post_patch) = supervisor.observe(nav.frame_id, None, 64).await?
+    else {
+        return Err("expected post-release projection patch".into());
+    };
+    assert_eq!(post_patch.document_epoch, nav.document_epoch);
+    assert!(
+        post_patch
+            .nodes
+            .iter()
+            .any(|node| node.value.as_deref() == Some("PO-1042-human-final")),
+        "expected agent to observe human-updated draft value: {:?}",
+        post_patch.nodes
+    );
+
+    let _ = supervisor.terminate_child().await;
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn prepare_draft_page(
+    supervisor: &axp_browser_host::SupervisedRenderer,
+    url: &str,
+) -> TestResult<(
+    axp_browser_host::NavigatedState,
+    axp_browser_ipc::WireNodeRef,
+    axp_browser_ipc::WireNodeRef,
+)> {
+    use axp_browser_host::{ActRequest, EngineAdapter};
+    use axp_browser_ipc::{WireActionOp, WireObservation};
+
+    let nav = supervisor.open_url(1, url).await?;
+    let WireObservation::Patch(initial_patch) = supervisor.observe(nav.frame_id, None, 64).await?
+    else {
+        return Err("expected initial projection patch".into());
+    };
+    assert!(
+        initial_patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("js-live")),
+        "expected JS-mutated text in initial patch: {:?}",
+        initial_patch.nodes
+    );
+
+    let input_ref = supervisor
+        .find(nav.frame_id, "textbox", 5)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("missing textbox input match")?;
+    let button_ref = supervisor
+        .find(nav.frame_id, "Save Draft", 5)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("missing Save Draft button")?;
+
+    let agent_draft = supervisor
+        .act(ActRequest {
+            frame_id: nav.frame_id,
+            origin_id: nav.origin_id,
+            document_epoch: nav.document_epoch,
+            control_generation: 0,
+            slot_index: input_ref.slot_index,
+            slot_generation: input_ref.slot_generation,
+            op: WireActionOp::InputText {
+                text: "PO-1042-draft".to_owned(),
+            },
+        })
+        .await?;
+    assert!(agent_draft.applied, "expected agent draft input to apply");
+    Ok((nav, input_ref, button_ref))
+}
+
+#[cfg(target_os = "linux")]
+async fn open_authenticated_sideband(token: &str) -> TestResult<(SidebandServer, SidebandClient)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let uid = std::fs::metadata("/proc/self")?.uid();
+    let (host_stream, viewer_stream) = UnixStream::pair()?;
+    let expected_token = token.to_owned();
+    let auth_task = tokio::spawn(async move {
+        SidebandServer::authenticate_viewer(host_stream, &expected_token, uid).await
+    });
+    let client = SidebandClient::connect_authenticated(viewer_stream, token).await?;
+    let server = auth_task.await??;
+    Ok((server, client))
+}
+
+#[cfg(target_os = "linux")]
+async fn verify_received_memfd_and_ack(
+    server: &mut SidebandServer,
+    client: &mut SidebandClient,
+    expected_frame_id: u64,
+    snap: &axp_browser_host::TakeoverSnapshot,
+) -> TestResult {
+    let (meta, fd) = client.recv_frame().await?;
+    assert_eq!(meta.frame_id, expected_frame_id);
+    assert_eq!(meta.width, snap.width);
+    assert_eq!(meta.height, snap.height);
+    assert_eq!(meta.byte_len, snap.byte_len);
+
+    let mut file = std::fs::File::from(fd);
+    let mut rgba = Vec::new();
+    file.read_to_end(&mut rgba)?;
+    assert_eq!(
+        usize::try_from(meta.width)? * usize::try_from(meta.height)? * 4,
+        rgba.len()
+    );
+    assert!(
+        rgba.iter().any(|&b| b != 0),
+        "expected non-zero pixels in captured memfd frame"
+    );
+
+    let ack = ViewerInputEvent::AckFrame {
+        frame_id: meta.frame_id,
+    };
+    client.send_input(&ack).await?;
+    assert_eq!(server.recv_input().await?, ack);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn verify_stale_rejection_and_human_edit(
+    supervisor: &axp_browser_host::SupervisedRenderer,
+    arbiter: &axp_browser_host::ControlArbiter,
+    nav: &axp_browser_host::NavigatedState,
+    input_ref: &axp_browser_ipc::WireNodeRef,
+    button_ref: &axp_browser_ipc::WireNodeRef,
+    human_gen: u64,
+) -> TestResult {
+    use axp_browser_host::{ActRequest, EngineAdapter, HostError};
+    use axp_browser_ipc::WireActionOp;
+
+    assert_eq!(
+        arbiter.check_agent_dispatch(Some(0)),
+        Err(HostError::HumanControlActive {
+            generation: human_gen
+        })
+    );
+    let stale_act = supervisor
+        .act(ActRequest {
+            frame_id: nav.frame_id,
+            origin_id: nav.origin_id,
+            document_epoch: nav.document_epoch,
+            control_generation: 0,
+            slot_index: button_ref.slot_index,
+            slot_generation: button_ref.slot_generation,
+            op: WireActionOp::Activate,
+        })
+        .await;
+    assert!(
+        matches!(
+            stale_act,
+            Err(HostError::RendererError { .. } | HostError::StaleControlGeneration { .. })
+        ),
+        "expected stale control_generation rejection from child, got {stale_act:?}"
+    );
+
+    let human_edit = supervisor
+        .act(ActRequest {
+            frame_id: nav.frame_id,
+            origin_id: nav.origin_id,
+            document_epoch: nav.document_epoch,
+            control_generation: human_gen,
+            slot_index: input_ref.slot_index,
+            slot_generation: input_ref.slot_generation,
+            op: WireActionOp::InputText {
+                text: "PO-1042-human-final".to_owned(),
+            },
+        })
+        .await?;
+    assert!(human_edit.applied, "expected human input edit to apply");
+    let human_click = supervisor
+        .act(ActRequest {
+            frame_id: nav.frame_id,
+            origin_id: nav.origin_id,
+            document_epoch: nav.document_epoch,
+            control_generation: human_gen,
+            slot_index: button_ref.slot_index,
+            slot_generation: button_ref.slot_generation,
+            op: WireActionOp::Activate,
+        })
+        .await?;
+    assert!(human_click.applied, "expected human button click to apply");
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn spawn_html_server(
     html: &'static str,
