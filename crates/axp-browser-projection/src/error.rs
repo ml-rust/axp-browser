@@ -51,4 +51,22 @@ pub enum ProjectionError {
         /// Maximum number of structural entries permitted in the ring.
         capacity: usize,
     },
+
+    /// Semantic query supplied more predicates than permitted.
+    #[error("semantic query has {actual} predicates, exceeding limit of {max}")]
+    TooManyPredicates {
+        /// Maximum allowed predicate count.
+        max: usize,
+        /// Supplied predicate count.
+        actual: usize,
+    },
+
+    /// Semantic query predicate failed validation.
+    #[error("invalid query predicate for field `{field}`: {reason}")]
+    InvalidQueryPredicate {
+        /// Predicate target field name.
+        field: String,
+        /// Human-readable reason the predicate was rejected.
+        reason: String,
+    },
 }

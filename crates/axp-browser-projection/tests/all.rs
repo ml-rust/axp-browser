@@ -1,9 +1,10 @@
 //! Consolidated integration smoke tests for `axp-browser-projection`.
 
 use axp_browser_projection::{
-    CoalescingDirtyMap, DeltaOp, DirtyMask, NO_PARENT_SLOT, ProjectedNode, ProjectedTree,
-    ProjectionError, ProjectionLifecycle, ProjectionPhase, RelationKind, ReverseRelationCache,
-    SlotIndex, StructuralJournal, apply_delta, compute_reparenting_lca,
+    CoalescingDirtyMap, DeltaOp, DirtyMask, MAX_QUERY_PREDICATES, NO_PARENT_SLOT, ProjectedItem,
+    ProjectedNode, ProjectedTree, ProjectionError, ProjectionLifecycle, ProjectionPhase, QueryOp,
+    QueryPredicate, RelationKind, ReverseRelationCache, SemanticQuery, SlotIndex,
+    StructuralJournal, apply_delta, compute_reparenting_lca, execute_query,
 };
 
 fn make_node(
@@ -186,4 +187,252 @@ fn reverse_aria_invalidation_dirties_dependents_and_ancestors() {
             .iter()
             .all(|(_, mask)| mask.contains(DirtyMask::ATTRIBUTES))
     );
+}
+
+fn sample_query_items() -> Vec<ProjectedItem> {
+    let mut item1 = ProjectedItem {
+        slot_index: 1,
+        generation: 1,
+        role: "row".to_owned(),
+        name: "Alpha Bearing".to_owned(),
+        value: Some("42.5".to_owned()),
+        text: Some("In stock".to_owned()),
+        live_region: false,
+        enabled: Some(true),
+        focused: Some(false),
+        selected: Some(true),
+        expanded: None,
+        attributes: std::collections::BTreeMap::new(),
+    };
+    item1
+        .attributes
+        .insert("price".to_owned(), "19.99".to_owned());
+    item1
+        .attributes
+        .insert("sku".to_owned(), "SKU-001".to_owned());
+
+    let mut item2 = ProjectedItem {
+        slot_index: 2,
+        generation: 3,
+        role: "row".to_owned(),
+        name: "Beta Gasket".to_owned(),
+        value: Some("100".to_owned()),
+        text: Some("Low stock".to_owned()),
+        live_region: false,
+        enabled: Some(true),
+        focused: Some(true),
+        selected: Some(false),
+        expanded: Some(true),
+        attributes: std::collections::BTreeMap::new(),
+    };
+    item2
+        .attributes
+        .insert("price".to_owned(), "50.00".to_owned());
+    item2
+        .attributes
+        .insert("sku".to_owned(), "SKU-002".to_owned());
+
+    let mut item3 = ProjectedItem {
+        slot_index: 3,
+        generation: 1,
+        role: "row".to_owned(),
+        name: "Gamma Bearing".to_owned(),
+        value: None,
+        text: Some("Backorder".to_owned()),
+        live_region: false,
+        enabled: Some(false),
+        focused: None,
+        selected: None,
+        expanded: None,
+        attributes: std::collections::BTreeMap::new(),
+    };
+    item3
+        .attributes
+        .insert("price".to_owned(), "120.5".to_owned());
+
+    let item4 = ProjectedItem {
+        slot_index: 4,
+        generation: 2,
+        role: "button".to_owned(),
+        name: "Submit Order".to_owned(),
+        value: None,
+        text: None,
+        live_region: false,
+        enabled: Some(true),
+        focused: Some(false),
+        selected: Some(false),
+        expanded: Some(false),
+        attributes: std::collections::BTreeMap::new(),
+    };
+
+    vec![item1, item2, item3, item4]
+}
+
+#[test]
+fn query_planner_filters_eq_contains_numeric_exists_and_select() -> Result<(), ProjectionError> {
+    let items = sample_query_items();
+
+    // Eq + numeric Lt + select projection.
+    let res = execute_query(
+        &items,
+        &SemanticQuery {
+            role: Some("ROW".to_owned()),
+            name_contains: None,
+            predicates: vec![
+                QueryPredicate {
+                    field: "sku".to_owned(),
+                    op: QueryOp::Eq,
+                    value: "SKU-001".to_owned(),
+                },
+                QueryPredicate {
+                    field: "price".to_owned(),
+                    op: QueryOp::Lt,
+                    value: "25".to_owned(),
+                },
+            ],
+            select: vec!["name".to_owned(), "price".to_owned(), "enabled".to_owned()],
+            limit: 10,
+        },
+    )?;
+    assert!(!res.truncated);
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0].slot_index, 1);
+    assert_eq!(res.rows[0].generation, 1);
+    assert_eq!(res.rows[0].fields.len(), 3);
+    assert_eq!(
+        res.rows[0].fields.get("name").map(String::as_str),
+        Some("Alpha Bearing")
+    );
+    assert_eq!(
+        res.rows[0].fields.get("price").map(String::as_str),
+        Some("19.99")
+    );
+    assert_eq!(
+        res.rows[0].fields.get("enabled").map(String::as_str),
+        Some("true")
+    );
+
+    // Contains + numeric Gte.
+    let gte_res = execute_query(
+        &items,
+        &SemanticQuery {
+            role: None,
+            name_contains: Some("bearing".to_owned()),
+            predicates: vec![
+                QueryPredicate {
+                    field: "text".to_owned(),
+                    op: QueryOp::Contains,
+                    value: "BACK".to_owned(),
+                },
+                QueryPredicate {
+                    field: "price".to_owned(),
+                    op: QueryOp::Gte,
+                    value: "120.5".to_owned(),
+                },
+            ],
+            select: vec!["role".to_owned(), "name".to_owned()],
+            limit: 10,
+        },
+    )?;
+    assert_eq!(gte_res.rows.len(), 1);
+    assert_eq!(gte_res.rows[0].slot_index, 3);
+    assert!(!gte_res.truncated);
+
+    // Exists filter on optional `value`.
+    let exists_res = execute_query(
+        &items,
+        &SemanticQuery {
+            role: None,
+            name_contains: None,
+            predicates: vec![QueryPredicate {
+                field: "value".to_owned(),
+                op: QueryOp::Exists,
+                value: String::new(),
+            }],
+            select: vec!["name".to_owned(), "value".to_owned()],
+            limit: 10,
+        },
+    )?;
+    assert_eq!(exists_res.rows.len(), 2);
+    assert!(!exists_res.truncated);
+    Ok(())
+}
+
+#[test]
+fn query_planner_rejects_nan_infinity_and_excess_predicates() {
+    let items = sample_query_items();
+
+    for bad in ["NaN", "inf", "-inf", "abc"] {
+        let err = execute_query(
+            &items,
+            &SemanticQuery {
+                predicates: vec![QueryPredicate {
+                    field: "price".to_owned(),
+                    op: QueryOp::Gt,
+                    value: bad.to_owned(),
+                }],
+                limit: 10,
+                ..SemanticQuery::default()
+            },
+        );
+        assert!(matches!(
+            err,
+            Err(ProjectionError::InvalidQueryPredicate { .. })
+        ));
+    }
+
+    let too_many: Vec<QueryPredicate> = (0..=MAX_QUERY_PREDICATES)
+        .map(|i| QueryPredicate {
+            field: format!("k{i}"),
+            op: QueryOp::Exists,
+            value: String::new(),
+        })
+        .collect();
+    let err = execute_query(
+        &items,
+        &SemanticQuery {
+            predicates: too_many,
+            limit: 10,
+            ..SemanticQuery::default()
+        },
+    );
+    assert_eq!(
+        err,
+        Err(ProjectionError::TooManyPredicates {
+            max: MAX_QUERY_PREDICATES,
+            actual: MAX_QUERY_PREDICATES + 1,
+        })
+    );
+}
+
+#[test]
+fn query_planner_limit_and_truncated_exactness() -> Result<(), ProjectionError> {
+    let items = sample_query_items();
+
+    // Exactly 3 rows match role="row"; limit=3 must report truncated=false.
+    let exact = execute_query(
+        &items,
+        &SemanticQuery {
+            role: Some("row".to_owned()),
+            limit: 3,
+            ..SemanticQuery::default()
+        },
+    )?;
+    assert_eq!(exact.rows.len(), 3);
+    assert!(!exact.truncated);
+    assert_eq!(exact.scanned, 4);
+
+    // With limit=2, scanning stops as soon as the 3rd matching row is seen.
+    let trunc = execute_query(
+        &items,
+        &SemanticQuery {
+            role: Some("row".to_owned()),
+            limit: 2,
+            ..SemanticQuery::default()
+        },
+    )?;
+    assert_eq!(trunc.rows.len(), 2);
+    assert!(trunc.truncated);
+    assert_eq!(trunc.scanned, 3);
+    Ok(())
 }

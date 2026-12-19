@@ -7,6 +7,7 @@ mod delta;
 mod dirty;
 mod error;
 mod lifecycle;
+mod query;
 mod relations;
 
 pub use delta::{
@@ -16,4 +17,8 @@ pub use delta::{
 pub use dirty::{CoalescingDirtyMap, DirtyMask, SlotIndex};
 pub use error::ProjectionError;
 pub use lifecycle::{ProjectionLifecycle, ProjectionPhase};
+pub use query::{
+    MAX_QUERY_LIMIT, MAX_QUERY_PREDICATES, ProjectedItem, QueryOp, QueryPlanResult, QueryPredicate,
+    QueryRow, SemanticQuery, execute_query,
+};
 pub use relations::{RelationKind, ReverseRelationCache};
