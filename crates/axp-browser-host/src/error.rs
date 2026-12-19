@@ -53,4 +53,24 @@ pub enum HostError {
     /// Fault injected by a test adapter.
     #[error("injected adapter fault: {0}")]
     FaultInjected(String),
+
+    /// Tab identifier was not found in the host server state.
+    #[error("unknown tab id: {0}")]
+    UnknownTab(u64),
+
+    /// Caller supplied invalid parameters to a browser capability.
+    #[error("invalid params: {0}")]
+    InvalidParams(String),
+
+    /// Protocol or `OpaqueRef` verification error.
+    #[error("protocol error: {0}")]
+    Protocol(String),
+
+    /// Failed to obtain cryptographic entropy for session keys.
+    #[error("entropy error: {0}")]
+    Entropy(String),
+
+    /// AXP runtime or transport policy initialization error.
+    #[error("server error: {0}")]
+    Server(String),
 }

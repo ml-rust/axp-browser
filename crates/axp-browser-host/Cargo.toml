@@ -15,9 +15,15 @@ categories.workspace = true
 axp-browser-ipc = { workspace = true }
 axp-browser-present = { workspace = true }
 axp-browser-proto = { workspace = true }
+axp-core = { workspace = true }
 axp-proto = { workspace = true }
+axp-transport = { workspace = true }
+getrandom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+zeroize = { workspace = true }
 
 [lints]
 workspace = true

@@ -6,6 +6,7 @@ mod cache;
 mod control;
 mod error;
 mod frame_tree;
+mod server;
 mod socket_adapter;
 mod validity;
 
@@ -17,5 +18,10 @@ pub use cache::{CachedObservation, ObservationCache, ObserveConsistency};
 pub use control::{ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, host_protocol_version};
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
+pub use server::{
+    BrowserServerState, BrowserStateProvider, M1_BROWSER_CAPABILITIES, TabRecord, TabSnapshot,
+    build_browser_app_state, build_browser_provider, build_browser_runtime, decode_hex_opaque_ref,
+    encode_hex, serve_browser_unix, serve_browser_unix_with_shutdown,
+};
 pub use socket_adapter::{SocketPairAdapter, serve_renderer_loop};
 pub use validity::{MAX_VALIDITY_NODES, NO_PARENT, NodeValidityTable, ValidityEntry};

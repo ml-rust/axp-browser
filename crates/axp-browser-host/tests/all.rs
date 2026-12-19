@@ -296,3 +296,430 @@ async fn ipc_drop_fails_in_flight_act_cleanly() -> Result<(), HostError> {
     dropper.await.expect("dropper join");
     Ok(())
 }
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+struct TestUnixServer {
+    dir: std::path::PathBuf,
+    socket_path: std::path::PathBuf,
+    adapter: std::sync::Arc<InProcessTestAdapter>,
+    shutdown_tx: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+async fn spawn_test_unix_server() -> TestResult<TestUnixServer> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{build_browser_app_state, serve_browser_unix_with_shutdown};
+    use tokio::sync::oneshot;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("axp-browser-test-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("axp.sock");
+
+    let adapter = Arc::new(InProcessTestAdapter::new());
+    let app_state = build_browser_app_state(Arc::clone(&adapter))?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_path = socket_path.clone();
+    let task = tokio::spawn(async move {
+        serve_browser_unix_with_shutdown(&server_path, app_state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    for _ in 0..50 {
+        if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {
+            return Ok(TestUnixServer {
+                dir,
+                socket_path,
+                adapter,
+                shutdown_tx,
+                task,
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Err("unix socket never became ready".into())
+}
+
+async fn shutdown_test_unix_server(server: TestUnixServer) -> TestResult {
+    let _ = server.shutdown_tx.send(());
+    server.task.await??;
+    assert!(
+        !server.socket_path.exists(),
+        "socket file should be cleaned up"
+    );
+    let _ = std::fs::remove_dir_all(&server.dir);
+    Ok(())
+}
+
+async fn open_v1_session(socket_path: &std::path::Path) -> TestResult<(String, String)> {
+    let caps: Vec<String> = axp_browser_host::M1_BROWSER_CAPABILITIES
+        .iter()
+        .map(|cap| format!("tool:{cap}"))
+        .collect();
+    let open = unix_rpc(
+        socket_path,
+        "session.open",
+        serde_json::json!({
+            "protocol_version": "1.0.0",
+            "sandbox_tier": "dev-none",
+            "capabilities": caps,
+        }),
+    )
+    .await?;
+    assert!(open.get("error").is_none(), "session.open error: {open}");
+    let sid = open["result"]["session_id"]
+        .as_str()
+        .ok_or("missing session_id")?
+        .to_owned();
+    let token = open["result"]["cap_token"]
+        .as_str()
+        .ok_or("missing cap_token")?
+        .to_owned();
+    Ok((sid, token))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unix_socket_axp_v1_index_state_and_shutdown() -> TestResult {
+    use axp_browser_host::M1_BROWSER_CAPABILITIES;
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let index = unix_rpc(
+        &srv.socket_path,
+        "axp.index",
+        json!({ "session_id": sid, "cap_token": token }),
+    )
+    .await?;
+    assert!(index.get("error").is_none(), "axp.index error: {index}");
+    let caps: Vec<&str> = index["result"]["entries"]
+        .as_array()
+        .ok_or("missing entries array")?
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    for expected in M1_BROWSER_CAPABILITIES {
+        assert!(
+            caps.contains(expected),
+            "missing capability {expected} in {caps:?}"
+        );
+    }
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/state" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited", "open failed: {opened}");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+
+    for leaf in ["summary", "rev"] {
+        let uri = format!("browser://tabs/{tab_id}/{leaf}");
+        let resp = unix_rpc(
+            &srv.socket_path,
+            "state.read",
+            json!({ "session_id": sid, "cap_token": token, "uri": uri }),
+        )
+        .await?;
+        assert!(resp.get("error").is_none(), "state.read {leaf}: {resp}");
+        assert_eq!(resp["result"]["value"]["tab_id"], tab_id);
+    }
+
+    let closed = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.close",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    assert_eq!(closed["status"], "exited");
+    assert_eq!(closed["result"]["closed"], true);
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unix_socket_axp_v1_observe_find_act_and_wait() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/app" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited", "open failed: {opened}");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+
+    srv.adapter.script_mutation(
+        frame_id,
+        vec![WireNodeEntry {
+            slot_index: 1,
+            slot_generation: 1,
+            parent_slot: 0,
+            role: "button".to_string(),
+            label: "Submit".to_string(),
+            value: None,
+            bounds: [12.0, 24.0, 100.0, 36.0],
+        }],
+        &[],
+    )?;
+
+    let obs_consistent = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "consistent" }),
+    )
+    .await?;
+    assert_eq!(obs_consistent["status"], "exited");
+    assert_eq!(obs_consistent["result"]["unchanged"], false);
+    assert_eq!(
+        obs_consistent["result"]["nodes"]
+            .as_array()
+            .ok_or("missing nodes")?
+            .len(),
+        2
+    );
+
+    let obs_cached = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "cached" }),
+    )
+    .await?;
+    assert_eq!(obs_cached["status"], "exited");
+    assert_eq!(obs_cached["result"]["unchanged"], true);
+
+    assert_find_act_and_wait(&srv.socket_path, &sid, &token, tab_id).await?;
+    shutdown_test_unix_server(srv).await
+}
+
+async fn assert_find_act_and_wait(
+    socket_path: &std::path::Path,
+    sid: &str,
+    token: &str,
+    tab_id: u64,
+) -> TestResult {
+    use serde_json::json;
+
+    let found = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.find",
+        json!({ "tab_id": tab_id, "query": "Submit", "limit": 5 }),
+    )
+    .await?;
+    assert_eq!(found["status"], "exited");
+    let valid_ref = found["result"]["matches"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+    assert_eq!(valid_ref.len(), 128);
+
+    let acted = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.act",
+        json!({ "opaque_ref": valid_ref, "action": "activate" }),
+    )
+    .await?;
+    assert_eq!(acted["status"], "exited", "valid act failed: {acted}");
+    assert_eq!(acted["result"]["applied"], true);
+    let post_seq = acted["result"]["mutation_seq"]
+        .as_u64()
+        .ok_or("missing mutation_seq")?;
+
+    let mut tampered = valid_ref;
+    let flipped = if tampered.starts_with('0') { '1' } else { '0' };
+    tampered.replace_range(0..1, &flipped.to_string());
+    let bad_act = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.act",
+        json!({ "opaque_ref": tampered, "action": "activate" }),
+    )
+    .await?;
+    assert_eq!(
+        bad_act["status"], "failed",
+        "tampered act must fail: {bad_act}"
+    );
+
+    let waited = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.wait",
+        json!({
+            "tab_id": tab_id,
+            "min_mutation_seq": post_seq,
+            "query": "Submit",
+            "timeout_ms": 500
+        }),
+    )
+    .await?;
+    assert_eq!(waited["status"], "exited");
+    assert_eq!(waited["result"]["satisfied"], true);
+    Ok(())
+}
+
+async fn run_cap_job(
+    socket_path: &std::path::Path,
+    sid: &str,
+    token: &str,
+    name: &str,
+    params: serde_json::Value,
+) -> TestResult<serde_json::Value> {
+    let start = unix_rpc(
+        socket_path,
+        "job.start",
+        serde_json::json!({
+            "session_id": sid,
+            "cap_token": token,
+            "kind": "capability",
+            "name": name,
+            "params": params,
+        }),
+    )
+    .await?;
+    assert!(start.get("error").is_none(), "job.start {name}: {start}");
+    let jid = start["result"]["job_id"]
+        .as_str()
+        .ok_or("missing job_id")?
+        .to_owned();
+
+    let mut terminal_status = String::new();
+    for _ in 0..100 {
+        let status = unix_rpc(
+            socket_path,
+            "job.status",
+            serde_json::json!({ "session_id": sid, "cap_token": token, "job_id": jid }),
+        )
+        .await?;
+        let disc = status["result"]["status"]["status"].as_str().unwrap_or("");
+        if matches!(disc, "exited" | "killed" | "failed") {
+            terminal_status = disc.to_owned();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!terminal_status.is_empty(), "job {name} timed out");
+
+    let sse = unix_http_get(
+        socket_path,
+        &format!("/job/attach?session_id={sid}&job_id={jid}"),
+        Some(token),
+    )
+    .await?;
+    let mut result_val = serde_json::Value::Null;
+    for line in sse.lines() {
+        if let Some(data) = line.strip_prefix("data:")
+            && let Ok(frame) = serde_json::from_str::<serde_json::Value>(data.trim())
+            && frame["kind"] == "result"
+        {
+            result_val = frame["value"].clone();
+        }
+    }
+    Ok(serde_json::json!({
+        "status": terminal_status,
+        "result": result_val,
+    }))
+}
+
+async fn unix_rpc(
+    socket_path: &std::path::Path,
+    method: &str,
+    params: serde_json::Value,
+) -> TestResult<serde_json::Value> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let resp_body = unix_http_exchange(socket_path, req.as_bytes()).await?;
+    Ok(serde_json::from_str(&resp_body)?)
+}
+
+async fn unix_http_get(
+    socket_path: &std::path::Path,
+    path: &str,
+    bearer: Option<&str>,
+) -> TestResult<String> {
+    let auth = bearer.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n");
+    unix_http_exchange(socket_path, req.as_bytes()).await
+}
+
+async fn unix_http_exchange(socket_path: &std::path::Path, request: &[u8]) -> TestResult<String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+    stream.write_all(request).await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let text = String::from_utf8(raw)?;
+    let (headers, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or("missing http header separator")?;
+    let is_chunked = headers.lines().any(|l| {
+        l.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
+    if is_chunked {
+        Ok(decode_chunked_body(body))
+    } else {
+        Ok(body.to_owned())
+    }
+}
+
+fn decode_chunked_body(mut input: &str) -> String {
+    let mut out = String::new();
+    while let Some((size_line, rest)) = input.split_once("\r\n") {
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        if size == 0 || rest.len() < size {
+            break;
+        }
+        out.push_str(&rest[..size]);
+        input = rest[size..].strip_prefix("\r\n").unwrap_or(&rest[size..]);
+    }
+    out
+}
