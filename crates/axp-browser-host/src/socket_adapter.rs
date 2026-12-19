@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axp_browser_ipc::{
-    FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError, RendererToHost,
-    WireNodeRef, WireObservation, WireRequest, WireResponse,
+    FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError, MAX_FRAME_BYTES,
+    RendererToHost, WireNodeRef, WireObservation, WireRequest, WireResponse,
 };
+use axp_browser_net::LoopbackHttpClient;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::adapter::{
@@ -52,11 +53,22 @@ impl Drop for PendingGuard {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+const MAX_IPC_HTML_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
+const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OriginTuple {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+#[derive(Debug, Clone)]
 struct FrameMeta {
     tab_id: u64,
     origin_id: u64,
     document_epoch: u64,
+    origin: Option<OriginTuple>,
 }
 
 #[derive(Debug, Default)]
@@ -127,6 +139,7 @@ impl SocketPairAdapter {
                 tab_id,
                 origin_id,
                 document_epoch,
+                origin: None,
             },
         );
     }
@@ -222,6 +235,7 @@ impl SocketPairAdapter {
                 tab_id: nav.tab_id,
                 origin_id: nav.origin_id,
                 document_epoch: nav.document_epoch,
+                origin: parse_origin(&nav.url),
             },
         );
         state.cache.invalidate_frame(nav.frame_id);
@@ -237,26 +251,61 @@ impl SocketPairAdapter {
             let meta = state
                 .frames
                 .get(&frame_id)
-                .copied()
                 .ok_or(HostError::UnknownFrame(frame_id))?;
-            state.validity.apply_and_check_patch(
-                frame_id,
-                meta.origin_id,
-                meta.document_epoch,
-                patch,
-            )?;
-            state.cache.insert(meta.tab_id, patch.clone());
+            let origin_id = meta.origin_id;
+            let document_epoch = meta.document_epoch;
+            let tab_id = meta.tab_id;
+            state
+                .validity
+                .apply_and_check_patch(frame_id, origin_id, document_epoch, patch)?;
+            state.cache.insert(tab_id, patch.clone());
         }
         Ok(observation)
+    }
+
+    async fn check_post_same_origin(
+        &self,
+        frame_id: u64,
+        target_url: &str,
+    ) -> Result<(), HostError> {
+        let target_origin = parse_origin(target_url).ok_or_else(|| {
+            HostError::SiteIsolationViolation(format!(
+                "invalid origin in renderer HTTP POST target `{target_url}`"
+            ))
+        })?;
+        let state = self.state.lock().await;
+        let frame_origin = state
+            .frames
+            .get(&frame_id)
+            .and_then(|meta| meta.origin.as_ref())
+            .ok_or_else(|| {
+                HostError::SiteIsolationViolation(format!(
+                    "frame {frame_id} has no committed origin for HTTP POST"
+                ))
+            })?;
+        if frame_origin != &target_origin {
+            return Err(HostError::SiteIsolationViolation(format!(
+                "cross-origin HTTP POST blocked: frame origin {}://{}:{} vs target {}://{}:{}",
+                frame_origin.scheme,
+                frame_origin.host,
+                frame_origin.port,
+                target_origin.scheme,
+                target_origin.host,
+                target_origin.port
+            )));
+        }
+        Ok(())
     }
 }
 
 impl EngineAdapter for SocketPairAdapter {
     async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
+        let html = fetch_loopback_html_if_http(url).await?;
         let reply = self
             .call(HostToRenderer::OpenUrl {
                 tab_id,
                 url: url.to_string(),
+                html,
             })
             .await?;
         let nav = expect_navigated(reply)?;
@@ -270,11 +319,13 @@ impl EngineAdapter for SocketPairAdapter {
         frame_id: u64,
         url: &str,
     ) -> Result<NavigatedState, HostError> {
+        let html = fetch_loopback_html_if_http(url).await?;
         let reply = self
             .call(HostToRenderer::Navigate {
                 tab_id,
                 frame_id,
                 url: url.to_string(),
+                html,
             })
             .await?;
         let nav = expect_navigated(reply)?;
@@ -372,6 +423,14 @@ impl EngineAdapter for SocketPairAdapter {
                 mutation_seq,
                 detail,
             }),
+            RendererToHost::HttpPostRequest {
+                url,
+                payload_json,
+                mutation_seq,
+            } => {
+                self.check_post_same_origin(request.frame_id, &url).await?;
+                execute_host_post(&url, &payload_json, mutation_seq).await
+            }
             RendererToHost::Error { code, message } => {
                 Err(HostError::RendererError { code, message })
             }
@@ -501,13 +560,16 @@ async fn dispatch_command<A: EngineAdapter>(
     command: HostToRenderer,
 ) -> RendererToHost {
     let result = match command {
-        HostToRenderer::OpenUrl { tab_id, url } => {
-            adapter.open_url(tab_id, &url).await.map(nav_to_wire)
-        }
+        HostToRenderer::OpenUrl {
+            tab_id,
+            url,
+            html: _,
+        } => adapter.open_url(tab_id, &url).await.map(nav_to_wire),
         HostToRenderer::Navigate {
             tab_id,
             frame_id,
             url,
+            html: _,
         } => adapter
             .navigate(tab_id, frame_id, &url)
             .await
@@ -641,4 +703,87 @@ fn map_ipc(err: IpcError) -> HostError {
         IpcError::TransportClosed => HostError::TransportClosed,
         other => HostError::Ipc(other.to_string()),
     }
+}
+
+async fn fetch_loopback_html_if_http(url: &str) -> Result<Option<String>, HostError> {
+    if !url
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        return Ok(None);
+    }
+    let html = LoopbackHttpClient::with_max_body_bytes(MAX_IPC_HTML_BYTES)
+        .get_text(url)
+        .await
+        .map_err(|err| HostError::RendererError {
+            code: 4,
+            message: err.to_string(),
+        })?;
+    Ok(Some(html))
+}
+
+async fn execute_host_post(
+    url: &str,
+    payload_json: &str,
+    mutation_seq: u64,
+) -> Result<ActionResult, HostError> {
+    let payload: serde_json::Value =
+        serde_json::from_str(payload_json).map_err(|err| HostError::RendererError {
+            code: 4,
+            message: format!("invalid JSON payload from renderer: {err}"),
+        })?;
+    let resp = LoopbackHttpClient::with_max_body_bytes(MAX_POST_RESPONSE_BYTES)
+        .post_json(url, &payload)
+        .await
+        .map_err(|err| HostError::RendererError {
+            code: 4,
+            message: err.to_string(),
+        })?;
+    let detail = format!("http {}: {}", resp.status, resp.body);
+    let applied = (200..300).contains(&resp.status);
+    Ok(ActionResult {
+        applied,
+        mutation_seq,
+        detail: Some(detail),
+    })
+}
+
+fn parse_origin(raw_url: &str) -> Option<OriginTuple> {
+    let (scheme, rest) = raw_url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host_raw, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let host = &after_open[..close];
+        let tail = &after_open[close + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, p.parse::<u16>().ok()?)
+    } else {
+        (authority, default_port)
+    };
+    if host_raw.is_empty() {
+        return None;
+    }
+    let host_lower = host_raw.to_ascii_lowercase();
+    let host = if host_lower == "localhost" {
+        "127.0.0.1".to_owned()
+    } else {
+        host_lower
+    };
+    Some(OriginTuple { scheme, host, port })
 }

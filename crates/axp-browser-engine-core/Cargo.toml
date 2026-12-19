@@ -15,20 +15,17 @@ categories.workspace = true
 axp-browser-ipc = { workspace = true }
 boa_engine = { workspace = true }
 boa_gc = { workspace = true }
-bytes = { workspace = true }
 cssparser = { workspace = true }
 html5ever = { workspace = true }
-http = { workspace = true }
-http-body-util = { workspace = true }
-hyper = { workspace = true }
-hyper-util = { workspace = true }
 markup5ever = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tendril = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
 url = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
 
 [lints]
 workspace = true

@@ -12,7 +12,6 @@ use url::Url;
 use crate::css::{StyleMap, compute_styles};
 use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
-use crate::http::LoopbackHttpClient;
 use crate::js::{
     JsLimits, JsRunOutcome, eval_script_on_dom_with_partial, execute_document_scripts_with_partial,
 };
@@ -52,7 +51,6 @@ struct FrameState {
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
 pub struct CoreRenderer {
-    http: LoopbackHttpClient,
     frames: HashMap<u64, FrameState>,
     next_frame_id: u64,
     next_origin_id: u64,
@@ -66,17 +64,10 @@ impl Default for CoreRenderer {
 }
 
 impl CoreRenderer {
-    /// Create a new `CoreRenderer` with the default bounded loopback HTTP client.
+    /// Create a new socket-free `CoreRenderer`.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_http(LoopbackHttpClient::new())
-    }
-
-    /// Create a new `CoreRenderer` using a supplied `LoopbackHttpClient`.
-    #[must_use]
-    pub fn with_http(http: LoopbackHttpClient) -> Self {
         Self {
-            http,
             frames: HashMap::new(),
             next_frame_id: 0,
             next_origin_id: 0,
@@ -190,12 +181,15 @@ impl CoreRenderer {
     /// Dispatch a single host IPC command against this renderer and return its reply.
     pub async fn handle_command(&mut self, command: HostToRenderer) -> RendererToHost {
         let result = match command {
-            HostToRenderer::OpenUrl { tab_id, url } => self.open_url(tab_id, &url).await,
+            HostToRenderer::OpenUrl { tab_id, url, html } => {
+                self.open_url(tab_id, &url, html.as_deref())
+            }
             HostToRenderer::Navigate {
                 tab_id,
                 frame_id,
                 url,
-            } => self.navigate(tab_id, frame_id, &url).await,
+                html,
+            } => self.navigate(tab_id, frame_id, &url, html.as_deref()),
             HostToRenderer::Watermark { frame_id } => self.watermark(frame_id),
             HostToRenderer::Observe {
                 frame_id,
@@ -249,13 +243,17 @@ impl CoreRenderer {
         result.unwrap_or_else(error_to_reply)
     }
 
-    async fn open_url(
+    fn open_url(
         &mut self,
         tab_id: u64,
         url: &str,
+        html: Option<&str>,
     ) -> Result<RendererToHost, CoreEngineError> {
-        let html = self.http.get_text(url).await?;
-        let (dom, viewport, styles, layout, last_script_error) = build_document_state(&html);
+        let html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
+            url: url.to_owned(),
+            reason: "renderer requires pre-fetched HTML from host".to_owned(),
+        })?;
+        let (dom, viewport, styles, layout, last_script_error) = build_document_state(html);
         self.next_frame_id = self.next_frame_id.saturating_add(1);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let frame_id = self.next_frame_id;
@@ -287,17 +285,21 @@ impl CoreRenderer {
         })
     }
 
-    async fn navigate(
+    fn navigate(
         &mut self,
         tab_id: u64,
         frame_id: u64,
         url: &str,
+        html: Option<&str>,
     ) -> Result<RendererToHost, CoreEngineError> {
         if !self.frames.contains_key(&frame_id) {
             return Err(CoreEngineError::UnknownFrame(frame_id));
         }
-        let html = self.http.get_text(url).await?;
-        let (dom, viewport, styles, layout, last_script_error) = build_document_state(&html);
+        let html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
+            url: url.to_owned(),
+            reason: "renderer requires pre-fetched HTML from host".to_owned(),
+        })?;
+        let (dom, viewport, styles, layout, last_script_error) = build_document_state(html);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let origin_id = self.next_origin_id;
         let frame = self
@@ -529,27 +531,26 @@ impl CoreRenderer {
             build_activation_post(frame, slot_index, frame_url)?
         };
 
-        let detail = if let Some((target_url, payload)) = pending_post {
-            let resp = self.http.post_json(&target_url, &payload).await?;
-            let reason = format!("http {}: {}", resp.status, resp.body);
-            if !(200..300).contains(&resp.status) {
-                return Err(CoreEngineError::ActionRejected(reason));
-            }
-            Some(reason)
-        } else {
-            None
-        };
-
         let frame = self
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
+        if let Some((target_url, payload)) = pending_post {
+            let payload_json = serde_json::to_string(&payload)
+                .map_err(|e| CoreEngineError::Json(e.to_string()))?;
+            return Ok(RendererToHost::HttpPostRequest {
+                url: target_url,
+                payload_json,
+                mutation_seq: frame.mutation_seq,
+            });
+        }
+
         Ok(RendererToHost::ActionOutcome {
             applied: true,
             mutation_seq: frame.mutation_seq,
-            detail,
+            detail: None,
         })
     }
 

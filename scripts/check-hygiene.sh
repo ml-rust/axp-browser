@@ -117,6 +117,11 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "v8",
         "skia",
         "webrender",
+        "http",
+        "http-body-util",
+        "hyper",
+        "hyper-util",
+        "reqwest",
     },
 }
 

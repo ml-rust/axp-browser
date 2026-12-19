@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::process::ExitCode;
 
-use axp_browser_engine_core::{CoreRenderer, LoopbackHttpClient};
+use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{ActRequest, EngineAdapter, SocketPairAdapter};
 use axp_browser_ipc::{
     FramedTransport, MAX_NODES_PER_PATCH, WireActionOp, WireNodeEntry, WireObservation,
 };
+use axp_browser_net::LoopbackHttpClient;
 use serde::Serialize;
 
 use super::b04_b12;

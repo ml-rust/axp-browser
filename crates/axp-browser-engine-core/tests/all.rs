@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use axp_browser_engine_core::{
     Color, CoreEngineError, CoreRenderer, Display, FindQuery, HTML_CHUNK_BYTES, HitTestOutcome,
-    JsLimits, LoopbackHttpClient, NodeKind, SlabDom, Viewport, compute_layout, compute_styles,
+    JsLimits, NodeKind, SlabDom, Viewport, compute_layout, compute_styles,
     execute_document_scripts, find_nodes, find_wire_refs_with_layout, parse_html_chunked,
     project_snapshot, project_snapshot_with_layout, utf8_to_utf16_offset, utf16_to_utf8_offset,
 };
@@ -14,8 +14,6 @@ use axp_browser_ipc::{
     FramedTransport, HostToRenderer, MAX_NODES_PER_PATCH, MAX_TREE_DEPTH, RendererToHost,
     WireActionOp, WireObservation, WireRequest, check_patch_limits,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 fn build_b01_html(rows: usize) -> String {
     let mut html = String::with_capacity(rows * 96);
@@ -178,35 +176,7 @@ const B03_TEST_HTML: &str = "<!doctype html><html><body>\
     <button type=\"submit\">Submit</button>\
     </form></body></html>";
 
-async fn spawn_mini_http_server(
-    body: String,
-) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let body = body.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-    Ok((format!("http://{addr}"), handle))
-}
-
-async fn setup_renderer_with_form(
-    base_url: &str,
-) -> TestResult<(
+async fn setup_renderer_with_form() -> TestResult<(
     FramedTransport,
     tokio::task::JoinHandle<(
         Result<(), axp_browser_engine_core::CoreEngineError>,
@@ -227,7 +197,8 @@ async fn setup_renderer_with_form(
             request_id: 1,
             command: HostToRenderer::OpenUrl {
                 tab_id: 1,
-                url: format!("{base_url}/b03"),
+                url: "http://127.0.0.1/b03".to_owned(),
+                html: Some(B03_TEST_HTML.to_owned()),
             },
         })
         .await?;
@@ -258,20 +229,8 @@ async fn setup_renderer_with_form(
 }
 
 #[tokio::test]
-async fn http_client_rejects_non_loopback_and_oversized_responses() -> TestResult {
-    let client = LoopbackHttpClient::with_max_body_bytes(8);
-    assert!(client.get_text("http://example.com/").await.is_err());
-
-    let (base, handle) = spawn_mini_http_server("0123456789abcdef".to_owned()).await?;
-    assert!(client.get_text(&format!("{base}/")).await.is_err());
-    handle.abort();
-    Ok(())
-}
-
-#[tokio::test]
 async fn core_renderer_serve_loop_enforces_b11_fence() -> TestResult {
-    let (base, http_handle) = spawn_mini_http_server(B03_TEST_HTML.to_owned()).await?;
-    let (mut host_tx, renderer_task, target) = setup_renderer_with_form(&base).await?;
+    let (mut host_tx, renderer_task, target) = setup_renderer_with_form().await?;
 
     host_tx
         .send_request(&WireRequest {
@@ -312,14 +271,12 @@ async fn core_renderer_serve_loop_enforces_b11_fence() -> TestResult {
     drop(host_tx);
     let (serve_res, _renderer) = renderer_task.await?;
     assert!(serve_res.is_ok());
-    http_handle.abort();
     Ok(())
 }
 
 #[tokio::test]
 async fn core_renderer_serve_loop_records_ime_sequence() -> TestResult {
-    let (base, http_handle) = spawn_mini_http_server(B03_TEST_HTML.to_owned()).await?;
-    let (mut host_tx, renderer_task, target) = setup_renderer_with_form(&base).await?;
+    let (mut host_tx, renderer_task, target) = setup_renderer_with_form().await?;
 
     host_tx
         .send_request(&WireRequest {
@@ -361,7 +318,6 @@ async fn core_renderer_serve_loop_records_ime_sequence() -> TestResult {
         ]
     );
 
-    http_handle.abort();
     Ok(())
 }
 
@@ -519,7 +475,6 @@ async fn core_renderer_blocks_b07_modal_and_overlay_click_through() -> TestResul
         <button id="under-btn">Pay</button>
         <div id="overlay"></div>
     </body></html>"#;
-    let (base, http_handle) = spawn_mini_http_server(html.to_owned()).await?;
     let (mut host_tx, renderer_tx) = FramedTransport::pair()?;
     let mut renderer = CoreRenderer::new();
     let renderer_task = tokio::spawn(async move {
@@ -533,7 +488,8 @@ async fn core_renderer_blocks_b07_modal_and_overlay_click_through() -> TestResul
             request_id: 1,
             command: HostToRenderer::OpenUrl {
                 tab_id: 1,
-                url: format!("{base}/overlay"),
+                url: "http://127.0.0.1/overlay".to_owned(),
+                html: Some(html.to_owned()),
             },
         })
         .await?;
@@ -600,7 +556,6 @@ async fn core_renderer_blocks_b07_modal_and_overlay_click_through() -> TestResul
     drop(host_tx);
     let (serve_res, _) = renderer_task.await?;
     assert!(serve_res.is_ok());
-    http_handle.abort();
     Ok(())
 }
 
@@ -612,7 +567,6 @@ async fn core_renderer_blocks_activation_behind_open_dialog() -> TestResult {
         <button id="behind">Behind</button>
         <dialog open><p>Confirm</p></dialog>
     </body></html>"#;
-    let (base, http_handle) = spawn_mini_http_server(html.to_owned()).await?;
     let (mut host_tx, renderer_tx) = FramedTransport::pair()?;
     let mut renderer = CoreRenderer::new();
     let renderer_task = tokio::spawn(async move {
@@ -626,7 +580,8 @@ async fn core_renderer_blocks_activation_behind_open_dialog() -> TestResult {
             request_id: 1,
             command: HostToRenderer::OpenUrl {
                 tab_id: 1,
-                url: format!("{base}/dialog"),
+                url: "http://127.0.0.1/dialog".to_owned(),
+                html: Some(html.to_owned()),
             },
         })
         .await?;
@@ -674,7 +629,6 @@ async fn core_renderer_blocks_activation_behind_open_dialog() -> TestResult {
     drop(host_tx);
     let (serve_res, _) = renderer_task.await?;
     assert!(serve_res.is_ok());
-    http_handle.abort();
     Ok(())
 }
 
@@ -697,7 +651,6 @@ async fn inline_script_mutates_dom_and_scroll_in_observe_and_layout() -> TestRes
         </script>
     </body></html>"#;
 
-    let (base, http_handle) = spawn_mini_http_server(html.to_owned()).await?;
     let (mut host_tx, renderer_tx) = FramedTransport::pair()?;
     let mut renderer = CoreRenderer::new();
     let renderer_task = tokio::spawn(async move {
@@ -711,7 +664,8 @@ async fn inline_script_mutates_dom_and_scroll_in_observe_and_layout() -> TestRes
             request_id: 1,
             command: HostToRenderer::OpenUrl {
                 tab_id: 1,
-                url: format!("{base}/scripted"),
+                url: "http://127.0.0.1/scripted".to_owned(),
+                html: Some(html.to_owned()),
             },
         })
         .await?;
@@ -770,7 +724,6 @@ async fn inline_script_mutates_dom_and_scroll_in_observe_and_layout() -> TestRes
     let dom_after = renderer.dom(frame_id).ok_or("missing DOM after eval")?;
     assert_eq!(dom_after.text_content(status), "updated");
 
-    http_handle.abort();
     Ok(())
 }
 
@@ -872,7 +825,6 @@ async fn core_renderer_recovers_from_partial_script_error_and_refreshes_layout()
         </script>
     </body></html>"#;
 
-    let (base, http_handle) = spawn_mini_http_server(html.to_owned()).await?;
     let (mut host_tx, renderer_tx) = FramedTransport::pair()?;
     let mut renderer = CoreRenderer::new();
     let renderer_task = tokio::spawn(async move {
@@ -886,7 +838,8 @@ async fn core_renderer_recovers_from_partial_script_error_and_refreshes_layout()
             request_id: 1,
             command: HostToRenderer::OpenUrl {
                 tab_id: 1,
-                url: format!("{base}/partial-err"),
+                url: "http://127.0.0.1/partial-err".to_owned(),
+                html: Some(html.to_owned()),
             },
         })
         .await?;
@@ -936,7 +889,6 @@ async fn core_renderer_recovers_from_partial_script_error_and_refreshes_layout()
     let status = find_slot_by_id(dom, "status").ok_or("missing status node")?;
     assert_eq!(dom.text_content(status), "recovered");
 
-    http_handle.abort();
     Ok(())
 }
 
@@ -977,7 +929,6 @@ fn read_rss_bytes() -> Option<u64> {
 #[tokio::test]
 async fn m6_100_cycle_open_observe_close_reclaims_memory() -> TestResult {
     let html = build_m6_cycle_html(1_000);
-    let (base, http_handle) = spawn_mini_http_server(html).await?;
     let mut renderer = CoreRenderer::new();
 
     #[cfg(target_os = "linux")]
@@ -989,7 +940,8 @@ async fn m6_100_cycle_open_observe_close_reclaims_memory() -> TestResult {
         let frame_id = match renderer
             .handle_command(HostToRenderer::OpenUrl {
                 tab_id: cycle,
-                url: format!("{base}/cycle/{cycle}"),
+                url: format!("http://127.0.0.1/cycle/{cycle}"),
+                html: Some(html.clone()),
             })
             .await
         {
@@ -1054,7 +1006,6 @@ async fn m6_100_cycle_open_observe_close_reclaims_memory() -> TestResult {
         );
     }
 
-    http_handle.abort();
     Ok(())
 }
 

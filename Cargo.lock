@@ -131,13 +131,8 @@ dependencies = [
  "axp-browser-ipc",
  "boa_engine",
  "boa_gc",
- "bytes",
  "cssparser",
  "html5ever",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
  "markup5ever",
  "serde",
  "serde_json",
@@ -182,9 +177,17 @@ dependencies = [
 name = "axp-browser-net"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
+ "serde_json",
  "sha2",
  "thiserror",
+ "tokio",
+ "url",
 ]
 
 [[package]]

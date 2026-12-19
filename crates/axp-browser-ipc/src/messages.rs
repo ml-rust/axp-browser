@@ -60,6 +60,8 @@ pub enum HostToRenderer {
         tab_id: u64,
         /// Target URL string.
         url: String,
+        /// Optional HTML payload pre-fetched by the host network layer.
+        html: Option<String>,
     },
     /// Navigate an existing frame to a new URL.
     Navigate {
@@ -69,6 +71,8 @@ pub enum HostToRenderer {
         frame_id: u64,
         /// Target URL string.
         url: String,
+        /// Optional HTML payload pre-fetched by the host network layer.
+        html: Option<String>,
     },
     /// Query the renderer's current document epoch, mutation sequence, and cursor.
     Watermark {
@@ -300,6 +304,15 @@ pub enum RendererToHost {
         mutation_seq: u64,
         /// Optional diagnostic detail when rejected or noteworthy.
         detail: Option<String>,
+    },
+    /// Renderer request asking the host network layer to execute a JSON `POST`.
+    HttpPostRequest {
+        /// Target URL string.
+        url: String,
+        /// Serialized JSON request payload.
+        payload_json: String,
+        /// Renderer mutation sequence after preparing the action.
+        mutation_seq: u64,
     },
     /// Acknowledgement of `PushControlGeneration`.
     ControlGenAck {

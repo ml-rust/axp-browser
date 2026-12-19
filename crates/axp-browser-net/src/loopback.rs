@@ -1,6 +1,7 @@
 //! Bounded loopback-only HTTP/1.1 client over `hyper` and `hyper-util`.
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http::{Method, Request, StatusCode, header};
@@ -10,10 +11,11 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use url::{Host, Url};
 
-use crate::error::CoreEngineError;
+use crate::error::NetError;
 
 /// Maximum permitted HTTP response body size (`16 MiB`).
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Response returned by `LoopbackHttpClient`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,10 +56,10 @@ impl LoopbackHttpClient {
     }
 
     /// Issue a loopback `GET` request and return the UTF-8 response text.
-    pub async fn get_text(&self, url: &str) -> Result<String, CoreEngineError> {
+    pub async fn get_text(&self, url: &str) -> Result<String, NetError> {
         let resp = self.send(Method::GET, url, None, None).await?;
         if resp.status >= 400 {
-            return Err(CoreEngineError::HttpStatus {
+            return Err(NetError::HttpStatus {
                 status: resp.status,
                 url: url.to_owned(),
             });
@@ -70,8 +72,8 @@ impl LoopbackHttpClient {
         &self,
         url: &str,
         body: &serde_json::Value,
-    ) -> Result<HttpResponse, CoreEngineError> {
-        let payload = serde_json::to_vec(body).map_err(|e| CoreEngineError::Json(e.to_string()))?;
+    ) -> Result<HttpResponse, NetError> {
+        let payload = serde_json::to_vec(body).map_err(|e| NetError::Json(e.to_string()))?;
         self.send(
             Method::POST,
             url,
@@ -82,7 +84,7 @@ impl LoopbackHttpClient {
     }
 
     /// Issue a loopback `POST` request with an empty body.
-    pub async fn post_empty(&self, url: &str) -> Result<HttpResponse, CoreEngineError> {
+    pub async fn post_empty(&self, url: &str) -> Result<HttpResponse, NetError> {
         self.send(Method::POST, url, None, None).await
     }
 
@@ -92,15 +94,17 @@ impl LoopbackHttpClient {
         raw_url: &str,
         content_type: Option<&str>,
         body: Option<Bytes>,
-    ) -> Result<HttpResponse, CoreEngineError> {
+    ) -> Result<HttpResponse, NetError> {
         let (addr, host_header, path_and_query) = parse_loopback_target(raw_url)?;
-        let stream = TcpStream::connect(addr)
+        let stream = tokio::time::timeout(HTTP_IO_TIMEOUT, TcpStream::connect(addr))
             .await
-            .map_err(|e| CoreEngineError::Http(e.to_string()))?;
+            .map_err(|_| NetError::Http("request timed out".to_owned()))?
+            .map_err(|e| NetError::Http(e.to_string()))?;
         let io = TokioIo::new(stream);
-        let (mut sender, conn) = http1::handshake(io)
+        let (mut sender, conn) = tokio::time::timeout(HTTP_IO_TIMEOUT, http1::handshake(io))
             .await
-            .map_err(|e| CoreEngineError::Http(e.to_string()))?;
+            .map_err(|_| NetError::Http("request timed out".to_owned()))?
+            .map_err(|e| NetError::Http(e.to_string()))?;
 
         tokio::spawn(async move {
             let _ = conn.await;
@@ -111,21 +115,26 @@ impl LoopbackHttpClient {
             .uri(&path_and_query)
             .header(header::HOST, host_header)
             .header(header::CONNECTION, "close")
-            .header(header::USER_AGENT, "axp-browser-core");
+            .header(header::USER_AGENT, "axp-browser-host");
         if let Some(ct) = content_type {
             builder = builder.header(header::CONTENT_TYPE, ct);
         }
         let req_body = Full::new(body.unwrap_or_default());
         let request = builder
             .body(req_body)
-            .map_err(|e| CoreEngineError::Http(e.to_string()))?;
+            .map_err(|e| NetError::Http(e.to_string()))?;
 
-        let response = sender
-            .send_request(request)
+        let response = tokio::time::timeout(HTTP_IO_TIMEOUT, sender.send_request(request))
             .await
-            .map_err(|e| CoreEngineError::Http(e.to_string()))?;
+            .map_err(|_| NetError::Http("request timed out".to_owned()))?
+            .map_err(|e| NetError::Http(e.to_string()))?;
         let status: StatusCode = response.status();
-        let bytes = read_bounded_body(response.into_body(), self.max_body_bytes).await?;
+        let bytes = tokio::time::timeout(
+            HTTP_IO_TIMEOUT,
+            read_bounded_body(response.into_body(), self.max_body_bytes),
+        )
+        .await
+        .map_err(|_| NetError::Http("request timed out".to_owned()))??;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok(HttpResponse {
             status: status.as_u16(),
@@ -134,13 +143,13 @@ impl LoopbackHttpClient {
     }
 }
 
-fn parse_loopback_target(raw_url: &str) -> Result<(SocketAddr, String, String), CoreEngineError> {
-    let parsed = Url::parse(raw_url).map_err(|e| CoreEngineError::InvalidUrl {
+fn parse_loopback_target(raw_url: &str) -> Result<(SocketAddr, String, String), NetError> {
+    let parsed = Url::parse(raw_url).map_err(|e| NetError::InvalidUrl {
         url: raw_url.to_owned(),
         reason: e.to_string(),
     })?;
     if parsed.scheme() != "http" {
-        return Err(CoreEngineError::InvalidUrl {
+        return Err(NetError::InvalidUrl {
             url: raw_url.to_owned(),
             reason: "only http:// loopback URLs are supported".to_owned(),
         });
@@ -152,7 +161,7 @@ fn parse_loopback_target(raw_url: &str) -> Result<(SocketAddr, String, String), 
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
         }
         _ => {
-            return Err(CoreEngineError::NonLoopbackHost(
+            return Err(NetError::NonLoopbackHost(
                 parsed.host_str().unwrap_or_default().to_owned(),
             ));
         }
@@ -176,16 +185,61 @@ fn parse_loopback_target(raw_url: &str) -> Result<(SocketAddr, String, String), 
 async fn read_bounded_body(
     mut body: hyper::body::Incoming,
     max_bytes: usize,
-) -> Result<Bytes, CoreEngineError> {
+) -> Result<Bytes, NetError> {
     let mut out = BytesMut::new();
     while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|e| CoreEngineError::Http(e.to_string()))?;
+        let frame = frame_res.map_err(|e| NetError::Http(e.to_string()))?;
         if let Ok(chunk) = frame.into_data() {
             if out.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(CoreEngineError::ResponseTooLarge { limit: max_bytes });
+                return Err(NetError::ResponseTooLarge { limit: max_bytes });
             }
             out.extend_from_slice(&chunk);
         }
     }
     Ok(out.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mini_http_server(
+        body: String,
+    ) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Ok((format!("http://{addr}"), handle))
+    }
+
+    #[tokio::test]
+    async fn http_client_rejects_non_loopback_and_oversized_responses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = LoopbackHttpClient::with_max_body_bytes(8);
+        assert!(client.get_text("http://example.com/").await.is_err());
+
+        let (base, handle) = spawn_mini_http_server("0123456789abcdef".to_owned()).await?;
+        assert!(client.get_text(&format!("{base}/")).await.is_err());
+        handle.abort();
+        Ok(())
+    }
 }

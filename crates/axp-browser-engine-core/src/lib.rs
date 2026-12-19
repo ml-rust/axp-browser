@@ -4,7 +4,6 @@ mod css;
 mod dom;
 mod engine;
 mod error;
-mod http;
 mod js;
 mod layout;
 mod project;
@@ -19,7 +18,6 @@ pub use dom::{
 };
 pub use engine::{CoreRenderer, ImeTraceEvent};
 pub use error::CoreEngineError;
-pub use http::{HttpResponse, LoopbackHttpClient, MAX_HTTP_BODY_BYTES};
 pub use js::{JsLimits, JsRunOutcome, execute_document_scripts};
 pub use layout::{HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout};
 pub use project::{

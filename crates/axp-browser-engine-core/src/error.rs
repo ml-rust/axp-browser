@@ -8,7 +8,7 @@ pub enum CoreEngineError {
     /// IPC transport or wire framing error.
     #[error("IPC error: {0}")]
     Ipc(String),
-    /// Invalid or unsupported URL supplied for navigation or fetch.
+    /// Invalid or unsupported URL supplied for navigation.
     #[error("invalid URL `{url}`: {reason}")]
     InvalidUrl {
         /// Original URL string.
@@ -16,27 +16,7 @@ pub enum CoreEngineError {
         /// Reason the URL was rejected.
         reason: String,
     },
-    /// Only loopback HTTP URLs are permitted by the core engine client.
-    #[error("non-loopback host rejected: `{0}`")]
-    NonLoopbackHost(String),
-    /// Loopback HTTP request or connection error.
-    #[error("HTTP error: {0}")]
-    Http(String),
-    /// HTTP response body exceeded the configured byte cap.
-    #[error("HTTP response exceeded cap of {limit} bytes")]
-    ResponseTooLarge {
-        /// Maximum permitted response body bytes.
-        limit: usize,
-    },
-    /// HTTP server returned a non-success status code.
-    #[error("HTTP status {status} for `{url}`")]
-    HttpStatus {
-        /// Numeric HTTP status code.
-        status: u16,
-        /// Target URL string.
-        url: String,
-    },
-    /// JSON serialization or deserialization error.
+    /// JSON serialization error for an activation request payload.
     #[error("JSON error: {0}")]
     Json(String),
     /// Target frame identifier does not exist.
