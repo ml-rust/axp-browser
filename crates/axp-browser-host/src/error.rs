@@ -77,4 +77,8 @@ pub enum HostError {
     /// Durable receipt ledger storage or serialization error.
     #[error("receipt ledger error: {0}")]
     Storage(String),
+
+    /// Cross-origin site isolation boundary violation.
+    #[error("site isolation violation: {0}")]
+    SiteIsolationViolation(String),
 }

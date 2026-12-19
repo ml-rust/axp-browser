@@ -7,6 +7,7 @@ mod cache;
 mod control;
 mod error;
 mod frame_tree;
+mod oopif;
 mod receipts;
 mod server;
 mod socket_adapter;
@@ -21,6 +22,7 @@ pub use cache::{CachedObservation, ObservationCache, ObserveConsistency};
 pub use control::{ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, host_protocol_version};
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
+pub use oopif::{OpenerEdge, OpenerOp, OpenerRegistry};
 pub use receipts::{DispatchDecision, HOT_RECEIPT_CAPACITY, ReceiptLedger};
 pub use server::{
     BROWSER_CAPABILITIES, BrowserServerState, BrowserStateProvider, M1_BROWSER_CAPABILITIES,

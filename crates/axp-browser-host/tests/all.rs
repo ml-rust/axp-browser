@@ -1201,3 +1201,119 @@ async fn m3_unix_socket_browser_capture_validates_scale_and_returns_digest() -> 
 
     shutdown_test_unix_server(srv).await
 }
+
+fn sample_frame(
+    tab_id: u64,
+    parent_frame_id: Option<u64>,
+    renderer_pid: u32,
+    origin_id: u64,
+) -> FrameEntry {
+    FrameEntry {
+        tab_id,
+        parent_frame_id,
+        renderer_pid,
+        origin_id,
+        document_epoch: 1,
+        surface_id: None,
+        parent_clip_rect: RectF32 {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        },
+        transform_2d: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        z_order: 0,
+        visible: true,
+    }
+}
+
+#[test]
+fn b05_attach_child_frame_enforces_cross_origin_process_isolation() -> Result<(), HostError> {
+    let mut tree = FrameTree::default();
+    tree.upsert(1, sample_frame(1, None, 1001, 10));
+
+    let same_pid_cross_origin = sample_frame(1, Some(1), 1001, 20);
+    let err = tree
+        .attach_child_frame(2, same_pid_cross_origin)
+        .expect_err("cross-origin child sharing renderer pid must fail");
+    assert!(matches!(err, HostError::SiteIsolationViolation(_)));
+
+    let distinct_pid_cross_origin = sample_frame(1, Some(1), 2002, 20);
+    tree.attach_child_frame(2, distinct_pid_cross_origin)?;
+    assert_eq!(tree.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn b05_swap_root_for_navigation_preserves_tab_id_and_bumps_epoch() -> Result<(), HostError> {
+    let mut tree = FrameTree::default();
+    tree.upsert(7, sample_frame(42, None, 1001, 10));
+
+    let new_epoch = tree.swap_root_for_navigation(42, 3003, 99)?;
+    assert_eq!(new_epoch, 2);
+
+    let root = tree
+        .get(7)
+        .expect("root frame must remain under frame_id 7");
+    assert_eq!(root.tab_id, 42);
+    assert_eq!(root.renderer_pid, 3003);
+    assert_eq!(root.origin_id, 99);
+    assert_eq!(root.document_epoch, 2);
+    Ok(())
+}
+
+#[test]
+fn b05_subtree_frame_ids_consumes_transient_activation_across_oopif() -> Result<(), HostError> {
+    use std::time::{Duration, Instant};
+
+    use axp_browser_host::UserActivationState;
+
+    let mut tree = FrameTree::default();
+    tree.upsert(1, sample_frame(1, None, 1001, 10));
+    tree.attach_child_frame(2, sample_frame(1, Some(1), 2002, 20))?;
+    tree.attach_child_frame(3, sample_frame(1, Some(2), 3003, 30))?;
+
+    let subtree = tree.subtree_frame_ids(1);
+    assert_eq!(subtree, vec![1, 2, 3]);
+
+    let mut activation = UserActivationState::new();
+    let t0 = Instant::now();
+    activation.notify_human_input(1, t0);
+    activation.notify_human_input(2, t0 + Duration::from_secs(1));
+
+    let t1 = t0 + Duration::from_secs(2);
+    assert!(activation.consume_transient_frame_tree(&subtree, t1));
+    for frame_id in subtree {
+        assert!(!activation.has_transient_activation(frame_id, t1));
+    }
+    Ok(())
+}
+
+#[test]
+fn b05_opener_registry_permits_post_message_and_blocks_direct_dom_cross_origin()
+-> Result<(), HostError> {
+    use axp_browser_host::{OpenerEdge, OpenerOp, OpenerRegistry};
+
+    let mut registry = OpenerRegistry::new();
+    registry.register(OpenerEdge {
+        opener_tab_id: 1,
+        popup_tab_id: 2,
+        opener_origin_id: 10,
+        popup_origin_id: 20,
+        closed: false,
+    })?;
+
+    registry.check_opener_op(2, OpenerOp::PostMessage)?;
+    registry.check_opener_op(2, OpenerOp::CheckClosed)?;
+    registry.check_opener_op(2, OpenerOp::Focus)?;
+    registry.check_opener_op(2, OpenerOp::Close)?;
+
+    let err = registry
+        .check_opener_op(2, OpenerOp::DirectDomAccess)
+        .expect_err("cross-origin direct DOM access must fail");
+    assert!(matches!(err, HostError::SiteIsolationViolation(_)));
+
+    registry.mark_closed(2)?;
+    assert!(registry.get(2).is_some_and(|edge| edge.closed));
+    Ok(())
+}

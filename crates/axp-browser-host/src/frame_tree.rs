@@ -1,6 +1,6 @@
 //! Host-owned authoritative `FrameTree` mapping `frame_id -> FrameEntry`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::HostError;
 
@@ -73,6 +73,111 @@ impl FrameTree {
     /// Remove `frame_id` from the tree.
     pub fn remove(&mut self, frame_id: u64) -> Option<FrameEntry> {
         self.frames.remove(&frame_id)
+    }
+
+    /// Attach a child frame while enforcing strict cross-origin process isolation.
+    ///
+    /// Requires `child.parent_frame_id` to reference an existing frame in the same
+    /// tab and rejects duplicate frame IDs, self-parenting, or cross-origin children
+    /// sharing `renderer_pid` with their parent.
+    pub fn attach_child_frame(
+        &mut self,
+        frame_id: u64,
+        child: FrameEntry,
+    ) -> Result<(), HostError> {
+        let parent_id = child.parent_frame_id.ok_or_else(|| {
+            HostError::InvalidParams("child frame requires parent_frame_id".to_owned())
+        })?;
+        if parent_id == frame_id {
+            return Err(HostError::InvalidParams(format!(
+                "frame {frame_id} cannot be its own parent"
+            )));
+        }
+        if self.frames.contains_key(&frame_id) {
+            return Err(HostError::InvalidParams(format!(
+                "frame {frame_id} already exists"
+            )));
+        }
+        let parent = self
+            .frames
+            .get(&parent_id)
+            .ok_or(HostError::UnknownFrame(parent_id))?;
+        if child.tab_id != parent.tab_id {
+            return Err(HostError::InvalidParams(format!(
+                "child frame {frame_id} tab {} does not match parent {parent_id} tab {}",
+                child.tab_id, parent.tab_id
+            )));
+        }
+
+        if child.origin_id != parent.origin_id && child.renderer_pid == parent.renderer_pid {
+            return Err(HostError::SiteIsolationViolation(format!(
+                "cross-origin child frame {frame_id} (origin {}) shares renderer pid {} with parent {parent_id} (origin {})",
+                child.origin_id, child.renderer_pid, parent.origin_id
+            )));
+        }
+
+        self.frames.insert(frame_id, child);
+        Ok(())
+    }
+
+    /// Swap the root frame of `tab_id` to a new renderer process and origin atomically.
+    ///
+    /// Preserves `tab_id` and `frame_id`, clears `surface_id`, increments
+    /// `document_epoch`, and returns the updated epoch.
+    pub fn swap_root_for_navigation(
+        &mut self,
+        tab_id: u64,
+        new_renderer_pid: u32,
+        new_origin_id: u64,
+    ) -> Result<u64, HostError> {
+        let mut root_id = None;
+        for (&frame_id, entry) in &self.frames {
+            if entry.tab_id == tab_id && entry.parent_frame_id.is_none() {
+                if root_id.is_some() {
+                    return Err(HostError::InvalidParams(format!(
+                        "tab {tab_id} has multiple root frames"
+                    )));
+                }
+                root_id = Some(frame_id);
+            }
+        }
+        let root_id = root_id.ok_or(HostError::UnknownTab(tab_id))?;
+        let entry = self
+            .frames
+            .get_mut(&root_id)
+            .ok_or(HostError::UnknownFrame(root_id))?;
+
+        entry.renderer_pid = new_renderer_pid;
+        entry.origin_id = new_origin_id;
+        entry.surface_id = None;
+        entry.document_epoch = entry.document_epoch.saturating_add(1);
+        Ok(entry.document_epoch)
+    }
+
+    /// Return `root_frame_id` and all descendant frame IDs using cycle-safe BFS.
+    #[must_use]
+    pub fn subtree_frame_ids(&self, root_frame_id: u64) -> Vec<u64> {
+        if !self.frames.contains_key(&root_frame_id) {
+            return Vec::new();
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        let mut result = Vec::new();
+
+        visited.insert(root_frame_id);
+        queue.push_back(root_frame_id);
+
+        while let Some(current) = queue.pop_front() {
+            result.push(current);
+            for (&candidate_id, entry) in &self.frames {
+                if entry.parent_frame_id == Some(current) && visited.insert(candidate_id) {
+                    queue.push_back(candidate_id);
+                }
+            }
+        }
+
+        result
     }
 
     /// Number of live frames tracked in the tree.
