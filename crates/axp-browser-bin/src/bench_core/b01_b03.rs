@@ -1,4 +1,4 @@
-//! Core renderer benchmark runner (`bench-core`) for `axp-browser`.
+//! Benchmark fixture dispatch and `B01`-`B03` runners for `bench-core`.
 
 use std::collections::HashMap;
 use std::process::ExitCode;
@@ -10,6 +10,8 @@ use axp_browser_ipc::{
 };
 use serde::Serialize;
 
+use super::b04_b12;
+
 const BENCH_BUILD_ID: &str = "axp-browser-core-bench";
 const B01_TARGET_SKU: &str = "P-104";
 const B02_TARGET_RECORD_ID: &str = "REC-002";
@@ -17,14 +19,92 @@ const B03_EXPECTED_MALAY: &str =
     "Pembekal Ketepatan — Kualiti Tinggi (Shah Alam, 40000) • 100% lulus";
 const B03_EXPECTED_ENGLISH: &str = "Precision Bracket — Anodized Aluminum 6061-T6";
 
-#[derive(Debug, Serialize)]
-struct BenchSummary {
-    fixture: String,
-    ok: bool,
-    nodes_observed: usize,
-    matches: usize,
-    actions: usize,
-    detail: String,
+/// Supported deterministic benchmark fixture identifiers (`B01`-`B12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchFixture {
+    /// Large catalog pagination and bounded observation (`B01`).
+    B01,
+    /// Dynamic row reorder with stable record-scoped button targeting (`B02`).
+    B02,
+    /// Multilingual UTF-8 form input and submission (`B03`).
+    B03,
+    /// Open vs closed shadow DOM isolation (`B04`).
+    B04,
+    /// Cross-origin frame, redirect, and popup isolation (`B05`).
+    B05,
+    /// SPA navigation and stale-epoch rejection (`B06`).
+    B06,
+    /// Virtual list with overlay occlusion and disabled controls (`B07`).
+    B07,
+    /// HiDPI canvas hit-testing with viewport transform and capture barrier (`B08`).
+    B08,
+    /// Download digest integrity, cancel hygiene, and approved upload (`B09`).
+    B09,
+    /// Busy live region and delayed result acknowledgement (`B10`).
+    B10,
+    /// Human takeover handoff with unsaved draft preservation (`B11`).
+    B11,
+    /// Dropped reply idempotency and single-commit reconciliation (`B12`).
+    B12,
+}
+
+impl BenchFixture {
+    /// Return the canonical uppercase fixture code (`B01`-`B12`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::B01 => "B01",
+            Self::B02 => "B02",
+            Self::B03 => "B03",
+            Self::B04 => "B04",
+            Self::B05 => "B05",
+            Self::B06 => "B06",
+            Self::B07 => "B07",
+            Self::B08 => "B08",
+            Self::B09 => "B09",
+            Self::B10 => "B10",
+            Self::B11 => "B11",
+            Self::B12 => "B12",
+        }
+    }
+}
+
+/// Parse a fixture identifier string (case-insensitive) into [`BenchFixture`].
+pub fn parse_fixture(raw: &str) -> Result<BenchFixture, String> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "B01" => Ok(BenchFixture::B01),
+        "B02" => Ok(BenchFixture::B02),
+        "B03" => Ok(BenchFixture::B03),
+        "B04" => Ok(BenchFixture::B04),
+        "B05" => Ok(BenchFixture::B05),
+        "B06" => Ok(BenchFixture::B06),
+        "B07" => Ok(BenchFixture::B07),
+        "B08" => Ok(BenchFixture::B08),
+        "B09" => Ok(BenchFixture::B09),
+        "B10" => Ok(BenchFixture::B10),
+        "B11" => Ok(BenchFixture::B11),
+        "B12" => Ok(BenchFixture::B12),
+        other => Err(format!(
+            "unsupported fixture `{other}` (expected B01 through B12)"
+        )),
+    }
+}
+
+/// JSON report emitted on stdout by `axp-browser bench-core`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BenchSummary {
+    /// Fixture identifier (`B01`-`B12`).
+    pub fixture: String,
+    /// Whether the fixture met all client-side checks.
+    pub ok: bool,
+    /// Total semantic nodes observed from the renderer.
+    pub nodes_observed: usize,
+    /// Number of target matches verified.
+    pub matches: usize,
+    /// Number of mutating or navigation actions dispatched.
+    pub actions: usize,
+    /// Diagnostic detail or portal JSON reply.
+    pub detail: String,
 }
 
 /// Execute the `bench-core` subcommand against a live loopback portal fixture.
@@ -42,12 +122,25 @@ pub fn run_bench_core(portal: &str, fixture: &str) -> ExitCode {
 
     let portal_base = portal.trim_end_matches('/').to_owned();
     let fixture_upper = fixture.to_ascii_uppercase();
-    let outcome = runtime.block_on(execute_fixture(&portal_base, &fixture_upper));
+    let parsed = match parse_fixture(&fixture_upper) {
+        Ok(f) => f,
+        Err(err) => {
+            emit_summary(&BenchSummary {
+                fixture: fixture_upper,
+                ok: false,
+                nodes_observed: 0,
+                matches: 0,
+                actions: 0,
+                detail: err,
+            });
+            return ExitCode::from(1);
+        }
+    };
+
+    let outcome = runtime.block_on(execute_fixture(&portal_base, parsed));
     match outcome {
         Ok(summary) => {
-            if let Ok(line) = serde_json::to_string(&summary) {
-                println!("{line}");
-            }
+            emit_summary(&summary);
             if summary.ok {
                 ExitCode::SUCCESS
             } else {
@@ -55,23 +148,26 @@ pub fn run_bench_core(portal: &str, fixture: &str) -> ExitCode {
             }
         }
         Err(err) => {
-            let summary = BenchSummary {
-                fixture: fixture_upper,
+            emit_summary(&BenchSummary {
+                fixture: parsed.as_str().to_owned(),
                 ok: false,
                 nodes_observed: 0,
                 matches: 0,
                 actions: 0,
                 detail: err,
-            };
-            if let Ok(line) = serde_json::to_string(&summary) {
-                println!("{line}");
-            }
+            });
             ExitCode::from(1)
         }
     }
 }
 
-async fn execute_fixture(portal: &str, fixture: &str) -> Result<BenchSummary, String> {
+fn emit_summary(summary: &BenchSummary) {
+    if let Ok(line) = serde_json::to_string(summary) {
+        println!("{line}");
+    }
+}
+
+async fn execute_fixture(portal: &str, fixture: BenchFixture) -> Result<BenchSummary, String> {
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|e| e.to_string())?;
     let mut renderer = CoreRenderer::new();
     let renderer_task = tokio::spawn(async move {
@@ -81,19 +177,33 @@ async fn execute_fixture(portal: &str, fixture: &str) -> Result<BenchSummary, St
         .await
         .map_err(|e| e.to_string())?;
 
-    let result = match fixture {
-        "B01" => run_b01(&adapter, portal).await,
-        "B02" => run_b02(&adapter, portal).await,
-        "B03" => run_b03(&adapter, portal).await,
-        other => Err(format!(
-            "unsupported fixture `{other}` (expected B01, B02, or B03)"
-        )),
-    };
+    let result = dispatch_fixture(&adapter, portal, fixture).await;
 
     let _ = adapter.close(1).await;
     drop(adapter);
     let _ = renderer_task.await;
     result
+}
+
+async fn dispatch_fixture(
+    adapter: &SocketPairAdapter,
+    portal: &str,
+    fixture: BenchFixture,
+) -> Result<BenchSummary, String> {
+    match fixture {
+        BenchFixture::B01 => run_b01(adapter, portal).await,
+        BenchFixture::B02 => run_b02(adapter, portal).await,
+        BenchFixture::B03 => run_b03(adapter, portal).await,
+        BenchFixture::B04 => b04_b12::run_b04(adapter, portal).await,
+        BenchFixture::B05 => b04_b12::run_b05(adapter, portal).await,
+        BenchFixture::B06 => b04_b12::run_b06(adapter, portal).await,
+        BenchFixture::B07 => b04_b12::run_b07(adapter, portal).await,
+        BenchFixture::B08 => b04_b12::run_b08(adapter, portal).await,
+        BenchFixture::B09 => b04_b12::run_b09(adapter, portal).await,
+        BenchFixture::B10 => b04_b12::run_b10(adapter, portal).await,
+        BenchFixture::B11 => b04_b12::run_b11(adapter, portal).await,
+        BenchFixture::B12 => b04_b12::run_b12(adapter, portal).await,
+    }
 }
 
 async fn run_b01(adapter: &SocketPairAdapter, portal: &str) -> Result<BenchSummary, String> {

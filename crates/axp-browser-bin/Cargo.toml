@@ -23,16 +23,14 @@ path = "src/main.rs"
 axp-browser-engine-core = { workspace = true }
 axp-browser-host = { workspace = true }
 axp-browser-ipc = { workspace = true }
+axp-browser-net = { workspace = true }
+axp-browser-present = { workspace = true }
 axp-browser-proto = { workspace = true }
 axp-browser-sandbox = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
-
-[dev-dependencies]
-axp-browser-net = { workspace = true }
-axp-browser-present = { workspace = true }
 
 [lints]
 workspace = true

@@ -33,7 +33,7 @@ pub enum Command {
         /// Loopback portal base URL (e.g. `http://127.0.0.1:8080`).
         #[arg(long)]
         portal: String,
-        /// Fixture identifier (`B01`, `B02`, or `B03`).
+        /// Fixture identifier (`B01` through `B12`).
         #[arg(long)]
         fixture: String,
     },
@@ -82,7 +82,9 @@ where
             );
             ExitCode::SUCCESS
         }
-        Command::BenchCore { portal, fixture } => crate::bench::run_bench_core(&portal, &fixture),
+        Command::BenchCore { portal, fixture } => {
+            crate::bench_core::run_bench_core(&portal, &fixture)
+        }
         Command::RendererChild { ipc_fd, sandbox } => {
             crate::renderer_child::run_renderer_child(ipc_fd, sandbox)
         }

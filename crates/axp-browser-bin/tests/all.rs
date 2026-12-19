@@ -62,6 +62,46 @@ fn version_command_exits_zero() {
     assert_eq!(run_from(["axp-browser", "version"]), ExitCode::SUCCESS);
 }
 
+#[test]
+fn bench_core_parses_all_b01_through_b12_and_rejects_unknown() {
+    use axp_browser_bin::{BenchFixture, parse_fixture};
+
+    let expected = [
+        ("B01", BenchFixture::B01),
+        ("b02", BenchFixture::B02),
+        ("B03", BenchFixture::B03),
+        ("B04", BenchFixture::B04),
+        ("b05", BenchFixture::B05),
+        ("B06", BenchFixture::B06),
+        ("B07", BenchFixture::B07),
+        ("b08", BenchFixture::B08),
+        ("B09", BenchFixture::B09),
+        ("B10", BenchFixture::B10),
+        ("b11", BenchFixture::B11),
+        ("B12", BenchFixture::B12),
+    ];
+    for (raw, fixture) in expected {
+        assert_eq!(parse_fixture(raw), Ok(fixture));
+        assert_eq!(fixture.as_str(), raw.to_ascii_uppercase());
+    }
+    assert!(parse_fixture("B00").is_err());
+    assert!(parse_fixture("B13").is_err());
+    assert!(parse_fixture("unknown").is_err());
+}
+
+#[test]
+fn bench_core_cli_exits_nonzero_on_unknown_fixture() {
+    let code = run_from([
+        "axp-browser",
+        "bench-core",
+        "--portal",
+        "http://127.0.0.1:1",
+        "--fixture",
+        "B99",
+    ]);
+    assert_eq!(code, ExitCode::from(1));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn m4_supplier_portal_end_to_end_demo_with_takeover_and_step_transfer() -> TestResult {
     let stack = spawn_live_stack().await?;
