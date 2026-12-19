@@ -306,11 +306,14 @@ async fn run_b03(adapter: &SocketPairAdapter, portal: &str) -> Result<BenchSumma
 
     let name_input = nodes
         .iter()
-        .find(|n| n.role == "textbox" && n.label == "supplier_name")
+        .find(|n| {
+            n.role == "textbox"
+                && (n.label == "Nama Pembekal" || n.label.eq_ignore_ascii_case("supplier_name"))
+        })
         .ok_or_else(|| "supplier_name textbox not found".to_owned())?;
     let notes_input = nodes
         .iter()
-        .find(|n| n.role == "textbox" && n.label == "notes")
+        .find(|n| n.role == "textbox" && n.label.eq_ignore_ascii_case("notes"))
         .ok_or_else(|| "notes textbox not found".to_owned())?;
     let submit_btn = nodes
         .iter()

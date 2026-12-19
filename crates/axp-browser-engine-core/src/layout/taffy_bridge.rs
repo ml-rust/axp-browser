@@ -14,26 +14,27 @@ use crate::css::{
 };
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 
+use super::block_fast::{compute_block_fast_layout, uses_flex_or_grid};
 use super::tree::{HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
 
-const MAX_LAYOUT_DEPTH: usize = 256;
-const DEFAULT_CONTROL_WIDTH: f32 = 120.0;
-const DEFAULT_CONTROL_HEIGHT: f32 = 24.0;
-const DEFAULT_TEXT_HEIGHT: f32 = 20.0;
+pub(super) const MAX_LAYOUT_DEPTH: usize = 256;
+pub(super) const DEFAULT_CONTROL_WIDTH: f32 = 120.0;
+pub(super) const DEFAULT_CONTROL_HEIGHT: f32 = 24.0;
+pub(super) const DEFAULT_TEXT_HEIGHT: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy)]
-struct ExtractCtx {
-    origin_x: f32,
-    origin_y: f32,
-    container_w: f32,
-    container_h: f32,
-    clip: Option<Rect>,
-    layer: HitLayer,
-    z_index: i32,
-    inert: bool,
-    sensitive: bool,
-    in_flex_or_grid: bool,
-    depth: usize,
+pub(super) struct ExtractCtx {
+    pub(super) origin_x: f32,
+    pub(super) origin_y: f32,
+    pub(super) container_w: f32,
+    pub(super) container_h: f32,
+    pub(super) clip: Option<Rect>,
+    pub(super) layer: HitLayer,
+    pub(super) z_index: i32,
+    pub(super) inert: bool,
+    pub(super) sensitive: bool,
+    pub(super) in_flex_or_grid: bool,
+    pub(super) depth: usize,
 }
 
 struct Bridge<'a> {
@@ -48,15 +49,6 @@ struct Bridge<'a> {
 /// Compute a paint-ordered `LayoutTree` over `dom` using `taffy` for Block, Flexbox, and Grid.
 #[must_use]
 pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> LayoutTree {
-    let mut bridge = Bridge {
-        dom,
-        styles,
-        viewport,
-        taffy: TaffyTree::new(),
-        boxes: Vec::with_capacity(dom.len().min(65_536)),
-        next_paint_order: 0,
-    };
-
     let vp_w = finite_or(viewport.width, 1.0).max(1.0);
     let vp_h = finite_or(viewport.height, 1.0).max(1.0);
     let safe_viewport = Viewport {
@@ -65,7 +57,20 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
         scroll_x: finite_or(viewport.scroll_x, 0.0),
         scroll_y: finite_or(viewport.scroll_y, 0.0),
     };
-    bridge.viewport = safe_viewport;
+
+    if !uses_flex_or_grid(styles) {
+        return compute_block_fast_layout(dom, styles, safe_viewport);
+    }
+
+    let mut bridge = Bridge {
+        dom,
+        styles,
+        viewport: safe_viewport,
+        taffy: TaffyTree::new(),
+        boxes: Vec::with_capacity(dom.len().min(65_536)),
+        next_paint_order: 0,
+    };
+
     let root_slot = dom.document_slot();
     let mut visiting = HashSet::new();
     let Some(root_id) = bridge.build_node(root_slot, None, 0, &mut visiting) else {
@@ -255,7 +260,7 @@ impl Bridge<'_> {
     }
 }
 
-fn should_skip_slot(slot: &NodeSlot, styles: &StyleMap) -> bool {
+pub(super) fn should_skip_slot(slot: &NodeSlot, styles: &StyleMap) -> bool {
     if matches!(
         slot.kind,
         NodeKind::Comment(_) | NodeKind::ShadowRoot(ShadowMode::Closed)
@@ -471,7 +476,7 @@ fn to_lpa(len: Length) -> LengthPercentageAuto {
     }
 }
 
-fn resolve_viewport_origin(
+pub(super) fn resolve_viewport_origin(
     style: &ComputedStyle,
     ctx: ExtractCtx,
     loc_x: f32,
@@ -501,7 +506,7 @@ fn resolve_viewport_origin(
     (finite_or(x, 0.0), finite_or(y, 0.0))
 }
 
-fn resolve_length_px(len: Length, basis: f32) -> Option<f32> {
+pub(super) fn resolve_length_px(len: Length, basis: f32) -> Option<f32> {
     let px = match len {
         Length::Auto => return None,
         Length::Px(px) => px,
@@ -510,11 +515,11 @@ fn resolve_length_px(len: Length, basis: f32) -> Option<f32> {
     px.is_finite().then_some(px)
 }
 
-fn finite_or(v: f32, fallback: f32) -> f32 {
+pub(super) fn finite_or(v: f32, fallback: f32) -> f32 {
     if v.is_finite() { v } else { fallback }
 }
 
-fn resolve_stacking(
+pub(super) fn resolve_stacking(
     slot: &NodeSlot,
     style: &ComputedStyle,
     ctx: ExtractCtx,
@@ -549,7 +554,7 @@ fn resolve_stacking(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_child_ctx(
+pub(super) fn build_child_ctx(
     style: &ComputedStyle,
     ctx: ExtractCtx,
     x: f32,
@@ -590,16 +595,16 @@ fn build_child_ctx(
     }
 }
 
-fn is_open_dialog_slot(slot: &NodeSlot) -> bool {
+pub(super) fn is_open_dialog_slot(slot: &NodeSlot) -> bool {
     slot.tag()
         .is_some_and(|t| t.eq_ignore_ascii_case("dialog") && slot.attr("open").is_some())
 }
 
-fn is_form_control(slot: &NodeSlot) -> bool {
+pub(super) fn is_form_control(slot: &NodeSlot) -> bool {
     matches!(slot.tag(), Some("button" | "input" | "textarea" | "select"))
 }
 
-fn is_sensitive_slot(slot: &NodeSlot) -> bool {
+pub(super) fn is_sensitive_slot(slot: &NodeSlot) -> bool {
     if slot.attr("data-axp-sensitive").is_some() {
         return true;
     }

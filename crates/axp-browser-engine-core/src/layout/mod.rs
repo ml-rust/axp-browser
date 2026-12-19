@@ -1,5 +1,6 @@
 //! Box layout backed by `taffy`, stacking-context hit testing, and RGBA rasterization.
 
+mod block_fast;
 mod taffy_bridge;
 mod tree;
 
