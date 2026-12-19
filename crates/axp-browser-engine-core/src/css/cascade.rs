@@ -133,6 +133,7 @@ fn resolve_element_style(
     let mut style = ua_default_style(tag, slot);
     let mut flags = InheritedFlags::default();
 
+    let mut important_sheet: Vec<&Declaration> = Vec::new();
     if !rules.is_empty() {
         let mut matched: Vec<MatchedRule<'_>> = Vec::new();
         for rule in rules {
@@ -143,16 +144,32 @@ fn resolve_element_style(
         matched.sort_by_key(|(spec, order, _)| (*spec, *order));
         for (_, _, decls) in matched {
             for decl in decls {
+                if decl.important {
+                    important_sheet.push(decl);
+                } else {
+                    apply_declaration(&mut style, &mut flags, &decl.property, &decl.value);
+                }
+            }
+        }
+    }
+
+    let mut important_inline: Vec<Declaration> = Vec::new();
+    if let Some(inline_css) = slot.attr("style") {
+        let decls = parse_declaration_list(inline_css);
+        for decl in decls {
+            if decl.important {
+                important_inline.push(decl);
+            } else {
                 apply_declaration(&mut style, &mut flags, &decl.property, &decl.value);
             }
         }
     }
 
-    if let Some(inline_css) = slot.attr("style") {
-        let decls = parse_declaration_list(inline_css);
-        for decl in decls {
-            apply_declaration(&mut style, &mut flags, &decl.property, &decl.value);
-        }
+    for decl in important_sheet {
+        apply_declaration(&mut style, &mut flags, &decl.property, &decl.value);
+    }
+    for decl in important_inline {
+        apply_declaration(&mut style, &mut flags, &decl.property, &decl.value);
     }
 
     if !flags.visibility_set {

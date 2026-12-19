@@ -87,18 +87,19 @@ pub(super) fn parse_declaration_list(css: &str) -> Vec<Declaration> {
             }
         }
         let raw_val = parser.slice_from(val_start);
-        let cleaned = strip_important(raw_val.trim_end_matches(';').trim());
+        let (cleaned, important) = strip_important(raw_val.trim_end_matches(';').trim());
         if !cleaned.is_empty() {
             decls.push(Declaration {
                 property,
                 value: cleaned.to_owned(),
+                important,
             });
         }
     }
     decls
 }
 
-fn strip_important(value: &str) -> &str {
+fn strip_important(value: &str) -> (&str, bool) {
     let trimmed = value.trim_end();
     if let Some(idx) = trimmed.len().checked_sub(9)
         && trimmed
@@ -108,9 +109,9 @@ fn strip_important(value: &str) -> &str {
             .get(..idx)
             .and_then(|head| head.trim_end().strip_suffix('!'))
     {
-        return before.trim_end();
+        return (before.trim_end(), true);
     }
-    trimmed
+    (trimmed, false)
 }
 
 fn consume_until_semicolon(parser: &mut Parser<'_>) {

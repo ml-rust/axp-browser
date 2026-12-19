@@ -196,6 +196,7 @@ pub(super) struct Selector {
 pub(super) struct Declaration {
     pub(super) property: String,
     pub(super) value: String,
+    pub(super) important: bool,
 }
 
 #[derive(Debug, Clone)]
