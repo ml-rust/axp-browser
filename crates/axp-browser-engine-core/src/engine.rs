@@ -90,6 +90,12 @@ impl CoreRenderer {
         self.live_control_generation
     }
 
+    /// Return the number of currently active frames retained by the renderer.
+    #[must_use]
+    pub fn active_frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
     /// Return a reference to the active `SlabDom` for `frame_id`.
     #[must_use]
     pub fn dom(&self, frame_id: u64) -> Option<&SlabDom> {
@@ -181,7 +187,8 @@ impl CoreRenderer {
         }
     }
 
-    async fn handle_command(&mut self, command: HostToRenderer) -> RendererToHost {
+    /// Dispatch a single host IPC command against this renderer and return its reply.
+    pub async fn handle_command(&mut self, command: HostToRenderer) -> RendererToHost {
         let result = match command {
             HostToRenderer::OpenUrl { tab_id, url } => self.open_url(tab_id, &url).await,
             HostToRenderer::Navigate {

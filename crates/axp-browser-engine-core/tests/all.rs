@@ -937,3 +937,121 @@ async fn core_renderer_recovers_from_partial_script_error_and_refreshes_layout()
     http_handle.abort();
     Ok(())
 }
+
+fn build_m6_cycle_html(rows: usize) -> String {
+    let mut html = String::with_capacity(rows * 96 + 512);
+    html.push_str(
+        "<!doctype html><html><head><style>\
+        table { width: 100%; border-collapse: collapse; }\
+        tr { display: block; height: 24px; }\
+        .alt { background: #f0f0f0; }\
+        </style></head><body><table id=\"t\"><tbody>",
+    );
+    for idx in 0..rows {
+        let cls = if idx % 2 == 0 { "alt" } else { "row" };
+        let _ = write!(
+            html,
+            "<tr class=\"{cls}\"><td>{idx}</td><td>Item-{idx}</td></tr>"
+        );
+    }
+    html.push_str(
+        "</tbody></table>\
+        <script>\
+        const t = document.getElementById('t');\
+        if (t) { t.setAttribute('data-ready', '1'); }\
+        </script></body></html>",
+    );
+    html
+}
+
+#[cfg(target_os = "linux")]
+fn read_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+#[tokio::test]
+async fn m6_100_cycle_open_observe_close_reclaims_memory() -> TestResult {
+    let html = build_m6_cycle_html(1_000);
+    let (base, http_handle) = spawn_mini_http_server(html).await?;
+    let mut renderer = CoreRenderer::new();
+
+    #[cfg(target_os = "linux")]
+    let mut rss_at_15: Option<u64> = None;
+    #[cfg(target_os = "linux")]
+    let mut rss_at_100: Option<u64> = None;
+
+    for cycle in 1..=100u64 {
+        let frame_id = match renderer
+            .handle_command(HostToRenderer::OpenUrl {
+                tab_id: cycle,
+                url: format!("{base}/cycle/{cycle}"),
+            })
+            .await
+        {
+            RendererToHost::Navigated { frame_id, .. } => frame_id,
+            other => {
+                return Err(format!("cycle {cycle} unexpected OpenUrl reply: {other:?}").into());
+            }
+        };
+
+        assert_eq!(renderer.active_frame_count(), 1);
+
+        match renderer
+            .handle_command(HostToRenderer::Observe {
+                frame_id,
+                since_cursor: None,
+                max_nodes: 256,
+            })
+            .await
+        {
+            RendererToHost::Observation(WireObservation::Patch(patch)) => {
+                assert!(!patch.nodes.is_empty());
+                assert!(check_patch_limits(&patch).is_ok());
+            }
+            other => {
+                return Err(format!("cycle {cycle} unexpected Observe reply: {other:?}").into());
+            }
+        }
+
+        match renderer
+            .handle_command(HostToRenderer::Close { tab_id: cycle })
+            .await
+        {
+            RendererToHost::Closed { tab_id } => assert_eq!(tab_id, cycle),
+            other => return Err(format!("cycle {cycle} unexpected Close reply: {other:?}").into()),
+        }
+
+        assert_eq!(
+            renderer.active_frame_count(),
+            0,
+            "active frames leaked after close at cycle {cycle}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            if cycle == 15 {
+                rss_at_15 = read_rss_bytes();
+            } else if cycle == 100 {
+                rss_at_100 = read_rss_bytes();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let start = rss_at_15.ok_or("failed to read /proc/self/status VmRSS at cycle 15")?;
+        let end = rss_at_100.ok_or("failed to read /proc/self/status VmRSS at cycle 100")?;
+        let delta = end.saturating_sub(start);
+        const MAX_RSS_DELTA_BYTES: u64 = 32 * 1024 * 1024;
+        assert!(
+            delta < MAX_RSS_DELTA_BYTES,
+            "RSS grew by {delta} bytes between cycle 15 ({start}) and cycle 100 ({end})"
+        );
+    }
+
+    http_handle.abort();
+    Ok(())
+}
