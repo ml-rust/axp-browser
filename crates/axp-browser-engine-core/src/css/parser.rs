@@ -3,8 +3,9 @@
 use cssparser::{ParseError, Parser, Token};
 
 use super::types::{
-    AttrSelector, BoxEdges, Color, CompoundSelector, ComputedStyle, Declaration, Display,
-    InheritedFlags, Length, Position, Selector, StyleRule, Visibility,
+    AlignItems, AttrSelector, BoxEdges, Color, CompoundSelector, ComputedStyle, Declaration,
+    Display, FlexDirection, FlexWrap, GridTrack, InheritedFlags, JustifyContent, Length,
+    MAX_GRID_TRACKS, Position, Selector, StyleRule, Visibility,
 };
 
 pub(super) fn parse_stylesheet(css: &str, out: &mut Vec<StyleRule>, next_order: &mut usize) {
@@ -336,6 +337,37 @@ pub(super) fn apply_declaration(
             style.contain_paint =
                 v.contains("paint") || v.contains("strict") || v.contains("content");
         }
+        _ => apply_flex_grid_declaration(style, property, &v),
+    }
+}
+
+fn apply_flex_grid_declaration(style: &mut ComputedStyle, property: &str, v: &str) {
+    match property {
+        "flex-direction" => style.flex_direction = parse_flex_direction(v, style.flex_direction),
+        "flex-wrap" => style.flex_wrap = parse_flex_wrap(v, style.flex_wrap),
+        "justify-content" => {
+            style.justify_content = parse_justify_content(v, style.justify_content);
+        }
+        "align-items" => style.align_items = parse_align_items(v, style.align_items),
+        "flex-grow" => {
+            if let Ok(n) = v.parse::<f32>()
+                && n.is_finite()
+            {
+                style.flex_grow = n.max(0.0);
+            }
+        }
+        "flex-shrink" => {
+            if let Ok(n) = v.parse::<f32>()
+                && n.is_finite()
+            {
+                style.flex_shrink = n.max(0.0);
+            }
+        }
+        "gap" => apply_gap_shorthand(style, v),
+        "row-gap" => style.row_gap = parse_px(v).max(0.0),
+        "column-gap" => style.column_gap = parse_px(v).max(0.0),
+        "grid-template-columns" => style.grid_template_columns = parse_grid_template(v),
+        "grid-template-rows" => style.grid_template_rows = parse_grid_template(v),
         _ => {}
     }
 }
@@ -346,10 +378,169 @@ fn parse_display(value: &str, fallback: Display) -> Display {
         "block" | "list-item" | "flow-root" => Display::Block,
         "inline" | "inline-block" => Display::Inline,
         "flex" | "inline-flex" => Display::Flex,
+        "grid" | "inline-grid" => Display::Grid,
         "table" => Display::Table,
         "table-row" => Display::TableRow,
         "table-cell" => Display::TableCell,
         _ => fallback,
+    }
+}
+
+fn parse_flex_direction(value: &str, fallback: FlexDirection) -> FlexDirection {
+    match value {
+        "row" => FlexDirection::Row,
+        "column" => FlexDirection::Column,
+        "row-reverse" => FlexDirection::RowReverse,
+        "column-reverse" => FlexDirection::ColumnReverse,
+        _ => fallback,
+    }
+}
+
+fn parse_flex_wrap(value: &str, fallback: FlexWrap) -> FlexWrap {
+    match value {
+        "nowrap" => FlexWrap::NoWrap,
+        "wrap" | "wrap-reverse" => FlexWrap::Wrap,
+        _ => fallback,
+    }
+}
+
+fn parse_justify_content(value: &str, fallback: JustifyContent) -> JustifyContent {
+    match value {
+        "flex-start" | "start" | "left" => JustifyContent::FlexStart,
+        "center" => JustifyContent::Center,
+        "flex-end" | "end" | "right" => JustifyContent::FlexEnd,
+        "space-between" => JustifyContent::SpaceBetween,
+        "space-around" => JustifyContent::SpaceAround,
+        "space-evenly" => JustifyContent::SpaceEvenly,
+        _ => fallback,
+    }
+}
+
+fn parse_align_items(value: &str, fallback: AlignItems) -> AlignItems {
+    match value {
+        "stretch" => AlignItems::Stretch,
+        "flex-start" | "start" => AlignItems::FlexStart,
+        "center" => AlignItems::Center,
+        "flex-end" | "end" => AlignItems::FlexEnd,
+        _ => fallback,
+    }
+}
+
+fn apply_gap_shorthand(style: &mut ComputedStyle, value: &str) {
+    let parts: Vec<f32> = value
+        .split_ascii_whitespace()
+        .map(|tok| parse_px(tok).max(0.0))
+        .collect();
+    match parts.as_slice() {
+        [single] => {
+            style.gap = *single;
+            style.row_gap = *single;
+            style.column_gap = *single;
+        }
+        [row, col, ..] => {
+            style.gap = *row;
+            style.row_gap = *row;
+            style.column_gap = *col;
+        }
+        [] => {}
+    }
+}
+
+fn parse_grid_template(value: &str) -> Vec<GridTrack> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "none" {
+        return Vec::new();
+    }
+    let mut tracks = Vec::new();
+    for token in split_top_level_whitespace(trimmed) {
+        if tracks.len() >= MAX_GRID_TRACKS {
+            break;
+        }
+        if let Some(inner) = token
+            .strip_prefix("repeat(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            append_repeated_tracks(inner, &mut tracks);
+        } else if let Some(track) = parse_grid_track(token) {
+            tracks.push(track);
+        }
+    }
+    tracks
+}
+
+fn split_top_level_whitespace(src: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut depth = 0usize;
+    for (idx, ch) in src.char_indices() {
+        match ch {
+            '(' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                depth = depth.saturating_add(1);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+            }
+            c if c.is_ascii_whitespace() && depth == 0 => {
+                if let Some(s) = start.take() {
+                    parts.push(&src[s..idx]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        parts.push(&src[s..]);
+    }
+    parts
+}
+
+fn append_repeated_tracks(inner: &str, tracks: &mut Vec<GridTrack>) {
+    let Some((count_str, pattern_str)) = inner.split_once(',') else {
+        return;
+    };
+    let Ok(count) = count_str.trim().parse::<usize>() else {
+        return;
+    };
+    if count == 0 {
+        return;
+    }
+    let pattern: Vec<GridTrack> = pattern_str
+        .split_ascii_whitespace()
+        .filter_map(parse_grid_track)
+        .collect();
+    if pattern.is_empty() {
+        return;
+    }
+    for _ in 0..count.min(MAX_GRID_TRACKS) {
+        for &track in &pattern {
+            if tracks.len() >= MAX_GRID_TRACKS {
+                return;
+            }
+            tracks.push(track);
+        }
+    }
+}
+
+fn parse_grid_track(token: &str) -> Option<GridTrack> {
+    let t = token.trim();
+    if t == "auto" {
+        return Some(GridTrack::Auto);
+    }
+    if let Some(fr) = t.strip_suffix("fr") {
+        let n = fr.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some(GridTrack::Fr(n.max(0.0)));
+    }
+    match parse_length(t) {
+        Length::Px(px) if px.is_finite() => Some(GridTrack::Px(px.max(0.0))),
+        Length::Auto => Some(GridTrack::Auto),
+        _ => None,
     }
 }
 

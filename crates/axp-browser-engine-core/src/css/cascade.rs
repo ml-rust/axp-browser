@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::dom::{NodeKind, NodeSlot, SlabDom};
+use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 
 use super::parser::{apply_declaration, parse_declaration_list, parse_stylesheet};
 use super::types::{
@@ -105,6 +105,20 @@ fn walk_cascade(
             );
         }
         ancestors.pop();
+        if let Some(sr_slot) = slot.shadow_root
+            && let Some(sr) = dom.get(sr_slot)
+            && matches!(sr.kind, NodeKind::ShadowRoot(ShadowMode::Open))
+        {
+            walk_cascade(
+                dom,
+                sr_slot,
+                &child_parent,
+                rules,
+                ancestors,
+                out,
+                depth.saturating_add(1),
+            );
+        }
     } else {
         for &child in &slot.children {
             walk_cascade(

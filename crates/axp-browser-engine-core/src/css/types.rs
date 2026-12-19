@@ -11,8 +11,10 @@ pub enum Display {
     Block,
     /// Inline-level box or text run.
     Inline,
-    /// Single-axis horizontal flex container.
+    /// Single-axis flex container.
     Flex,
+    /// Two-dimensional CSS Grid container.
+    Grid,
     /// Table wrapper container.
     Table,
     /// Horizontal table row container.
@@ -67,6 +69,76 @@ pub struct BoxEdges {
     pub bottom: f32,
     /// Left edge in CSS pixels.
     pub left: f32,
+}
+
+/// Maximum number of explicit CSS Grid tracks retained per axis.
+pub const MAX_GRID_TRACKS: usize = 32;
+
+/// CSS `flex-direction` keyword.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FlexDirection {
+    /// Items flow left to right.
+    #[default]
+    Row,
+    /// Items flow top to bottom.
+    Column,
+    /// Items flow right to left.
+    RowReverse,
+    /// Items flow bottom to top.
+    ColumnReverse,
+}
+
+/// CSS `flex-wrap` keyword.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FlexWrap {
+    /// Keep all flex items on a single line.
+    #[default]
+    NoWrap,
+    /// Allow flex items to wrap onto multiple lines.
+    Wrap,
+}
+
+/// CSS `justify-content` keyword.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JustifyContent {
+    /// Pack items toward the start of the main axis.
+    #[default]
+    FlexStart,
+    /// Center items along the main axis.
+    Center,
+    /// Pack items toward the end of the main axis.
+    FlexEnd,
+    /// Distribute extra space evenly between items.
+    SpaceBetween,
+    /// Distribute extra space around items with half-size outer margins.
+    SpaceAround,
+    /// Distribute extra space equally between and around items.
+    SpaceEvenly,
+}
+
+/// CSS `align-items` keyword.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AlignItems {
+    /// Stretch items to fill the cross axis.
+    #[default]
+    Stretch,
+    /// Align items to the start of the cross axis.
+    FlexStart,
+    /// Center items along the cross axis.
+    Center,
+    /// Align items to the end of the cross axis.
+    FlexEnd,
+}
+
+/// Single explicit CSS Grid track sizing function.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridTrack {
+    /// Fixed track size in CSS pixels.
+    Px(f32),
+    /// Flexible fraction of remaining free space.
+    Fr(f32),
+    /// Content-based automatic track size.
+    Auto,
 }
 
 /// Straight RGBA8 color.
@@ -129,6 +201,28 @@ pub struct ComputedStyle {
     pub has_clip_path: bool,
     /// Whether `contain: paint` (or `strict`/`content`) creates a stacking context.
     pub contain_paint: bool,
+    /// Main-axis direction for flex containers.
+    pub flex_direction: FlexDirection,
+    /// Line-wrapping mode for flex containers.
+    pub flex_wrap: FlexWrap,
+    /// Main-axis distribution for flex and grid containers.
+    pub justify_content: JustifyContent,
+    /// Cross-axis alignment for flex and grid containers.
+    pub align_items: AlignItems,
+    /// Flex item grow factor (default `0.0`).
+    pub flex_grow: f32,
+    /// Flex item shrink factor (default `1.0`).
+    pub flex_shrink: f32,
+    /// Shorthand gap between flex/grid tracks in CSS pixels.
+    pub gap: f32,
+    /// Row gap between flex/grid rows in CSS pixels.
+    pub row_gap: f32,
+    /// Column gap between flex/grid columns in CSS pixels.
+    pub column_gap: f32,
+    /// Explicit CSS Grid column track definitions (capped at `MAX_GRID_TRACKS`).
+    pub grid_template_columns: Vec<GridTrack>,
+    /// Explicit CSS Grid row track definitions (capped at `MAX_GRID_TRACKS`).
+    pub grid_template_rows: Vec<GridTrack>,
 }
 
 impl Default for ComputedStyle {
@@ -156,6 +250,17 @@ impl Default for ComputedStyle {
             has_filter: false,
             has_clip_path: false,
             contain_paint: false,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::NoWrap,
+            justify_content: JustifyContent::FlexStart,
+            align_items: AlignItems::Stretch,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            gap: 0.0,
+            row_gap: 0.0,
+            column_gap: 0.0,
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
         }
     }
 }

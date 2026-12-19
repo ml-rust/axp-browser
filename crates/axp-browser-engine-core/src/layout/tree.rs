@@ -1,0 +1,258 @@
+//! Layout geometry, paint-ordered box records, and stacking-context hit testing.
+
+use std::collections::HashMap;
+
+use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireGeometryScrollDelta};
+
+use crate::css::Color;
+use crate::raster::render_boxes_rgba;
+
+/// Viewport dimensions and scroll offset in CSS pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    /// Viewport width in CSS pixels.
+    pub width: f32,
+    /// Viewport height in CSS pixels.
+    pub height: f32,
+    /// Horizontal scroll offset in CSS pixels.
+    pub scroll_x: f32,
+    /// Vertical scroll offset in CSS pixels.
+    pub scroll_y: f32,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            width: 1280.0,
+            height: 720.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        }
+    }
+}
+
+/// Axis-aligned rectangle in document CSS pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Rect {
+    /// Left coordinate.
+    pub x: f32,
+    /// Top coordinate.
+    pub y: f32,
+    /// Rectangle width.
+    pub width: f32,
+    /// Rectangle height.
+    pub height: f32,
+}
+
+impl Rect {
+    /// Return `true` when `(px, py)` lies within `[x, x + width) x [y, y + height)`.
+    #[must_use]
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        self.width > 0.0
+            && self.height > 0.0
+            && px >= self.x
+            && px < self.x + self.width
+            && py >= self.y
+            && py < self.y + self.height
+    }
+
+    /// Intersect this rectangle with `other`, returning `None` if disjoint or empty.
+    #[must_use]
+    pub fn intersect(&self, other: &Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.width).min(other.x + other.width);
+        let y1 = (self.y + self.height).min(other.y + other.height);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(Self {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
+
+    /// Convert to `[x, y, width, height]`.
+    #[must_use]
+    pub fn to_array(&self) -> [f32; 4] {
+        [self.x, self.y, self.width, self.height]
+    }
+}
+
+/// Stacking layer separating normal flow from top-layer dialogs and popovers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HitLayer {
+    /// Normal document stacking layers.
+    Normal,
+    /// Top-layer modal `<dialog open>` and `[popover]` surfaces.
+    TopLayer,
+}
+
+/// Laid-out box stored in paint order inside `LayoutTree`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutBox {
+    /// Slab slot index.
+    pub slot_index: u32,
+    /// Slab slot generation.
+    pub slot_generation: u32,
+    /// Document-space border box bounds.
+    pub bounds: Rect,
+    /// Optional ancestor `overflow: hidden` clip rectangle.
+    pub clip_rect: Option<Rect>,
+    /// Stacking layer (`Normal` or `TopLayer`).
+    pub layer: HitLayer,
+    /// Effective stacking context `z-index`.
+    pub z_index: i32,
+    /// Ascending paint order assigned during tree walk.
+    pub paint_order: u32,
+    /// Whether `visibility` is `Visible`.
+    pub visible: bool,
+    /// Whether `pointer-events: none` excludes this box from hit testing.
+    pub pointer_events_none: bool,
+    /// Whether this box represents a raw text node (excluded from direct hit-test targeting).
+    pub is_text: bool,
+    /// Whether this box is `disabled` or lies inside an `inert` subtree.
+    pub inert_or_disabled: bool,
+    /// Whether this box holds password or `-webkit-text-security` content requiring redaction.
+    pub is_sensitive: bool,
+    /// Whether `position: sticky` clamped this box.
+    pub is_sticky: bool,
+    /// Whether `position: fixed` anchored this box to the viewport.
+    pub is_fixed: bool,
+    /// Optional background fill color.
+    pub background: Option<Color>,
+    /// Optional border stroke color.
+    pub border_color: Option<Color>,
+    /// Uniform border stroke width in CSS pixels.
+    pub border_width: f32,
+    /// Effective opacity clamped to `0.0..=1.0`.
+    pub opacity: f32,
+}
+
+/// Result of a stacking-context hit test at a document coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitTestOutcome {
+    /// Hit landed on a live, interactive box.
+    Hit {
+        /// Slot index of the hit box.
+        slot_index: u32,
+    },
+    /// Hit landed on an `inert` or `disabled` box, blocking click-through.
+    BlockedByInert {
+        /// Slot index of the blocking inert or disabled box.
+        slot_index: u32,
+    },
+    /// No visible, pointer-event-eligible box covered the point.
+    Miss,
+}
+
+/// Computed layout tree sorted in paint order.
+#[derive(Debug, Clone, Default)]
+pub struct LayoutTree {
+    viewport: Viewport,
+    boxes: Vec<LayoutBox>,
+    by_slot: HashMap<u32, usize>,
+}
+
+impl LayoutTree {
+    pub(super) fn new(
+        viewport: Viewport,
+        boxes: Vec<LayoutBox>,
+        by_slot: HashMap<u32, usize>,
+    ) -> Self {
+        Self {
+            viewport,
+            boxes,
+            by_slot,
+        }
+    }
+
+    /// Return the viewport used to compute this layout tree.
+    #[must_use]
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
+    /// Return all laid-out boxes in ascending paint order.
+    #[must_use]
+    pub fn boxes(&self) -> &[LayoutBox] {
+        &self.boxes
+    }
+
+    /// Return the `LayoutBox` for `slot_index` if rendered.
+    #[must_use]
+    pub fn get(&self, slot_index: u32) -> Option<&LayoutBox> {
+        self.by_slot
+            .get(&slot_index)
+            .and_then(|&i| self.boxes.get(i))
+    }
+
+    /// Return `[x, y, width, height]` bounds for `slot_index` if present in the layout tree.
+    #[must_use]
+    pub fn bounds(&self, slot_index: u32) -> Option<[f32; 4]> {
+        self.get(slot_index).map(|b| b.bounds.to_array())
+    }
+
+    /// Return `true` when `slot_index` is laid out and `visible`.
+    #[must_use]
+    pub fn is_rendered(&self, slot_index: u32) -> bool {
+        self.get(slot_index).is_some_and(|b| b.visible)
+    }
+
+    /// Hit-test `(x, y)` in reverse paint order (`TopLayer` > `Normal`, `z_index` desc, `paint_order` desc).
+    #[must_use]
+    pub fn hit_test_point(&self, x: f32, y: f32) -> HitTestOutcome {
+        for b in self.boxes.iter().rev() {
+            if !b.visible || b.pointer_events_none || b.is_text {
+                continue;
+            }
+            if let Some(clip) = b.clip_rect
+                && !clip.contains(x, y)
+            {
+                continue;
+            }
+            if b.bounds.contains(x, y) {
+                if b.inert_or_disabled {
+                    return HitTestOutcome::BlockedByInert {
+                        slot_index: b.slot_index,
+                    };
+                }
+                return HitTestOutcome::Hit {
+                    slot_index: b.slot_index,
+                };
+            }
+        }
+        HitTestOutcome::Miss
+    }
+
+    /// Emit bounded `WireGeometryScrollDelta` entries for the current viewport scroll state.
+    #[must_use]
+    pub fn geometry_scroll_deltas(
+        &self,
+        scroll_x: f32,
+        scroll_y: f32,
+    ) -> Vec<WireGeometryScrollDelta> {
+        self.boxes
+            .iter()
+            .take(MAX_NODES_PER_PATCH)
+            .map(|b| WireGeometryScrollDelta {
+                slot_index: b.slot_index,
+                slot_generation: b.slot_generation,
+                scroll_x,
+                scroll_y,
+                bounds: b.bounds.to_array(),
+            })
+            .collect()
+    }
+
+    /// Render the visible viewport into an RGBA8 buffer capped at `(max_width, max_height)`.
+    ///
+    /// Sensitive boxes (`input[type=password]` and `-webkit-text-security`) are
+    /// overwritten with opaque `[0x18, 0x18, 0x18, 0xFF]`.
+    #[must_use]
+    pub fn render_rgba(&self, max_width: u32, max_height: u32) -> (u32, u32, Vec<u8>) {
+        render_boxes_rgba(&self.boxes, self.viewport, max_width, max_height)
+    }
+}

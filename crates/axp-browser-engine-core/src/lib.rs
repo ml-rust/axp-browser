@@ -11,7 +11,8 @@ mod raster;
 mod subresource;
 
 pub use css::{
-    BoxEdges, Color, ComputedStyle, Display, Length, Position, StyleMap, Visibility, compute_styles,
+    AlignItems, BoxEdges, Color, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack,
+    JustifyContent, Length, MAX_GRID_TRACKS, Position, StyleMap, Visibility, compute_styles,
 };
 pub use dom::{
     HTML_CHUNK_BYTES, NO_NODE, NodeKind, NodeSlot, ShadowMode, ShadowRootMeta, SlabDom,

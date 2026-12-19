@@ -578,6 +578,113 @@ fn wpt_css_cascade_render_rgba_produces_distinct_nonzero_styled_pixels() {
     assert_ne!(px_g, px_b);
 }
 
+#[test]
+fn wpt_css_flexbox_row_justify_space_between_and_flex_grow() {
+    let html = r#"<!doctype html><html><head><style>
+        #sb { display: flex; justify-content: space-between; width: 300px; height: 40px; }
+        #a { width: 80px; height: 40px; }
+        #b { width: 80px; height: 40px; }
+        #fg { display: flex; width: 300px; height: 40px; }
+        #g1 { flex-grow: 1; height: 40px; }
+        #g2 { flex-grow: 2; height: 40px; }
+    </style></head><body>
+        <div id="sb"><div id="a"></div><div id="b"></div></div>
+        <div id="fg"><div id="g1"></div><div id="g2"></div></div>
+    </body></html>"#;
+    let dom = parse_html_chunked(html);
+    let styles = compute_styles(&dom);
+    let layout = compute_layout(&dom, &styles, Viewport::default());
+
+    let a = layout
+        .bounds(slot_by_id(&dom, "a").unwrap_or(0))
+        .unwrap_or([0.0; 4]);
+    let b = layout
+        .bounds(slot_by_id(&dom, "b").unwrap_or(0))
+        .unwrap_or([0.0; 4]);
+    assert_eq!((a[0], a[2]), (0.0, 80.0));
+    assert_eq!((b[0], b[2]), (220.0, 80.0));
+
+    let g1 = layout
+        .bounds(slot_by_id(&dom, "g1").unwrap_or(0))
+        .unwrap_or([0.0; 4]);
+    let g2 = layout
+        .bounds(slot_by_id(&dom, "g2").unwrap_or(0))
+        .unwrap_or([0.0; 4]);
+    assert_eq!((g1[0], g1[2]), (0.0, 100.0));
+    assert_eq!((g2[0], g2[2]), (100.0, 200.0));
+}
+
+#[test]
+fn wpt_css_grid_two_column_fr_tracks_and_gap() {
+    let html = r#"<!doctype html><html><head><style>
+        #grid { display: grid; grid-template-columns: 1fr 2fr; gap: 10px; width: 310px; }
+        #c1 { height: 50px; }
+        #c2 { height: 50px; }
+        #rep { display: grid; grid-template-columns: repeat(2, 100px); gap: 10px; width: 210px; }
+        #r1 { height: 30px; }
+        #r2 { height: 30px; }
+    </style></head><body>
+        <div id="grid"><div id="c1"></div><div id="c2"></div></div>
+        <div id="rep"><div id="r1"></div><div id="r2"></div></div>
+    </body></html>"#;
+    let dom = parse_html_chunked(html);
+    let styles = compute_styles(&dom);
+    let layout = compute_layout(&dom, &styles, Viewport::default());
+
+    let grid_slot = slot_by_id(&dom, "grid").unwrap_or(0);
+    let c1_slot = slot_by_id(&dom, "c1").unwrap_or(0);
+    let c2_slot = slot_by_id(&dom, "c2").unwrap_or(0);
+    assert_eq!(layout.bounds(c1_slot), Some([0.0, 0.0, 100.0, 50.0]));
+    assert_eq!(layout.bounds(c2_slot), Some([110.0, 0.0, 200.0, 50.0]));
+
+    assert_eq!(
+        layout.hit_test_point(50.0, 25.0),
+        HitTestOutcome::Hit {
+            slot_index: c1_slot
+        }
+    );
+    assert_eq!(
+        layout.hit_test_point(105.0, 25.0),
+        HitTestOutcome::Hit {
+            slot_index: grid_slot
+        }
+    );
+    assert_eq!(
+        layout.hit_test_point(200.0, 25.0),
+        HitTestOutcome::Hit {
+            slot_index: c2_slot
+        }
+    );
+
+    let r1 = layout
+        .bounds(slot_by_id(&dom, "r1").unwrap_or(0))
+        .unwrap_or([0.0; 4]);
+    let r2 = layout
+        .bounds(slot_by_id(&dom, "r2").unwrap_or(0))
+        .unwrap_or([0.0; 4]);
+    assert_eq!((r1[0], r1[2]), (0.0, 100.0));
+    assert_eq!((r2[0], r2[2]), (110.0, 100.0));
+}
+
+#[test]
+fn wpt_css_flexbox_column_gap_and_center_alignment() {
+    let html = r#"<!doctype html><html><head><style>
+        #col { display: flex; flex-direction: column; align-items: center; gap: 12px; width: 200px; }
+        #item1 { width: 100px; height: 30px; }
+        #item2 { width: 60px; height: 20px; }
+    </style></head><body>
+        <div id="col"><div id="item1"></div><div id="item2"></div></div>
+    </body></html>"#;
+    let dom = parse_html_chunked(html);
+    let styles = compute_styles(&dom);
+    let layout = compute_layout(&dom, &styles, Viewport::default());
+
+    let item1 = layout.bounds(slot_by_id(&dom, "item1").unwrap_or(0));
+    let item2 = layout.bounds(slot_by_id(&dom, "item2").unwrap_or(0));
+    assert_eq!(item1, Some([50.0, 0.0, 100.0, 30.0]));
+    assert_eq!(item2, Some([70.0, 42.0, 60.0, 20.0]));
+}
+
 // ---------------------------------------------------------------------------
 // 5. Accessibility, Forms & History
 // ---------------------------------------------------------------------------

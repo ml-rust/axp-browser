@@ -46,6 +46,7 @@ serde_json = "1"
 sha2 = "0.10"
 smallvec = "1"
 subtle = "2"
+taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "block_layout", "flexbox", "grid"] }
 tendril = "0.5"
 thiserror = "2"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "rt-multi-thread", "macros", "signal"] }
