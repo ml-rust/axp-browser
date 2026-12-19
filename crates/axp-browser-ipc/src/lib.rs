@@ -2,6 +2,8 @@
 //! wire types shared between `axp-browser-host` and sandboxed renderers.
 
 mod error;
+#[cfg(target_os = "linux")]
+mod font_slab;
 mod frame;
 #[cfg(unix)]
 mod inherit;
@@ -12,6 +14,11 @@ mod scm_rights;
 mod transport;
 
 pub use error::IpcError;
+#[cfg(target_os = "linux")]
+pub use font_slab::{
+    MAX_FONT_SLAB_BYTES, MAX_FONT_SLAB_ENTRIES, SharedFontEntry, SharedFontSlab,
+    SharedFontSlabBuilder,
+};
 pub use frame::{ArchivedHandshake, FrameHeader, Handshake, HandshakeResolver, MessageTag};
 #[cfg(unix)]
 pub use inherit::{adopt_inherited_stream, inheritable_socketpair};

@@ -339,3 +339,78 @@ fn subresource_streaming_messages_round_trip_and_respect_frame_cap() -> Result<(
     ));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shared_font_slab_seals_transfers_over_scm_rights_and_maps_read_only()
+-> Result<(), IpcError> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use axp_browser_ipc::{SharedFontSlab, SharedFontSlabBuilder, recv_with_fds, send_with_fds};
+
+    let font_a = b"FAKE-TTF-INTER-REGULAR-BYTES-0123456789";
+    let font_b = b"FAKE-TTF-MONO-BOLD-ITALIC-BYTES-ABCDEF";
+
+    let mut builder = SharedFontSlabBuilder::new();
+    builder
+        .add_font("Inter", 400, false, font_a)
+        .map_err(|e| IpcError::Io(e.to_string()))?;
+    builder
+        .add_font("JetBrains Mono", 700, true, font_b)
+        .map_err(|e| IpcError::Io(e.to_string()))?;
+    let sealed_fd = builder
+        .seal_to_memfd()
+        .map_err(|e| IpcError::Io(e.to_string()))?;
+
+    let (sender, receiver) = UnixStream::pair().map_err(|e| IpcError::Io(e.to_string()))?;
+    let sent = send_with_fds(&sender, b"slab", &[sealed_fd.as_raw_fd()]).await?;
+    assert_eq!(sent, 4);
+
+    let mut buf = [0u8; 16];
+    let (n, mut fds) = recv_with_fds(&receiver, &mut buf).await?;
+    assert_eq!(&buf[..n], b"slab");
+    assert_eq!(fds.len(), 1);
+    let recv_fd = fds
+        .pop()
+        .ok_or_else(|| IpcError::Io("missing transferred slab fd".to_owned()))?;
+
+    let slab = SharedFontSlab::from_fd(recv_fd).map_err(|e| IpcError::Io(e.to_string()))?;
+    assert_eq!(slab.entries().len(), 2);
+    assert!(slab.len_bytes() > font_a.len() + font_b.len());
+    assert_eq!(slab.font_bytes(0), Some(font_a.as_slice()));
+    assert_eq!(slab.font_bytes(1), Some(font_b.as_slice()));
+    assert_eq!(slab.font_bytes(2), None);
+    assert_eq!(slab.find_font("Inter", 400, false), Some(font_a.as_slice()));
+    assert_eq!(slab.find_font("inter", 400, false), Some(font_a.as_slice()));
+    assert_eq!(
+        slab.find_font("JetBrains Mono", 700, true),
+        Some(font_b.as_slice())
+    );
+    assert_eq!(slab.find_font("Inter", 700, false), None);
+
+    // An unsealed memfd must be rejected.
+    #[allow(unsafe_code)]
+    let unsealed_fd: OwnedFd = {
+        // SAFETY: static NUL-terminated literal.
+        let raw = unsafe {
+            libc::memfd_create(
+                c"axp-unsealed-test".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(raw >= 0);
+        // SAFETY: `raw` is a fresh fd returned by `memfd_create`.
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    };
+    let mut unsealed_file = std::fs::File::from(unsealed_fd);
+    unsealed_file
+        .write_all(b"AXPFONT1\x01\x00\x00\x00not-sealed")
+        .map_err(|e| IpcError::Io(e.to_string()))?;
+    let unsealed_fd: OwnedFd = unsealed_file.into();
+    let err = SharedFontSlab::from_fd(unsealed_fd)
+        .err()
+        .ok_or_else(|| IpcError::Io("expected unsealed memfd rejection".to_owned()))?;
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    Ok(())
+}
