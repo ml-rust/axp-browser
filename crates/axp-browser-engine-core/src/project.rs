@@ -1,6 +1,6 @@
 //! Bounded semantic projection and paged search over `SlabDom`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axp_browser_ipc::{
     MAX_NODES_PER_PATCH, MAX_TREE_DEPTH, NO_PARENT_SLOT, WireNodeEntry, WireNodeRef,
@@ -65,6 +65,7 @@ pub fn project_snapshot(
     max_nodes: u32,
 ) -> WireProjectionPatch {
     let cap = (max_nodes as usize).clamp(1, MAX_NODES_PER_PATCH);
+    let label_map = build_label_for_map(dom);
     let mut nodes: Vec<WireNodeEntry> = Vec::new();
     let mut included: HashSet<u32> = HashSet::new();
     let mut stack: Vec<(u32, u32, usize)> = vec![(dom.document_slot(), NO_PARENT_SLOT, 1)];
@@ -87,7 +88,7 @@ pub fn project_snapshot(
         } else {
             NO_PARENT_SLOT
         };
-        let entry = build_wire_entry(dom, slot, effective_parent, nodes.len());
+        let entry = build_wire_entry(dom, slot, effective_parent, nodes.len(), &label_map);
         included.insert(slot.slot_index);
         nodes.push(entry);
 
@@ -129,6 +130,7 @@ pub fn project_snapshot_with_layout(
     max_nodes: u32,
 ) -> WireProjectionPatch {
     let cap = (max_nodes as usize).clamp(1, MAX_NODES_PER_PATCH);
+    let label_map = build_label_for_map(dom);
     let mut nodes: Vec<WireNodeEntry> = Vec::new();
     let mut included: HashSet<u32> = HashSet::new();
     let mut stack: Vec<(u32, u32, usize)> = vec![(dom.document_slot(), NO_PARENT_SLOT, 1)];
@@ -159,7 +161,7 @@ pub fn project_snapshot_with_layout(
         } else {
             NO_PARENT_SLOT
         };
-        let mut entry = build_wire_entry(dom, slot, effective_parent, nodes.len());
+        let mut entry = build_wire_entry(dom, slot, effective_parent, nodes.len(), &label_map);
         if let Some(bounds) = layout.bounds(slot.slot_index) {
             entry.bounds = bounds;
         }
@@ -196,6 +198,7 @@ pub fn find_nodes(dom: &SlabDom, query: &FindQuery) -> FindPage {
     let role_needle = query.role.as_deref().map(str::to_ascii_lowercase);
     let name_needle = query.name.as_deref().map(str::to_ascii_lowercase);
     let text_needle = query.text.as_deref().map(str::to_ascii_lowercase);
+    let label_map = build_label_for_map(dom);
 
     let mut matched_total = 0usize;
     let mut page: Vec<NodeSlotRef> = Vec::with_capacity(limit.min(64));
@@ -211,7 +214,7 @@ pub fn find_nodes(dom: &SlabDom, query: &FindQuery) -> FindPage {
         {
             continue;
         }
-        let label = accessible_label(dom, slot);
+        let label = accessible_label(dom, slot, &label_map);
         if let Some(ref want_name) = name_needle
             && !label.to_ascii_lowercase().contains(want_name)
         {
@@ -400,7 +403,25 @@ fn semantic_role(slot: &NodeSlot) -> &'static str {
     }
 }
 
-fn accessible_label(dom: &SlabDom, slot: &NodeSlot) -> String {
+fn build_label_for_map(dom: &SlabDom) -> HashMap<&str, String> {
+    let mut map: HashMap<&str, String> = HashMap::new();
+    for slot in dom.iter_slots() {
+        if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("label"))
+            && let Some(for_id) = slot.attr("for")
+            && !for_id.is_empty()
+            && !map.contains_key(for_id)
+        {
+            let text = dom.text_content(slot.slot_index);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                map.insert(for_id, trimmed.to_owned());
+            }
+        }
+    }
+    map
+}
+
+fn accessible_label(dom: &SlabDom, slot: &NodeSlot, label_map: &HashMap<&str, String>) -> String {
     if let Some(label) = slot.attr("aria-label") {
         return label.to_owned();
     }
@@ -415,6 +436,12 @@ fn accessible_label(dom: &SlabDom, slot: &NodeSlot) -> String {
         NodeKind::Text(text) => truncate_label(text.trim()),
         NodeKind::Comment(_) => String::new(),
         NodeKind::Element { tag } => {
+            if matches!(tag.as_str(), "input" | "textarea" | "select" | "button")
+                && let Some(id) = slot.attr("id")
+                && let Some(label_text) = label_map.get(id)
+            {
+                return truncate_label(label_text);
+            }
             if matches!(
                 tag.as_str(),
                 "button" | "a" | "h1" | "h2" | "h3" | "td" | "th" | "label"
@@ -449,6 +476,7 @@ fn build_wire_entry(
     slot: &NodeSlot,
     parent_slot: u32,
     ordinal: usize,
+    label_map: &HashMap<&str, String>,
 ) -> WireNodeEntry {
     let parent_ok = if parent_slot == NO_NODE {
         NO_PARENT_SLOT
@@ -461,7 +489,7 @@ fn build_wire_entry(
         slot_generation: slot.generation,
         parent_slot: parent_ok,
         role: semantic_role(slot).to_owned(),
-        label: accessible_label(dom, slot),
+        label: accessible_label(dom, slot, label_map),
         value: slot.value.clone(),
         bounds: [0.0, y, 800.0, 20.0],
     }
