@@ -5,9 +5,14 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use std::net::IpAddr;
+
 use axp_browser_net::{
-    NetError, TransferBroker, TransferLimits, sanitize_filename, sanitize_redirect_headers,
-    sha256_hex,
+    Cookie, CookieJar, CorsRequest, CorsResponseHeaders, IpFilterPolicy, MAX_COOKIE_BYTES,
+    MAX_COOKIES_PER_ORIGIN, MAX_TRANSFER_ID_BYTES, NetError, PartitionedStorage, StorageQuotas,
+    TransferBroker, TransferLimits, check_ip_allowed, evaluate_cors, is_public_suffix,
+    resolve_and_filter_host, sanitize_filename, sanitize_redirect_headers, sha256_hex,
+    validate_transfer_id,
 };
 
 fn unique_temp_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -202,4 +207,398 @@ fn b09_redirect_strips_sensitive_headers_cross_origin_only() {
     );
     assert_eq!(removed_cross, 3);
     assert_eq!(cross_origin, vec![("X-Trace".to_owned(), "123".to_owned())]);
+}
+
+#[test]
+fn ssrf_blocks_all_denied_ipv4_and_ipv6_ranges() -> Result<(), Box<dyn std::error::Error>> {
+    let denied = [
+        "0.0.0.0",
+        "0.1.2.3",
+        "10.0.0.1",
+        "100.64.0.1",
+        "127.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "::",
+        "::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "64:ff9b::127.0.0.1",
+        "2002::1",
+        "fc00::1",
+        "fd12:3456::1",
+        "fe80::1",
+        "ff00::1",
+    ];
+    for raw in denied {
+        let ip: IpAddr = raw.parse()?;
+        assert!(
+            matches!(
+                check_ip_allowed(ip, IpFilterPolicy::PublicOnly),
+                Err(NetError::SsrfBlocked { .. })
+            ),
+            "expected PublicOnly to reject {raw}"
+        );
+    }
+
+    assert!(check_ip_allowed("93.184.216.34".parse()?, IpFilterPolicy::PublicOnly).is_ok());
+    assert!(
+        check_ip_allowed(
+            "2606:2800:220:1:248:1893:25c8:1946".parse()?,
+            IpFilterPolicy::PublicOnly
+        )
+        .is_ok()
+    );
+    assert!(check_ip_allowed("127.0.0.1".parse()?, IpFilterPolicy::AllowLoopback).is_ok());
+    assert!(check_ip_allowed("::1".parse()?, IpFilterPolicy::AllowLoopback).is_ok());
+    assert!(check_ip_allowed("::ffff:127.0.0.1".parse()?, IpFilterPolicy::AllowLoopback).is_ok());
+    assert!(matches!(
+        check_ip_allowed("10.0.0.1".parse()?, IpFilterPolicy::AllowLoopback),
+        Err(NetError::SsrfBlocked { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssrf_resolve_and_filter_host_enforces_policy() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(matches!(
+        resolve_and_filter_host("127.0.0.1", 8080, IpFilterPolicy::PublicOnly).await,
+        Err(NetError::SsrfBlocked { .. })
+    ));
+    let allowed = resolve_and_filter_host("127.0.0.1", 8080, IpFilterPolicy::AllowLoopback).await?;
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(allowed[0].ip(), "127.0.0.1".parse::<IpAddr>()?);
+    assert_eq!(allowed[0].port(), 8080);
+
+    let public = resolve_and_filter_host("93.184.216.34", 443, IpFilterPolicy::PublicOnly).await?;
+    assert_eq!(public.len(), 1);
+    assert_eq!(public[0].port(), 443);
+    Ok(())
+}
+
+#[test]
+fn cors_rejects_wildcard_with_credentials_and_strips_set_cookie() {
+    let same = CorsRequest {
+        request_origin: "https://app.example".to_owned(),
+        target_origin: "https://app.example".to_owned(),
+        method: "GET".to_owned(),
+        credentials_include: true,
+        request_headers: vec![],
+    };
+    let same_decision = evaluate_cors(&same, &CorsResponseHeaders::default());
+    assert!(same_decision.allowed);
+    assert!(!same_decision.strip_set_cookie);
+
+    let cred_req = CorsRequest {
+        request_origin: "https://app.example".to_owned(),
+        target_origin: "https://api.example".to_owned(),
+        method: "GET".to_owned(),
+        credentials_include: true,
+        request_headers: vec!["x-custom".to_owned()],
+    };
+
+    let wildcard_origin = CorsResponseHeaders {
+        allow_origin: Some("*".to_owned()),
+        allow_credentials: true,
+        allow_methods: vec!["GET".to_owned()],
+        allow_headers: vec!["x-custom".to_owned()],
+        vary: vec![],
+    };
+    let d1 = evaluate_cors(&cred_req, &wildcard_origin);
+    assert!(!d1.allowed);
+    assert!(d1.strip_set_cookie);
+
+    let wildcard_methods = CorsResponseHeaders {
+        allow_origin: Some("https://app.example".to_owned()),
+        allow_credentials: true,
+        allow_methods: vec!["*".to_owned()],
+        allow_headers: vec!["x-custom".to_owned()],
+        vary: vec![],
+    };
+    let d2 = evaluate_cors(&cred_req, &wildcard_methods);
+    assert!(!d2.allowed);
+    assert!(d2.strip_set_cookie);
+
+    let exact_cred = CorsResponseHeaders {
+        allow_origin: Some("https://app.example".to_owned()),
+        allow_credentials: true,
+        allow_methods: vec!["GET".to_owned()],
+        allow_headers: vec!["X-Custom".to_owned()],
+        vary: vec!["Origin".to_owned()],
+    };
+    let d3 = evaluate_cors(&cred_req, &exact_cred);
+    assert!(d3.allowed);
+    assert!(!d3.strip_set_cookie);
+
+    let anon_req = CorsRequest {
+        credentials_include: false,
+        ..cred_req
+    };
+    let d4 = evaluate_cors(&anon_req, &wildcard_origin);
+    assert!(d4.allowed);
+    assert!(!d4.strip_set_cookie);
+}
+
+#[test]
+fn cookies_reject_crlf_psl_and_insecure_prefixes() -> Result<(), NetError> {
+    let mut jar = CookieJar::new();
+
+    assert!(is_public_suffix("com"));
+    assert!(is_public_suffix(".co.uk"));
+    assert!(!is_public_suffix("example.com"));
+
+    assert!(matches!(
+        jar.set_cookie(
+            "p1",
+            "a.example",
+            "https://a.example",
+            Cookie::new("bad\r\n", "v")
+        ),
+        Err(NetError::InvalidCookie { .. })
+    ));
+    assert!(matches!(
+        jar.set_cookie(
+            "p1",
+            "a.example",
+            "https://a.example",
+            Cookie::new("k", "v\x00x")
+        ),
+        Err(NetError::InvalidCookie { .. })
+    ));
+
+    let mut super_com = Cookie::new("sid", "1");
+    super_com.domain = Some("com".to_owned());
+    assert!(matches!(
+        jar.set_cookie("p1", "a.example", "https://a.example", super_com),
+        Err(NetError::InvalidCookie { .. })
+    ));
+
+    let mut super_couk = Cookie::new("sid", "1");
+    super_couk.domain = Some(".co.uk".to_owned());
+    assert!(matches!(
+        jar.set_cookie(
+            "p1",
+            "a.example.co.uk",
+            "https://a.example.co.uk",
+            super_couk
+        ),
+        Err(NetError::InvalidCookie { .. })
+    ));
+
+    let mut sec_cookie = Cookie::new("__Secure-sid", "abc");
+    sec_cookie.secure = true;
+    assert!(matches!(
+        jar.set_cookie("p1", "a.example", "http://a.example", sec_cookie.clone()),
+        Err(NetError::InvalidCookie { .. })
+    ));
+    jar.set_cookie("p1", "a.example", "https://a.example", sec_cookie)?;
+
+    let mut host_cookie = Cookie::new("__Host-id", "xyz");
+    host_cookie.secure = true;
+    assert!(matches!(
+        jar.set_cookie("p1", "a.example", "http://a.example", host_cookie.clone()),
+        Err(NetError::InvalidCookie { .. })
+    ));
+    let mut host_bad_path = host_cookie.clone();
+    host_bad_path.path = "/app".to_owned();
+    assert!(matches!(
+        jar.set_cookie("p1", "a.example", "https://a.example", host_bad_path),
+        Err(NetError::InvalidCookie { .. })
+    ));
+    let mut host_with_domain = host_cookie.clone();
+    host_with_domain.domain = Some("a.example".to_owned());
+    assert!(matches!(
+        jar.set_cookie("p1", "a.example", "https://a.example", host_with_domain),
+        Err(NetError::InvalidCookie { .. })
+    ));
+    jar.set_cookie("p1", "a.example", "https://a.example", host_cookie)?;
+    assert_eq!(
+        jar.cookies_for("p1", "a.example", "https://a.example")
+            .len(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn cookies_enforce_size_cap_and_top_site_partitioning() -> Result<(), NetError> {
+    let mut jar = CookieJar::new();
+    jar.set_cookie(
+        "p1",
+        "a.example",
+        "https://a.example",
+        Cookie::new("sid", "1"),
+    )?;
+
+    let oversize = Cookie::new("k", "a".repeat(MAX_COOKIE_BYTES));
+    assert!(matches!(
+        jar.set_cookie("p1", "a.example", "https://a.example", oversize),
+        Err(NetError::InvalidCookie { .. })
+    ));
+
+    assert!(
+        jar.cookies_for("p1", "b.example", "https://a.example")
+            .is_empty()
+    );
+    assert_eq!(
+        jar.cookies_for("p1", "a.example", "https://a.example")
+            .len(),
+        1
+    );
+
+    let mut cap_jar = CookieJar::new();
+    for i in 0..MAX_COOKIES_PER_ORIGIN {
+        cap_jar.set_cookie(
+            "p1",
+            "cap.example",
+            "https://cap.example",
+            Cookie::new(format!("c{i}"), "v"),
+        )?;
+    }
+    assert!(matches!(
+        cap_jar.set_cookie(
+            "p1",
+            "cap.example",
+            "https://cap.example",
+            Cookie::new("overflow", "v")
+        ),
+        Err(NetError::InvalidCookie { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn partitioned_storage_persists_and_enforces_quotas() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = unique_temp_dir("storage-redb")?;
+    let db_path = dir.join("storage.redb");
+    let quotas = StorageQuotas {
+        max_origin_bytes: 16,
+        max_top_site_bytes: 24,
+        max_profile_bytes: 32,
+    };
+
+    {
+        let store = PartitionedStorage::open_with_quotas(&db_path, quotas)?;
+        store.set("site-a.example", "https://o1.example", "k1", b"1234567890")?;
+        assert_eq!(
+            store.origin_bytes("site-a.example", "https://o1.example")?,
+            12
+        );
+
+        // Origin quota (12 + 5 = 17 > 16)
+        assert!(matches!(
+            store.set("site-a.example", "https://o1.example", "k2", b"123"),
+            Err(NetError::QuotaExceeded { scope, .. }) if scope == "origin"
+        ));
+
+        // Top-site quota (12 + 13 = 25 > 24)
+        assert!(matches!(
+            store.set("site-a.example", "https://o2.example", "k1", b"12345678901"),
+            Err(NetError::QuotaExceeded { scope, .. }) if scope == "top_site"
+        ));
+        store.set("site-a.example", "https://o2.example", "k1", b"1234567890")?;
+        assert_eq!(store.top_site_bytes("site-a.example")?, 24);
+
+        // Profile quota (24 + 9 = 33 > 32)
+        assert!(matches!(
+            store.set("site-b.example", "https://o3.example", "k1", b"1234567"),
+            Err(NetError::QuotaExceeded { scope, .. }) if scope == "profile"
+        ));
+        store.set("site-b.example", "https://o3.example", "k1", b"123456")?;
+        assert_eq!(store.profile_bytes()?, 32);
+    }
+
+    // Reopen and verify persistence + byte accounting + removal
+    let reopened = PartitionedStorage::open_with_quotas(&db_path, quotas)?;
+    assert_eq!(
+        reopened.get("site-a.example", "https://o1.example", "k1")?,
+        Some(b"1234567890".to_vec())
+    );
+    assert_eq!(reopened.profile_bytes()?, 32);
+    assert!(reopened.remove("site-a.example", "https://o1.example", "k1")?);
+    assert_eq!(
+        reopened.origin_bytes("site-a.example", "https://o1.example")?,
+        0
+    );
+    assert_eq!(reopened.profile_bytes()?, 20);
+
+    reopened.set("site-empty.example", "https://empty.example", "", b"")?;
+    assert!(reopened.remove("site-empty.example", "https://empty.example", "")?);
+    assert!(!reopened.remove("site-empty.example", "https://empty.example", "")?);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn cookies_enforce_domain_matching_and_trailing_dot_psl() -> Result<(), NetError> {
+    let mut jar = CookieJar::new();
+    assert!(is_public_suffix("com."));
+    assert!(is_public_suffix(".co.uk."));
+
+    let sec_insecure = Cookie::new("__Secure-sid", "abc");
+    assert!(matches!(
+        jar.set_cookie("p1", "a.example", "https://a.example", sec_insecure),
+        Err(NetError::InvalidCookie { .. })
+    ));
+
+    let mut cross_domain = Cookie::new("sid", "1");
+    cross_domain.domain = Some("other.example".to_owned());
+    assert!(matches!(
+        jar.set_cookie("p1", "a.example", "https://a.example", cross_domain),
+        Err(NetError::InvalidCookie { .. })
+    ));
+
+    let mut label_boundary = Cookie::new("sid", "1");
+    label_boundary.domain = Some("ample.com".to_owned());
+    assert!(matches!(
+        jar.set_cookie("p1", "example.com", "https://example.com", label_boundary),
+        Err(NetError::InvalidCookie { .. })
+    ));
+
+    let mut valid_parent = Cookie::new("sid", "1");
+    valid_parent.domain = Some(".example.com".to_owned());
+    jar.set_cookie(
+        "p1",
+        "sub.example.com",
+        "https://sub.example.com",
+        valid_parent,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn broker_rejects_long_transfer_id_and_target_collision() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = unique_temp_dir("broker-hardening")?;
+    let mut broker = TransferBroker::new(dir.clone(), TransferLimits::default())?;
+
+    let too_long = "a".repeat(MAX_TRANSFER_ID_BYTES + 1);
+    assert!(matches!(
+        validate_transfer_id(&too_long),
+        Err(NetError::PathTraversal { .. })
+    ));
+    assert!(matches!(
+        broker.begin_download(&too_long, "file.bin"),
+        Err(NetError::PathTraversal { .. })
+    ));
+
+    broker.begin_download("tx-dup", "report.csv")?;
+    broker.write_chunk("tx-dup", b"first")?;
+    let first = broker.finish_download("tx-dup")?;
+    assert_eq!(fs::read(&first.path)?, b"first");
+
+    broker.begin_download("tx-dup", "report.csv")?;
+    broker.write_chunk("tx-dup", b"second")?;
+    let err = broker.finish_download("tx-dup");
+    assert!(matches!(err, Err(NetError::TargetExists { .. })));
+    assert_eq!(fs::read(&first.path)?, b"first");
+    assert_eq!(fs::read_dir(broker.staging_dir())?.count(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }

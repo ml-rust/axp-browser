@@ -183,6 +183,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "redb",
  "serde_json",
  "sha2",
  "thiserror",

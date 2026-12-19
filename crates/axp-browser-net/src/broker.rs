@@ -13,6 +13,9 @@ use crate::transfer::{TransferLimits, digest_to_hex, sanitize_filename};
 const UPLOAD_READ_BUF_BYTES: usize = 64 * 1024;
 const SENSITIVE_REDIRECT_HEADERS: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 
+/// Maximum permitted length in bytes for a transfer identifier.
+pub const MAX_TRANSFER_ID_BYTES: usize = 64;
+
 /// Verified receipt emitted after committing a download or opening an approved upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferReceipt {
@@ -167,9 +170,9 @@ impl TransferBroker {
         let final_path = self
             .published_dir
             .join(format!("{transfer_id}-{}", entry.filename));
-        if let Err(err) = fs::rename(&entry.temp_path, &final_path) {
+        if let Err(err) = publish_no_overwrite(&entry.temp_path, &final_path, &self.published_dir) {
             let _ = fs::remove_file(&entry.temp_path);
-            return Err(map_io_err(err));
+            return Err(err);
         }
 
         let digest = entry.hasher.finalize();
@@ -206,7 +209,7 @@ impl TransferBroker {
         rel_path: &Path,
     ) -> Result<(File, TransferReceipt), NetError> {
         validate_relative_upload_path(rel_path)?;
-        let full_path = verify_no_symlinks(base_dir, rel_path)?;
+        let (full_path, pre_meta) = verify_no_symlinks(base_dir, rel_path)?;
         let mut file = open_nofollow_readonly(&full_path)?;
 
         let meta = file.metadata().map_err(map_io_err)?;
@@ -218,6 +221,7 @@ impl TransferBroker {
                 ),
             });
         }
+        verify_same_inode(&full_path, &pre_meta, &meta)?;
         self.limits.check_upload_size(meta.len())?;
 
         let (bytes, sha256_hex) = hash_upload_file(&mut file, self.limits)?;
@@ -269,9 +273,10 @@ pub fn sanitize_redirect_headers(
     before.saturating_sub(headers.len())
 }
 
-/// Reject empty, `.`, traversal, separator, and control-character transfer identifiers.
+/// Reject empty, oversized, `.`, traversal, separator, and control-character transfer identifiers.
 pub fn validate_transfer_id(transfer_id: &str) -> Result<(), NetError> {
     if transfer_id.is_empty()
+        || transfer_id.len() > MAX_TRANSFER_ID_BYTES
         || transfer_id == "."
         || transfer_id.contains("..")
         || transfer_id.contains('/')
@@ -322,34 +327,134 @@ fn validate_relative_upload_path(rel_path: &Path) -> Result<(), NetError> {
     Ok(())
 }
 
-fn verify_no_symlinks(base_dir: &Path, rel_path: &Path) -> Result<PathBuf, NetError> {
+fn verify_no_symlinks(
+    base_dir: &Path,
+    rel_path: &Path,
+) -> Result<(PathBuf, fs::Metadata), NetError> {
     let mut current = base_dir.to_path_buf();
+    let mut last_meta = None;
     for component in rel_path.components() {
         if let Component::Normal(segment) = component {
             current.push(segment);
-            let meta = match fs::symlink_metadata(&current) {
-                Ok(meta) => meta,
-                Err(err) => return Err(map_io_err(err)),
-            };
+            let meta = fs::symlink_metadata(&current).map_err(map_io_err)?;
             if meta.file_type().is_symlink() {
                 return Err(NetError::SymlinkRejected {
                     path: current.display().to_string(),
                 });
             }
+            last_meta = Some(meta);
         }
     }
-    Ok(current)
+    let meta = last_meta.ok_or_else(|| NetError::PathTraversal {
+        path: rel_path.display().to_string(),
+    })?;
+    Ok((current, meta))
+}
+
+#[cfg(unix)]
+fn verify_same_inode(
+    path: &Path,
+    pre_meta: &fs::Metadata,
+    open_meta: &fs::Metadata,
+) -> Result<(), NetError> {
+    use std::os::unix::fs::MetadataExt as _;
+    if pre_meta.dev() != open_meta.dev() || pre_meta.ino() != open_meta.ino() {
+        return Err(NetError::SymlinkRejected {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_same_inode(
+    _path: &Path,
+    _pre_meta: &fs::Metadata,
+    _open_meta: &fs::Metadata,
+) -> Result<(), NetError> {
+    Ok(())
+}
+
+fn publish_no_overwrite(
+    temp_path: &Path,
+    final_path: &Path,
+    published_dir: &Path,
+) -> Result<(), NetError> {
+    fs::hard_link(temp_path, final_path).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            return NetError::TargetExists {
+                path: final_path.display().to_string(),
+            };
+        }
+        map_io_err(err)
+    })?;
+    fs::remove_file(temp_path).map_err(map_io_err)?;
+    File::open(published_dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(map_io_err)?;
+    Ok(())
 }
 
 fn create_dir_0700(path: &Path) -> Result<(), NetError> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(NetError::SymlinkRejected {
+                    path: path.display().to_string(),
+                });
+            }
+            if !meta.file_type().is_dir() {
+                return Err(NetError::Io {
+                    message: format!("broker path `{}` is not a directory", path.display()),
+                });
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                let expected_uid = current_effective_uid()?;
+                let actual_uid = meta.uid();
+                if actual_uid != expected_uid {
+                    return Err(NetError::OwnershipMismatch {
+                        path: path.display().to_string(),
+                        expected_uid,
+                        actual_uid,
+                    });
+                }
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(map_io_err)?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(path).map_err(map_io_err)
+        }
+        Err(err) => Err(map_io_err(err)),
     }
-    builder.create(path).map_err(map_io_err)
+}
+
+#[cfg(unix)]
+fn current_effective_uid() -> Result<u32, NetError> {
+    let status = fs::read_to_string("/proc/self/status").map_err(map_io_err)?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut parts = rest.split_whitespace();
+            let _real = parts.next();
+            if let Some(effective) = parts.next() {
+                return effective.parse::<u32>().map_err(|err| NetError::Io {
+                    message: format!("failed to parse effective uid: {err}"),
+                });
+            }
+        }
+    }
+    Err(NetError::Io {
+        message: "effective uid not found in /proc/self/status".to_owned(),
+    })
 }
 
 fn open_staging_file(path: &Path) -> Result<File, NetError> {
@@ -358,6 +463,7 @@ fn open_staging_file(path: &Path) -> Result<File, NetError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
         opts.custom_flags(libc::O_NOFOLLOW);
     }
     opts.open(path).map_err(map_io_err)

@@ -1,0 +1,289 @@
+//! Origin-partitioned cookie jar with CRLF, public-suffix, prefix, and capacity checks.
+
+use std::collections::HashMap;
+
+use url::Url;
+
+use crate::error::NetError;
+
+/// Maximum permitted combined byte length for a cookie name and value.
+pub const MAX_COOKIE_BYTES: usize = 4_096;
+
+/// Maximum permitted cookies stored for a single `(profile_id, top_site, origin)` key.
+pub const MAX_COOKIES_PER_ORIGIN: usize = 180;
+
+const PUBLIC_SUFFIXES: &[&str] = &[
+    "com", "org", "net", "io", "gov", "edu", "mil", "int", "dev", "app", "ai", "co", "uk", "au",
+    "jp", "nz", "br", "cn", "de", "fr", "nl", "my", "sg", "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "net.uk", "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.jp", "or.jp", "ne.jp", "ac.jp",
+    "go.jp", "co.nz", "net.nz", "org.nz", "com.br", "net.br", "org.br", "com.cn", "net.cn",
+    "org.cn", "com.my", "net.my", "org.my", "gov.my", "edu.my", "com.sg", "net.sg", "org.sg",
+    "gov.sg", "edu.sg",
+];
+
+/// Single cookie entry stored inside [`CookieJar`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cookie {
+    /// Cookie name.
+    pub name: String,
+    /// Cookie value.
+    pub value: String,
+    /// Optional `Domain` attribute.
+    pub domain: Option<String>,
+    /// `Path` attribute (defaults to `/` when constructed via [`Cookie::new`]).
+    pub path: String,
+    /// Whether the `Secure` attribute is set.
+    pub secure: bool,
+    /// Whether the `HttpOnly` attribute is set.
+    pub http_only: bool,
+}
+
+impl Cookie {
+    /// Construct a host-only cookie with `path = "/"`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            domain: None,
+            path: "/".to_owned(),
+            secure: false,
+            http_only: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PartitionKey {
+    profile_id: String,
+    top_site: String,
+    origin: String,
+}
+
+impl PartitionKey {
+    fn new(profile_id: &str, top_site: &str, origin: &str) -> Self {
+        Self {
+            profile_id: profile_id.to_owned(),
+            top_site: top_site.to_ascii_lowercase(),
+            origin: origin.to_ascii_lowercase(),
+        }
+    }
+}
+
+/// Cookie jar partitioned by `(profile_id, top_site, origin)`.
+#[derive(Debug, Default)]
+pub struct CookieJar {
+    buckets: HashMap<PartitionKey, Vec<Cookie>>,
+}
+
+impl CookieJar {
+    /// Create an empty partitioned cookie jar.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            buckets: HashMap::new(),
+        }
+    }
+
+    /// Validate and store `cookie` under `(profile_id, top_site, origin)`.
+    pub fn set_cookie(
+        &mut self,
+        profile_id: &str,
+        top_site: &str,
+        origin: &str,
+        cookie: Cookie,
+    ) -> Result<(), NetError> {
+        validate_no_control("profile_id", profile_id)?;
+        validate_no_control("top_site", top_site)?;
+        validate_no_control("origin", origin)?;
+        validate_cookie_fields(&cookie)?;
+        validate_cookie_origin(origin, &cookie)?;
+
+        let key = PartitionKey::new(profile_id, top_site, origin);
+        let bucket = self.buckets.entry(key).or_default();
+        if let Some(existing) = bucket.iter_mut().find(|item| item.name == cookie.name) {
+            *existing = cookie;
+            return Ok(());
+        }
+        if bucket.len() >= MAX_COOKIES_PER_ORIGIN {
+            return Err(NetError::InvalidCookie {
+                reason: format!("origin cookie limit of {MAX_COOKIES_PER_ORIGIN} reached"),
+            });
+        }
+        bucket.push(cookie);
+        Ok(())
+    }
+
+    /// Return all cookies stored for `(profile_id, top_site, origin)`.
+    #[must_use]
+    pub fn cookies_for(&self, profile_id: &str, top_site: &str, origin: &str) -> Vec<&Cookie> {
+        let key = PartitionKey::new(profile_id, top_site, origin);
+        self.buckets
+            .get(&key)
+            .map(|items| items.iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Format a `Cookie` request header value for `(profile_id, top_site, origin)`.
+    #[must_use]
+    pub fn cookie_header(&self, profile_id: &str, top_site: &str, origin: &str) -> Option<String> {
+        let cookies = self.cookies_for(profile_id, top_site, origin);
+        if cookies.is_empty() {
+            return None;
+        }
+        let header = cookies
+            .into_iter()
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some(header)
+    }
+
+    /// Remove a cookie by name from `(profile_id, top_site, origin)`.
+    pub fn remove_cookie(
+        &mut self,
+        profile_id: &str,
+        top_site: &str,
+        origin: &str,
+        name: &str,
+    ) -> bool {
+        let key = PartitionKey::new(profile_id, top_site, origin);
+        let Some(bucket) = self.buckets.get_mut(&key) else {
+            return false;
+        };
+        let before = bucket.len();
+        bucket.retain(|item| item.name != name);
+        let removed = bucket.len() != before;
+        if bucket.is_empty() {
+            self.buckets.remove(&key);
+        }
+        removed
+    }
+
+    /// Remove all cookies stored for `(profile_id, top_site, origin)`.
+    pub fn clear_origin(&mut self, profile_id: &str, top_site: &str, origin: &str) {
+        let key = PartitionKey::new(profile_id, top_site, origin);
+        self.buckets.remove(&key);
+    }
+}
+
+/// Return `true` when `domain` matches a built-in public suffix.
+#[must_use]
+pub fn is_public_suffix(domain: &str) -> bool {
+    let normalized = normalize_domain(domain);
+    if normalized.is_empty() {
+        return false;
+    }
+    PUBLIC_SUFFIXES.contains(&normalized.as_str())
+}
+
+fn normalize_domain(domain: &str) -> String {
+    domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn validate_cookie_fields(cookie: &Cookie) -> Result<(), NetError> {
+    if cookie.name.is_empty() {
+        return Err(NetError::InvalidCookie {
+            reason: "cookie name is empty".to_owned(),
+        });
+    }
+    validate_no_control("name", &cookie.name)?;
+    validate_no_control("value", &cookie.value)?;
+    validate_no_control("path", &cookie.path)?;
+    if let Some(domain) = cookie.domain.as_deref() {
+        validate_no_control("domain", domain)?;
+        if is_public_suffix(domain) {
+            return Err(NetError::InvalidCookie {
+                reason: format!("domain `{domain}` is a public suffix"),
+            });
+        }
+    }
+    let total_bytes = cookie.name.len().saturating_add(cookie.value.len());
+    if total_bytes > MAX_COOKIE_BYTES {
+        return Err(NetError::InvalidCookie {
+            reason: format!("cookie size {total_bytes} bytes exceeds limit of {MAX_COOKIE_BYTES}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_cookie_origin(origin: &str, cookie: &Cookie) -> Result<(), NetError> {
+    let parsed = Url::parse(origin).map_err(|err| NetError::InvalidUrl {
+        url: origin.to_owned(),
+        reason: err.to_string(),
+    })?;
+    let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+    let is_secure_prefix = cookie.name.starts_with("__Secure-");
+    let is_host_prefix = cookie.name.starts_with("__Host-");
+
+    if (cookie.secure || is_secure_prefix || is_host_prefix) && !is_https {
+        return Err(NetError::InvalidCookie {
+            reason: "Secure, __Secure-, and __Host- cookies require an https:// origin".to_owned(),
+        });
+    }
+    if is_secure_prefix && !cookie.secure {
+        return Err(NetError::InvalidCookie {
+            reason: "__Secure- cookies require the Secure attribute".to_owned(),
+        });
+    }
+    if is_host_prefix {
+        if !cookie.secure {
+            return Err(NetError::InvalidCookie {
+                reason: "__Host- cookies require the Secure attribute".to_owned(),
+            });
+        }
+        if cookie.path != "/" {
+            return Err(NetError::InvalidCookie {
+                reason: "__Host- cookies require Path=/".to_owned(),
+            });
+        }
+        if cookie.domain.is_some() {
+            return Err(NetError::InvalidCookie {
+                reason: "__Host- cookies must not set a Domain attribute".to_owned(),
+            });
+        }
+    }
+    if let Some(raw_domain) = cookie.domain.as_deref() {
+        validate_domain_matches_origin(&parsed, raw_domain)?;
+    }
+    Ok(())
+}
+
+fn validate_domain_matches_origin(origin_url: &Url, raw_domain: &str) -> Result<(), NetError> {
+    let domain = normalize_domain(raw_domain);
+    if domain.is_empty() {
+        return Err(NetError::InvalidCookie {
+            reason: "cookie Domain attribute is empty".to_owned(),
+        });
+    }
+    let Some(host_str) = origin_url.host_str() else {
+        return Err(NetError::InvalidCookie {
+            reason: "origin has no host for cookie Domain validation".to_owned(),
+        });
+    };
+    let origin_host = host_str.trim().trim_end_matches('.').to_ascii_lowercase();
+    let is_exact = origin_host == domain;
+    let is_ip = origin_host.parse::<std::net::IpAddr>().is_ok();
+    let is_suffix = !is_ip && origin_host.ends_with(&format!(".{domain}"));
+    if !is_exact && !is_suffix {
+        return Err(NetError::InvalidCookie {
+            reason: format!(
+                "cookie Domain `{raw_domain}` does not match origin host `{origin_host}`"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_no_control(field: &str, value: &str) -> Result<(), NetError> {
+    if value.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err(NetError::InvalidCookie {
+            reason: format!("control byte rejected in cookie {field}"),
+        });
+    }
+    Ok(())
+}

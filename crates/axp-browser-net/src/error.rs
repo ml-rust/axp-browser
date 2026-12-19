@@ -82,4 +82,65 @@ pub enum NetError {
     /// JSON serialization error for an HTTP request payload.
     #[error("JSON error: {0}")]
     Json(String),
+
+    /// IP address or resolved DNS record was blocked by the SSRF filter.
+    #[error("SSRF policy rejected `{addr}`: {reason}")]
+    SsrfBlocked {
+        /// Rejected IP address string.
+        addr: String,
+        /// Reason the address was rejected.
+        reason: String,
+    },
+
+    /// Host DNS resolution failed or returned no usable addresses.
+    #[error("DNS resolution failed for `{host}`: {message}")]
+    DnsResolution {
+        /// Target hostname.
+        host: String,
+        /// Diagnostic error message.
+        message: String,
+    },
+
+    /// Cookie failed security, formatting, suffix, or capacity validation.
+    #[error("invalid cookie: {reason}")]
+    InvalidCookie {
+        /// Reason the cookie was rejected.
+        reason: String,
+    },
+
+    /// Partitioned storage quota would be exceeded by the write.
+    #[error("storage quota exceeded for {scope}: {actual} bytes exceeds limit of {limit} bytes")]
+    QuotaExceeded {
+        /// Quota scope (`origin`, `top_site`, or `profile`).
+        scope: String,
+        /// Maximum permitted bytes for the scope.
+        limit: u64,
+        /// Projected bytes after the write.
+        actual: u64,
+    },
+
+    /// Persistent partitioned storage backend error.
+    #[error("storage error: {message}")]
+    Storage {
+        /// Diagnostic error message.
+        message: String,
+    },
+
+    /// Published download destination already exists.
+    #[error("download target already exists: `{path}`")]
+    TargetExists {
+        /// Colliding destination path.
+        path: String,
+    },
+
+    /// Existing broker directory is owned by an unexpected user ID.
+    #[error("directory `{path}` owned by uid {actual_uid}, expected uid {expected_uid}")]
+    OwnershipMismatch {
+        /// Directory path.
+        path: String,
+        /// Effective UID of the current process.
+        expected_uid: u32,
+        /// UID reported on the existing directory.
+        actual_uid: u32,
+    },
 }
