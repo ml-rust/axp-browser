@@ -1463,3 +1463,298 @@ async fn socket_adapter_with_public_only_network_client_blocks_loopback_before_d
     server.await??;
     Ok(())
 }
+
+fn make_test_batch_step(
+    nav: &axp_browser_host::NavigatedState,
+    slot_index: u32,
+    action: WireActionOp,
+    irreversible: bool,
+) -> axp_browser_host::BatchStep {
+    axp_browser_host::BatchStep {
+        frame_id: nav.frame_id,
+        origin_id: nav.origin_id,
+        slot_index,
+        slot_generation: 1,
+        action,
+        expected_doc_epoch: nav.document_epoch,
+        irreversible,
+    }
+}
+
+#[tokio::test]
+async fn bounded_batch_executes_steps_stops_on_failure_and_replays_idempotently() -> TestResult {
+    use axp_browser_host::{
+        DispatchDecision, ReceiptLedger, derive_step_op_id, execute_bounded_batch,
+    };
+    use axp_browser_proto::ActionStatus;
+
+    let adapter = InProcessTestAdapter::new();
+    let nav = adapter.open_url(1, "https://example.test/batch").await?;
+    let ledger = ReceiptLedger::in_memory()?;
+    let arbiter = ControlArbiter::default();
+
+    let steps = vec![
+        make_test_batch_step(&nav, 0, WireActionOp::Focus, false),
+        make_test_batch_step(&nav, 0, WireActionOp::Activate, false),
+        make_test_batch_step(
+            &nav,
+            0,
+            WireActionOp::InputText {
+                text: "never-run".to_owned(),
+            },
+            false,
+        ),
+    ];
+
+    // Pre-seed step 0 as completed and step 1 as in-flight Dispatched before simulated crash.
+    let step0_id = derive_step_op_id("batch-42", 0);
+    let step1_id = derive_step_op_id("batch-42", 1);
+    assert_eq!(
+        ledger.begin_dispatch(&step0_id, 10)?,
+        DispatchDecision::Proceed
+    );
+    ledger.record_outcome(axp_browser_proto::ActionReceipt {
+        op_id: step0_id.clone(),
+        op_seq: 10,
+        status: ActionStatus::Verified,
+        reason: None,
+        document_epoch: nav.document_epoch,
+    })?;
+    assert_eq!(
+        ledger.begin_dispatch(&step1_id, 11)?,
+        DispatchDecision::Proceed
+    );
+
+    let recovered = ledger.recover_in_flight()?;
+    assert_eq!(recovered, vec![step1_id.clone()]);
+
+    let seq_before = adapter.watermark(nav.frame_id).await?.mutation_seq;
+    let replayed = execute_bounded_batch(
+        &adapter,
+        &ledger,
+        &arbiter,
+        "batch-42",
+        10,
+        arbiter.control_generation(),
+        &steps,
+    )
+    .await?;
+
+    assert!(replayed.stopped_early);
+    assert_eq!(replayed.steps.len(), 2);
+    assert_eq!(replayed.steps[0].op_id, step0_id);
+    assert_eq!(replayed.steps[0].status, ActionStatus::Verified);
+    assert_eq!(replayed.steps[1].op_id, step1_id);
+    assert_eq!(replayed.steps[1].status, ActionStatus::OutcomeUnknown);
+    assert_eq!(
+        adapter.watermark(nav.frame_id).await?.mutation_seq,
+        seq_before,
+        "replay must not execute step 2"
+    );
+
+    // Also verify a fresh 3-step batch executes step 0, stops on failure at step 1,
+    // and never executes step 2.
+    let fresh_ledger = ReceiptLedger::in_memory()?;
+    let fresh_res = execute_bounded_batch(
+        &adapter,
+        &fresh_ledger,
+        &arbiter,
+        "batch-ok-then-fail",
+        20,
+        arbiter.control_generation(),
+        &[
+            steps[0].clone(),
+            make_test_batch_step(&nav, 99, WireActionOp::Activate, false),
+            steps[2].clone(),
+        ],
+    )
+    .await?;
+    assert!(fresh_res.stopped_early);
+    assert_eq!(fresh_res.steps.len(), 2);
+    assert_eq!(fresh_res.steps[0].status, ActionStatus::Verified);
+    assert_eq!(fresh_res.steps[1].status, ActionStatus::Failed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_batch_rejects_over_limit_and_irreversible_multi_step() -> TestResult {
+    use axp_browser_host::{BatchStep, MAX_BATCH_STEPS, ReceiptLedger, execute_bounded_batch};
+
+    let adapter = InProcessTestAdapter::new();
+    let nav = adapter.open_url(1, "https://example.test/limits").await?;
+    let ledger = ReceiptLedger::in_memory()?;
+    let arbiter = ControlArbiter::default();
+
+    let step = BatchStep {
+        frame_id: nav.frame_id,
+        origin_id: nav.origin_id,
+        slot_index: 0,
+        slot_generation: 1,
+        action: WireActionOp::Activate,
+        expected_doc_epoch: nav.document_epoch,
+        irreversible: false,
+    };
+
+    let empty_err = execute_bounded_batch(&adapter, &ledger, &arbiter, "b-empty", 1, 0, &[])
+        .await
+        .expect_err("empty batch must fail");
+    assert!(matches!(empty_err, HostError::InvalidParams(_)));
+
+    let over_limit: Vec<BatchStep> =
+        std::iter::repeat_n(step.clone(), MAX_BATCH_STEPS + 1).collect();
+    let over_err = execute_bounded_batch(&adapter, &ledger, &arbiter, "b-over", 1, 0, &over_limit)
+        .await
+        .expect_err("batch over MAX_BATCH_STEPS must fail");
+    assert!(matches!(over_err, HostError::InvalidParams(_)));
+
+    let mixed_irrev = vec![
+        step.clone(),
+        BatchStep {
+            irreversible: true,
+            ..step.clone()
+        },
+    ];
+    let irrev_err = execute_bounded_batch(
+        &adapter,
+        &ledger,
+        &arbiter,
+        "b-irrev-multi",
+        1,
+        0,
+        &mixed_irrev,
+    )
+    .await
+    .expect_err("multi-step batch with irreversible step must fail");
+    assert!(matches!(irrev_err, HostError::InvalidParams(_)));
+
+    // Single irreversible step is allowed on its own.
+    let single_irrev = vec![BatchStep {
+        irreversible: true,
+        ..step
+    }];
+    let ok = execute_bounded_batch(
+        &adapter,
+        &ledger,
+        &arbiter,
+        "b-irrev-one",
+        1,
+        0,
+        &single_irrev,
+    )
+    .await?;
+    assert!(!ok.stopped_early);
+    assert_eq!(ok.steps.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn consistent_observe_returns_renderer_unresponsive_on_timeout() -> TestResult {
+    use std::time::Duration;
+
+    use axp_browser_host::{
+        ActionResult, CaptureResult, DEFAULT_CONFIRM_REVISION_TIMEOUT, NavigatedState,
+        ObservationCache, WatermarkState,
+    };
+    use axp_browser_ipc::WireNodeRef;
+
+    struct SlowAdapter {
+        delay: Duration,
+    }
+
+    impl EngineAdapter for SlowAdapter {
+        async fn open_url(&self, _tab_id: u64, _url: &str) -> Result<NavigatedState, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+
+        async fn navigate(
+            &self,
+            _tab_id: u64,
+            _frame_id: u64,
+            _url: &str,
+        ) -> Result<NavigatedState, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+
+        async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(WatermarkState {
+                frame_id,
+                document_epoch: 1,
+                mutation_seq: 8,
+                cursor: 8,
+            })
+        }
+
+        async fn observe(
+            &self,
+            frame_id: u64,
+            _since_cursor: Option<u64>,
+            _max_nodes: u32,
+        ) -> Result<WireObservation, HostError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(WireObservation::Unchanged {
+                frame_id,
+                cursor: 8,
+                mutation_seq: 8,
+            })
+        }
+
+        async fn find(
+            &self,
+            _frame_id: u64,
+            _query: &str,
+            _limit: u32,
+        ) -> Result<Vec<WireNodeRef>, HostError> {
+            Ok(Vec::new())
+        }
+
+        async fn act(&self, _request: ActRequest) -> Result<ActionResult, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+
+        async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
+            Ok(control_generation)
+        }
+
+        async fn capture(
+            &self,
+            _frame_id: u64,
+            _max_width: u32,
+            _max_height: u32,
+        ) -> Result<CaptureResult, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+
+        async fn close(&self, _tab_id: u64) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    assert_eq!(DEFAULT_CONFIRM_REVISION_TIMEOUT, Duration::from_millis(50));
+
+    let mut cache = ObservationCache::new().with_confirm_timeout(Duration::from_millis(20));
+    cache.insert(
+        1,
+        WireProjectionPatch {
+            frame_id: 9,
+            origin_id: 1,
+            document_epoch: 1,
+            cursor: 7,
+            mutation_seq: 7,
+            is_snapshot: true,
+            nodes: Vec::new(),
+            removed_slots: Vec::new(),
+            geometry_scroll_deltas: Vec::new(),
+        },
+    );
+
+    let slow = SlowAdapter {
+        delay: Duration::from_millis(120),
+    };
+    let err = cache
+        .observe(&slow, 9, ObserveConsistency::Consistent, 64)
+        .await
+        .expect_err("slow renderer must time out instead of returning Unchanged");
+    assert_eq!(err, HostError::RendererUnresponsive { last_known_rev: 7 });
+    Ok(())
+}

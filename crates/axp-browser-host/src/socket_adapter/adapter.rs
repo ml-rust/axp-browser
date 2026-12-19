@@ -193,7 +193,17 @@ impl SocketPairAdapter {
                 self.observe(frame_id, None, max_nodes).await
             }
             ObserveConsistency::Consistent | ObserveConsistency::Settled => {
-                let wm = self.watermark(frame_id).await?;
+                let (confirm_timeout, last_known_rev) = {
+                    let state = self.state.lock().await;
+                    let rev = state
+                        .cache
+                        .get(frame_id)
+                        .map_or(0, |entry| entry.mutation_seq);
+                    (state.cache.confirm_timeout(), rev)
+                };
+                let wm = tokio::time::timeout(confirm_timeout, self.watermark(frame_id))
+                    .await
+                    .map_err(|_| HostError::RendererUnresponsive { last_known_rev })??;
                 {
                     let mut state = self.state.lock().await;
                     if let Some(cached) =
@@ -205,7 +215,9 @@ impl SocketPairAdapter {
                     }
                     state.cache.invalidate_frame(frame_id);
                 }
-                self.observe(frame_id, None, max_nodes).await
+                tokio::time::timeout(confirm_timeout, self.observe(frame_id, None, max_nodes))
+                    .await
+                    .map_err(|_| HostError::RendererUnresponsive { last_known_rev })?
             }
         }
     }

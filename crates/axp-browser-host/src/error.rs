@@ -81,4 +81,11 @@ pub enum HostError {
     /// Cross-origin site isolation boundary violation.
     #[error("site isolation violation: {0}")]
     SiteIsolationViolation(String),
+
+    /// Renderer failed to confirm its revision within the bounded deadline.
+    #[error("renderer unresponsive confirming revision (last known rev {last_known_rev})")]
+    RendererUnresponsive {
+        /// Last cached mutation sequence known to the host.
+        last_known_rev: u64,
+    },
 }

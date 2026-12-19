@@ -1,8 +1,15 @@
 //! Revision-gated observation read cache keyed by `frame_id`.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
-use axp_browser_ipc::WireProjectionPatch;
+use axp_browser_ipc::{WireObservation, WireProjectionPatch};
+
+use crate::adapter::EngineAdapter;
+use crate::error::HostError;
+
+/// Default hard deadline for confirming a renderer revision on `Consistent`/`Settled` reads.
+pub const DEFAULT_CONFIRM_REVISION_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Read consistency mode controlling whether `observe` trusts the local cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,17 +36,96 @@ pub struct CachedObservation {
 }
 
 /// Host-side cache mapping `frame_id` to its latest validated `CachedObservation`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ObservationCache {
     entries: HashMap<u64, CachedObservation>,
     frame_tabs: HashMap<u64, u64>,
+    confirm_timeout: Duration,
+}
+
+impl Default for ObservationCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            frame_tabs: HashMap::new(),
+            confirm_timeout: DEFAULT_CONFIRM_REVISION_TIMEOUT,
+        }
+    }
 }
 
 impl ObservationCache {
-    /// Create an empty observation cache.
+    /// Create an empty observation cache with [`DEFAULT_CONFIRM_REVISION_TIMEOUT`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Override the `ConfirmRevision` timeout enforced on `Consistent`/`Settled` reads.
+    #[must_use]
+    pub fn with_confirm_timeout(mut self, timeout: Duration) -> Self {
+        self.confirm_timeout = timeout;
+        self
+    }
+
+    /// Return the configured `ConfirmRevision` timeout.
+    #[must_use]
+    pub const fn confirm_timeout(&self) -> Duration {
+        self.confirm_timeout
+    }
+
+    /// Observe `frame_id` honoring `consistency` and enforcing the hard `ConfirmRevision` timeout.
+    ///
+    /// On `Consistent` or `Settled` reads, if the renderer fails to confirm its revision watermark
+    /// or deliver a refreshed observation within [`Self::confirm_timeout`], this returns
+    /// [`HostError::RendererUnresponsive`] rather than silently returning `Unchanged`.
+    pub async fn observe<E: EngineAdapter>(
+        &mut self,
+        engine: &E,
+        frame_id: u64,
+        consistency: ObserveConsistency,
+        max_nodes: u32,
+    ) -> Result<WireObservation, HostError> {
+        match consistency {
+            ObserveConsistency::Cached => {
+                if let Some(cached) = self.entries.get(&frame_id) {
+                    return Ok(WireObservation::Patch(cached.patch.clone()));
+                }
+                let obs = engine.observe(frame_id, None, max_nodes).await?;
+                self.record_if_patch(frame_id, &obs);
+                Ok(obs)
+            }
+            ObserveConsistency::Consistent | ObserveConsistency::Settled => {
+                let last_known_rev = self
+                    .entries
+                    .get(&frame_id)
+                    .map_or(0, |entry| entry.mutation_seq);
+                let timeout = self.confirm_timeout;
+
+                let wm = tokio::time::timeout(timeout, engine.watermark(frame_id))
+                    .await
+                    .map_err(|_| HostError::RendererUnresponsive { last_known_rev })??;
+
+                if let Some(cached) =
+                    self.get_if_fresh(frame_id, wm.document_epoch, wm.mutation_seq)
+                {
+                    return Ok(WireObservation::Patch(cached.patch.clone()));
+                }
+
+                self.invalidate_frame(frame_id);
+                let obs = tokio::time::timeout(timeout, engine.observe(frame_id, None, max_nodes))
+                    .await
+                    .map_err(|_| HostError::RendererUnresponsive { last_known_rev })??;
+                self.record_if_patch(frame_id, &obs);
+                Ok(obs)
+            }
+        }
+    }
+
+    fn record_if_patch(&mut self, frame_id: u64, obs: &WireObservation) {
+        if let WireObservation::Patch(patch) = obs {
+            let tab_id = self.frame_tabs.get(&frame_id).copied().unwrap_or(0);
+            self.insert(tab_id, patch.clone());
+        }
     }
 
     /// Store or replace the cached observation for `patch.frame_id`.

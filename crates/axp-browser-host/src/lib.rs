@@ -3,6 +3,7 @@
 
 mod activation;
 mod adapter;
+mod batch;
 mod cache;
 mod control;
 mod error;
@@ -24,7 +25,12 @@ pub use adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, InProcessTestAdapter, NavigatedState,
     WatermarkState,
 };
-pub use cache::{CachedObservation, ObservationCache, ObserveConsistency};
+pub use batch::{
+    BatchResult, BatchStep, MAX_BATCH_STEPS, derive_step_op_id, execute_bounded_batch,
+};
+pub use cache::{
+    CachedObservation, DEFAULT_CONFIRM_REVISION_TIMEOUT, ObservationCache, ObserveConsistency,
+};
 pub use control::{ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, host_protocol_version};
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
