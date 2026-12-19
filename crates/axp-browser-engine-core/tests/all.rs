@@ -1,5 +1,7 @@
 //! Consolidated integration test suite for `axp-browser-engine-core`.
 
+mod wpt_subset;
+
 use std::fmt::Write as _;
 
 use axp_browser_engine_core::{
