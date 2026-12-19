@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axp_browser_net::NetError;
 use axp_browser_proto::{
     BROWSER_ACT, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND, BROWSER_OBSERVE,
-    BROWSER_OPEN, BROWSER_TRANSFER, BROWSER_WAIT,
+    BROWSER_OPEN, BROWSER_QUERY, BROWSER_TRANSFER, BROWSER_WAIT,
 };
 use axp_core::{Error as AxpError, InProcessProvider, InProcessProviderBuilder};
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ use crate::server::provider::control_transfer::{handle_capture, handle_control, 
 use crate::server::provider::handlers::{
     handle_act, handle_close, handle_find, handle_observe, handle_open, handle_wait,
 };
+use crate::server::provider::query::handle_query;
 use crate::server::state::BrowserServerState;
 
 /// Stable `M1` capability identifiers registered by [`build_browser_provider`].
@@ -28,11 +29,12 @@ pub const M1_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_CLOSE,
 ];
 
-/// All capability identifiers registered by [`build_browser_provider`] (`M1` + `M2b` + `M3`).
+/// All capability identifiers registered by [`build_browser_provider`] (`M1` + `M2b` + `M3` + `M6`).
 pub const BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_OPEN,
     BROWSER_OBSERVE,
     BROWSER_FIND,
+    BROWSER_QUERY,
     BROWSER_ACT,
     BROWSER_WAIT,
     BROWSER_CLOSE,
@@ -49,6 +51,7 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
     let builder = register_open(builder, Arc::clone(&state));
     let builder = register_observe(builder, Arc::clone(&state));
     let builder = register_find(builder, Arc::clone(&state));
+    let builder = register_query(builder, Arc::clone(&state));
     let builder = register_act(builder, Arc::clone(&state));
     let builder = register_wait(builder, Arc::clone(&state));
     let builder = register_close(builder, Arc::clone(&state));
@@ -131,6 +134,55 @@ fn register_find<A: EngineAdapter + 'static>(
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_find(&state, params).await })
+        },
+    )
+}
+
+fn register_query<A: EngineAdapter + 'static>(
+    builder: InProcessProviderBuilder,
+    state: Arc<BrowserServerState<A>>,
+) -> InProcessProviderBuilder {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "tab": { "type": "integer", "minimum": 1 },
+            "role": { "type": "string" },
+            "name_contains": { "type": "string" },
+            "predicates": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "field": { "type": "string" },
+                        "op": {
+                            "type": "string",
+                            "enum": ["eq", "contains", "lt", "lte", "gt", "gte", "exists"]
+                        },
+                        "value": { "type": ["string", "number", "boolean", "null"] }
+                    },
+                    "required": ["field", "op"],
+                    "additionalProperties": false
+                }
+            },
+            "select": {
+                "type": "array",
+                "maxItems": 32,
+                "items": { "type": "string" }
+            },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 256 }
+        },
+        "required": ["tab"],
+        "additionalProperties": false
+    });
+    builder.capability(
+        BROWSER_QUERY,
+        "Run a bounded structured semantic query over a tab and return opaque element refs.",
+        "browser.query(tab: integer, role?: string, name_contains?: string, predicates?: array, select?: array, limit?: integer): object",
+        schema,
+        move |params, _ctx| {
+            let state = Arc::clone(&state);
+            Box::pin(async move { handle_query(&state, params).await })
         },
     )
 }

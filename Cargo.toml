@@ -56,6 +56,7 @@ axp-browser-sandbox = { path = "crates/axp-browser-sandbox", version = "0.1.0" }
 axp-browser-ipc = { path = "crates/axp-browser-ipc", version = "0.1.0" }
 axp-browser-engine-core = { path = "crates/axp-browser-engine-core", version = "0.1.0" }
 axp-browser-net = { path = "crates/axp-browser-net", version = "0.1.0" }
+axp-browser-projection = { path = "crates/axp-browser-projection", version = "0.1.0" }
 axp-browser-present = { path = "crates/axp-browser-present", version = "0.1.0" }
 axp-browser-host = { path = "crates/axp-browser-host", version = "0.1.0" }
 

@@ -15,6 +15,7 @@ categories.workspace = true
 axp-browser-ipc = { workspace = true }
 axp-browser-net = { workspace = true }
 axp-browser-present = { workspace = true }
+axp-browser-projection = { workspace = true }
 axp-browser-proto = { workspace = true }
 axp-core = { workspace = true }
 axp-proto = { workspace = true }

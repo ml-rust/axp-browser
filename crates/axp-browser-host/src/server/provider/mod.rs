@@ -2,6 +2,7 @@
 
 mod control_transfer;
 mod handlers;
+mod query;
 mod schemas;
 
 pub use schemas::{BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider};

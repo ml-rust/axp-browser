@@ -154,6 +154,7 @@ dependencies = [
  "axp-browser-ipc",
  "axp-browser-net",
  "axp-browser-present",
+ "axp-browser-projection",
  "axp-browser-proto",
  "axp-core",
  "axp-proto",

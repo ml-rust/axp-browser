@@ -1317,3 +1317,102 @@ fn b05_opener_registry_permits_post_message_and_blocks_direct_dom_cross_origin()
     assert!(registry.get(2).is_some_and(|edge| edge.closed));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_query_returns_signed_refs_usable_with_act() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/query" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited", "open failed: {opened}");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+
+    srv.adapter.script_mutation(
+        frame_id,
+        vec![
+            WireNodeEntry {
+                slot_index: 1,
+                slot_generation: 1,
+                parent_slot: 0,
+                role: "button".to_string(),
+                label: "Approve Order".to_string(),
+                value: Some("10".to_string()),
+                bounds: [0.0, 0.0, 100.0, 32.0],
+            },
+            WireNodeEntry {
+                slot_index: 2,
+                slot_generation: 1,
+                parent_slot: 0,
+                role: "button".to_string(),
+                label: "Approve Quote".to_string(),
+                value: Some("25".to_string()),
+                bounds: [0.0, 40.0, 100.0, 32.0],
+            },
+        ],
+        &[],
+    )?;
+
+    let queried = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.query",
+        json!({
+            "tab": tab_id,
+            "role": "button",
+            "name_contains": "approve",
+            "predicates": [{ "field": "value", "op": "gte", "value": "20" }],
+            "select": ["role", "name", "value"],
+            "limit": 5
+        }),
+    )
+    .await?;
+    assert_eq!(queried["status"], "exited", "query failed: {queried}");
+    assert_eq!(queried["result"]["tab"], tab_id);
+    assert_eq!(queried["result"]["truncated"], false);
+    assert!(queried["result"]["doc_epoch"].as_u64().is_some());
+    assert!(queried["result"]["rev"].as_u64().is_some());
+    assert_eq!(queried["result"]["scanned"], 3);
+
+    let rows = queried["result"]["rows"]
+        .as_array()
+        .ok_or("missing rows array")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "Approve Quote");
+    assert_eq!(rows[0]["value"], "25");
+
+    let opaque_ref = rows[0]["ref"]
+        .as_str()
+        .ok_or("missing signed ref field")?
+        .to_owned();
+    assert_eq!(opaque_ref.len(), 128);
+
+    let acted = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({ "opaque_ref": opaque_ref, "action": "activate" }),
+    )
+    .await?;
+    assert_eq!(
+        acted["status"], "exited",
+        "act with query ref failed: {acted}"
+    );
+    assert_eq!(acted["result"]["applied"], true);
+
+    shutdown_test_unix_server(srv).await
+}
