@@ -396,10 +396,23 @@ async fn sideband_auth_memfd_frame_and_ack_round_trip() -> Result<(), PresentErr
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn sideband_coalesced_frames_uid_mismatch_and_write_seal() -> Result<(), PresentError> {
+fn read_sealed_memfd(fd: std::os::fd::OwnedFd) -> Result<Vec<u8>, PresentError> {
     use std::io::{Read, Write};
 
+    let mut file = std::fs::File::from(fd);
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .map_err(|e| PresentError::Io(e.to_string()))?;
+    assert!(
+        file.write_all(&[0xFF]).is_err(),
+        "memfd must be write-sealed"
+    );
+    Ok(buf)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sideband_coalesced_frames_uid_mismatch_and_write_seal() -> Result<(), PresentError> {
     use axp_browser_present::{
         SidebandClient, SidebandFrameMeta, SidebandServer, ViewerInputEvent,
     };
@@ -459,26 +472,8 @@ async fn sideband_coalesced_frames_uid_mismatch_and_write_seal() -> Result<(), P
         let mut client = SidebandClient::connect_authenticated(client_sock, "good-token").await?;
         let (rx_meta1, rx_fd1) = client.recv_frame().await?;
         let (rx_meta2, rx_fd2) = client.recv_frame().await?;
-
-        let mut file1 = std::fs::File::from(rx_fd1);
-        let mut buf1 = Vec::new();
-        file1
-            .read_to_end(&mut buf1)
-            .map_err(|e| PresentError::Io(e.to_string()))?;
-        assert!(
-            file1.write_all(&[0xFF]).is_err(),
-            "memfd must be write-sealed"
-        );
-
-        let mut file2 = std::fs::File::from(rx_fd2);
-        let mut buf2 = Vec::new();
-        file2
-            .read_to_end(&mut buf2)
-            .map_err(|e| PresentError::Io(e.to_string()))?;
-        assert!(
-            file2.write_all(&[0xFF]).is_err(),
-            "memfd must be write-sealed"
-        );
+        let buf1 = read_sealed_memfd(rx_fd1)?;
+        let buf2 = read_sealed_memfd(rx_fd2)?;
 
         client
             .send_input(&ViewerInputEvent::AckFrame {
