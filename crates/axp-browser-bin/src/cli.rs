@@ -74,16 +74,7 @@ where
             ExitCode::SUCCESS
         }
         Command::BenchCore { portal, fixture } => crate::bench::run_bench_core(&portal, &fixture),
-        Command::Serve { socket } => {
-            let target = socket.map_or_else(
-                || "default local socket".to_owned(),
-                |p| p.display().to_string(),
-            );
-            eprintln!(
-                "axp-browser serve ({target}) is not yet active; engine runtime is on the roadmap"
-            );
-            ExitCode::from(1)
-        }
+        Command::Serve { socket } => crate::serve::run_serve(socket),
     }
 }
 

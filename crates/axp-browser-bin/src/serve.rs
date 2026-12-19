@@ -1,0 +1,106 @@
+//! Native AXP v1.0 Unix-socket server command (`axp-browser serve`).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axp_browser_engine_core::CoreRenderer;
+use axp_browser_host::{
+    SocketPairAdapter, build_browser_app_state, serve_browser_unix_with_shutdown,
+};
+use axp_browser_ipc::FramedTransport;
+
+const SERVE_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
+const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Run the native AXP v1.0 Unix-socket browser host until interrupted.
+pub fn run_serve(socket: Option<PathBuf>) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("failed to build tokio runtime: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let socket_path = resolve_socket_path(socket);
+    match runtime.block_on(serve_until_ctrl_c(socket_path)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("axp-browser serve failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Resolve the Unix socket path from `--socket`, `XDG_RUNTIME_DIR`, or `/tmp`.
+#[must_use]
+pub fn resolve_socket_path(socket: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = socket {
+        return path;
+    }
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        return PathBuf::from(runtime_dir)
+            .join("axp-browser")
+            .join("axp.sock");
+    }
+    let uid = current_uid().unwrap_or(0);
+    PathBuf::from(format!("/tmp/axp-browser-{uid}")).join("axp.sock")
+}
+
+async fn serve_until_ctrl_c(socket_path: PathBuf) -> Result<(), String> {
+    let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
+    let mut renderer = CoreRenderer::new();
+    let mut renderer_task = tokio::spawn(async move {
+        let _ = renderer.serve_loop(renderer_tx, SERVE_BUILD_ID).await;
+    });
+
+    let adapter = match SocketPairAdapter::connect(host_tx, SERVE_BUILD_ID).await {
+        Ok(adapter) => adapter,
+        Err(err) => {
+            renderer_task.abort();
+            let _ = renderer_task.await;
+            return Err(err.to_string());
+        }
+    };
+    let app_state = match build_browser_app_state(Arc::new(adapter)) {
+        Ok(state) => state,
+        Err(err) => {
+            renderer_task.abort();
+            let _ = renderer_task.await;
+            return Err(err.to_string());
+        }
+    };
+
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    eprintln!("axp-browser serving AXP 1.0 on {}", socket_path.display());
+    let serve_result = serve_browser_unix_with_shutdown(&socket_path, app_state, shutdown).await;
+
+    if tokio::time::timeout(RENDERER_SHUTDOWN_TIMEOUT, &mut renderer_task)
+        .await
+        .is_err()
+    {
+        renderer_task.abort();
+        let _ = renderer_task.await;
+    }
+    serve_result.map_err(|err| err.to_string())
+}
+
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> Option<u32> {
+    None
+}
