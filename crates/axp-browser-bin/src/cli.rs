@@ -27,6 +27,12 @@ pub enum Command {
         /// Optional Unix socket path for the local AXP endpoint.
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Run the renderer out-of-process under supervision.
+        #[arg(long)]
+        multiprocess: bool,
+        /// Apply strict Linux renderer isolation (requires `--multiprocess`).
+        #[arg(long)]
+        sandbox: bool,
     },
     /// Run the core renderer benchmark runner against a loopback portal fixture.
     BenchCore {
@@ -88,7 +94,11 @@ where
         Command::RendererChild { ipc_fd, sandbox } => {
             crate::renderer_child::run_renderer_child(ipc_fd, sandbox)
         }
-        Command::Serve { socket } => crate::serve::run_serve(socket),
+        Command::Serve {
+            socket,
+            multiprocess,
+            sandbox,
+        } => crate::serve::run_serve(socket, multiprocess, sandbox),
     }
 }
 
@@ -105,7 +115,25 @@ mod tests {
         assert_eq!(
             serve.command,
             Command::Serve {
-                socket: Some(PathBuf::from("/tmp/axp.sock"))
+                socket: Some(PathBuf::from("/tmp/axp.sock")),
+                multiprocess: false,
+                sandbox: false,
+            }
+        );
+        let serve_mp = Cli::try_parse_from([
+            "axp-browser",
+            "serve",
+            "--socket",
+            "/tmp/axp.sock",
+            "--multiprocess",
+            "--sandbox",
+        ])?;
+        assert_eq!(
+            serve_mp.command,
+            Command::Serve {
+                socket: Some(PathBuf::from("/tmp/axp.sock")),
+                multiprocess: true,
+                sandbox: true,
             }
         );
         let bench = Cli::try_parse_from([

@@ -102,6 +102,162 @@ fn bench_core_cli_exits_nonzero_on_unknown_fixture() {
     assert_eq!(code, ExitCode::from(1));
 }
 
+#[test]
+fn serve_cli_rejects_sandbox_without_multiprocess() {
+    let code = run_from([
+        "axp-browser",
+        "serve",
+        "--socket",
+        "/tmp/axp-invalid.sock",
+        "--sandbox",
+    ]);
+    assert_eq!(code, ExitCode::from(2));
+}
+
+#[cfg(unix)]
+struct DaemonGuard {
+    child: std::process::Child,
+    dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+async fn spawn_multiprocess_daemon() -> TestResult<(DaemonGuard, PathBuf)> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("axp-mp-serve-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("axp.sock");
+
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_axp-browser"))
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--multiprocess")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut guard = DaemonGuard { child, dir };
+
+    for _ in 0..200 {
+        if let Some(status) = guard.child.try_wait()? {
+            return Err(format!("serve daemon exited early with status {status}").into());
+        }
+        if UnixStream::connect(&socket_path).await.is_ok() {
+            return Ok((guard, socket_path));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Err("multiprocess serve socket never became ready".into())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_multiprocess_daemon_handles_full_axp_v1_sequence() -> TestResult {
+    let html = r#"<!doctype html>
+<html>
+<body>
+  <div id="status">mp-ready</div>
+  <button id="go" type="button">Submit</button>
+</body>
+</html>
+"#;
+    let (url, shutdown_tx, server_task) = spawn_html_server(html, "/mp-serve").await?;
+    let (guard, socket_path) = spawn_multiprocess_daemon().await?;
+
+    let (sid, token) = open_v1_session(&socket_path).await?;
+    let opened = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": url }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited", "browser.open failed: {opened}");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+
+    let observed = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "max_nodes": 64 }),
+    )
+    .await?;
+    assert_eq!(
+        observed["status"], "exited",
+        "browser.observe failed: {observed}"
+    );
+    let nodes = observed["result"]["nodes"]
+        .as_array()
+        .ok_or("missing nodes array")?;
+    assert!(!nodes.is_empty(), "expected observed semantic nodes");
+
+    let queried = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.query",
+        json!({ "tab": tab_id, "role": "button", "name_contains": "Submit" }),
+    )
+    .await?;
+    assert_eq!(
+        queried["status"], "exited",
+        "browser.query failed: {queried}"
+    );
+    let rows = queried["result"]["rows"]
+        .as_array()
+        .ok_or("missing rows array")?;
+    let opaque_ref = rows
+        .first()
+        .and_then(|row| row["ref"].as_str())
+        .ok_or("missing Submit button ref in browser.query result")?
+        .to_owned();
+    assert_eq!(opaque_ref.len(), 128);
+
+    let acted = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({ "opaque_ref": opaque_ref, "action": "activate" }),
+    )
+    .await?;
+    assert_eq!(acted["status"], "exited", "browser.act failed: {acted}");
+
+    let closed = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.close",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    assert_eq!(closed["status"], "exited", "browser.close failed: {closed}");
+    assert_eq!(closed["result"]["closed"], true);
+
+    drop(guard);
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn m4_supplier_portal_end_to_end_demo_with_takeover_and_step_transfer() -> TestResult {
     let stack = spawn_live_stack().await?;

@@ -13,9 +13,18 @@ use axp_browser_ipc::FramedTransport;
 
 const SERVE_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
 const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const MULTIPROCESS_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Run the native AXP v1.0 Unix-socket browser host until interrupted.
-pub fn run_serve(socket: Option<PathBuf>) -> ExitCode {
+pub fn run_serve(socket: Option<PathBuf>, multiprocess: bool, sandbox: bool) -> ExitCode {
+    if sandbox && !multiprocess {
+        eprintln!(
+            "axp-browser serve: --sandbox requires --multiprocess (in-process mode cannot isolate the host)"
+        );
+        return ExitCode::from(2);
+    }
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -28,7 +37,7 @@ pub fn run_serve(socket: Option<PathBuf>) -> ExitCode {
     };
 
     let socket_path = resolve_socket_path(socket);
-    match runtime.block_on(serve_until_ctrl_c(socket_path)) {
+    match runtime.block_on(serve_until_ctrl_c(socket_path, multiprocess, sandbox)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("axp-browser serve failed: {err}");
@@ -54,7 +63,19 @@ pub fn resolve_socket_path(socket: Option<PathBuf>) -> PathBuf {
     PathBuf::from(format!("/tmp/axp-browser-{uid}")).join("axp.sock")
 }
 
-async fn serve_until_ctrl_c(socket_path: PathBuf) -> Result<(), String> {
+async fn serve_until_ctrl_c(
+    socket_path: PathBuf,
+    multiprocess: bool,
+    sandbox: bool,
+) -> Result<(), String> {
+    if multiprocess {
+        serve_multiprocess(socket_path, sandbox).await
+    } else {
+        serve_in_process(socket_path).await
+    }
+}
+
+async fn serve_in_process(socket_path: PathBuf) -> Result<(), String> {
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
     let mut renderer_task = tokio::spawn(async move {
@@ -92,6 +113,42 @@ async fn serve_until_ctrl_c(socket_path: PathBuf) -> Result<(), String> {
         let _ = renderer_task.await;
     }
     serve_result.map_err(|err| err.to_string())
+}
+
+#[cfg(unix)]
+async fn serve_multiprocess(socket_path: PathBuf, sandbox: bool) -> Result<(), String> {
+    use axp_browser_host::{ChildRendererConfig, SupervisedRenderer};
+
+    let binary = std::env::current_exe()
+        .map_err(|err| format!("failed to resolve current executable: {err}"))?;
+    let config = ChildRendererConfig {
+        binary,
+        sandbox,
+        open_timeout: MULTIPROCESS_OPEN_TIMEOUT,
+    };
+    let supervisor = Arc::new(
+        SupervisedRenderer::start(config)
+            .await
+            .map_err(|err| err.to_string())?,
+    );
+    let app_state =
+        build_browser_app_state(Arc::clone(&supervisor)).map_err(|err| err.to_string())?;
+
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    eprintln!(
+        "axp-browser serving AXP 1.0 (multiprocess) on {}",
+        socket_path.display()
+    );
+    let serve_result = serve_browser_unix_with_shutdown(&socket_path, app_state, shutdown).await;
+    drop(supervisor);
+    serve_result.map_err(|err| err.to_string())
+}
+
+#[cfg(not(unix))]
+async fn serve_multiprocess(_socket_path: PathBuf, _sandbox: bool) -> Result<(), String> {
+    Err("--multiprocess is only supported on Unix platforms".to_owned())
 }
 
 #[cfg(unix)]
