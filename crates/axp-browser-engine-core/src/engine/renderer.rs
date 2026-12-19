@@ -63,17 +63,21 @@ impl CoreRenderer {
         self.font_slab = Some(slab);
     }
 
-    /// Resolve active font bytes for an optional CSS font family.
+    /// Resolve active font bytes for an optional CSS font family, weight, and italic style.
     ///
-    /// On Linux, queries the attached `SharedFontSlab` for `family` (weight `400`,
-    /// non-italic) when provided, falling back to slot `0` of the slab or raw
-    /// `font_bytes`.
+    /// On Linux, queries the attached `SharedFontSlab` for `(family, weight, italic)` when
+    /// `family` is provided, falling back to slot `0` of the slab or raw `font_bytes`.
     #[must_use]
-    pub fn active_font_for_family(&self, family: Option<&str>) -> Option<&[u8]> {
+    pub fn active_font_for_style(
+        &self,
+        family: Option<&str>,
+        weight: u16,
+        italic: bool,
+    ) -> Option<&[u8]> {
         #[cfg(target_os = "linux")]
         if let Some(slab) = self.font_slab.as_ref() {
             if let Some(name) = family
-                && let Some(bytes) = slab.find_font(name, 400, false)
+                && let Some(bytes) = slab.find_font(name, weight, italic)
             {
                 return Some(bytes);
             }
@@ -82,8 +86,17 @@ impl CoreRenderer {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = family;
+        let _ = (family, weight, italic);
         self.font_bytes.as_deref()
+    }
+
+    /// Resolve active font bytes for an optional CSS font family.
+    ///
+    /// Delegates to [`Self::active_font_for_style`] with normal weight (`400`) and
+    /// non-italic style (`false`).
+    #[must_use]
+    pub fn active_font_for_family(&self, family: Option<&str>) -> Option<&[u8]> {
+        self.active_font_for_style(family, 400, false)
     }
 
     /// Return a reference to the renderer's decoded image cache.
@@ -349,8 +362,9 @@ impl CoreRenderer {
             .frames
             .get(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let primary_family = primary_document_font_family(&frame.dom);
         let paint_ctx = PaintContext {
-            font_bytes: self.active_font_bytes(),
+            font_bytes: self.active_font_for_family(primary_family.as_deref()),
             images: Some(&self.image_cache),
         };
         let raster = render_rgba_with_resources(
@@ -382,17 +396,6 @@ impl CoreRenderer {
         reply
     }
 
-    fn active_font_bytes(&self) -> Option<&[u8]> {
-        if let Some(bytes) = self.font_bytes.as_deref() {
-            return Some(bytes);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(slab) = self.font_slab.as_ref() {
-            return slab.font_bytes(0);
-        }
-        None
-    }
-
     fn ingest_completed_subresource(&mut self, completed: CompletedSubresource) {
         if !(200..300).contains(&completed.status) {
             return;
@@ -419,6 +422,96 @@ impl CoreRenderer {
     }
 }
 
+fn primary_document_font_family(dom: &SlabDom) -> Option<String> {
+    element_inline_font_family(dom, "body")
+        .or_else(|| stylesheet_font_family(dom, "body"))
+        .or_else(|| element_inline_font_family(dom, "html"))
+        .or_else(|| stylesheet_font_family(dom, "html"))
+        .or_else(|| stylesheet_font_family(dom, ":root"))
+}
+
+fn element_inline_font_family(dom: &SlabDom, tag: &str) -> Option<String> {
+    dom.iter_slots()
+        .find(|slot| slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)))
+        .and_then(|slot| slot.attr("style"))
+        .and_then(extract_font_family_decl)
+}
+
+fn stylesheet_font_family(dom: &SlabDom, target_selector: &str) -> Option<String> {
+    let mut found = None;
+    for slot in dom.iter_slots() {
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
+            continue;
+        }
+        let css = dom.text_content(slot.slot_index);
+        if let Some(fam) = extract_rule_font_family(&css, target_selector) {
+            found = Some(fam);
+        }
+    }
+    found
+}
+
+fn extract_rule_font_family(css: &str, target_selector: &str) -> Option<String> {
+    let mut found = None;
+    let mut rest = css;
+    while let Some((prelude, after_open)) = rest.split_once('{') {
+        let Some((body, after_close)) = after_open.split_once('}') else {
+            break;
+        };
+        rest = after_close;
+        let matches_target = prelude
+            .split(',')
+            .any(|sel| sel.trim().eq_ignore_ascii_case(target_selector));
+        if matches_target && let Some(fam) = extract_font_family_decl(body) {
+            found = Some(fam);
+        }
+    }
+    found
+}
+
+fn extract_font_family_decl(decls: &str) -> Option<String> {
+    let mut found = None;
+    for decl in decls.split(';') {
+        let Some((prop, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        if !prop.trim().eq_ignore_ascii_case("font-family") {
+            continue;
+        }
+        if let Some(family) = parse_primary_font_family(raw_val) {
+            found = Some(family);
+        }
+    }
+    found
+}
+
+fn parse_primary_font_family(raw_val: &str) -> Option<String> {
+    let without_important = strip_css_important(raw_val.trim());
+    let first = without_important.split(',').next()?.trim();
+    let unquoted = first
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| first.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(first)
+        .trim();
+    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+}
+
+fn strip_css_important(value: &str) -> &str {
+    let trimmed = value.trim_end();
+    if let Some(idx) = trimmed.len().checked_sub(9)
+        && trimmed
+            .get(idx..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("important"))
+        && let Some(before) = trimmed
+            .get(..idx)
+            .and_then(|head| head.trim_end().strip_suffix('!'))
+    {
+        return before.trim_end();
+    }
+    trimmed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +521,10 @@ mod tests {
         let mut renderer = CoreRenderer::new();
         assert_eq!(renderer.active_font_for_family(None), None);
         assert_eq!(renderer.active_font_for_family(Some("DejaVu Sans")), None);
+        assert_eq!(
+            renderer.active_font_for_style(Some("DejaVu Sans"), 700, true),
+            None
+        );
 
         renderer.set_font_bytes(b"RAW-FONT".to_vec());
         assert_eq!(
@@ -438,6 +535,42 @@ mod tests {
             renderer.active_font_for_family(Some("DejaVu Sans")),
             Some(b"RAW-FONT".as_slice())
         );
+        assert_eq!(
+            renderer.active_font_for_style(Some("DejaVu Sans"), 700, true),
+            Some(b"RAW-FONT".as_slice())
+        );
+    }
+
+    #[test]
+    fn primary_document_font_family_extracts_from_inline_and_stylesheet() {
+        use crate::dom::parse_html_chunked;
+
+        let inline_dom = parse_html_chunked(
+            r#"<!doctype html><html><body style="color: black; font-family: 'Liberation Sans', sans-serif !important;">hi</body></html>"#,
+        );
+        assert_eq!(
+            primary_document_font_family(&inline_dom).as_deref(),
+            Some("Liberation Sans")
+        );
+
+        let style_dom = parse_html_chunked(
+            r#"<!doctype html><html><head><style>body { font-family: "DejaVu Sans", sans-serif; }</style></head><body>hi</body></html>"#,
+        );
+        assert_eq!(
+            primary_document_font_family(&style_dom).as_deref(),
+            Some("DejaVu Sans")
+        );
+
+        let html_dom = parse_html_chunked(
+            r#"<!doctype html><html style="font-family: Noto Sans;"><body>hi</body></html>"#,
+        );
+        assert_eq!(
+            primary_document_font_family(&html_dom).as_deref(),
+            Some("Noto Sans")
+        );
+
+        let plain_dom = parse_html_chunked("<!doctype html><html><body>hi</body></html>");
+        assert_eq!(primary_document_font_family(&plain_dom), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -449,6 +582,12 @@ mod tests {
         builder
             .add_font("DejaVu Sans", 400, false, b"DEJAVU-BYTES")
             .expect("add DejaVu Sans");
+        builder
+            .add_font("DejaVu Sans", 700, false, b"DEJAVU-BOLD-BYTES")
+            .expect("add DejaVu Sans bold");
+        builder
+            .add_font("DejaVu Sans", 400, true, b"DEJAVU-ITALIC-BYTES")
+            .expect("add DejaVu Sans italic");
         builder
             .add_font("Liberation Sans", 400, false, b"LIBERATION-BYTES")
             .expect("add Liberation Sans");
@@ -467,6 +606,18 @@ mod tests {
             Some(b"LIBERATION-BYTES".as_slice())
         );
         assert_eq!(
+            renderer.active_font_for_style(Some("DejaVu Sans"), 700, false),
+            Some(b"DEJAVU-BOLD-BYTES".as_slice())
+        );
+        assert_eq!(
+            renderer.active_font_for_style(Some("DejaVu Sans"), 400, true),
+            Some(b"DEJAVU-ITALIC-BYTES".as_slice())
+        );
+        assert_eq!(
+            renderer.active_font_for_style(Some("DejaVu Sans"), 900, true),
+            Some(b"DEJAVU-BYTES".as_slice())
+        );
+        assert_eq!(
             renderer.active_font_for_family(Some("Missing Family")),
             Some(b"DEJAVU-BYTES".as_slice())
         );
@@ -474,5 +625,102 @@ mod tests {
             renderer.active_font_for_family(None),
             Some(b"DEJAVU-BYTES".as_slice())
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_resolves_requested_font_family_from_shared_font_slab() {
+        use axp_browser_ipc::{SharedFontSlab, SharedFontSlabBuilder};
+
+        let system_font = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").ok();
+        let mut builder = SharedFontSlabBuilder::new();
+        builder
+            .add_font("Fallback Invalid", 400, false, b"NOT-A-VALID-TTF")
+            .expect("add invalid slot 0");
+        builder
+            .add_font(
+                "DejaVu Sans",
+                400,
+                false,
+                system_font.as_deref().unwrap_or(b"PLACEHOLDER-TTF"),
+            )
+            .expect("add DejaVu Sans slot 1");
+        let fd = builder.seal_to_memfd().expect("seal font slab");
+        let slab = SharedFontSlab::from_fd(fd).expect("map font slab");
+
+        let mut renderer = CoreRenderer::new();
+        renderer.set_font_slab(slab);
+
+        let matched_html = r#"<!doctype html><html><head><style>
+            #heading { position: absolute; left: 20px; top: 20px; width: 200px; height: 60px; font-size: 32px; color: rgb(0, 0, 0); }
+        </style></head><body style="font-family: 'DejaVu Sans', sans-serif;">
+            <div id="heading">HELLO</div>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            frame_id: matched_id,
+            ..
+        } = renderer
+            .open_url(1, "https://example.test/matched", Some(matched_html))
+            .expect("open matched doc")
+        else {
+            panic!("expected Navigated");
+        };
+
+        let RendererToHost::CaptureFrame {
+            width,
+            height,
+            rgba: matched_rgba,
+        } = renderer
+            .capture(matched_id, 640, 360)
+            .expect("capture matched doc")
+        else {
+            panic!("expected CaptureFrame");
+        };
+        assert_eq!((width, height), (640, 360));
+        assert_eq!(matched_rgba.len(), (640 * 360 * 4) as usize);
+
+        let fallback_html = r#"<!doctype html><html><head><style>
+            #heading { position: absolute; left: 20px; top: 20px; width: 200px; height: 60px; font-size: 32px; color: rgb(0, 0, 0); }
+        </style></head><body style="font-family: 'Unknown Family';">
+            <div id="heading">HELLO</div>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            frame_id: fallback_id,
+            ..
+        } = renderer
+            .open_url(2, "https://example.test/fallback", Some(fallback_html))
+            .expect("open fallback doc")
+        else {
+            panic!("expected Navigated");
+        };
+
+        let RendererToHost::CaptureFrame {
+            rgba: fallback_rgba,
+            ..
+        } = renderer
+            .capture(fallback_id, 640, 360)
+            .expect("capture fallback doc")
+        else {
+            panic!("expected CaptureFrame");
+        };
+
+        if system_font.is_some() {
+            let count_dark = |rgba: &[u8]| -> usize {
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| px[0] < 200 && px[1] < 200 && px[2] < 200)
+                    .count()
+            };
+            assert!(
+                count_dark(&matched_rgba) > 0,
+                "expected glyph pixels when capture resolves requested DejaVu Sans from slot 1"
+            );
+            assert_eq!(
+                count_dark(&fallback_rgba),
+                0,
+                "expected no glyph pixels when capture falls back to invalid slot 0"
+            );
+        }
     }
 }

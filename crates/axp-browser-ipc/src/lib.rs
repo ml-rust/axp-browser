@@ -11,6 +11,8 @@ mod limits;
 mod messages;
 #[cfg(unix)]
 mod scm_rights;
+#[cfg(unix)]
+mod sync_transport;
 mod transport;
 
 pub use error::IpcError;
@@ -41,4 +43,6 @@ pub use messages::{
 };
 #[cfg(unix)]
 pub use scm_rights::{peer_uid, recv_with_fds, send_with_fds};
+#[cfg(unix)]
+pub use sync_transport::SyncFramedTransport;
 pub use transport::{FramedReader, FramedTransport, FramedWriter};

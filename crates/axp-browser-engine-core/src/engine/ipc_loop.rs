@@ -1,5 +1,7 @@
 //! Framed IPC `serve_loop` and host command dispatch for [`CoreRenderer`].
 
+#[cfg(unix)]
+use axp_browser_ipc::SyncFramedTransport;
 use axp_browser_ipc::{FramedTransport, HostToRenderer, IpcError, RendererToHost, WireResponse};
 
 use crate::error::CoreEngineError;
@@ -37,8 +39,44 @@ impl CoreRenderer {
         }
     }
 
+    /// Perform the renderer IPC handshake and serve requests synchronously until transport close.
+    ///
+    /// Runs without an async runtime so sandboxed renderer processes never invoke `socketpair`
+    /// for signal drivers under `seccomp-bpf`.
+    #[cfg(unix)]
+    pub fn serve_loop_sync(
+        &mut self,
+        mut transport: SyncFramedTransport,
+        build_id: &str,
+    ) -> Result<(), CoreEngineError> {
+        transport.handshake_renderer(build_id).map_err(map_ipc)?;
+        loop {
+            let request = match transport.recv_request() {
+                Ok(req) => req,
+                Err(IpcError::TransportClosed) => return Ok(()),
+                Err(err) => return Err(map_ipc(err)),
+            };
+            let reply = self.handle_command_sync(request.command);
+            let response = WireResponse {
+                request_id: request.request_id,
+                reply,
+            };
+            if let Err(err) = transport.send_response(&response) {
+                if matches!(err, IpcError::TransportClosed) {
+                    return Ok(());
+                }
+                return Err(map_ipc(err));
+            }
+        }
+    }
+
     /// Dispatch a single host IPC command against this renderer and return its reply.
     pub async fn handle_command(&mut self, command: HostToRenderer) -> RendererToHost {
+        self.handle_command_sync(command)
+    }
+
+    /// Synchronously dispatch a single host IPC command against this renderer.
+    pub fn handle_command_sync(&mut self, command: HostToRenderer) -> RendererToHost {
         let result = match command {
             HostToRenderer::OpenUrl { tab_id, url, html } => {
                 self.open_url(tab_id, &url, html.as_deref())
@@ -68,18 +106,15 @@ impl CoreRenderer {
                 slot_index,
                 slot_generation,
                 op,
-            } => {
-                self.act(
-                    frame_id,
-                    origin_id,
-                    document_epoch,
-                    control_generation,
-                    slot_index,
-                    slot_generation,
-                    op,
-                )
-                .await
-            }
+            } => self.act(
+                frame_id,
+                origin_id,
+                document_epoch,
+                control_generation,
+                slot_index,
+                slot_generation,
+                op,
+            ),
             HostToRenderer::PushControlGeneration { control_generation } => {
                 if control_generation > self.live_control_generation {
                     self.live_control_generation = control_generation;

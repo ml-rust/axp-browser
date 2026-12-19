@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axp_browser_ipc::{WireNodeRef, WireObservation};
+use axp_browser_net::CookieJar;
 use tokio::sync::Mutex;
 
 use crate::adapter::{
@@ -55,15 +56,25 @@ impl MultiProcessState {
 /// process per `(profile_id, site_origin, coop_coep)` [`SiteInstanceKey`].
 pub struct MultiProcessEngine {
     config: ChildRendererConfig,
+    profile_id: String,
+    cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
     state: Mutex<MultiProcessState>,
 }
 
 impl MultiProcessEngine {
-    /// Construct a new [`MultiProcessEngine`] using `config` to spawn per-site renderer children.
+    /// Construct a new [`MultiProcessEngine`] using `config` and the `"default"` profile ID.
     #[must_use]
     pub fn new(config: ChildRendererConfig) -> Self {
+        Self::with_profile_id(config, "default")
+    }
+
+    /// Construct a new [`MultiProcessEngine`] using `config` and an explicit `profile_id`.
+    #[must_use]
+    pub fn with_profile_id(config: ChildRendererConfig, profile_id: impl Into<String>) -> Self {
         Self {
             config,
+            profile_id: profile_id.into(),
+            cookie_jar: Arc::new(std::sync::Mutex::new(CookieJar::new())),
             state: Mutex::new(MultiProcessState::new()),
         }
     }
@@ -115,7 +126,13 @@ impl MultiProcessEngine {
             None => None,
         };
 
-        let spawned = Arc::new(SupervisedRenderer::start(self.config.clone()).await?);
+        let spawned = Arc::new(
+            SupervisedRenderer::start_with_cookie_jar(
+                self.config.clone(),
+                Arc::clone(&self.cookie_jar),
+            )
+            .await?,
+        );
         if control_gen > 0 {
             let _ = spawned.push_control_generation(control_gen).await?;
         }
@@ -169,7 +186,7 @@ impl MultiProcessEngine {
 
 impl EngineAdapter for MultiProcessEngine {
     async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
-        let key = site_key_for_url(url)?;
+        let key = site_key_for_url(&self.profile_id, url)?;
         let (slot_id, renderer) = self.resolve_or_spawn_slot(key).await?;
         let child_nav = renderer.open_url(tab_id, url).await?;
 
@@ -204,7 +221,7 @@ impl EngineAdapter for MultiProcessEngine {
         url: &str,
     ) -> Result<NavigatedState, HostError> {
         let (old_slot, route, old_renderer) = self.route_for_frame(frame_id).await?;
-        let key = site_key_for_url(url)?;
+        let key = site_key_for_url(&self.profile_id, url)?;
         let (target_slot, target_renderer) = self.resolve_or_spawn_slot(key).await?;
 
         let child_nav = if target_slot == old_slot {
@@ -358,22 +375,65 @@ impl EngineAdapter for MultiProcessEngine {
     }
 }
 
-fn site_key_for_url(url: &str) -> Result<SiteInstanceKey, HostError> {
-    SiteInstanceKey::new("default", origin_from_url(url), CoopCoepGroup::Default)
+fn site_key_for_url(profile_id: &str, url: &str) -> Result<SiteInstanceKey, HostError> {
+    SiteInstanceKey::new(profile_id, origin_from_url(url), CoopCoepGroup::Default)
 }
 
 fn origin_from_url(url: &str) -> String {
     let trimmed = url.trim();
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
+    if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+        let scheme = scheme_raw.to_ascii_lowercase();
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if !scheme.is_empty() && !authority.is_empty() {
-            return format!("{scheme}://{authority}");
+            if let Some(normalized) = normalize_origin_authority(&scheme, authority) {
+                return normalized;
+            }
+            return format!("{scheme}://{}", authority.to_ascii_lowercase());
         }
     }
     if trimmed.is_empty() {
         "about:blank".to_owned()
     } else {
         trimmed.to_owned()
+    }
+}
+
+fn normalize_origin_authority(scheme: &str, authority: &str) -> Option<String> {
+    if authority.contains('@') {
+        return None;
+    }
+    let default_port = match scheme {
+        "http" => Some(80u16),
+        "https" => Some(443u16),
+        _ => None,
+    };
+    let (host_raw, port, is_ipv6) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let host = &after_open[..close];
+        let tail = &after_open[close + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?.parse::<u16>().ok()?)
+        };
+        (host, port, true)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, Some(p.parse::<u16>().ok()?), false)
+    } else {
+        (authority, None, false)
+    };
+    if host_raw.is_empty() {
+        return None;
+    }
+    let host = host_raw.to_ascii_lowercase();
+    let formatted_host = if is_ipv6 || host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    match port {
+        Some(p) if default_port != Some(p) => Some(format!("{scheme}://{formatted_host}:{p}")),
+        _ => Some(format!("{scheme}://{formatted_host}")),
     }
 }
 
@@ -399,5 +459,48 @@ fn rewrite_observation_frame_id(
             patch.frame_id = global_frame_id;
             WireObservation::Patch(patch)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{origin_from_url, site_key_for_url};
+
+    #[test]
+    fn origin_from_url_normalizes_case_default_ports_and_ipv6() {
+        assert_eq!(
+            origin_from_url("HTTP://Example.COM:80/a"),
+            "http://example.com"
+        );
+        assert_eq!(
+            origin_from_url("http://example.com/b?x=1#top"),
+            "http://example.com"
+        );
+        assert_eq!(
+            origin_from_url("HTTPS://Example.COM:443/path"),
+            "https://example.com"
+        );
+        assert_eq!(
+            origin_from_url("https://Example.COM:8443/path"),
+            "https://example.com:8443"
+        );
+        assert_eq!(origin_from_url("HTTP://[::1]:80/a"), "http://[::1]");
+        assert_eq!(
+            origin_from_url("HTTPS://[2001:DB8::1]:443/a"),
+            "https://[2001:db8::1]"
+        );
+        assert_eq!(
+            origin_from_url("HTTP://[2001:DB8::1]:8080/a"),
+            "http://[2001:db8::1]:8080"
+        );
+        assert_eq!(origin_from_url("   "), "about:blank");
+    }
+
+    #[test]
+    fn site_key_for_url_uses_profile_id_and_normalized_origin() {
+        let key = site_key_for_url("work", "HTTP://Example.COM:80/page")
+            .expect("valid profile and origin");
+        assert_eq!(key.profile_id, "work");
+        assert_eq!(key.site_origin, "http://example.com");
     }
 }

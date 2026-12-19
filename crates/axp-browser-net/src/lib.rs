@@ -23,7 +23,9 @@ pub use broker::{
 pub use client::{
     DEFAULT_USER_AGENT, NetworkClient, NetworkClientConfig, NetworkRequest, NetworkResponse,
 };
-pub use cookies::{Cookie, CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES_PER_ORIGIN, is_public_suffix};
+pub use cookies::{
+    Cookie, CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES_PER_ORIGIN, SameSite, is_public_suffix,
+};
 pub use cors::{CorsDecision, CorsRequest, CorsResponseHeaders, evaluate_cors};
 pub use error::NetError;
 pub use loopback::{HttpResponse, LoopbackHttpClient, MAX_HTTP_BODY_BYTES};

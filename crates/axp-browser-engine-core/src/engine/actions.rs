@@ -12,7 +12,7 @@ use super::renderer::CoreRenderer;
 
 impl CoreRenderer {
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn act(
+    pub(super) fn act(
         &mut self,
         frame_id: u64,
         origin_id: u64,
@@ -47,7 +47,7 @@ impl CoreRenderer {
 
         match op {
             WireActionOp::InputText { text } => self.apply_input_text(frame_id, slot_index, text),
-            WireActionOp::Activate => self.apply_activate(frame_id, slot_index, &frame_url).await,
+            WireActionOp::Activate => self.apply_activate(frame_id, slot_index, &frame_url),
             WireActionOp::Focus => self.apply_focus(frame_id),
             WireActionOp::Scroll { dx, dy } => self.apply_scroll(frame_id, dx, dy),
         }
@@ -132,7 +132,7 @@ impl CoreRenderer {
         })
     }
 
-    async fn apply_activate(
+    fn apply_activate(
         &mut self,
         frame_id: u64,
         slot_index: u32,

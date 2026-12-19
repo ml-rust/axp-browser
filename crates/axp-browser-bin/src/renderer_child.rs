@@ -91,14 +91,14 @@ fn run_renderer_child_inner(
 
     use axp_browser_engine_core::CoreRenderer;
     use axp_browser_host::DEFAULT_RENDERER_BUILD_ID;
-    use axp_browser_ipc::{FramedTransport, adopt_inherited_stream};
+    use axp_browser_ipc::{SyncFramedTransport, adopt_inherited_stream};
     use axp_browser_sandbox::{SandboxApplyOptions, SandboxProfile, apply_renderer_sandbox};
 
     let stream = adopt_inherited_stream(ipc_fd)
         .map_err(|err| format!("failed to adopt inherited ipc fd {ipc_fd}: {err}"))?;
     stream
-        .set_nonblocking(true)
-        .map_err(|err| format!("failed to set ipc stream non-blocking: {err}"))?;
+        .set_nonblocking(false)
+        .map_err(|err| format!("failed to set ipc stream blocking: {err}"))?;
 
     // Pack and map standard system fonts into one sealed `SharedFontSlab` before
     // `apply_renderer_sandbox` / `close_extra_fds` hides `/usr/share/fonts` via `pivot_root`.
@@ -118,25 +118,12 @@ fn run_renderer_child_inner(
             .map_err(|err| format!("failed to apply renderer sandbox: {err}"))?;
     }
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("failed to build renderer tokio runtime: {err}"))?;
-
-    runtime.block_on(async move {
-        let tokio_stream = tokio::net::UnixStream::from_std(stream)
-            .map_err(|err| format!("failed to register ipc stream with tokio: {err}"))?;
-        let mut renderer = CoreRenderer::new();
-        #[cfg(target_os = "linux")]
-        if let Some(slab) = font_slab {
-            renderer.set_font_slab(slab);
-        }
-        renderer
-            .serve_loop(
-                FramedTransport::new(tokio_stream),
-                DEFAULT_RENDERER_BUILD_ID,
-            )
-            .await
-            .map_err(|err| err.to_string())
-    })
+    let mut renderer = CoreRenderer::new();
+    #[cfg(target_os = "linux")]
+    if let Some(slab) = font_slab {
+        renderer.set_font_slab(slab);
+    }
+    renderer
+        .serve_loop_sync(SyncFramedTransport::new(stream), DEFAULT_RENDERER_BUILD_ID)
+        .map_err(|err| err.to_string())
 }

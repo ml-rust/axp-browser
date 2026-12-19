@@ -1,6 +1,7 @@
 //! Origin-partitioned cookie jar with CRLF, public-suffix, prefix, and capacity checks.
 
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use url::Url;
 
@@ -84,6 +85,17 @@ const PUBLIC_SUFFIXES: &[&str] = &[
     "amazonaws.com",
 ];
 
+/// `SameSite` cross-site request attachment policy for a [`Cookie`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameSite {
+    /// Send cookie only for same-site requests.
+    Strict,
+    /// Send cookie for same-site requests and top-level safe navigations (default).
+    Lax,
+    /// Send cookie for cross-site requests; requires the `Secure` attribute.
+    None,
+}
+
 /// Single cookie entry stored inside [`CookieJar`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cookie {
@@ -99,10 +111,16 @@ pub struct Cookie {
     pub secure: bool,
     /// Whether the `HttpOnly` attribute is set.
     pub http_only: bool,
+    /// `SameSite` policy (defaults to [`SameSite::Lax`]).
+    pub same_site: SameSite,
+    /// Optional `Max-Age` delta in seconds.
+    pub max_age_secs: Option<i64>,
+    /// Optional absolute expiration timestamp as Unix epoch seconds.
+    pub expires_at_unix: Option<i64>,
 }
 
 impl Cookie {
-    /// Construct a host-only cookie with `path = "/"`.
+    /// Construct a host-only cookie with `path = "/"` and [`SameSite::Lax`].
     #[must_use]
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
@@ -112,15 +130,19 @@ impl Cookie {
             path: "/".to_owned(),
             secure: false,
             http_only: false,
+            same_site: SameSite::Lax,
+            max_age_secs: None,
+            expires_at_unix: None,
         }
     }
 
     /// Parse a `Set-Cookie` response header value into a [`Cookie`].
     ///
-    /// Extracts `name=value` and optional `Path`, `Domain`, `Secure`, and `HttpOnly`
-    /// attributes. Fails closed to `None` when the name is empty or malformed, when
-    /// control bytes or forbidden name delimiters are present, or when `name + value`
-    /// exceeds [`MAX_COOKIE_BYTES`].
+    /// Extracts `name=value` and optional `Path`, `Domain`, `Secure`, `HttpOnly`,
+    /// `SameSite`, `Max-Age`, and `Expires` attributes. Fails closed to `None` when
+    /// the name is empty or malformed, when control bytes or forbidden name delimiters
+    /// are present, when `name + value` exceeds [`MAX_COOKIE_BYTES`], when `SameSite`
+    /// has an unknown value, or when `SameSite=None` is set without `Secure`.
     #[must_use]
     pub fn parse_set_cookie(header_value: &str) -> Option<Self> {
         if header_value.bytes().any(|b| b <= 0x1f || b == 0x7f) {
@@ -145,21 +167,63 @@ impl Cookie {
             if attr.is_empty() {
                 continue;
             }
-            if let Some((attr_name, attr_val)) = attr.split_once('=') {
-                let key = attr_name.trim();
-                let val = attr_val.trim();
-                if key.eq_ignore_ascii_case("path") && val.starts_with('/') {
-                    cookie.path = val.to_owned();
-                } else if key.eq_ignore_ascii_case("domain") && !val.is_empty() {
-                    cookie.domain = Some(val.to_owned());
-                }
-            } else if attr.eq_ignore_ascii_case("secure") {
-                cookie.secure = true;
-            } else if attr.eq_ignore_ascii_case("httponly") {
-                cookie.http_only = true;
+            if !apply_cookie_attribute(&mut cookie, attr) {
+                return None;
             }
         }
+        if cookie.same_site == SameSite::None && !cookie.secure {
+            return None;
+        }
         Some(cookie)
+    }
+}
+
+fn apply_cookie_attribute(cookie: &mut Cookie, attr: &str) -> bool {
+    if let Some((attr_name, attr_val)) = attr.split_once('=') {
+        let key = attr_name.trim();
+        let val = attr_val.trim();
+        if key.eq_ignore_ascii_case("path") && val.starts_with('/') {
+            cookie.path = val.to_owned();
+        } else if key.eq_ignore_ascii_case("domain") && !val.is_empty() {
+            cookie.domain = Some(val.to_owned());
+        } else if key.eq_ignore_ascii_case("samesite") {
+            let Some(policy) = parse_same_site(val) else {
+                return false;
+            };
+            cookie.same_site = policy;
+        } else if key.eq_ignore_ascii_case("max-age") {
+            if !val.starts_with('+')
+                && let Ok(secs) = val.parse::<i64>()
+            {
+                cookie.max_age_secs = Some(secs);
+            }
+        } else if key.eq_ignore_ascii_case("expires")
+            && let Some(ts) = parse_imf_fixdate(val)
+        {
+            cookie.expires_at_unix = Some(ts);
+        }
+        return true;
+    }
+
+    if attr.eq_ignore_ascii_case("secure") {
+        cookie.secure = true;
+    } else if attr.eq_ignore_ascii_case("httponly") {
+        cookie.http_only = true;
+    } else if attr.eq_ignore_ascii_case("samesite") {
+        return false;
+    }
+    true
+}
+
+fn parse_same_site(value: &str) -> Option<SameSite> {
+    if value.eq_ignore_ascii_case("strict") {
+        Some(SameSite::Strict)
+    } else if value.eq_ignore_ascii_case("lax") {
+        Some(SameSite::Lax)
+    } else if value.eq_ignore_ascii_case("none") {
+        Some(SameSite::None)
+    } else {
+        None
     }
 }
 
@@ -215,7 +279,7 @@ impl CookieJar {
         profile_id: &str,
         top_site: &str,
         origin: &str,
-        cookie: Cookie,
+        mut cookie: Cookie,
     ) -> Result<(), NetError> {
         validate_no_control("profile_id", profile_id)?;
         validate_no_control("top_site", top_site)?;
@@ -224,6 +288,18 @@ impl CookieJar {
         validate_cookie_origin(origin, &cookie)?;
 
         let key = PartitionKey::new(profile_id, top_site, origin);
+        let now = now_unix();
+        if let Some(max_age) = cookie.max_age_secs {
+            if max_age <= 0 {
+                self.remove_matching_cookie(&key, &cookie);
+                return Ok(());
+            }
+            cookie.expires_at_unix = Some(now.saturating_add(max_age));
+        } else if cookie.expires_at_unix.is_some_and(|ts| ts <= now) {
+            self.remove_matching_cookie(&key, &cookie);
+            return Ok(());
+        }
+
         let bucket = self.buckets.entry(key).or_default();
         let new_domain = normalized_opt_domain(cookie.domain.as_deref());
         if let Some(existing) = bucket.iter_mut().find(|item| {
@@ -243,6 +319,21 @@ impl CookieJar {
         Ok(())
     }
 
+    fn remove_matching_cookie(&mut self, key: &PartitionKey, cookie: &Cookie) {
+        let Some(bucket) = self.buckets.get_mut(key) else {
+            return;
+        };
+        let target_domain = normalized_opt_domain(cookie.domain.as_deref());
+        bucket.retain(|item| {
+            !(item.name == cookie.name
+                && normalized_opt_domain(item.domain.as_deref()) == target_domain
+                && item.path == cookie.path)
+        });
+        if bucket.is_empty() {
+            self.buckets.remove(key);
+        }
+    }
+
     /// Return all cookies stored for `(profile_id, top_site, origin)`.
     #[must_use]
     pub fn cookies_for(&self, profile_id: &str, top_site: &str, origin: &str) -> Vec<&Cookie> {
@@ -254,7 +345,7 @@ impl CookieJar {
     }
 
     /// Format a `Cookie` request header value for `(profile_id, top_site, origin)`,
-    /// filtering by `Path` prefix and `Secure` attribute.
+    /// filtering by `Path` prefix, `Secure`, expiration, and `SameSite` policy.
     #[must_use]
     pub fn cookie_header(
         &self,
@@ -264,10 +355,18 @@ impl CookieJar {
         path: &str,
         is_https: bool,
     ) -> Option<String> {
+        let now = now_unix();
+        let is_cross_site =
+            normalize_partition_component(top_site) != normalize_partition_component(origin);
         let cookies: Vec<&Cookie> = self
             .cookies_for(profile_id, top_site, origin)
             .into_iter()
-            .filter(|c| (!c.secure || is_https) && path_matches(&c.path, path))
+            .filter(|c| {
+                (!c.secure || is_https)
+                    && path_matches(&c.path, path)
+                    && !c.expires_at_unix.is_some_and(|ts| ts <= now)
+                    && same_site_allows(c.same_site, is_cross_site, is_https)
+            })
             .collect();
         if cookies.is_empty() {
             return None;
@@ -380,6 +479,11 @@ fn validate_cookie_fields(cookie: &Cookie) -> Result<(), NetError> {
             reason: format!("cookie size {total_bytes} bytes exceeds limit of {MAX_COOKIE_BYTES}"),
         });
     }
+    if cookie.same_site == SameSite::None && !cookie.secure {
+        return Err(NetError::InvalidCookie {
+            reason: "SameSite=None cookies require the Secure attribute".to_owned(),
+        });
+    }
     Ok(())
 }
 
@@ -460,6 +564,105 @@ fn validate_no_control(field: &str, value: &str) -> Result<(), NetError> {
     Ok(())
 }
 
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+const fn same_site_allows(same_site: SameSite, is_cross_site: bool, is_https: bool) -> bool {
+    if !is_cross_site {
+        return true;
+    }
+    match same_site {
+        SameSite::Strict => false,
+        SameSite::Lax => true,
+        SameSite::None => is_https,
+    }
+}
+
+fn parse_imf_fixdate(raw: &str) -> Option<i64> {
+    let (weekday, rest) = raw.trim().split_once(',')?;
+    if !is_valid_weekday(weekday.trim()) {
+        return None;
+    }
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month = parse_month_abbrev(parts.next()?)?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    let tz = parts.next()?;
+    if parts.next().is_some() || !tz.eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    if !(1..=9999).contains(&year) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let (hour, minute, second) = parse_hms(hms)?;
+    let days = days_from_civil(year, month, day);
+    days.checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))
+}
+
+fn parse_hms(hms: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = hms.split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let minute: u32 = parts.next()?.parse().ok()?;
+    let second: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some((hour, minute, second))
+}
+
+fn is_valid_weekday(day: &str) -> bool {
+    matches!(
+        day.to_ascii_lowercase().as_str(),
+        "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
+    )
+}
+
+fn parse_month_abbrev(month: &str) -> Option<u32> {
+    match month.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+const fn days_in_month(year: i64, month: u32) -> u32 {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,6 +684,9 @@ mod tests {
                 path: "/app".to_owned(),
                 secure: true,
                 http_only: true,
+                same_site: SameSite::Lax,
+                max_age_secs: None,
+                expires_at_unix: None,
             })
         );
 
@@ -509,5 +715,225 @@ mod tests {
 
         let oversize = format!("k={}", "a".repeat(MAX_COOKIE_BYTES));
         assert_eq!(Cookie::parse_set_cookie(&oversize), None);
+    }
+
+    #[test]
+    fn parse_set_cookie_handles_same_site_and_rejects_insecure_none() {
+        let strict = Cookie::parse_set_cookie("s=1; SameSite=Strict");
+        assert_eq!(strict.as_ref().map(|c| c.same_site), Some(SameSite::Strict));
+
+        let lax = Cookie::parse_set_cookie("l=1; samesite=LAX");
+        assert_eq!(lax.as_ref().map(|c| c.same_site), Some(SameSite::Lax));
+
+        let none_before_secure = Cookie::parse_set_cookie("n=1; SameSite=None; Secure");
+        assert_eq!(
+            none_before_secure.as_ref().map(|c| (c.same_site, c.secure)),
+            Some((SameSite::None, true))
+        );
+
+        let secure_before_none = Cookie::parse_set_cookie("n=1; Secure; samesite=none");
+        assert_eq!(
+            secure_before_none.as_ref().map(|c| (c.same_site, c.secure)),
+            Some((SameSite::None, true))
+        );
+
+        assert_eq!(Cookie::parse_set_cookie("n=1; SameSite=None"), None);
+        assert_eq!(Cookie::parse_set_cookie("x=1; SameSite=Unknown"), None);
+        assert_eq!(Cookie::parse_set_cookie("x=1; SameSite"), None);
+    }
+
+    #[test]
+    fn set_cookie_rejects_same_site_none_without_secure_and_enforces_header_policy()
+    -> Result<(), NetError> {
+        let mut jar = CookieJar::new();
+
+        let mut bad_none = Cookie::new("bad", "1");
+        bad_none.same_site = SameSite::None;
+        assert!(matches!(
+            jar.set_cookie("p1", "https://a.example", "https://a.example", bad_none),
+            Err(NetError::InvalidCookie { .. })
+        ));
+
+        let mut strict = Cookie::new("strict", "1");
+        strict.same_site = SameSite::Strict;
+        let lax = Cookie::new("lax", "2");
+        let mut none_sec = Cookie::new("none", "3");
+        none_sec.same_site = SameSite::None;
+        none_sec.secure = true;
+
+        jar.set_cookie(
+            "p1",
+            "https://top.example",
+            "https://top.example",
+            strict.clone(),
+        )?;
+        jar.set_cookie(
+            "p1",
+            "https://top.example",
+            "https://top.example",
+            lax.clone(),
+        )?;
+        jar.set_cookie(
+            "p1",
+            "https://top.example",
+            "https://top.example",
+            none_sec.clone(),
+        )?;
+        assert_eq!(
+            jar.cookie_header(
+                "p1",
+                "https://top.example",
+                "https://top.example",
+                "/",
+                true
+            )
+            .as_deref(),
+            Some("strict=1; lax=2; none=3")
+        );
+
+        jar.set_cookie("p1", "https://top.example", "https://sub.example", strict)?;
+        jar.set_cookie("p1", "https://top.example", "https://sub.example", lax)?;
+        jar.set_cookie("p1", "https://top.example", "https://sub.example", none_sec)?;
+        assert_eq!(
+            jar.cookie_header(
+                "p1",
+                "https://top.example",
+                "https://sub.example",
+                "/",
+                true
+            )
+            .as_deref(),
+            Some("lax=2; none=3")
+        );
+        assert_eq!(
+            jar.cookie_header(
+                "p1",
+                "https://top.example",
+                "https://sub.example",
+                "/",
+                false
+            )
+            .as_deref(),
+            Some("lax=2")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn max_age_zero_and_negative_delete_cookie_and_positive_precedes_expires()
+    -> Result<(), NetError> {
+        let mut jar = CookieJar::new();
+        jar.set_cookie(
+            "p1",
+            "https://a.example",
+            "https://a.example",
+            Cookie::new("sid", "live"),
+        )?;
+        assert_eq!(
+            jar.cookies_for("p1", "https://a.example", "https://a.example")
+                .len(),
+            1
+        );
+
+        let delete_zero = Cookie::parse_set_cookie("sid=gone; Max-Age=0");
+        assert!(delete_zero.is_some());
+        if let Some(c) = delete_zero {
+            jar.set_cookie("p1", "https://a.example", "https://a.example", c)?;
+        }
+        assert!(
+            jar.cookies_for("p1", "https://a.example", "https://a.example")
+                .is_empty()
+        );
+
+        jar.set_cookie(
+            "p1",
+            "https://a.example",
+            "https://a.example",
+            Cookie::new("sid", "live2"),
+        )?;
+        let delete_neg = Cookie::parse_set_cookie("sid=gone; Max-Age=-1");
+        assert!(delete_neg.is_some());
+        if let Some(c) = delete_neg {
+            jar.set_cookie("p1", "https://a.example", "https://a.example", c)?;
+        }
+        assert!(
+            jar.cookies_for("p1", "https://a.example", "https://a.example")
+                .is_empty()
+        );
+
+        let override_past = Cookie::parse_set_cookie(
+            "sid=fresh; Max-Age=3600; Expires=Wed, 21 Oct 2015 07:28:00 GMT",
+        );
+        assert!(override_past.is_some());
+        if let Some(c) = override_past {
+            jar.set_cookie("p1", "https://a.example", "https://a.example", c)?;
+        }
+        assert_eq!(
+            jar.cookie_header("p1", "https://a.example", "https://a.example", "/", true)
+                .as_deref(),
+            Some("sid=fresh")
+        );
+
+        let bad_max_age = Cookie::parse_set_cookie("k=v; Max-Age=notanumber");
+        assert_eq!(bad_max_age.and_then(|c| c.max_age_secs), None);
+        Ok(())
+    }
+
+    #[test]
+    fn expires_parses_imf_fixdate_and_filters_past_vs_future() -> Result<(), NetError> {
+        let past = Cookie::parse_set_cookie("old=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT");
+        assert_eq!(
+            past.as_ref().and_then(|c| c.expires_at_unix),
+            Some(1_445_412_480)
+        );
+
+        let future = Cookie::parse_set_cookie("new=2; Expires=Thu, 01 Jan 2099 00:00:00 GMT");
+        assert!(
+            future
+                .as_ref()
+                .and_then(|c| c.expires_at_unix)
+                .is_some_and(|ts| ts > now_unix())
+        );
+
+        let mut jar = CookieJar::new();
+        jar.set_cookie(
+            "p1",
+            "https://a.example",
+            "https://a.example",
+            Cookie::new("old", "existing"),
+        )?;
+        if let Some(c) = past {
+            jar.set_cookie("p1", "https://a.example", "https://a.example", c)?;
+        }
+        assert!(
+            jar.cookies_for("p1", "https://a.example", "https://a.example")
+                .is_empty()
+        );
+
+        if let Some(c) = future {
+            jar.set_cookie("p1", "https://a.example", "https://a.example", c)?;
+        }
+        assert_eq!(
+            jar.cookie_header("p1", "https://a.example", "https://a.example", "/", true)
+                .as_deref(),
+            Some("new=2")
+        );
+
+        let mut already_expired = Cookie::new("stale", "x");
+        already_expired.expires_at_unix = Some(1);
+        jar.buckets
+            .entry(PartitionKey::new(
+                "p1",
+                "https://a.example",
+                "https://a.example",
+            ))
+            .or_default()
+            .push(already_expired);
+        assert_eq!(
+            jar.cookie_header("p1", "https://a.example", "https://a.example", "/", true)
+                .as_deref(),
+            Some("new=2")
+        );
+        Ok(())
     }
 }

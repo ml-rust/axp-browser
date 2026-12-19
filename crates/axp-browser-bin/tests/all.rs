@@ -1089,6 +1089,315 @@ async fn multiprocess_cross_origin_isolates_pids_and_renders_shared_font_slab() 
 }
 
 #[cfg(target_os = "linux")]
+const SANDBOX_ISOLATION_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<style>
+  header { display: block; background-color: #102030; color: #ffffff; height: 48px; }
+  p { display: block; color: #111111; height: 24px; }
+</style>
+</head>
+<body>
+  <header>Sandboxed Origin Banner</header>
+  <p>Isolated renderer content</p>
+</body>
+</html>
+"#;
+
+#[cfg(target_os = "linux")]
+fn kernel_blocks_unprivileged_userns() -> bool {
+    let sysctl_blocked = |path: &str, blocked_val: &str| {
+        std::fs::read_to_string(path)
+            .map(|raw| raw.trim() == blocked_val)
+            .unwrap_or(false)
+    };
+    if sysctl_blocked("/proc/sys/kernel/unprivileged_userns_clone", "0")
+        || sysctl_blocked(
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "1",
+        )
+        || sysctl_blocked("/proc/sys/user/max_user_namespaces", "0")
+    {
+        return true;
+    }
+    std::process::Command::new("unshare")
+        .args(["--user", "true"])
+        .output()
+        .map(|out| {
+            if out.status.success() {
+                return false;
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            stderr.contains("Operation not permitted") || stderr.contains("EPERM")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn is_explicit_userns_eperm(err: &axp_browser_host::HostError) -> bool {
+    use axp_browser_host::HostError;
+
+    let msg = err.to_string();
+    if msg.contains("Operation not permitted")
+        || msg.contains("EPERM")
+        || (msg.contains("unshare_namespaces") && msg.contains("errno 1"))
+    {
+        return true;
+    }
+    matches!(
+        err,
+        HostError::Server(_) | HostError::Ipc(_) | HostError::TransportClosed
+    ) && kernel_blocks_unprivileged_userns()
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_sandboxed_frame_ready(
+    engine: &axp_browser_host::MultiProcessEngine,
+    frame_id: u64,
+    origin_label: &str,
+) -> TestResult {
+    use axp_browser_host::EngineAdapter;
+    use axp_browser_ipc::WireObservation;
+
+    let WireObservation::Patch(patch) = engine.observe(frame_id, None, 64).await? else {
+        return Err(format!("expected projection patch for {origin_label} frame").into());
+    };
+    assert!(
+        patch.nodes.iter().any(|node| {
+            node.label.contains("Sandboxed Origin Banner")
+                || node.label.contains("Isolated renderer content")
+        }),
+        "expected observed DOM content in {origin_label} frame: {:?}",
+        patch.nodes
+    );
+
+    let cap = engine.capture(frame_id, 320, 160).await?;
+    assert_eq!(cap.width, 320);
+    assert_eq!(cap.height, 160);
+    assert_eq!(cap.rgba.len(), 320 * 160 * 4);
+    assert!(
+        has_non_white_pixels(&cap.rgba),
+        "expected non-white rasterized pixels from sandboxed {origin_label} renderer"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_sandboxed_two_origin_isolation_e2e() -> TestResult {
+    use axp_browser_host::{ChildRendererConfig, EngineAdapter, MultiProcessEngine};
+
+    let (url_a, shutdown_tx, server_task) = spawn_html_server(SANDBOX_ISOLATION_HTML, "/").await?;
+    let port = url_a
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .ok_or("unexpected loopback server URL")?;
+    let url_b = format!("http://localhost:{port}/");
+
+    let config = ChildRendererConfig {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: true,
+        open_timeout: Duration::from_secs(10),
+        allow_loopback: true,
+    };
+    let engine = MultiProcessEngine::new(config);
+
+    let nav_a = match engine.open_url(1, &url_a).await {
+        Ok(nav) => nav,
+        Err(err) if is_explicit_userns_eperm(&err) => {
+            eprintln!(
+                "skipping multiprocess_sandboxed_two_origin_isolation_e2e: \
+                 kernel blocks unprivileged user namespaces (EPERM): {err}"
+            );
+            drop(engine);
+            let _ = shutdown_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+            return Ok(());
+        }
+        Err(err) => {
+            drop(engine);
+            let _ = shutdown_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+            return Err(err.into());
+        }
+    };
+    let nav_b = engine.open_url(2, &url_b).await?;
+
+    let pid_a = engine
+        .process_pid_for_frame(nav_a.frame_id)
+        .await
+        .ok_or("missing child pid for 127.0.0.1 origin")?;
+    let pid_b = engine
+        .process_pid_for_frame(nav_b.frame_id)
+        .await
+        .ok_or("missing child pid for localhost origin")?;
+    assert_ne!(pid_a, std::process::id());
+    assert_ne!(pid_b, std::process::id());
+    assert_ne!(
+        pid_a, pid_b,
+        "127.0.0.1 and localhost origins must run in distinct sandboxed OS processes"
+    );
+    assert_eq!(engine.active_process_count().await, 2);
+
+    assert_sandboxed_frame_ready(&engine, nav_a.frame_id, "127.0.0.1").await?;
+    assert_sandboxed_frame_ready(&engine, nav_b.frame_id, "localhost").await?;
+
+    let _ = engine.close(1).await;
+    let _ = engine.close(2).await;
+    drop(engine);
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}
+
+fn crc32_ieee(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &byte in data {
+        s1 = (s1 + u32::from(byte)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    (s2 << 16) | s1
+}
+
+fn append_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+    let len = u32::try_from(data.len()).unwrap_or(0);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&kind);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&kind, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn build_minimal_red_png_4x4() -> Vec<u8> {
+    let mut png = Vec::from([137u8, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&4u32.to_be_bytes());
+    ihdr.extend_from_slice(&4u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    append_png_chunk(&mut png, *b"IHDR", &ihdr);
+
+    let scanline = [
+        0u8, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+    ];
+    let raw: Vec<u8> = std::iter::repeat_n(scanline, 4).flatten().collect();
+
+    let raw_len = u16::try_from(raw.len()).unwrap_or(0);
+    let mut zlib = Vec::with_capacity(2 + 5 + raw.len() + 4);
+    zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+    zlib.extend_from_slice(&raw_len.to_le_bytes());
+    zlib.extend_from_slice(&(!raw_len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    append_png_chunk(&mut png, *b"IDAT", &zlib);
+
+    append_png_chunk(&mut png, *b"IEND", &[]);
+    png
+}
+
+async fn spawn_image_fixture_server(
+    html: &'static str,
+    png_bytes: Vec<u8>,
+) -> TestResult<(String, oneshot::Sender<()>, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let html_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        let png_header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png_bytes.len()
+        );
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_line = std::str::from_utf8(&buf[..n])
+                        .ok()
+                        .and_then(|s| s.lines().next())
+                        .unwrap_or("");
+                    if req_line.starts_with("GET /dot.png ") {
+                        let _ = stream.write_all(png_header.as_bytes()).await;
+                        let _ = stream.write_all(&png_bytes).await;
+                    } else {
+                        let _ = stream.write_all(html_resp.as_bytes()).await;
+                    }
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((format!("http://{addr}/"), shutdown_tx, task))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_image_subresource_pump_renders_png_pixels() -> TestResult {
+    use axp_browser_host::EngineAdapter;
+
+    let html = r#"<!doctype html>
+<html>
+<body>
+  <img src="/dot.png" style="width:32px;height:32px">
+</body>
+</html>
+"#;
+    let (url, shutdown_tx, server_task) =
+        spawn_image_fixture_server(html, build_minimal_red_png_4x4()).await?;
+
+    let (host_tx, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let _ = renderer
+            .serve_loop(renderer_tx, "axp-browser-img-pump-test")
+            .await;
+    });
+
+    let adapter = SocketPairAdapter::connect_loopback(host_tx, "axp-browser-img-pump-test").await?;
+    let nav = adapter.open_url(1, &url).await?;
+    let cap = adapter.capture(nav.frame_id, 128, 128).await?;
+    assert_eq!(cap.width, 128);
+    assert_eq!(cap.height, 128);
+    assert_eq!(cap.rgba.len(), 128 * 128 * 4);
+    assert!(
+        cap.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 200 && px[1] < 40 && px[2] < 40),
+        "expected bright-red pixels from pumped /dot.png subresource in rendered frame"
+    );
+
+    let _ = adapter.close(1).await;
+    drop(adapter);
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), renderer_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 const TAKEOVER_PORTAL_HTML: &str = r#"<!doctype html>
 <html>
 <head>

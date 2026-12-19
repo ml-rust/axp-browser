@@ -137,7 +137,7 @@ async fn serve_multiprocess(
     sandbox: bool,
     allow_loopback: bool,
 ) -> Result<(), String> {
-    use axp_browser_host::{ChildRendererConfig, SupervisedRenderer};
+    use axp_browser_host::{ChildRendererConfig, MultiProcessEngine};
 
     let binary = std::env::current_exe()
         .map_err(|err| format!("failed to resolve current executable: {err}"))?;
@@ -147,13 +147,8 @@ async fn serve_multiprocess(
         open_timeout: MULTIPROCESS_OPEN_TIMEOUT,
         allow_loopback,
     };
-    let supervisor = Arc::new(
-        SupervisedRenderer::start(config)
-            .await
-            .map_err(|err| err.to_string())?,
-    );
-    let app_state =
-        build_browser_app_state(Arc::clone(&supervisor)).map_err(|err| err.to_string())?;
+    let engine = Arc::new(MultiProcessEngine::new(config));
+    let app_state = build_browser_app_state(Arc::clone(&engine)).map_err(|err| err.to_string())?;
 
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -163,7 +158,7 @@ async fn serve_multiprocess(
         socket_path.display()
     );
     let serve_result = serve_browser_unix_with_shutdown(&socket_path, app_state, shutdown).await;
-    drop(supervisor);
+    drop(engine);
     serve_result.map_err(|err| err.to_string())
 }
 

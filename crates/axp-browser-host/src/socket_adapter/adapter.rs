@@ -9,12 +9,16 @@ use axp_browser_ipc::{
     MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost, WireNodeRef, WireObservation, WireRequest,
     WireResponse,
 };
-use axp_browser_net::NetworkClient;
+use axp_browser_net::{CookieJar, NetworkClient};
 use tokio::sync::{Mutex, oneshot};
 
 use super::net_bridge::{
-    OriginTuple, build_default_network_client, build_loopback_network_client, execute_host_post,
-    fetch_document_html, parse_origin, require_network_client, should_fetch_url,
+    MAX_HTML_IMG_SUBRESOURCES, OriginTuple, build_default_network_client,
+    build_default_network_client_with_jar, build_loopback_network_client,
+    build_loopback_network_client_with_jar, check_same_origin_post, check_subresource_ack,
+    execute_host_post, expect_navigated, extract_img_srcs, fetch_document_html, fetch_page_images,
+    host_error_to_wire, nav_to_wire, parse_origin, require_network_client, should_fetch_url,
+    unexpected_or_error,
 };
 use crate::adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
@@ -70,6 +74,7 @@ struct AdapterState {
 /// Host-side `EngineAdapter` backed by a connected `FramedTransport` `socketpair`.
 pub struct SocketPairAdapter {
     next_request_id: AtomicU64,
+    next_stream_id: AtomicU64,
     writer: Arc<Mutex<FramedWriter>>,
     pending: Arc<Mutex<PendingState>>,
     state: Arc<Mutex<AdapterState>>,
@@ -103,6 +108,28 @@ impl SocketPairAdapter {
         Self::build_with_net_client(transport, Ok(net_client), true)
     }
 
+    /// Construct a `SocketPairAdapter` sharing a caller-owned `CookieJar`.
+    #[must_use]
+    pub fn with_cookie_jar(
+        transport: FramedTransport,
+        allow_loopback: bool,
+        cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
+    ) -> Self {
+        if allow_loopback {
+            Self::build_with_net_client(
+                transport,
+                build_loopback_network_client_with_jar(cookie_jar),
+                false,
+            )
+        } else {
+            Self::build_with_net_client(
+                transport,
+                build_default_network_client_with_jar(cookie_jar),
+                true,
+            )
+        }
+    }
+
     fn build_with_net_client(
         transport: FramedTransport,
         net_client: Result<NetworkClient, String>,
@@ -116,6 +143,7 @@ impl SocketPairAdapter {
         });
         Self {
             next_request_id: AtomicU64::new(1),
+            next_stream_id: AtomicU64::new(1),
             writer: Arc::new(Mutex::new(writer)),
             pending,
             state: Arc::new(Mutex::new(AdapterState::default())),
@@ -140,6 +168,17 @@ impl SocketPairAdapter {
     ) -> Result<Self, HostError> {
         transport.handshake_host(build_id).await.map_err(map_ipc)?;
         Ok(Self::for_loopback(transport))
+    }
+
+    /// Perform the host handshake and return a `SocketPairAdapter` sharing `cookie_jar`.
+    pub async fn connect_with_cookie_jar(
+        mut transport: FramedTransport,
+        build_id: &str,
+        allow_loopback: bool,
+        cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
+    ) -> Result<Self, HostError> {
+        transport.handshake_host(build_id).await.map_err(map_ipc)?;
+        Ok(Self::with_cookie_jar(transport, allow_loopback, cookie_jar))
     }
 
     /// Wrap an already-handshaked Unix stream in non-blocking mode and start the mux reader.
@@ -357,42 +396,42 @@ impl SocketPairAdapter {
         &self,
         frame_id: u64,
         target_url: &str,
-    ) -> Result<(), HostError> {
-        let target_origin = parse_origin(target_url).ok_or_else(|| {
-            HostError::SiteIsolationViolation(format!(
-                "invalid origin in renderer HTTP POST target `{target_url}`"
-            ))
-        })?;
+    ) -> Result<String, HostError> {
         let state = self.state.lock().await;
         let frame_origin = state
             .frames
             .get(&frame_id)
-            .and_then(|meta| meta.origin.as_ref())
-            .ok_or_else(|| {
-                HostError::SiteIsolationViolation(format!(
-                    "frame {frame_id} has no committed origin for HTTP POST"
-                ))
-            })?;
-        if frame_origin != &target_origin {
-            let src = format!(
-                "{}://{}:{}",
-                frame_origin.scheme, frame_origin.host, frame_origin.port
-            );
-            let dst = format!(
-                "{}://{}:{}",
-                target_origin.scheme, target_origin.host, target_origin.port
-            );
-            return Err(HostError::SiteIsolationViolation(format!(
-                "cross-origin HTTP POST blocked: frame origin {src} vs target {dst}"
-            )));
+            .and_then(|meta| meta.origin.as_ref());
+        check_same_origin_post(frame_id, frame_origin, target_url)
+    }
+
+    async fn finish_navigation(
+        &self,
+        reply: RendererToHost,
+        img_srcs: Vec<String>,
+    ) -> Result<NavigatedState, HostError> {
+        let nav = expect_navigated(reply)?;
+        self.record_frame_nav(&nav).await;
+        if let Ok(client) = &self.net_client {
+            let images = fetch_page_images(client, &nav.url, img_srcs, self.fetch_https).await;
+            for (raw_src, content_type, body) in images {
+                let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                let _ = self
+                    .push_subresource(stream_id, &raw_src, &content_type, &body)
+                    .await;
+            }
         }
-        Ok(())
+        Ok(nav)
     }
 }
 
 impl EngineAdapter for SocketPairAdapter {
     async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
         let html = self.fetch_html_for_url(url).await?;
+        let img_srcs = html
+            .as_deref()
+            .map(|doc| extract_img_srcs(doc, MAX_HTML_IMG_SUBRESOURCES))
+            .unwrap_or_default();
         let reply = self
             .call(HostToRenderer::OpenUrl {
                 tab_id,
@@ -400,9 +439,7 @@ impl EngineAdapter for SocketPairAdapter {
                 html,
             })
             .await?;
-        let nav = expect_navigated(reply)?;
-        self.record_frame_nav(&nav).await;
-        Ok(nav)
+        self.finish_navigation(reply, img_srcs).await
     }
 
     async fn navigate(
@@ -412,6 +449,10 @@ impl EngineAdapter for SocketPairAdapter {
         url: &str,
     ) -> Result<NavigatedState, HostError> {
         let html = self.fetch_html_for_url(url).await?;
+        let img_srcs = html
+            .as_deref()
+            .map(|doc| extract_img_srcs(doc, MAX_HTML_IMG_SUBRESOURCES))
+            .unwrap_or_default();
         let reply = self
             .call(HostToRenderer::Navigate {
                 tab_id,
@@ -420,9 +461,7 @@ impl EngineAdapter for SocketPairAdapter {
                 html,
             })
             .await?;
-        let nav = expect_navigated(reply)?;
-        self.record_frame_nav(&nav).await;
-        Ok(nav)
+        self.finish_navigation(reply, img_srcs).await
     }
 
     async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
@@ -509,9 +548,16 @@ impl EngineAdapter for SocketPairAdapter {
                 payload_json,
                 mutation_seq,
             } => {
-                self.check_post_same_origin(request.frame_id, &url).await?;
+                let initiator_origin = self.check_post_same_origin(request.frame_id, &url).await?;
                 let client = require_network_client(&self.net_client)?;
-                execute_host_post(client, &url, &payload_json, mutation_seq).await
+                execute_host_post(
+                    client,
+                    &url,
+                    &payload_json,
+                    mutation_seq,
+                    Some(initiator_origin),
+                )
+                .await
             }
             other => Err(unexpected_or_error(other, "ActionOutcome")),
         }
@@ -720,70 +766,6 @@ async fn dispatch_command<A: EngineAdapter>(
     };
 
     result.unwrap_or_else(host_error_to_wire)
-}
-
-fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
-    RendererToHost::Navigated {
-        tab_id: nav.tab_id,
-        frame_id: nav.frame_id,
-        origin_id: nav.origin_id,
-        document_epoch: nav.document_epoch,
-        url: nav.url,
-    }
-}
-
-fn expect_navigated(reply: RendererToHost) -> Result<NavigatedState, HostError> {
-    match reply {
-        RendererToHost::Navigated {
-            tab_id,
-            frame_id,
-            origin_id,
-            document_epoch,
-            url,
-        } => Ok(NavigatedState {
-            tab_id,
-            frame_id,
-            origin_id,
-            document_epoch,
-            url,
-        }),
-        other => Err(unexpected_or_error(other, "Navigated")),
-    }
-}
-
-fn unexpected_or_error(reply: RendererToHost, expected: &'static str) -> HostError {
-    match reply {
-        RendererToHost::Error { code, message } => HostError::RendererError { code, message },
-        _ => HostError::UnexpectedReply(expected),
-    }
-}
-
-fn host_error_to_wire(err: HostError) -> RendererToHost {
-    let code = match err {
-        HostError::StaleControlGeneration { .. } => 1,
-        HostError::UnknownFrame(_) => 2,
-        HostError::InvalidPatch(_) => 3,
-        _ => 4,
-    };
-    RendererToHost::Error {
-        code,
-        message: err.to_string(),
-    }
-}
-
-fn check_subresource_ack(reply: RendererToHost, stream_id: u64) -> Result<(), HostError> {
-    match reply {
-        RendererToHost::ActionOutcome { applied: true, .. } => Ok(()),
-        RendererToHost::ActionOutcome { detail, .. } => Err(HostError::RendererError {
-            code: 4,
-            message: detail.unwrap_or_else(|| format!("subresource stream {stream_id} rejected")),
-        }),
-        RendererToHost::SubresourceCancel { stream_id: id } => Err(HostError::RendererError {
-            code: 4,
-            message: format!("renderer cancelled subresource stream {id}"),
-        }),
-        other => Err(unexpected_or_error(other, "ActionOutcome")),
-    }
 }
 
 fn map_ipc(err: IpcError) -> HostError {

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use axp_browser_ipc::{WireNodeRef, WireObservation};
+use axp_browser_net::CookieJar;
 use tokio::sync::Mutex;
 
 use crate::adapter::{
@@ -10,7 +11,9 @@ use crate::adapter::{
 };
 use crate::error::HostError;
 use crate::socket_adapter::SocketPairAdapter;
-use crate::spawn::{ChildRendererConfig, ChildRendererHandle, spawn_renderer_child};
+use crate::spawn::{
+    ChildRendererConfig, ChildRendererHandle, spawn_renderer_child_with_cookie_jar,
+};
 
 struct ActiveRenderer {
     adapter: Arc<SocketPairAdapter>,
@@ -30,14 +33,24 @@ struct SupervisedState {
 /// [`HostError`] instead of panicking or terminating the host process.
 pub struct SupervisedRenderer {
     config: ChildRendererConfig,
+    cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
     restart_lock: Mutex<()>,
     state: Mutex<SupervisedState>,
 }
 
 impl SupervisedRenderer {
-    /// Spawn an initial renderer child process using `config`.
+    /// Spawn an initial renderer child process using `config` with a fresh [`CookieJar`].
     pub async fn start(config: ChildRendererConfig) -> Result<Self, HostError> {
-        let (adapter, child) = spawn_renderer_child(&config).await?;
+        Self::start_with_cookie_jar(config, Arc::new(std::sync::Mutex::new(CookieJar::new()))).await
+    }
+
+    /// Spawn an initial renderer child process using `config` and sharing `cookie_jar`.
+    pub async fn start_with_cookie_jar(
+        config: ChildRendererConfig,
+        cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
+    ) -> Result<Self, HostError> {
+        let (adapter, child) =
+            spawn_renderer_child_with_cookie_jar(&config, Arc::clone(&cookie_jar)).await?;
         let state = SupervisedState {
             active: Some(ActiveRenderer {
                 adapter: Arc::new(adapter),
@@ -49,6 +62,7 @@ impl SupervisedRenderer {
         };
         Ok(Self {
             config,
+            cookie_jar,
             restart_lock: Mutex::new(()),
             state: Mutex::new(state),
         })
@@ -101,7 +115,9 @@ impl SupervisedRenderer {
             let _ = reap_child(child).await;
         }
 
-        let (adapter, child) = spawn_renderer_child(&self.config).await?;
+        let (adapter, child) =
+            spawn_renderer_child_with_cookie_jar(&self.config, Arc::clone(&self.cookie_jar))
+                .await?;
         let new_pid = child.pid();
         let mut state = self.state.lock().await;
         state.crashed_this_gen = false;
