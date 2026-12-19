@@ -2,11 +2,14 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::error::NetError;
+
+type FlightSender<V> = broadcast::Sender<Result<Arc<V>, NetError>>;
+type FlightMap<V> = HashMap<SingleFlightKey, FlightSender<V>>;
 
 /// Composite deduplication key scoped by profile, origin isolation scope, and URL.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -38,7 +41,7 @@ impl SingleFlightKey {
 /// Deduplicates concurrent identical in-flight fetches and cleans up every entry on exit.
 #[derive(Debug)]
 pub struct SingleFlight<V> {
-    in_flight: Mutex<HashMap<SingleFlightKey, broadcast::Sender<Result<V, NetError>>>>,
+    in_flight: Mutex<FlightMap<V>>,
 }
 
 impl<V> Default for SingleFlight<V> {
@@ -62,28 +65,24 @@ impl<V> SingleFlight<V> {
         self.lock_map().len()
     }
 
-    fn lock_map(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<SingleFlightKey, broadcast::Sender<Result<V, NetError>>>>
-    {
+    fn lock_map(&self) -> std::sync::MutexGuard<'_, FlightMap<V>> {
         self.in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-impl<V: Clone> SingleFlight<V> {
     /// Execute `fetch` once for concurrent callers sharing `(profile_id, origin_scope, url)`.
     ///
-    /// Followers receive a cloned copy of the leader's result. If the leader task is dropped
-    /// before completion, the key is removed and waiting followers receive an error.
+    /// Followers share the leader's result via `Arc<V>` without cloning the underlying value.
+    /// If the leader task is dropped before completion, the key is removed and waiting
+    /// followers receive an error.
     pub async fn do_fetch<F, Fut>(
         &self,
         profile_id: &str,
         origin_scope: &str,
         url: &str,
         fetch: F,
-    ) -> Result<V, NetError>
+    ) -> Result<Arc<V>, NetError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<V, NetError>>,
@@ -120,22 +119,22 @@ impl<V: Clone> SingleFlight<V> {
             key,
             finished: false,
         };
-        let result = fetch().await;
+        let shared = fetch().await.map(Arc::new);
         guard.remove_now();
         if leader_tx.receiver_count() > 0 {
-            let _ = leader_tx.send(result.clone());
+            let _ = leader_tx.send(shared.clone());
         }
-        result
+        shared
     }
 }
 
 enum FlightRole<V> {
-    Leader(broadcast::Sender<Result<V, NetError>>),
-    Follower(broadcast::Receiver<Result<V, NetError>>),
+    Leader(FlightSender<V>),
+    Follower(broadcast::Receiver<Result<Arc<V>, NetError>>),
 }
 
 struct FlightGuard<'a, V> {
-    map: &'a Mutex<HashMap<SingleFlightKey, broadcast::Sender<Result<V, NetError>>>>,
+    map: &'a Mutex<FlightMap<V>>,
     key: SingleFlightKey,
     finished: bool,
 }

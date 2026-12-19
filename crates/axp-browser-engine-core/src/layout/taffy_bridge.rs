@@ -397,8 +397,8 @@ fn apply_flex_grid_style(
         width: LengthPercentage::length(finite_or(col_gap, 0.0).max(0.0)),
         height: LengthPercentage::length(finite_or(row_gap, 0.0).max(0.0)),
     };
-    out.grid_template_columns = translate_tracks(&style.grid_template_columns);
-    out.grid_template_rows = translate_tracks(&style.grid_template_rows);
+    out.grid_template_columns = translate_tracks(style.grid_template_columns());
+    out.grid_template_rows = translate_tracks(style.grid_template_rows());
 }
 
 fn translate_tracks(tracks: &[GridTrack]) -> Vec<GridTemplateComponent<String>> {

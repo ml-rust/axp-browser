@@ -83,6 +83,12 @@ async fn unix_http_exchange(socket_path: &Path, request: &[u8]) -> Result<String
     let (headers, body) = text
         .split_once("\r\n\r\n")
         .ok_or_else(|| ClientError::Protocol("missing HTTP header separator".to_owned()))?;
+    let status_code = parse_http_status_code(headers)?;
+    if status_code >= 400 {
+        return Err(ClientError::Protocol(format!(
+            "HTTP error status {status_code}"
+        )));
+    }
     let is_chunked = headers.lines().any(|line| {
         line.to_ascii_lowercase()
             .contains("transfer-encoding: chunked")
@@ -99,6 +105,28 @@ async fn unix_http_exchange(_socket_path: &Path, _request: &[u8]) -> Result<Stri
     Err(ClientError::UnsupportedPlatform(
         "Unix domain sockets are only supported on Unix platforms",
     ))
+}
+
+fn parse_http_status_code(headers: &str) -> Result<u16, ClientError> {
+    let status_line = headers
+        .lines()
+        .next()
+        .ok_or_else(|| ClientError::Protocol("missing HTTP status line".to_owned()))?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().ok_or_else(|| {
+        ClientError::Protocol(format!("malformed HTTP status line: `{status_line}`"))
+    })?;
+    if !version.starts_with("HTTP/") {
+        return Err(ClientError::Protocol(format!(
+            "malformed HTTP status line: `{status_line}`"
+        )));
+    }
+    let code_str = parts.next().ok_or_else(|| {
+        ClientError::Protocol(format!("missing HTTP status code in `{status_line}`"))
+    })?;
+    code_str
+        .parse::<u16>()
+        .map_err(|_| ClientError::Protocol(format!("invalid HTTP status code `{code_str}`")))
 }
 
 fn decode_chunked_body(mut input: &str) -> String {
@@ -131,5 +159,19 @@ mod tests {
     fn extracts_result_frame_from_sse() {
         let sse = "data: {\"kind\":\"log\",\"msg\":\"ok\"}\n\ndata: {\"kind\":\"result\",\"value\":{\"tab_id\":42}}\n\n";
         assert_eq!(extract_sse_result(sse), json!({ "tab_id": 42 }));
+    }
+
+    #[test]
+    fn parses_http_status_codes_and_rejects_malformed() {
+        assert_eq!(
+            parse_http_status_code("HTTP/1.1 200 OK\r\nContent-Length: 0").ok(),
+            Some(200)
+        );
+        assert_eq!(
+            parse_http_status_code("HTTP/1.1 500 Internal Server Error").ok(),
+            Some(500)
+        );
+        assert!(parse_http_status_code("INVALID 200 OK").is_err());
+        assert!(parse_http_status_code("HTTP/1.1 nope OK").is_err());
     }
 }

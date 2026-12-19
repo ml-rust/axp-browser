@@ -1,7 +1,6 @@
 //! Out-of-process renderer child spawning over an inherited Unix `socketpair`.
 
 use std::io;
-use std::os::fd::AsRawFd as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
@@ -91,10 +90,9 @@ pub async fn spawn_renderer_child(
         .map_err(|err| HostError::Ipc(format!("failed to create inheritable socketpair: {err}")))?;
 
     let mut cmd = Command::new(&config.binary);
-    cmd.arg("renderer-child")
-        .arg("--ipc-fd")
-        .arg(child_fd.as_raw_fd().to_string())
-        .arg("--parent-pid")
+    cmd.arg("renderer-child");
+    axp_browser_ipc::configure_child_ipc_fd(&mut cmd, &child_fd);
+    cmd.arg("--parent-pid")
         .arg(std::process::id().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())

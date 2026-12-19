@@ -21,7 +21,10 @@ pub use masking::{
 };
 pub use sideband::{SIDEBAND_AUTH_TIMEOUT, SidebandFrameMeta, SidebandHello, ViewerInputEvent};
 #[cfg(target_os = "linux")]
-pub use sideband::{SidebandClient, SidebandServer, create_frame_memfd, validate_sideband_dir};
+pub use sideband::{
+    SidebandClient, SidebandServer, bind_validated_listener, create_frame_memfd,
+    validate_sideband_dir,
+};
 pub use surface::{
     DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, DamageRect, LatestFrameQueue,
     MAX_IN_FLIGHT_FRAMES, PendingFrame, PresentationMode,

@@ -1,14 +1,11 @@
 //! `vello_cpu` software paint backend with rounded boxes, images, glyphs, and redaction.
 
-use std::sync::Arc;
-
 use skrifa::FontRef;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, BezPath, Rect as KRect, RoundedRect, Shape, Stroke};
 use vello_cpu::peniko::{Extend, ImageAlphaType, ImageQuality, ImageSampler};
 use vello_cpu::{
-    Image, ImageSource, PixelMetadata, Pixmap, RasterizerSettings, RenderContext, Resources,
-    TargetInit,
+    Image, ImageSource, Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit,
 };
 
 use crate::css::{Color, StyleMap};
@@ -303,25 +300,11 @@ fn draw_decoded_image(ctx: &mut RenderContext, img: &DecodedImage, dst: KRect, o
     let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(img.width), u16::try_from(img.height)) else {
         return;
     };
-    let Some(expected_len) = usize::from(w_u16)
-        .checked_mul(usize::from(h_u16))
-        .and_then(|n| n.checked_mul(4))
-    else {
+    let Some(pixmap) = img.cached_pixmap() else {
         return;
     };
-    if img.rgba.len() != expected_len {
-        return;
-    }
-    let mut owned = Vec::with_capacity(expected_len);
-    owned.extend_from_slice(&img.rgba);
-    let pixmap = Pixmap::from_parts(
-        owned,
-        w_u16,
-        h_u16,
-        PixelMetadata::new(ImageAlphaType::Alpha, true),
-    );
     let brush = Image {
-        image: ImageSource::Pixmap(Arc::new(pixmap)),
+        image: ImageSource::Pixmap(pixmap),
         sampler: ImageSampler {
             x_extend: Extend::Pad,
             y_extend: Extend::Pad,

@@ -2001,3 +2001,126 @@ fn child_process_security_policy_stamps_authoritative_post_message_origin() -> R
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn observation_cache_preserves_tab_id_across_consistent_refresh() -> Result<(), HostError> {
+    use axp_browser_host::ObservationCache;
+
+    let adapter = InProcessTestAdapter::new();
+    let nav = adapter.open_url(42, "https://example.test/cache").await?;
+
+    let mut cache = ObservationCache::new();
+    let WireObservation::Patch(initial_patch) = adapter.observe(nav.frame_id, None, 64).await?
+    else {
+        panic!("expected initial snapshot patch");
+    };
+    cache.insert(42, initial_patch);
+
+    adapter.script_mutation(
+        nav.frame_id,
+        vec![WireNodeEntry {
+            slot_index: 1,
+            slot_generation: 1,
+            parent_slot: 0,
+            role: "button".to_owned(),
+            label: "Refresh".to_owned(),
+            value: None,
+            bounds: [0.0, 0.0, 50.0, 20.0],
+        }],
+        &[],
+    )?;
+
+    let refreshed = cache
+        .observe(&adapter, nav.frame_id, ObserveConsistency::Consistent, 64)
+        .await?;
+    assert!(matches!(refreshed, WireObservation::Patch(p) if p.nodes.len() == 2));
+    assert_eq!(cache.len(), 1);
+
+    // Tab invalidation must still find the refreshed frame under tab_id 42 (not 0).
+    assert_eq!(cache.invalidate_tab(42), 1);
+    assert!(cache.is_empty());
+    Ok(())
+}
+
+#[test]
+fn site_isolation_normalizes_origins_rebinds_frames_and_pins_oopif_slots() -> Result<(), HostError>
+{
+    use axp_browser_host::{
+        ChildProcessSecurityPolicy, CoopCoepGroup, OpenerRegistry, ProcessSlotId, SiteInstanceKey,
+        SiteProcessPool,
+    };
+
+    let https_norm =
+        SiteInstanceKey::new("prof-1", "HTTPS://App.Example:443", CoopCoepGroup::Default)?;
+    let https_plain =
+        SiteInstanceKey::new("prof-1", "https://app.example", CoopCoepGroup::Default)?;
+    assert_eq!(https_norm, https_plain);
+    assert_eq!(https_norm.site_origin, "https://app.example");
+
+    let http_norm =
+        SiteInstanceKey::new("prof-1", "HTTP://App.Example:80", CoopCoepGroup::Default)?;
+    assert_eq!(http_norm.site_origin, "http://app.example");
+
+    let custom_port =
+        SiteInstanceKey::new("prof-1", "https://app.example:8443", CoopCoepGroup::Default)?;
+    assert_eq!(custom_port.site_origin, "https://app.example:8443");
+
+    // ChildProcessSecurityPolicy: rebind_frame and bind_process clearing stale frames.
+    let mut policy = ChildProcessSecurityPolicy::new();
+    let s1 = ProcessSlotId(1);
+    let s2 = ProcessSlotId(2);
+    policy.bind_process(s1, https_plain.clone());
+    policy.bind_process(s2, custom_port);
+    policy.bind_frame(s1, 100)?;
+    policy.check_cookie_access(s1, "prof-1", "HTTPS://APP.EXAMPLE:443")?;
+
+    policy.rebind_frame(s1, s2, 100)?;
+    assert_eq!(policy.frame_owner(100), Some(s2));
+    assert!(policy.check_frame_access(s1, 100).is_err());
+    policy.check_frame_access(s2, 100)?;
+
+    // Rebinding s2 to a new principal clears previously owned frames on s2.
+    policy.bind_process(s2, http_norm);
+    assert_eq!(policy.frame_owner(100), None);
+    assert!(policy.check_frame_access(s2, 100).is_err());
+
+    // SiteProcessPool: OOPIF frame refs keep a slot alive after the last tab detaches.
+    let mut tree = FrameTree::default();
+    tree.upsert(
+        10,
+        FrameEntry {
+            tab_id: 1,
+            parent_frame_id: None,
+            renderer_pid: 1001,
+            origin_id: 1,
+            document_epoch: 1,
+            surface_id: None,
+            parent_clip_rect: RectF32 {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0,
+            },
+            transform_2d: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            z_order: 0,
+            visible: true,
+        },
+    );
+    let mut openers = OpenerRegistry::new();
+    let mut pool = SiteProcessPool::new();
+    let nav = pool.navigate_tab(1, 10, https_plain.clone(), &mut tree, &mut openers)?;
+    pool.attach_oopif_frame(200, nav.active_slot)?;
+    assert_eq!(pool.slot_for_oopif_frame(200), Some(nav.active_slot));
+    assert_eq!(pool.oopif_frame_count(nav.active_slot), 1);
+
+    // Releasing the tab must NOT reclaim the slot while OOPIF 200 is still pinned.
+    assert_eq!(pool.release_tab(1), Some(nav.active_slot));
+    assert_eq!(pool.slot_count(), 1);
+    assert_eq!(pool.key_for_slot(nav.active_slot), Some(&https_plain));
+
+    // Once the OOPIF detaches, the unused slot is reclaimed.
+    assert_eq!(pool.detach_oopif_frame(200), Some(nav.active_slot));
+    assert_eq!(pool.slot_count(), 0);
+    assert_eq!(pool.key_for_slot(nav.active_slot), None);
+    Ok(())
+}

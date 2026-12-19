@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::JsArray;
+use boa_engine::object::builtins::JsUint8ClampedArray;
 use boa_engine::property::Attribute;
 use boa_engine::{
     Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
@@ -12,7 +12,7 @@ use boa_engine::{
 };
 use url::Url;
 
-use crate::canvas2d::Canvas2D;
+use crate::canvas2d::{Canvas2D, MAX_TOTAL_CANVAS_BYTES};
 use crate::js::dom_bridge::with_bridge;
 use crate::js::element::{read_handle_from_value, require_live_handle};
 
@@ -86,6 +86,14 @@ pub(crate) fn element_get_context(
             }
             let surface = Canvas2D::new(width, height)
                 .map_err(|e| JsNativeError::range().with_message(e.to_string()))?;
+            let total_bytes: usize = map
+                .values()
+                .fold(0usize, |acc, c| acc.saturating_add(c.byte_len()));
+            if total_bytes.saturating_add(surface.byte_len()) > MAX_TOTAL_CANVAS_BYTES {
+                return Err(JsNativeError::range()
+                    .with_message("maximum total canvas byte budget exceeded")
+                    .into());
+            }
             map.insert(key, surface);
         }
     }
@@ -339,10 +347,7 @@ fn c2d_get_image_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
         c.get_image_data(sx, sy, sw, sh)
             .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
     })?;
-    let data_arr = JsArray::new(ctx);
-    for byte in img.data {
-        data_arr.push(JsValue::from(byte), ctx)?;
-    }
+    let data_arr = JsUint8ClampedArray::from_iter(img.data, ctx)?;
     Ok(ObjectInitializer::new(ctx)
         .property(
             js_string!("width"),
@@ -365,9 +370,7 @@ fn c2d_get_image_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
 
 fn c2d_draw_image(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let img_arg = args.get_or_undefined(0);
-    let (src_opt, has_cors) = extract_image_origin_info(img_arg, ctx)?;
-    if let Some(src) = src_opt
-        && !has_cors
+    if let Some(src) = extract_image_src(img_arg, ctx)?
         && is_cross_origin_src(&src, ctx)?
     {
         with_canvas_mut(this, ctx, |c| {
@@ -378,39 +381,43 @@ fn c2d_draw_image(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
     Ok(JsValue::undefined())
 }
 
-fn extract_image_origin_info(val: &JsValue, ctx: &mut Context) -> JsResult<(Option<String>, bool)> {
+fn extract_image_src(val: &JsValue, ctx: &mut Context) -> JsResult<Option<String>> {
     if let Some(handle) = read_handle_from_value(val) {
         return with_bridge(ctx, |state| {
-            let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
-                return (None, false);
-            };
-            (
-                node.attr("src").map(str::to_owned),
-                node.attr("crossorigin").is_some(),
-            )
+            let node = state.dom.get_checked(handle.slot, handle.generation)?;
+            node.attr("src").map(str::to_owned)
         });
     }
     if let Some(obj) = val.as_object() {
         let src_val = obj.get(js_string!("src"), ctx)?;
         if !src_val.is_undefined() && !src_val.is_null() {
             let src = src_val.to_string(ctx)?.to_std_string_escaped();
-            let cors_val = obj.get(js_string!("crossOrigin"), ctx)?;
-            let has_cors = !cors_val.is_undefined() && !cors_val.is_null();
-            return Ok((Some(src), has_cors));
+            return Ok(Some(src));
         }
     }
-    Ok((None, false))
+    Ok(None)
 }
 
 fn is_cross_origin_src(src: &str, ctx: &Context) -> JsResult<bool> {
-    let Ok(parsed) = Url::parse(src.trim()) else {
+    let trimmed = src.trim();
+    if trimmed.is_empty() {
         return Ok(false);
+    }
+    let base = with_bridge(ctx, |state| state.base_url.clone())?;
+    let base_parsed = base.as_deref().and_then(|b| Url::parse(b).ok());
+    let parsed = match Url::parse(trimmed) {
+        Ok(url) => url,
+        Err(_) => {
+            let Some(resolved) = base_parsed.as_ref().and_then(|b| b.join(trimmed).ok()) else {
+                return Ok(false);
+            };
+            resolved
+        }
     };
     if !matches!(parsed.scheme(), "http" | "https") {
         return Ok(false);
     }
-    let base = with_bridge(ctx, |state| state.base_url.clone())?;
-    let Some(base_parsed) = base.and_then(|b| Url::parse(&b).ok()) else {
+    let Some(base_parsed) = base_parsed else {
         return Ok(true);
     };
     let same = parsed.scheme() == base_parsed.scheme()

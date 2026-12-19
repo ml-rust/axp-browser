@@ -18,6 +18,7 @@ use crate::js::web_apis::matches_selector;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
+const MAX_SHADOW_FRAGMENT_DEPTH: usize = 64;
 
 /// Implementation of `el.attachShadow(init)`.
 pub(crate) fn element_attach_shadow(
@@ -236,8 +237,10 @@ fn shadow_get_inner_html(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_shadow_handle(this, context)?;
-    let text = with_bridge(context, |state| state.dom.text_content(handle.slot))?;
-    Ok(JsString::from(text).into())
+    let html = with_bridge(context, |state| {
+        serialize_children_html(&state.dom, handle.slot, state.limits.max_string_bytes)
+    })?;
+    Ok(JsString::from(html).into())
 }
 
 fn shadow_set_inner_html(
@@ -257,7 +260,11 @@ fn shadow_set_inner_html(
     let fragment = parse_html_chunked(&wrapped);
     let body_children = find_body_children(&fragment);
 
-    let total_nodes = count_fragment_nodes(&fragment, &body_children);
+    let Ok(total_nodes) = inspect_fragment(&fragment, &body_children) else {
+        return Err(JsNativeError::range()
+            .with_message("innerHTML exceeded maximum shadow fragment depth")
+            .into());
+    };
     let budgeted = with_bridge(context, |state| {
         let remaining = state
             .limits
@@ -397,19 +404,26 @@ fn find_body_children(dom: &SlabDom) -> Vec<u32> {
         .map_or_else(Vec::new, |body| body.children.clone())
 }
 
-fn count_fragment_nodes(src: &SlabDom, roots: &[u32]) -> usize {
-    let mut stack: Vec<u32> = roots.iter().rev().copied().collect();
+fn inspect_fragment(src: &SlabDom, roots: &[u32]) -> Result<usize, ()> {
+    let mut stack: Vec<(u32, usize)> = roots.iter().rev().map(|&idx| (idx, 1)).collect();
     let mut count = 0usize;
-    while let Some(idx) = stack.pop() {
+    while let Some((idx, depth)) = stack.pop() {
+        if depth > MAX_SHADOW_FRAGMENT_DEPTH {
+            return Err(());
+        }
         let Some(node) = src.get(idx) else {
             continue;
         };
+        if is_script_element(node) {
+            continue;
+        }
         count = count.saturating_add(1);
+        let next_depth = depth.saturating_add(1);
         for &child in node.children.iter().rev() {
-            stack.push(child);
+            stack.push((child, next_depth));
         }
     }
-    count
+    Ok(count)
 }
 
 fn clone_subtree(
@@ -419,22 +433,173 @@ fn clone_subtree(
     dst_parent: u32,
     budget: &mut usize,
 ) -> Result<usize, ()> {
-    let mut stack = vec![(src_root, dst_parent)];
+    let mut stack = vec![(src_root, dst_parent, 1usize)];
     let mut cloned = 0usize;
-    while let Some((src_idx, parent_idx)) = stack.pop() {
-        if *budget == 0 {
+    while let Some((src_idx, parent_idx, depth)) = stack.pop() {
+        if depth > MAX_SHADOW_FRAGMENT_DEPTH {
             return Err(());
         }
         let Some(src_node) = src.get(src_idx) else {
             continue;
         };
-        let dst_slot = dst.alloc_slot(src_node.kind.clone(), src_node.attrs.clone());
+        if is_script_element(src_node) {
+            continue;
+        }
+        if *budget == 0 {
+            return Err(());
+        }
+        let attrs = sanitize_attrs(&src_node.attrs);
+        let dst_slot = dst.alloc_slot(src_node.kind.clone(), attrs);
         dst.append_child(parent_idx, dst_slot);
         *budget = budget.saturating_sub(1);
         cloned = cloned.saturating_add(1);
+        let next_depth = depth.saturating_add(1);
         for &child in src_node.children.iter().rev() {
-            stack.push((child, dst_slot));
+            stack.push((child, dst_slot, next_depth));
         }
     }
     Ok(cloned)
+}
+
+fn is_script_element(node: &NodeSlot) -> bool {
+    node.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
+}
+
+fn is_inline_event_attr(name: &str) -> bool {
+    name.get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("on"))
+}
+
+fn sanitize_attrs(attrs: &[(String, String)]) -> Vec<(String, String)> {
+    attrs
+        .iter()
+        .filter(|(name, _)| !is_inline_event_attr(name))
+        .cloned()
+        .collect()
+}
+
+enum SerializeStep<'a> {
+    Node(u32, usize),
+    CloseTag(&'a str),
+}
+
+fn serialize_children_html(dom: &SlabDom, parent: u32, max_bytes: usize) -> String {
+    let mut out = String::new();
+    let Some(root) = dom.get(parent) else {
+        return out;
+    };
+    let mut stack: Vec<SerializeStep<'_>> = root
+        .children
+        .iter()
+        .rev()
+        .map(|&child| SerializeStep::Node(child, 1))
+        .collect();
+    let mut visited = 0usize;
+
+    while let Some(step) = stack.pop() {
+        if out.len() >= max_bytes {
+            break;
+        }
+        match step {
+            SerializeStep::CloseTag(tag) => {
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+            }
+            SerializeStep::Node(idx, depth) => {
+                if visited >= MAX_TRAVERSAL_NODES || depth > MAX_SHADOW_FRAGMENT_DEPTH {
+                    continue;
+                }
+                let Some(node) = dom.get(idx) else {
+                    continue;
+                };
+                visited = visited.saturating_add(1);
+                serialize_node(node, depth, &mut out, &mut stack);
+            }
+        }
+    }
+    out
+}
+
+fn serialize_node<'a>(
+    node: &'a NodeSlot,
+    depth: usize,
+    out: &mut String,
+    stack: &mut Vec<SerializeStep<'a>>,
+) {
+    match &node.kind {
+        NodeKind::Text(text) => push_escaped_text(out, text),
+        NodeKind::Comment(comment) => {
+            out.push_str("<!--");
+            out.push_str(comment);
+            out.push_str("-->");
+        }
+        NodeKind::Element { tag } => {
+            write_open_tag(out, tag, &node.attrs);
+            if !is_void_html_element(tag) {
+                stack.push(SerializeStep::CloseTag(tag.as_str()));
+                let next_depth = depth.saturating_add(1);
+                for &child in node.children.iter().rev() {
+                    stack.push(SerializeStep::Node(child, next_depth));
+                }
+            }
+        }
+        NodeKind::Document | NodeKind::ShadowRoot(_) => {}
+    }
+}
+
+fn write_open_tag(out: &mut String, tag: &str, attrs: &[(String, String)]) {
+    out.push('<');
+    out.push_str(tag);
+    for (name, val) in attrs {
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        push_escaped_attr(out, val);
+        out.push('"');
+    }
+    out.push('>');
+}
+
+fn push_escaped_text(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_escaped_attr(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn is_void_html_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
 }

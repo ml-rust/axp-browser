@@ -581,3 +581,45 @@ fn validate_sideband_dir_checks_mode_and_symlink() -> Result<(), PresentError> {
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bind_validated_listener_checks_parent_dir_before_binding() -> Result<(), PresentError> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use axp_browser_present::bind_validated_listener;
+
+    let bare_err = bind_validated_listener(Path::new("bare.sock"))
+        .expect_err("bare filename without parent dir must fail");
+    assert!(matches!(bare_err, PresentError::AuthFailed(_)));
+
+    let base = std::env::temp_dir().join(format!("axp-sideband-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).map_err(|e| PresentError::Io(e.to_string()))?;
+
+    let bad_dir = base.join("world");
+    std::fs::create_dir(&bad_dir).map_err(|e| PresentError::Io(e.to_string()))?;
+    std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o777))
+        .map_err(|e| PresentError::Io(e.to_string()))?;
+    let bad_sock = bad_dir.join("viewer.sock");
+    let bad_err =
+        bind_validated_listener(&bad_sock).expect_err("0o777 parent dir must be rejected");
+    assert!(matches!(bad_err, PresentError::AuthFailed(_)));
+    assert!(
+        !bad_sock.exists(),
+        "socket must not be created on rejection"
+    );
+
+    let good_dir = base.join("private");
+    std::fs::create_dir(&good_dir).map_err(|e| PresentError::Io(e.to_string()))?;
+    std::fs::set_permissions(&good_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| PresentError::Io(e.to_string()))?;
+    let good_sock = good_dir.join("viewer.sock");
+    let listener = bind_validated_listener(&good_sock)?;
+    assert!(good_sock.exists());
+    drop(listener);
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}

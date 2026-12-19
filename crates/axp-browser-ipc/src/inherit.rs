@@ -6,6 +6,8 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt as _;
+use std::process::Command;
 
 /// Canonical inherited IPC descriptor number (`FD 3`) expected by sandboxed renderer children.
 pub const RENDERER_IPC_FD: i32 = 3;
@@ -14,13 +16,14 @@ pub const RENDERER_IPC_FD: i32 = 3;
 /// `FD_CLOEXEC` cleared so a spawned renderer child inherits it across `exec`.
 ///
 /// Performs zero heap allocations and invokes only POSIX async-signal-safe syscalls
-/// (`fcntl` and `dup2`), making it safe to call inside `CommandExt::pre_exec`.
+/// (`fcntl`, `dup2`, and `close`), making it safe to call inside `CommandExt::pre_exec`.
 ///
+/// - Rejects descriptors `< RENDERER_IPC_FD` (`< 3`) with `EBADF`.
 /// - When `raw_fd == RENDERER_IPC_FD`, clears `FD_CLOEXEC` in place via `fcntl`.
 /// - Otherwise duplicates `raw_fd` onto [`RENDERER_IPC_FD`] via `dup2` (which atomically
-///   clears `FD_CLOEXEC` on descriptor `3`), retrying on `EINTR`.
+///   clears `FD_CLOEXEC` on descriptor `3`), retrying on `EINTR`, and closes `raw_fd`.
 pub fn prepare_inherited_fd3(raw_fd: i32) -> io::Result<()> {
-    if raw_fd < 0 {
+    if raw_fd < RENDERER_IPC_FD {
         return Err(io::Error::from_raw_os_error(libc::EBADF));
     }
 
@@ -48,6 +51,9 @@ pub fn prepare_inherited_fd3(raw_fd: i32) -> io::Result<()> {
         // `FD_CLOEXEC` cleared, touches no Rust memory, and is async-signal-safe per POSIX.
         let rc = unsafe { libc::dup2(raw_fd, RENDERER_IPC_FD) };
         if rc >= 0 {
+            // SAFETY: `raw_fd > RENDERER_IPC_FD` was just duplicated onto FD 3; closing it
+            // prevents leaking a duplicate descriptor into the child process.
+            let _ = unsafe { libc::close(raw_fd) };
             return Ok(());
         }
         let err = io::Error::last_os_error();
@@ -55,6 +61,22 @@ pub fn prepare_inherited_fd3(raw_fd: i32) -> io::Result<()> {
             continue;
         }
         return Err(err);
+    }
+}
+
+/// Configure `cmd` to pass `--ipc-fd 3` and move `child_fd` onto [`RENDERER_IPC_FD`] (`FD 3`)
+/// in `CommandExt::pre_exec` while closing the original descriptor number.
+///
+/// The caller must keep `child_fd` alive until `cmd.spawn()` completes so the descriptor
+/// remains open across `fork`.
+pub fn configure_child_ipc_fd(cmd: &mut Command, child_fd: &OwnedFd) {
+    let raw_fd = child_fd.as_raw_fd();
+    cmd.arg("--ipc-fd").arg(RENDERER_IPC_FD.to_string());
+    // SAFETY: `prepare_inherited_fd3` performs zero heap allocations and invokes only
+    // async-signal-safe POSIX syscalls (`fcntl`, `dup2`, `close`). The caller keeps
+    // `child_fd` open until `spawn` finishes.
+    unsafe {
+        cmd.pre_exec(move || prepare_inherited_fd3(raw_fd));
     }
 }
 
@@ -171,9 +193,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prepare_inherited_fd3_rejects_negative_fd() {
+    fn prepare_inherited_fd3_rejects_negative_and_standard_fds() {
         assert_eq!(RENDERER_IPC_FD, 3);
-        let err = prepare_inherited_fd3(-1).expect_err("negative fd must fail");
-        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        for bad_fd in [-1, 0, 1, 2] {
+            let err = prepare_inherited_fd3(bad_fd).expect_err("fd < 3 must fail");
+            assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        }
     }
 }

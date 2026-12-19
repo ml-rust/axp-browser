@@ -20,6 +20,8 @@ use crate::profile::SandboxProfile;
 const ALLOWED_SYSCALLS: &[i64] = &[
     libc::SYS_read,
     libc::SYS_write,
+    libc::SYS_readv,
+    libc::SYS_writev,
     libc::SYS_recvmsg,
     libc::SYS_sendmsg,
     libc::SYS_mmap,
@@ -30,14 +32,18 @@ const ALLOWED_SYSCALLS: &[i64] = &[
     libc::SYS_futex,
     libc::SYS_clock_gettime,
     libc::SYS_gettimeofday,
+    libc::SYS_epoll_create1,
     #[cfg(target_arch = "x86_64")]
     libc::SYS_epoll_wait,
     libc::SYS_epoll_pwait,
     libc::SYS_epoll_ctl,
+    libc::SYS_eventfd2,
+    libc::SYS_pipe2,
     #[cfg(target_arch = "x86_64")]
     libc::SYS_poll,
     libc::SYS_ppoll,
     libc::SYS_close,
+    libc::SYS_fcntl,
     libc::SYS_fstat,
     libc::SYS_lseek,
     libc::SYS_rt_sigaction,

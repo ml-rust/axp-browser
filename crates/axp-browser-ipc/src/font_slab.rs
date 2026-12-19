@@ -310,6 +310,7 @@ fn parse_slab_index(data: &[u8]) -> io::Result<Vec<SharedFontEntry>> {
 
     let header_end = pos as u64;
     let total_len = data.len() as u64;
+    let mut spans = Vec::with_capacity(entries.len());
     for entry in &entries {
         if entry.family.is_empty() || entry.len == 0 {
             return Err(invalid_data("font slab entry has empty family or length"));
@@ -323,6 +324,16 @@ fn parse_slab_index(data: &[u8]) -> io::Result<Vec<SharedFontEntry>> {
             .ok_or_else(|| invalid_data("font slab entry offset overflow"))?;
         if end > total_len {
             return Err(invalid_data("font slab entry extends past end of slab"));
+        }
+        spans.push((entry.offset, end));
+    }
+
+    spans.sort_unstable();
+    for pair in spans.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(invalid_data(
+                "font slab entries have overlapping byte ranges",
+            ));
         }
     }
 
@@ -437,4 +448,45 @@ fn invalid_input(msg: &'static str) -> io::Error {
 
 fn invalid_data(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_raw_slab(entries: &[(&str, u64, u64)], payload_len: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&SLAB_MAGIC);
+        buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for &(family, offset, len) in entries {
+            buf.extend_from_slice(&(family.len() as u16).to_le_bytes());
+            buf.extend_from_slice(family.as_bytes());
+            buf.extend_from_slice(&400u16.to_le_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&offset.to_le_bytes());
+            buf.extend_from_slice(&len.to_le_bytes());
+        }
+        buf.resize(buf.len() + payload_len, 0xAB);
+        buf
+    }
+
+    #[test]
+    fn parse_slab_index_rejects_overlapping_font_ranges() {
+        let header_size = SLAB_HEADER_BYTES + 2 * (ENTRY_FIXED_BYTES + 1);
+        let base = header_size as u64;
+
+        // Adjacent non-overlapping entries succeed.
+        let valid = build_raw_slab(&[("A", base, 10), ("B", base + 10, 10)], 20);
+        assert_eq!(parse_slab_index(&valid).expect("adjacent valid").len(), 2);
+
+        // Partial overlap is rejected.
+        let overlap = build_raw_slab(&[("A", base, 12), ("B", base + 10, 10)], 20);
+        let err = parse_slab_index(&overlap).expect_err("overlap must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Out-of-order overlap is rejected.
+        let unordered = build_raw_slab(&[("A", base + 8, 10), ("B", base, 10)], 20);
+        let err = parse_slab_index(&unordered).expect_err("unordered overlap must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

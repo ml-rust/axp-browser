@@ -16,6 +16,8 @@ pub struct CorsRequest {
     pub credentials_include: bool,
     /// Custom or safelisted request header names sent by the caller.
     pub request_headers: Vec<String>,
+    /// Whether this evaluation checks a CORS preflight response rather than an actual response.
+    pub is_preflight: bool,
 }
 
 /// Parsed CORS-relevant response headers.
@@ -71,11 +73,13 @@ pub fn evaluate_cors(req: &CorsRequest, resp: &CorsResponseHeaders) -> CorsDecis
     if !origin_allowed(req, resp) {
         return CorsDecision::deny();
     }
-    if !method_allowed(req, resp) {
-        return CorsDecision::deny();
-    }
-    if !headers_allowed(req, resp) {
-        return CorsDecision::deny();
+    if req.is_preflight {
+        if !method_allowed(req, resp) {
+            return CorsDecision::deny();
+        }
+        if !headers_allowed(req, resp) {
+            return CorsDecision::deny();
+        }
     }
     CorsDecision::allow()
 }
@@ -116,18 +120,30 @@ fn headers_allowed(req: &CorsRequest, resp: &CorsResponseHeaders) -> bool {
     if req.credentials_include && has_wildcard {
         return false;
     }
-    if req.request_headers.is_empty() {
+    let non_safelisted: Vec<&str> = req
+        .request_headers
+        .iter()
+        .map(|h| h.trim())
+        .filter(|h| !is_cors_safelisted_header(h))
+        .collect();
+    if non_safelisted.is_empty() {
         return true;
     }
     if !req.credentials_include && has_wildcard {
         return true;
     }
-    req.request_headers.iter().all(|req_hdr| {
-        let target = req_hdr.trim();
+    non_safelisted.into_iter().all(|target| {
         resp.allow_headers
             .iter()
             .any(|allowed| allowed.trim().eq_ignore_ascii_case(target))
     })
+}
+
+fn is_cors_safelisted_header(header: &str) -> bool {
+    header.eq_ignore_ascii_case("accept")
+        || header.eq_ignore_ascii_case("accept-language")
+        || header.eq_ignore_ascii_case("content-language")
+        || header.eq_ignore_ascii_case("content-type")
 }
 
 fn is_simple_method(method: &str) -> bool {

@@ -91,7 +91,7 @@ impl ObservationCache {
                     return Ok(WireObservation::Patch(cached.patch.clone()));
                 }
                 let obs = engine.observe(frame_id, None, max_nodes).await?;
-                self.record_if_patch(frame_id, &obs);
+                self.record_if_patch(frame_id, None, &obs);
                 Ok(obs)
             }
             ObserveConsistency::Consistent | ObserveConsistency::Settled => {
@@ -111,19 +111,27 @@ impl ObservationCache {
                     return Ok(WireObservation::Patch(cached.patch.clone()));
                 }
 
+                let preserved_tab_id = self.frame_tabs.get(&frame_id).copied();
                 self.invalidate_frame(frame_id);
                 let obs = tokio::time::timeout(timeout, engine.observe(frame_id, None, max_nodes))
                     .await
                     .map_err(|_| HostError::RendererUnresponsive { last_known_rev })??;
-                self.record_if_patch(frame_id, &obs);
+                self.record_if_patch(frame_id, preserved_tab_id, &obs);
                 Ok(obs)
             }
         }
     }
 
-    fn record_if_patch(&mut self, frame_id: u64, obs: &WireObservation) {
+    fn record_if_patch(
+        &mut self,
+        frame_id: u64,
+        tab_id_override: Option<u64>,
+        obs: &WireObservation,
+    ) {
         if let WireObservation::Patch(patch) = obs {
-            let tab_id = self.frame_tabs.get(&frame_id).copied().unwrap_or(0);
+            let tab_id = tab_id_override
+                .or_else(|| self.frame_tabs.get(&frame_id).copied())
+                .unwrap_or(0);
             self.insert(tab_id, patch.clone());
         }
     }

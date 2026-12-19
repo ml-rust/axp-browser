@@ -13,12 +13,75 @@ pub const MAX_COOKIE_BYTES: usize = 4_096;
 pub const MAX_COOKIES_PER_ORIGIN: usize = 180;
 
 const PUBLIC_SUFFIXES: &[&str] = &[
-    "com", "org", "net", "io", "gov", "edu", "mil", "int", "dev", "app", "ai", "co", "uk", "au",
-    "jp", "nz", "br", "cn", "de", "fr", "nl", "my", "sg", "co.uk", "org.uk", "ac.uk", "gov.uk",
-    "net.uk", "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.jp", "or.jp", "ne.jp", "ac.jp",
-    "go.jp", "co.nz", "net.nz", "org.nz", "com.br", "net.br", "org.br", "com.cn", "net.cn",
-    "org.cn", "com.my", "net.my", "org.my", "gov.my", "edu.my", "com.sg", "net.sg", "org.sg",
-    "gov.sg", "edu.sg",
+    "com",
+    "org",
+    "net",
+    "io",
+    "gov",
+    "edu",
+    "mil",
+    "int",
+    "dev",
+    "app",
+    "ai",
+    "co",
+    "uk",
+    "au",
+    "jp",
+    "nz",
+    "br",
+    "cn",
+    "de",
+    "fr",
+    "nl",
+    "my",
+    "sg",
+    "xyz",
+    "info",
+    "me",
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "gov.uk",
+    "net.uk",
+    "com.au",
+    "net.au",
+    "org.au",
+    "edu.au",
+    "gov.au",
+    "co.jp",
+    "or.jp",
+    "ne.jp",
+    "ac.jp",
+    "go.jp",
+    "co.nz",
+    "net.nz",
+    "org.nz",
+    "com.br",
+    "net.br",
+    "org.br",
+    "com.cn",
+    "net.cn",
+    "org.cn",
+    "com.my",
+    "net.my",
+    "org.my",
+    "gov.my",
+    "edu.my",
+    "com.sg",
+    "net.sg",
+    "org.sg",
+    "gov.sg",
+    "edu.sg",
+    "co.in",
+    "co.za",
+    "co.kr",
+    "com.hk",
+    "com.tw",
+    "github.io",
+    "pages.dev",
+    "vercel.app",
+    "amazonaws.com",
 ];
 
 /// Single cookie entry stored inside [`CookieJar`].
@@ -64,10 +127,24 @@ impl PartitionKey {
     fn new(profile_id: &str, top_site: &str, origin: &str) -> Self {
         Self {
             profile_id: profile_id.to_owned(),
-            top_site: top_site.to_ascii_lowercase(),
-            origin: origin.to_ascii_lowercase(),
+            top_site: normalize_partition_component(top_site),
+            origin: normalize_partition_component(origin),
         }
     }
+}
+
+fn normalize_partition_component(raw: &str) -> String {
+    if let Ok(url) = Url::parse(raw)
+        && let Some(host) = url.host_str()
+    {
+        let scheme = url.scheme().to_ascii_lowercase();
+        let host_lower = host.to_ascii_lowercase();
+        return match url.port() {
+            Some(port) => format!("{scheme}://{host_lower}:{port}"),
+            None => format!("{scheme}://{host_lower}"),
+        };
+    }
+    raw.to_ascii_lowercase()
 }
 
 /// Cookie jar partitioned by `(profile_id, top_site, origin)`.
@@ -101,7 +178,12 @@ impl CookieJar {
 
         let key = PartitionKey::new(profile_id, top_site, origin);
         let bucket = self.buckets.entry(key).or_default();
-        if let Some(existing) = bucket.iter_mut().find(|item| item.name == cookie.name) {
+        let new_domain = normalized_opt_domain(cookie.domain.as_deref());
+        if let Some(existing) = bucket.iter_mut().find(|item| {
+            item.name == cookie.name
+                && normalized_opt_domain(item.domain.as_deref()) == new_domain
+                && item.path == cookie.path
+        }) {
             *existing = cookie;
             return Ok(());
         }
@@ -124,10 +206,22 @@ impl CookieJar {
             .unwrap_or_default()
     }
 
-    /// Format a `Cookie` request header value for `(profile_id, top_site, origin)`.
+    /// Format a `Cookie` request header value for `(profile_id, top_site, origin)`,
+    /// filtering by `Path` prefix and `Secure` attribute.
     #[must_use]
-    pub fn cookie_header(&self, profile_id: &str, top_site: &str, origin: &str) -> Option<String> {
-        let cookies = self.cookies_for(profile_id, top_site, origin);
+    pub fn cookie_header(
+        &self,
+        profile_id: &str,
+        top_site: &str,
+        origin: &str,
+        path: &str,
+        is_https: bool,
+    ) -> Option<String> {
+        let cookies: Vec<&Cookie> = self
+            .cookies_for(profile_id, top_site, origin)
+            .into_iter()
+            .filter(|c| (!c.secure || is_https) && path_matches(&c.path, path))
+            .collect();
         if cookies.is_empty() {
             return None;
         }
@@ -185,6 +279,23 @@ fn normalize_domain(domain: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn normalized_opt_domain(domain: Option<&str>) -> Option<String> {
+    domain.map(normalize_domain)
+}
+
+fn path_matches(cookie_path: &str, request_path: &str) -> bool {
+    if cookie_path.is_empty() {
+        return false;
+    }
+    if request_path == cookie_path {
+        return true;
+    }
+    if !request_path.starts_with(cookie_path) {
+        return false;
+    }
+    cookie_path.ends_with('/') || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+}
+
 fn validate_cookie_fields(cookie: &Cookie) -> Result<(), NetError> {
     if cookie.name.is_empty() {
         return Err(NetError::InvalidCookie {
@@ -192,7 +303,21 @@ fn validate_cookie_fields(cookie: &Cookie) -> Result<(), NetError> {
         });
     }
     validate_no_control("name", &cookie.name)?;
+    if cookie
+        .name
+        .bytes()
+        .any(|b| b == b';' || b == b'=' || b.is_ascii_whitespace())
+    {
+        return Err(NetError::InvalidCookie {
+            reason: "cookie name must not contain ';', '=', or ASCII whitespace".to_owned(),
+        });
+    }
     validate_no_control("value", &cookie.value)?;
+    if cookie.value.bytes().any(|b| b == b';') {
+        return Err(NetError::InvalidCookie {
+            reason: "cookie value must not contain ';'".to_owned(),
+        });
+    }
     validate_no_control("path", &cookie.path)?;
     if let Some(domain) = cookie.domain.as_deref() {
         validate_no_control("domain", domain)?;

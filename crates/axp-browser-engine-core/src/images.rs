@@ -5,6 +5,8 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use image::{ImageReader, Limits};
+use vello_cpu::peniko::ImageAlphaType;
+use vello_cpu::{PixelMetadata, Pixmap};
 
 use crate::error::CoreEngineError;
 
@@ -25,8 +27,8 @@ pub struct ImageDimensions {
     pub height: u32,
 }
 
-/// Decoded RGBA8 pixel buffer with verified dimensions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Decoded RGBA8 pixel buffer with verified dimensions and cached `vello_cpu` pixmap.
+#[derive(Clone)]
 pub struct DecodedImage {
     /// Width in pixels.
     pub width: u32,
@@ -34,7 +36,35 @@ pub struct DecodedImage {
     pub height: u32,
     /// Packed RGBA8 pixel bytes (`width * height * 4`).
     pub rgba: Vec<u8>,
+    /// Pre-built `vello_cpu` pixmap reused across frames without per-frame RGBA copies.
+    pixmap: Option<Arc<Pixmap>>,
 }
+
+impl DecodedImage {
+    /// Return a shared handle to the cached `vello_cpu` pixmap built at decode time.
+    pub(crate) fn cached_pixmap(&self) -> Option<Arc<Pixmap>> {
+        self.pixmap.as_ref().map(Arc::clone)
+    }
+}
+
+impl std::fmt::Debug for DecodedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodedImage")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("rgba_len", &self.rgba.len())
+            .field("has_pixmap", &self.pixmap.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for DecodedImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.rgba == other.rgba
+    }
+}
+
+impl Eq for DecodedImage {}
 
 /// Probe image dimensions from header bytes only, rejecting zero or oversized dimensions.
 pub fn probe_image_dimensions(bytes: &[u8]) -> Result<ImageDimensions, CoreEngineError> {
@@ -72,11 +102,32 @@ pub fn decode_image_rgba(bytes: &[u8]) -> Result<DecodedImage, CoreEngineError> 
         )));
     }
 
+    let pixmap = build_cached_pixmap(width, height, &rgba);
     Ok(DecodedImage {
         width,
         height,
         rgba,
+        pixmap,
     })
+}
+
+fn build_cached_pixmap(width: u32, height: u32, rgba: &[u8]) -> Option<Arc<Pixmap>> {
+    let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(width), u16::try_from(height)) else {
+        return None;
+    };
+    let expected_len = usize::from(w_u16)
+        .checked_mul(usize::from(h_u16))
+        .and_then(|n| n.checked_mul(4))?;
+    if rgba.len() != expected_len {
+        return None;
+    }
+    let pixmap = Pixmap::from_parts(
+        rgba.to_vec(),
+        w_u16,
+        h_u16,
+        PixelMetadata::new(ImageAlphaType::Alpha, true),
+    );
+    Some(Arc::new(pixmap))
 }
 
 fn bounded_image_reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>, CoreEngineError> {

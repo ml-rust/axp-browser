@@ -266,6 +266,16 @@ fn inheritable_socketpair_and_adopt_inherited_stream_validation() -> std::io::Re
     let mut buf = [0u8; 4];
     child.read_exact(&mut buf)?;
     assert_eq!(&buf, b"ping");
+
+    // configure_child_ipc_fd always appends `--ipc-fd 3`.
+    let (_parent2, child_fd2) = inheritable_socketpair()?;
+    let mut cmd = std::process::Command::new("axp-browser");
+    axp_browser_ipc::configure_child_ipc_fd(&mut cmd, &child_fd2);
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(args, vec!["--ipc-fd", "3"]);
     Ok(())
 }
 

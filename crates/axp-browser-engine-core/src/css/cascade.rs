@@ -76,19 +76,34 @@ fn walk_cascade(
         NodeKind::Comment(_) => {
             return;
         }
-        NodeKind::Text(_) => ComputedStyle {
-            display: Display::Inline,
-            visibility: parent_style.visibility,
-            pointer_events_none: parent_style.pointer_events_none,
-            webkit_text_security: parent_style.webkit_text_security,
-            color: parent_style.color,
-            font_size: parent_style.font_size,
-            ..ComputedStyle::default()
-        },
+        NodeKind::Text(_) => {
+            out.insert(
+                slot_idx,
+                ComputedStyle {
+                    display: Display::Inline,
+                    visibility: parent_style.visibility,
+                    pointer_events_none: parent_style.pointer_events_none,
+                    webkit_text_security: parent_style.webkit_text_security,
+                    color: parent_style.color,
+                    font_size: parent_style.font_size,
+                    ..ComputedStyle::default()
+                },
+            );
+            return;
+        }
         NodeKind::Element { tag } => {
             resolve_element_style(dom, slot, tag, parent_style, rules, ancestors)
         }
     };
+
+    let open_shadow = slot.shadow_root.filter(|&sr_slot| {
+        dom.get(sr_slot)
+            .is_some_and(|sr| matches!(sr.kind, NodeKind::ShadowRoot(ShadowMode::Open)))
+    });
+    if slot.children.is_empty() && open_shadow.is_none() {
+        out.insert(slot_idx, style);
+        return;
+    }
 
     let child_parent = style.clone();
     out.insert(slot_idx, style);
@@ -107,10 +122,7 @@ fn walk_cascade(
             );
         }
         ancestors.pop();
-        if let Some(sr_slot) = slot.shadow_root
-            && let Some(sr) = dom.get(sr_slot)
-            && matches!(sr.kind, NodeKind::ShadowRoot(ShadowMode::Open))
-        {
+        if let Some(sr_slot) = open_shadow {
             walk_cascade(
                 dom,
                 sr_slot,

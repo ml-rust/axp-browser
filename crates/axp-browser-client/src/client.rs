@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axp_browser_proto::{
-    ALL_BROWSER_CAPABILITIES, BROWSER_ACT, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND,
-    BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, ControlAction, axp_protocol_version,
+    ALL_BROWSER_CAPABILITIES, BROWSER_ACT, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL,
+    BROWSER_FIND, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TRANSFER, BROWSER_WAIT,
+    ControlAction, axp_protocol_version,
 };
 use serde_json::{Map, Value, json};
 
@@ -84,6 +85,14 @@ impl AxpBrowserClient {
         &self.socket_path
     }
 
+    /// Configure the job status polling interval and maximum poll attempts.
+    #[must_use]
+    pub const fn with_poll_config(mut self, interval: Duration, max_polls: u32) -> Self {
+        self.poll_interval = interval;
+        self.max_polls = max_polls;
+        self
+    }
+
     /// Open a new tab navigated to `url` (`browser.open`).
     pub async fn open(&self, url: &str) -> Result<OpenResult, ClientError> {
         let value = self
@@ -146,6 +155,75 @@ impl AxpBrowserClient {
     pub async fn act(&self, params: &ActParams) -> Result<Value, ClientError> {
         let payload = serde_json::to_value(params)?;
         self.call_capability(BROWSER_ACT, payload).await
+    }
+
+    /// Wait until `tab_id` reaches `min_mutation_seq` or matches `query` (`browser.wait`).
+    pub async fn wait(
+        &self,
+        tab_id: u64,
+        min_mutation_seq: Option<u64>,
+        query: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, ClientError> {
+        let mut params = Map::new();
+        params.insert("tab_id".to_owned(), json!(tab_id));
+        if let Some(seq) = min_mutation_seq {
+            params.insert("min_mutation_seq".to_owned(), json!(seq));
+        }
+        if let Some(q) = query {
+            params.insert("query".to_owned(), json!(q));
+        }
+        if let Some(ms) = timeout_ms {
+            params.insert("timeout_ms".to_owned(), json!(ms));
+        }
+        self.call_capability(BROWSER_WAIT, Value::Object(params))
+            .await
+    }
+
+    /// Capture a bounded RGBA8 visual snapshot digest for `tab_id` (`browser.capture`).
+    pub async fn capture(
+        &self,
+        tab_id: u64,
+        expected_viewport_rev: Option<u64>,
+        scale: Option<f64>,
+    ) -> Result<Value, ClientError> {
+        let mut params = Map::new();
+        params.insert("tab_id".to_owned(), json!(tab_id));
+        if let Some(rev) = expected_viewport_rev {
+            params.insert("expected_viewport_rev".to_owned(), json!(rev));
+        }
+        if let Some(s) = scale {
+            params.insert("scale".to_owned(), json!(s));
+        }
+        self.call_capability(BROWSER_CAPTURE, Value::Object(params))
+            .await
+    }
+
+    /// Invoke a brokered file transfer action (`browser.transfer`).
+    pub async fn transfer(
+        &self,
+        action: &str,
+        transfer_id: Option<&str>,
+        filename: Option<&str>,
+        data: Option<&str>,
+        rel_path: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        let mut params = Map::new();
+        params.insert("action".to_owned(), json!(action));
+        if let Some(id) = transfer_id {
+            params.insert("transfer_id".to_owned(), json!(id));
+        }
+        if let Some(name) = filename {
+            params.insert("filename".to_owned(), json!(name));
+        }
+        if let Some(payload) = data {
+            params.insert("data".to_owned(), json!(payload));
+        }
+        if let Some(path) = rel_path {
+            params.insert("rel_path".to_owned(), json!(path));
+        }
+        self.call_capability(BROWSER_TRANSFER, Value::Object(params))
+            .await
     }
 
     /// Transition visual watch or human/agent control state (`browser.control`).

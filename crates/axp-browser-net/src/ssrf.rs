@@ -78,38 +78,27 @@ fn check_ipv4_allowed(ip: Ipv4Addr, policy: IpFilterPolicy) -> Result<(), NetErr
 }
 
 fn denied_ipv4_reason(ip: Ipv4Addr, policy: IpFilterPolicy) -> Option<&'static str> {
-    let [a, b, ..] = ip.octets();
-    if a == 0 {
-        return Some("unspecified network (0.0.0.0/8)");
-    }
-    if a == 10 {
-        return Some("private network (10.0.0.0/8)");
-    }
-    if a == 100 && (b & 0xc0) == 64 {
-        return Some("shared address space (100.64.0.0/10)");
-    }
-    if a == 127 {
-        return match policy {
+    let [a, b, c, _] = ip.octets();
+    match (a, b, c) {
+        (0, _, _) => Some("unspecified network (0.0.0.0/8)"),
+        (10, _, _) => Some("private network (10.0.0.0/8)"),
+        (100, 64..=127, _) => Some("shared address space (100.64.0.0/10)"),
+        (127, _, _) => match policy {
             IpFilterPolicy::PublicOnly => Some("loopback (127.0.0.0/8)"),
             IpFilterPolicy::AllowLoopback => None,
-        };
+        },
+        (169, 254, _) => Some("link-local (169.254.0.0/16)"),
+        (172, 16..=31, _) => Some("private network (172.16.0.0/12)"),
+        (192, 0, 0) => Some("IETF protocol assignments (192.0.0.0/24)"),
+        (192, 0, 2) => Some("documentation TEST-NET-1 (192.0.2.0/24)"),
+        (192, 168, _) => Some("private network (192.168.0.0/16)"),
+        (198, 18..=19, _) => Some("benchmarking (198.18.0.0/15)"),
+        (198, 51, 100) => Some("documentation TEST-NET-2 (198.51.100.0/24)"),
+        (203, 0, 113) => Some("documentation TEST-NET-3 (203.0.113.0/24)"),
+        (224..=239, _, _) => Some("multicast (224.0.0.0/4)"),
+        (240..=255, _, _) => Some("reserved (240.0.0.0/4)"),
+        _ => None,
     }
-    if a == 169 && b == 254 {
-        return Some("link-local (169.254.0.0/16)");
-    }
-    if a == 172 && (b & 0xf0) == 16 {
-        return Some("private network (172.16.0.0/12)");
-    }
-    if a == 192 && b == 168 {
-        return Some("private network (192.168.0.0/16)");
-    }
-    if (a & 0xf0) == 224 {
-        return Some("multicast (224.0.0.0/4)");
-    }
-    if (a & 0xf0) == 240 {
-        return Some("reserved (240.0.0.0/4)");
-    }
-    None
 }
 
 fn check_ipv6_allowed(ip: Ipv6Addr, policy: IpFilterPolicy) -> Result<(), NetError> {
@@ -132,24 +121,20 @@ fn denied_ipv6_reason(ip: Ipv6Addr, policy: IpFilterPolicy) -> Option<&'static s
             IpFilterPolicy::AllowLoopback => None,
         };
     }
-    let s = ip.segments();
-    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
-        return Some("IPv4-mapped IPv6 (::ffff:0:0/96)");
+    denied_ipv6_prefix(ip.segments())
+}
+
+fn denied_ipv6_prefix(s: [u16; 8]) -> Option<&'static str> {
+    match s {
+        [0, 0, 0, 0, 0, 0xffff, _, _] => Some("IPv4-mapped IPv6 (::ffff:0:0/96)"),
+        [0x0064, 0xff9b, 0, 0, 0, 0, _, _] => Some("NAT64 well-known prefix (64:ff9b::/96)"),
+        [0x0100, 0, 0, 0, _, _, _, _] => Some("discard-only prefix (100::/64)"),
+        [0x2001, 0x0000, _, _, _, _, _, _] => Some("Teredo tunneling prefix (2001::/32)"),
+        [0x2001, 0x0db8, _, _, _, _, _, _] => Some("documentation prefix (2001:db8::/32)"),
+        [0x2002, _, _, _, _, _, _, _] => Some("6to4 prefix (2002::/16)"),
+        [0xfc00..=0xfdff, _, _, _, _, _, _, _] => Some("unique local address (fc00::/7)"),
+        [0xfe80..=0xfebf, _, _, _, _, _, _, _] => Some("link-local (fe80::/10)"),
+        [0xff00..=0xffff, _, _, _, _, _, _, _] => Some("multicast (ff00::/8)"),
+        _ => None,
     }
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
-        return Some("NAT64 well-known prefix (64:ff9b::/96)");
-    }
-    if s[0] == 0x2002 {
-        return Some("6to4 prefix (2002::/16)");
-    }
-    if (s[0] & 0xfe00) == 0xfc00 {
-        return Some("unique local address (fc00::/7)");
-    }
-    if (s[0] & 0xffc0) == 0xfe80 {
-        return Some("link-local (fe80::/10)");
-    }
-    if (s[0] & 0xff00) == 0xff00 {
-        return Some("multicast (ff00::/8)");
-    }
-    None
 }

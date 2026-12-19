@@ -12,10 +12,13 @@ mod project;
 mod raster;
 mod subresource;
 
-pub use canvas2d::{Canvas2D, CanvasImageData, MAX_CANVAS_BYTES, MAX_CANVAS_DIM};
+pub use canvas2d::{
+    Canvas2D, CanvasImageData, MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES,
+};
 pub use css::{
     AlignItems, BoxEdges, Color, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack,
-    JustifyContent, Length, MAX_GRID_TRACKS, Position, StyleMap, Visibility, compute_styles,
+    GridTracks, JustifyContent, Length, MAX_GRID_TRACKS, Position, StyleMap, Visibility,
+    compute_styles,
 };
 pub use dom::{
     HTML_CHUNK_BYTES, NO_NODE, NodeKind, NodeSlot, ShadowMode, ShadowRootMeta, SlabDom,

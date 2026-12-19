@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::HostError;
-use crate::process_pool::{ProcessSlotId, SiteInstanceKey};
+use crate::process_pool::{ProcessSlotId, SiteInstanceKey, normalize_site_origin};
 
 /// Renderer-submitted `postMessage` request awaiting host validation and origin stamping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +57,17 @@ impl ChildProcessSecurityPolicy {
     }
 
     /// Bind `slot_id` to its authoritative [`SiteInstanceKey`].
+    ///
+    /// Clears any previously associated frame ownership entries for `slot_id` so stale frames
+    /// cannot inherit the new security principal.
     pub fn bind_process(&mut self, slot_id: ProcessSlotId, key: SiteInstanceKey) {
+        if let Some(old_frames) = self.slot_frames.remove(&slot_id) {
+            for frame_id in old_frames {
+                self.frame_owners.remove(&frame_id);
+            }
+        }
         self.slot_bindings.insert(slot_id, key);
-        self.slot_frames.entry(slot_id).or_default();
+        self.slot_frames.insert(slot_id, BTreeSet::new());
     }
 
     /// Remove `slot_id` and all frame ownership entries associated with it.
@@ -98,6 +106,47 @@ impl ChildProcessSecurityPolicy {
         self.frame_owners.insert(frame_id, slot_id);
         self.slot_frames
             .entry(slot_id)
+            .or_default()
+            .insert(frame_id);
+        Ok(())
+    }
+
+    /// Transfer ownership of `frame_id` from `old_slot` to `new_slot`.
+    ///
+    /// Rejects unbound target slots and frames not currently owned by `old_slot`.
+    pub fn rebind_frame(
+        &mut self,
+        old_slot: ProcessSlotId,
+        new_slot: ProcessSlotId,
+        frame_id: u64,
+    ) -> Result<(), HostError> {
+        if !self.slot_bindings.contains_key(&new_slot) {
+            return Err(HostError::SiteIsolationViolation(format!(
+                "cannot rebind frame {frame_id} to unbound process {new_slot}"
+            )));
+        }
+        match self.frame_owners.get(&frame_id).copied() {
+            Some(owner) if owner == old_slot => {}
+            Some(owner) => {
+                return Err(HostError::SiteIsolationViolation(format!(
+                    "cannot rebind frame {frame_id} from {old_slot}: owned by {owner}"
+                )));
+            }
+            None => {
+                return Err(HostError::SiteIsolationViolation(format!(
+                    "cannot rebind unbound frame {frame_id} from {old_slot}"
+                )));
+            }
+        }
+        if old_slot == new_slot {
+            return Ok(());
+        }
+        if let Some(frames) = self.slot_frames.get_mut(&old_slot) {
+            frames.remove(&frame_id);
+        }
+        self.frame_owners.insert(frame_id, new_slot);
+        self.slot_frames
+            .entry(new_slot)
             .or_default()
             .insert(frame_id);
         Ok(())
@@ -185,7 +234,9 @@ impl ChildProcessSecurityPolicy {
             )));
         }
 
-        if request.target_origin != "*" && request.target_origin != target_key.site_origin {
+        if request.target_origin != "*"
+            && normalize_site_origin(request.target_origin) != target_key.site_origin
+        {
             return Err(HostError::SiteIsolationViolation(format!(
                 "postMessage targetOrigin `{}` does not match target frame {} origin `{}`",
                 request.target_origin, request.target_frame_id, target_key.site_origin
@@ -221,7 +272,8 @@ impl ChildProcessSecurityPolicy {
         target_origin: &str,
     ) -> Result<(), HostError> {
         let key = self.require_slot_key(slot_id)?;
-        if key.profile_id != target_profile_id || key.site_origin != target_origin {
+        let normalized_origin = normalize_site_origin(target_origin);
+        if key.profile_id != target_profile_id || key.site_origin != normalized_origin {
             return Err(HostError::SiteIsolationViolation(format!(
                 "process {slot_id} (profile `{}`, origin `{}`) denied {resource} access to (profile `{target_profile_id}`, origin `{target_origin}`)",
                 key.profile_id, key.site_origin

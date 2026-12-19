@@ -284,6 +284,7 @@ impl NetworkClient {
 
 struct TargetUrl {
     url: Url,
+    h2_uri: String,
     is_tls: bool,
     host: String,
     host_header: String,
@@ -347,8 +348,13 @@ fn parse_target_url(raw_url: &str) -> Result<TargetUrl, NetError> {
         path_and_query.push_str(query);
     }
 
+    let mut h2_url = url.clone();
+    h2_url.set_fragment(None);
+    let h2_uri: String = h2_url.into();
+
     Ok(TargetUrl {
         url,
+        h2_uri,
         is_tls,
         host,
         host_header,
@@ -384,7 +390,7 @@ fn build_request(
     is_http2: bool,
 ) -> Result<Request<Full<Bytes>>, NetError> {
     let uri = if is_http2 {
-        target.url.as_str()
+        target.h2_uri.as_str()
     } else {
         target.path_and_query.as_str()
     };
@@ -525,5 +531,22 @@ fn apply_redirect_method_rewrite(
             let lower = name.to_ascii_lowercase();
             !BODY_HEADERS.contains(&lower.as_str())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h2_request_uri_strips_fragment() -> Result<(), NetError> {
+        let target = parse_target_url("https://example.test/docs/page?q=1#section-2")?;
+        let req = build_request(&target, &Method::GET, &[], None, DEFAULT_USER_AGENT, true)?;
+        assert_eq!(req.uri().to_string(), "https://example.test/docs/page?q=1");
+        assert!(!req.uri().to_string().contains('#'));
+
+        let h1_req = build_request(&target, &Method::GET, &[], None, DEFAULT_USER_AGENT, false)?;
+        assert_eq!(h1_req.uri().to_string(), "/docs/page?q=1");
+        Ok(())
     }
 }

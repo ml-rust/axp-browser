@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axp_browser_client::{ActParams, AxpBrowserClient, ClientError, QueryFilter};
 use axp_browser_proto::ControlAction;
@@ -111,6 +111,18 @@ async fn handle_mock_connection(
     let id = rpc["id"].clone();
     let method = rpc["method"].as_str().unwrap_or("");
     let params = &rpc["params"];
+    if method == "job.start"
+        && params["name"].as_str() == Some("browser.open")
+        && params["params"]["url"].as_str() == Some("http-500://boom")
+    {
+        let resp_body = r#"{"error":"internal"}"#;
+        let resp = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        stream.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
     let envelope = dispatch_mock_rpc(id, method, params, &jobs, job_num);
     let resp_body = envelope.to_string();
     let resp = format!(
@@ -197,6 +209,24 @@ fn mock_capability_outcome(cap: &str, params: &Value) -> (&'static str, Value) {
                 ("exited", json!({ "applied": true }))
             }
         }
+        "browser.wait" => {
+            if params["query"].as_str() == Some("never-ready") {
+                ("running", Value::Null)
+            } else {
+                (
+                    "exited",
+                    json!({ "matched": true, "mutation_seq": params["min_mutation_seq"] }),
+                )
+            }
+        }
+        "browser.capture" => (
+            "exited",
+            json!({ "tab_id": params["tab_id"], "width": 800, "height": 600, "sha256": "abc123" }),
+        ),
+        "browser.transfer" => (
+            "exited",
+            json!({ "action": params["action"], "transfer_id": params["transfer_id"], "ok": true }),
+        ),
         "browser.control" => (
             "exited",
             json!({
@@ -245,6 +275,29 @@ async fn client_sdk_executes_full_typed_axp_v1_lifecycle() -> TestResult {
     let acted = client.act(&ActParams::activate("ref-submit-1")).await?;
     assert_eq!(acted["applied"], true);
 
+    let waited = client
+        .wait(opened.tab_id, Some(3), Some("Submit"), Some(500))
+        .await?;
+    assert_eq!(waited["matched"], true);
+    assert_eq!(waited["mutation_seq"], 3);
+
+    let captured = client.capture(opened.tab_id, Some(1), Some(1.0)).await?;
+    assert_eq!(captured["tab_id"], opened.tab_id);
+    assert_eq!(captured["sha256"], "abc123");
+
+    let transferred = client
+        .transfer(
+            "stage_and_commit",
+            Some("tx-1"),
+            Some("report.csv"),
+            Some("a,b\n1,2\n"),
+            None,
+        )
+        .await?;
+    assert_eq!(transferred["action"], "stage_and_commit");
+    assert_eq!(transferred["transfer_id"], "tx-1");
+    assert_eq!(transferred["ok"], true);
+
     let controlled = client
         .control(opened.tab_id, ControlAction::RequestControl)
         .await?;
@@ -266,6 +319,21 @@ async fn client_sdk_executes_full_typed_axp_v1_lifecycle() -> TestResult {
         job_err,
         Err(ClientError::JobFailed { ref capability, ref status, .. })
             if capability == "browser.act" && status == "failed"
+    ));
+
+    let http_err = client.open("http-500://boom").await;
+    assert!(matches!(
+        http_err,
+        Err(ClientError::Protocol(ref msg)) if msg.contains("500")
+    ));
+
+    let fast_timeout_client = client.with_poll_config(Duration::from_millis(1), 2);
+    let timeout_err = fast_timeout_client
+        .wait(opened.tab_id, None, Some("never-ready"), None)
+        .await;
+    assert!(matches!(
+        timeout_err,
+        Err(ClientError::Timeout { ref capability, .. }) if capability == "browser.wait"
     ));
 
     server.shutdown().await;

@@ -69,27 +69,49 @@ pub struct SiteInstanceKey {
     pub coop_coep: CoopCoepGroup,
 }
 
+/// Normalize a serialized site origin by trimming whitespace, ASCII-lowercasing,
+/// and stripping default `:80` (for `http://`) or `:443` (for `https://`) ports.
+pub(crate) fn normalize_site_origin(raw: &str) -> String {
+    let lowered = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = lowered.strip_prefix("http://")
+        && let Some(host) = rest.strip_suffix(":80")
+        && !host.is_empty()
+    {
+        return format!("http://{host}");
+    }
+    if let Some(rest) = lowered.strip_prefix("https://")
+        && let Some(host) = rest.strip_suffix(":443")
+        && !host.is_empty()
+    {
+        return format!("https://{host}");
+    }
+    lowered
+}
+
 impl SiteInstanceKey {
     /// Construct a validated [`SiteInstanceKey`].
     ///
-    /// Rejects empty or control-character-containing `profile_id` or `site_origin`.
+    /// Normalizes `site_origin` (ASCII lowercase + strips default `:80`/`:443`) and
+    /// rejects empty or control-character-containing `profile_id` or `site_origin`.
     pub fn new(
         profile_id: impl Into<String>,
         site_origin: impl Into<String>,
         coop_coep: CoopCoepGroup,
     ) -> Result<Self, HostError> {
         let profile_id = profile_id.into().trim().to_owned();
-        let site_origin = site_origin.into().trim().to_owned();
+        let raw_origin = site_origin.into();
+        let trimmed_origin = raw_origin.trim();
         if profile_id.is_empty() || profile_id.bytes().any(|b| b.is_ascii_control()) {
             return Err(HostError::InvalidParams(
                 "profile_id must be non-empty without control characters".to_owned(),
             ));
         }
-        if site_origin.is_empty() || site_origin.bytes().any(|b| b.is_ascii_control()) {
+        if trimmed_origin.is_empty() || trimmed_origin.bytes().any(|b| b.is_ascii_control()) {
             return Err(HostError::InvalidParams(
                 "site_origin must be non-empty without control characters".to_owned(),
             ));
         }
+        let site_origin = normalize_site_origin(trimmed_origin);
         Ok(Self {
             profile_id,
             site_origin,
@@ -138,6 +160,8 @@ pub struct SiteProcessPool {
     slot_to_key: BTreeMap<ProcessSlotId, SiteInstanceKey>,
     slot_tabs: BTreeMap<ProcessSlotId, BTreeSet<u64>>,
     tab_slot: BTreeMap<u64, ProcessSlotId>,
+    slot_oopif_frames: BTreeMap<ProcessSlotId, BTreeSet<u64>>,
+    oopif_frame_slot: BTreeMap<u64, ProcessSlotId>,
     bfcache: BTreeMap<u64, Vec<BfCacheEntry>>,
 }
 
@@ -158,6 +182,8 @@ impl SiteProcessPool {
             slot_to_key: BTreeMap::new(),
             slot_tabs: BTreeMap::new(),
             tab_slot: BTreeMap::new(),
+            slot_oopif_frames: BTreeMap::new(),
+            oopif_frame_slot: BTreeMap::new(),
             bfcache: BTreeMap::new(),
         }
     }
@@ -284,9 +310,11 @@ impl SiteProcessPool {
         // Pre-check capacity before mutating any state so errors stay atomic.
         let needs_new_slot = !self.key_to_slot.contains_key(&target_key);
         let will_reclaim_previous = previous_slot.is_some_and(|prev| {
-            self.slot_tabs
-                .get(&prev)
-                .is_some_and(|tabs| tabs.len() == 1 && tabs.contains(&tab_id))
+            !self.has_oopif_frames(prev)
+                && self
+                    .slot_tabs
+                    .get(&prev)
+                    .is_some_and(|tabs| tabs.len() == 1 && tabs.contains(&tab_id))
         });
         if needs_new_slot && !will_reclaim_previous && self.slot_to_key.len() >= self.max_slots {
             return Err(HostError::Server(format!(
@@ -330,6 +358,58 @@ impl SiteProcessPool {
         }
     }
 
+    /// Attach an out-of-process iframe (`frame_id`) to an allocated `slot_id`.
+    ///
+    /// Keeps `slot_id` pinned against reclamation while at least one OOPIF frame references it.
+    pub fn attach_oopif_frame(
+        &mut self,
+        frame_id: u64,
+        slot_id: ProcessSlotId,
+    ) -> Result<(), HostError> {
+        if !self.slot_to_key.contains_key(&slot_id) {
+            return Err(HostError::InvalidParams(format!(
+                "cannot attach OOPIF frame {frame_id} to unknown process {slot_id}"
+            )));
+        }
+        if let Some(prev_slot) = self.oopif_frame_slot.insert(frame_id, slot_id)
+            && prev_slot != slot_id
+        {
+            if let Some(frames) = self.slot_oopif_frames.get_mut(&prev_slot) {
+                frames.remove(&frame_id);
+            }
+            self.maybe_reclaim_slot(prev_slot);
+        }
+        self.slot_oopif_frames
+            .entry(slot_id)
+            .or_default()
+            .insert(frame_id);
+        Ok(())
+    }
+
+    /// Detach an out-of-process iframe (`frame_id`) and reclaim its slot if no tabs or OOPIFs remain.
+    pub fn detach_oopif_frame(&mut self, frame_id: u64) -> Option<ProcessSlotId> {
+        let slot_id = self.oopif_frame_slot.remove(&frame_id)?;
+        if let Some(frames) = self.slot_oopif_frames.get_mut(&slot_id) {
+            frames.remove(&frame_id);
+        }
+        self.maybe_reclaim_slot(slot_id);
+        Some(slot_id)
+    }
+
+    /// Look up the [`ProcessSlotId`] currently hosting OOPIF `frame_id`.
+    #[must_use]
+    pub fn slot_for_oopif_frame(&self, frame_id: u64) -> Option<ProcessSlotId> {
+        self.oopif_frame_slot.get(&frame_id).copied()
+    }
+
+    /// Return the number of OOPIF frames currently pinned to `slot_id`.
+    #[must_use]
+    pub fn oopif_frame_count(&self, slot_id: ProcessSlotId) -> usize {
+        self.slot_oopif_frames
+            .get(&slot_id)
+            .map_or(0, BTreeSet::len)
+    }
+
     /// Release `tab_id` from the pool, clearing its BFCache and reclaiming its slot if unused.
     pub fn release_tab(&mut self, tab_id: u64) -> Option<ProcessSlotId> {
         self.bfcache.remove(&tab_id);
@@ -338,18 +418,28 @@ impl SiteProcessPool {
         Some(prev)
     }
 
-    fn detach_tab_from_slot(&mut self, tab_id: u64, slot_id: ProcessSlotId) {
-        let should_reclaim = if let Some(tabs) = self.slot_tabs.get_mut(&slot_id) {
-            tabs.remove(&tab_id);
-            tabs.is_empty()
-        } else {
-            false
-        };
-        if should_reclaim {
+    fn has_oopif_frames(&self, slot_id: ProcessSlotId) -> bool {
+        self.slot_oopif_frames
+            .get(&slot_id)
+            .is_some_and(|frames| !frames.is_empty())
+    }
+
+    fn maybe_reclaim_slot(&mut self, slot_id: ProcessSlotId) {
+        let no_tabs = self.slot_tabs.get(&slot_id).is_none_or(BTreeSet::is_empty);
+        let no_oopifs = !self.has_oopif_frames(slot_id);
+        if no_tabs && no_oopifs {
             self.slot_tabs.remove(&slot_id);
+            self.slot_oopif_frames.remove(&slot_id);
             if let Some(key) = self.slot_to_key.remove(&slot_id) {
                 self.key_to_slot.remove(&key);
             }
         }
+    }
+
+    fn detach_tab_from_slot(&mut self, tab_id: u64, slot_id: ProcessSlotId) {
+        if let Some(tabs) = self.slot_tabs.get_mut(&slot_id) {
+            tabs.remove(&tab_id);
+        }
+        self.maybe_reclaim_slot(slot_id);
     }
 }

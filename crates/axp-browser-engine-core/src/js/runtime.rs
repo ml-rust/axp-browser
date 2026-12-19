@@ -98,7 +98,7 @@ pub fn execute_document_scripts(
     dom: &mut SlabDom,
     limits: JsLimits,
 ) -> Result<JsRunOutcome, CoreEngineError> {
-    let (outcome, err) = execute_document_scripts_with_partial(dom, limits);
+    let (outcome, err) = execute_document_scripts_with_partial(dom, None, limits);
     match err {
         Some(error) => Err(error),
         None => Ok(outcome),
@@ -108,6 +108,7 @@ pub fn execute_document_scripts(
 /// Execute inline document scripts and return both any partial outcome and an optional error.
 pub(crate) fn execute_document_scripts_with_partial(
     dom: &mut SlabDom,
+    base_url: Option<&str>,
     limits: JsLimits,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     let scripts = collect_inline_scripts(dom);
@@ -115,25 +116,31 @@ pub(crate) fn execute_document_scripts_with_partial(
         return (JsRunOutcome::default(), None);
     }
     let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
-    run_scripts_with_partial(dom, &refs, limits)
+    run_scripts_with_partial(dom, &refs, base_url, limits)
 }
 
 /// Evaluate a single JavaScript snippet and return both any partial outcome and an optional error.
 pub(crate) fn eval_script_on_dom_with_partial(
     dom: &mut SlabDom,
     source: &str,
+    base_url: Option<&str>,
     limits: JsLimits,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
-    run_scripts_with_partial(dom, &[source], limits)
+    run_scripts_with_partial(dom, &[source], base_url, limits)
 }
 
 fn run_scripts_with_partial(
     dom: &mut SlabDom,
     scripts: &[&str],
+    base_url: Option<&str>,
     limits: JsLimits,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     let owned_dom = std::mem::take(dom);
-    let shared = Rc::new(RefCell::new(DomBridgeState::new(owned_dom, limits)));
+    let shared = Rc::new(RefCell::new(DomBridgeState::new(
+        owned_dom,
+        limits,
+        base_url.map(str::to_owned),
+    )));
     let mut context = Context::default();
     configure_limits(&mut context, limits);
 

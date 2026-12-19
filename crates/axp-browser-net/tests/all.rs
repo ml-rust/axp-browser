@@ -226,7 +226,13 @@ fn ssrf_blocks_all_denied_ipv4_and_ipv6_ranges() -> Result<(), Box<dyn std::erro
         "169.254.169.254",
         "172.16.0.1",
         "172.31.255.254",
+        "192.0.0.1",
+        "192.0.2.1",
         "192.168.1.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "198.51.100.1",
+        "203.0.113.1",
         "224.0.0.1",
         "240.0.0.1",
         "::",
@@ -234,6 +240,9 @@ fn ssrf_blocks_all_denied_ipv4_and_ipv6_ranges() -> Result<(), Box<dyn std::erro
         "::ffff:127.0.0.1",
         "::ffff:169.254.169.254",
         "64:ff9b::127.0.0.1",
+        "100::1",
+        "2001::1",
+        "2001:db8::1",
         "2002::1",
         "fc00::1",
         "fd12:3456::1",
@@ -294,6 +303,7 @@ fn cors_rejects_wildcard_with_credentials_and_strips_set_cookie() {
         method: "GET".to_owned(),
         credentials_include: true,
         request_headers: vec![],
+        is_preflight: true,
     };
     let same_decision = evaluate_cors(&same, &CorsResponseHeaders::default());
     assert!(same_decision.allowed);
@@ -305,6 +315,7 @@ fn cors_rejects_wildcard_with_credentials_and_strips_set_cookie() {
         method: "GET".to_owned(),
         credentials_include: true,
         request_headers: vec!["x-custom".to_owned()],
+        is_preflight: true,
     };
 
     let wildcard_origin = CorsResponseHeaders {
@@ -347,6 +358,52 @@ fn cors_rejects_wildcard_with_credentials_and_strips_set_cookie() {
     let d4 = evaluate_cors(&anon_req, &wildcard_origin);
     assert!(d4.allowed);
     assert!(!d4.strip_set_cookie);
+}
+
+#[test]
+fn cors_exempts_safelisted_headers_and_handles_non_preflight_actual_responses() {
+    let preflight_safelisted = CorsRequest {
+        request_origin: "https://app.example".to_owned(),
+        target_origin: "https://api.example".to_owned(),
+        method: "POST".to_owned(),
+        credentials_include: false,
+        request_headers: vec![
+            "Accept".to_owned(),
+            "Accept-Language".to_owned(),
+            "Content-Language".to_owned(),
+            "Content-Type".to_owned(),
+        ],
+        is_preflight: true,
+    };
+    let resp_no_allow_headers = CorsResponseHeaders {
+        allow_origin: Some("*".to_owned()),
+        allow_credentials: false,
+        allow_methods: vec!["POST".to_owned()],
+        allow_headers: vec![],
+        vary: vec![],
+    };
+    let safelist_decision = evaluate_cors(&preflight_safelisted, &resp_no_allow_headers);
+    assert!(safelist_decision.allowed);
+    assert!(!safelist_decision.strip_set_cookie);
+
+    let actual_req = CorsRequest {
+        request_origin: "https://app.example".to_owned(),
+        target_origin: "https://api.example".to_owned(),
+        method: "DELETE".to_owned(),
+        credentials_include: true,
+        request_headers: vec!["x-custom".to_owned()],
+        is_preflight: false,
+    };
+    let actual_resp = CorsResponseHeaders {
+        allow_origin: Some("https://app.example".to_owned()),
+        allow_credentials: true,
+        allow_methods: vec![],
+        allow_headers: vec![],
+        vary: vec!["Origin".to_owned()],
+    };
+    let actual_decision = evaluate_cors(&actual_req, &actual_resp);
+    assert!(actual_decision.allowed);
+    assert!(!actual_decision.strip_set_cookie);
 }
 
 #[test]
@@ -574,6 +631,140 @@ fn cookies_enforce_domain_matching_and_trailing_dot_psl() -> Result<(), NetError
         "https://sub.example.com",
         valid_parent,
     )?;
+    Ok(())
+}
+
+#[test]
+fn cookies_reject_delimiters_and_expand_psl() {
+    let mut jar = CookieJar::new();
+
+    for bad_name in ["a;b", "a=b", "a b", "a\tb"] {
+        assert!(matches!(
+            jar.set_cookie(
+                "p1",
+                "a.example",
+                "https://a.example",
+                Cookie::new(bad_name, "v")
+            ),
+            Err(NetError::InvalidCookie { .. })
+        ));
+    }
+    assert!(matches!(
+        jar.set_cookie(
+            "p1",
+            "a.example",
+            "https://a.example",
+            Cookie::new("k", "v;injected=1")
+        ),
+        Err(NetError::InvalidCookie { .. })
+    ));
+
+    for suffix in [
+        "github.io",
+        "pages.dev",
+        "vercel.app",
+        "amazonaws.com",
+        "co.in",
+        "co.za",
+        "co.kr",
+        "com.hk",
+        "com.tw",
+        "xyz",
+        "info",
+        "me",
+    ] {
+        assert!(is_public_suffix(suffix), "expected PSL entry for {suffix}");
+    }
+}
+
+#[test]
+fn cookies_key_by_tuple_filter_header_and_strip_default_ports() -> Result<(), NetError> {
+    let mut jar = CookieJar::new();
+
+    let mut root_cookie = Cookie::new("sid", "root");
+    root_cookie.path = "/".to_owned();
+    let mut app_cookie = Cookie::new("sid", "app");
+    app_cookie.path = "/app".to_owned();
+    let mut sec_cookie = Cookie::new("sec", "only-https");
+    sec_cookie.path = "/app".to_owned();
+    sec_cookie.secure = true;
+
+    jar.set_cookie(
+        "p1",
+        "https://a.example:443",
+        "https://a.example:443",
+        root_cookie,
+    )?;
+    jar.set_cookie("p1", "https://a.example", "https://a.example", app_cookie)?;
+    jar.set_cookie("p1", "https://a.example", "https://a.example", sec_cookie)?;
+
+    assert_eq!(
+        jar.cookies_for("p1", "https://a.example", "https://a.example")
+            .len(),
+        3
+    );
+
+    let mut app_overwrite = Cookie::new("sid", "app-v2");
+    app_overwrite.path = "/app".to_owned();
+    jar.set_cookie(
+        "p1",
+        "https://a.example",
+        "https://a.example",
+        app_overwrite,
+    )?;
+    assert_eq!(
+        jar.cookies_for("p1", "https://a.example", "https://a.example")
+            .len(),
+        3
+    );
+
+    let https_app = jar.cookie_header(
+        "p1",
+        "https://a.example",
+        "https://a.example",
+        "/app/x",
+        true,
+    );
+    assert_eq!(
+        https_app.as_deref(),
+        Some("sid=root; sid=app-v2; sec=only-https")
+    );
+
+    let http_app = jar.cookie_header(
+        "p1",
+        "https://a.example",
+        "https://a.example",
+        "/app/x",
+        false,
+    );
+    assert_eq!(http_app.as_deref(), Some("sid=root; sid=app-v2"));
+
+    let prefix_miss = jar.cookie_header(
+        "p1",
+        "https://a.example",
+        "https://a.example",
+        "/application",
+        true,
+    );
+    assert_eq!(prefix_miss.as_deref(), Some("sid=root"));
+
+    jar.set_cookie(
+        "p1",
+        "http://plain.example:80",
+        "http://plain.example:80",
+        Cookie::new("plain", "1"),
+    )?;
+    assert_eq!(
+        jar.cookie_header(
+            "p1",
+            "http://plain.example",
+            "http://plain.example",
+            "/",
+            false
+        )
+        .as_deref(),
+        Some("plain=1")
+    );
     Ok(())
 }
 
@@ -814,9 +1005,14 @@ async fn singleflight_deduplicates_concurrent_fetches_and_cleans_up()
     assert_eq!(flight.in_flight_count(), 1);
     gate.notify_one();
 
+    let mut values = Vec::with_capacity(handles.len());
     for handle in handles {
         let value = handle.await??;
-        assert_eq!(value, "shared-body");
+        assert_eq!(value.as_str(), "shared-body");
+        values.push(value);
+    }
+    for value in &values[1..] {
+        assert!(Arc::ptr_eq(&values[0], value));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(flight.in_flight_count(), 0);
@@ -832,7 +1028,7 @@ async fn singleflight_deduplicates_concurrent_fetches_and_cleans_up()
             },
         )
         .await?;
-    assert_eq!(second, "fresh-body");
+    assert_eq!(second.as_str(), "fresh-body");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(flight.in_flight_count(), 0);
     Ok(())

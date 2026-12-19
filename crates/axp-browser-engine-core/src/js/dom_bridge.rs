@@ -41,14 +41,14 @@ pub(crate) struct DomBridgeState {
 }
 
 impl DomBridgeState {
-    pub(crate) fn new(dom: SlabDom, limits: JsLimits) -> Self {
+    pub(crate) fn new(dom: SlabDom, limits: JsLimits, base_url: Option<String>) -> Self {
         Self {
             dom,
             limits,
             dom_mutated: false,
             console_logs: Vec::new(),
             scroll_to: None,
-            base_url: None,
+            base_url,
             last_url: None,
             history_entries: Vec::new(),
             next_timer_id: 1,

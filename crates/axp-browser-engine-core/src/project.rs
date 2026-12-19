@@ -84,9 +84,6 @@ pub fn project_snapshot(
             push_projected_children(dom, slot, parent_slot, depth, &mut stack);
             continue;
         }
-        if dom.is_inside_closed_shadow(slot_idx) {
-            continue;
-        }
         let effective_parent = if parent_slot == NO_PARENT_SLOT || included.contains(&parent_slot) {
             parent_slot
         } else {
@@ -165,9 +162,6 @@ pub fn project_snapshot_with_layout(
             push_projected_children(dom, slot, parent_slot, depth, &mut stack);
             continue;
         }
-        if dom.is_inside_closed_shadow(slot_idx) {
-            continue;
-        }
         let effective_parent = if parent_slot == NO_PARENT_SLOT || included.contains(&parent_slot) {
             parent_slot
         } else {
@@ -225,7 +219,7 @@ pub fn find_nodes(dom: &SlabDom, query: &FindQuery) -> FindPage {
         let Some(slot) = dom.get(slot_idx) else {
             continue;
         };
-        if is_inert_subtree(slot) || dom.is_inside_closed_shadow(slot_idx) {
+        if is_inert_subtree(slot) {
             continue;
         }
         if let Some((sr_idx, ShadowMode::Open)) = dom.shadow_root(slot_idx) {
@@ -303,15 +297,18 @@ pub fn find_wire_refs(
     let needle = trimmed.to_ascii_lowercase();
     let cap = (limit as usize).clamp(1, MAX_NODES_PER_PATCH);
     let mut out = Vec::new();
-    for slot in dom.iter_slots() {
+    let mut stack = vec![dom.document_slot()];
+    while let Some(slot_idx) = stack.pop() {
         if out.len() >= cap {
             break;
         }
-        if !should_emit_slot(slot) || dom.is_inside_closed_shadow(slot.slot_index) {
+        let Some(slot) = dom.get(slot_idx) else {
+            continue;
+        };
+        if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
             continue;
         }
-        let matches = matches_wire_query(dom, slot, &needle);
-        if matches {
+        if should_emit_slot(slot) && matches_wire_query(dom, slot, &needle) {
             out.push(WireNodeRef {
                 frame_id,
                 origin_id,
@@ -319,6 +316,18 @@ pub fn find_wire_refs(
                 slot_index: slot.slot_index,
                 slot_generation: slot.generation,
             });
+        }
+        if let Some((sr_idx, ShadowMode::Open)) = dom.shadow_root(slot.slot_index) {
+            if shadow_root_has_slot(dom, sr_idx) {
+                for &child in slot.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+            stack.push(sr_idx);
+        } else {
+            for &child in slot.children.iter().rev() {
+                stack.push(child);
+            }
         }
     }
     out
@@ -357,9 +366,7 @@ pub fn find_wire_refs_with_layout(
         let is_hidden = styles
             .get(&slot_idx)
             .is_some_and(|s| s.visibility == Visibility::Hidden);
-        if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed))
-            || dom.is_inside_closed_shadow(slot_idx)
-        {
+        if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
             continue;
         }
         if !is_hidden && should_emit_slot(slot) && matches_wire_query(dom, slot, &needle) {
@@ -533,8 +540,12 @@ fn semantic_role(slot: &NodeSlot) -> &'static str {
 
 fn build_label_for_map(dom: &SlabDom) -> HashMap<&str, String> {
     let mut map: HashMap<&str, String> = HashMap::new();
-    for slot in dom.iter_slots() {
-        if dom.is_inside_closed_shadow(slot.slot_index) {
+    let mut stack = vec![dom.document_slot()];
+    while let Some(slot_idx) = stack.pop() {
+        let Some(slot) = dom.get(slot_idx) else {
+            continue;
+        };
+        if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
             continue;
         }
         if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("label"))
@@ -547,6 +558,12 @@ fn build_label_for_map(dom: &SlabDom) -> HashMap<&str, String> {
             if !trimmed.is_empty() {
                 map.insert(for_id, trimmed.to_owned());
             }
+        }
+        if let Some((sr_idx, ShadowMode::Open)) = dom.shadow_root(slot.slot_index) {
+            stack.push(sr_idx);
+        }
+        for &child in slot.children.iter().rev() {
+            stack.push(child);
         }
     }
     map

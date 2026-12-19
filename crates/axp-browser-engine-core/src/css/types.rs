@@ -141,6 +141,15 @@ pub enum GridTrack {
     Auto,
 }
 
+/// Boxed explicit CSS Grid track lists attached lazily to [`ComputedStyle`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GridTracks {
+    /// Explicit CSS Grid column track definitions (capped at `MAX_GRID_TRACKS`).
+    pub columns: Vec<GridTrack>,
+    /// Explicit CSS Grid row track definitions (capped at `MAX_GRID_TRACKS`).
+    pub rows: Vec<GridTrack>,
+}
+
 /// Straight RGBA8 color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color {
@@ -225,10 +234,26 @@ pub struct ComputedStyle {
     pub row_gap: f32,
     /// Column gap between flex/grid columns in CSS pixels.
     pub column_gap: f32,
-    /// Explicit CSS Grid column track definitions (capped at `MAX_GRID_TRACKS`).
-    pub grid_template_columns: Vec<GridTrack>,
-    /// Explicit CSS Grid row track definitions (capped at `MAX_GRID_TRACKS`).
-    pub grid_template_rows: Vec<GridTrack>,
+    /// Optional boxed explicit CSS Grid column and row track definitions.
+    pub grid_tracks: Option<Box<GridTracks>>,
+}
+
+impl ComputedStyle {
+    /// Return explicit CSS Grid column tracks, or an empty slice when unset.
+    #[must_use]
+    pub fn grid_template_columns(&self) -> &[GridTrack] {
+        self.grid_tracks
+            .as_deref()
+            .map_or(&[], |tracks| tracks.columns.as_slice())
+    }
+
+    /// Return explicit CSS Grid row tracks, or an empty slice when unset.
+    #[must_use]
+    pub fn grid_template_rows(&self) -> &[GridTrack] {
+        self.grid_tracks
+            .as_deref()
+            .map_or(&[], |tracks| tracks.rows.as_slice())
+    }
 }
 
 impl Default for ComputedStyle {
@@ -268,8 +293,7 @@ impl Default for ComputedStyle {
             gap: 0.0,
             row_gap: 0.0,
             column_gap: 0.0,
-            grid_template_columns: Vec::new(),
-            grid_template_rows: Vec::new(),
+            grid_tracks: None,
         }
     }
 }

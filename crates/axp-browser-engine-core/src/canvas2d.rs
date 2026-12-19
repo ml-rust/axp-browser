@@ -13,6 +13,9 @@ pub const MAX_CANVAS_DIM: u32 = 2_048;
 /// Maximum byte size permitted for a `Canvas2D` RGBA8 backing surface (`16 MiB`).
 pub const MAX_CANVAS_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum aggregate RGBA8 byte budget across all active `Canvas2D` surfaces (`64 MiB`).
+pub const MAX_TOTAL_CANVAS_BYTES: usize = 64 * 1024 * 1024;
+
 const MAX_PENDING_OPS: usize = 16_384;
 const MAX_PATH_ELEMENTS: usize = 16_384;
 
@@ -99,6 +102,14 @@ impl Canvas2D {
     #[must_use]
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Total RGBA8 byte footprint required for this canvas surface (`width * height * 4`).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4)
     }
 
     /// Returns `true` if the backing RGBA8 pixel buffer has been allocated.

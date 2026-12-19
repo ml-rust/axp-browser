@@ -4,8 +4,8 @@ use cssparser::{ParseError, Parser, Token};
 
 use super::types::{
     AlignItems, AttrSelector, BoxEdges, Color, CompoundSelector, ComputedStyle, Declaration,
-    Display, FlexDirection, FlexWrap, GridTrack, InheritedFlags, JustifyContent, Length,
-    MAX_GRID_TRACKS, Position, Selector, StyleRule, Visibility,
+    Display, FlexDirection, FlexWrap, GridTrack, GridTracks, InheritedFlags, JustifyContent,
+    Length, MAX_GRID_TRACKS, Position, Selector, StyleRule, Visibility,
 };
 
 pub(super) fn parse_stylesheet(css: &str, out: &mut Vec<StyleRule>, next_order: &mut usize) {
@@ -378,8 +378,32 @@ fn apply_flex_grid_declaration(style: &mut ComputedStyle, property: &str, v: &st
         "gap" => apply_gap_shorthand(style, v),
         "row-gap" => style.row_gap = parse_px(v).max(0.0),
         "column-gap" => style.column_gap = parse_px(v).max(0.0),
-        "grid-template-columns" => style.grid_template_columns = parse_grid_template(v),
-        "grid-template-rows" => style.grid_template_rows = parse_grid_template(v),
+        "grid-template-columns" => {
+            let tracks = parse_grid_template(v);
+            if tracks.is_empty() {
+                if let Some(gt) = style.grid_tracks.as_deref_mut() {
+                    gt.columns.clear();
+                }
+            } else {
+                style
+                    .grid_tracks
+                    .get_or_insert_with(|| Box::new(GridTracks::default()))
+                    .columns = tracks;
+            }
+        }
+        "grid-template-rows" => {
+            let tracks = parse_grid_template(v);
+            if tracks.is_empty() {
+                if let Some(gt) = style.grid_tracks.as_deref_mut() {
+                    gt.rows.clear();
+                }
+            } else {
+                style
+                    .grid_tracks
+                    .get_or_insert_with(|| Box::new(GridTracks::default()))
+                    .rows = tracks;
+            }
+        }
         _ => {}
     }
 }

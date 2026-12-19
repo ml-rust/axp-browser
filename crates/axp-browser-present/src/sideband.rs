@@ -179,6 +179,21 @@ pub fn validate_sideband_dir(dir: &Path) -> Result<(), PresentError> {
     Ok(())
 }
 
+/// Validate the parent directory of `path` with [`validate_sideband_dir`] and bind a
+/// `tokio::net::UnixListener` at `path`.
+#[cfg(target_os = "linux")]
+pub fn bind_validated_listener(path: &Path) -> Result<tokio::net::UnixListener, PresentError> {
+    let parent =
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or(PresentError::AuthFailed(
+                "sideband socket path must have a parent directory",
+            ))?;
+    validate_sideband_dir(parent)?;
+    tokio::net::UnixListener::bind(path)
+        .map_err(|e| PresentError::Io(format!("bind sideband listener {}: {e}", path.display())))
+}
+
 /// Allocate an anonymous Linux `memfd`, write `rgba`, rewind to offset 0, and
 /// apply `SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_SEAL`.
 #[cfg(target_os = "linux")]

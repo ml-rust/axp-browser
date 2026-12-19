@@ -1,0 +1,135 @@
+//! Framed IPC `serve_loop` and host command dispatch for [`CoreRenderer`].
+
+use axp_browser_ipc::{FramedTransport, HostToRenderer, IpcError, RendererToHost, WireResponse};
+
+use crate::error::CoreEngineError;
+
+use super::renderer::CoreRenderer;
+
+impl CoreRenderer {
+    /// Perform the renderer IPC handshake and serve requests until transport close.
+    pub async fn serve_loop(
+        &mut self,
+        mut transport: FramedTransport,
+        build_id: &str,
+    ) -> Result<(), CoreEngineError> {
+        transport
+            .handshake_renderer(build_id)
+            .await
+            .map_err(map_ipc)?;
+        loop {
+            let request = match transport.recv_request().await {
+                Ok(req) => req,
+                Err(IpcError::TransportClosed) => return Ok(()),
+                Err(err) => return Err(map_ipc(err)),
+            };
+            let reply = self.handle_command(request.command).await;
+            let response = WireResponse {
+                request_id: request.request_id,
+                reply,
+            };
+            if let Err(err) = transport.send_response(&response).await {
+                if matches!(err, IpcError::TransportClosed) {
+                    return Ok(());
+                }
+                return Err(map_ipc(err));
+            }
+        }
+    }
+
+    /// Dispatch a single host IPC command against this renderer and return its reply.
+    pub async fn handle_command(&mut self, command: HostToRenderer) -> RendererToHost {
+        let result = match command {
+            HostToRenderer::OpenUrl { tab_id, url, html } => {
+                self.open_url(tab_id, &url, html.as_deref())
+            }
+            HostToRenderer::Navigate {
+                tab_id,
+                frame_id,
+                url,
+                html,
+            } => self.navigate(tab_id, frame_id, &url, html.as_deref()),
+            HostToRenderer::Watermark { frame_id } => self.watermark(frame_id),
+            HostToRenderer::Observe {
+                frame_id,
+                since_cursor,
+                max_nodes,
+            } => self.observe(frame_id, since_cursor, max_nodes),
+            HostToRenderer::Find {
+                frame_id,
+                query,
+                limit,
+            } => self.find(frame_id, &query, limit),
+            HostToRenderer::Act {
+                frame_id,
+                origin_id,
+                document_epoch,
+                control_generation,
+                slot_index,
+                slot_generation,
+                op,
+            } => {
+                self.act(
+                    frame_id,
+                    origin_id,
+                    document_epoch,
+                    control_generation,
+                    slot_index,
+                    slot_generation,
+                    op,
+                )
+                .await
+            }
+            HostToRenderer::PushControlGeneration { control_generation } => {
+                if control_generation > self.live_control_generation {
+                    self.live_control_generation = control_generation;
+                }
+                Ok(RendererToHost::ControlGenAck {
+                    control_generation: self.live_control_generation,
+                })
+            }
+            HostToRenderer::Capture {
+                frame_id,
+                max_width,
+                max_height,
+            } => self.capture(frame_id, max_width, max_height),
+            HostToRenderer::Close { tab_id } => {
+                self.frames.retain(|_, frame| frame.tab_id != tab_id);
+                Ok(RendererToHost::Closed { tab_id })
+            }
+            HostToRenderer::SubresourceHeaders {
+                stream_id,
+                status,
+                headers,
+                total_len,
+            } => Ok(self
+                .subresources
+                .record_headers(stream_id, status, headers, total_len)),
+            HostToRenderer::SubresourceChunk {
+                stream_id,
+                seq,
+                bytes,
+                eof,
+            } => Ok(self.subresources.append_chunk(stream_id, seq, bytes, eof)),
+        };
+
+        result.unwrap_or_else(error_to_reply)
+    }
+}
+
+fn error_to_reply(err: CoreEngineError) -> RendererToHost {
+    let code = match err {
+        CoreEngineError::StaleControlGeneration { .. } => 1,
+        CoreEngineError::UnknownFrame(_) => 2,
+        CoreEngineError::ActionRejected(_) => 3,
+        _ => 4,
+    };
+    RendererToHost::Error {
+        code,
+        message: err.to_string(),
+    }
+}
+
+fn map_ipc(err: IpcError) -> CoreEngineError {
+    CoreEngineError::Ipc(err.to_string())
+}

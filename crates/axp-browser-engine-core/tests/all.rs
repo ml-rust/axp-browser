@@ -311,10 +311,10 @@ async fn core_renderer_serve_loop_records_ime_sequence() -> TestResult {
         types,
         vec![
             "compositionstart",
-            "compositionupdate",
-            "compositionend",
             "beforeinput",
+            "compositionupdate",
             "input",
+            "compositionend",
         ]
     );
 
@@ -1540,5 +1540,139 @@ fn render_rgba_with_resources_renders_glyphs_and_redacts_sensitive_fields() -> T
             "expected glyph pixels inside text box when TTF font bytes are provided"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn canvas2d_typed_array_total_budget_and_taint_origin_rules() -> TestResult {
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html><html><body>
+        <canvas id="c1" width="16" height="16"></canvas>
+        <canvas id="c2" width="16" height="16"></canvas>
+        <canvas id="c3" width="16" height="16"></canvas>
+        <canvas id="b1" width="2048" height="2048"></canvas>
+        <canvas id="b2" width="2048" height="2048"></canvas>
+        <canvas id="b3" width="2048" height="2048"></canvas>
+        <canvas id="b4" width="2048" height="2048"></canvas>
+        <canvas id="b5" width="2048" height="2048"></canvas>
+        <img id="same" src="/assets/logo.png">
+        <img id="cors" src="https://evil.example/a.png" crossorigin="anonymous">
+        <img id="schemerel" src="//evil.example/b.png">
+    </body></html>"#;
+    let nav = renderer
+        .handle_command(HostToRenderer::OpenUrl {
+            tab_id: 1,
+            url: "https://app.example/dashboard".to_owned(),
+            html: Some(html.to_owned()),
+        })
+        .await;
+    let RendererToHost::Navigated { frame_id, .. } = nav else {
+        return Err("expected Navigated".into());
+    };
+
+    let outcome = renderer.eval_script(
+        frame_id,
+        r#"
+        const ctx1 = document.getElementById('c1').getContext('2d');
+        ctx1.fillStyle = '#00ff00';
+        ctx1.fillRect(0, 0, 4, 4);
+        ctx1.drawImage(document.getElementById('same'), 0, 0);
+        const img = ctx1.getImageData(0, 0, 1, 1);
+        console.log('is_typed:' + (img.data instanceof Uint8ClampedArray));
+
+        const ctx2 = document.getElementById('c2').getContext('2d');
+        ctx2.drawImage(document.getElementById('cors'), 0, 0);
+        let corsBlocked = false;
+        try { ctx2.getImageData(0, 0, 1, 1); } catch (e) { corsBlocked = String(e).indexOf('SecurityError') !== -1; }
+        console.log('cors_blocked:' + corsBlocked);
+
+        const ctx3 = document.getElementById('c3').getContext('2d');
+        ctx3.drawImage(document.getElementById('schemerel'), 0, 0);
+        let schemeRelBlocked = false;
+        try { ctx3.getImageData(0, 0, 1, 1); } catch (e) { schemeRelBlocked = String(e).indexOf('SecurityError') !== -1; }
+        console.log('schemerel_blocked:' + schemeRelBlocked);
+        "#,
+    )?;
+    assert_eq!(
+        outcome.console_logs,
+        vec![
+            "is_typed:true".to_owned(),
+            "cors_blocked:true".to_owned(),
+            "schemerel_blocked:true".to_owned(),
+        ]
+    );
+
+    let budget_outcome = renderer.eval_script(
+        frame_id,
+        r#"
+        document.getElementById('b1').getContext('2d');
+        document.getElementById('b2').getContext('2d');
+        document.getElementById('b3').getContext('2d');
+        document.getElementById('b4').getContext('2d');
+        let capBlocked = false;
+        try { document.getElementById('b5').getContext('2d'); } catch (e) { capBlocked = true; }
+        console.log('cap_blocked:' + capBlocked);
+        "#,
+    )?;
+    assert_eq!(
+        budget_outcome.console_logs,
+        vec!["cap_blocked:true".to_owned()]
+    );
+    Ok(())
+}
+
+#[test]
+fn shadow_inner_html_serializes_markup_sanitizes_and_bounds_depth() -> TestResult {
+    let html = r#"<!doctype html><html><body>
+        <div id="host"></div>
+        <script>
+            const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+            sr.innerHTML = '<div id="box" data-q="a&quot;b" onclick="evil()" ONLOAD="bad()"><script>boom()<' + '/script><span>hi &amp; bye</span></div>';
+            console.log(sr.innerHTML);
+
+            let deep = 'x';
+            for (let i = 0; i < 70; i++) {
+                deep = '<div>' + deep + '</div>';
+            }
+            let depthBlocked = false;
+            try {
+                sr.innerHTML = deep;
+            } catch (e) {
+                depthBlocked = true;
+            }
+            console.log('depth_blocked:' + depthBlocked);
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default())?;
+    assert_eq!(
+        outcome.console_logs,
+        vec![
+            "<div id=\"box\" data-q=\"a&quot;b\"><span>hi &amp; bye</span></div>".to_owned(),
+            "depth_blocked:true".to_owned(),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ime_cancel_tracks_cancelled_flag_and_w3c_events() -> TestResult {
+    let mut renderer = CoreRenderer::new();
+    let nav = renderer
+        .handle_command(HostToRenderer::OpenUrl {
+            tab_id: 1,
+            url: "https://app.example/form".to_owned(),
+            html: Some("<!doctype html><html><body><input id=\"q\"></body></html>".to_owned()),
+        })
+        .await;
+    let RendererToHost::Navigated { frame_id, .. } = nav else {
+        return Err("expected Navigated".into());
+    };
+    assert_eq!(renderer.ime_cancelled(frame_id), Some(false));
+    renderer.cancel_ime(frame_id)?;
+    assert_eq!(renderer.ime_cancelled(frame_id), Some(true));
+    let events = renderer.ime_events(frame_id).ok_or("missing IME events")?;
+    let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(types, vec!["compositionstart", "compositionend"]);
     Ok(())
 }
