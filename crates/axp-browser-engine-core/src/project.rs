@@ -1,0 +1,339 @@
+//! Bounded semantic projection and paged search over `SlabDom`.
+
+use std::collections::HashSet;
+
+use axp_browser_ipc::{
+    MAX_NODES_PER_PATCH, MAX_TREE_DEPTH, NO_PARENT_SLOT, WireNodeEntry, WireNodeRef,
+    WireProjectionPatch,
+};
+
+use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
+
+/// Reference to a matching slot inside a `SlabDom`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSlotRef {
+    /// Slab slot index.
+    pub slot_index: u32,
+    /// Slab slot generation.
+    pub slot_generation: u32,
+    /// Projected semantic role.
+    pub role: String,
+    /// Projected accessible label.
+    pub label: String,
+    /// Optional current control value.
+    pub value: Option<String>,
+}
+
+/// Paged query parameters for `find_nodes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FindQuery {
+    /// Optional case-insensitive exact or substring role filter.
+    pub role: Option<String>,
+    /// Optional case-insensitive accessible-name substring filter.
+    pub name: Option<String>,
+    /// Optional case-insensitive descendant text substring filter.
+    pub text: Option<String>,
+    /// Maximum number of matches returned on this page.
+    pub limit: usize,
+    /// Zero-based match offset for pagination.
+    pub cursor: usize,
+}
+
+/// One page of results from `find_nodes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindPage {
+    /// Matching node slot references.
+    pub matches: Vec<NodeSlotRef>,
+    /// Cursor to request the next page, if additional matches exist.
+    pub next_cursor: Option<usize>,
+}
+
+/// Project a bounded snapshot `WireProjectionPatch` directly from `SlabDom`.
+///
+/// Enforces `MAX_NODES_PER_PATCH` and `MAX_TREE_DEPTH` so every emitted patch
+/// passes IPC `check_patch_limits`.
+#[must_use]
+pub fn project_snapshot(
+    dom: &SlabDom,
+    frame_id: u64,
+    origin_id: u64,
+    document_epoch: u64,
+    cursor: u64,
+    mutation_seq: u64,
+    max_nodes: u32,
+) -> WireProjectionPatch {
+    let cap = (max_nodes as usize).clamp(1, MAX_NODES_PER_PATCH);
+    let mut nodes: Vec<WireNodeEntry> = Vec::new();
+    let mut included: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<(u32, u32, usize)> = vec![(dom.document_slot(), NO_PARENT_SLOT, 1)];
+
+    while let Some((slot_idx, parent_slot, depth)) = stack.pop() {
+        if nodes.len() >= cap || depth > MAX_TREE_DEPTH {
+            continue;
+        }
+        let Some(slot) = dom.get(slot_idx) else {
+            continue;
+        };
+        if !should_emit_slot(slot) {
+            for &child in slot.children.iter().rev() {
+                stack.push((child, parent_slot, depth));
+            }
+            continue;
+        }
+        let effective_parent = if parent_slot == NO_PARENT_SLOT || included.contains(&parent_slot) {
+            parent_slot
+        } else {
+            NO_PARENT_SLOT
+        };
+        let entry = build_wire_entry(dom, slot, effective_parent, nodes.len());
+        included.insert(slot.slot_index);
+        nodes.push(entry);
+
+        if depth < MAX_TREE_DEPTH {
+            for &child in slot.children.iter().rev() {
+                stack.push((child, slot.slot_index, depth.saturating_add(1)));
+            }
+        }
+    }
+
+    WireProjectionPatch {
+        frame_id,
+        origin_id,
+        document_epoch,
+        cursor,
+        mutation_seq,
+        is_snapshot: true,
+        nodes,
+        removed_slots: Vec::new(),
+        geometry_scroll_deltas: Vec::new(),
+    }
+}
+
+/// Execute a paged search across the entire `SlabDom`.
+#[must_use]
+pub fn find_nodes(dom: &SlabDom, query: &FindQuery) -> FindPage {
+    let limit = query.limit.max(1);
+    let role_needle = query.role.as_deref().map(str::to_ascii_lowercase);
+    let name_needle = query.name.as_deref().map(str::to_ascii_lowercase);
+    let text_needle = query.text.as_deref().map(str::to_ascii_lowercase);
+
+    let mut matched_total = 0usize;
+    let mut page: Vec<NodeSlotRef> = Vec::with_capacity(limit.min(64));
+    let mut has_more = false;
+
+    for slot in dom.iter_slots() {
+        if !should_emit_slot(slot) {
+            continue;
+        }
+        let role = semantic_role(slot);
+        if let Some(ref want_role) = role_needle
+            && !role.eq_ignore_ascii_case(want_role)
+        {
+            continue;
+        }
+        let label = accessible_label(dom, slot);
+        if let Some(ref want_name) = name_needle
+            && !label.to_ascii_lowercase().contains(want_name)
+        {
+            continue;
+        }
+        if let Some(ref want_text) = text_needle {
+            let haystack = match &slot.kind {
+                NodeKind::Text(t) => t.to_ascii_lowercase(),
+                _ => dom.text_content(slot.slot_index).to_ascii_lowercase(),
+            };
+            if !haystack.contains(want_text) && !label.to_ascii_lowercase().contains(want_text) {
+                continue;
+            }
+        }
+
+        if matched_total >= query.cursor {
+            if page.len() < limit {
+                page.push(NodeSlotRef {
+                    slot_index: slot.slot_index,
+                    slot_generation: slot.generation,
+                    role: role.to_owned(),
+                    label,
+                    value: slot.value.clone(),
+                });
+            } else {
+                has_more = true;
+                break;
+            }
+        }
+        matched_total = matched_total.saturating_add(1);
+    }
+
+    let next_cursor = has_more.then_some(query.cursor.saturating_add(page.len()));
+    FindPage {
+        matches: page,
+        next_cursor,
+    }
+}
+
+/// Convert a string IPC `Find` query into bounded `WireNodeRef` matches.
+#[must_use]
+pub fn find_wire_refs(
+    dom: &SlabDom,
+    frame_id: u64,
+    origin_id: u64,
+    document_epoch: u64,
+    query_str: &str,
+    limit: u32,
+) -> Vec<WireNodeRef> {
+    let trimmed = query_str.trim();
+    let needle = trimmed.to_ascii_lowercase();
+    let cap = (limit as usize).clamp(1, MAX_NODES_PER_PATCH);
+    let mut out = Vec::new();
+    for slot in dom.iter_slots() {
+        if out.len() >= cap {
+            break;
+        }
+        if !should_emit_slot(slot) {
+            continue;
+        }
+        let matches = matches_wire_query(dom, slot, &needle);
+        if matches {
+            out.push(WireNodeRef {
+                frame_id,
+                origin_id,
+                document_epoch,
+                slot_index: slot.slot_index,
+                slot_generation: slot.generation,
+            });
+        }
+    }
+    out
+}
+
+fn matches_wire_query(dom: &SlabDom, slot: &NodeSlot, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let role = semantic_role(slot);
+    if role.to_ascii_lowercase().contains(needle) {
+        return true;
+    }
+    if slot
+        .attrs
+        .iter()
+        .any(|(_, v)| v.to_ascii_lowercase().contains(needle))
+    {
+        return true;
+    }
+    match &slot.kind {
+        NodeKind::Text(text) => text.to_ascii_lowercase().contains(needle),
+        NodeKind::Element { tag } => {
+            if tag.to_ascii_lowercase().contains(needle) {
+                return true;
+            }
+            if matches!(
+                tag.as_str(),
+                "button" | "a" | "h1" | "h2" | "h3" | "td" | "th" | "label" | "tr"
+            ) {
+                return dom
+                    .text_content(slot.slot_index)
+                    .to_ascii_lowercase()
+                    .contains(needle);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn should_emit_slot(slot: &NodeSlot) -> bool {
+    match &slot.kind {
+        NodeKind::Document => true,
+        NodeKind::Element { tag } => !matches!(tag.as_str(), "script" | "style" | "meta"),
+        NodeKind::Text(text) => !text.trim().is_empty(),
+        NodeKind::Comment(_) => false,
+    }
+}
+
+fn semantic_role(slot: &NodeSlot) -> &'static str {
+    match &slot.kind {
+        NodeKind::Document => "document",
+        NodeKind::Text(_) => "text",
+        NodeKind::Comment(_) => "comment",
+        NodeKind::Element { tag } => match tag.as_str() {
+            "button" => "button",
+            "input" | "textarea" => "textbox",
+            "a" => "link",
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "heading",
+            "table" => "table",
+            "tr" => "row",
+            "td" | "th" => "cell",
+            "form" => "form",
+            "label" => "label",
+            _ => "generic",
+        },
+    }
+}
+
+fn accessible_label(dom: &SlabDom, slot: &NodeSlot) -> String {
+    if let Some(label) = slot.attr("aria-label") {
+        return label.to_owned();
+    }
+    if let Some(sku) = slot.attr("data-sku") {
+        return sku.to_owned();
+    }
+    if let Some(record_id) = slot.attr("data-record-id") {
+        return record_id.to_owned();
+    }
+    match &slot.kind {
+        NodeKind::Document => "document".to_owned(),
+        NodeKind::Text(text) => truncate_label(text.trim()),
+        NodeKind::Comment(_) => String::new(),
+        NodeKind::Element { tag } => {
+            if matches!(
+                tag.as_str(),
+                "button" | "a" | "h1" | "h2" | "h3" | "td" | "th" | "label"
+            ) {
+                let text = dom.text_content(slot.slot_index);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return truncate_label(trimmed);
+                }
+            }
+            if let Some(name) = slot.attr("name") {
+                return name.to_owned();
+            }
+            if let Some(id) = slot.attr("id") {
+                return id.to_owned();
+            }
+            tag.clone()
+        }
+    }
+}
+
+fn truncate_label(text: &str) -> String {
+    const MAX_LABEL_CHARS: usize = 160;
+    if text.chars().count() <= MAX_LABEL_CHARS {
+        return text.to_owned();
+    }
+    text.chars().take(MAX_LABEL_CHARS).collect()
+}
+
+fn build_wire_entry(
+    dom: &SlabDom,
+    slot: &NodeSlot,
+    parent_slot: u32,
+    ordinal: usize,
+) -> WireNodeEntry {
+    let parent_ok = if parent_slot == NO_NODE {
+        NO_PARENT_SLOT
+    } else {
+        parent_slot
+    };
+    let y = (ordinal as f32) * 20.0;
+    WireNodeEntry {
+        slot_index: slot.slot_index,
+        slot_generation: slot.generation,
+        parent_slot: parent_ok,
+        role: semantic_role(slot).to_owned(),
+        label: accessible_label(dom, slot),
+        value: slot.value.clone(),
+        bounds: [0.0, y, 800.0, 20.0],
+    }
+}

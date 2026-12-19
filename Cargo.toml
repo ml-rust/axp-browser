@@ -18,20 +18,30 @@ categories = ["web-programming", "development-tools", "api-bindings"]
 axp-proto = { version = "1.0.0-beta.1", default-features = false }
 
 # External dependencies
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 hmac = "0.12"
+html5ever = "0.40"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+markup5ever = "0.40"
 rkyv = { version = "0.8", features = ["bytecheck"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
+tendril = "0.5"
 thiserror = "2"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros"] }
+url = "2.5"
 zeroize = "1"
 
 # Workspace crates
 axp-browser-proto = { path = "crates/axp-browser-proto", version = "0.1.0" }
 axp-browser-ipc = { path = "crates/axp-browser-ipc", version = "0.1.0" }
+axp-browser-engine-core = { path = "crates/axp-browser-engine-core", version = "0.1.0" }
 axp-browser-present = { path = "crates/axp-browser-present", version = "0.1.0" }
 axp-browser-host = { path = "crates/axp-browser-host", version = "0.1.0" }
 

@@ -1,0 +1,31 @@
+[package]
+name = "axp-browser-engine-core"
+description = "Lightweight HTML5/DOM core renderer backend for axp-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+axp-browser-ipc = { workspace = true }
+bytes = { workspace = true }
+html5ever = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+markup5ever = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tendril = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+[lints]
+workspace = true

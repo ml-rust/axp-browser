@@ -22,6 +22,7 @@ Enforced automatically by `scripts/check-hygiene.sh`. Never break these layer bo
 | `axp-browser-proto` | None | Zero engine, host, IPC, net, sandbox, or `axp-proto` `preview` deps |
 | `axp-browser-sandbox` | None | Zero workspace deps; Linux renderer isolation only |
 | `axp-browser-ipc` | `axp-browser-proto` | Wire framing, `rkyv`+`bytecheck`, `SCM_RIGHTS` only |
+| `axp-browser-engine-core` | `axp-browser-proto`, `axp-browser-ipc` | Zero host, net, sandbox, present, projection, Servo, JS-engine, or GPU/Skia/WebRender deps |
 | `axp-browser-net` | `axp-browser-proto` | Zero engine, projection, present, or host deps; never parse HTML/CSS/JS/images |
 | `axp-browser-projection` | `axp-browser-proto` | Zero JS, paint, Skia, WebRender, net, IPC, sandbox, or host deps |
 | `axp-browser-present` | `axp-browser-proto`, `axp-browser-ipc` | Zero engine, host, or net deps |
