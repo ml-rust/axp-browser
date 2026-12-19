@@ -18,6 +18,7 @@ use crate::js::runtime::JsLimits;
 use crate::js::web_apis::{
     document_query_selector_all, find_first_matching, install_window_web_apis, matches_selector,
 };
+use crate::js::web_std::install_web_std_apis;
 
 const MAX_SCROLL_COORD: f32 = 1_000_000.0;
 
@@ -178,6 +179,7 @@ pub(crate) fn install_dom_globals(
         .build();
 
     install_window_web_apis(context, &window_obj)?;
+    install_web_std_apis(context, &window_obj)?;
     install_mutation_observer(context, &window_obj)?;
     context.register_global_property(js_string!("document"), document_obj, Attribute::all())?;
     context.register_global_property(js_string!("window"), window_obj, Attribute::all())?;

@@ -21,7 +21,9 @@ pub use font_slab::{
 };
 pub use frame::{ArchivedHandshake, FrameHeader, Handshake, HandshakeResolver, MessageTag};
 #[cfg(unix)]
-pub use inherit::{adopt_inherited_stream, inheritable_socketpair};
+pub use inherit::{
+    RENDERER_IPC_FD, adopt_inherited_stream, inheritable_socketpair, prepare_inherited_fd3,
+};
 pub use limits::{
     FRAME_HEADER_BYTES, IPC_MAGIC, IPC_PROTOCOL_VERSION, MAX_FDS_PER_MSG, MAX_FRAME_BYTES,
     MAX_NODES_PER_PATCH, MAX_TREE_DEPTH,

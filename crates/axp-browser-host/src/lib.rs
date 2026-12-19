@@ -9,7 +9,9 @@ mod control;
 mod error;
 mod frame_tree;
 mod oopif;
+mod process_pool;
 mod receipts;
+mod security_policy;
 mod server;
 mod socket_adapter;
 #[cfg(unix)]
@@ -35,7 +37,12 @@ pub use control::{ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, host_protocol_versi
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
 pub use oopif::{OpenerEdge, OpenerOp, OpenerRegistry};
+pub use process_pool::{
+    BfCacheEntry, CoopCoepGroup, MAX_PROCESS_SLOTS, ProcessSlotId, ProcessSwapOutcome,
+    SiteInstanceKey, SiteProcessPool,
+};
 pub use receipts::{DispatchDecision, HOT_RECEIPT_CAPACITY, ReceiptLedger};
+pub use security_policy::{ChildProcessSecurityPolicy, PostMessageRequest, StampedPostMessage};
 pub use server::{
     BROWSER_CAPABILITIES, BrowserServerState, BrowserStateProvider, M1_BROWSER_CAPABILITIES,
     TabRecord, TabSnapshot, build_browser_app_state, build_browser_provider, build_browser_runtime,

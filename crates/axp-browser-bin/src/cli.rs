@@ -55,6 +55,21 @@ pub enum Command {
         #[arg(long)]
         sandbox: bool,
     },
+    /// Connect to a live presentation sideband, receive sealed frames, and optionally dump PPM.
+    Viewer {
+        /// Path to the host-owned Unix domain sideband socket.
+        #[arg(long)]
+        sideband: PathBuf,
+        /// Per-surface authentication token verified alongside `SO_PEERCRED`.
+        #[arg(long)]
+        token: String,
+        /// Optional output path to write the last received frame as binary `P6` PPM.
+        #[arg(long)]
+        dump_ppm: Option<PathBuf>,
+        /// Number of frames to receive and acknowledge (`1..=100`).
+        #[arg(long, default_value_t = 1)]
+        max_frames: u32,
+    },
     /// Print browser and AXP protocol version details.
     Version,
 }
@@ -103,6 +118,12 @@ where
             sandbox,
             allow_loopback,
         } => crate::serve::run_serve(socket, multiprocess, sandbox, allow_loopback),
+        Command::Viewer {
+            sideband,
+            token,
+            dump_ppm,
+            max_frames,
+        } => crate::viewer::run_viewer(sideband, token, dump_ppm, max_frames),
     }
 }
 
@@ -156,6 +177,44 @@ mod tests {
             Command::BenchCore {
                 portal: "http://127.0.0.1:9999".to_owned(),
                 fixture: "B01".to_owned(),
+            }
+        );
+        let viewer_default = Cli::try_parse_from([
+            "axp-browser",
+            "viewer",
+            "--sideband",
+            "/tmp/sideband.sock",
+            "--token",
+            "tok-123",
+        ])?;
+        assert_eq!(
+            viewer_default.command,
+            Command::Viewer {
+                sideband: PathBuf::from("/tmp/sideband.sock"),
+                token: "tok-123".to_owned(),
+                dump_ppm: None,
+                max_frames: 1,
+            }
+        );
+        let viewer_full = Cli::try_parse_from([
+            "axp-browser",
+            "viewer",
+            "--sideband",
+            "/tmp/sideband.sock",
+            "--token",
+            "tok-123",
+            "--dump-ppm",
+            "/tmp/frame.ppm",
+            "--max-frames",
+            "5",
+        ])?;
+        assert_eq!(
+            viewer_full.command,
+            Command::Viewer {
+                sideband: PathBuf::from("/tmp/sideband.sock"),
+                token: "tok-123".to_owned(),
+                dump_ppm: Some(PathBuf::from("/tmp/frame.ppm")),
+                max_frames: 5,
             }
         );
         Ok(())

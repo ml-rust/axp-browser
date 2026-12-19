@@ -1,0 +1,13 @@
+//! Standard Web APIs (`URL`, `URLSearchParams`, `Headers`, `FormData`,
+//! `AbortController`/`AbortSignal`, `queueMicrotask`, `requestAnimationFrame`,
+//! and lazy `<canvas>.getContext('2d')`) for `boa_engine`.
+
+mod abort_sched;
+mod canvas;
+mod collections;
+mod helpers;
+mod url;
+
+pub(crate) use abort_sched::{drain_animation_frames, drain_microtasks};
+pub(crate) use canvas::element_get_context;
+pub(crate) use helpers::install_web_std_apis;

@@ -1758,3 +1758,246 @@ async fn consistent_observe_returns_renderer_unresponsive_on_timeout() -> TestRe
     assert_eq!(err, HostError::RendererUnresponsive { last_known_rev: 7 });
     Ok(())
 }
+
+#[test]
+fn site_process_pool_coop_coep_swap_severs_opener_bumps_epoch_and_clears_bfcache()
+-> Result<(), HostError> {
+    use axp_browser_host::{
+        BfCacheEntry, CoopCoepGroup, OpenerEdge, OpenerRegistry, SiteInstanceKey, SiteProcessPool,
+    };
+
+    assert_eq!(
+        CoopCoepGroup::from_headers(Some("same-origin"), Some("require-corp")),
+        CoopCoepGroup::CrossOriginIsolated
+    );
+    assert_eq!(
+        CoopCoepGroup::from_headers(Some("same-origin"), Some("credentialless")),
+        CoopCoepGroup::CrossOriginIsolated
+    );
+    assert_eq!(
+        CoopCoepGroup::from_headers(Some("same-origin"), None),
+        CoopCoepGroup::Default
+    );
+
+    let mut tree = FrameTree::default();
+    tree.upsert(
+        10,
+        FrameEntry {
+            tab_id: 1,
+            parent_frame_id: None,
+            renderer_pid: 1001,
+            origin_id: 1,
+            document_epoch: 1,
+            surface_id: None,
+            parent_clip_rect: RectF32 {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0,
+            },
+            transform_2d: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            z_order: 0,
+            visible: true,
+        },
+    );
+
+    let mut openers = OpenerRegistry::new();
+    openers.register(OpenerEdge {
+        opener_tab_id: 99,
+        popup_tab_id: 1,
+        opener_origin_id: 1,
+        popup_origin_id: 1,
+        closed: false,
+    })?;
+
+    let mut pool = SiteProcessPool::new();
+    let default_key =
+        SiteInstanceKey::new("profile-a", "https://app.example", CoopCoepGroup::Default)?;
+    let initial = pool.navigate_tab(1, 10, default_key.clone(), &mut tree, &mut openers)?;
+    assert!(!initial.swapped);
+    assert!(!initial.opener_severed);
+    assert_eq!(initial.document_epoch, 1);
+
+    pool.push_bfcache_entry(BfCacheEntry {
+        tab_id: 1,
+        frame_id: 10,
+        document_epoch: 1,
+        slot_id: initial.active_slot,
+    });
+
+    // Same (profile, origin, coop_coep) reuses the process slot without severing opener or BFCache.
+    let same = pool.navigate_tab(1, 10, default_key, &mut tree, &mut openers)?;
+    assert!(!same.swapped);
+    assert_eq!(same.active_slot, initial.active_slot);
+    assert!(!same.opener_severed);
+    assert_eq!(same.cleared_bfcache_entries, 0);
+    assert!(openers.get(1).is_some());
+
+    // Upgrading to CrossOriginIsolated on the same origin forces a full COOP/COEP process swap.
+    let isolated_key = SiteInstanceKey::new(
+        "profile-a",
+        "https://app.example",
+        CoopCoepGroup::CrossOriginIsolated,
+    )?;
+    let swapped = pool.navigate_tab(1, 10, isolated_key, &mut tree, &mut openers)?;
+    assert!(swapped.swapped);
+    assert_ne!(swapped.active_slot, initial.active_slot);
+    assert_eq!(swapped.previous_slot, Some(initial.active_slot));
+    assert!(swapped.opener_severed);
+    assert!(openers.get(1).is_none());
+    assert_eq!(swapped.cleared_bfcache_entries, 1);
+    assert!(pool.bfcache_entries(1).is_empty());
+    assert_eq!(swapped.document_epoch, 2);
+    Ok(())
+}
+
+#[test]
+fn site_process_pool_enforces_profile_isolation_and_max_slots_cap() -> Result<(), HostError> {
+    use axp_browser_host::{CoopCoepGroup, MAX_PROCESS_SLOTS, SiteInstanceKey, SiteProcessPool};
+
+    assert_eq!(MAX_PROCESS_SLOTS, 256);
+    let mut bounded = SiteProcessPool::with_max_slots(2)?;
+    let s1 = bounded.allocate_or_reuse(SiteInstanceKey::new(
+        "p1",
+        "https://a.example",
+        CoopCoepGroup::Default,
+    )?)?;
+    let s2 = bounded.allocate_or_reuse(SiteInstanceKey::new(
+        "p2",
+        "https://a.example",
+        CoopCoepGroup::Default,
+    )?)?;
+    assert_ne!(s1, s2);
+    let cap_err = bounded
+        .allocate_or_reuse(SiteInstanceKey::new(
+            "p1",
+            "https://b.example",
+            CoopCoepGroup::Default,
+        )?)
+        .expect_err("third distinct slot must exceed max_slots=2");
+    assert!(matches!(cap_err, HostError::Server(_)));
+    Ok(())
+}
+
+#[test]
+fn child_process_security_policy_rejects_cross_origin_access() -> Result<(), HostError> {
+    use axp_browser_host::{
+        ChildProcessSecurityPolicy, CoopCoepGroup, ProcessSlotId, SiteInstanceKey,
+    };
+
+    let mut policy = ChildProcessSecurityPolicy::new();
+    let slot_app = ProcessSlotId(1);
+    let slot_widget = ProcessSlotId(2);
+
+    policy.bind_process(
+        slot_app,
+        SiteInstanceKey::new("prof-1", "https://app.example", CoopCoepGroup::Default)?,
+    );
+    policy.bind_process(
+        slot_widget,
+        SiteInstanceKey::new("prof-1", "https://widget.example", CoopCoepGroup::Default)?,
+    );
+    policy.bind_frame(slot_app, 100)?;
+    policy.bind_frame(slot_widget, 200)?;
+
+    policy.check_cookie_access(slot_app, "prof-1", "https://app.example")?;
+    policy.check_storage_access(slot_app, "prof-1", "https://app.example")?;
+    policy.check_frame_access(slot_app, 100)?;
+
+    assert!(matches!(
+        policy.check_cookie_access(slot_app, "prof-1", "https://widget.example"),
+        Err(HostError::SiteIsolationViolation(_))
+    ));
+    assert!(matches!(
+        policy.check_storage_access(slot_app, "prof-1", "https://widget.example"),
+        Err(HostError::SiteIsolationViolation(_))
+    ));
+    assert!(matches!(
+        policy.check_cookie_access(slot_app, "prof-2", "https://app.example"),
+        Err(HostError::SiteIsolationViolation(_))
+    ));
+    assert!(matches!(
+        policy.check_frame_access(slot_app, 200),
+        Err(HostError::SiteIsolationViolation(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn child_process_security_policy_stamps_authoritative_post_message_origin() -> Result<(), HostError>
+{
+    use axp_browser_host::{
+        ChildProcessSecurityPolicy, CoopCoepGroup, PostMessageRequest, ProcessSlotId,
+        SiteInstanceKey,
+    };
+
+    let mut policy = ChildProcessSecurityPolicy::new();
+    let slot_app = ProcessSlotId(1);
+    let slot_widget = ProcessSlotId(2);
+    let slot_other_profile = ProcessSlotId(3);
+
+    policy.bind_process(
+        slot_app,
+        SiteInstanceKey::new("prof-1", "https://app.example", CoopCoepGroup::Default)?,
+    );
+    policy.bind_process(
+        slot_widget,
+        SiteInstanceKey::new("prof-1", "https://widget.example", CoopCoepGroup::Default)?,
+    );
+    policy.bind_process(
+        slot_other_profile,
+        SiteInstanceKey::new("prof-2", "https://app.example", CoopCoepGroup::Default)?,
+    );
+    policy.bind_frame(slot_app, 100)?;
+    policy.bind_frame(slot_widget, 200)?;
+    policy.bind_frame(slot_other_profile, 300)?;
+
+    // Compromised renderer spoofs claimed_origin; host must stamp from SiteInstanceKey.
+    let stamped = policy.validate_post_message(&PostMessageRequest {
+        source_slot: slot_widget,
+        source_frame_id: 200,
+        target_frame_id: 100,
+        target_origin: "https://app.example",
+        claimed_origin: Some("https://app.example"),
+        payload: "{\"ping\":1}",
+    })?;
+    assert_eq!(stamped.source_slot, slot_widget);
+    assert_eq!(stamped.target_slot, slot_app);
+    assert_eq!(stamped.event_origin, "https://widget.example");
+    assert_eq!(stamped.payload, "{\"ping\":1}");
+
+    assert!(matches!(
+        policy.validate_post_message(&PostMessageRequest {
+            source_slot: slot_widget,
+            source_frame_id: 100,
+            target_frame_id: 200,
+            target_origin: "*",
+            claimed_origin: None,
+            payload: "spoof",
+        }),
+        Err(HostError::SiteIsolationViolation(_))
+    ));
+    assert!(matches!(
+        policy.validate_post_message(&PostMessageRequest {
+            source_slot: slot_widget,
+            source_frame_id: 200,
+            target_frame_id: 100,
+            target_origin: "https://other.example",
+            claimed_origin: None,
+            payload: "mismatch",
+        }),
+        Err(HostError::SiteIsolationViolation(_))
+    ));
+    assert!(matches!(
+        policy.validate_post_message(&PostMessageRequest {
+            source_slot: slot_app,
+            source_frame_id: 100,
+            target_frame_id: 300,
+            target_origin: "*",
+            claimed_origin: None,
+            payload: "cross-profile",
+        }),
+        Err(HostError::SiteIsolationViolation(_))
+    ));
+    Ok(())
+}

@@ -1,0 +1,420 @@
+//! Lazy `<canvas>.getContext('2d')` JS bindings backed by [`Canvas2D`].
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use boa_engine::object::ObjectInitializer;
+use boa_engine::object::builtins::JsArray;
+use boa_engine::property::Attribute;
+use boa_engine::{
+    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
+    NativeFunction, Trace, js_string,
+};
+use url::Url;
+
+use crate::canvas2d::Canvas2D;
+use crate::js::dom_bridge::with_bridge;
+use crate::js::element::{read_handle_from_value, require_live_handle};
+
+use super::helpers::{make_fn, read_str_arg};
+
+const MAX_CANVAS_SURFACES: usize = 32;
+const DEFAULT_CANVAS_WIDTH: u32 = 300;
+const DEFAULT_CANVAS_HEIGHT: u32 = 150;
+
+#[derive(Default, Trace, Finalize, JsData)]
+struct CanvasStore {
+    #[unsafe_ignore_trace]
+    surfaces: RefCell<HashMap<(u32, u32), Canvas2D>>,
+}
+
+#[derive(Clone, Trace, Finalize, JsData)]
+struct CanvasCtxHandle {
+    #[unsafe_ignore_trace]
+    slot: u32,
+    #[unsafe_ignore_trace]
+    generation: u32,
+}
+
+pub(super) fn install_canvas_store(context: &mut Context) {
+    context.insert_data(CanvasStore::default());
+}
+
+/// Implementation of `canvas.getContext(contextId)` wired on `ElementHandle`.
+///
+/// Allocates the offscreen [`Canvas2D`] surface lazily only on `getContext('2d')`
+/// for live `<canvas>` elements.
+pub(crate) fn element_get_context(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let kind = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    if kind != "2d" {
+        return Ok(JsValue::null());
+    }
+    let dims = with_bridge(context, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        if !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("canvas")) {
+            return None;
+        }
+        let width = parse_canvas_dim(node.attr("width"), DEFAULT_CANVAS_WIDTH);
+        let height = parse_canvas_dim(node.attr("height"), DEFAULT_CANVAS_HEIGHT);
+        Some((width, height))
+    })?;
+    let Some((width, height)) = dims else {
+        return Ok(JsValue::null());
+    };
+    let key = (handle.slot, handle.generation);
+    {
+        let store = context
+            .get_data::<CanvasStore>()
+            .ok_or_else(|| JsNativeError::error().with_message("canvas store not initialized"))?;
+        let mut map = store
+            .surfaces
+            .try_borrow_mut()
+            .map_err(|_| JsNativeError::error().with_message("canvas store re-entrancy error"))?;
+        if !map.contains_key(&key) {
+            if map.len() >= MAX_CANVAS_SURFACES {
+                return Err(JsNativeError::range()
+                    .with_message("maximum active canvas surfaces exceeded")
+                    .into());
+            }
+            let surface = Canvas2D::new(width, height)
+                .map_err(|e| JsNativeError::range().with_message(e.to_string()))?;
+            map.insert(key, surface);
+        }
+    }
+    Ok(build_canvas_ctx_object(
+        CanvasCtxHandle {
+            slot: handle.slot,
+            generation: handle.generation,
+        },
+        context,
+    )
+    .into())
+}
+
+fn parse_canvas_dim(raw: Option<&str>, default: u32) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(default)
+}
+
+fn build_canvas_ctx_object(handle: CanvasCtxHandle, ctx: &mut Context) -> JsObject {
+    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
+    let fill_g = make_fn(ctx, "get fillStyle", 0, c2d_get_fill_style);
+    let fill_s = make_fn(ctx, "set fillStyle", 1, c2d_set_fill_style);
+    let stroke_g = make_fn(ctx, "get strokeStyle", 0, c2d_get_stroke_style);
+    let stroke_s = make_fn(ctx, "set strokeStyle", 1, c2d_set_stroke_style);
+    let lw_g = make_fn(ctx, "get lineWidth", 0, c2d_get_line_width);
+    let lw_s = make_fn(ctx, "set lineWidth", 1, c2d_set_line_width);
+    ObjectInitializer::with_native_data(handle, ctx)
+        .accessor(js_string!("fillStyle"), Some(fill_g), Some(fill_s), attrs)
+        .accessor(
+            js_string!("strokeStyle"),
+            Some(stroke_g),
+            Some(stroke_s),
+            attrs,
+        )
+        .accessor(js_string!("lineWidth"), Some(lw_g), Some(lw_s), attrs)
+        .function(
+            NativeFunction::from_fn_ptr(c2d_fill_rect),
+            js_string!("fillRect"),
+            4,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(c2d_stroke_rect),
+            js_string!("strokeRect"),
+            4,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(c2d_clear_rect),
+            js_string!("clearRect"),
+            4,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(c2d_begin_path),
+            js_string!("beginPath"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(c2d_move_to),
+            js_string!("moveTo"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(c2d_line_to),
+            js_string!("lineTo"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(c2d_close_path),
+            js_string!("closePath"),
+            0,
+        )
+        .function(NativeFunction::from_fn_ptr(c2d_fill), js_string!("fill"), 0)
+        .function(
+            NativeFunction::from_fn_ptr(c2d_stroke),
+            js_string!("stroke"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(c2d_get_image_data),
+            js_string!("getImageData"),
+            4,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(c2d_draw_image),
+            js_string!("drawImage"),
+            3,
+        )
+        .build()
+}
+
+fn with_canvas_mut<R>(
+    this: &JsValue,
+    ctx: &Context,
+    f: impl FnOnce(&mut Canvas2D) -> JsResult<R>,
+) -> JsResult<R> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid CanvasRenderingContext2D"))?;
+    let handle = obj
+        .downcast_ref::<CanvasCtxHandle>()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid CanvasRenderingContext2D"))?;
+    let key = (handle.slot, handle.generation);
+    let store = ctx
+        .get_data::<CanvasStore>()
+        .ok_or_else(|| JsNativeError::error().with_message("canvas store not initialized"))?;
+    let mut map = store
+        .surfaces
+        .try_borrow_mut()
+        .map_err(|_| JsNativeError::error().with_message("canvas store re-entrancy error"))?;
+    let canvas = map
+        .get_mut(&key)
+        .ok_or_else(|| JsNativeError::error().with_message("canvas surface not found"))?;
+    f(canvas)
+}
+
+fn c2d_get_fill_style(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let s = with_canvas_mut(this, ctx, |c| Ok(c.fill_style().to_owned()))?;
+    Ok(JsString::from(s).into())
+}
+
+fn c2d_set_fill_style(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let s = read_str_arg(args, 0, "fillStyle", ctx)?;
+    with_canvas_mut(this, ctx, |c| {
+        c.set_fill_style(&s);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_get_stroke_style(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let s = with_canvas_mut(this, ctx, |c| Ok(c.stroke_style().to_owned()))?;
+    Ok(JsString::from(s).into())
+}
+
+fn c2d_set_stroke_style(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let s = read_str_arg(args, 0, "strokeStyle", ctx)?;
+    with_canvas_mut(this, ctx, |c| {
+        c.set_stroke_style(&s);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_get_line_width(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let w = with_canvas_mut(this, ctx, |c| Ok(c.line_width()))?;
+    Ok(JsValue::from(w))
+}
+
+fn c2d_set_line_width(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let w = args.get_or_undefined(0).to_number(ctx)?;
+    with_canvas_mut(this, ctx, |c| {
+        c.set_line_width(w);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn read_rect_args(args: &[JsValue], ctx: &mut Context) -> JsResult<(f64, f64, f64, f64)> {
+    Ok((
+        args.get_or_undefined(0).to_number(ctx)?,
+        args.get_or_undefined(1).to_number(ctx)?,
+        args.get_or_undefined(2).to_number(ctx)?,
+        args.get_or_undefined(3).to_number(ctx)?,
+    ))
+}
+
+fn c2d_fill_rect(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (x, y, w, h) = read_rect_args(args, ctx)?;
+    with_canvas_mut(this, ctx, |c| {
+        c.fill_rect(x, y, w, h);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_stroke_rect(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (x, y, w, h) = read_rect_args(args, ctx)?;
+    with_canvas_mut(this, ctx, |c| {
+        c.stroke_rect(x, y, w, h);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_clear_rect(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (x, y, w, h) = read_rect_args(args, ctx)?;
+    with_canvas_mut(this, ctx, |c| {
+        c.clear_rect(x, y, w, h);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_begin_path(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_canvas_mut(this, ctx, |c| {
+        c.begin_path();
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_move_to(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let x = args.get_or_undefined(0).to_number(ctx)?;
+    let y = args.get_or_undefined(1).to_number(ctx)?;
+    with_canvas_mut(this, ctx, |c| {
+        c.move_to(x, y);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_line_to(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let x = args.get_or_undefined(0).to_number(ctx)?;
+    let y = args.get_or_undefined(1).to_number(ctx)?;
+    with_canvas_mut(this, ctx, |c| {
+        c.line_to(x, y);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_close_path(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_canvas_mut(this, ctx, |c| {
+        c.close_path();
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_fill(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_canvas_mut(this, ctx, |c| {
+        c.fill();
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_stroke(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_canvas_mut(this, ctx, |c| {
+        c.stroke();
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_get_image_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let sx = args.get_or_undefined(0).to_i32(ctx)?;
+    let sy = args.get_or_undefined(1).to_i32(ctx)?;
+    let sw = args.get_or_undefined(2).to_i32(ctx)?;
+    let sh = args.get_or_undefined(3).to_i32(ctx)?;
+    let img = with_canvas_mut(this, ctx, |c| {
+        c.get_image_data(sx, sy, sw, sh)
+            .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+    })?;
+    let data_arr = JsArray::new(ctx);
+    for byte in img.data {
+        data_arr.push(JsValue::from(byte), ctx)?;
+    }
+    Ok(ObjectInitializer::new(ctx)
+        .property(
+            js_string!("width"),
+            JsValue::from(img.width),
+            Attribute::READONLY | Attribute::ENUMERABLE,
+        )
+        .property(
+            js_string!("height"),
+            JsValue::from(img.height),
+            Attribute::READONLY | Attribute::ENUMERABLE,
+        )
+        .property(
+            js_string!("data"),
+            data_arr,
+            Attribute::READONLY | Attribute::ENUMERABLE,
+        )
+        .build()
+        .into())
+}
+
+fn c2d_draw_image(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let img_arg = args.get_or_undefined(0);
+    let (src_opt, has_cors) = extract_image_origin_info(img_arg, ctx)?;
+    if let Some(src) = src_opt
+        && !has_cors
+        && is_cross_origin_src(&src, ctx)?
+    {
+        with_canvas_mut(this, ctx, |c| {
+            c.mark_tainted();
+            Ok(())
+        })?;
+    }
+    Ok(JsValue::undefined())
+}
+
+fn extract_image_origin_info(val: &JsValue, ctx: &mut Context) -> JsResult<(Option<String>, bool)> {
+    if let Some(handle) = read_handle_from_value(val) {
+        return with_bridge(ctx, |state| {
+            let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+                return (None, false);
+            };
+            (
+                node.attr("src").map(str::to_owned),
+                node.attr("crossorigin").is_some(),
+            )
+        });
+    }
+    if let Some(obj) = val.as_object() {
+        let src_val = obj.get(js_string!("src"), ctx)?;
+        if !src_val.is_undefined() && !src_val.is_null() {
+            let src = src_val.to_string(ctx)?.to_std_string_escaped();
+            let cors_val = obj.get(js_string!("crossOrigin"), ctx)?;
+            let has_cors = !cors_val.is_undefined() && !cors_val.is_null();
+            return Ok((Some(src), has_cors));
+        }
+    }
+    Ok((None, false))
+}
+
+fn is_cross_origin_src(src: &str, ctx: &Context) -> JsResult<bool> {
+    let Ok(parsed) = Url::parse(src.trim()) else {
+        return Ok(false);
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Ok(false);
+    }
+    let base = with_bridge(ctx, |state| state.base_url.clone())?;
+    let Some(base_parsed) = base.and_then(|b| Url::parse(&b).ok()) else {
+        return Ok(true);
+    };
+    let same = parsed.scheme() == base_parsed.scheme()
+        && parsed.host_str() == base_parsed.host_str()
+        && parsed.port_or_known_default() == base_parsed.port_or_known_default();
+    Ok(!same)
+}

@@ -114,6 +114,181 @@ fn serve_cli_rejects_sandbox_without_multiprocess() {
     assert_eq!(code, ExitCode::from(2));
 }
 
+#[test]
+fn viewer_cli_parses_and_rejects_empty_token_or_zero_frames() -> TestResult {
+    use axp_browser_bin::{Cli, Command};
+    use clap::Parser as _;
+
+    let parsed = Cli::try_parse_from([
+        "axp-browser",
+        "viewer",
+        "--sideband",
+        "/tmp/axp-viewer.sock",
+        "--token",
+        "viewer-token",
+        "--dump-ppm",
+        "/tmp/axp-viewer.ppm",
+        "--max-frames",
+        "2",
+    ])?;
+    assert_eq!(
+        parsed.command,
+        Command::Viewer {
+            sideband: PathBuf::from("/tmp/axp-viewer.sock"),
+            token: "viewer-token".to_owned(),
+            dump_ppm: Some(PathBuf::from("/tmp/axp-viewer.ppm")),
+            max_frames: 2,
+        }
+    );
+
+    assert_eq!(
+        run_from([
+            "axp-browser",
+            "viewer",
+            "--sideband",
+            "/tmp/axp-viewer.sock",
+            "--token",
+            "",
+        ]),
+        ExitCode::from(2)
+    );
+    assert_eq!(
+        run_from([
+            "axp-browser",
+            "viewer",
+            "--sideband",
+            "/tmp/axp-viewer.sock",
+            "--token",
+            "viewer-token",
+            "--max-frames",
+            "0",
+        ]),
+        ExitCode::from(2)
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn render_viewer_test_frame() -> TestResult<axp_browser_engine_core::RasterFrame> {
+    use axp_browser_engine_core::{
+        PaintContext, Viewport, compute_layout, compute_styles, parse_html_chunked,
+        render_rgba_with_resources,
+    };
+
+    let html = r#"<!doctype html>
+<html>
+<head>
+<style>
+  body { background-color: #102030; }
+  .panel { display: block; width: 48px; height: 24px; background-color: #ff6600; }
+</style>
+</head>
+<body><div class="panel">Viewer</div></body>
+</html>
+"#;
+    let dom = parse_html_chunked(html);
+    let styles = compute_styles(&dom);
+    let layout = compute_layout(
+        &dom,
+        &styles,
+        Viewport {
+            width: 64.0,
+            height: 48.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        },
+    );
+    Ok(render_rgba_with_resources(
+        &dom,
+        &layout,
+        &styles,
+        &PaintContext::default(),
+        64,
+        48,
+    )?)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn viewer_receives_vello_cpu_memfd_frame_and_dumps_p6_ppm() -> TestResult {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    use axp_browser_bin::run_viewer;
+    use axp_browser_present::validate_sideband_dir;
+    use tokio::net::UnixListener;
+
+    let frame = render_viewer_test_frame()?;
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 48);
+    assert!(frame.rgba.iter().any(|&b| b != 0));
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("axp-viewer-e2e-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    validate_sideband_dir(&dir)?;
+
+    let sideband_path = dir.join("sideband.sock");
+    let ppm_path = dir.join("frame.ppm");
+    let token = "e2e-viewer-sideband-token".to_owned();
+    let uid = std::fs::metadata("/proc/self")?.uid();
+    let listener = UnixListener::bind(&sideband_path)?;
+
+    let server_token = token.clone();
+    let expected_rgba = frame.rgba.clone();
+    let server_task: JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>> =
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut server =
+                SidebandServer::authenticate_viewer(stream, &server_token, uid).await?;
+            let meta = SidebandFrameMeta {
+                frame_id: 7,
+                viewport_revision: 3,
+                width: frame.width,
+                height: frame.height,
+                damage: DamageRect {
+                    x: 0,
+                    y: 0,
+                    width: frame.width,
+                    height: frame.height,
+                },
+                byte_len: u64::try_from(expected_rgba.len())?,
+            };
+            server.send_frame(&meta, &expected_rgba).await?;
+            let ack = server.recv_input().await?;
+            assert_eq!(ack, ViewerInputEvent::AckFrame { frame_id: 7 });
+            Ok(())
+        });
+
+    let viewer_sideband = sideband_path.clone();
+    let viewer_ppm = ppm_path.clone();
+    let exit_code = tokio::task::spawn_blocking(move || {
+        run_viewer(viewer_sideband, token, Some(viewer_ppm), 1)
+    })
+    .await?;
+    assert_eq!(exit_code, ExitCode::SUCCESS);
+    server_task.await?.map_err(|err| err.to_string())?;
+
+    let ppm_bytes = std::fs::read(&ppm_path)?;
+    let header = b"P6\n64 48\n255\n";
+    assert!(ppm_bytes.starts_with(header));
+    let rgb = &ppm_bytes[header.len()..];
+    assert_eq!(rgb.len(), 64 * 48 * 3);
+    for (rgb_px, rgba_px) in rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(frame.rgba.as_chunks::<4>().0)
+    {
+        assert_eq!(rgb_px.as_slice(), &rgba_px[..3]);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 #[cfg(unix)]
 struct DaemonGuard {
     child: std::process::Child,

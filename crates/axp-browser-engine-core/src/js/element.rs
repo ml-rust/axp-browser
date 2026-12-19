@@ -16,6 +16,7 @@ use crate::js::observer::{
 };
 use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
 use crate::js::web_apis::{element_get_class_list, element_remove_attribute};
+use crate::js::web_std::element_get_context;
 
 const MAX_PARENT_HOPS: usize = 512;
 
@@ -268,6 +269,11 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
         .function(
             NativeFunction::from_fn_ptr(element_attach_shadow),
             js_string!("attachShadow"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_get_context),
+            js_string!("getContext"),
             1,
         );
     attach_element_accessors(&mut builder, accessors);

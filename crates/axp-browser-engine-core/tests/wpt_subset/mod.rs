@@ -8,9 +8,9 @@
 //! 5. Accessibility, forms, and history (`wpt_accname_forms_*`)
 
 use axp_browser_engine_core::{
-    Color, CoreEngineError, Display, FindQuery, HitTestOutcome, JsLimits, SlabDom, Viewport,
-    compute_layout, compute_styles, execute_document_scripts, find_nodes, parse_html_chunked,
-    project_snapshot, project_snapshot_with_layout,
+    Canvas2D, Color, CoreEngineError, Display, FindQuery, HitTestOutcome, JsLimits, MAX_CANVAS_DIM,
+    SlabDom, Viewport, compute_layout, compute_styles, execute_document_scripts, find_nodes,
+    parse_html_chunked, project_snapshot, project_snapshot_with_layout,
 };
 use axp_browser_ipc::check_patch_limits;
 
@@ -986,4 +986,210 @@ fn wpt_shadow_dom_rejects_duplicate_attach_and_invalid_mode() {
         execute_document_scripts(&mut parse_html_chunked(insert_closed), JsLimits::default()),
         Err(CoreEngineError::Script(_))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Standard Web APIs & Lazy Canvas2D
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wpt_web_apis_canvas2d_draw_readback_and_taint_rejection() {
+    let lazy = Canvas2D::new(32, 32);
+    assert!(lazy.is_ok());
+    if let Ok(c) = lazy {
+        assert!(!c.is_allocated());
+        assert!(c.is_origin_clean());
+    }
+    assert!(Canvas2D::new(MAX_CANVAS_DIM + 1, 16).is_err());
+
+    let html = r#"<!doctype html><html><body>
+        <div id="not-canvas"></div>
+        <canvas id="c" width="32" height="32"></canvas>
+        <img id="ximg" src="https://cross-origin.example/secret.png">
+        <script>
+            const divCtx = document.getElementById('not-canvas').getContext('2d');
+            const canvas = document.getElementById('c');
+            const webgl = canvas.getContext('webgl');
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ff0000';
+            ctx.fillRect(0, 0, 16, 16);
+            ctx.clearRect(4, 4, 4, 4);
+            ctx.fillStyle = 'rgb(0, 0, 255)';
+            ctx.beginPath();
+            ctx.moveTo(16, 0);
+            ctx.lineTo(32, 0);
+            ctx.lineTo(32, 16);
+            ctx.lineTo(16, 16);
+            ctx.closePath();
+            ctx.fill();
+            ctx.strokeStyle = 'lime';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(2, 20, 10, 10);
+
+            const red = ctx.getImageData(1, 1, 1, 1);
+            const cleared = ctx.getImageData(5, 5, 1, 1);
+            const blue = ctx.getImageData(24, 8, 1, 1);
+            console.log(
+                divCtx === null,
+                webgl === null,
+                red.data.join(','),
+                cleared.data.join(','),
+                blue.data.join(',')
+            );
+
+            ctx.drawImage(document.getElementById('ximg'), 0, 0);
+            let taintedBlocked = false;
+            try {
+                ctx.getImageData(0, 0, 1, 1);
+            } catch (err) {
+                taintedBlocked = String(err).indexOf('SecurityError') !== -1;
+            }
+            console.log('tainted:' + taintedBlocked);
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok(), "unexpected script error: {outcome:?}");
+    assert_eq!(
+        outcome.unwrap_or_default().console_logs,
+        vec![
+            "true true 255,0,0,255 0,0,0,0 0,0,255,255".to_owned(),
+            "tainted:true".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn wpt_web_apis_url_and_search_params() {
+    let html = r#"<!doctype html><html><body><script>
+        const u = new URL('/api/items?b=2&a=1#top', 'https://example.com:8443/base/');
+        u.searchParams.append('a', '3');
+        const allA = u.searchParams.getAll('a').join('+');
+        u.searchParams.set('b', '9');
+        u.searchParams.sort();
+        console.log(
+            u.origin,
+            u.protocol,
+            u.hostname,
+            u.port,
+            u.pathname,
+            u.hash,
+            allA,
+            u.search
+        );
+
+        const sp = new URLSearchParams('x=1&y=2&x=3');
+        sp.delete('y');
+        console.log(sp.has('x'), sp.has('y'), sp.size, sp.toString());
+
+        let invalidThrew = false;
+        try {
+            new URL('not a valid url');
+        } catch (err) {
+            invalidThrew = true;
+        }
+        console.log('invalid:' + invalidThrew);
+    </script></body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok(), "unexpected script error: {outcome:?}");
+    assert_eq!(
+        outcome.unwrap_or_default().console_logs,
+        vec![
+            "https://example.com:8443 https: example.com 8443 /api/items #top 1+3 ?a=1&a=3&b=9"
+                .to_owned(),
+            "true false 2 x=1&x=3".to_owned(),
+            "invalid:true".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn wpt_web_apis_headers_form_data_and_abort_controller() {
+    let html = r#"<!doctype html><html><body><script>
+        const h = new Headers({ 'X-Trace': 'abc' });
+        h.append('x-trace', 'def');
+        h.set('Content-Type', 'application/json');
+        let crlfRejected = false;
+        try {
+            h.set('X-Bad', "a\r\nb");
+        } catch (err) {
+            crlfRejected = true;
+        }
+        console.log(h.get('X-TRACE'), h.has('content-type'), crlfRejected);
+
+        const fd = new FormData();
+        fd.append('tag', 'rust');
+        fd.append('tag', 'axp');
+        fd.set('name', 'browser');
+        console.log(fd.get('name'), fd.getAll('tag').join(','), fd.has('tag'));
+
+        const ac = new AbortController();
+        const fired = [];
+        ac.signal.onabort = function (ev) { fired.push('on:' + ev.type); };
+        ac.signal.addEventListener('abort', function () { fired.push('ev'); });
+        const before = ac.signal.aborted;
+        ac.abort('user-cancel');
+        ac.abort('ignored-second');
+        let threwReason = '';
+        try {
+            ac.signal.throwIfAborted();
+        } catch (r) {
+            threwReason = String(r);
+        }
+        const preAborted = AbortSignal.abort('preset');
+        console.log(
+            before,
+            ac.signal.aborted,
+            ac.signal.reason,
+            fired.join('+'),
+            threwReason,
+            preAborted.aborted,
+            preAborted.reason
+        );
+    </script></body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok(), "unexpected script error: {outcome:?}");
+    assert_eq!(
+        outcome.unwrap_or_default().console_logs,
+        vec![
+            "abc, def true true".to_owned(),
+            "browser rust,axp true".to_owned(),
+            "false true user-cancel on:abort+ev user-cancel true preset".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn wpt_web_apis_queue_microtask_and_animation_frame() {
+    let html = r#"<!doctype html><html><body><div id="out"></div><script>
+        const order = [];
+        setTimeout(function () {
+            order.push('timeout');
+            document.getElementById('out').setText(order.join(','));
+        }, 0);
+        const canceledId = requestAnimationFrame(function () {
+            order.push('canceled');
+        });
+        cancelAnimationFrame(canceledId);
+        requestAnimationFrame(function (ts) {
+            order.push('raf:' + (ts > 0));
+            requestAnimationFrame(function () {
+                order.push('nested-raf-should-not-run-this-tick');
+            });
+        });
+        queueMicrotask(function () {
+            order.push('micro1');
+            queueMicrotask(function () {
+                order.push('micro2');
+            });
+        });
+        order.push('sync');
+    </script></body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok(), "unexpected script error: {outcome:?}");
+    let out = slot_by_id(&dom, "out").unwrap_or(0);
+    assert_eq!(dom.text_content(out), "sync,micro1,micro2,raf:true,timeout");
 }

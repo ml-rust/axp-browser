@@ -7,6 +7,57 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
+/// Canonical inherited IPC descriptor number (`FD 3`) expected by sandboxed renderer children.
+pub const RENDERER_IPC_FD: i32 = 3;
+
+/// Async-signal-safe helper moving `raw_fd` onto [`RENDERER_IPC_FD`] (`FD 3`) with
+/// `FD_CLOEXEC` cleared so a spawned renderer child inherits it across `exec`.
+///
+/// Performs zero heap allocations and invokes only POSIX async-signal-safe syscalls
+/// (`fcntl` and `dup2`), making it safe to call inside `CommandExt::pre_exec`.
+///
+/// - When `raw_fd == RENDERER_IPC_FD`, clears `FD_CLOEXEC` in place via `fcntl`.
+/// - Otherwise duplicates `raw_fd` onto [`RENDERER_IPC_FD`] via `dup2` (which atomically
+///   clears `FD_CLOEXEC` on descriptor `3`), retrying on `EINTR`.
+pub fn prepare_inherited_fd3(raw_fd: i32) -> io::Result<()> {
+    if raw_fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+
+    if raw_fd == RENDERER_IPC_FD {
+        // SAFETY: `fcntl(F_GETFD)` reads integer descriptor flags without dereferencing pointers
+        // and is async-signal-safe per POSIX.
+        let flags = unsafe { libc::fcntl(RENDERER_IPC_FD, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let updated = flags & !libc::FD_CLOEXEC;
+        if updated != flags {
+            // SAFETY: `fcntl(F_SETFD)` writes integer descriptor flags without dereferencing
+            // pointers and is async-signal-safe per POSIX.
+            let rc = unsafe { libc::fcntl(RENDERER_IPC_FD, libc::F_SETFD, updated) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        return Ok(());
+    }
+
+    loop {
+        // SAFETY: `dup2` duplicates a valid descriptor onto `RENDERER_IPC_FD` (`3`) with
+        // `FD_CLOEXEC` cleared, touches no Rust memory, and is async-signal-safe per POSIX.
+        let rc = unsafe { libc::dup2(raw_fd, RENDERER_IPC_FD) };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
 /// Create a Unix `socketpair` whose child end is inheritable across `exec`.
 ///
 /// Keeps `FD_CLOEXEC` set on the returned parent `UnixStream` and clears it
@@ -23,10 +74,10 @@ pub fn inheritable_socketpair() -> io::Result<(UnixStream, OwnedFd)> {
 /// Rejects standard descriptors (`< 3`) and non-socket descriptors, sets `FD_CLOEXEC`
 /// so grandchild processes cannot inherit it, and transfers ownership to a `UnixStream`.
 pub fn adopt_inherited_stream(raw_fd: i32) -> io::Result<UnixStream> {
-    if raw_fd < 3 {
+    if raw_fd < RENDERER_IPC_FD {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("inherited ipc fd must be >= 3, got {raw_fd}"),
+            format!("inherited ipc fd must be >= {RENDERER_IPC_FD}, got {raw_fd}"),
         ));
     }
 
@@ -113,4 +164,16 @@ fn get_socket_opt(fd: RawFd, optname: libc::c_int) -> io::Result<libc::c_int> {
         ));
     }
     Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_inherited_fd3_rejects_negative_fd() {
+        assert_eq!(RENDERER_IPC_FD, 3);
+        let err = prepare_inherited_fd3(-1).expect_err("negative fd must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
 }

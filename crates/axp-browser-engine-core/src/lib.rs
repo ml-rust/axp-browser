@@ -1,5 +1,6 @@
 //! Lightweight HTML5/DOM core renderer backend (`R1` Candidate B) for `axp-browser`.
 
+mod canvas2d;
 mod css;
 mod dom;
 mod engine;
@@ -11,6 +12,7 @@ mod project;
 mod raster;
 mod subresource;
 
+pub use canvas2d::{Canvas2D, CanvasImageData, MAX_CANVAS_BYTES, MAX_CANVAS_DIM};
 pub use css::{
     AlignItems, BoxEdges, Color, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack,
     JustifyContent, Length, MAX_GRID_TRACKS, Position, StyleMap, Visibility, compute_styles,

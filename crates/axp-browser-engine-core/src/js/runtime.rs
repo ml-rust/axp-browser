@@ -10,6 +10,7 @@ use crate::error::CoreEngineError;
 use crate::js::dom_bridge::{DomBridgeState, install_dom_globals};
 use crate::js::observer::drain_mutation_observers;
 use crate::js::web_apis::drain_timers;
+use crate::js::web_std::{drain_animation_frames, drain_microtasks};
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 
@@ -141,9 +142,12 @@ fn run_scripts_with_partial(
         for source in scripts {
             context.eval(Source::from_bytes(*source))?;
             scripts_executed = scripts_executed.saturating_add(1);
+            drain_microtasks(&mut context)?;
         }
         drain_mutation_observers(&mut context)?;
+        drain_animation_frames(&mut context)?;
         drain_timers(&mut context)?;
+        drain_microtasks(&mut context)?;
         Ok(())
     });
 
