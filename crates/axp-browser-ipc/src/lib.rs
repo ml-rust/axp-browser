@@ -4,6 +4,8 @@
 mod error;
 mod frame;
 mod limits;
+mod messages;
+mod transport;
 
 pub use error::IpcError;
 pub use frame::{ArchivedHandshake, FrameHeader, Handshake, HandshakeResolver, MessageTag};
@@ -11,3 +13,13 @@ pub use limits::{
     FRAME_HEADER_BYTES, IPC_MAGIC, IPC_PROTOCOL_VERSION, MAX_FDS_PER_MSG, MAX_FRAME_BYTES,
     MAX_NODES_PER_PATCH, MAX_TREE_DEPTH,
 };
+pub use messages::{
+    ArchivedHostToRenderer, ArchivedRendererToHost, ArchivedWireActionOp,
+    ArchivedWireGeometryScrollDelta, ArchivedWireNodeEntry, ArchivedWireNodeRef,
+    ArchivedWireObservation, ArchivedWireProjectionPatch, ArchivedWireRequest,
+    ArchivedWireResponse, HostToRenderer, NO_PARENT_SLOT, RendererToHost, WireActionOp,
+    WireGeometryScrollDelta, WireNodeEntry, WireNodeRef, WireObservation, WireProjectionPatch,
+    WireRequest, WireResponse, check_patch_limits, decode_checked_patch, decode_checked_request,
+    decode_checked_response, encode_checked_patch, encode_checked_request, encode_checked_response,
+};
+pub use transport::{FramedReader, FramedTransport, FramedWriter};

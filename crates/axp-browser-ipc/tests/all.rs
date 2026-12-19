@@ -1,6 +1,13 @@
-//! Consolidated integration smoke tests for `axp-browser-ipc`.
+//! Consolidated integration tests for `axp-browser-ipc`.
 
-use axp_browser_ipc::{FrameHeader, Handshake, IpcError, MessageTag};
+use axp_browser_ipc::{
+    FrameHeader, FramedTransport, Handshake, HostToRenderer, IpcError, MAX_FRAME_BYTES,
+    MAX_NODES_PER_PATCH, MAX_TREE_DEPTH, MessageTag, NO_PARENT_SLOT, RendererToHost, WireActionOp,
+    WireNodeEntry, WireObservation, WireProjectionPatch, WireRequest, WireResponse,
+    decode_checked_patch, encode_checked_patch,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
 
 #[test]
 fn handshake_and_frame_header_round_trip() -> Result<(), IpcError> {
@@ -14,4 +21,164 @@ fn handshake_and_frame_header_round_trip() -> Result<(), IpcError> {
     let decoded_handshake = Handshake::decode_checked(&payload)?;
     decoded_handshake.check_against("0.1.0", "renderer")?;
     Ok(())
+}
+
+#[tokio::test]
+async fn socketpair_handshake_and_request_response_round_trip() -> Result<(), IpcError> {
+    let (mut host, mut renderer) = FramedTransport::pair()?;
+    let renderer_task = tokio::spawn(async move {
+        renderer.handshake_renderer("build-1").await?;
+        let req = renderer.recv_request().await?;
+        assert_eq!(req.request_id, 42);
+        let resp = WireResponse {
+            request_id: req.request_id,
+            reply: RendererToHost::ActionOutcome {
+                applied: true,
+                mutation_seq: 7,
+                detail: None,
+            },
+        };
+        renderer.send_response(&resp).await?;
+        Ok::<(), IpcError>(())
+    });
+
+    host.handshake_host("build-1").await?;
+    let req = WireRequest {
+        request_id: 42,
+        command: HostToRenderer::Act {
+            frame_id: 1,
+            origin_id: 10,
+            document_epoch: 2,
+            control_generation: 3,
+            slot_index: 5,
+            slot_generation: 1,
+            op: WireActionOp::InputText {
+                text: "hello".to_string(),
+            },
+        },
+    };
+    host.send_request(&req).await?;
+    let resp = host.recv_response().await?;
+    assert_eq!(
+        resp,
+        WireResponse {
+            request_id: 42,
+            reply: RendererToHost::ActionOutcome {
+                applied: true,
+                mutation_seq: 7,
+                detail: None,
+            },
+        }
+    );
+    renderer_task
+        .await
+        .map_err(|e| IpcError::Io(e.to_string()))??;
+    Ok(())
+}
+
+#[test]
+fn oversized_and_too_deep_patches_rejected() {
+    let too_many_nodes: Vec<WireNodeEntry> = (0..=MAX_NODES_PER_PATCH)
+        .map(|i| WireNodeEntry {
+            slot_index: i as u32,
+            slot_generation: 1,
+            parent_slot: NO_PARENT_SLOT,
+            role: "generic".to_string(),
+            label: String::new(),
+            value: None,
+            bounds: [0.0, 0.0, 1.0, 1.0],
+        })
+        .collect();
+    let patch = WireProjectionPatch {
+        frame_id: 1,
+        origin_id: 1,
+        document_epoch: 1,
+        cursor: 1,
+        mutation_seq: 1,
+        is_snapshot: true,
+        nodes: too_many_nodes,
+        removed_slots: Vec::new(),
+        geometry_scroll_deltas: Vec::new(),
+    };
+    assert!(matches!(
+        encode_checked_patch(&patch),
+        Err(IpcError::PatchTooLarge { .. })
+    ));
+
+    let too_deep_nodes: Vec<WireNodeEntry> = (0..=MAX_TREE_DEPTH)
+        .map(|i| WireNodeEntry {
+            slot_index: i as u32,
+            slot_generation: 1,
+            parent_slot: if i == 0 {
+                NO_PARENT_SLOT
+            } else {
+                (i - 1) as u32
+            },
+            role: "group".to_string(),
+            label: String::new(),
+            value: None,
+            bounds: [0.0, 0.0, 1.0, 1.0],
+        })
+        .collect();
+    let deep_patch = WireProjectionPatch {
+        frame_id: 1,
+        origin_id: 1,
+        document_epoch: 1,
+        cursor: 1,
+        mutation_seq: 1,
+        is_snapshot: true,
+        nodes: too_deep_nodes,
+        removed_slots: Vec::new(),
+        geometry_scroll_deltas: Vec::new(),
+    };
+    assert!(matches!(
+        encode_checked_patch(&deep_patch),
+        Err(IpcError::TreeTooDeep { .. })
+    ));
+
+    let valid_patch = WireProjectionPatch {
+        frame_id: 1,
+        origin_id: 1,
+        document_epoch: 1,
+        cursor: 1,
+        mutation_seq: 1,
+        is_snapshot: true,
+        nodes: vec![WireNodeEntry {
+            slot_index: 0,
+            slot_generation: 1,
+            parent_slot: NO_PARENT_SLOT,
+            role: "document".to_string(),
+            label: "Home".to_string(),
+            value: None,
+            bounds: [0.0, 0.0, 800.0, 600.0],
+        }],
+        removed_slots: Vec::new(),
+        geometry_scroll_deltas: Vec::new(),
+    };
+    let encoded = encode_checked_patch(&valid_patch).expect("valid patch encodes");
+    let decoded = decode_checked_patch(&encoded).expect("valid patch decodes");
+    assert_eq!(decoded, valid_patch);
+
+    let obs_resp = WireResponse {
+        request_id: 9,
+        reply: RendererToHost::Observation(WireObservation::Patch(valid_patch)),
+    };
+    let encoded_resp = obs_resp.encode_checked().expect("response encodes");
+    let decoded_resp = WireResponse::decode_checked(&encoded_resp).expect("response decodes");
+    assert_eq!(decoded_resp, obs_resp);
+}
+
+#[tokio::test]
+async fn recv_frame_rejects_oversized_header_before_allocation() {
+    let (host_stream, mut raw_peer) = UnixStream::pair().expect("socketpair");
+    let mut host = FramedTransport::new(host_stream);
+
+    let mut bad_header = [0u8; 8];
+    let bad_len = (MAX_FRAME_BYTES + 1) as u32;
+    bad_header[0..4].copy_from_slice(&bad_len.to_le_bytes());
+    bad_header[4..8].copy_from_slice(&(MessageTag::RendererReply as u32).to_le_bytes());
+    raw_peer.write_all(&bad_header).await.expect("write header");
+
+    let err = host.recv_frame().await.expect_err("must reject oversized");
+    assert!(matches!(err, IpcError::FrameTooLarge { .. }));
 }

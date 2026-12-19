@@ -36,4 +36,39 @@ pub enum IpcError {
     /// `rkyv` serialization or `bytecheck` verification failed.
     #[error("wire codec error: {0}")]
     Codec(String),
+
+    /// Projection patch exceeds `MAX_NODES_PER_PATCH`.
+    #[error("projection patch exceeds node limit: {actual} > {limit}")]
+    PatchTooLarge {
+        /// Maximum permitted nodes per patch.
+        limit: usize,
+        /// Actual nodes in the patch.
+        actual: usize,
+    },
+
+    /// Projection tree depth exceeds `MAX_TREE_DEPTH`.
+    #[error("projection tree exceeds depth limit: {actual} > {limit}")]
+    TreeTooDeep {
+        /// Maximum permitted nesting depth.
+        limit: usize,
+        /// Observed nesting depth.
+        actual: usize,
+    },
+
+    /// Unexpected frame tag received where another tag was required.
+    #[error("unexpected ipc message tag: expected {expected}, got {actual}")]
+    UnexpectedTag {
+        /// Expected message tag value.
+        expected: u32,
+        /// Received message tag value.
+        actual: u32,
+    },
+
+    /// Underlying Unix socket transport closed cleanly or reset.
+    #[error("ipc transport closed")]
+    TransportClosed,
+
+    /// Underlying socket I/O error.
+    #[error("ipc io error: {0}")]
+    Io(String),
 }

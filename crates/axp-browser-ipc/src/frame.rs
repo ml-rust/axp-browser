@@ -20,6 +20,10 @@ pub enum MessageTag {
     SharedFontMap = 3,
     /// Rendered surface frame descriptor passed from renderer to compositor.
     PresentFrame = 4,
+    /// Control or query command sent from the host to a renderer.
+    HostCommand = 5,
+    /// Correlated reply sent from a renderer to the host.
+    RendererReply = 6,
 }
 
 impl MessageTag {
@@ -30,6 +34,8 @@ impl MessageTag {
             2 => Ok(Self::ProjectionPatch),
             3 => Ok(Self::SharedFontMap),
             4 => Ok(Self::PresentFrame),
+            5 => Ok(Self::HostCommand),
+            6 => Ok(Self::RendererReply),
             other => Err(IpcError::UnknownTag(other)),
         }
     }
@@ -39,7 +45,7 @@ impl MessageTag {
     pub const fn max_fds(self) -> usize {
         match self {
             Self::SharedFontMap | Self::PresentFrame => MAX_FDS_PER_MSG,
-            Self::Handshake | Self::ProjectionPatch => 0,
+            Self::Handshake | Self::ProjectionPatch | Self::HostCommand | Self::RendererReply => 0,
         }
     }
 }
@@ -96,6 +102,8 @@ impl FrameHeader {
 }
 
 /// Session handshake exchanged immediately after spawning a renderer `socketpair`.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
 #[allow(unsafe_code)]
 #[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Handshake {

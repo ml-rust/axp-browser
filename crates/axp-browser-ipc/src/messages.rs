@@ -1,0 +1,542 @@
+//! `rkyv` + `bytecheck` wire command, patch, and reply types shared between
+//! `axp-browser-host` and sandboxed renderers.
+
+use std::collections::{HashMap, HashSet};
+
+use rkyv::rancor::Error as RkyvError;
+use rkyv::util::AlignedVec;
+
+use crate::error::IpcError;
+use crate::limits::{MAX_FRAME_BYTES, MAX_NODES_PER_PATCH, MAX_TREE_DEPTH};
+
+/// Sentinel `parent_slot` indicating a root semantic node with no parent.
+pub const NO_PARENT_SLOT: u32 = u32::MAX;
+
+/// Action operation dispatched from the host to a renderer target node.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum WireActionOp {
+    /// Activate (click/submit) the target semantic node.
+    Activate,
+    /// Move focus to the target semantic node.
+    Focus,
+    /// Replace or enter text into the target semantic node.
+    InputText {
+        /// Text payload to apply to the node.
+        text: String,
+    },
+    /// Scroll the target semantic node by `(dx, dy)` CSS pixels.
+    Scroll {
+        /// Horizontal scroll delta.
+        dx: f32,
+        /// Vertical scroll delta.
+        dy: f32,
+    },
+}
+
+/// Correlated host-to-renderer IPC request envelope.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WireRequest {
+    /// Monotonic correlation identifier echoed in `WireResponse`.
+    pub request_id: u64,
+    /// Command payload for the renderer.
+    pub command: HostToRenderer,
+}
+
+/// Command sent from `axp-browser-host` to a renderer process.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum HostToRenderer {
+    /// Open a URL inside a new tab root frame.
+    OpenUrl {
+        /// Host-assigned tab identifier.
+        tab_id: u64,
+        /// Target URL string.
+        url: String,
+    },
+    /// Navigate an existing frame to a new URL.
+    Navigate {
+        /// Host-assigned tab identifier.
+        tab_id: u64,
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Target URL string.
+        url: String,
+    },
+    /// Query the renderer's current document epoch, mutation sequence, and cursor.
+    Watermark {
+        /// Target frame identifier.
+        frame_id: u64,
+    },
+    /// Request an incremental projection patch or full snapshot for a frame.
+    Observe {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Optional last patch cursor observed by the host.
+        since_cursor: Option<u64>,
+        /// Maximum number of nodes to return in a single patch.
+        max_nodes: u32,
+    },
+    /// Search semantic nodes matching `query` within a frame.
+    Find {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Search query text.
+        query: String,
+        /// Maximum number of matches to return.
+        limit: u32,
+    },
+    /// Dispatch a fenced semantic action against a specific node generation.
+    Act {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Expected origin identifier for the target frame.
+        origin_id: u64,
+        /// Expected document epoch for the target frame.
+        document_epoch: u64,
+        /// Host control generation token fencing stale agent actions.
+        control_generation: u64,
+        /// Target node slot index.
+        slot_index: u32,
+        /// Target node slot generation.
+        slot_generation: u32,
+        /// Action operation to perform.
+        op: WireActionOp,
+    },
+    /// Advance the renderer's live control generation fence.
+    PushControlGeneration {
+        /// New authoritative control generation from the host arbiter.
+        control_generation: u64,
+    },
+    /// Request a bounded RGBA capture of a frame.
+    Capture {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Maximum capture width in pixels.
+        max_width: u32,
+        /// Maximum capture height in pixels.
+        max_height: u32,
+    },
+    /// Close a tab and release its renderer state.
+    Close {
+        /// Host-assigned tab identifier.
+        tab_id: u64,
+    },
+}
+
+/// Single semantic node entry transported inside a `WireProjectionPatch`.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WireNodeEntry {
+    /// Dense slot index within the frame's node table.
+    pub slot_index: u32,
+    /// Monotonic slot generation preventing stale slot reuse.
+    pub slot_generation: u32,
+    /// Parent slot index, or `NO_PARENT_SLOT` (`u32::MAX`) for roots.
+    pub parent_slot: u32,
+    /// Semantic role name.
+    pub role: String,
+    /// Accessible label or name.
+    pub label: String,
+    /// Optional current text or control value.
+    pub value: Option<String>,
+    /// Bounding rectangle `[x, y, width, height]` in frame coordinates.
+    pub bounds: [f32; 4],
+}
+
+/// Lightweight geometry and scroll offset delta for an existing node slot.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WireGeometryScrollDelta {
+    /// Target node slot index.
+    pub slot_index: u32,
+    /// Target node slot generation.
+    pub slot_generation: u32,
+    /// Updated horizontal scroll offset.
+    pub scroll_x: f32,
+    /// Updated vertical scroll offset.
+    pub scroll_y: f32,
+    /// Updated bounding rectangle `[x, y, width, height]`.
+    pub bounds: [f32; 4],
+}
+
+/// Incremental semantic projection patch or full snapshot from a renderer.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WireProjectionPatch {
+    /// Frame identifier owning this projection patch.
+    pub frame_id: u64,
+    /// Origin identifier owning the active document.
+    pub origin_id: u64,
+    /// Document epoch that must match the host `FrameTree`.
+    pub document_epoch: u64,
+    /// Monotonic projection patch cursor.
+    pub cursor: u64,
+    /// Renderer mutation sequence reflected by this patch.
+    pub mutation_seq: u64,
+    /// `true` when this patch replaces all prior host validity state for the frame.
+    pub is_snapshot: bool,
+    /// Inserted or updated node entries.
+    pub nodes: Vec<WireNodeEntry>,
+    /// Slot indices removed in this patch.
+    pub removed_slots: Vec<u32>,
+    /// Geometry and scroll offset deltas applied without rebuilding node text.
+    pub geometry_scroll_deltas: Vec<WireGeometryScrollDelta>,
+}
+
+/// Observation result returned for a `HostToRenderer::Observe` command.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum WireObservation {
+    /// No new semantic changes occurred since the caller's cursor.
+    Unchanged {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Current unchanged projection cursor.
+        cursor: u64,
+        /// Current renderer mutation sequence.
+        mutation_seq: u64,
+    },
+    /// Caller's cursor is stale or document epoch changed; request a full snapshot.
+    ResetRequired {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Current document epoch in the renderer.
+        document_epoch: u64,
+    },
+    /// New projection patch or full snapshot.
+    Patch(WireProjectionPatch),
+}
+
+/// Stable wire reference to a semantic node slot and generation.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WireNodeRef {
+    /// Frame identifier owning the node.
+    pub frame_id: u64,
+    /// Origin identifier owning the document.
+    pub origin_id: u64,
+    /// Document epoch owning the node.
+    pub document_epoch: u64,
+    /// Dense slot index inside the frame.
+    pub slot_index: u32,
+    /// Monotonic slot generation.
+    pub slot_generation: u32,
+}
+
+/// Correlated renderer-to-host IPC reply envelope.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WireResponse {
+    /// Correlation identifier copied from the triggering `WireRequest`.
+    pub request_id: u64,
+    /// Reply payload from the renderer.
+    pub reply: RendererToHost,
+}
+
+/// Reply payload sent from a renderer process to `axp-browser-host`.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum RendererToHost {
+    /// Result of `OpenUrl` or `Navigate`.
+    Navigated {
+        /// Tab identifier.
+        tab_id: u64,
+        /// Active frame identifier.
+        frame_id: u64,
+        /// Active origin identifier.
+        origin_id: u64,
+        /// Active document epoch.
+        document_epoch: u64,
+        /// Committed URL string.
+        url: String,
+    },
+    /// Current renderer watermark snapshot.
+    Watermark {
+        /// Frame identifier.
+        frame_id: u64,
+        /// Current document epoch.
+        document_epoch: u64,
+        /// Current mutation sequence.
+        mutation_seq: u64,
+        /// Current projection cursor.
+        cursor: u64,
+    },
+    /// Result of `Observe`.
+    Observation(WireObservation),
+    /// Result of `Find`.
+    FindResult {
+        /// Frame identifier searched.
+        frame_id: u64,
+        /// Matching semantic node references.
+        matches: Vec<WireNodeRef>,
+    },
+    /// Result of `Act`.
+    ActionOutcome {
+        /// `true` when the action was applied in the renderer.
+        applied: bool,
+        /// Renderer mutation sequence after the action attempt.
+        mutation_seq: u64,
+        /// Optional diagnostic detail when rejected or noteworthy.
+        detail: Option<String>,
+    },
+    /// Acknowledgement of `PushControlGeneration`.
+    ControlGenAck {
+        /// Live control generation enforced by the renderer.
+        control_generation: u64,
+    },
+    /// Result of `Capture`.
+    CaptureFrame {
+        /// Captured frame width in pixels.
+        width: u32,
+        /// Captured frame height in pixels.
+        height: u32,
+        /// Raw RGBA8 pixel buffer.
+        rgba: Vec<u8>,
+    },
+    /// Acknowledgement of `Close`.
+    Closed {
+        /// Closed tab identifier.
+        tab_id: u64,
+    },
+    /// Typed renderer-side error reply.
+    Error {
+        /// Numeric error code.
+        code: u32,
+        /// Human-readable error message.
+        message: String,
+    },
+}
+
+/// Check `MAX_NODES_PER_PATCH` and `MAX_TREE_DEPTH` constraints on a patch.
+pub fn check_patch_limits(patch: &WireProjectionPatch) -> Result<(), IpcError> {
+    if patch.nodes.len() > MAX_NODES_PER_PATCH {
+        return Err(IpcError::PatchTooLarge {
+            limit: MAX_NODES_PER_PATCH,
+            actual: patch.nodes.len(),
+        });
+    }
+    let parent_map: HashMap<u32, u32> = patch
+        .nodes
+        .iter()
+        .map(|node| (node.slot_index, node.parent_slot))
+        .collect();
+    let mut depths: HashMap<u32, usize> = HashMap::with_capacity(parent_map.len());
+    for node in &patch.nodes {
+        let depth = measure_patch_depth(node.slot_index, &parent_map, &mut depths)?;
+        if depth > MAX_TREE_DEPTH {
+            return Err(IpcError::TreeTooDeep {
+                limit: MAX_TREE_DEPTH,
+                actual: depth,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn measure_patch_depth(
+    start_slot: u32,
+    parent_map: &HashMap<u32, u32>,
+    depths: &mut HashMap<u32, usize>,
+) -> Result<usize, IpcError> {
+    if let Some(&cached) = depths.get(&start_slot) {
+        return Ok(cached);
+    }
+    let mut chain: Vec<u32> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut current = start_slot;
+    let mut base_depth: usize = 0;
+
+    loop {
+        if let Some(&cached) = depths.get(&current) {
+            base_depth = cached;
+            break;
+        }
+        let Some(&parent) = parent_map.get(&current) else {
+            break;
+        };
+        if !seen.insert(current) {
+            // Stop without looping; host validity checking rejects cyclic links.
+            break;
+        }
+        chain.push(current);
+        if chain.len() > MAX_TREE_DEPTH {
+            return Err(IpcError::TreeTooDeep {
+                limit: MAX_TREE_DEPTH,
+                actual: chain.len(),
+            });
+        }
+        if parent == NO_PARENT_SLOT {
+            break;
+        }
+        current = parent;
+    }
+
+    let mut depth = base_depth;
+    for slot in chain.into_iter().rev() {
+        depth = depth.saturating_add(1);
+        depths.insert(slot, depth);
+    }
+    Ok(depth)
+}
+
+fn ensure_frame_size(len: usize) -> Result<(), IpcError> {
+    if len > MAX_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge {
+            limit: MAX_FRAME_BYTES,
+            actual: len,
+        });
+    }
+    Ok(())
+}
+
+fn copy_aligned(bytes: &[u8]) -> Result<AlignedVec<16>, IpcError> {
+    ensure_frame_size(bytes.len())?;
+    let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    Ok(aligned)
+}
+
+impl WireRequest {
+    /// Encode this request with `rkyv` while enforcing `MAX_FRAME_BYTES`.
+    pub fn encode_checked(&self) -> Result<Vec<u8>, IpcError> {
+        encode_checked_request(self)
+    }
+
+    /// Run `bytecheck` verification and decode a request enforcing `MAX_FRAME_BYTES`.
+    pub fn decode_checked(bytes: &[u8]) -> Result<Self, IpcError> {
+        decode_checked_request(bytes)
+    }
+}
+
+impl WireResponse {
+    /// Encode this response with `rkyv` while enforcing frame, node, and depth limits.
+    pub fn encode_checked(&self) -> Result<Vec<u8>, IpcError> {
+        encode_checked_response(self)
+    }
+
+    /// Run `bytecheck` verification and decode a response enforcing frame, node, and depth limits.
+    pub fn decode_checked(bytes: &[u8]) -> Result<Self, IpcError> {
+        decode_checked_response(bytes)
+    }
+}
+
+impl WireProjectionPatch {
+    /// Encode this patch with `rkyv` while enforcing frame, node, and depth limits.
+    pub fn encode_checked(&self) -> Result<Vec<u8>, IpcError> {
+        encode_checked_patch(self)
+    }
+
+    /// Run `bytecheck` verification and decode a patch enforcing frame, node, and depth limits.
+    pub fn decode_checked(bytes: &[u8]) -> Result<Self, IpcError> {
+        decode_checked_patch(bytes)
+    }
+}
+
+/// Serialize a `WireRequest` enforcing `MAX_FRAME_BYTES`.
+pub fn encode_checked_request(request: &WireRequest) -> Result<Vec<u8>, IpcError> {
+    let bytes = rkyv::to_bytes::<RkyvError>(request).map_err(|e| IpcError::Codec(e.to_string()))?;
+    ensure_frame_size(bytes.len())?;
+    Ok(bytes.to_vec())
+}
+
+/// Run `bytecheck` verification and deserialize a `WireRequest`.
+pub fn decode_checked_request(bytes: &[u8]) -> Result<WireRequest, IpcError> {
+    let aligned = copy_aligned(bytes)?;
+    let archived = rkyv::access::<ArchivedWireRequest, RkyvError>(&aligned)
+        .map_err(|e| IpcError::Codec(e.to_string()))?;
+    rkyv::deserialize::<WireRequest, RkyvError>(archived)
+        .map_err(|e| IpcError::Codec(e.to_string()))
+}
+
+/// Serialize a `WireResponse` enforcing `MAX_FRAME_BYTES`, `MAX_NODES_PER_PATCH`, and `MAX_TREE_DEPTH`.
+pub fn encode_checked_response(response: &WireResponse) -> Result<Vec<u8>, IpcError> {
+    if let RendererToHost::Observation(WireObservation::Patch(ref patch)) = response.reply {
+        check_patch_limits(patch)?;
+    }
+    let bytes =
+        rkyv::to_bytes::<RkyvError>(response).map_err(|e| IpcError::Codec(e.to_string()))?;
+    ensure_frame_size(bytes.len())?;
+    Ok(bytes.to_vec())
+}
+
+fn check_archived_patch_limits(archived: &ArchivedWireProjectionPatch) -> Result<(), IpcError> {
+    if archived.nodes.len() > MAX_NODES_PER_PATCH {
+        return Err(IpcError::PatchTooLarge {
+            limit: MAX_NODES_PER_PATCH,
+            actual: archived.nodes.len(),
+        });
+    }
+    if archived.removed_slots.len() > MAX_NODES_PER_PATCH {
+        return Err(IpcError::PatchTooLarge {
+            limit: MAX_NODES_PER_PATCH,
+            actual: archived.removed_slots.len(),
+        });
+    }
+    if archived.geometry_scroll_deltas.len() > MAX_NODES_PER_PATCH {
+        return Err(IpcError::PatchTooLarge {
+            limit: MAX_NODES_PER_PATCH,
+            actual: archived.geometry_scroll_deltas.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Run `bytecheck` verification and deserialize a `WireResponse`, enforcing patch limits.
+pub fn decode_checked_response(bytes: &[u8]) -> Result<WireResponse, IpcError> {
+    let aligned = copy_aligned(bytes)?;
+    let archived = rkyv::access::<ArchivedWireResponse, RkyvError>(&aligned)
+        .map_err(|e| IpcError::Codec(e.to_string()))?;
+    if let ArchivedRendererToHost::Observation(ArchivedWireObservation::Patch(ref patch)) =
+        archived.reply
+    {
+        check_archived_patch_limits(patch)?;
+    }
+    let response = rkyv::deserialize::<WireResponse, RkyvError>(archived)
+        .map_err(|e| IpcError::Codec(e.to_string()))?;
+    if let RendererToHost::Observation(WireObservation::Patch(ref patch)) = response.reply {
+        check_patch_limits(patch)?;
+    }
+    Ok(response)
+}
+
+/// Serialize a `WireProjectionPatch` enforcing `MAX_FRAME_BYTES`, `MAX_NODES_PER_PATCH`, and `MAX_TREE_DEPTH`.
+pub fn encode_checked_patch(patch: &WireProjectionPatch) -> Result<Vec<u8>, IpcError> {
+    check_patch_limits(patch)?;
+    let bytes = rkyv::to_bytes::<RkyvError>(patch).map_err(|e| IpcError::Codec(e.to_string()))?;
+    ensure_frame_size(bytes.len())?;
+    Ok(bytes.to_vec())
+}
+
+/// Run `bytecheck` verification and deserialize a `WireProjectionPatch`, enforcing patch limits.
+pub fn decode_checked_patch(bytes: &[u8]) -> Result<WireProjectionPatch, IpcError> {
+    let aligned = copy_aligned(bytes)?;
+    let archived = rkyv::access::<ArchivedWireProjectionPatch, RkyvError>(&aligned)
+        .map_err(|e| IpcError::Codec(e.to_string()))?;
+    check_archived_patch_limits(archived)?;
+    let patch = rkyv::deserialize::<WireProjectionPatch, RkyvError>(archived)
+        .map_err(|e| IpcError::Codec(e.to_string()))?;
+    check_patch_limits(&patch)?;
+    Ok(patch)
+}
