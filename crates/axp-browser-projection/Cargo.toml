@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

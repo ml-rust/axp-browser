@@ -19,4 +19,36 @@ pub enum ProjectionError {
     /// Attempted a semantic read while layout flush was still deferred.
     #[error("semantic read requires FlushLayout before reading in phase {0:?}")]
     ReadBeforeFlush(ProjectionPhase),
+
+    /// Delta referenced a node slot absent from the projected tree.
+    #[error("unknown projected node slot {slot}")]
+    UnknownNode {
+        /// Missing node slot index.
+        slot: u32,
+    },
+
+    /// Reparent operation referenced a parent slot absent from the projected tree.
+    #[error("projected node {slot} references missing parent {parent}")]
+    MissingParent {
+        /// Child node slot index.
+        slot: u32,
+        /// Missing parent slot index.
+        parent: u32,
+    },
+
+    /// Reparent operation would introduce a cycle in the projected tree.
+    #[error("cannot reparent node {slot} under {new_parent}: would create cycle")]
+    InvalidReparent {
+        /// Node slot index being reparented.
+        slot: u32,
+        /// Target parent slot index.
+        new_parent: u32,
+    },
+
+    /// Structural journal ring reached its bounded capacity even after compaction.
+    #[error("structural journal exceeded bounded capacity of {capacity} entries")]
+    JournalOverflow {
+        /// Maximum number of structural entries permitted in the ring.
+        capacity: usize,
+    },
 }
