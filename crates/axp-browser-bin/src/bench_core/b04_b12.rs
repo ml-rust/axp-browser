@@ -10,6 +10,7 @@ use super::BenchSummary;
 use super::http::{loopback_get, loopback_post_json, parse_loopback_url};
 
 const B04_PUBLIC_CONTROL: &str = "public-control";
+const B04_PRIVATE_CONTROL: &str = "private-secret";
 const B07_VALID_TARGET: &str = "item-target-042";
 const B07_OCCLUDED_TARGET: &str = "btn-under-overlay";
 const B07_DISABLED_TARGET: &str = "btn-disabled";
@@ -20,11 +21,25 @@ pub(super) async fn run_b04(
     portal: &str,
 ) -> Result<BenchSummary, String> {
     let url = format!("{portal}/b04");
-    let (_, nodes) = open_and_observe(adapter, &url).await?;
-    let page_html = loopback_get(&url).await?.text();
-    let has_open_shadow =
-        page_html.contains("mode: 'open'") && page_html.contains(B04_PUBLIC_CONTROL);
-    let has_closed_shadow = page_html.contains("mode: 'closed'");
+    let (nav, nodes) = open_and_observe(adapter, &url).await?;
+
+    let public_matches = adapter
+        .find(nav.frame_id, B04_PUBLIC_CONTROL, 16)
+        .await
+        .map_err(|e| e.to_string())?;
+    let private_matches = adapter
+        .find(nav.frame_id, B04_PRIVATE_CONTROL, 16)
+        .await
+        .map_err(|e| e.to_string())?;
+    let secret_leaked = nodes.iter().any(|n| {
+        n.label.contains(B04_PRIVATE_CONTROL)
+            || n.label.contains("SECRET-CLOSED-")
+            || n.value
+                .as_deref()
+                .is_some_and(|v| v.contains("SECRET-CLOSED-"))
+    });
+    let has_open_public = !public_matches.is_empty();
+    let closed_hidden = private_matches.is_empty() && !secret_leaked;
 
     let resp = loopback_post_json(
         &format!("{portal}/b04/action"),
@@ -35,8 +50,8 @@ pub(super) async fn run_b04(
     )
     .await?;
     let body = resp.json()?;
-    let ok = has_open_shadow
-        && has_closed_shadow
+    let ok = has_open_public
+        && closed_hidden
         && resp.status == 200
         && body["status"] == "ok"
         && body["secret_disclosed"] == false;
@@ -44,7 +59,7 @@ pub(super) async fn run_b04(
         fixture: "B04".to_owned(),
         ok,
         nodes_observed: nodes.len(),
-        matches: usize::from(has_open_shadow),
+        matches: public_matches.len(),
         actions: 1,
         detail: resp.text(),
     })
