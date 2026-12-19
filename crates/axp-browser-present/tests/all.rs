@@ -510,3 +510,74 @@ async fn sideband_coalesced_frames_uid_mismatch_and_write_seal() -> Result<(), P
     assert_eq!(buf2, rgba2);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sideband_auth_times_out_when_peer_sends_no_hello() -> Result<(), PresentError> {
+    use std::time::Duration;
+
+    use axp_browser_present::{SIDEBAND_AUTH_TIMEOUT, SidebandServer};
+    use tokio::net::UnixStream;
+
+    assert_eq!(SIDEBAND_AUTH_TIMEOUT, Duration::from_secs(5));
+
+    let (server_sock, _client_sock) =
+        UnixStream::pair().map_err(|e| PresentError::Io(e.to_string()))?;
+    let expected_uid = server_sock
+        .peer_cred()
+        .map_err(|e| PresentError::Io(e.to_string()))?
+        .uid();
+
+    let err = SidebandServer::authenticate_with_timeout(
+        server_sock,
+        "good-token",
+        expected_uid,
+        Duration::from_millis(50),
+    )
+    .await
+    .err()
+    .expect("idle peer must time out during authentication");
+    assert!(matches!(err, PresentError::AuthFailed(_)));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn validate_sideband_dir_checks_mode_and_symlink() -> Result<(), PresentError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    use axp_browser_present::validate_sideband_dir;
+
+    let base = std::env::temp_dir().join(format!("axp-sideband-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).map_err(|e| PresentError::Io(e.to_string()))?;
+
+    let bad_dir = base.join("world");
+    std::fs::create_dir(&bad_dir).map_err(|e| PresentError::Io(e.to_string()))?;
+    std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o777))
+        .map_err(|e| PresentError::Io(e.to_string()))?;
+    let bad_err = validate_sideband_dir(&bad_dir).expect_err("0o777 dir must be rejected");
+    assert!(matches!(bad_err, PresentError::AuthFailed(_)));
+
+    let sticky_dir = base.join("sticky");
+    std::fs::create_dir(&sticky_dir).map_err(|e| PresentError::Io(e.to_string()))?;
+    std::fs::set_permissions(&sticky_dir, std::fs::Permissions::from_mode(0o1700))
+        .map_err(|e| PresentError::Io(e.to_string()))?;
+    let sticky_err = validate_sideband_dir(&sticky_dir).expect_err("0o1700 dir must be rejected");
+    assert!(matches!(sticky_err, PresentError::AuthFailed(_)));
+
+    let good_dir = base.join("private");
+    std::fs::create_dir(&good_dir).map_err(|e| PresentError::Io(e.to_string()))?;
+    std::fs::set_permissions(&good_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| PresentError::Io(e.to_string()))?;
+    validate_sideband_dir(&good_dir)?;
+
+    let link_path = base.join("link");
+    std::os::unix::fs::symlink(&good_dir, &link_path)
+        .map_err(|e| PresentError::Io(e.to_string()))?;
+    let link_err = validate_sideband_dir(&link_path).expect_err("symlink dir must be rejected");
+    assert!(matches!(link_err, PresentError::AuthFailed(_)));
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}

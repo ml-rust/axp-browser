@@ -19,9 +19,9 @@ pub use masking::{
     SensitiveReason, SensitiveRect, classify_sensitive_field, mask_rgba_for_agent,
     mask_semantic_value,
 };
+pub use sideband::{SIDEBAND_AUTH_TIMEOUT, SidebandFrameMeta, SidebandHello, ViewerInputEvent};
 #[cfg(target_os = "linux")]
-pub use sideband::{SidebandClient, SidebandServer, create_frame_memfd};
-pub use sideband::{SidebandFrameMeta, SidebandHello, ViewerInputEvent};
+pub use sideband::{SidebandClient, SidebandServer, create_frame_memfd, validate_sideband_dir};
 pub use surface::{
     DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, DamageRect, LatestFrameQueue,
     MAX_IN_FLIGHT_FRAMES, PendingFrame, PresentationMode,

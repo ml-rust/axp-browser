@@ -1,5 +1,7 @@
 //! Authenticated `AF_UNIX` `memfd` presentation sideband for visual viewers.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::surface::DamageRect;
@@ -12,6 +14,10 @@ use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 #[cfg(target_os = "linux")]
 use axp_browser_ipc::{peer_uid, recv_with_fds, send_with_fds};
@@ -26,6 +32,9 @@ use tokio::net::UnixStream;
 use crate::capture::validate_canvas_budget;
 #[cfg(target_os = "linux")]
 use crate::error::PresentError;
+
+/// Maximum time allowed for a viewer to complete `SO_PEERCRED` and token authentication.
+pub const SIDEBAND_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Byte length of the `u32` little-endian frame length prefix.
 #[cfg(target_os = "linux")]
@@ -109,6 +118,65 @@ pub enum ViewerInputEvent {
         /// Identifier of the acknowledged frame.
         frame_id: u64,
     },
+}
+
+/// Extract the effective UID (second column of `Uid:`) from `/proc/self/status`.
+#[cfg(target_os = "linux")]
+fn parse_effective_uid(status: &str) -> Result<u32, PresentError> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let euid = rest
+                .split_whitespace()
+                .nth(1)
+                .ok_or(PresentError::AuthFailed(
+                    "malformed Uid line in /proc/self/status",
+                ))?
+                .parse::<u32>()
+                .map_err(|_| {
+                    PresentError::AuthFailed("invalid effective uid in /proc/self/status")
+                })?;
+            return Ok(euid);
+        }
+    }
+    Err(PresentError::AuthFailed(
+        "missing Uid line in /proc/self/status",
+    ))
+}
+
+/// Check that a sideband socket parent directory is a non-symlink, owned by the
+/// current effective UID, and restricted to mode `0o700`.
+#[cfg(target_os = "linux")]
+pub fn validate_sideband_dir(dir: &Path) -> Result<(), PresentError> {
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| PresentError::Io(format!("stat sideband dir {}: {e}", dir.display())))?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        return Err(PresentError::AuthFailed(
+            "sideband directory must not be a symlink",
+        ));
+    }
+    if !file_type.is_dir() {
+        return Err(PresentError::AuthFailed(
+            "sideband path must be a directory",
+        ));
+    }
+
+    let status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|e| PresentError::Io(format!("read /proc/self/status: {e}")))?;
+    let euid = parse_effective_uid(&status)?;
+    if meta.uid() != euid {
+        return Err(PresentError::AuthFailed(
+            "sideband directory owner does not match effective uid",
+        ));
+    }
+
+    if (meta.mode() & 0o7777) != 0o700 {
+        return Err(PresentError::AuthFailed(
+            "sideband directory permissions must be 0700",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Allocate an anonymous Linux `memfd`, write `rgba`, rewind to offset 0, and
@@ -262,11 +330,23 @@ pub struct SidebandServer {
 #[cfg(target_os = "linux")]
 impl SidebandServer {
     /// Authenticate an incoming viewer socket using kernel `SO_PEERCRED` UID
-    /// checks and constant-time `surface_token` matching.
+    /// checks and constant-time `surface_token` matching within [`SIDEBAND_AUTH_TIMEOUT`].
     pub async fn authenticate_viewer(
         stream: UnixStream,
         expected_token: &str,
         expected_uid: u32,
+    ) -> Result<Self, PresentError> {
+        Self::authenticate_with_timeout(stream, expected_token, expected_uid, SIDEBAND_AUTH_TIMEOUT)
+            .await
+    }
+
+    /// Authenticate an incoming viewer socket using kernel `SO_PEERCRED` UID
+    /// checks and constant-time `surface_token` matching with an explicit `timeout`.
+    pub async fn authenticate_with_timeout(
+        stream: UnixStream,
+        expected_token: &str,
+        expected_uid: u32,
+        timeout: Duration,
     ) -> Result<Self, PresentError> {
         if expected_token.is_empty() {
             return Err(PresentError::AuthFailed("empty expected token"));
@@ -278,9 +358,9 @@ impl SidebandServer {
         }
 
         let mut channel = SidebandChannel::new(stream);
-        let (payload, _) = channel
-            .read_framed(0)
+        let (payload, _) = tokio::time::timeout(timeout, channel.read_framed(0))
             .await
+            .map_err(|_| PresentError::AuthFailed("sideband authentication timed out"))?
             .map_err(|_| PresentError::AuthFailed("invalid or unexpected hello frame"))?;
 
         let hello: SidebandHello = serde_json::from_slice(&payload)
