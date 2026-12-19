@@ -33,6 +33,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 landlock = "0.4"
 libc = "0.2"
 markup5ever = "0.40"
+memfd = "0.6"
 redb = "2.6"
 rkyv = { version = "0.8", features = ["bytecheck"] }
 seccompiler = "0.5"

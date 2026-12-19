@@ -6,6 +6,7 @@ mod capture;
 mod error;
 mod hit_test;
 mod masking;
+mod sideband;
 mod surface;
 
 pub use capture::{
@@ -18,6 +19,9 @@ pub use masking::{
     SensitiveReason, SensitiveRect, classify_sensitive_field, mask_rgba_for_agent,
     mask_semantic_value,
 };
+#[cfg(target_os = "linux")]
+pub use sideband::{SidebandClient, SidebandServer, create_frame_memfd};
+pub use sideband::{SidebandFrameMeta, SidebandHello, ViewerInputEvent};
 pub use surface::{
     DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, DamageRect, LatestFrameQueue,
     MAX_IN_FLIGHT_FRAMES, PendingFrame, PresentationMode,

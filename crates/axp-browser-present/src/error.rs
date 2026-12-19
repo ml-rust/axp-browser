@@ -52,4 +52,16 @@ pub enum PresentError {
     /// Viewport transform parameters are invalid (non-finite or non-positive scale).
     #[error("invalid viewport transform: {0}")]
     InvalidTransform(&'static str),
+
+    /// Sideband authentication rejected peer credentials or surface token.
+    #[error("sideband authentication failed: {0}")]
+    AuthFailed(&'static str),
+
+    /// Underlying IPC framing or descriptor-passing error on the sideband.
+    #[error("sideband ipc error: {0}")]
+    Ipc(String),
+
+    /// Underlying I/O or codec error on the sideband.
+    #[error("sideband io error: {0}")]
+    Io(String),
 }

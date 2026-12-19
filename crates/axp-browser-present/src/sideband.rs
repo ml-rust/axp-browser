@@ -1,0 +1,390 @@
+//! Authenticated `AF_UNIX` `memfd` presentation sideband for visual viewers.
+
+use serde::{Deserialize, Serialize};
+
+use crate::surface::DamageRect;
+
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::io::{Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+
+#[cfg(target_os = "linux")]
+use axp_browser_ipc::{peer_uid, recv_with_fds, send_with_fds};
+#[cfg(target_os = "linux")]
+use memfd::{FileSeal, MemfdOptions};
+#[cfg(target_os = "linux")]
+use subtle::ConstantTimeEq;
+#[cfg(target_os = "linux")]
+use tokio::net::UnixStream;
+
+#[cfg(target_os = "linux")]
+use crate::capture::validate_canvas_budget;
+#[cfg(target_os = "linux")]
+use crate::error::PresentError;
+
+/// Byte length of the `u32` little-endian frame length prefix.
+#[cfg(target_os = "linux")]
+const FRAME_LEN_BYTES: usize = 4;
+
+/// Maximum JSON control or metadata payload size on the viewer sideband (64 KiB).
+#[cfg(target_os = "linux")]
+const MAX_SIDEBAND_MSG_BYTES: usize = 64 * 1024;
+
+/// Initial authentication greeting sent by a viewer over the presentation sideband.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebandHello {
+    /// Per-surface bearer token verified in constant time alongside `SO_PEERCRED`.
+    pub surface_token: String,
+}
+
+/// Frame metadata transmitted alongside a sealed `memfd` RGBA buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebandFrameMeta {
+    /// Monotonic frame sequence identifier.
+    pub frame_id: u64,
+    /// Viewport geometry revision rendered by this frame.
+    pub viewport_revision: u64,
+    /// Frame width in physical pixels.
+    pub width: u32,
+    /// Frame height in physical pixels.
+    pub height: u32,
+    /// Dirty pixel rectangle covered by this frame.
+    pub damage: DamageRect,
+    /// Byte length of the RGBA buffer stored inside the attached `memfd`.
+    pub byte_len: u64,
+}
+
+/// Bidirectional viewer-to-host input and frame-acknowledgement event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ViewerInputEvent {
+    /// Pointer moved to `(x, y)` in surface pixel coordinates.
+    PointerMove {
+        /// Horizontal coordinate in pixels.
+        x: u32,
+        /// Vertical coordinate in pixels.
+        y: u32,
+    },
+    /// Pointer button pressed at `(x, y)`.
+    PointerDown {
+        /// Horizontal coordinate in pixels.
+        x: u32,
+        /// Vertical coordinate in pixels.
+        y: u32,
+        /// Mouse button index.
+        button: u8,
+    },
+    /// Pointer button released at `(x, y)`.
+    PointerUp {
+        /// Horizontal coordinate in pixels.
+        x: u32,
+        /// Vertical coordinate in pixels.
+        y: u32,
+        /// Mouse button index.
+        button: u8,
+    },
+    /// Scroll wheel delta.
+    Wheel {
+        /// Horizontal scroll delta.
+        dx: f32,
+        /// Vertical scroll delta.
+        dy: f32,
+    },
+    /// Key press event with symbolic key name.
+    KeyDown {
+        /// Logical key identifier.
+        key: String,
+    },
+    /// Committed UTF-8 text input event.
+    TextInput {
+        /// Text string entered by the viewer.
+        text: String,
+    },
+    /// Acknowledgement that the viewer consumed `frame_id`.
+    AckFrame {
+        /// Identifier of the acknowledged frame.
+        frame_id: u64,
+    },
+}
+
+/// Allocate an anonymous Linux `memfd`, write `rgba`, rewind to offset 0, and
+/// apply `SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_SEAL`.
+#[cfg(target_os = "linux")]
+pub fn create_frame_memfd(rgba: &[u8]) -> Result<OwnedFd, PresentError> {
+    let memfd = MemfdOptions::default()
+        .allow_sealing(true)
+        .create("axp-frame")
+        .map_err(|e| PresentError::Io(e.to_string()))?;
+
+    let mut file = memfd.as_file();
+    file.write_all(rgba)
+        .map_err(|e| PresentError::Io(e.to_string()))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| PresentError::Io(e.to_string()))?;
+
+    memfd
+        .add_seals(&[
+            FileSeal::SealShrink,
+            FileSeal::SealGrow,
+            FileSeal::SealWrite,
+            FileSeal::SealSeal,
+        ])
+        .map_err(|e| PresentError::Io(e.to_string()))?;
+
+    Ok(OwnedFd::from(memfd.into_file()))
+}
+
+#[cfg(target_os = "linux")]
+struct SidebandChannel {
+    stream: UnixStream,
+    read_buf: Vec<u8>,
+    pending_fds: VecDeque<OwnedFd>,
+}
+
+#[cfg(target_os = "linux")]
+impl SidebandChannel {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            read_buf: Vec::new(),
+            pending_fds: VecDeque::new(),
+        }
+    }
+
+    async fn write_framed(&self, payload: &[u8], fds: &[RawFd]) -> Result<(), PresentError> {
+        if payload.is_empty() || payload.len() > MAX_SIDEBAND_MSG_BYTES {
+            return Err(PresentError::Io(format!(
+                "invalid sideband payload length: {}",
+                payload.len()
+            )));
+        }
+
+        let len_prefix = (payload.len() as u32).to_le_bytes();
+        let mut frame = Vec::with_capacity(FRAME_LEN_BYTES + payload.len());
+        frame.extend_from_slice(&len_prefix);
+        frame.extend_from_slice(payload);
+
+        let mut offset = 0usize;
+        let mut attach_fds = fds;
+        while offset < frame.len() {
+            let sent = send_with_fds(&self.stream, &frame[offset..], attach_fds)
+                .await
+                .map_err(|e| PresentError::Ipc(e.to_string()))?;
+            if sent == 0 {
+                return Err(PresentError::Io("sideband closed during write".to_string()));
+            }
+            offset += sent;
+            attach_fds = &[];
+        }
+        Ok(())
+    }
+
+    async fn read_into_buf(&mut self) -> Result<(), PresentError> {
+        let mut scratch = vec![0u8; MAX_SIDEBAND_MSG_BYTES];
+        let (n, fds) = recv_with_fds(&self.stream, &mut scratch)
+            .await
+            .map_err(|e| PresentError::Ipc(e.to_string()))?;
+        if n == 0 {
+            return Err(PresentError::Io("sideband closed".to_string()));
+        }
+        self.read_buf.extend_from_slice(&scratch[..n]);
+        self.pending_fds.extend(fds);
+        Ok(())
+    }
+
+    async fn read_framed(
+        &mut self,
+        expected_fds: usize,
+    ) -> Result<(Vec<u8>, Vec<OwnedFd>), PresentError> {
+        while self.read_buf.len() < FRAME_LEN_BYTES {
+            self.read_into_buf().await?;
+        }
+
+        let len_bytes = [
+            self.read_buf[0],
+            self.read_buf[1],
+            self.read_buf[2],
+            self.read_buf[3],
+        ];
+        let payload_len = u32::from_le_bytes(len_bytes) as usize;
+        if payload_len == 0 || payload_len > MAX_SIDEBAND_MSG_BYTES {
+            return Err(PresentError::Io(format!(
+                "invalid sideband frame length: {payload_len}"
+            )));
+        }
+
+        let total_len = FRAME_LEN_BYTES + payload_len;
+        while self.read_buf.len() < total_len {
+            self.read_into_buf().await?;
+        }
+
+        let payload = self.read_buf[FRAME_LEN_BYTES..total_len].to_vec();
+        self.read_buf.drain(..total_len);
+
+        if expected_fds == 0 {
+            if !self.pending_fds.is_empty() {
+                let actual = self.pending_fds.len();
+                self.pending_fds.clear();
+                return Err(PresentError::Ipc(format!(
+                    "unexpected attached fds: {actual}"
+                )));
+            }
+            return Ok((payload, Vec::new()));
+        }
+
+        if self.pending_fds.len() < expected_fds {
+            return Err(PresentError::Ipc(format!(
+                "expected {expected_fds} attached fd(s), got {}",
+                self.pending_fds.len()
+            )));
+        }
+
+        let mut fds = Vec::with_capacity(expected_fds);
+        for _ in 0..expected_fds {
+            if let Some(fd) = self.pending_fds.pop_front() {
+                fds.push(fd);
+            }
+        }
+        Ok((payload, fds))
+    }
+}
+
+/// Host-side authenticated presentation sideband endpoint.
+#[cfg(target_os = "linux")]
+pub struct SidebandServer {
+    channel: SidebandChannel,
+}
+
+#[cfg(target_os = "linux")]
+impl SidebandServer {
+    /// Authenticate an incoming viewer socket using kernel `SO_PEERCRED` UID
+    /// checks and constant-time `surface_token` matching.
+    pub async fn authenticate_viewer(
+        stream: UnixStream,
+        expected_token: &str,
+        expected_uid: u32,
+    ) -> Result<Self, PresentError> {
+        if expected_token.is_empty() {
+            return Err(PresentError::AuthFailed("empty expected token"));
+        }
+
+        let actual_uid = peer_uid(&stream).map_err(|e| PresentError::Ipc(e.to_string()))?;
+        if actual_uid != expected_uid {
+            return Err(PresentError::AuthFailed("peer uid mismatch"));
+        }
+
+        let mut channel = SidebandChannel::new(stream);
+        let (payload, _) = channel
+            .read_framed(0)
+            .await
+            .map_err(|_| PresentError::AuthFailed("invalid or unexpected hello frame"))?;
+
+        let hello: SidebandHello = serde_json::from_slice(&payload)
+            .map_err(|e| PresentError::Io(format!("invalid sideband hello: {e}")))?;
+
+        let token_matches = bool::from(
+            hello
+                .surface_token
+                .as_bytes()
+                .ct_eq(expected_token.as_bytes()),
+        );
+        if !token_matches {
+            return Err(PresentError::AuthFailed("surface token mismatch"));
+        }
+
+        Ok(Self { channel })
+    }
+
+    /// Create a sealed `memfd` containing `rgba` and transmit `meta` alongside
+    /// the descriptor over `SCM_RIGHTS`.
+    pub async fn send_frame(
+        &self,
+        meta: &SidebandFrameMeta,
+        rgba: &[u8],
+    ) -> Result<(), PresentError> {
+        let expected_bytes = validate_canvas_budget(meta.width, meta.height)?;
+        if meta.byte_len != expected_bytes || rgba.len() as u64 != expected_bytes {
+            return Err(PresentError::InvalidBufferSize {
+                expected: expected_bytes as usize,
+                actual: rgba.len(),
+            });
+        }
+
+        let fd = create_frame_memfd(rgba)?;
+        let payload = serde_json::to_vec(meta)
+            .map_err(|e| PresentError::Io(format!("failed to encode frame meta: {e}")))?;
+        self.channel.write_framed(&payload, &[fd.as_raw_fd()]).await
+    }
+
+    /// Receive the next input event or frame acknowledgement from the viewer.
+    pub async fn recv_input(&mut self) -> Result<ViewerInputEvent, PresentError> {
+        let (payload, _) = self.channel.read_framed(0).await?;
+        serde_json::from_slice(&payload)
+            .map_err(|e| PresentError::Io(format!("invalid viewer input event: {e}")))
+    }
+}
+
+/// Viewer-side authenticated presentation sideband endpoint.
+#[cfg(target_os = "linux")]
+pub struct SidebandClient {
+    channel: SidebandChannel,
+}
+
+#[cfg(target_os = "linux")]
+impl SidebandClient {
+    /// Send the initial `SidebandHello` token greeting over `stream`.
+    pub async fn connect_authenticated(
+        stream: UnixStream,
+        surface_token: &str,
+    ) -> Result<Self, PresentError> {
+        let hello = SidebandHello {
+            surface_token: surface_token.to_string(),
+        };
+        let payload = serde_json::to_vec(&hello)
+            .map_err(|e| PresentError::Io(format!("failed to encode sideband hello: {e}")))?;
+        let channel = SidebandChannel::new(stream);
+        channel.write_framed(&payload, &[]).await?;
+        Ok(Self { channel })
+    }
+
+    /// Receive the next frame metadata and its attached sealed `memfd`.
+    pub async fn recv_frame(&mut self) -> Result<(SidebandFrameMeta, OwnedFd), PresentError> {
+        let (payload, mut fds) = self.channel.read_framed(1).await?;
+        let meta: SidebandFrameMeta = serde_json::from_slice(&payload)
+            .map_err(|e| PresentError::Io(format!("invalid frame meta: {e}")))?;
+        let expected_bytes = validate_canvas_budget(meta.width, meta.height)?;
+        if meta.byte_len != expected_bytes {
+            return Err(PresentError::InvalidBufferSize {
+                expected: expected_bytes as usize,
+                actual: meta.byte_len as usize,
+            });
+        }
+
+        let fd = fds
+            .pop()
+            .ok_or_else(|| PresentError::Ipc("missing frame memfd".to_string()))?;
+        let file = File::from(fd);
+        let actual_len = file
+            .metadata()
+            .map_err(|e| PresentError::Io(e.to_string()))?
+            .len();
+        if actual_len != meta.byte_len {
+            return Err(PresentError::InvalidBufferSize {
+                expected: meta.byte_len as usize,
+                actual: actual_len as usize,
+            });
+        }
+        Ok((meta, OwnedFd::from(file)))
+    }
+
+    /// Send an input event or frame acknowledgement back to the host.
+    pub async fn send_input(&self, event: &ViewerInputEvent) -> Result<(), PresentError> {
+        let payload = serde_json::to_vec(event)
+            .map_err(|e| PresentError::Io(format!("failed to encode viewer input: {e}")))?;
+        self.channel.write_framed(&payload, &[]).await
+    }
+}

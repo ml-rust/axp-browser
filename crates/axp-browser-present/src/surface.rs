@@ -1,5 +1,7 @@
 //! Presentation modes, damage merging, and `MAX_IN_FLIGHT = 2` retain-newest queue.
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::PresentError;
 
 /// Default logical viewport width in CSS pixels.
@@ -25,7 +27,7 @@ pub enum PresentationMode {
 }
 
 /// Axis-aligned pixel damage rectangle inside a surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DamageRect {
     /// Left pixel coordinate.
     pub x: u32,

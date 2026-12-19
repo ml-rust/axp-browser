@@ -316,3 +316,202 @@ fn b08_canvas_budget_dpr_transform_and_three_phase_barrier() -> Result<(), Prese
     assert!(barrier.is_ready());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sideband_auth_memfd_frame_and_ack_round_trip() -> Result<(), PresentError> {
+    use std::io::Read;
+
+    use axp_browser_present::{
+        SidebandClient, SidebandFrameMeta, SidebandServer, ViewerInputEvent,
+    };
+    use tokio::net::UnixStream;
+
+    // 1. Invalid surface token must be rejected.
+    let (server_sock, client_sock) =
+        UnixStream::pair().map_err(|e| PresentError::Io(e.to_string()))?;
+    let expected_uid = server_sock
+        .peer_cred()
+        .map_err(|e| PresentError::Io(e.to_string()))?
+        .uid();
+
+    let client_bad = tokio::spawn(async move {
+        SidebandClient::connect_authenticated(client_sock, "wrong-token").await
+    });
+    let auth_err = SidebandServer::authenticate_viewer(server_sock, "good-token", expected_uid)
+        .await
+        .err()
+        .expect("invalid token must fail");
+    assert!(matches!(auth_err, PresentError::AuthFailed(_)));
+    let _ = client_bad
+        .await
+        .map_err(|e| PresentError::Io(e.to_string()))??;
+
+    // 2. Valid token + matching SO_PEERCRED succeeds and exchanges memfd frame + AckFrame.
+    let (server_sock, client_sock) =
+        UnixStream::pair().map_err(|e| PresentError::Io(e.to_string()))?;
+    let expected_uid = server_sock
+        .peer_cred()
+        .map_err(|e| PresentError::Io(e.to_string()))?
+        .uid();
+
+    let rgba: Vec<u8> = (0..4 * 2 * 4).map(|i| (i * 7) as u8).collect();
+    let expected_rgba = rgba.clone();
+    let meta = SidebandFrameMeta {
+        frame_id: 11,
+        viewport_revision: 3,
+        width: 4,
+        height: 2,
+        damage: rect(0, 0, 4, 2),
+        byte_len: rgba.len() as u64,
+    };
+
+    let client_task = tokio::spawn(async move {
+        let mut client = SidebandClient::connect_authenticated(client_sock, "good-token").await?;
+        let (rx_meta, rx_fd) = client.recv_frame().await?;
+        let mut file = std::fs::File::from(rx_fd);
+        let mut rx_rgba = Vec::new();
+        file.read_to_end(&mut rx_rgba)
+            .map_err(|e| PresentError::Io(e.to_string()))?;
+        client
+            .send_input(&ViewerInputEvent::AckFrame {
+                frame_id: rx_meta.frame_id,
+            })
+            .await?;
+        Ok::<(SidebandFrameMeta, Vec<u8>), PresentError>((rx_meta, rx_rgba))
+    });
+
+    let mut server =
+        SidebandServer::authenticate_viewer(server_sock, "good-token", expected_uid).await?;
+    server.send_frame(&meta, &rgba).await?;
+    let ack = server.recv_input().await?;
+    assert_eq!(ack, ViewerInputEvent::AckFrame { frame_id: 11 });
+
+    let (rx_meta, rx_rgba) = client_task
+        .await
+        .map_err(|e| PresentError::Io(e.to_string()))??;
+    assert_eq!(rx_meta, meta);
+    assert_eq!(rx_rgba, expected_rgba);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sideband_coalesced_frames_uid_mismatch_and_write_seal() -> Result<(), PresentError> {
+    use std::io::{Read, Write};
+
+    use axp_browser_present::{
+        SidebandClient, SidebandFrameMeta, SidebandServer, ViewerInputEvent,
+    };
+    use tokio::net::UnixStream;
+
+    // 1. Empty expected token and mismatched SO_PEERCRED UID are rejected.
+    let (server_sock, _client_sock) =
+        UnixStream::pair().map_err(|e| PresentError::Io(e.to_string()))?;
+    let real_uid = server_sock
+        .peer_cred()
+        .map_err(|e| PresentError::Io(e.to_string()))?
+        .uid();
+    let empty_err = SidebandServer::authenticate_viewer(server_sock, "", real_uid)
+        .await
+        .err()
+        .expect("empty token must fail");
+    assert!(matches!(empty_err, PresentError::AuthFailed(_)));
+
+    let (server_sock, _client_sock) =
+        UnixStream::pair().map_err(|e| PresentError::Io(e.to_string()))?;
+    let wrong_uid = real_uid.wrapping_add(1);
+    let uid_err = SidebandServer::authenticate_viewer(server_sock, "good-token", wrong_uid)
+        .await
+        .err()
+        .expect("uid mismatch must fail");
+    assert!(matches!(uid_err, PresentError::AuthFailed(_)));
+
+    // 2. Two back-to-back send_frame calls (MAX_IN_FLIGHT_FRAMES = 2) before two recv_frame calls,
+    //    and verifying the received memfd is write-sealed.
+    let (server_sock, client_sock) =
+        UnixStream::pair().map_err(|e| PresentError::Io(e.to_string()))?;
+    let expected_uid = server_sock
+        .peer_cred()
+        .map_err(|e| PresentError::Io(e.to_string()))?
+        .uid();
+
+    let rgba1: Vec<u8> = (0..2 * 2 * 4).map(|i| (i * 3) as u8).collect();
+    let rgba2: Vec<u8> = (0..2 * 2 * 4).map(|i| (i * 5 + 1) as u8).collect();
+    let meta1 = SidebandFrameMeta {
+        frame_id: 1,
+        viewport_revision: 1,
+        width: 2,
+        height: 2,
+        damage: rect(0, 0, 2, 2),
+        byte_len: rgba1.len() as u64,
+    };
+    let meta2 = SidebandFrameMeta {
+        frame_id: 2,
+        viewport_revision: 1,
+        width: 2,
+        height: 2,
+        damage: rect(0, 0, 2, 2),
+        byte_len: rgba2.len() as u64,
+    };
+
+    let client_task = tokio::spawn(async move {
+        let mut client = SidebandClient::connect_authenticated(client_sock, "good-token").await?;
+        let (rx_meta1, rx_fd1) = client.recv_frame().await?;
+        let (rx_meta2, rx_fd2) = client.recv_frame().await?;
+
+        let mut file1 = std::fs::File::from(rx_fd1);
+        let mut buf1 = Vec::new();
+        file1
+            .read_to_end(&mut buf1)
+            .map_err(|e| PresentError::Io(e.to_string()))?;
+        assert!(
+            file1.write_all(&[0xFF]).is_err(),
+            "memfd must be write-sealed"
+        );
+
+        let mut file2 = std::fs::File::from(rx_fd2);
+        let mut buf2 = Vec::new();
+        file2
+            .read_to_end(&mut buf2)
+            .map_err(|e| PresentError::Io(e.to_string()))?;
+        assert!(
+            file2.write_all(&[0xFF]).is_err(),
+            "memfd must be write-sealed"
+        );
+
+        client
+            .send_input(&ViewerInputEvent::AckFrame {
+                frame_id: rx_meta1.frame_id,
+            })
+            .await?;
+        client
+            .send_input(&ViewerInputEvent::AckFrame {
+                frame_id: rx_meta2.frame_id,
+            })
+            .await?;
+        Ok::<((SidebandFrameMeta, Vec<u8>), (SidebandFrameMeta, Vec<u8>)), PresentError>((
+            (rx_meta1, buf1),
+            (rx_meta2, buf2),
+        ))
+    });
+
+    let mut server =
+        SidebandServer::authenticate_viewer(server_sock, "good-token", expected_uid).await?;
+    server.send_frame(&meta1, &rgba1).await?;
+    server.send_frame(&meta2, &rgba2).await?;
+
+    let ack1 = server.recv_input().await?;
+    let ack2 = server.recv_input().await?;
+    assert_eq!(ack1, ViewerInputEvent::AckFrame { frame_id: 1 });
+    assert_eq!(ack2, ViewerInputEvent::AckFrame { frame_id: 2 });
+
+    let ((rx_meta1, buf1), (rx_meta2, buf2)) = client_task
+        .await
+        .map_err(|e| PresentError::Io(e.to_string()))??;
+    assert_eq!(rx_meta1, meta1);
+    assert_eq!(buf1, rgba1);
+    assert_eq!(rx_meta2, meta2);
+    assert_eq!(buf2, rgba2);
+    Ok(())
+}
