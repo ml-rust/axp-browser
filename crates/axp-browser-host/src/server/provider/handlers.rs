@@ -51,6 +51,7 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
         url: nav.url.clone(),
         mutation_seq: 1,
         cursor: 0,
+        viewport_rev: 0,
         arbiter,
         surface_token: None,
     };

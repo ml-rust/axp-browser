@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use axp_browser_net::NetError;
 use axp_browser_proto::{
-    BROWSER_ACT, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND, BROWSER_OBSERVE, BROWSER_OPEN,
-    BROWSER_TRANSFER, BROWSER_WAIT,
+    BROWSER_ACT, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND, BROWSER_OBSERVE,
+    BROWSER_OPEN, BROWSER_TRANSFER, BROWSER_WAIT,
 };
 use axp_core::{Error as AxpError, InProcessProvider, InProcessProviderBuilder};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
 use crate::error::HostError;
-use crate::server::provider::control_transfer::{handle_control, handle_transfer};
+use crate::server::provider::control_transfer::{handle_capture, handle_control, handle_transfer};
 use crate::server::provider::handlers::{
     handle_act, handle_close, handle_find, handle_observe, handle_open, handle_wait,
 };
@@ -28,7 +28,7 @@ pub const M1_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_CLOSE,
 ];
 
-/// All capability identifiers registered by [`build_browser_provider`] (`M1` + `M2b`).
+/// All capability identifiers registered by [`build_browser_provider`] (`M1` + `M2b` + `M3`).
 pub const BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_OPEN,
     BROWSER_OBSERVE,
@@ -38,6 +38,7 @@ pub const BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_CLOSE,
     BROWSER_CONTROL,
     BROWSER_TRANSFER,
+    BROWSER_CAPTURE,
 ];
 
 /// Build the in-process `"browser"` provider wired to `state`.
@@ -52,7 +53,8 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
     let builder = register_wait(builder, Arc::clone(&state));
     let builder = register_close(builder, Arc::clone(&state));
     let builder = register_control(builder, Arc::clone(&state));
-    let builder = register_transfer(builder, state);
+    let builder = register_transfer(builder, Arc::clone(&state));
+    let builder = register_capture(builder, state);
     builder
         .build()
         .map_err(|err| HostError::Server(err.to_string()))
@@ -268,6 +270,32 @@ fn register_transfer<A: EngineAdapter + 'static>(
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_transfer(&state, params).await })
+        },
+    )
+}
+
+fn register_capture<A: EngineAdapter + 'static>(
+    builder: InProcessProviderBuilder,
+    state: Arc<BrowserServerState<A>>,
+) -> InProcessProviderBuilder {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "tab_id": { "type": "integer", "minimum": 1 },
+            "expected_viewport_rev": { "type": "integer", "minimum": 0 },
+            "scale": { "type": "number", "minimum": 0.25, "maximum": 4.0 }
+        },
+        "required": ["tab_id"],
+        "additionalProperties": false
+    });
+    builder.capability(
+        BROWSER_CAPTURE,
+        "Capture a bounded RGBA8 visual snapshot digest for an open tab.",
+        "browser.capture(tab_id: integer, expected_viewport_rev?: integer, scale?: number): object",
+        schema,
+        move |params, _ctx| {
+            let state = Arc::clone(&state);
+            Box::pin(async move { handle_capture(&state, params).await })
         },
     )
 }

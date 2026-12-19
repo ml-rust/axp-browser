@@ -1112,3 +1112,92 @@ async fn b09_unix_socket_browser_transfer_commit_and_cancel() -> TestResult {
     }
     shutdown_test_unix_server(srv).await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m3_unix_socket_browser_capture_validates_scale_and_returns_digest() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/capture" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited", "open failed: {opened}");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+    let epoch = opened["result"]["document_epoch"]
+        .as_u64()
+        .ok_or("missing document_epoch")?;
+
+    let captured = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.capture",
+        json!({
+            "tab_id": tab_id,
+            "expected_viewport_rev": 0,
+            "scale": 2.0
+        }),
+    )
+    .await?;
+    assert_eq!(captured["status"], "exited", "capture failed: {captured}");
+    assert_eq!(captured["result"]["tab_id"], tab_id);
+    assert_eq!(captured["result"]["frame_id"], frame_id);
+    assert_eq!(captured["result"]["document_epoch"], epoch);
+    assert_eq!(captured["result"]["viewport_rev"], 0);
+    assert_eq!(captured["result"]["width"], 1);
+    assert_eq!(captured["result"]["height"], 1);
+    assert_eq!(
+        captured["result"]["digest_hex"],
+        axp_browser_net::sha256_hex(&[255u8; 4])
+    );
+
+    let stale_rev = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.capture",
+        json!({
+            "tab_id": tab_id,
+            "expected_viewport_rev": 7,
+            "scale": 1.0
+        }),
+    )
+    .await?;
+    assert_eq!(
+        stale_rev["status"], "failed",
+        "stale viewport revision must fail: {stale_rev}"
+    );
+
+    let bad_scale = unix_rpc(
+        &srv.socket_path,
+        "job.start",
+        json!({
+            "session_id": sid,
+            "cap_token": token,
+            "kind": "capability",
+            "name": "browser.capture",
+            "params": {
+                "tab_id": tab_id,
+                "scale": 8.0
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(
+        bad_scale["error"]["code"], -32602,
+        "out-of-range scale must fail schema validation: {bad_scale}"
+    );
+
+    shutdown_test_unix_server(srv).await
+}

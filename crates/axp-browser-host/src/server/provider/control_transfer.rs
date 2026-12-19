@@ -1,15 +1,20 @@
-//! Handlers for `browser.control` (B11 4-guarantee takeover) and `browser.transfer` (B09).
+//! Handlers for `browser.control` (B11 4-guarantee takeover), `browser.transfer` (B09),
+//! and `browser.capture` (M3 bounded visual snapshot).
 
 use std::path::Path;
 use std::time::Duration;
 
-use axp_browser_net::{NetError, validate_transfer_id};
+use axp_browser_net::{NetError, sha256_hex, validate_transfer_id};
+use axp_browser_present::{
+    CaptureBarrier, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, MAX_CANVAS_DIM,
+    validate_canvas_budget,
+};
 use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
 use crate::server::provider::schemas::{
-    invalid_params, map_host_err, map_net_err, require_str, require_u64,
+    invalid_params, map_host_err, map_net_err, optional_u64, require_str, require_u64,
 };
 use crate::server::state::{BrowserServerState, mint_surface_token};
 
@@ -212,4 +217,95 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
             "unsupported transfer action `{other}`; expected stage_and_commit, cancel, or check_upload"
         ))),
     }
+}
+
+pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    params: &Value,
+) -> Result<InProcessOutput, AxpError> {
+    let tab_id = require_u64(params, "tab_id")?;
+    let expected_viewport_rev = optional_u64(params, "expected_viewport_rev")?;
+    let scale = parse_capture_scale(params)?;
+
+    let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    let pinned_rev = expected_viewport_rev.unwrap_or(tab.viewport_rev);
+    let mut barrier = CaptureBarrier::new(pinned_rev);
+    barrier
+        .begin_display_lists()
+        .map_err(|err| AxpError::ExecutionFailed {
+            reason: err.to_string(),
+        })?;
+    barrier
+        .display_lists_ready(tab.viewport_rev)
+        .map_err(|err| AxpError::ExecutionFailed {
+            reason: err.to_string(),
+        })?;
+
+    let (max_width, max_height) = scaled_canvas_bounds(scale);
+    validate_canvas_budget(max_width, max_height).map_err(|err| AxpError::ExecutionFailed {
+        reason: err.to_string(),
+    })?;
+
+    let captured = state
+        .adapter()
+        .capture(tab.root_frame_id, max_width, max_height)
+        .await
+        .map_err(map_host_err)?;
+    barrier
+        .frame_ready(tab.viewport_rev)
+        .map_err(|err| AxpError::ExecutionFailed {
+            reason: err.to_string(),
+        })?;
+
+    let expected_bytes =
+        validate_canvas_budget(captured.width, captured.height).map_err(|err| {
+            AxpError::ExecutionFailed {
+                reason: err.to_string(),
+            }
+        })?;
+    if captured.rgba.len() as u64 != expected_bytes {
+        return Err(AxpError::ExecutionFailed {
+            reason: format!(
+                "capture buffer size mismatch: expected {expected_bytes} bytes, got {}",
+                captured.rgba.len()
+            ),
+        });
+    }
+
+    let digest_hex = sha256_hex(&captured.rgba);
+    InProcessOutput::json(&json!({
+        "tab_id": tab_id,
+        "frame_id": tab.root_frame_id,
+        "document_epoch": tab.document_epoch,
+        "viewport_rev": tab.viewport_rev,
+        "width": captured.width,
+        "height": captured.height,
+        "digest_hex": digest_hex,
+    }))
+}
+
+fn parse_capture_scale(params: &Value) -> Result<f64, AxpError> {
+    let scale = match params.get("scale") {
+        None | Some(Value::Null) => 1.0,
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| invalid_params("field `scale` must be a finite number"))?,
+    };
+    if !scale.is_finite() || !(0.25..=4.0).contains(&scale) {
+        return Err(invalid_params(format!(
+            "field `scale` must be within 0.25..=4.0, got {scale}"
+        )));
+    }
+    Ok(scale)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn scaled_canvas_bounds(scale: f64) -> (u32, u32) {
+    let raw_w = f64::from(DEFAULT_VIEWPORT_WIDTH) * scale;
+    let raw_h = f64::from(DEFAULT_VIEWPORT_HEIGHT) * scale;
+    let max_dim = f64::from(MAX_CANVAS_DIM);
+    let factor = (max_dim / raw_w).min(max_dim / raw_h).min(1.0);
+    let width = ((raw_w * factor).round() as u32).clamp(1, MAX_CANVAS_DIM);
+    let height = ((raw_h * factor).round() as u32).clamp(1, MAX_CANVAS_DIM);
+    (width, height)
 }

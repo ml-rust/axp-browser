@@ -38,6 +38,8 @@ pub struct TabRecord {
     pub mutation_seq: u64,
     /// Last observed projection patch cursor.
     pub cursor: u64,
+    /// Monotonic viewport geometry revision for capture barriers.
+    pub viewport_rev: u64,
     /// Per-tab human/agent control arbiter.
     pub arbiter: ControlArbiter,
     /// Ephemeral CSPRNG token bound to the currently attached visual surface, if any.
