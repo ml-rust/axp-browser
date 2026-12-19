@@ -11,6 +11,8 @@ mod oopif;
 mod receipts;
 mod server;
 mod socket_adapter;
+#[cfg(unix)]
+mod spawn;
 mod validity;
 
 pub use activation::{TRANSIENT_ACTIVATION_WINDOW, UserActivationState};
@@ -31,4 +33,8 @@ pub use server::{
     serve_browser_unix_with_shutdown,
 };
 pub use socket_adapter::{SocketPairAdapter, serve_renderer_loop};
+#[cfg(unix)]
+pub use spawn::{
+    ChildRendererConfig, ChildRendererHandle, DEFAULT_RENDERER_BUILD_ID, spawn_renderer_child,
+};
 pub use validity::{MAX_VALIDITY_NODES, NO_PARENT, NodeValidityTable, ValidityEntry};

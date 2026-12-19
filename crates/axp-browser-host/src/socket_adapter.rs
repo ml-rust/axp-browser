@@ -101,6 +101,17 @@ impl SocketPairAdapter {
         Ok(Self::new(transport))
     }
 
+    /// Wrap an already-handshaked Unix stream in non-blocking mode and start the mux reader.
+    #[cfg(unix)]
+    pub fn from_stream(stream: std::os::unix::net::UnixStream) -> Result<Self, HostError> {
+        stream
+            .set_nonblocking(true)
+            .map_err(|err| HostError::Ipc(err.to_string()))?;
+        let tokio_stream = tokio::net::UnixStream::from_std(stream)
+            .map_err(|err| HostError::Ipc(err.to_string()))?;
+        Ok(Self::new(FramedTransport::new(tokio_stream)))
+    }
+
     /// Register expected frame identity metadata before observing a pre-existing frame.
     pub async fn register_frame(
         &self,
