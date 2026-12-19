@@ -3,6 +3,8 @@
 
 mod error;
 mod frame;
+#[cfg(unix)]
+mod inherit;
 mod limits;
 mod messages;
 #[cfg(unix)]
@@ -11,6 +13,8 @@ mod transport;
 
 pub use error::IpcError;
 pub use frame::{ArchivedHandshake, FrameHeader, Handshake, HandshakeResolver, MessageTag};
+#[cfg(unix)]
+pub use inherit::{adopt_inherited_stream, inheritable_socketpair};
 pub use limits::{
     FRAME_HEADER_BYTES, IPC_MAGIC, IPC_PROTOCOL_VERSION, MAX_FDS_PER_MSG, MAX_FRAME_BYTES,
     MAX_NODES_PER_PATCH, MAX_TREE_DEPTH,

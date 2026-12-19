@@ -238,3 +238,33 @@ async fn scm_rights_round_trip_and_peer_uid() -> Result<(), IpcError> {
     assert!(matches!(err, IpcError::TooManyFds { .. }));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn inheritable_socketpair_and_adopt_inherited_stream_validation() -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, IntoRawFd};
+
+    use axp_browser_ipc::{adopt_inherited_stream, inheritable_socketpair};
+
+    // Reject standard descriptors and negative values.
+    for bad_fd in [-1, 0, 1, 2] {
+        let err = adopt_inherited_stream(bad_fd).expect_err("must reject standard/negative fd");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    // Reject a non-socket descriptor (regular file/pipe).
+    let (read_end, _write_end) = std::io::pipe()?;
+    let err = adopt_inherited_stream(read_end.as_raw_fd()).expect_err("must reject pipe fd");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // Round-trip a valid inheritable socketpair through adopt_inherited_stream.
+    let (mut parent, child_fd) = inheritable_socketpair()?;
+    let raw_child = child_fd.into_raw_fd();
+    let mut child = adopt_inherited_stream(raw_child)?;
+    parent.write_all(b"ping")?;
+    let mut buf = [0u8; 4];
+    child.read_exact(&mut buf)?;
+    assert_eq!(&buf, b"ping");
+    Ok(())
+}

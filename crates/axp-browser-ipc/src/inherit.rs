@@ -1,0 +1,116 @@
+//! Safe helpers for inheriting a connected Unix `socketpair` descriptor across `exec`.
+
+#![allow(unsafe_code)]
+
+use std::io;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+
+/// Create a Unix `socketpair` whose child end is inheritable across `exec`.
+///
+/// Keeps `FD_CLOEXEC` set on the returned parent `UnixStream` and clears it
+/// only on the returned child [`OwnedFd`].
+pub fn inheritable_socketpair() -> io::Result<(UnixStream, OwnedFd)> {
+    let (parent, child) = UnixStream::pair()?;
+    set_cloexec(parent.as_raw_fd(), true)?;
+    set_cloexec(child.as_raw_fd(), false)?;
+    Ok((parent, OwnedFd::from(child)))
+}
+
+/// Validate and adopt an inherited Unix domain socket descriptor from the parent process.
+///
+/// Rejects standard descriptors (`< 3`) and non-socket descriptors, sets `FD_CLOEXEC`
+/// so grandchild processes cannot inherit it, and transfers ownership to a `UnixStream`.
+pub fn adopt_inherited_stream(raw_fd: i32) -> io::Result<UnixStream> {
+    if raw_fd < 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("inherited ipc fd must be >= 3, got {raw_fd}"),
+        ));
+    }
+
+    let mut stat = MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `stat` points to valid writable storage for `libc::fstat`.
+    let rc = unsafe { libc::fstat(raw_fd, stat.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` succeeded above and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("inherited ipc fd {raw_fd} is not a socket"),
+        ));
+    }
+
+    let domain = get_socket_opt(raw_fd, libc::SO_DOMAIN)?;
+    if domain != libc::AF_UNIX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("inherited ipc fd {raw_fd} is not AF_UNIX (domain={domain})"),
+        ));
+    }
+    let sock_type = get_socket_opt(raw_fd, libc::SO_TYPE)?;
+    if sock_type != libc::SOCK_STREAM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("inherited ipc fd {raw_fd} is not SOCK_STREAM (type={sock_type})"),
+        ));
+    }
+
+    set_cloexec(raw_fd, true)?;
+
+    // SAFETY: `raw_fd` passed `>= 3` and `fstat` confirmed it is an open socket.
+    // The caller guarantees unique ownership of this inherited descriptor.
+    let stream = unsafe { UnixStream::from_raw_fd(raw_fd) };
+    Ok(stream)
+}
+
+fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
+    // SAFETY: `fcntl(F_GETFD)` reads descriptor flags without dereferencing pointers.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let updated = if cloexec {
+        flags | libc::FD_CLOEXEC
+    } else {
+        flags & !libc::FD_CLOEXEC
+    };
+    if updated == flags {
+        return Ok(());
+    }
+    // SAFETY: `fcntl(F_SETFD)` writes integer descriptor flags without dereferencing pointers.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, updated) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn get_socket_opt(fd: RawFd, optname: libc::c_int) -> io::Result<libc::c_int> {
+    let mut val: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `val` and `len` point to valid writable stack storage matching `c_int`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            optname,
+            (&raw mut val).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len != std::mem::size_of::<libc::c_int>() as libc::socklen_t {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected getsockopt length {len} for option {optname}"),
+        ));
+    }
+    Ok(val)
+}
