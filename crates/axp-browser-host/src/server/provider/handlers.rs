@@ -41,6 +41,15 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
             nav.tab_id
         ))));
     }
+    let swap = state
+        .bind_tab_site_isolation(
+            nav.tab_id,
+            nav.frame_id,
+            nav.origin_id,
+            nav.document_epoch,
+            &nav.url,
+        )
+        .map_err(map_host_err)?;
     let arbiter = ControlArbiter::default();
     let control_generation = arbiter.control_generation();
     let record = TabRecord {
@@ -63,6 +72,7 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
         "document_epoch": nav.document_epoch,
         "url": nav.url,
         "control_generation": control_generation,
+        "process_slot": swap.active_slot.as_u64(),
     }))
 }
 

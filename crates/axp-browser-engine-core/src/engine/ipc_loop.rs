@@ -95,6 +95,10 @@ impl CoreRenderer {
             } => self.capture(frame_id, max_width, max_height),
             HostToRenderer::Close { tab_id } => {
                 self.frames.retain(|_, frame| frame.tab_id != tab_id);
+                self.subresources.clear();
+                if self.frames.is_empty() {
+                    self.image_cache.evict_all();
+                }
                 Ok(RendererToHost::Closed { tab_id })
             }
             HostToRenderer::SubresourceHeaders {
@@ -110,7 +114,7 @@ impl CoreRenderer {
                 seq,
                 bytes,
                 eof,
-            } => Ok(self.subresources.append_chunk(stream_id, seq, bytes, eof)),
+            } => Ok(self.handle_subresource_chunk(stream_id, seq, bytes, eof)),
         };
 
         result.unwrap_or_else(error_to_reply)

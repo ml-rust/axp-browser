@@ -1676,3 +1676,122 @@ async fn ime_cancel_tracks_cancelled_flag_and_w3c_events() -> TestResult {
     assert_eq!(types, vec!["compositionstart", "compositionend"]);
     Ok(())
 }
+
+async fn send_png_subresource(renderer: &mut CoreRenderer, stream_id: u64, url: &str, png: &[u8]) {
+    let split = png.len() / 2;
+    let hdr = renderer
+        .handle_command(HostToRenderer::SubresourceHeaders {
+            stream_id,
+            status: 200,
+            headers: vec![
+                ("content-type".to_owned(), "image/png".to_owned()),
+                ("x-axp-url".to_owned(), url.to_owned()),
+            ],
+            total_len: Some(png.len() as u64),
+        })
+        .await;
+    assert!(matches!(
+        hdr,
+        RendererToHost::ActionOutcome { applied: true, .. }
+    ));
+    let c0 = renderer
+        .handle_command(HostToRenderer::SubresourceChunk {
+            stream_id,
+            seq: 0,
+            bytes: png[..split].to_vec(),
+            eof: false,
+        })
+        .await;
+    assert!(matches!(
+        c0,
+        RendererToHost::ActionOutcome { applied: true, .. }
+    ));
+    let c1 = renderer
+        .handle_command(HostToRenderer::SubresourceChunk {
+            stream_id,
+            seq: 1,
+            bytes: png[split..].to_vec(),
+            eof: true,
+        })
+        .await;
+    assert!(matches!(
+        c1,
+        RendererToHost::ActionOutcome { applied: true, .. }
+    ));
+}
+
+#[tokio::test]
+async fn core_renderer_subresource_png_and_font_paint_via_capture() -> TestResult {
+    let img_color = [200, 40, 90, 255];
+    let png = encode_solid_png(4, 4, img_color)?;
+    let img_url = "https://cdn.example/banner.png";
+
+    let mut renderer = CoreRenderer::new();
+    let font_bytes = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").ok();
+    let has_font = font_bytes.is_some();
+    if let Some(bytes) = font_bytes {
+        renderer.set_font_bytes(bytes);
+    }
+
+    let html = format!(
+        r#"<!doctype html><html><head><style>
+            #heading {{ position: absolute; left: 20px; top: 20px; width: 160px; height: 60px; font-size: 32px; color: rgb(0, 0, 0); }}
+            #pic {{ position: absolute; left: 200px; top: 20px; width: 120px; height: 120px; }}
+        </style></head><body>
+            <div id="heading">HELLO</div>
+            <img id="pic" src="{img_url}">
+        </body></html>"#
+    );
+    let nav = renderer
+        .handle_command(HostToRenderer::OpenUrl {
+            tab_id: 1,
+            url: "https://app.example/".to_owned(),
+            html: Some(html),
+        })
+        .await;
+    let RendererToHost::Navigated { frame_id, .. } = nav else {
+        return Err("expected Navigated".into());
+    };
+
+    send_png_subresource(&mut renderer, 7, img_url, &png).await;
+    assert!(renderer.image_cache().peek(img_url).is_some());
+
+    let cap = renderer
+        .handle_command(HostToRenderer::Capture {
+            frame_id,
+            max_width: 640,
+            max_height: 360,
+        })
+        .await;
+    let RendererToHost::CaptureFrame {
+        width,
+        height,
+        rgba,
+    } = cap
+    else {
+        return Err("expected CaptureFrame".into());
+    };
+    assert_eq!((width, height), (640, 360));
+    let pixel = |x: u32, y: u32| -> [u8; 4] {
+        let idx = ((y * width + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+    assert_eq!(pixel(130, 40), img_color);
+    if has_font {
+        let dark = (10..40)
+            .flat_map(|y| (10..90).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let p = pixel(x, y);
+                p[0] < 200 && p[1] < 200 && p[2] < 200
+            })
+            .count();
+        assert!(dark > 0, "expected painted glyph pixels in capture");
+    }
+
+    let closed = renderer
+        .handle_command(HostToRenderer::Close { tab_id: 1 })
+        .await;
+    assert!(matches!(closed, RendererToHost::Closed { tab_id: 1 }));
+    assert!(renderer.image_cache().is_empty());
+    Ok(())
+}

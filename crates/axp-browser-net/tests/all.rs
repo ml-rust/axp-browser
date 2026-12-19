@@ -3,8 +3,8 @@
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::net::IpAddr;
@@ -12,9 +12,10 @@ use std::net::IpAddr;
 use axp_browser_net::{
     Cookie, CookieJar, CorsRequest, CorsResponseHeaders, IpFilterPolicy, MAX_COOKIE_BYTES,
     MAX_COOKIES_PER_ORIGIN, MAX_TRANSFER_ID_BYTES, NetError, NetworkClient, NetworkClientConfig,
-    NetworkRequest, PartitionedStorage, SingleFlight, StorageQuotas, TransferBroker,
-    TransferLimits, check_ip_allowed, evaluate_cors, is_public_suffix, resolve_and_filter_host,
-    sanitize_filename, sanitize_redirect_headers, sha256_hex, validate_transfer_id,
+    NetworkRequest, PartitionedStorage, SingleFlight, SingleFlightKey, StorageQuotas,
+    TransferBroker, TransferLimits, check_ip_allowed, evaluate_cors, is_public_suffix,
+    resolve_and_filter_host, sanitize_filename, sanitize_redirect_headers, sha256_hex,
+    validate_transfer_id,
 };
 use http::Method;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -899,6 +900,8 @@ async fn network_client_redirect_strips_sensitive_headers_and_enforces_limits()
             ],
             body: Some(b"payload".to_vec()),
             max_body_bytes: None,
+            cookie_context: None,
+            cors_request_origin: None,
         })
         .await?;
 
@@ -1031,5 +1034,158 @@ async fn singleflight_deduplicates_concurrent_fetches_and_cleans_up()
     assert_eq!(second.as_str(), "fresh-body");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(flight.in_flight_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_client_attaches_cookies_from_cookie_jar() -> Result<(), Box<dyn std::error::Error>>
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let captured = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let captured_srv = Arc::clone(&captured);
+    let srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            if let Ok(head) = read_http_request_head(&mut stream).await {
+                *captured_srv.lock().await = head;
+            }
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let origin = format!("http://{addr}");
+    let mut jar = CookieJar::new();
+    let mut app_cookie = Cookie::new("sid", "abc");
+    app_cookie.path = "/app".to_owned();
+    let mut other_cookie = Cookie::new("other", "skip");
+    other_cookie.path = "/other".to_owned();
+    jar.set_cookie("p1", &origin, &origin, app_cookie)?;
+    jar.set_cookie("p1", &origin, &origin, other_cookie)?;
+
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        ..NetworkClientConfig::default()
+    })?
+    .with_cookie_jar(Arc::new(Mutex::new(jar)));
+
+    let mut req = NetworkRequest::get(format!("{origin}/app/page"));
+    req.cookie_context = Some(("p1".to_owned(), origin));
+    let resp = client.send(req).await?;
+    assert_eq!(resp.status, 200);
+
+    let head_lower = captured.lock().await.to_ascii_lowercase();
+    assert!(head_lower.contains("cookie: sid=abc"));
+    assert!(!head_lower.contains("other=skip"));
+
+    srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_client_strips_set_cookie_on_cors_denial() -> Result<(), Box<dyn std::error::Error>>
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let head = read_http_request_head(&mut stream)
+                .await
+                .unwrap_or_default();
+            let resp = if head.starts_with("GET /allowed ") {
+                "HTTP/1.1 200 OK\r\naccess-control-allow-origin: https://app.example\r\nset-cookie: ok=1\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+            } else {
+                "HTTP/1.1 200 OK\r\nset-cookie: secret=1\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+            };
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        ..NetworkClientConfig::default()
+    })?;
+
+    let mut denied_req = NetworkRequest::get(format!("http://{addr}/denied"));
+    denied_req.cors_request_origin = Some("https://app.example".to_owned());
+    let denied_resp = client.send(denied_req).await?;
+    assert!(
+        !denied_resp
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+    );
+
+    let mut allowed_req = NetworkRequest::get(format!("http://{addr}/allowed"));
+    allowed_req.cors_request_origin = Some("https://app.example".to_owned());
+    let allowed_resp = client.send(allowed_req).await?;
+    assert!(
+        allowed_resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && v == "ok=1")
+    );
+
+    srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_client_send_deduped_get_deduplicates_concurrent_fetches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Notify::new());
+    let started = Arc::new(Notify::new());
+    let hits_srv = Arc::clone(&hits);
+    let gate_srv = Arc::clone(&gate);
+    let started_srv = Arc::clone(&started);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request_head(&mut stream).await;
+            if n == 0 {
+                started_srv.notify_one();
+                gate_srv.notified().await;
+            }
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nshared";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = Arc::new(NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        ..NetworkClientConfig::default()
+    })?);
+    let url = format!("http://{addr}/doc");
+    let origin = format!("http://{addr}");
+
+    let mut handles = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let client = Arc::clone(&client);
+        let key = SingleFlightKey::new("default", &origin, &url);
+        let req = NetworkRequest::get(&url);
+        handles.push(tokio::spawn(async move {
+            client.send_deduped_get(key, req).await
+        }));
+    }
+
+    started.notified().await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    gate.notify_one();
+
+    let mut responses = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let resp = handle.await??;
+        assert_eq!(resp.body, b"shared");
+        responses.push(resp);
+    }
+    for resp in &responses[1..] {
+        assert!(Arc::ptr_eq(&responses[0], resp));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    srv.abort();
     Ok(())
 }

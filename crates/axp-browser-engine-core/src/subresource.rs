@@ -15,7 +15,6 @@ pub(crate) const MAX_COMPLETED_STREAMS: usize = 16;
 
 /// Completed subresource response ready for consumption by script or style loading.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct CompletedSubresource {
     pub(crate) stream_id: u64,
     pub(crate) status: u16,
@@ -124,12 +123,16 @@ impl SubresourceBuffer {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn take_completed(&mut self, stream_id: u64) -> Option<CompletedSubresource> {
         let pos = self
             .completed
             .iter()
             .position(|item| item.stream_id == stream_id)?;
         self.completed.remove(pos)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.streams.clear();
+        self.completed.clear();
     }
 }

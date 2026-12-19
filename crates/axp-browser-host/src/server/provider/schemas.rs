@@ -4,14 +4,16 @@ use std::sync::Arc;
 
 use axp_browser_net::NetError;
 use axp_browser_proto::{
-    BROWSER_ACT, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND, BROWSER_OBSERVE,
-    BROWSER_OPEN, BROWSER_QUERY, BROWSER_TRANSFER, BROWSER_WAIT,
+    BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND,
+    BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TRANSFER, BROWSER_WAIT,
 };
 use axp_core::{Error as AxpError, InProcessProvider, InProcessProviderBuilder};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
+use crate::batch::MAX_BATCH_STEPS;
 use crate::error::HostError;
+use crate::server::provider::batch::handle_batch;
 use crate::server::provider::control_transfer::{handle_capture, handle_control, handle_transfer};
 use crate::server::provider::handlers::{
     handle_act, handle_close, handle_find, handle_observe, handle_open, handle_wait,
@@ -36,6 +38,7 @@ pub const BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_FIND,
     BROWSER_QUERY,
     BROWSER_ACT,
+    BROWSER_BATCH,
     BROWSER_WAIT,
     BROWSER_CLOSE,
     BROWSER_CONTROL,
@@ -53,6 +56,7 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
     let builder = register_find(builder, Arc::clone(&state));
     let builder = register_query(builder, Arc::clone(&state));
     let builder = register_act(builder, Arc::clone(&state));
+    let builder = register_batch(builder, Arc::clone(&state));
     let builder = register_wait(builder, Arc::clone(&state));
     let builder = register_close(builder, Arc::clone(&state));
     let builder = register_control(builder, Arc::clone(&state));
@@ -212,6 +216,49 @@ fn register_act<A: EngineAdapter + 'static>(
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_act(&state, params).await })
+        },
+    )
+}
+
+fn register_batch<A: EngineAdapter + 'static>(
+    builder: InProcessProviderBuilder,
+    state: Arc<BrowserServerState<A>>,
+) -> InProcessProviderBuilder {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "batch_op_id": { "type": "string" },
+            "op_seq": { "type": "integer", "minimum": 0 },
+            "control_gen": { "type": "integer", "minimum": 0 },
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_BATCH_STEPS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "tab": { "type": "integer", "minimum": 1 },
+                        "ref": { "type": "string" },
+                        "action": { "type": "string", "enum": ["activate", "focus", "input_text"] },
+                        "payload": { "type": "string" },
+                        "irreversible": { "type": "boolean" }
+                    },
+                    "required": ["tab", "ref", "action"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["batch_op_id", "op_seq", "control_gen", "steps"],
+        "additionalProperties": false
+    });
+    builder.capability(
+        BROWSER_BATCH,
+        "Execute a crash-safe bounded multi-step action batch with receipt persistence.",
+        "browser.batch(batch_op_id: string, op_seq: integer, control_gen: integer, steps: array): object",
+        schema,
+        move |params, _ctx| {
+            let state = Arc::clone(&state);
+            Box::pin(async move { handle_batch(&state, params).await })
         },
     )
 }

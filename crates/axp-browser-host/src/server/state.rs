@@ -16,7 +16,11 @@ use crate::activation::UserActivationState;
 use crate::adapter::EngineAdapter;
 use crate::control::ControlArbiter;
 use crate::error::HostError;
+use crate::frame_tree::{FrameEntry, FrameTree, RectF32};
+use crate::oopif::OpenerRegistry;
+use crate::process_pool::{CoopCoepGroup, ProcessSwapOutcome, SiteInstanceKey, SiteProcessPool};
 use crate::receipts::ReceiptLedger;
+use crate::security_policy::ChildProcessSecurityPolicy;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const SURFACE_TOKEN_BYTES: usize = 32;
@@ -92,6 +96,10 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     transfer_broker: Mutex<TransferBroker>,
     upload_root: PathBuf,
     activation: StdMutex<UserActivationState>,
+    frame_tree: StdMutex<FrameTree>,
+    openers: StdMutex<OpenerRegistry>,
+    process_pool: StdMutex<SiteProcessPool>,
+    security_policy: StdMutex<ChildProcessSecurityPolicy>,
     session_key: SessionKey,
     session_id: u64,
     tabs: Mutex<HashMap<u64, TabRecord>>,
@@ -135,6 +143,10 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             transfer_broker: Mutex::new(transfer_broker),
             upload_root,
             activation: StdMutex::new(UserActivationState::new()),
+            frame_tree: StdMutex::new(FrameTree::default()),
+            openers: StdMutex::new(OpenerRegistry::new()),
+            process_pool: StdMutex::new(SiteProcessPool::new()),
+            security_policy: StdMutex::new(ChildProcessSecurityPolicy::new()),
             session_key,
             session_id: 1,
             tabs: Mutex::new(HashMap::new()),
@@ -174,6 +186,141 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn activation(&self) -> &StdMutex<UserActivationState> {
         &self.activation
+    }
+
+    /// Borrow the host-owned [`SiteProcessPool`].
+    #[must_use]
+    pub fn process_pool(&self) -> &StdMutex<SiteProcessPool> {
+        &self.process_pool
+    }
+
+    /// Borrow the host-owned [`ChildProcessSecurityPolicy`].
+    #[must_use]
+    pub fn security_policy(&self) -> &StdMutex<ChildProcessSecurityPolicy> {
+        &self.security_policy
+    }
+
+    /// Bind or swap `tab_id` and `root_frame_id` into [`SiteProcessPool`] and
+    /// [`ChildProcessSecurityPolicy`] for the origin derived from `url`.
+    pub fn bind_tab_site_isolation(
+        &self,
+        tab_id: u64,
+        root_frame_id: u64,
+        origin_id: u64,
+        document_epoch: u64,
+        url: &str,
+    ) -> Result<ProcessSwapOutcome, HostError> {
+        let key = SiteInstanceKey::new("default", origin_from_url(url), CoopCoepGroup::Default)?;
+        let mut frame_tree = self
+            .frame_tree
+            .lock()
+            .map_err(|_| HostError::Server("frame_tree lock poisoned".to_owned()))?;
+        let mut openers = self
+            .openers
+            .lock()
+            .map_err(|_| HostError::Server("openers lock poisoned".to_owned()))?;
+        let mut pool = self
+            .process_pool
+            .lock()
+            .map_err(|_| HostError::Server("process_pool lock poisoned".to_owned()))?;
+        let mut policy = self
+            .security_policy
+            .lock()
+            .map_err(|_| HostError::Server("security_policy lock poisoned".to_owned()))?;
+
+        frame_tree.upsert(
+            root_frame_id,
+            FrameEntry {
+                tab_id,
+                parent_frame_id: None,
+                renderer_pid: std::process::id(),
+                origin_id,
+                document_epoch,
+                surface_id: None,
+                parent_clip_rect: RectF32 {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1280.0,
+                    height: 720.0,
+                },
+                transform_2d: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                z_order: 0,
+                visible: true,
+            },
+        );
+
+        let outcome = pool.navigate_tab(
+            tab_id,
+            root_frame_id,
+            key.clone(),
+            &mut frame_tree,
+            &mut openers,
+        )?;
+
+        if policy.site_instance(outcome.active_slot) != Some(&key) {
+            policy.bind_process(outcome.active_slot, key);
+        }
+        if outcome.swapped
+            && let Some(prev_slot) = outcome.previous_slot
+        {
+            if policy.frame_owner(root_frame_id) == Some(prev_slot) {
+                policy.rebind_frame(prev_slot, outcome.active_slot, root_frame_id)?;
+            } else {
+                policy.bind_frame(outcome.active_slot, root_frame_id)?;
+            }
+            if pool.key_for_slot(prev_slot).is_none() {
+                policy.unbind_process(prev_slot);
+            }
+        } else {
+            policy.bind_frame(outcome.active_slot, root_frame_id)?;
+        }
+
+        Ok(outcome)
+    }
+
+    /// Check that `tab_id` has an active process slot in [`SiteProcessPool`] that owns `frame_id`
+    /// in [`ChildProcessSecurityPolicy`].
+    pub fn check_tab_frame_isolation(&self, tab_id: u64, frame_id: u64) -> Result<(), HostError> {
+        let pool = self
+            .process_pool
+            .lock()
+            .map_err(|_| HostError::Server("process_pool lock poisoned".to_owned()))?;
+        let policy = self
+            .security_policy
+            .lock()
+            .map_err(|_| HostError::Server("security_policy lock poisoned".to_owned()))?;
+        let slot = pool.slot_for_tab(tab_id).ok_or_else(|| {
+            HostError::SiteIsolationViolation(format!(
+                "tab {tab_id} has no bound process slot for frame {frame_id}"
+            ))
+        })?;
+        policy.check_frame_access(slot, frame_id)
+    }
+
+    /// Detach `tab_id` and `root_frame_id` from [`SiteProcessPool`] and
+    /// [`ChildProcessSecurityPolicy`], reclaiming unused process slots.
+    pub fn detach_tab_site_isolation(&self, tab_id: u64, root_frame_id: u64) {
+        let Ok(mut frame_tree) = self.frame_tree.lock() else {
+            return;
+        };
+        let Ok(mut openers) = self.openers.lock() else {
+            return;
+        };
+        let Ok(mut pool) = self.process_pool.lock() else {
+            return;
+        };
+        let Ok(mut policy) = self.security_policy.lock() else {
+            return;
+        };
+        frame_tree.remove(root_frame_id);
+        openers.remove(tab_id);
+        let released = pool.release_tab(tab_id);
+        policy.unbind_frame(root_frame_id);
+        if let Some(prev_slot) = released
+            && pool.key_for_slot(prev_slot).is_none()
+        {
+            policy.unbind_process(prev_slot);
+        }
     }
 
     /// Attach a [`HostStateStore`] so tab updates emit `state.subscribe` notifications.
@@ -324,6 +471,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             if let Ok(mut activation) = self.activation.lock() {
                 activation.remove_frame(root_frame_id);
             }
+            self.detach_tab_site_isolation(tab_id, root_frame_id);
             let revision = self.next_rev();
             if let Some(store) = self.clone_state_store() {
                 store.notify_removed(format!("browser://tabs/{tab_id}/summary"), revision);
@@ -369,6 +517,21 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
                 revision,
             );
         }
+    }
+}
+
+fn origin_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if !scheme.is_empty() && !authority.is_empty() {
+            return format!("{scheme}://{authority}");
+        }
+    }
+    if trimmed.is_empty() {
+        "about:blank".to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 

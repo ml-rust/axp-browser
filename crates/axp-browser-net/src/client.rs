@@ -2,7 +2,7 @@
 //! SSRF dialing, cross-origin redirect sanitization, and bounded response reading.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -19,8 +19,11 @@ use tokio_rustls::TlsConnector;
 use url::{Host, Url};
 
 use crate::broker::sanitize_redirect_headers;
+use crate::cookies::CookieJar;
+use crate::cors::{CorsRequest, CorsResponseHeaders, evaluate_cors};
 use crate::error::NetError;
 use crate::loopback::MAX_HTTP_BODY_BYTES;
+use crate::singleflight::{SingleFlight, SingleFlightKey};
 use crate::ssrf::{IpFilterPolicy, resolve_and_filter_host};
 
 /// Default generic `User-Agent` header sent by [`NetworkClient`].
@@ -82,6 +85,10 @@ pub struct NetworkRequest {
     pub body: Option<Vec<u8>>,
     /// Optional per-request response body cap overriding [`NetworkClientConfig::max_body_bytes`].
     pub max_body_bytes: Option<usize>,
+    /// Optional `(profile_id, top_site)` partition context for attaching cookies from [`CookieJar`].
+    pub cookie_context: Option<(String, String)>,
+    /// Optional initiating origin for evaluating CORS response headers and stripping `Set-Cookie`.
+    pub cors_request_origin: Option<String>,
 }
 
 impl NetworkRequest {
@@ -94,6 +101,8 @@ impl NetworkRequest {
             headers: Vec::new(),
             body: None,
             max_body_bytes: None,
+            cookie_context: None,
+            cors_request_origin: None,
         }
     }
 }
@@ -118,6 +127,8 @@ pub struct NetworkResponse {
 pub struct NetworkClient {
     config: NetworkClientConfig,
     tls_config: Arc<rustls::ClientConfig>,
+    cookie_jar: Option<Arc<Mutex<CookieJar>>>,
+    singleflight: Arc<SingleFlight<NetworkResponse>>,
 }
 
 impl NetworkClient {
@@ -145,7 +156,16 @@ impl NetworkClient {
         Ok(Self {
             config,
             tls_config: Arc::new(tls_config),
+            cookie_jar: None,
+            singleflight: Arc::new(SingleFlight::new()),
         })
+    }
+
+    /// Attach an origin-partitioned [`CookieJar`] used when requests supply `cookie_context`.
+    #[must_use]
+    pub fn with_cookie_jar(mut self, jar: Arc<Mutex<CookieJar>>) -> Self {
+        self.cookie_jar = Some(jar);
+        self
     }
 
     /// Return the active client configuration.
@@ -157,6 +177,19 @@ impl NetworkClient {
     /// Issue a `GET` request to `url` using default headers and configured limits.
     pub async fn get(&self, url: &str) -> Result<NetworkResponse, NetError> {
         self.send(NetworkRequest::get(url)).await
+    }
+
+    /// Execute a deduplicated `GET` request routed through this client's [`SingleFlight`] table.
+    pub async fn send_deduped_get(
+        &self,
+        key: SingleFlightKey,
+        req: NetworkRequest,
+    ) -> Result<Arc<NetworkResponse>, NetError> {
+        self.singleflight
+            .do_fetch(&key.profile_id, &key.origin_scope, &key.url, || async {
+                self.send(req).await
+            })
+            .await
     }
 
     /// Execute `request`, enforcing timeouts, pinned SSRF resolution, redirects, and body caps.
@@ -177,24 +210,37 @@ impl NetworkClient {
         let mut method = request.method;
         let mut headers = request.headers;
         let mut body = request.body;
+        let cookie_context = request.cookie_context;
+        let cors_request_origin = request.cors_request_origin;
         let mut redirects_followed = 0usize;
 
         loop {
-            let (status, resp_headers, resp_body) = self
-                .execute_hop(&target, &method, &headers, body.as_deref(), max_body_bytes)
+            let hop_headers =
+                self.headers_with_jar_cookies(&target, cookie_context.as_ref(), &headers);
+            let (status, mut resp_headers, resp_body) = self
+                .execute_hop(
+                    &target,
+                    &method,
+                    &hop_headers,
+                    body.as_deref(),
+                    max_body_bytes,
+                )
                 .await?;
 
-            if !is_redirect_status(status) {
-                return Ok(NetworkResponse {
-                    final_url: target.url.to_string(),
-                    status,
-                    headers: resp_headers,
-                    body: resp_body,
-                    redirects_followed,
-                });
-            }
-
-            let Some(location) = find_header_value(&resp_headers, "location") else {
+            let next_location = if is_redirect_status(status) {
+                find_header_value(&resp_headers, "location").map(ToOwned::to_owned)
+            } else {
+                None
+            };
+            let Some(location) = next_location else {
+                apply_cors_set_cookie_policy(
+                    cors_request_origin.as_deref(),
+                    &target,
+                    &method,
+                    &hop_headers,
+                    cookie_context.is_some(),
+                    &mut resp_headers,
+                );
                 return Ok(NetworkResponse {
                     final_url: target.url.to_string(),
                     status,
@@ -213,9 +259,9 @@ impl NetworkClient {
 
             let next_url = target
                 .url
-                .join(location)
+                .join(&location)
                 .map_err(|err| NetError::InvalidUrl {
-                    url: location.to_owned(),
+                    url: location,
                     reason: err.to_string(),
                 })?;
             let next_target = parse_target_url(next_url.as_str())?;
@@ -279,6 +325,39 @@ impl NetworkClient {
             false,
         )?;
         send_http1(tcp, req, max_body_bytes).await
+    }
+
+    fn headers_with_jar_cookies(
+        &self,
+        target: &TargetUrl,
+        cookie_context: Option<&(String, String)>,
+        base_headers: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let mut hop_headers = base_headers.to_vec();
+        let (Some(jar), Some((profile_id, top_site))) = (self.cookie_jar.as_ref(), cookie_context)
+        else {
+            return hop_headers;
+        };
+        let guard = jar.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(cookie_val) = guard.cookie_header(
+            profile_id,
+            top_site,
+            &target.origin,
+            target.url.path(),
+            target.is_tls,
+        ) else {
+            return hop_headers;
+        };
+        if let Some((_, existing)) = hop_headers
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        {
+            existing.push_str("; ");
+            existing.push_str(&cookie_val);
+        } else {
+            hop_headers.push(("cookie".to_owned(), cookie_val));
+        }
+        hop_headers
     }
 }
 
@@ -511,6 +590,61 @@ fn find_header_value<'a>(headers: &'a [(String, String)], target_name: &str) -> 
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(target_name))
         .map(|(_, value)| value.as_str())
+}
+
+fn apply_cors_set_cookie_policy(
+    cors_request_origin: Option<&str>,
+    target: &TargetUrl,
+    method: &Method,
+    request_headers: &[(String, String)],
+    has_cookie_context: bool,
+    resp_headers: &mut Vec<(String, String)>,
+) {
+    let Some(req_origin) = cors_request_origin else {
+        return;
+    };
+    let credentials_include = has_cookie_context
+        || request_headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("authorization")
+        });
+    let cors_req = CorsRequest {
+        request_origin: req_origin.to_owned(),
+        target_origin: format!("{}://{}", target.url.scheme(), target.host_header),
+        method: method.as_str().to_owned(),
+        credentials_include,
+        request_headers: request_headers.iter().map(|(k, _)| k.clone()).collect(),
+        is_preflight: false,
+    };
+    let cors_resp = parse_cors_response_headers(resp_headers);
+    let decision = evaluate_cors(&cors_req, &cors_resp);
+    if decision.strip_set_cookie {
+        resp_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"));
+    }
+}
+
+fn parse_cors_response_headers(headers: &[(String, String)]) -> CorsResponseHeaders {
+    let allow_origin =
+        find_header_value(headers, "access-control-allow-origin").map(ToOwned::to_owned);
+    let allow_credentials = find_header_value(headers, "access-control-allow-credentials")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    CorsResponseHeaders {
+        allow_origin,
+        allow_credentials,
+        allow_methods: split_header_list(headers, "access-control-allow-methods"),
+        allow_headers: split_header_list(headers, "access-control-allow-headers"),
+        vary: split_header_list(headers, "vary"),
+    }
+}
+
+fn split_header_list(headers: &[(String, String)], target_name: &str) -> Vec<String> {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(target_name))
+        .flat_map(|(_, value)| value.split(','))
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 fn apply_redirect_method_rewrite(

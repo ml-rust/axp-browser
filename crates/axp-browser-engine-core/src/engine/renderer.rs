@@ -7,10 +7,12 @@ use axp_browser_ipc::{RendererToHost, WireObservation};
 use crate::css::{StyleMap, compute_styles};
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
+use crate::images::DecodedImageCache;
 use crate::js::{JsLimits, JsRunOutcome, eval_script_on_dom_with_partial};
 use crate::layout::{LayoutTree, compute_layout};
 use crate::project::{find_wire_refs_with_layout, project_snapshot_with_layout};
-use crate::subresource::SubresourceBuffer;
+use crate::raster::{PaintContext, render_rgba_with_resources};
+use crate::subresource::{CompletedSubresource, SubresourceBuffer};
 
 use super::frame_state::{FrameState, ImeTraceEvent, build_document_state, record_ime_cancel};
 
@@ -21,6 +23,10 @@ pub struct CoreRenderer {
     next_origin_id: u64,
     pub(super) live_control_generation: u64,
     pub(super) subresources: SubresourceBuffer,
+    font_bytes: Option<Vec<u8>>,
+    #[cfg(target_os = "linux")]
+    font_slab: Option<axp_browser_ipc::SharedFontSlab>,
+    pub(super) image_cache: DecodedImageCache,
 }
 
 impl Default for CoreRenderer {
@@ -39,7 +45,28 @@ impl CoreRenderer {
             next_origin_id: 0,
             live_control_generation: 0,
             subresources: SubresourceBuffer::default(),
+            font_bytes: None,
+            #[cfg(target_os = "linux")]
+            font_slab: None,
+            image_cache: DecodedImageCache::default(),
         }
+    }
+
+    /// Attach raw TrueType/OpenType font bytes used by software rasterization during capture.
+    pub fn set_font_bytes(&mut self, bytes: Vec<u8>) {
+        self.font_bytes = Some(bytes);
+    }
+
+    /// Attach a sealed Linux [`axp_browser_ipc::SharedFontSlab`] used during capture.
+    #[cfg(target_os = "linux")]
+    pub fn set_font_slab(&mut self, slab: axp_browser_ipc::SharedFontSlab) {
+        self.font_slab = Some(slab);
+    }
+
+    /// Return a reference to the renderer's decoded image cache.
+    #[must_use]
+    pub fn image_cache(&self) -> &DecodedImageCache {
+        &self.image_cache
     }
 
     /// Return the current live control generation enforced by the renderer.
@@ -145,6 +172,7 @@ impl CoreRenderer {
             url: url.to_owned(),
             reason: "renderer requires pre-fetched HTML from host".to_owned(),
         })?;
+        self.subresources.clear();
         let (dom, viewport, styles, layout, last_script_error) = build_document_state(url, html);
         self.next_frame_id = self.next_frame_id.saturating_add(1);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
@@ -191,6 +219,7 @@ impl CoreRenderer {
             url: url.to_owned(),
             reason: "renderer requires pre-fetched HTML from host".to_owned(),
         })?;
+        self.subresources.clear();
         let (dom, viewport, styles, layout, last_script_error) = build_document_state(url, html);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let origin_id = self.next_origin_id;
@@ -297,11 +326,72 @@ impl CoreRenderer {
             .frames
             .get(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let (width, height, rgba) = frame.layout.render_rgba(max_width, max_height);
+        let paint_ctx = PaintContext {
+            font_bytes: self.active_font_bytes(),
+            images: Some(&self.image_cache),
+        };
+        let raster = render_rgba_with_resources(
+            &frame.dom,
+            &frame.layout,
+            &frame.styles,
+            &paint_ctx,
+            max_width,
+            max_height,
+        )?;
         Ok(RendererToHost::CaptureFrame {
-            width,
-            height,
-            rgba,
+            width: raster.width,
+            height: raster.height,
+            rgba: raster.rgba,
         })
+    }
+
+    pub(super) fn handle_subresource_chunk(
+        &mut self,
+        stream_id: u64,
+        seq: u32,
+        bytes: Vec<u8>,
+        eof: bool,
+    ) -> RendererToHost {
+        let reply = self.subresources.append_chunk(stream_id, seq, bytes, eof);
+        if eof && let Some(completed) = self.subresources.take_completed(stream_id) {
+            self.ingest_completed_subresource(completed);
+        }
+        reply
+    }
+
+    fn active_font_bytes(&self) -> Option<&[u8]> {
+        if let Some(bytes) = self.font_bytes.as_deref() {
+            return Some(bytes);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(slab) = self.font_slab.as_ref() {
+            return slab.font_bytes(0);
+        }
+        None
+    }
+
+    fn ingest_completed_subresource(&mut self, completed: CompletedSubresource) {
+        if !(200..300).contains(&completed.status) {
+            return;
+        }
+        let is_image = completed.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type")
+                && value.trim().to_ascii_lowercase().starts_with("image/")
+        });
+        if !is_image {
+            return;
+        }
+        let key = completed
+            .headers
+            .iter()
+            .find_map(|(name, value)| {
+                let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
+                    || name.eq_ignore_ascii_case("content-location")
+                    || name.eq_ignore_ascii_case("location");
+                let trimmed = value.trim();
+                (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .unwrap_or_else(|| format!("stream:{}", completed.stream_id));
+        let _ = self.image_cache.insert_or_decode(key, &completed.body);
     }
 }

@@ -17,6 +17,9 @@ pub const BROWSER_QUERY: &str = "browser.query";
 /// Capability name for executing authenticated element actions.
 pub const BROWSER_ACT: &str = "browser.act";
 
+/// Capability name for crash-safe bounded multi-step action batches.
+pub const BROWSER_BATCH: &str = "browser.batch";
+
 /// Capability name for event-driven predicate waits.
 pub const BROWSER_WAIT: &str = "browser.wait";
 
@@ -39,6 +42,7 @@ pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_FIND,
     BROWSER_QUERY,
     BROWSER_ACT,
+    BROWSER_BATCH,
     BROWSER_WAIT,
     BROWSER_CAPTURE,
     BROWSER_TRANSFER,
@@ -116,7 +120,7 @@ mod tests {
     #[test]
     fn protocol_version_matches_axp_v1() {
         assert_eq!(axp_protocol_version(), "1.0.0");
-        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 10);
+        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 11);
     }
 
     #[test]

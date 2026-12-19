@@ -2124,3 +2124,147 @@ fn site_isolation_normalizes_origins_rebinds_frames_and_pins_oopif_slots() -> Re
     assert_eq!(pool.key_for_slot(nav.active_slot), None);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unix_socket_axp_v1_batch_and_site_isolation_e2e() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://batch.example/form" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited", "open failed: {opened}");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+    let control_gen = opened["result"]["control_generation"]
+        .as_u64()
+        .ok_or("missing control_generation")?;
+    assert!(opened["result"]["process_slot"].as_u64().unwrap_or(0) >= 1);
+
+    srv.adapter.script_mutation(
+        frame_id,
+        vec![WireNodeEntry {
+            slot_index: 1,
+            slot_generation: 1,
+            parent_slot: 0,
+            role: "button".to_owned(),
+            label: "Confirm".to_owned(),
+            value: None,
+            bounds: [10.0, 10.0, 90.0, 32.0],
+        }],
+        &[],
+    )?;
+    let found = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.find",
+        json!({ "tab_id": tab_id, "query": "Confirm", "limit": 1 }),
+    )
+    .await?;
+    let opaque_ref = found["result"]["matches"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    assert_batch_e2e(
+        &srv,
+        &sid,
+        &token,
+        tab_id,
+        frame_id,
+        control_gen,
+        &opaque_ref,
+    )
+    .await?;
+
+    let closed = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.close",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    assert_eq!(closed["status"], "exited");
+    assert_eq!(closed["result"]["closed"], true);
+    shutdown_test_unix_server(srv).await
+}
+
+async fn assert_batch_e2e(
+    srv: &TestUnixServer,
+    sid: &str,
+    token: &str,
+    tab_id: u64,
+    frame_id: u64,
+    control_gen: u64,
+    opaque_ref: &str,
+) -> TestResult {
+    use serde_json::json;
+
+    let batch_params = json!({
+        "batch_op_id": "e2e-batch-1",
+        "op_seq": 10,
+        "control_gen": control_gen,
+        "steps": [
+            { "tab": tab_id, "ref": opaque_ref, "action": "focus" },
+            { "tab": tab_id, "ref": opaque_ref, "action": "activate" }
+        ]
+    });
+    let batch_res = run_cap_job(
+        &srv.socket_path,
+        sid,
+        token,
+        "browser.batch",
+        batch_params.clone(),
+    )
+    .await?;
+    assert_eq!(batch_res["status"], "exited", "batch failed: {batch_res}");
+    assert_eq!(batch_res["result"]["stopped_early"], false);
+    assert_eq!(
+        batch_res["result"]["steps"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(batch_res["result"]["steps"][0]["status"], "verified");
+    assert_eq!(batch_res["result"]["steps"][1]["status"], "verified");
+
+    let seq_after = srv.adapter.watermark(frame_id).await?.mutation_seq;
+    let replayed = run_cap_job(&srv.socket_path, sid, token, "browser.batch", batch_params).await?;
+    assert_eq!(replayed["status"], "exited");
+    assert_eq!(
+        srv.adapter.watermark(frame_id).await?.mutation_seq,
+        seq_after
+    );
+
+    let rejected = run_cap_job(
+        &srv.socket_path,
+        sid,
+        token,
+        "browser.batch",
+        json!({
+            "batch_op_id": "e2e-batch-irrev",
+            "op_seq": 20,
+            "control_gen": control_gen,
+            "steps": [
+                { "tab": tab_id, "ref": opaque_ref, "action": "focus" },
+                { "tab": tab_id, "ref": opaque_ref, "action": "activate", "irreversible": true }
+            ]
+        }),
+    )
+    .await?;
+    assert_eq!(
+        rejected["status"], "failed",
+        "irreversible multi-step must fail"
+    );
+    Ok(())
+}

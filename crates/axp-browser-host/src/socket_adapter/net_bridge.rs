@@ -1,7 +1,9 @@
 //! Host network bridge routing HTTP/HTTPS navigation and POST requests through `NetworkClient`.
 
 use axp_browser_ipc::MAX_FRAME_BYTES;
-use axp_browser_net::{IpFilterPolicy, NetworkClient, NetworkClientConfig, NetworkRequest};
+use axp_browser_net::{
+    IpFilterPolicy, NetworkClient, NetworkClientConfig, NetworkRequest, SingleFlightKey,
+};
 use http::Method;
 
 use crate::adapter::ActionResult;
@@ -64,23 +66,31 @@ pub(crate) async fn fetch_document_html(
     }
     let mut request = NetworkRequest::get(url);
     request.max_body_bytes = Some(MAX_IPC_HTML_BYTES);
-    let resp = client
-        .send(request)
-        .await
-        .map_err(|err| HostError::RendererError {
-            code: 4,
-            message: err.to_string(),
-        })?;
+    let origin_scope = parse_origin(url).map_or_else(
+        || "default".to_owned(),
+        |o| format!("{}://{}:{}", o.scheme, o.host, o.port),
+    );
+    let key = SingleFlightKey::new("default", origin_scope, url);
+    let resp =
+        client
+            .send_deduped_get(key, request)
+            .await
+            .map_err(|err| HostError::RendererError {
+                code: 4,
+                message: err.to_string(),
+            })?;
     if resp.status >= 400 {
         return Err(HostError::RendererError {
             code: 4,
             message: format!("HTTP status {} for {}", resp.status, resp.final_url),
         });
     }
-    let html = String::from_utf8(resp.body).map_err(|err| HostError::RendererError {
-        code: 4,
-        message: format!("invalid UTF-8 in HTTP response: {err}"),
-    })?;
+    let html = std::str::from_utf8(&resp.body)
+        .map_err(|err| HostError::RendererError {
+            code: 4,
+            message: format!("invalid UTF-8 in HTTP response: {err}"),
+        })?
+        .to_owned();
     Ok(Some(html))
 }
 
@@ -105,6 +115,8 @@ pub(crate) async fn execute_host_post(
         headers: vec![("content-type".to_owned(), "application/json".to_owned())],
         body: Some(body),
         max_body_bytes: Some(MAX_POST_RESPONSE_BYTES),
+        cookie_context: None,
+        cors_request_origin: None,
     };
     let resp = client
         .send(request)
