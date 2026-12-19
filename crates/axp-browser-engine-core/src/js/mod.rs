@@ -2,6 +2,7 @@
 
 mod dom_bridge;
 mod element;
+mod observer;
 mod runtime;
 mod web_apis;
 

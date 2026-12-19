@@ -8,6 +8,7 @@ use boa_engine::{Context, Source};
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::js::dom_bridge::{DomBridgeState, install_dom_globals};
+use crate::js::observer::drain_mutation_observers;
 use crate::js::web_apis::drain_timers;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
@@ -39,6 +40,12 @@ pub struct JsLimits {
     pub max_timers: usize,
     /// Maximum timer callbacks drained after script execution.
     pub max_timer_drains: usize,
+    /// Maximum `MutationObserver` instances registered per script context.
+    pub max_observers: usize,
+    /// Maximum pending mutation records buffered per `MutationObserver`.
+    pub max_mutation_records: usize,
+    /// Maximum `MutationObserver` drain iterations after scripts or timers.
+    pub max_observer_drains: usize,
 }
 
 impl Default for JsLimits {
@@ -56,6 +63,9 @@ impl Default for JsLimits {
             max_history_entries: 64,
             max_timers: 64,
             max_timer_drains: 64,
+            max_observers: 32,
+            max_mutation_records: 256,
+            max_observer_drains: 32,
         }
     }
 }
@@ -75,6 +85,8 @@ pub struct JsRunOutcome {
     pub last_url: Option<String>,
     /// Ordered history URLs recorded via `history.pushState` / `history.replaceState`.
     pub history_entries: Vec<String>,
+    /// Form ids (or `slot:<n>`) submitted via `form.submit()`.
+    pub submitted_forms: Vec<String>,
 }
 
 /// Execute all inline JavaScript `<script>` elements in document order against `dom`.
@@ -130,6 +142,7 @@ fn run_scripts_with_partial(
             context.eval(Source::from_bytes(*source))?;
             scripts_executed = scripts_executed.saturating_add(1);
         }
+        drain_mutation_observers(&mut context)?;
         drain_timers(&mut context)?;
         Ok(())
     });
@@ -147,6 +160,7 @@ fn run_scripts_with_partial(
                 scroll_to: guard.scroll_to,
                 last_url: guard.last_url.take(),
                 history_entries: std::mem::take(&mut guard.history_entries),
+                submitted_forms: std::mem::take(&mut guard.submitted_forms),
             }
         }
         Err(_) => {

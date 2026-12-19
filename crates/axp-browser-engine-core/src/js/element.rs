@@ -9,6 +9,11 @@ use boa_engine::{
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{ListenerEntry, ListenerStore, check_string_limit, with_bridge};
+use crate::js::observer::{
+    element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
+    element_get_tag_name, element_insert_before, element_set_id, element_submit,
+    record_attribute_mutation, record_child_list_mutation,
+};
 use crate::js::web_apis::{element_get_class_list, element_remove_attribute};
 
 const MAX_PARENT_HOPS: usize = 512;
@@ -54,6 +59,24 @@ struct ElementAccessors {
     dis_get: boa_engine::object::builtins::JsFunction,
     dis_set: boa_engine::object::builtins::JsFunction,
     class_list_get: boa_engine::object::builtins::JsFunction,
+    parent_node_get: boa_engine::object::builtins::JsFunction,
+    children_get: boa_engine::object::builtins::JsFunction,
+    first_element_child_get: boa_engine::object::builtins::JsFunction,
+    tag_name_get: boa_engine::object::builtins::JsFunction,
+    id_get: boa_engine::object::builtins::JsFunction,
+    id_set: boa_engine::object::builtins::JsFunction,
+}
+
+fn build_getter(
+    context: &mut Context,
+    name: &str,
+    getter_fn: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+) -> boa_engine::object::builtins::JsFunction {
+    FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(getter_fn))
+        .name(JsString::from(format!("get {name}")))
+        .length(0)
+        .constructor(false)
+        .build()
 }
 
 fn build_element_accessors(context: &mut Context) -> ElementAccessors {
@@ -67,14 +90,7 @@ fn build_element_accessors(context: &mut Context) -> ElementAccessors {
         element_is_disabled,
         element_set_disabled,
     );
-    let class_list_get = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(element_get_class_list),
-    )
-    .name(js_string!("get classList"))
-    .length(0)
-    .constructor(false)
-    .build();
+    let (id_get, id_set) = build_accessor_pair(context, "id", element_get_id, element_set_id);
     ElementAccessors {
         text_get,
         text_set,
@@ -82,14 +98,82 @@ fn build_element_accessors(context: &mut Context) -> ElementAccessors {
         val_set,
         dis_get,
         dis_set,
-        class_list_get,
+        class_list_get: build_getter(context, "classList", element_get_class_list),
+        parent_node_get: build_getter(context, "parentNode", element_get_parent_node),
+        children_get: build_getter(context, "children", element_get_children),
+        first_element_child_get: build_getter(
+            context,
+            "firstElementChild",
+            element_get_first_element_child,
+        ),
+        tag_name_get: build_getter(context, "tagName", element_get_tag_name),
+        id_get,
+        id_set,
     }
+}
+
+fn attach_element_accessors(builder: &mut ObjectInitializer<'_>, accessors: ElementAccessors) {
+    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
+    builder
+        .accessor(
+            js_string!("textContent"),
+            Some(accessors.text_get),
+            Some(accessors.text_set),
+            attrs,
+        )
+        .accessor(
+            js_string!("value"),
+            Some(accessors.val_get),
+            Some(accessors.val_set),
+            attrs,
+        )
+        .accessor(
+            js_string!("disabled"),
+            Some(accessors.dis_get),
+            Some(accessors.dis_set),
+            attrs,
+        )
+        .accessor(
+            js_string!("classList"),
+            Some(accessors.class_list_get),
+            None,
+            attrs,
+        )
+        .accessor(
+            js_string!("parentNode"),
+            Some(accessors.parent_node_get),
+            None,
+            attrs,
+        )
+        .accessor(
+            js_string!("children"),
+            Some(accessors.children_get),
+            None,
+            attrs,
+        )
+        .accessor(
+            js_string!("firstElementChild"),
+            Some(accessors.first_element_child_get),
+            None,
+            attrs,
+        )
+        .accessor(
+            js_string!("tagName"),
+            Some(accessors.tag_name_get),
+            None,
+            attrs,
+        )
+        .accessor(
+            js_string!("id"),
+            Some(accessors.id_get),
+            Some(accessors.id_set),
+            attrs,
+        );
 }
 
 /// Construct a JS element wrapper backed by unforgeable native [`ElementHandle`] data.
 pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) -> JsObject {
     let accessors = build_element_accessors(context);
-    let accessor_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
     let mut builder = ObjectInitializer::with_native_data(handle, context);
     builder
         .function(
@@ -148,6 +232,11 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
             1,
         )
         .function(
+            NativeFunction::from_fn_ptr(element_insert_before),
+            js_string!("insertBefore"),
+            2,
+        )
+        .function(
             NativeFunction::from_fn_ptr(element_add_event_listener),
             js_string!("addEventListener"),
             2,
@@ -162,34 +251,16 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
             js_string!("click"),
             0,
         )
-        .accessor(
-            js_string!("textContent"),
-            Some(accessors.text_get),
-            Some(accessors.text_set),
-            accessor_attrs,
-        )
-        .accessor(
-            js_string!("value"),
-            Some(accessors.val_get),
-            Some(accessors.val_set),
-            accessor_attrs,
-        )
-        .accessor(
-            js_string!("disabled"),
-            Some(accessors.dis_get),
-            Some(accessors.dis_set),
-            accessor_attrs,
-        )
-        .accessor(
-            js_string!("classList"),
-            Some(accessors.class_list_get),
-            None,
-            accessor_attrs,
+        .function(
+            NativeFunction::from_fn_ptr(element_submit),
+            js_string!("submit"),
+            0,
         );
+    attach_element_accessors(&mut builder, accessors);
     builder.build()
 }
 
-fn read_handle_from_value(value: &JsValue) -> Option<ElementHandle> {
+pub(crate) fn read_handle_from_value(value: &JsValue) -> Option<ElementHandle> {
     let obj = value.as_object()?;
     let handle = obj.downcast_ref::<ElementHandle>()?;
     Some(handle.clone())
@@ -234,7 +305,7 @@ pub(crate) fn set_text_content(dom: &mut SlabDom, handle: ElementHandle, text: S
     true
 }
 
-fn is_ancestor_or_too_deep(dom: &SlabDom, candidate: u32, node: u32) -> bool {
+pub(crate) fn is_ancestor_or_too_deep(dom: &SlabDom, candidate: u32, node: u32) -> bool {
     let mut current = node;
     let mut hops = 0usize;
     while current != NO_NODE {
@@ -290,14 +361,19 @@ fn element_set_attribute(
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "attribute name")?;
     check_string_limit(&value, max_bytes, "attribute value")?;
-    with_bridge(context, |state| {
+    let changed = with_bridge(context, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
             node.set_attr(&name, value);
             state.dom_mutated = true;
+            return true;
         }
+        false
     })?;
+    if changed {
+        record_attribute_mutation(context, handle, &name);
+    }
     Ok(JsValue::undefined())
 }
 
@@ -400,12 +476,29 @@ fn element_remove(this: &JsValue, _args: &[JsValue], context: &mut Context) -> J
         if handle.slot == state.dom.document_slot() {
             return Err("HierarchyRequestError: cannot remove document node");
         }
+        let parent_handle = state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|node| {
+                if node.parent == NO_NODE {
+                    return None;
+                }
+                let parent_slot = state.dom.get(node.parent)?;
+                Some(ElementHandle {
+                    slot: parent_slot.slot_index,
+                    generation: parent_slot.generation,
+                })
+            });
         if state.dom.remove_subtree(handle.slot) > 0 {
             state.dom_mutated = true;
+            return Ok(parent_handle);
         }
-        Ok(())
+        Ok(None)
     })?;
-    outcome.map_err(|msg| JsNativeError::error().with_message(msg))?;
+    let parent_handle = outcome.map_err(|msg| JsNativeError::error().with_message(msg))?;
+    if let Some(parent) = parent_handle {
+        record_child_list_mutation(context, parent, Vec::new(), vec![handle]);
+    }
     Ok(JsValue::undefined())
 }
 
@@ -440,6 +533,7 @@ fn element_append_child(
         Ok(())
     })?;
     outcome.map_err(|msg| JsNativeError::error().with_message(msg))?;
+    record_child_list_mutation(context, parent, vec![child], Vec::new());
     Ok(child_val)
 }
 
@@ -498,7 +592,7 @@ fn element_add_event_listener(
     Ok(JsValue::undefined())
 }
 
-fn dispatch_event_on_handle(
+pub(crate) fn dispatch_event_on_handle(
     handle: ElementHandle,
     event_type: &str,
     context: &mut Context,

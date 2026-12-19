@@ -224,6 +224,40 @@ impl SlabDom {
         }
     }
 
+    /// Insert `child` immediately before direct child `before` under `parent`.
+    ///
+    /// Returns `false` if `child` is missing or `before` is not a direct child of `parent`,
+    /// leaving the DOM unchanged.
+    pub fn insert_before(&mut self, parent: u32, child: u32, before: u32) -> bool {
+        if self.get(child).is_none() {
+            return false;
+        }
+        let Some(before_is_child) = self.get(parent).map(|p| p.children.contains(&before)) else {
+            return false;
+        };
+        if !before_is_child {
+            return false;
+        }
+        if child == before {
+            return true;
+        }
+        self.detach(child);
+        let Some(pos) = self
+            .get(parent)
+            .and_then(|p| p.children.iter().position(|&c| c == before))
+        else {
+            return false;
+        };
+        if let Some(child_slot) = self.get_mut(child) {
+            child_slot.parent = parent;
+        }
+        if let Some(parent_slot) = self.get_mut(parent) {
+            let clamped = pos.min(parent_slot.children.len());
+            parent_slot.children.insert(clamped, child);
+        }
+        true
+    }
+
     /// Detach `child` from its current parent without freeing it.
     pub fn detach(&mut self, child: u32) {
         let parent = self.get(child).map_or(NO_NODE, |slot| slot.parent);

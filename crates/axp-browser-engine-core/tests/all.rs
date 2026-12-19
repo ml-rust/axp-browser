@@ -1236,3 +1236,150 @@ fn set_timeout_clear_timeout_drains_in_order_and_respects_cap() {
     );
     assert!(matches!(capped, Err(CoreEngineError::Script(_))));
 }
+
+#[test]
+fn create_text_node_traversal_and_id_reflection() {
+    let html = r#"<!doctype html><html><body>
+        <div id="wrap"><span id="first">A</span><p>B</p></div>
+        <script>
+            const wrap = document.getElementById('wrap');
+            const txt = document.createTextNode('hello');
+            wrap.appendChild(txt);
+            const first = wrap.firstElementChild;
+            console.log(wrap.tagName, first.tagName, txt.tagName, first.id);
+            console.log(first.parentNode.id, wrap.children.length);
+            first.id = 'renamed';
+            console.log(first.id, document.getElementById('renamed').tagName);
+            console.log(document.body.parentNode.tagName);
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok());
+    let outcome = outcome.unwrap_or_default();
+    assert_eq!(
+        outcome.console_logs,
+        vec![
+            "DIV SPAN  first".to_owned(),
+            "wrap 2".to_owned(),
+            "renamed SPAN".to_owned(),
+            "HTML".to_owned(),
+        ]
+    );
+    let wrap = find_slot_by_id(&dom, "wrap").unwrap_or(0);
+    assert_eq!(dom.text_content(wrap), "ABhello");
+    assert!(find_slot_by_id(&dom, "renamed").is_some());
+}
+
+#[test]
+fn insert_before_orders_appends_on_null_and_rejects_invalid_targets() {
+    let html = r#"<!doctype html><html><body>
+        <div id="list"><span id="b">B</span></div>
+        <script>
+            const list = document.getElementById('list');
+            const b = document.getElementById('b');
+            const a = document.createElement('span');
+            a.setText('A');
+            list.insertBefore(a, b);
+            const c = document.createElement('span');
+            c.setText('C');
+            list.insertBefore(c, null);
+            const tags = list.children.map(function (el) { return el.getText(); });
+            console.log(tags.join(','));
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok());
+    let outcome = outcome.unwrap_or_default();
+    assert_eq!(outcome.console_logs, vec!["A,B,C".to_owned()]);
+
+    let non_child = execute_document_scripts(
+        &mut parse_html_chunked(
+            "<!doctype html><html><body>\
+            <div id=\"p1\"></div><div id=\"p2\"><span id=\"other\"></span></div>\
+            <script>\
+            const p1 = document.getElementById('p1');\
+            const other = document.getElementById('other');\
+            const n = document.createElement('span');\
+            p1.insertBefore(n, other);\
+            </script></body></html>",
+        ),
+        JsLimits::default(),
+    );
+    assert!(matches!(non_child, Err(CoreEngineError::Script(_))));
+
+    let cycle = execute_document_scripts(
+        &mut parse_html_chunked(
+            "<!doctype html><html><body>\
+            <div id=\"p\"><span id=\"c\"></span></div>\
+            <script>\
+            const p = document.getElementById('p');\
+            const c = document.getElementById('c');\
+            c.insertBefore(p, null);\
+            </script></body></html>",
+        ),
+        JsLimits::default(),
+    );
+    assert!(matches!(cycle, Err(CoreEngineError::Script(_))));
+}
+
+#[test]
+fn form_submit_dispatches_listener_and_records_submitted_forms() {
+    let html = r#"<!doctype html><html><body>
+        <form id="checkout"><button type="submit">Buy</button></form>
+        <div id="status">idle</div>
+        <script>
+            const form = document.getElementById('checkout');
+            const status = document.getElementById('status');
+            form.addEventListener('submit', function (ev) {
+                status.setText('submitted:' + ev.type);
+            });
+            form.submit();
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok());
+    let outcome = outcome.unwrap_or_default();
+    assert_eq!(outcome.submitted_forms, vec!["checkout".to_owned()]);
+    let status = find_slot_by_id(&dom, "status").unwrap_or(0);
+    assert_eq!(dom.text_content(status), "submitted:submit");
+}
+
+#[test]
+fn mutation_observer_delivers_child_and_attr_records_and_stops_on_disconnect() {
+    let html = r#"<!doctype html><html><body>
+        <div id="root"><span id="child">hi</span></div>
+        <script>
+            const root = document.getElementById('root');
+            const child = document.getElementById('child');
+            const seen = [];
+            const observer = new MutationObserver(function (records) {
+                for (let i = 0; i < records.length; i++) {
+                    const r = records[i];
+                    seen.push(r.type + ':' + (r.attributeName || ''));
+                }
+                console.log(seen.join(','));
+                observer.disconnect();
+                root.setAttribute('data-after', 'ignored');
+            });
+            observer.observe(root, { childList: true, attributes: true, subtree: true });
+            const added = document.createElement('em');
+            root.appendChild(added);
+            root.setAttribute('data-a', '1');
+            child.classList.add('hot');
+            child.id = 'child-2';
+            child.removeAttribute('data-missing');
+            added.remove();
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok());
+    let outcome = outcome.unwrap_or_default();
+    assert_eq!(
+        outcome.console_logs,
+        vec!["childList:,attributes:data-a,attributes:class,attributes:id,childList:".to_owned()]
+    );
+}

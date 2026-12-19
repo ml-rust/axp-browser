@@ -14,6 +14,7 @@ use url::Url;
 use crate::dom::{NodeKind, NodeSlot, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
+use crate::js::observer::{drain_mutation_observers, record_attribute_mutation};
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
@@ -252,10 +253,13 @@ pub(crate) fn element_remove_attribute(
             && node.remove_attr(&name)
         {
             state.dom_mutated = true;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     })?;
-    outcome.map_err(|msg| JsNativeError::error().with_message(msg))?;
+    if outcome.map_err(|msg| JsNativeError::error().with_message(msg))? {
+        record_attribute_mutation(context, handle, &name);
+    }
     Ok(JsValue::undefined())
 }
 
@@ -367,10 +371,10 @@ fn class_list_add(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             ));
         }
         let Some(node) = state.dom.get_mut(handle.slot) else {
-            return Ok(());
+            return Ok(false);
         };
         if node.generation != handle.generation {
-            return Ok(());
+            return Ok(false);
         }
         let mut tokens = read_class_tokens(node);
         let mut changed = false;
@@ -383,10 +387,13 @@ fn class_list_add(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         if changed {
             write_class_tokens(node, &tokens, max_bytes)?;
             state.dom_mutated = true;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     })?;
-    outcome?;
+    if outcome? {
+        record_attribute_mutation(context, handle, "class");
+    }
     Ok(JsValue::undefined())
 }
 
@@ -406,10 +413,10 @@ fn class_list_remove(this: &JsValue, args: &[JsValue], context: &mut Context) ->
             ));
         }
         let Some(node) = state.dom.get_mut(handle.slot) else {
-            return Ok(());
+            return Ok(false);
         };
         if node.generation != handle.generation {
-            return Ok(());
+            return Ok(false);
         }
         let mut tokens = read_class_tokens(node);
         let before = tokens.len();
@@ -417,10 +424,13 @@ fn class_list_remove(this: &JsValue, args: &[JsValue], context: &mut Context) ->
         if tokens.len() != before {
             write_class_tokens(node, &tokens, max_bytes)?;
             state.dom_mutated = true;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     })?;
-    outcome?;
+    if outcome? {
+        record_attribute_mutation(context, handle, "class");
+    }
     Ok(JsValue::undefined())
 }
 
@@ -444,26 +454,32 @@ fn class_list_toggle(this: &JsValue, args: &[JsValue], context: &mut Context) ->
             ));
         }
         let Some(node) = state.dom.get_mut(handle.slot) else {
-            return Ok(false);
+            return Ok((false, false));
         };
         if node.generation != handle.generation {
-            return Ok(false);
+            return Ok((false, false));
         }
         let mut tokens = read_class_tokens(node);
         let present = tokens.iter().any(|existing| existing == &token);
         let should_add = force.unwrap_or(!present);
+        let mut changed = false;
         if should_add && !present {
             tokens.push(token);
             write_class_tokens(node, &tokens, max_bytes)?;
             state.dom_mutated = true;
+            changed = true;
         } else if !should_add && present {
             tokens.retain(|existing| existing != &token);
             write_class_tokens(node, &tokens, max_bytes)?;
             state.dom_mutated = true;
+            changed = true;
         }
-        Ok(should_add)
+        Ok((should_add, changed))
     })?;
-    let present = outcome?;
+    let (present, changed) = outcome?;
+    if changed {
+        record_attribute_mutation(context, handle, "class");
+    }
     Ok(JsValue::from(present))
 }
 
@@ -723,6 +739,7 @@ pub(crate) fn drain_timers(context: &mut Context) -> JsResult<()> {
             entries.remove(best_idx).callback.clone()
         };
         next_callback.call(&JsValue::undefined(), &[], context)?;
+        drain_mutation_observers(context)?;
     }
     Ok(())
 }

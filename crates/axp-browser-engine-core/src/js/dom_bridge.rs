@@ -13,6 +13,7 @@ use boa_gc::GcRefCell;
 
 use crate::dom::{NodeKind, SlabDom};
 use crate::js::element::{ElementHandle, make_element_object, set_text_content};
+use crate::js::observer::install_mutation_observer;
 use crate::js::runtime::JsLimits;
 use crate::js::web_apis::{
     document_query_selector_all, find_first_matching, install_window_web_apis, matches_selector,
@@ -32,8 +33,10 @@ pub(crate) struct DomBridgeState {
     pub(crate) last_url: Option<String>,
     pub(crate) history_entries: Vec<String>,
     pub(crate) next_timer_id: u64,
+    pub(crate) next_observer_id: u64,
     pub(crate) created_elements: usize,
     pub(crate) event_dispatch_depth: usize,
+    pub(crate) submitted_forms: Vec<String>,
 }
 
 impl DomBridgeState {
@@ -48,8 +51,10 @@ impl DomBridgeState {
             last_url: None,
             history_entries: Vec::new(),
             next_timer_id: 1,
+            next_observer_id: 1,
             created_elements: 0,
             event_dispatch_depth: 0,
+            submitted_forms: Vec::new(),
         }
     }
 }
@@ -145,6 +150,11 @@ pub(crate) fn install_dom_globals(
             js_string!("createElement"),
             1,
         )
+        .function(
+            NativeFunction::from_fn_ptr(document_create_text_node),
+            js_string!("createTextNode"),
+            1,
+        )
         .accessor(js_string!("body"), Some(body_getter), None, accessor_attrs)
         .accessor(
             js_string!("title"),
@@ -168,6 +178,7 @@ pub(crate) fn install_dom_globals(
         .build();
 
     install_window_web_apis(context, &window_obj)?;
+    install_mutation_observer(context, &window_obj)?;
     context.register_global_property(js_string!("document"), document_obj, Attribute::all())?;
     context.register_global_property(js_string!("window"), window_obj, Attribute::all())?;
     Ok(())
@@ -303,6 +314,31 @@ fn document_create_element(
         Some(ElementHandle { slot, generation })
     })?
     .ok_or_else(|| JsNativeError::range().with_message("createElement limit exceeded"))?;
+    Ok(make_element_object(handle, context).into())
+}
+
+fn document_create_text_node(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let text = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    let max_string_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&text, max_string_bytes, "text node")?;
+    let handle = with_bridge(context, |state| {
+        if state.created_elements >= state.limits.max_created_elements {
+            return None;
+        }
+        state.created_elements = state.created_elements.saturating_add(1);
+        state.dom_mutated = true;
+        let slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
+        let generation = state.dom.get(slot).map_or(0, |node| node.generation);
+        Some(ElementHandle { slot, generation })
+    })?
+    .ok_or_else(|| JsNativeError::range().with_message("createTextNode limit exceeded"))?;
     Ok(make_element_object(handle, context).into())
 }
 
