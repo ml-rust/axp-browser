@@ -6,10 +6,12 @@
 //! parsing untrusted page payloads.
 
 mod broker;
+mod client;
 mod cookies;
 mod cors;
 mod error;
 mod loopback;
+mod singleflight;
 mod ssrf;
 mod storage;
 mod transfer;
@@ -18,10 +20,14 @@ pub use broker::{
     MAX_TRANSFER_ID_BYTES, TransferBroker, TransferReceipt, sanitize_redirect_headers,
     validate_transfer_id,
 };
+pub use client::{
+    DEFAULT_USER_AGENT, NetworkClient, NetworkClientConfig, NetworkRequest, NetworkResponse,
+};
 pub use cookies::{Cookie, CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES_PER_ORIGIN, is_public_suffix};
 pub use cors::{CorsDecision, CorsRequest, CorsResponseHeaders, evaluate_cors};
 pub use error::NetError;
 pub use loopback::{HttpResponse, LoopbackHttpClient, MAX_HTTP_BODY_BYTES};
+pub use singleflight::{SingleFlight, SingleFlightKey};
 pub use ssrf::{IpFilterPolicy, check_ip_allowed, resolve_and_filter_host};
 pub use storage::{
     MAX_ORIGIN_STORAGE_BYTES, MAX_PROFILE_STORAGE_BYTES, MAX_TOP_SITE_STORAGE_BYTES,

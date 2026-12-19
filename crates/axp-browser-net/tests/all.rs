@@ -3,17 +3,23 @@
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::net::IpAddr;
 
 use axp_browser_net::{
     Cookie, CookieJar, CorsRequest, CorsResponseHeaders, IpFilterPolicy, MAX_COOKIE_BYTES,
-    MAX_COOKIES_PER_ORIGIN, MAX_TRANSFER_ID_BYTES, NetError, PartitionedStorage, StorageQuotas,
-    TransferBroker, TransferLimits, check_ip_allowed, evaluate_cors, is_public_suffix,
-    resolve_and_filter_host, sanitize_filename, sanitize_redirect_headers, sha256_hex,
-    validate_transfer_id,
+    MAX_COOKIES_PER_ORIGIN, MAX_TRANSFER_ID_BYTES, NetError, NetworkClient, NetworkClientConfig,
+    NetworkRequest, PartitionedStorage, SingleFlight, StorageQuotas, TransferBroker,
+    TransferLimits, check_ip_allowed, evaluate_cors, is_public_suffix, resolve_and_filter_host,
+    sanitize_filename, sanitize_redirect_headers, sha256_hex, validate_transfer_id,
 };
+use http::Method;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 fn unique_temp_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -600,5 +606,234 @@ fn broker_rejects_long_transfer_id_and_target_collision() -> Result<(), Box<dyn 
     assert_eq!(fs::read_dir(broker.staging_dir())?.count(), 0);
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+async fn read_http_request_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16 * 1024 {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[tokio::test]
+async fn network_client_public_only_rejects_loopback_before_dialing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let hits_srv = Arc::clone(&hits);
+    let srv = tokio::spawn(async move {
+        while let Ok((_stream, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::PublicOnly,
+        ..NetworkClientConfig::default()
+    })?;
+
+    assert!(matches!(
+        client.get(&format!("http://{addr}/")).await,
+        Err(NetError::SsrfBlocked { .. })
+    ));
+    assert!(matches!(
+        client.get(&format!("http://[::1]:{}/", addr.port())).await,
+        Err(NetError::SsrfBlocked { .. })
+    ));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_client_redirect_strips_sensitive_headers_and_enforces_limits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let target_addr = target_listener.local_addr()?;
+    let captured_head = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let captured_srv = Arc::clone(&captured_head);
+    let target_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = target_listener.accept().await {
+            if let Ok(head) = read_http_request_head(&mut stream).await {
+                *captured_srv.lock().await = head;
+            }
+            let body = b"redirect-ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+        }
+    });
+
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let redir_addr = redir_listener.local_addr()?;
+    let redir_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = redir_listener.accept().await {
+            let _ = read_http_request_head(&mut stream).await;
+            let resp = format!(
+                "HTTP/1.1 303 See Other\r\nlocation: http://{target_addr}/final\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        max_redirects: 3,
+        max_body_bytes: 64,
+        ..NetworkClientConfig::default()
+    })?;
+    let resp = client
+        .send(NetworkRequest {
+            method: Method::POST,
+            url: format!("http://{redir_addr}/start"),
+            headers: vec![
+                ("Authorization".to_owned(), "Bearer secret".to_owned()),
+                ("Cookie".to_owned(), "sid=abc".to_owned()),
+                ("X-Keep".to_owned(), "yes".to_owned()),
+            ],
+            body: Some(b"payload".to_vec()),
+            max_body_bytes: None,
+        })
+        .await?;
+
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.redirects_followed, 1);
+    assert_eq!(resp.final_url, format!("http://{target_addr}/final"));
+    assert_eq!(resp.body, b"redirect-ok");
+
+    let head_lower = captured_head.lock().await.to_ascii_lowercase();
+    assert!(head_lower.starts_with("get /final "));
+    assert!(!head_lower.contains("authorization:"));
+    assert!(!head_lower.contains("cookie:"));
+    assert!(head_lower.contains("x-keep: yes"));
+
+    target_srv.abort();
+    redir_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_client_enforces_max_redirects_and_max_body_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let loop_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let loop_addr = loop_listener.local_addr()?;
+    let loop_srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = loop_listener.accept().await {
+            let _ = read_http_request_head(&mut stream).await;
+            let resp = "HTTP/1.1 302 Found\r\nlocation: /again\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let big_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let big_addr = big_listener.local_addr()?;
+    let big_srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = big_listener.accept().await {
+            let _ = read_http_request_head(&mut stream).await;
+            let body = b"0123456789abcdef";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+        }
+    });
+
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        max_redirects: 2,
+        max_body_bytes: 8,
+        ..NetworkClientConfig::default()
+    })?;
+
+    assert!(matches!(
+        client.get(&format!("http://{loop_addr}/start")).await,
+        Err(NetError::Http(msg)) if msg.contains("redirect limit")
+    ));
+    assert!(matches!(
+        client.get(&format!("http://{big_addr}/big")).await,
+        Err(NetError::ResponseTooLarge { limit: 8 })
+    ));
+
+    loop_srv.abort();
+    big_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn singleflight_deduplicates_concurrent_fetches_and_cleans_up()
+-> Result<(), Box<dyn std::error::Error>> {
+    let flight = Arc::new(SingleFlight::<String>::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Notify::new());
+    let started = Arc::new(Notify::new());
+
+    let mut handles = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let flight = Arc::clone(&flight);
+        let calls = Arc::clone(&calls);
+        let gate = Arc::clone(&gate);
+        let started = Arc::clone(&started);
+        handles.push(tokio::spawn(async move {
+            flight
+                .do_fetch(
+                    "profile-1",
+                    "https://example.test",
+                    "https://example.test/data",
+                    || async {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            started.notify_one();
+                        }
+                        gate.notified().await;
+                        Ok("shared-body".to_owned())
+                    },
+                )
+                .await
+        }));
+    }
+
+    started.notified().await;
+    tokio::task::yield_now().await;
+    assert_eq!(flight.in_flight_count(), 1);
+    gate.notify_one();
+
+    for handle in handles {
+        let value = handle.await??;
+        assert_eq!(value, "shared-body");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(flight.in_flight_count(), 0);
+
+    let second = flight
+        .do_fetch(
+            "profile-1",
+            "https://example.test",
+            "https://example.test/data",
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok("fresh-body".to_owned())
+            },
+        )
+        .await?;
+    assert_eq!(second, "fresh-body");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(flight.in_flight_count(), 0);
     Ok(())
 }

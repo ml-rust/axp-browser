@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 /// Errors returned by network transfer policy and filename checks.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum NetError {
     /// A `Content-Disposition` filename contained no safe path characters.
     #[error("transfer filename is empty after sanitization")]
