@@ -11,6 +11,9 @@ pub const BROWSER_OBSERVE: &str = "browser.observe";
 /// Capability name for searching semantic elements.
 pub const BROWSER_FIND: &str = "browser.find";
 
+/// Capability name for bounded structured semantic queries.
+pub const BROWSER_QUERY: &str = "browser.query";
+
 /// Capability name for executing authenticated element actions.
 pub const BROWSER_ACT: &str = "browser.act";
 
@@ -34,6 +37,7 @@ pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_OPEN,
     BROWSER_OBSERVE,
     BROWSER_FIND,
+    BROWSER_QUERY,
     BROWSER_ACT,
     BROWSER_WAIT,
     BROWSER_CAPTURE,
@@ -112,7 +116,7 @@ mod tests {
     #[test]
     fn protocol_version_matches_axp_v1() {
         assert_eq!(axp_protocol_version(), "1.0.0");
-        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 9);
+        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 10);
     }
 
     #[test]
