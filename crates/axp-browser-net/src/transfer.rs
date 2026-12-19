@@ -89,6 +89,10 @@ pub fn sanitize_filename(raw: &str) -> Result<String, NetError> {
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
+    digest_to_hex(&digest)
+}
+
+pub(crate) fn digest_to_hex(digest: &[u8]) -> String {
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         let hi = HEX_CHARS[usize::from(byte >> 4)];

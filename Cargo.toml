@@ -29,6 +29,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
 markup5ever = "0.40"
 redb = "2.6"
 rkyv = { version = "0.8", features = ["bytecheck"] }
@@ -47,6 +48,7 @@ zeroize = "1"
 axp-browser-proto = { path = "crates/axp-browser-proto", version = "0.1.0" }
 axp-browser-ipc = { path = "crates/axp-browser-ipc", version = "0.1.0" }
 axp-browser-engine-core = { path = "crates/axp-browser-engine-core", version = "0.1.0" }
+axp-browser-net = { path = "crates/axp-browser-net", version = "0.1.0" }
 axp-browser-present = { path = "crates/axp-browser-present", version = "0.1.0" }
 axp-browser-host = { path = "crates/axp-browser-host", version = "0.1.0" }
 

@@ -125,6 +125,7 @@ name = "axp-browser-host"
 version = "0.1.0"
 dependencies = [
  "axp-browser-ipc",
+ "axp-browser-net",
  "axp-browser-present",
  "axp-browser-proto",
  "axp-core",
@@ -152,6 +153,7 @@ dependencies = [
 name = "axp-browser-net"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "sha2",
  "thiserror",
 ]
