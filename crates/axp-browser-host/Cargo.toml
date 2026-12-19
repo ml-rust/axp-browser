@@ -1,0 +1,21 @@
+[package]
+name = "axp-browser-host"
+description = "Trusted AXP v1.0 browser host owning FrameTree, control arbiter, and session coordination"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+axp-browser-present = { workspace = true }
+axp-browser-proto = { workspace = true }
+axp-proto = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

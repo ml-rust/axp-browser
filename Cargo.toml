@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/ml-rust/axp-browser"
+readme = "README.md"
+authors = ["The AXP Authors"]
+keywords = ["agent", "browser", "axp", "semantic", "automation"]
+categories = ["web-programming", "development-tools", "api-bindings"]
+
+[workspace.dependencies]
+# AXP ecosystem (stable v1.0 contract, zero preview features in browser-proto)
+axp-proto = { version = "1.0.0-beta.1", default-features = false }
+
+# External dependencies
+clap = { version = "4", features = ["derive"] }
+hmac = "0.12"
+rkyv = { version = "0.8", features = ["bytecheck"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+zeroize = "1"
+
+# Workspace crates
+axp-browser-proto = { path = "crates/axp-browser-proto", version = "0.1.0" }
+axp-browser-present = { path = "crates/axp-browser-present", version = "0.1.0" }
+axp-browser-host = { path = "crates/axp-browser-host", version = "0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+
+[profile.dev]
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.test.package."*"]
+debug = 0

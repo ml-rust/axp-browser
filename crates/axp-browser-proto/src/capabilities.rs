@@ -1,0 +1,132 @@
+//! Stable `browser.*` capability identifiers, control ownership, and action receipts.
+
+use serde::{Deserialize, Serialize};
+
+/// Capability name for opening a browser tab.
+pub const BROWSER_OPEN: &str = "browser.open";
+
+/// Capability name for bounded semantic observation.
+pub const BROWSER_OBSERVE: &str = "browser.observe";
+
+/// Capability name for searching semantic elements.
+pub const BROWSER_FIND: &str = "browser.find";
+
+/// Capability name for executing authenticated element actions.
+pub const BROWSER_ACT: &str = "browser.act";
+
+/// Capability name for event-driven predicate waits.
+pub const BROWSER_WAIT: &str = "browser.wait";
+
+/// Capability name for capturing a redacted visual region.
+pub const BROWSER_CAPTURE: &str = "browser.capture";
+
+/// Capability name for brokered downloads and approved uploads.
+pub const BROWSER_TRANSFER: &str = "browser.transfer";
+
+/// Capability name for visual watch and human takeover control.
+pub const BROWSER_CONTROL: &str = "browser.control";
+
+/// Capability name for closing a tab or browser session.
+pub const BROWSER_CLOSE: &str = "browser.close";
+
+/// All stable `browser.*` capabilities exposed over AXP `1.0`.
+pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
+    BROWSER_OPEN,
+    BROWSER_OBSERVE,
+    BROWSER_FIND,
+    BROWSER_ACT,
+    BROWSER_WAIT,
+    BROWSER_CAPTURE,
+    BROWSER_TRANSFER,
+    BROWSER_CONTROL,
+    BROWSER_CLOSE,
+];
+
+/// Return the target AXP wire protocol version string from `axp-proto`.
+#[must_use]
+pub const fn axp_protocol_version() -> &'static str {
+    axp_proto::PROTOCOL_VERSION
+}
+
+/// Active input controller for a live browser tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlOwner {
+    /// Automated agent owns action dispatch.
+    Agent,
+    /// Local human viewer owns direct input; agent dispatch is revoked.
+    Human,
+}
+
+/// Requested state transition for `browser.control`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlAction {
+    /// Attach a read-only visual surface without revoking agent control.
+    Watch,
+    /// Revoke agent control and grant direct human input.
+    RequestControl,
+    /// Pause agent execution on the tab.
+    Pause,
+    /// Release human control and restore agent execution.
+    Resume,
+    /// Detach the visual surface and return to unwatched execution.
+    Detach,
+}
+
+/// Terminal or in-flight outcome for an idempotent `browser.act` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionStatus {
+    /// Rejected by host or engine pre-dispatch checks before side effects.
+    Rejected,
+    /// Entered the renderer input queue; side effect may have started.
+    Dispatched,
+    /// Completed and passed post-action checks.
+    Verified,
+    /// Renderer returned a typed error before commit.
+    Failed,
+    /// IPC drop, drain deadline expiry, crash, or restart left outcome uncertain.
+    OutcomeUnknown,
+}
+
+/// Durable receipt recorded for a `browser.act` operation (`op_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionReceipt {
+    /// Caller-supplied idempotency identifier.
+    pub op_id: String,
+    /// Monotonic per-session caller sequence number.
+    pub op_seq: u64,
+    /// Recorded status for this operation.
+    pub status: ActionStatus,
+    /// Optional machine-readable error or rejection reason.
+    pub reason: Option<String>,
+    /// Committed document epoch observed when the receipt was recorded.
+    pub document_epoch: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_version_matches_axp_v1() {
+        assert_eq!(axp_protocol_version(), "1.0.0");
+        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 9);
+    }
+
+    #[test]
+    fn receipt_round_trips_json() -> Result<(), serde_json::Error> {
+        let receipt = ActionReceipt {
+            op_id: "op-1".to_owned(),
+            op_seq: 1,
+            status: ActionStatus::Verified,
+            reason: None,
+            document_epoch: 3,
+        };
+        let raw = serde_json::to_string(&receipt)?;
+        let decoded: ActionReceipt = serde_json::from_str(&raw)?;
+        assert_eq!(decoded, receipt);
+        Ok(())
+    }
+}

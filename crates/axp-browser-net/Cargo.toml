@@ -1,0 +1,19 @@
+[package]
+name = "axp-browser-net"
+description = "Brokered HTTP/TLS policy, transfer safety, and SHA-256 download handling for axp-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

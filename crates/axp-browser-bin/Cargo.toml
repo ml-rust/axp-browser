@@ -1,0 +1,28 @@
+[package]
+name = "axp-browser-bin"
+description = "Thin CLI binary entrypoint for axp-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "axp_browser_bin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "axp-browser"
+path = "src/main.rs"
+
+[dependencies]
+axp-browser-host = { workspace = true }
+axp-browser-proto = { workspace = true }
+clap = { workspace = true }
+
+[lints]
+workspace = true
