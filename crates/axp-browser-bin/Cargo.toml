@@ -24,6 +24,7 @@ axp-browser-engine-core = { workspace = true }
 axp-browser-host = { workspace = true }
 axp-browser-ipc = { workspace = true }
 axp-browser-proto = { workspace = true }
+axp-browser-sandbox = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

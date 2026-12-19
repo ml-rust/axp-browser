@@ -401,6 +401,105 @@ async fn shutdown_live_stack(stack: LiveStack) -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_renderer_child_executes_js_handles_actions_and_exits_cleanly() -> TestResult {
+    use axp_browser_host::{ActRequest, ChildRendererConfig, EngineAdapter, spawn_renderer_child};
+    use axp_browser_ipc::{WireActionOp, WireObservation};
+
+    let html = r#"<!doctype html>
+<html>
+<head>
+<style>
+  button { display: block; width: 160px; height: 32px; }
+  #status { display: block; height: 24px; }
+</style>
+</head>
+<body>
+  <div id="status">initial</div>
+  <button id="go" type="button">Run</button>
+  <script>
+    var el = document.getElementById("status");
+    if (el) {
+      el.textContent = "js-mutated";
+    }
+  </script>
+</body>
+</html>
+"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+
+    let config = ChildRendererConfig {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: false,
+        open_timeout: Duration::from_secs(5),
+    };
+    let (adapter, mut child) = spawn_renderer_child(&config).await?;
+    assert_ne!(child.pid(), std::process::id());
+
+    let url = format!("http://{addr}/js-page");
+    let nav = adapter.open_url(1, &url).await?;
+    let obs = adapter.observe(nav.frame_id, None, 64).await?;
+    let WireObservation::Patch(patch) = obs else {
+        return Err("expected projection patch observation".into());
+    };
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("js-mutated")),
+        "expected JS-mutated text in child projection patch: {:?}",
+        patch.nodes
+    );
+
+    let matches = adapter.find(nav.frame_id, "Run", 5).await?;
+    let btn = matches.first().ok_or("missing Run button match")?;
+    let act = adapter
+        .act(ActRequest {
+            frame_id: nav.frame_id,
+            origin_id: nav.origin_id,
+            document_epoch: nav.document_epoch,
+            control_generation: 0,
+            slot_index: btn.slot_index,
+            slot_generation: btn.slot_generation,
+            op: WireActionOp::Activate,
+        })
+        .await?;
+    assert!(act.applied, "expected Activate on button to succeed");
+
+    drop(adapter);
+    let status = tokio::task::spawn_blocking(move || child.wait_exit()).await??;
+    assert!(
+        status.success(),
+        "expected child renderer to exit cleanly, got {status}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}
+
 async fn open_v1_session(socket_path: &Path) -> TestResult<(String, String)> {
     let caps: Vec<String> = BROWSER_CAPABILITIES
         .iter()

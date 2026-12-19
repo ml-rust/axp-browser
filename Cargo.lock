@@ -117,6 +117,7 @@ dependencies = [
  "axp-browser-net",
  "axp-browser-present",
  "axp-browser-proto",
+ "axp-browser-sandbox",
  "clap",
  "serde",
  "serde_json",

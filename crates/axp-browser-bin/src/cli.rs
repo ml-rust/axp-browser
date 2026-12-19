@@ -37,6 +37,15 @@ pub enum Command {
         #[arg(long)]
         fixture: String,
     },
+    /// Run as an out-of-process renderer child bound to an inherited IPC descriptor.
+    RendererChild {
+        /// Inherited Unix domain socket file descriptor (`>= 3`).
+        #[arg(long)]
+        ipc_fd: i32,
+        /// Apply the strict Linux renderer sandbox before serving IPC.
+        #[arg(long)]
+        sandbox: bool,
+    },
     /// Print browser and AXP protocol version details.
     Version,
 }
@@ -74,6 +83,9 @@ where
             ExitCode::SUCCESS
         }
         Command::BenchCore { portal, fixture } => crate::bench::run_bench_core(&portal, &fixture),
+        Command::RendererChild { ipc_fd, sandbox } => {
+            crate::renderer_child::run_renderer_child(ipc_fd, sandbox)
+        }
         Command::Serve { socket } => crate::serve::run_serve(socket),
     }
 }
