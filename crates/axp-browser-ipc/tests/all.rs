@@ -182,3 +182,59 @@ async fn recv_frame_rejects_oversized_header_before_allocation() {
     let err = host.recv_frame().await.expect_err("must reject oversized");
     assert!(matches!(err, IpcError::FrameTooLarge { .. }));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scm_rights_round_trip_and_peer_uid() -> Result<(), IpcError> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+
+    use axp_browser_ipc::{MAX_FDS_PER_MSG, peer_uid, recv_with_fds, send_with_fds};
+
+    let (sender, receiver) = UnixStream::pair().map_err(|e| IpcError::Io(e.to_string()))?;
+    assert_eq!(peer_uid(&sender)?, peer_uid(&receiver)?);
+
+    let mut file = tokio::task::spawn_blocking(|| {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("axp-ipc-scm-rights-{pid}.tmp"));
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create temp file");
+        let _ = std::fs::remove_file(&path);
+        f.write_all(b"scm-rights-payload-bytes").expect("write");
+        f.seek(SeekFrom::Start(0)).expect("seek");
+        f
+    })
+    .await
+    .map_err(|e| IpcError::Io(e.to_string()))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| IpcError::Io(e.to_string()))?;
+
+    let payload = b"frame-meta";
+    let sent = send_with_fds(&sender, payload, &[file.as_raw_fd()]).await?;
+    assert_eq!(sent, payload.len());
+
+    let mut buf = [0u8; 64];
+    let (n, mut fds) = recv_with_fds(&receiver, &mut buf).await?;
+    assert_eq!(&buf[..n], payload);
+    assert_eq!(fds.len(), 1);
+
+    let received_fd = fds.pop().expect("one fd");
+    let mut received_file = std::fs::File::from(received_fd);
+    let mut contents = Vec::new();
+    received_file
+        .read_to_end(&mut contents)
+        .map_err(|e| IpcError::Io(e.to_string()))?;
+    assert_eq!(contents, b"scm-rights-payload-bytes");
+
+    let excess = [file.as_raw_fd(); MAX_FDS_PER_MSG + 1];
+    let err = send_with_fds(&sender, b"x", &excess)
+        .await
+        .expect_err("must reject excess fds");
+    assert!(matches!(err, IpcError::TooManyFds { .. }));
+    Ok(())
+}

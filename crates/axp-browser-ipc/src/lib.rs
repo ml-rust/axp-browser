@@ -5,6 +5,8 @@ mod error;
 mod frame;
 mod limits;
 mod messages;
+#[cfg(unix)]
+mod scm_rights;
 mod transport;
 
 pub use error::IpcError;
@@ -22,4 +24,6 @@ pub use messages::{
     WireRequest, WireResponse, check_patch_limits, decode_checked_patch, decode_checked_request,
     decode_checked_response, encode_checked_patch, encode_checked_request, encode_checked_response,
 };
+#[cfg(unix)]
+pub use scm_rights::{peer_uid, recv_with_fds, send_with_fds};
 pub use transport::{FramedReader, FramedTransport, FramedWriter};

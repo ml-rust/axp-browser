@@ -29,6 +29,15 @@ pub enum IpcError {
         actual: usize,
     },
 
+    /// Received or attempted to send more file descriptors than `MAX_FDS_PER_MSG`.
+    #[error("too many file descriptors: {actual} > {limit}")]
+    TooManyFds {
+        /// Maximum descriptors permitted per message.
+        limit: usize,
+        /// Number of descriptors supplied or received.
+        actual: usize,
+    },
+
     /// Handshake magic, protocol version, or build identifier did not match.
     #[error("handshake mismatch: {0}")]
     HandshakeMismatch(&'static str),
