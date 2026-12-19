@@ -1,9 +1,10 @@
 //! Per-frame document, layout, and IME trace state for [`super::CoreRenderer`].
 
+use axp_browser_ipc::{MAX_SUBRESOURCE_HINTS, WireSubresourceHint, WireSubresourceKind};
 use serde::{Deserialize, Serialize};
 
 use crate::css::{StyleMap, compute_styles};
-use crate::dom::{SlabDom, parse_html_chunked};
+use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::js::{JsLimits, execute_document_scripts_with_partial};
 use crate::layout::{LayoutTree, Viewport, compute_layout};
 
@@ -85,4 +86,245 @@ pub(super) fn record_ime_cancel(frame: &mut FrameState) {
             seq: frame.ime_seq,
         });
     }
+}
+
+pub(super) fn discover_subresource_hints(dom: &SlabDom) -> Vec<WireSubresourceHint> {
+    let mut hints: Vec<WireSubresourceHint> = Vec::new();
+    for slot in dom.iter_slots() {
+        let Some((kind, raw_url)) = slot_subresource_hint(slot) else {
+            continue;
+        };
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() || is_data_url(trimmed) {
+            continue;
+        }
+        if hints
+            .iter()
+            .any(|hint| hint.kind == kind && hint.raw_url == trimmed)
+        {
+            continue;
+        }
+        hints.push(WireSubresourceHint {
+            kind,
+            raw_url: trimmed.to_owned(),
+        });
+        if hints.len() >= MAX_SUBRESOURCE_HINTS {
+            break;
+        }
+    }
+    hints
+}
+
+fn slot_subresource_hint(slot: &NodeSlot) -> Option<(WireSubresourceKind, &str)> {
+    let tag = slot.tag()?;
+    if tag.eq_ignore_ascii_case("img") {
+        return slot
+            .attr("src")
+            .map(|url| (WireSubresourceKind::Image, url));
+    }
+    if tag.eq_ignore_ascii_case("link") && is_stylesheet_rel(slot.attr("rel")) {
+        return slot
+            .attr("href")
+            .map(|url| (WireSubresourceKind::Stylesheet, url));
+    }
+    if tag.eq_ignore_ascii_case("script") {
+        return slot
+            .attr("src")
+            .map(|url| (WireSubresourceKind::Script, url));
+    }
+    None
+}
+
+fn is_stylesheet_rel(rel: Option<&str>) -> bool {
+    rel.is_some_and(|value| {
+        value
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+    })
+}
+
+fn is_data_url(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+}
+
+pub(super) fn append_external_stylesheet(dom: &mut SlabDom, css: &str) {
+    let parent = find_element_slot(dom, "head")
+        .or_else(|| find_element_slot(dom, "html"))
+        .unwrap_or_else(|| dom.document_slot());
+    let style_slot = dom.alloc_slot(
+        NodeKind::Element {
+            tag: "style".to_owned(),
+        },
+        Vec::new(),
+    );
+    let text_slot = dom.alloc_slot(NodeKind::Text(css.to_owned()), Vec::new());
+    dom.append_child(style_slot, text_slot);
+    dom.append_child(parent, style_slot);
+}
+
+fn find_element_slot(dom: &SlabDom, tag: &str) -> Option<u32> {
+    dom.iter_slots()
+        .find(|slot| slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)))
+        .map(|slot| slot.slot_index)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DocumentFontStyle {
+    pub(super) family: Option<String>,
+    pub(super) weight: u16,
+    pub(super) italic: bool,
+}
+
+#[derive(Debug, Default)]
+struct PartialFontStyle {
+    family: Option<String>,
+    weight: Option<u16>,
+    italic: Option<bool>,
+}
+
+impl PartialFontStyle {
+    fn fill_from(&mut self, fallback: Self) {
+        if self.family.is_none() {
+            self.family = fallback.family;
+        }
+        if self.weight.is_none() {
+            self.weight = fallback.weight;
+        }
+        if self.italic.is_none() {
+            self.italic = fallback.italic;
+        }
+    }
+}
+
+pub(super) fn primary_document_font_style(dom: &SlabDom) -> DocumentFontStyle {
+    let mut style = element_inline_font_style(dom, "body");
+    style.fill_from(stylesheet_font_style(dom, "body"));
+    style.fill_from(element_inline_font_style(dom, "html"));
+    style.fill_from(stylesheet_font_style(dom, "html"));
+    style.fill_from(stylesheet_font_style(dom, ":root"));
+    DocumentFontStyle {
+        family: style.family,
+        weight: style.weight.unwrap_or(400),
+        italic: style.italic.unwrap_or(false),
+    }
+}
+
+fn element_inline_font_style(dom: &SlabDom, tag: &str) -> PartialFontStyle {
+    let mut out = PartialFontStyle::default();
+    if let Some(decls) = dom
+        .iter_slots()
+        .find(|slot| slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)))
+        .and_then(|slot| slot.attr("style"))
+    {
+        extract_font_decls(decls, &mut out);
+    }
+    out
+}
+
+fn stylesheet_font_style(dom: &SlabDom, target_selector: &str) -> PartialFontStyle {
+    let mut out = PartialFontStyle::default();
+    for slot in dom.iter_slots() {
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
+            continue;
+        }
+        let css = dom.text_content(slot.slot_index);
+        extract_rule_font_style(&css, target_selector, &mut out);
+    }
+    out
+}
+
+fn extract_rule_font_style(css: &str, target_selector: &str, out: &mut PartialFontStyle) {
+    let mut rest = css;
+    while let Some((prelude, after_open)) = rest.split_once('{') {
+        let Some((body, after_close)) = after_open.split_once('}') else {
+            break;
+        };
+        rest = after_close;
+        let matches_target = prelude
+            .split(',')
+            .any(|sel| sel.trim().eq_ignore_ascii_case(target_selector));
+        if matches_target {
+            extract_font_decls(body, out);
+        }
+    }
+}
+
+fn extract_font_decls(decls: &str, out: &mut PartialFontStyle) {
+    for decl in decls.split(';') {
+        let Some((prop, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = prop.trim();
+        if prop.eq_ignore_ascii_case("font-family") {
+            if let Some(family) = parse_primary_font_family(raw_val) {
+                out.family = Some(family);
+            }
+        } else if prop.eq_ignore_ascii_case("font-weight") {
+            if let Some(weight) = parse_font_weight(raw_val) {
+                out.weight = Some(weight);
+            }
+        } else if prop.eq_ignore_ascii_case("font-style")
+            && let Some(italic) = parse_font_style(raw_val)
+        {
+            out.italic = Some(italic);
+        }
+    }
+}
+
+fn parse_primary_font_family(raw_val: &str) -> Option<String> {
+    let without_important = strip_css_important(raw_val.trim());
+    let first = without_important.split(',').next()?.trim();
+    let unquoted = first
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| first.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(first)
+        .trim();
+    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+}
+
+fn parse_font_weight(raw_val: &str) -> Option<u16> {
+    let value = strip_css_important(raw_val.trim()).trim();
+    if value.eq_ignore_ascii_case("bold") || value.eq_ignore_ascii_case("bolder") {
+        return Some(700);
+    }
+    if value.eq_ignore_ascii_case("normal") {
+        return Some(400);
+    }
+    if value.eq_ignore_ascii_case("lighter") {
+        return Some(300);
+    }
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|weight| (100..=900).contains(weight))
+}
+
+fn parse_font_style(raw_val: &str) -> Option<bool> {
+    let value = strip_css_important(raw_val.trim())
+        .split_ascii_whitespace()
+        .next()?;
+    if value.eq_ignore_ascii_case("italic") || value.eq_ignore_ascii_case("oblique") {
+        return Some(true);
+    }
+    if value.eq_ignore_ascii_case("normal") {
+        return Some(false);
+    }
+    None
+}
+
+fn strip_css_important(value: &str) -> &str {
+    let trimmed = value.trim_end();
+    if let Some(idx) = trimmed.len().checked_sub(9)
+        && trimmed
+            .get(idx..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("important"))
+        && let Some(before) = trimmed
+            .get(..idx)
+            .and_then(|head| head.trim_end().strip_suffix('!'))
+    {
+        return before.trim_end();
+    }
+    trimmed
 }

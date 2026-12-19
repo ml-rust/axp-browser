@@ -399,7 +399,11 @@ fn origin_from_url(url: &str) -> String {
 }
 
 fn normalize_origin_authority(scheme: &str, authority: &str) -> Option<String> {
-    if authority.contains('@') {
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, rest)) => rest,
+        None => authority,
+    };
+    if host_port.is_empty() {
         return None;
     }
     let default_port = match scheme {
@@ -407,7 +411,7 @@ fn normalize_origin_authority(scheme: &str, authority: &str) -> Option<String> {
         "https" => Some(443u16),
         _ => None,
     };
-    let (host_raw, port, is_ipv6) = if let Some(after_open) = authority.strip_prefix('[') {
+    let (host_raw, port, is_ipv6) = if let Some(after_open) = host_port.strip_prefix('[') {
         let close = after_open.find(']')?;
         let host = &after_open[..close];
         let tail = &after_open[close + 1..];
@@ -417,10 +421,10 @@ fn normalize_origin_authority(scheme: &str, authority: &str) -> Option<String> {
             Some(tail.strip_prefix(':')?.parse::<u16>().ok()?)
         };
         (host, port, true)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
         (h, Some(p.parse::<u16>().ok()?), false)
     } else {
-        (authority, None, false)
+        (host_port, None, false)
     };
     if host_raw.is_empty() {
         return None;
@@ -492,6 +496,18 @@ mod tests {
         assert_eq!(
             origin_from_url("HTTP://[2001:DB8::1]:8080/a"),
             "http://[2001:db8::1]:8080"
+        );
+        assert_eq!(
+            origin_from_url("http://user:pass@Example.COM:80/secret"),
+            "http://example.com"
+        );
+        assert_eq!(
+            origin_from_url("https://alice@Example.COM:8443/app"),
+            "https://example.com:8443"
+        );
+        assert_eq!(
+            origin_from_url("http://user:pass@[::1]:80/a"),
+            "http://[::1]"
         );
         assert_eq!(origin_from_url("   "), "about:blank");
     }

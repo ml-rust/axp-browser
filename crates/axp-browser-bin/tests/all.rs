@@ -1397,6 +1397,127 @@ async fn host_image_subresource_pump_renders_png_pixels() -> TestResult {
     Ok(())
 }
 
+async fn spawn_css_js_fixture_server(
+    html: &'static str,
+    css: &'static str,
+    js: &'static str,
+) -> TestResult<(String, oneshot::Sender<()>, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let html_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        let css_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/css; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{css}",
+            css.len()
+        );
+        let js_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{js}",
+            js.len()
+        );
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_line = std::str::from_utf8(&buf[..n])
+                        .ok()
+                        .and_then(|s| s.lines().next())
+                        .unwrap_or("");
+                    let payload = if req_line.starts_with("GET /app.css ") {
+                        css_resp.as_bytes()
+                    } else if req_line.starts_with("GET /app.js ") {
+                        js_resp.as_bytes()
+                    } else {
+                        html_resp.as_bytes()
+                    };
+                    let _ = stream.write_all(payload).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((format!("http://{addr}/"), shutdown_tx, task))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_external_css_and_script_subresource_pump_e2e() -> TestResult {
+    use axp_browser_host::EngineAdapter;
+    use axp_browser_ipc::WireObservation;
+
+    let html = r#"<!doctype html>
+<html>
+<head>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="banner">initial</div>
+  <script src="/app.js"></script>
+</body>
+</html>
+"#;
+    let css = r#"
+body { background-color: #0000ff; }
+#banner { display: block; width: 128px; height: 64px; background-color: #0000ff; color: #ffffff; }
+"#;
+    let js = r#"
+var el = document.getElementById("banner");
+if (el) {
+  el.textContent = "external-js-applied";
+}
+"#;
+    let (url, shutdown_tx, server_task) = spawn_css_js_fixture_server(html, css, js).await?;
+
+    let (host_tx, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let _ = renderer
+            .serve_loop(renderer_tx, "axp-browser-subres-e2e-test")
+            .await;
+    });
+
+    let adapter =
+        SocketPairAdapter::connect_loopback(host_tx, "axp-browser-subres-e2e-test").await?;
+    let nav = adapter.open_url(1, &url).await?;
+
+    let WireObservation::Patch(patch) = adapter.observe(nav.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation after external JS".into());
+    };
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("external-js-applied")),
+        "expected external /app.js DOM mutation in observed patch: {:?}",
+        patch.nodes
+    );
+
+    let cap = adapter.capture(nav.frame_id, 128, 128).await?;
+    assert_eq!(cap.width, 128);
+    assert_eq!(cap.height, 128);
+    assert_eq!(cap.rgba.len(), 128 * 128 * 4);
+    assert!(
+        cap.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] < 40 && px[1] < 40 && px[2] > 200),
+        "expected bright-blue pixels from pumped /app.css stylesheet in rendered frame"
+    );
+
+    let _ = adapter.close(1).await;
+    drop(adapter);
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), renderer_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 const TAKEOVER_PORTAL_HTML: &str = r#"<!doctype html>
 <html>

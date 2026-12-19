@@ -14,13 +14,17 @@ use crate::project::{find_wire_refs_with_layout, project_snapshot_with_layout};
 use crate::raster::{PaintContext, render_rgba_with_resources};
 use crate::subresource::{CompletedSubresource, SubresourceBuffer};
 
-use super::frame_state::{FrameState, ImeTraceEvent, build_document_state, record_ime_cancel};
+use super::frame_state::{
+    FrameState, ImeTraceEvent, append_external_stylesheet, build_document_state,
+    discover_subresource_hints, primary_document_font_style, record_ime_cancel,
+};
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
 pub struct CoreRenderer {
     pub(super) frames: HashMap<u64, FrameState>,
     next_frame_id: u64,
     next_origin_id: u64,
+    last_active_frame_id: Option<u64>,
     pub(super) live_control_generation: u64,
     pub(super) subresources: SubresourceBuffer,
     font_bytes: Option<Vec<u8>>,
@@ -43,6 +47,7 @@ impl CoreRenderer {
             frames: HashMap::new(),
             next_frame_id: 0,
             next_origin_id: 0,
+            last_active_frame_id: None,
             live_control_generation: 0,
             subresources: SubresourceBuffer::default(),
             font_bytes: None,
@@ -175,27 +180,7 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let (outcome, err) = eval_script_on_dom_with_partial(
-            &mut frame.dom,
-            source,
-            Some(frame.url.as_str()),
-            JsLimits::default(),
-        );
-        if let Some((x, y)) = outcome.scroll_to {
-            frame.viewport.scroll_x = x.max(0.0);
-            frame.viewport.scroll_y = y.max(0.0);
-        }
-        if outcome.dom_mutated || outcome.scroll_to.is_some() {
-            frame.styles = compute_styles(&frame.dom);
-            frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-            frame.mutation_seq = frame.mutation_seq.saturating_add(1);
-            frame.cursor = frame.cursor.saturating_add(1);
-        }
-        if let Some(error) = err {
-            frame.last_script_error = Some(error.to_string());
-            return Err(error);
-        }
-        Ok(outcome)
+        apply_script_to_frame(frame, source)
     }
 
     pub(super) fn open_url(
@@ -209,7 +194,9 @@ impl CoreRenderer {
             reason: "renderer requires pre-fetched HTML from host".to_owned(),
         })?;
         self.subresources.clear();
+        self.image_cache.evict_all();
         let (dom, viewport, styles, layout, last_script_error) = build_document_state(url, html);
+        let subresources = discover_subresource_hints(&dom);
         self.next_frame_id = self.next_frame_id.saturating_add(1);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let frame_id = self.next_frame_id;
@@ -232,12 +219,14 @@ impl CoreRenderer {
             last_script_error,
         };
         self.frames.insert(frame_id, frame);
+        self.last_active_frame_id = Some(frame_id);
         Ok(RendererToHost::Navigated {
             tab_id,
             frame_id,
             origin_id,
             document_epoch: 1,
             url: url.to_owned(),
+            subresources,
         })
     }
 
@@ -256,7 +245,9 @@ impl CoreRenderer {
             reason: "renderer requires pre-fetched HTML from host".to_owned(),
         })?;
         self.subresources.clear();
+        self.image_cache.evict_all();
         let (dom, viewport, styles, layout, last_script_error) = build_document_state(url, html);
+        let subresources = discover_subresource_hints(&dom);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let origin_id = self.next_origin_id;
         let frame = self
@@ -277,12 +268,14 @@ impl CoreRenderer {
         frame.ime_seq = 0;
         frame.ime_cancelled = false;
         frame.last_script_error = last_script_error;
+        self.last_active_frame_id = Some(frame_id);
         Ok(RendererToHost::Navigated {
             tab_id: frame.tab_id,
             frame_id: frame.frame_id,
             origin_id: frame.origin_id,
             document_epoch: frame.document_epoch,
             url: frame.url.clone(),
+            subresources,
         })
     }
 
@@ -362,9 +355,13 @@ impl CoreRenderer {
             .frames
             .get(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let primary_family = primary_document_font_family(&frame.dom);
+        let font_style = primary_document_font_style(&frame.dom);
         let paint_ctx = PaintContext {
-            font_bytes: self.active_font_for_family(primary_family.as_deref()),
+            font_bytes: self.active_font_for_style(
+                font_style.family.as_deref(),
+                font_style.weight,
+                font_style.italic,
+            ),
             images: Some(&self.image_cache),
         };
         let raster = render_rgba_with_resources(
@@ -400,13 +397,15 @@ impl CoreRenderer {
         if !(200..300).contains(&completed.status) {
             return;
         }
-        let is_image = completed.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("content-type")
-                && value.trim().to_ascii_lowercase().starts_with("image/")
-        });
-        if !is_image {
-            return;
+        match classify_subresource(&completed.headers) {
+            Some(SubresourceKind::Image) => self.ingest_image_subresource(&completed),
+            Some(SubresourceKind::Stylesheet) => self.ingest_stylesheet_subresource(&completed),
+            Some(SubresourceKind::Script) => self.ingest_script_subresource(&completed),
+            None => {}
         }
+    }
+
+    fn ingest_image_subresource(&mut self, completed: &CompletedSubresource) {
         let key = completed
             .headers
             .iter()
@@ -420,96 +419,131 @@ impl CoreRenderer {
             .unwrap_or_else(|| format!("stream:{}", completed.stream_id));
         let _ = self.image_cache.insert_or_decode(key, &completed.body);
     }
+
+    fn ingest_stylesheet_subresource(&mut self, completed: &CompletedSubresource) {
+        let Ok(css) = std::str::from_utf8(&completed.body) else {
+            return;
+        };
+        if css.trim().is_empty() {
+            return;
+        }
+        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
+            return;
+        };
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        append_external_stylesheet(&mut frame.dom, css);
+        frame.styles = compute_styles(&frame.dom);
+        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
+    }
+
+    fn ingest_script_subresource(&mut self, completed: &CompletedSubresource) {
+        let Ok(source) = std::str::from_utf8(&completed.body) else {
+            return;
+        };
+        if source.trim().is_empty() {
+            return;
+        }
+        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
+            return;
+        };
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        let _ = apply_script_to_frame(frame, source);
+    }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubresourceKind {
+    Image,
+    Stylesheet,
+    Script,
+}
+
+fn classify_subresource(headers: &[(String, String)]) -> Option<SubresourceKind> {
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("x-axp-kind") {
+            continue;
+        }
+        let kind = value.trim();
+        if kind.eq_ignore_ascii_case("image") {
+            return Some(SubresourceKind::Image);
+        }
+        if kind.eq_ignore_ascii_case("stylesheet") {
+            return Some(SubresourceKind::Stylesheet);
+        }
+        if kind.eq_ignore_ascii_case("script") {
+            return Some(SubresourceKind::Script);
+        }
+    }
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        let media = value
+            .split(';')
+            .next()
+            .unwrap_or(value)
+            .trim()
+            .to_ascii_lowercase();
+        if media.starts_with("image/") {
+            return Some(SubresourceKind::Image);
+        }
+        if media == "text/css" {
+            return Some(SubresourceKind::Stylesheet);
+        }
+        if media.contains("javascript") || media.contains("ecmascript") {
+            return Some(SubresourceKind::Script);
+        }
+    }
+    None
+}
+
+fn target_frame_id(headers: &[(String, String)], fallback: Option<u64>) -> Option<u64> {
+    headers
+        .iter()
+        .find_map(|(name, value)| {
+            name.eq_ignore_ascii_case("x-axp-frame-id")
+                .then(|| value.trim().parse::<u64>().ok())
+                .flatten()
+        })
+        .or(fallback)
+}
+
+fn apply_script_to_frame(
+    frame: &mut FrameState,
+    source: &str,
+) -> Result<JsRunOutcome, CoreEngineError> {
+    let (outcome, err) = eval_script_on_dom_with_partial(
+        &mut frame.dom,
+        source,
+        Some(frame.url.as_str()),
+        JsLimits::default(),
+    );
+    if let Some((x, y)) = outcome.scroll_to {
+        frame.viewport.scroll_x = x.max(0.0);
+        frame.viewport.scroll_y = y.max(0.0);
+    }
+    if outcome.dom_mutated || outcome.scroll_to.is_some() {
+        frame.styles = compute_styles(&frame.dom);
+        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
+    }
+    if let Some(error) = err {
+        frame.last_script_error = Some(error.to_string());
+        return Err(error);
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
 fn primary_document_font_family(dom: &SlabDom) -> Option<String> {
-    element_inline_font_family(dom, "body")
-        .or_else(|| stylesheet_font_family(dom, "body"))
-        .or_else(|| element_inline_font_family(dom, "html"))
-        .or_else(|| stylesheet_font_family(dom, "html"))
-        .or_else(|| stylesheet_font_family(dom, ":root"))
-}
-
-fn element_inline_font_family(dom: &SlabDom, tag: &str) -> Option<String> {
-    dom.iter_slots()
-        .find(|slot| slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)))
-        .and_then(|slot| slot.attr("style"))
-        .and_then(extract_font_family_decl)
-}
-
-fn stylesheet_font_family(dom: &SlabDom, target_selector: &str) -> Option<String> {
-    let mut found = None;
-    for slot in dom.iter_slots() {
-        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
-            continue;
-        }
-        let css = dom.text_content(slot.slot_index);
-        if let Some(fam) = extract_rule_font_family(&css, target_selector) {
-            found = Some(fam);
-        }
-    }
-    found
-}
-
-fn extract_rule_font_family(css: &str, target_selector: &str) -> Option<String> {
-    let mut found = None;
-    let mut rest = css;
-    while let Some((prelude, after_open)) = rest.split_once('{') {
-        let Some((body, after_close)) = after_open.split_once('}') else {
-            break;
-        };
-        rest = after_close;
-        let matches_target = prelude
-            .split(',')
-            .any(|sel| sel.trim().eq_ignore_ascii_case(target_selector));
-        if matches_target && let Some(fam) = extract_font_family_decl(body) {
-            found = Some(fam);
-        }
-    }
-    found
-}
-
-fn extract_font_family_decl(decls: &str) -> Option<String> {
-    let mut found = None;
-    for decl in decls.split(';') {
-        let Some((prop, raw_val)) = decl.split_once(':') else {
-            continue;
-        };
-        if !prop.trim().eq_ignore_ascii_case("font-family") {
-            continue;
-        }
-        if let Some(family) = parse_primary_font_family(raw_val) {
-            found = Some(family);
-        }
-    }
-    found
-}
-
-fn parse_primary_font_family(raw_val: &str) -> Option<String> {
-    let without_important = strip_css_important(raw_val.trim());
-    let first = without_important.split(',').next()?.trim();
-    let unquoted = first
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| first.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(first)
-        .trim();
-    (!unquoted.is_empty()).then(|| unquoted.to_owned())
-}
-
-fn strip_css_important(value: &str) -> &str {
-    let trimmed = value.trim_end();
-    if let Some(idx) = trimmed.len().checked_sub(9)
-        && trimmed
-            .get(idx..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case("important"))
-        && let Some(before) = trimmed
-            .get(..idx)
-            .and_then(|head| head.trim_end().strip_suffix('!'))
-    {
-        return before.trim_end();
-    }
-    trimmed
+    primary_document_font_style(dom).family
 }
 
 #[cfg(test)]
@@ -720,6 +754,320 @@ mod tests {
                 count_dark(&fallback_rgba),
                 0,
                 "expected no glyph pixels when capture falls back to invalid slot 0"
+            );
+        }
+    }
+
+    #[test]
+    fn open_url_discovers_subresource_hints_and_skips_empty_or_data_urls() {
+        use axp_browser_ipc::{MAX_SUBRESOURCE_HINTS, WireSubresourceHint, WireSubresourceKind};
+
+        let mut renderer = CoreRenderer::new();
+        let plain_html = "<!doctype html><html><body><p>Plain page</p></body></html>";
+        let RendererToHost::Navigated { subresources, .. } = renderer
+            .open_url(1, "https://example.test/plain", Some(plain_html))
+            .expect("open plain doc")
+        else {
+            panic!("expected Navigated");
+        };
+        assert!(subresources.is_empty());
+
+        let rich_html = r#"<!doctype html><html><head>
+            <link rel="stylesheet" href=" /styles/main.css ">
+            <link rel="stylesheet" href="/styles/main.css">
+            <link rel="icon" href="/favicon.ico">
+            <link rel="alternate stylesheet" href="/styles/alt.css">
+            <script src="/app.js"></script>
+            <script src="   "></script>
+            <script src="data:text/javascript,console.log(1)"></script>
+            <script>window.__inline = 1;</script>
+        </head><body>
+            <img src="/img/hero.png">
+            <img src="/img/hero.png">
+            <img src="DATA:image/png;base64,AAAA">
+            <img src="">
+        </body></html>"#;
+        let RendererToHost::Navigated { subresources, .. } = renderer
+            .open_url(2, "https://example.test/rich", Some(rich_html))
+            .expect("open rich doc")
+        else {
+            panic!("expected Navigated");
+        };
+        assert_eq!(
+            subresources,
+            vec![
+                WireSubresourceHint {
+                    kind: WireSubresourceKind::Stylesheet,
+                    raw_url: "/styles/main.css".to_owned(),
+                },
+                WireSubresourceHint {
+                    kind: WireSubresourceKind::Stylesheet,
+                    raw_url: "/styles/alt.css".to_owned(),
+                },
+                WireSubresourceHint {
+                    kind: WireSubresourceKind::Script,
+                    raw_url: "/app.js".to_owned(),
+                },
+                WireSubresourceHint {
+                    kind: WireSubresourceKind::Image,
+                    raw_url: "/img/hero.png".to_owned(),
+                },
+            ]
+        );
+
+        let mut many_imgs = String::from("<!doctype html><html><body>");
+        for idx in 0..(MAX_SUBRESOURCE_HINTS + 10) {
+            many_imgs.push_str(&format!(r#"<img src="/img/{idx}.png">"#));
+        }
+        many_imgs.push_str("</body></html>");
+        let RendererToHost::Navigated { subresources, .. } = renderer
+            .open_url(3, "https://example.test/many", Some(&many_imgs))
+            .expect("open capped doc")
+        else {
+            panic!("expected Navigated");
+        };
+        assert_eq!(subresources.len(), MAX_SUBRESOURCE_HINTS);
+    }
+
+    #[test]
+    fn navigate_clears_image_cache() {
+        use std::io::Cursor;
+
+        use axp_browser_ipc::HostToRenderer;
+
+        let mut renderer = CoreRenderer::new();
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(
+                1,
+                "https://example.test/a",
+                Some("<html><body>a</body></html>"),
+            )
+            .expect("open initial doc")
+        else {
+            panic!("expected Navigated");
+        };
+
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode 1x1 png");
+
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("content-type".to_owned(), "image/png".to_owned()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/logo.png".to_owned(),
+                ),
+            ],
+            total_len: Some(png_bytes.len() as u64),
+        });
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
+            stream_id: 1,
+            seq: 0,
+            bytes: png_bytes,
+            eof: true,
+        });
+        assert_eq!(renderer.image_cache().len(), 1);
+
+        let _ = renderer
+            .navigate(
+                1,
+                frame_id,
+                "https://example.test/b",
+                Some("<html><body>b</body></html>"),
+            )
+            .expect("navigate to b");
+        assert!(renderer.image_cache().is_empty());
+    }
+
+    #[test]
+    fn ingest_completed_subresource_applies_external_css_and_js() {
+        use axp_browser_ipc::HostToRenderer;
+
+        use crate::css::Display;
+
+        let mut renderer = CoreRenderer::new();
+        let html =
+            r#"<!doctype html><html><head></head><body><div id="box">before</div></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/app", Some(html))
+            .expect("open doc")
+        else {
+            panic!("expected Navigated");
+        };
+
+        let box_slot = renderer
+            .dom(frame_id)
+            .expect("dom")
+            .iter_slots()
+            .find(|slot| slot.attr("id") == Some("box"))
+            .expect("box slot")
+            .slot_index;
+        assert_ne!(
+            renderer
+                .styles(frame_id)
+                .expect("styles")
+                .get(&box_slot)
+                .map(|s| s.display),
+            Some(Display::None)
+        );
+
+        let css_bytes = b"#box { display: none; }".to_vec();
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
+            stream_id: 10,
+            status: 200,
+            headers: vec![(
+                "content-type".to_owned(),
+                "text/css; charset=utf-8".to_owned(),
+            )],
+            total_len: Some(css_bytes.len() as u64),
+        });
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
+            stream_id: 10,
+            seq: 0,
+            bytes: css_bytes,
+            eof: true,
+        });
+
+        assert_eq!(
+            renderer
+                .styles(frame_id)
+                .expect("styles after css")
+                .get(&box_slot)
+                .map(|s| s.display),
+            Some(Display::None)
+        );
+        let RendererToHost::Watermark {
+            mutation_seq: seq_after_css,
+            cursor: cursor_after_css,
+            ..
+        } = renderer.watermark(frame_id).expect("watermark after css")
+        else {
+            panic!("expected Watermark");
+        };
+        assert_eq!(seq_after_css, 2);
+        assert_eq!(cursor_after_css, 2);
+
+        let js_bytes = b"document.getElementById('box').textContent = 'after-js';".to_vec();
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
+            stream_id: 11,
+            status: 200,
+            headers: vec![(
+                "content-type".to_owned(),
+                "application/javascript".to_owned(),
+            )],
+            total_len: Some(js_bytes.len() as u64),
+        });
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
+            stream_id: 11,
+            seq: 0,
+            bytes: js_bytes,
+            eof: true,
+        });
+
+        assert_eq!(
+            renderer
+                .dom(frame_id)
+                .expect("dom after js")
+                .text_content(box_slot),
+            "after-js"
+        );
+        let RendererToHost::Watermark {
+            mutation_seq: seq_after_js,
+            cursor: cursor_after_js,
+            ..
+        } = renderer.watermark(frame_id).expect("watermark after js")
+        else {
+            panic!("expected Watermark");
+        };
+        assert_eq!(seq_after_js, 3);
+        assert_eq!(cursor_after_js, 3);
+    }
+
+    #[test]
+    fn primary_document_font_style_extracts_weight_and_italic() {
+        use crate::dom::parse_html_chunked;
+
+        let dom = parse_html_chunked(
+            r#"<!doctype html><html><head><style>
+                :root { font-family: 'DejaVu Sans', sans-serif; font-weight: 600; }
+                body { font-style: oblique 12deg; }
+            </style></head><body style="font-weight: bold !important;">hi</body></html>"#,
+        );
+        let style = primary_document_font_style(&dom);
+        assert_eq!(style.family.as_deref(), Some("DejaVu Sans"));
+        assert_eq!(style.weight, 700);
+        assert!(style.italic);
+
+        let override_dom = parse_html_chunked(
+            r#"<!doctype html><html><head><style>
+                body { font-weight: bold; font-style: italic; }
+            </style></head><body style="font-weight: 500; font-style: normal;">hi</body></html>"#,
+        );
+        let overridden = primary_document_font_style(&override_dom);
+        assert_eq!(overridden.weight, 500);
+        assert!(!overridden.italic);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_uses_active_font_for_style_for_bold_and_italic() {
+        use axp_browser_ipc::{SharedFontSlab, SharedFontSlabBuilder};
+
+        let system_font = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").ok();
+        let mut builder = SharedFontSlabBuilder::new();
+        builder
+            .add_font("DejaVu Sans", 400, false, b"NOT-A-VALID-TTF")
+            .expect("add invalid regular slot 0");
+        builder
+            .add_font(
+                "DejaVu Sans",
+                700,
+                true,
+                system_font.as_deref().unwrap_or(b"PLACEHOLDER-TTF"),
+            )
+            .expect("add bold italic slot 1");
+        let fd = builder.seal_to_memfd().expect("seal font slab");
+        let slab = SharedFontSlab::from_fd(fd).expect("map font slab");
+
+        let mut renderer = CoreRenderer::new();
+        renderer.set_font_slab(slab);
+
+        let styled_html = r#"<!doctype html><html><head><style>
+            body { font-family: 'DejaVu Sans', sans-serif; font-weight: bold; font-style: italic; }
+            #heading { position: absolute; left: 20px; top: 20px; width: 200px; height: 60px; font-size: 32px; color: rgb(0, 0, 0); }
+        </style></head><body><div id="heading">BOLD</div></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/bold-italic", Some(styled_html))
+            .expect("open bold italic doc")
+        else {
+            panic!("expected Navigated");
+        };
+
+        let RendererToHost::CaptureFrame {
+            width,
+            height,
+            rgba,
+        } = renderer
+            .capture(frame_id, 640, 360)
+            .expect("capture bold italic doc")
+        else {
+            panic!("expected CaptureFrame");
+        };
+        assert_eq!((width, height), (640, 360));
+        if system_font.is_some() {
+            let dark_pixels = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] < 200 && px[1] < 200 && px[2] < 200)
+                .count();
+            assert!(
+                dark_pixels > 0,
+                "expected glyph pixels when capture resolves bold italic font from slot 1"
             );
         }
     }

@@ -13,12 +13,11 @@ use axp_browser_net::{CookieJar, NetworkClient};
 use tokio::sync::{Mutex, oneshot};
 
 use super::net_bridge::{
-    MAX_HTML_IMG_SUBRESOURCES, OriginTuple, build_default_network_client,
-    build_default_network_client_with_jar, build_loopback_network_client,
-    build_loopback_network_client_with_jar, check_same_origin_post, check_subresource_ack,
-    execute_host_post, expect_navigated, extract_img_srcs, fetch_document_html, fetch_page_images,
-    host_error_to_wire, nav_to_wire, parse_origin, require_network_client, should_fetch_url,
-    unexpected_or_error,
+    OriginTuple, build_default_network_client, build_default_network_client_with_jar,
+    build_loopback_network_client, build_loopback_network_client_with_jar,
+    build_subresource_headers, check_same_origin_post, check_subresource_ack, execute_host_post,
+    expect_navigated, fetch_document_html, fetch_page_subresources, host_error_to_wire,
+    nav_to_wire, parse_origin, require_network_client, should_fetch_url, unexpected_or_error,
 };
 use crate::adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
@@ -273,6 +272,16 @@ impl SocketPairAdapter {
             ("x-axp-url".to_owned(), url.to_owned()),
             ("content-type".to_owned(), content_type.to_owned()),
         ];
+        self.push_subresource_with_headers(stream_id, headers, bytes)
+            .await
+    }
+
+    async fn push_subresource_with_headers(
+        &self,
+        stream_id: u64,
+        headers: Vec<(String, String)>,
+        bytes: &[u8],
+    ) -> Result<(), HostError> {
         let reply = self
             .call(HostToRenderer::SubresourceHeaders {
                 stream_id,
@@ -405,19 +414,20 @@ impl SocketPairAdapter {
         check_same_origin_post(frame_id, frame_origin, target_url)
     }
 
-    async fn finish_navigation(
-        &self,
-        reply: RendererToHost,
-        img_srcs: Vec<String>,
-    ) -> Result<NavigatedState, HostError> {
-        let nav = expect_navigated(reply)?;
+    async fn finish_navigation(&self, reply: RendererToHost) -> Result<NavigatedState, HostError> {
+        let (nav, subresources) = expect_navigated(reply)?;
         self.record_frame_nav(&nav).await;
+        if subresources.is_empty() {
+            return Ok(nav);
+        }
         if let Ok(client) = &self.net_client {
-            let images = fetch_page_images(client, &nav.url, img_srcs, self.fetch_https).await;
-            for (raw_src, content_type, body) in images {
+            let fetched =
+                fetch_page_subresources(client, &nav.url, subresources, self.fetch_https).await;
+            for item in fetched {
                 let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                let headers = build_subresource_headers(&item, nav.frame_id);
                 let _ = self
-                    .push_subresource(stream_id, &raw_src, &content_type, &body)
+                    .push_subresource_with_headers(stream_id, headers, &item.body)
                     .await;
             }
         }
@@ -428,10 +438,6 @@ impl SocketPairAdapter {
 impl EngineAdapter for SocketPairAdapter {
     async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
         let html = self.fetch_html_for_url(url).await?;
-        let img_srcs = html
-            .as_deref()
-            .map(|doc| extract_img_srcs(doc, MAX_HTML_IMG_SUBRESOURCES))
-            .unwrap_or_default();
         let reply = self
             .call(HostToRenderer::OpenUrl {
                 tab_id,
@@ -439,7 +445,7 @@ impl EngineAdapter for SocketPairAdapter {
                 html,
             })
             .await?;
-        self.finish_navigation(reply, img_srcs).await
+        self.finish_navigation(reply).await
     }
 
     async fn navigate(
@@ -449,10 +455,6 @@ impl EngineAdapter for SocketPairAdapter {
         url: &str,
     ) -> Result<NavigatedState, HostError> {
         let html = self.fetch_html_for_url(url).await?;
-        let img_srcs = html
-            .as_deref()
-            .map(|doc| extract_img_srcs(doc, MAX_HTML_IMG_SUBRESOURCES))
-            .unwrap_or_default();
         let reply = self
             .call(HostToRenderer::Navigate {
                 tab_id,
@@ -461,7 +463,7 @@ impl EngineAdapter for SocketPairAdapter {
                 html,
             })
             .await?;
-        self.finish_navigation(reply, img_srcs).await
+        self.finish_navigation(reply).await
     }
 
     async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {

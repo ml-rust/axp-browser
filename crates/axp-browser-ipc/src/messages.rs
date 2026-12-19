@@ -18,6 +18,35 @@ pub const MAX_SUBRESOURCE_CHUNK_BYTES: usize = 1024 * 1024;
 /// Maximum concurrent in-flight subresource chunks permitted per stream.
 pub const MAX_SUBRESOURCE_CREDITS: u32 = 4;
 
+/// Maximum number of subresource hints reported in a single `Navigated` reply.
+pub const MAX_SUBRESOURCE_HINTS: usize = 32;
+
+/// Kind of subresource discovered during document parsing.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum WireSubresourceKind {
+    /// Image subresource referenced by the document.
+    Image,
+    /// Stylesheet subresource referenced by the document.
+    Stylesheet,
+    /// Script subresource referenced by the document.
+    Script,
+}
+
+/// Hint for a subresource referenced by a navigated document.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WireSubresourceHint {
+    /// Subresource category.
+    pub kind: WireSubresourceKind,
+    /// Raw URL attribute value from the document.
+    pub raw_url: String,
+}
+
 /// Action operation dispatched from the host to a renderer target node.
 // SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
 // all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
@@ -303,6 +332,8 @@ pub enum RendererToHost {
         document_epoch: u64,
         /// Committed URL string.
         url: String,
+        /// Bounded list of subresource hints discovered in the document.
+        subresources: Vec<WireSubresourceHint>,
     },
     /// Current renderer watermark snapshot.
     Watermark {
@@ -630,4 +661,66 @@ pub fn decode_checked_patch(bytes: &[u8]) -> Result<WireProjectionPatch, IpcErro
         .map_err(|e| IpcError::Codec(e.to_string()))?;
     check_patch_limits(&patch)?;
     Ok(patch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigated_with_subresource_hints_round_trips() {
+        let response = WireResponse {
+            request_id: 42,
+            reply: RendererToHost::Navigated {
+                tab_id: 1,
+                frame_id: 2,
+                origin_id: 3,
+                document_epoch: 4,
+                url: "https://example.test/page".to_string(),
+                subresources: vec![
+                    WireSubresourceHint {
+                        kind: WireSubresourceKind::Image,
+                        raw_url: "/assets/logo.png".to_string(),
+                    },
+                    WireSubresourceHint {
+                        kind: WireSubresourceKind::Stylesheet,
+                        raw_url: "/assets/main.css".to_string(),
+                    },
+                    WireSubresourceHint {
+                        kind: WireSubresourceKind::Script,
+                        raw_url: "https://cdn.example.test/app.js".to_string(),
+                    },
+                ],
+            },
+        };
+
+        let encoded = response
+            .encode_checked()
+            .expect("encode navigated with subresources");
+        let decoded =
+            WireResponse::decode_checked(&encoded).expect("decode navigated with subresources");
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn navigated_without_subresource_hints_round_trips() {
+        let response = WireResponse {
+            request_id: 7,
+            reply: RendererToHost::Navigated {
+                tab_id: 1,
+                frame_id: 2,
+                origin_id: 3,
+                document_epoch: 1,
+                url: "https://example.test/empty".to_string(),
+                subresources: Vec::new(),
+            },
+        };
+
+        let encoded = response
+            .encode_checked()
+            .expect("encode navigated without subresources");
+        let decoded =
+            WireResponse::decode_checked(&encoded).expect("decode navigated without subresources");
+        assert_eq!(decoded, response);
+    }
 }

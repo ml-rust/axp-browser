@@ -215,8 +215,14 @@ impl NetworkClient {
         let mut redirects_followed = 0usize;
 
         loop {
-            let hop_headers =
-                self.headers_with_jar_cookies(&target, cookie_context.as_ref(), &headers);
+            let is_top_level_safe_navigation =
+                (method == Method::GET || method == Method::HEAD) && cors_request_origin.is_none();
+            let hop_headers = self.headers_with_jar_cookies(
+                &target,
+                cookie_context.as_ref(),
+                &headers,
+                is_top_level_safe_navigation,
+            );
             let (status, mut resp_headers, resp_body) = self
                 .execute_hop(
                     &target,
@@ -336,6 +342,7 @@ impl NetworkClient {
         target: &TargetUrl,
         cookie_context: Option<&(String, String)>,
         base_headers: &[(String, String)],
+        is_top_level_safe_navigation: bool,
     ) -> Vec<(String, String)> {
         let mut hop_headers = base_headers.to_vec();
         let (Some(jar), Some((profile_id, top_site))) = (self.cookie_jar.as_ref(), cookie_context)
@@ -343,12 +350,13 @@ impl NetworkClient {
             return hop_headers;
         };
         let guard = jar.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(cookie_val) = guard.cookie_header(
+        let Some(cookie_val) = guard.cookie_header_for_request(
             profile_id,
             top_site,
             &target.origin,
             target.url.path(),
             target.is_tls,
+            is_top_level_safe_navigation,
         ) else {
             return hop_headers;
         };
