@@ -1,0 +1,262 @@
+//! Supervised out-of-process renderer lifecycle and crash recovery (`B12`).
+
+use std::sync::Arc;
+
+use axp_browser_ipc::{WireNodeRef, WireObservation};
+use tokio::sync::Mutex;
+
+use crate::adapter::{
+    ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
+};
+use crate::error::HostError;
+use crate::socket_adapter::SocketPairAdapter;
+use crate::spawn::{ChildRendererConfig, ChildRendererHandle, spawn_renderer_child};
+
+struct ActiveRenderer {
+    adapter: Arc<SocketPairAdapter>,
+    child: ChildRendererHandle,
+}
+
+struct SupervisedState {
+    active: Option<ActiveRenderer>,
+    generation: u64,
+    crash_count: u64,
+    crashed_this_gen: bool,
+}
+
+/// Supervises a live out-of-process renderer child and its IPC adapter.
+///
+/// Transport and IPC failures mark the active child dead and return a typed
+/// [`HostError`] instead of panicking or terminating the host process.
+pub struct SupervisedRenderer {
+    config: ChildRendererConfig,
+    restart_lock: Mutex<()>,
+    state: Mutex<SupervisedState>,
+}
+
+impl SupervisedRenderer {
+    /// Spawn an initial renderer child process using `config`.
+    pub async fn start(config: ChildRendererConfig) -> Result<Self, HostError> {
+        let (adapter, child) = spawn_renderer_child(&config).await?;
+        let state = SupervisedState {
+            active: Some(ActiveRenderer {
+                adapter: Arc::new(adapter),
+                child,
+            }),
+            generation: 1,
+            crash_count: 0,
+            crashed_this_gen: false,
+        };
+        Ok(Self {
+            config,
+            restart_lock: Mutex::new(()),
+            state: Mutex::new(state),
+        })
+    }
+
+    /// Return the OS process ID of the current live child renderer, if any.
+    pub async fn pid(&self) -> Option<u32> {
+        let state = self.state.lock().await;
+        state.active.as_ref().map(|active| active.child.pid())
+    }
+
+    /// Return the monotonic count of detected child crashes and restarts.
+    pub async fn crash_count(&self) -> u64 {
+        self.state.lock().await.crash_count
+    }
+
+    /// Check whether the current child process is still running without blocking.
+    ///
+    /// Detects an exited child, records the crash once for that generation, and
+    /// clears the dead handle so [`Self::pid`] returns `None`.
+    pub async fn is_alive(&self) -> bool {
+        let mut state = self.state.lock().await;
+        let Some(active) = state.active.as_mut() else {
+            return false;
+        };
+        match active.child.try_exited() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                record_crash(&mut state);
+                state.active = None;
+                false
+            }
+        }
+    }
+
+    /// Kill and reap any existing child, spawn a fresh renderer child, and return its PID.
+    ///
+    /// Increments [`Self::crash_count`] if no crash was already recorded for the
+    /// replaced child generation.
+    pub async fn restart(&self) -> Result<u32, HostError> {
+        let _restart_guard = self.restart_lock.lock().await;
+        let old_child = {
+            let mut state = self.state.lock().await;
+            let old_child = state.active.take().map(|active| active.child);
+            state.generation = state.generation.saturating_add(1);
+            record_crash(&mut state);
+            old_child
+        };
+        if let Some(child) = old_child {
+            let _ = reap_child(child).await;
+        }
+
+        let (adapter, child) = spawn_renderer_child(&self.config).await?;
+        let new_pid = child.pid();
+        let mut state = self.state.lock().await;
+        state.crashed_this_gen = false;
+        state.active = Some(ActiveRenderer {
+            adapter: Arc::new(adapter),
+            child,
+        });
+        Ok(new_pid)
+    }
+
+    /// Terminate the active child renderer process immediately without restarting.
+    ///
+    /// Allows callers and tests to simulate a renderer crash (`B12`) without `unsafe`.
+    pub async fn terminate_child(&self) -> Result<(), HostError> {
+        let old_child = {
+            let mut state = self.state.lock().await;
+            let old_child = state.active.take().map(|active| active.child);
+            if old_child.is_some() {
+                record_crash(&mut state);
+            }
+            old_child
+        };
+        let Some(child) = old_child else {
+            return Ok(());
+        };
+        reap_child(child)
+            .await
+            .map_err(|err| HostError::Server(format!("failed to terminate renderer child: {err}")))
+    }
+
+    async fn current_adapter(&self) -> Result<(u64, Arc<SocketPairAdapter>), HostError> {
+        let state = self.state.lock().await;
+        match state.active.as_ref() {
+            Some(active) => Ok((state.generation, Arc::clone(&active.adapter))),
+            None => Err(HostError::TransportClosed),
+        }
+    }
+
+    async fn record_if_transport_error<T>(
+        &self,
+        call_gen: u64,
+        result: Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        if let Err(ref err) = result
+            && is_transport_error(err)
+        {
+            self.mark_dead(call_gen).await;
+        }
+        result
+    }
+
+    async fn mark_dead(&self, call_gen: u64) {
+        let dead_child = {
+            let mut state = self.state.lock().await;
+            if state.generation != call_gen {
+                return;
+            }
+            record_crash(&mut state);
+            state.active.take().map(|active| active.child)
+        };
+        if let Some(child) = dead_child {
+            let _ = reap_child(child).await;
+        }
+    }
+}
+
+impl EngineAdapter for SupervisedRenderer {
+    async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter.open_url(tab_id, url).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn navigate(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        url: &str,
+    ) -> Result<NavigatedState, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter.navigate(tab_id, frame_id, url).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter.watermark(frame_id).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn observe(
+        &self,
+        frame_id: u64,
+        since_cursor: Option<u64>,
+        max_nodes: u32,
+    ) -> Result<WireObservation, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter.observe(frame_id, since_cursor, max_nodes).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn find(
+        &self,
+        frame_id: u64,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<WireNodeRef>, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter.find(frame_id, query, limit).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn act(&self, request: ActRequest) -> Result<ActionResult, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter.act(request).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter.push_control_generation(control_generation).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn capture(
+        &self,
+        frame_id: u64,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<CaptureResult, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter.capture(frame_id, max_width, max_height).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn close(&self, tab_id: u64) -> Result<(), HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter.close(tab_id).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+}
+
+fn record_crash(state: &mut SupervisedState) {
+    if !state.crashed_this_gen {
+        state.crash_count = state.crash_count.saturating_add(1);
+        state.crashed_this_gen = true;
+    }
+}
+
+fn is_transport_error(err: &HostError) -> bool {
+    matches!(err, HostError::TransportClosed | HostError::Ipc(_))
+}
+
+async fn reap_child(mut child: ChildRendererHandle) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || child.kill_now())
+        .await
+        .map_err(std::io::Error::other)?
+}

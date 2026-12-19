@@ -500,6 +500,129 @@ async fn multiprocess_renderer_child_executes_js_handles_actions_and_exits_clean
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn supervised_renderer_recovers_from_crash_and_reconciles_receipt_ledger() -> TestResult {
+    use axp_browser_host::{
+        ActRequest, ChildRendererConfig, DispatchDecision, EngineAdapter, HostError, ReceiptLedger,
+        SupervisedRenderer,
+    };
+    use axp_browser_ipc::{WireActionOp, WireObservation};
+    use axp_browser_proto::ActionStatus;
+
+    let html = r#"<!doctype html>
+<html>
+<body>
+  <div id="status">ready</div>
+  <button id="go" type="button">Run</button>
+</body>
+</html>
+"#;
+    let (url, shutdown_tx, server_task) = spawn_html_server(html, "/crash-test").await?;
+
+    let config = ChildRendererConfig {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: false,
+        open_timeout: Duration::from_secs(5),
+    };
+    let supervisor = SupervisedRenderer::start(config).await?;
+    let old_pid = supervisor.pid().await.ok_or("missing initial child pid")?;
+    assert_ne!(old_pid, std::process::id());
+    assert!(supervisor.is_alive().await);
+    assert_eq!(supervisor.crash_count().await, 0);
+
+    let nav = supervisor.open_url(1, &url).await?;
+    let obs = supervisor.observe(nav.frame_id, None, 64).await?;
+    assert!(matches!(obs, WireObservation::Patch(_)));
+
+    let matches = supervisor.find(nav.frame_id, "Run", 5).await?;
+    let btn = matches.first().ok_or("missing Run button")?;
+    let act = supervisor
+        .act(ActRequest {
+            frame_id: nav.frame_id,
+            origin_id: nav.origin_id,
+            document_epoch: nav.document_epoch,
+            control_generation: 0,
+            slot_index: btn.slot_index,
+            slot_generation: btn.slot_generation,
+            op: WireActionOp::Activate,
+        })
+        .await?;
+    assert!(act.applied);
+
+    let ledger = ReceiptLedger::in_memory()?;
+    assert_eq!(
+        ledger.begin_dispatch("op-crash-1", 1)?,
+        DispatchDecision::Proceed
+    );
+
+    supervisor.terminate_child().await?;
+
+    let post_crash = supervisor.observe(nav.frame_id, None, 64).await;
+    assert!(
+        matches!(
+            post_crash,
+            Err(HostError::TransportClosed | HostError::Ipc(_))
+        ),
+        "expected transport error after child crash, got {post_crash:?}"
+    );
+    assert!(!supervisor.is_alive().await);
+    assert_eq!(supervisor.pid().await, None);
+
+    let recovered = ledger.recover_in_flight()?;
+    assert_eq!(recovered, vec!["op-crash-1".to_owned()]);
+    let receipt = ledger
+        .get("op-crash-1")?
+        .ok_or("missing recovered receipt")?;
+    assert_eq!(receipt.status, ActionStatus::OutcomeUnknown);
+
+    let new_pid = supervisor.restart().await?;
+    assert_ne!(new_pid, old_pid);
+    assert_eq!(supervisor.pid().await, Some(new_pid));
+    assert_eq!(supervisor.crash_count().await, 1);
+    assert!(supervisor.is_alive().await);
+
+    let nav2 = supervisor.open_url(2, &url).await?;
+    let obs2 = supervisor.observe(nav2.frame_id, None, 64).await?;
+    let WireObservation::Patch(patch2) = obs2 else {
+        return Err("expected projection patch after restart".into());
+    };
+    assert!(patch2.nodes.iter().any(|node| node.label.contains("ready")));
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn spawn_html_server(
+    html: &'static str,
+    path: &str,
+) -> TestResult<(String, oneshot::Sender<()>, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((format!("http://{addr}{path}"), shutdown_tx, task))
+}
+
 async fn open_v1_session(socket_path: &Path) -> TestResult<(String, String)> {
     let caps: Vec<String> = BROWSER_CAPABILITIES
         .iter()

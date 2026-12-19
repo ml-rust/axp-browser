@@ -45,6 +45,28 @@ impl ChildRendererHandle {
     pub fn wait_exit(&mut self) -> io::Result<ExitStatus> {
         self.child.wait()
     }
+
+    /// Check whether the renderer child has exited without blocking.
+    pub fn try_exited(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Terminate the renderer child process immediately and reap it.
+    pub fn kill_now(&mut self) -> io::Result<()> {
+        if self.child.try_wait()?.is_none() {
+            match self.child.kill() {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
+                    ) => {}
+                Err(err) => return Err(err),
+            }
+            let _ = self.child.wait()?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ChildRendererHandle {
