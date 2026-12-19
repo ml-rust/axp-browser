@@ -11,11 +11,13 @@ use boa_engine::{
 };
 use boa_gc::GcRefCell;
 
-use crate::dom::{NodeKind, NodeSlot, SlabDom};
+use crate::dom::{NodeKind, SlabDom};
 use crate::js::element::{ElementHandle, make_element_object, set_text_content};
 use crate::js::runtime::JsLimits;
+use crate::js::web_apis::{
+    document_query_selector_all, find_first_matching, install_window_web_apis, matches_selector,
+};
 
-const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_SCROLL_COORD: f32 = 1_000_000.0;
 
 /// Mutable DOM and side-effect state shared across JS host callbacks.
@@ -26,6 +28,10 @@ pub(crate) struct DomBridgeState {
     pub(crate) dom_mutated: bool,
     pub(crate) console_logs: Vec<String>,
     pub(crate) scroll_to: Option<(f32, f32)>,
+    pub(crate) base_url: Option<String>,
+    pub(crate) last_url: Option<String>,
+    pub(crate) history_entries: Vec<String>,
+    pub(crate) next_timer_id: u64,
     pub(crate) created_elements: usize,
     pub(crate) event_dispatch_depth: usize,
 }
@@ -38,6 +44,10 @@ impl DomBridgeState {
             dom_mutated: false,
             console_logs: Vec::new(),
             scroll_to: None,
+            base_url: None,
+            last_url: None,
+            history_entries: Vec::new(),
+            next_timer_id: 1,
             created_elements: 0,
             event_dispatch_depth: 0,
         }
@@ -126,6 +136,11 @@ pub(crate) fn install_dom_globals(
             1,
         )
         .function(
+            NativeFunction::from_fn_ptr(document_query_selector_all),
+            js_string!("querySelectorAll"),
+            1,
+        )
+        .function(
             NativeFunction::from_fn_ptr(document_create_element),
             js_string!("createElement"),
             1,
@@ -152,6 +167,7 @@ pub(crate) fn install_dom_globals(
         )
         .build();
 
+    install_window_web_apis(context, &window_obj)?;
     context.register_global_property(js_string!("document"), document_obj, Attribute::all())?;
     context.register_global_property(js_string!("window"), window_obj, Attribute::all())?;
     Ok(())
@@ -254,6 +270,8 @@ fn document_query_selector(
         .get_or_undefined(0)
         .to_string(context)?
         .to_std_string_escaped();
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&selector, max_bytes, "selector")?;
     let found = with_bridge(context, |state| {
         find_first_matching(&state.dom, |slot| matches_selector(slot, &selector))
     })?;
@@ -337,56 +355,4 @@ fn document_set_title(
         }
     })?;
     Ok(JsValue::undefined())
-}
-
-fn find_first_matching(
-    dom: &SlabDom,
-    predicate: impl Fn(&NodeSlot) -> bool,
-) -> Option<ElementHandle> {
-    let mut stack = vec![dom.document_slot()];
-    let mut visited = 0usize;
-    while let Some(idx) = stack.pop() {
-        if visited >= MAX_TRAVERSAL_NODES {
-            break;
-        }
-        let Some(slot) = dom.get(idx) else {
-            continue;
-        };
-        visited = visited.saturating_add(1);
-        if matches!(slot.kind, NodeKind::Element { .. }) && predicate(slot) {
-            return Some(ElementHandle {
-                slot: slot.slot_index,
-                generation: slot.generation,
-            });
-        }
-        for &child in slot.children.iter().rev() {
-            stack.push(child);
-        }
-    }
-    None
-}
-
-fn matches_selector(slot: &NodeSlot, raw_selector: &str) -> bool {
-    let selector = raw_selector.trim();
-    if selector.is_empty() {
-        return false;
-    }
-    if let Some(id) = selector.strip_prefix('#') {
-        return slot.attr("id") == Some(id);
-    }
-    if let Some(cls) = selector.strip_prefix('.') {
-        return slot
-            .attr("class")
-            .is_some_and(|classes| classes.split_ascii_whitespace().any(|tok| tok == cls));
-    }
-    if let Some(inner) = selector.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return if let Some((key, raw_val)) = inner.split_once('=') {
-            let val = raw_val.trim().trim_matches(|c| c == '"' || c == '\'');
-            slot.attr(key.trim()) == Some(val)
-        } else {
-            slot.attr(inner.trim()).is_some()
-        };
-    }
-    slot.tag()
-        .is_some_and(|tag| tag.eq_ignore_ascii_case(selector))
 }

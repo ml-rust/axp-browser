@@ -89,6 +89,17 @@ impl NodeSlot {
             self.attrs.push((name.to_ascii_lowercase(), value));
         }
     }
+
+    /// Remove an attribute by ASCII case-insensitive name and update derived flags.
+    pub fn remove_attr(&mut self, name: &str) -> bool {
+        let before = self.attrs.len();
+        self.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        let removed = self.attrs.len() < before;
+        if removed && name.eq_ignore_ascii_case("disabled") {
+            self.disabled = false;
+        }
+        removed
+    }
 }
 
 /// Generational slab-backed DOM tree with free-list slot reuse.

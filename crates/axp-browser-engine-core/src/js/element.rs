@@ -9,6 +9,7 @@ use boa_engine::{
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{ListenerEntry, ListenerStore, check_string_limit, with_bridge};
+use crate::js::web_apis::{element_get_class_list, element_remove_attribute};
 
 const MAX_PARENT_HOPS: usize = 512;
 
@@ -45,8 +46,17 @@ fn build_accessor_pair(
     (getter, setter)
 }
 
-/// Construct a JS element wrapper backed by unforgeable native [`ElementHandle`] data.
-pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) -> JsObject {
+struct ElementAccessors {
+    text_get: boa_engine::object::builtins::JsFunction,
+    text_set: boa_engine::object::builtins::JsFunction,
+    val_get: boa_engine::object::builtins::JsFunction,
+    val_set: boa_engine::object::builtins::JsFunction,
+    dis_get: boa_engine::object::builtins::JsFunction,
+    dis_set: boa_engine::object::builtins::JsFunction,
+    class_list_get: boa_engine::object::builtins::JsFunction,
+}
+
+fn build_element_accessors(context: &mut Context) -> ElementAccessors {
     let (text_get, text_set) =
         build_accessor_pair(context, "textContent", element_get_text, element_set_text);
     let (val_get, val_set) =
@@ -57,7 +67,28 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
         element_is_disabled,
         element_set_disabled,
     );
+    let class_list_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(element_get_class_list),
+    )
+    .name(js_string!("get classList"))
+    .length(0)
+    .constructor(false)
+    .build();
+    ElementAccessors {
+        text_get,
+        text_set,
+        val_get,
+        val_set,
+        dis_get,
+        dis_set,
+        class_list_get,
+    }
+}
 
+/// Construct a JS element wrapper backed by unforgeable native [`ElementHandle`] data.
+pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) -> JsObject {
+    let accessors = build_element_accessors(context);
     let accessor_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
     let mut builder = ObjectInitializer::with_native_data(handle, context);
     builder
@@ -70,6 +101,11 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
             NativeFunction::from_fn_ptr(element_set_attribute),
             js_string!("setAttribute"),
             2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_remove_attribute),
+            js_string!("removeAttribute"),
+            1,
         )
         .function(
             NativeFunction::from_fn_ptr(element_get_text),
@@ -128,20 +164,26 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
         )
         .accessor(
             js_string!("textContent"),
-            Some(text_get),
-            Some(text_set),
+            Some(accessors.text_get),
+            Some(accessors.text_set),
             accessor_attrs,
         )
         .accessor(
             js_string!("value"),
-            Some(val_get),
-            Some(val_set),
+            Some(accessors.val_get),
+            Some(accessors.val_set),
             accessor_attrs,
         )
         .accessor(
             js_string!("disabled"),
-            Some(dis_get),
-            Some(dis_set),
+            Some(accessors.dis_get),
+            Some(accessors.dis_set),
+            accessor_attrs,
+        )
+        .accessor(
+            js_string!("classList"),
+            Some(accessors.class_list_get),
+            None,
             accessor_attrs,
         );
     builder.build()
@@ -153,7 +195,7 @@ fn read_handle_from_value(value: &JsValue) -> Option<ElementHandle> {
     Some(handle.clone())
 }
 
-fn require_live_handle(this: &JsValue, context: &Context) -> JsResult<ElementHandle> {
+pub(crate) fn require_live_handle(this: &JsValue, context: &Context) -> JsResult<ElementHandle> {
     let handle = read_handle_from_value(this)
         .ok_or_else(|| JsNativeError::typ().with_message("invalid DOM element handle"))?;
     let is_live = with_bridge(context, |state| {
@@ -354,11 +396,16 @@ fn element_set_disabled(
 
 fn element_remove(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    with_bridge(context, |state| {
+    let outcome = with_bridge(context, |state| {
+        if handle.slot == state.dom.document_slot() {
+            return Err("HierarchyRequestError: cannot remove document node");
+        }
         if state.dom.remove_subtree(handle.slot) > 0 {
             state.dom_mutated = true;
         }
+        Ok(())
     })?;
+    outcome.map_err(|msg| JsNativeError::error().with_message(msg))?;
     Ok(JsValue::undefined())
 }
 

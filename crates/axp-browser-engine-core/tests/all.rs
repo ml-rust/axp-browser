@@ -1055,3 +1055,184 @@ async fn m6_100_cycle_open_observe_close_reclaims_memory() -> TestResult {
     http_handle.abort();
     Ok(())
 }
+
+#[test]
+fn query_selector_all_matches_id_class_tag_and_attr() {
+    let html = r#"<!doctype html><html><body>
+        <div id="hero" class="card featured" data-part="P-104">Hero</div>
+        <div class="card" data-part="P-200">Other</div>
+        <span class="badge">B1</span>
+        <span class="badge">B2</span>
+        <script>
+            const byId = document.querySelectorAll('#hero');
+            const byClass = document.querySelectorAll('.card');
+            const byTag = document.querySelectorAll('span');
+            const byAttr = document.querySelectorAll('[data-part="P-104"]');
+            const byAttrName = document.querySelectorAll('[data-part]');
+            console.log(byId.length, byClass.length, byTag.length, byAttr.length, byAttrName.length);
+            byAttr[0].setAttribute('data-hit', 'yes');
+            const q = document.querySelector('[data-part="P-104"]');
+            q.setAttribute('data-q', 'ok');
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok());
+    let outcome = outcome.unwrap_or_default();
+    assert_eq!(outcome.console_logs, vec!["1 2 2 1 2".to_owned()]);
+    let hero = find_slot_by_id(&dom, "hero").unwrap_or(0);
+    assert_eq!(dom.attr(hero, "data-hit"), Some("yes"));
+    assert_eq!(dom.attr(hero, "data-q"), Some("ok"));
+}
+
+#[test]
+fn class_list_remove_attribute_and_remove_enforce_live_handles() {
+    let html = r#"<!doctype html><html><body>
+        <div id="box" class="alpha beta" data-temp="1">Box</div>
+        <div id="victim">Gone</div>
+        <script>
+            const box = document.getElementById('box');
+            box.classList.add('gamma');
+            box.classList.add('alpha');
+            box.classList.remove('beta');
+            const t1 = box.classList.toggle('delta');
+            const t2 = box.classList.toggle('delta');
+            const c1 = box.classList.contains('gamma');
+            const c2 = box.classList.contains('beta');
+            box.removeAttribute('data-temp');
+            console.log(t1, t2, c1, c2);
+            const victim = document.getElementById('victim');
+            victim.remove();
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok());
+    let outcome = outcome.unwrap_or_default();
+    assert!(outcome.dom_mutated);
+    assert_eq!(
+        outcome.console_logs,
+        vec!["true false true false".to_owned()]
+    );
+    let box_slot = find_slot_by_id(&dom, "box").unwrap_or(0);
+    assert_eq!(dom.attr(box_slot, "class"), Some("alpha gamma"));
+    assert_eq!(dom.attr(box_slot, "data-temp"), None);
+    assert_eq!(find_slot_by_id(&dom, "victim"), None);
+
+    let stale_class_list = execute_document_scripts(
+        &mut parse_html_chunked(
+            "<!doctype html><html><body><div id=\"x\">x</div><script>\
+            const x = document.getElementById('x');\
+            const cl = x.classList;\
+            x.remove();\
+            cl.add('boom');\
+            </script></body></html>",
+        ),
+        JsLimits::default(),
+    );
+    assert!(matches!(stale_class_list, Err(CoreEngineError::Script(_))));
+}
+
+#[test]
+fn history_push_replace_state_and_cross_origin_rejection() {
+    let html = r#"<!doctype html><html><body><script>
+        window.history.pushState(null, '', '/items/10');
+        history.pushState(null, '', '/items/20?tab=spec');
+        console.log(location.pathname);
+        history.replaceState(null, '', '/items/20/edit');
+        console.log(window.location.pathname);
+    </script></body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok());
+    let outcome = outcome.unwrap_or_default();
+    assert_eq!(outcome.last_url.as_deref(), Some("/items/20/edit"));
+    assert_eq!(
+        outcome.history_entries,
+        vec!["/items/10".to_owned(), "/items/20/edit".to_owned()]
+    );
+    assert_eq!(
+        outcome.console_logs,
+        vec!["/items/20".to_owned(), "/items/20/edit".to_owned()]
+    );
+
+    let cross_origin = execute_document_scripts(
+        &mut parse_html_chunked(
+            "<!doctype html><html><body><script>\
+            history.pushState(null, '', 'https://evil.example/steal');\
+            </script></body></html>",
+        ),
+        JsLimits::default(),
+    );
+    assert!(matches!(cross_origin, Err(CoreEngineError::Script(_))));
+
+    let rejected_urls = [
+        "//evil.example/x",
+        " //evil.example/x",
+        r"/\\evil.example/x",
+        "javascript:alert(1)",
+    ];
+    for bad in rejected_urls {
+        let html = format!(
+            "<!doctype html><html><body><script>history.pushState(null, '', '{bad}');</script></body></html>"
+        );
+        let res = execute_document_scripts(&mut parse_html_chunked(&html), JsLimits::default());
+        assert!(
+            matches!(res, Err(CoreEngineError::Script(_))),
+            "expected history.pushState to reject {bad:?}"
+        );
+    }
+
+    let oversized = format!("/{}", "a".repeat(2_050));
+    let oversized_html = format!(
+        "<!doctype html><html><body><script>history.pushState(null, '', '{oversized}');</script></body></html>"
+    );
+    let oversized_res = execute_document_scripts(
+        &mut parse_html_chunked(&oversized_html),
+        JsLimits::default(),
+    );
+    assert!(matches!(oversized_res, Err(CoreEngineError::Script(_))));
+}
+
+#[test]
+fn set_timeout_clear_timeout_drains_in_order_and_respects_cap() {
+    let html = r#"<!doctype html><html><body><div id="out">init</div><script>
+        const out = document.getElementById('out');
+        const log = [];
+        setTimeout(function () {
+            log.push('slow');
+            out.setText(log.join(','));
+        }, 50);
+        const cancelled = setTimeout(function () {
+            log.push('cancelled');
+        }, 1);
+        setTimeout(function () {
+            log.push('fast-1');
+        }, 10);
+        setTimeout(function () {
+            log.push('fast-2');
+        }, 10);
+        clearTimeout(cancelled);
+    </script></body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok());
+    let out = find_slot_by_id(&dom, "out").unwrap_or(0);
+    assert_eq!(dom.text_content(out), "fast-1,fast-2,slow");
+
+    let limits = JsLimits {
+        max_timers: 2,
+        ..JsLimits::default()
+    };
+    let capped = execute_document_scripts(
+        &mut parse_html_chunked(
+            "<!doctype html><html><body><script>\
+            setTimeout(function () {}, 1);\
+            setTimeout(function () {}, 2);\
+            setTimeout(function () {}, 3);\
+            </script></body></html>",
+        ),
+        limits,
+    );
+    assert!(matches!(capped, Err(CoreEngineError::Script(_))));
+}

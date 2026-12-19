@@ -8,6 +8,7 @@ use boa_engine::{Context, Source};
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::js::dom_bridge::{DomBridgeState, install_dom_globals};
+use crate::js::web_apis::drain_timers;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 
@@ -32,6 +33,12 @@ pub struct JsLimits {
     pub max_event_listeners_per_element: usize,
     /// Maximum nested `dispatchEvent` / `click` re-entrancy depth.
     pub max_event_dispatch_depth: usize,
+    /// Maximum history entries recorded via `history.pushState` / `history.replaceState`.
+    pub max_history_entries: usize,
+    /// Maximum pending timers registered via `setTimeout`.
+    pub max_timers: usize,
+    /// Maximum timer callbacks drained after script execution.
+    pub max_timer_drains: usize,
 }
 
 impl Default for JsLimits {
@@ -46,6 +53,9 @@ impl Default for JsLimits {
             max_event_listeners: 1_024,
             max_event_listeners_per_element: 32,
             max_event_dispatch_depth: 16,
+            max_history_entries: 64,
+            max_timers: 64,
+            max_timer_drains: 64,
         }
     }
 }
@@ -61,6 +71,10 @@ pub struct JsRunOutcome {
     pub console_logs: Vec<String>,
     /// Target scroll position recorded via `window.scrollTo(x, y)`.
     pub scroll_to: Option<(f32, f32)>,
+    /// Most recent URL recorded via `history.pushState` or `history.replaceState`.
+    pub last_url: Option<String>,
+    /// Ordered history URLs recorded via `history.pushState` / `history.replaceState`.
+    pub history_entries: Vec<String>,
 }
 
 /// Execute all inline JavaScript `<script>` elements in document order against `dom`.
@@ -116,6 +130,7 @@ fn run_scripts_with_partial(
             context.eval(Source::from_bytes(*source))?;
             scripts_executed = scripts_executed.saturating_add(1);
         }
+        drain_timers(&mut context)?;
         Ok(())
     });
 
@@ -130,6 +145,8 @@ fn run_scripts_with_partial(
                 dom_mutated: guard.dom_mutated,
                 console_logs: std::mem::take(&mut guard.console_logs),
                 scroll_to: guard.scroll_to,
+                last_url: guard.last_url.take(),
+                history_entries: std::mem::take(&mut guard.history_entries),
             }
         }
         Err(_) => {
