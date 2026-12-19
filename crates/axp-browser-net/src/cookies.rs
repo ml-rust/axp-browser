@@ -114,6 +114,53 @@ impl Cookie {
             http_only: false,
         }
     }
+
+    /// Parse a `Set-Cookie` response header value into a [`Cookie`].
+    ///
+    /// Extracts `name=value` and optional `Path`, `Domain`, `Secure`, and `HttpOnly`
+    /// attributes. Fails closed to `None` when the name is empty or malformed, when
+    /// control bytes or forbidden name delimiters are present, or when `name + value`
+    /// exceeds [`MAX_COOKIE_BYTES`].
+    #[must_use]
+    pub fn parse_set_cookie(header_value: &str) -> Option<Self> {
+        if header_value.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+            return None;
+        }
+        let mut parts = header_value.split(';');
+        let (raw_name, raw_value) = parts.next()?.trim().split_once('=')?;
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| b == b';' || b == b'=' || b.is_ascii_whitespace())
+            || name.len().saturating_add(value.len()) > MAX_COOKIE_BYTES
+        {
+            return None;
+        }
+
+        let mut cookie = Self::new(name, value);
+        for raw_attr in parts {
+            let attr = raw_attr.trim();
+            if attr.is_empty() {
+                continue;
+            }
+            if let Some((attr_name, attr_val)) = attr.split_once('=') {
+                let key = attr_name.trim();
+                let val = attr_val.trim();
+                if key.eq_ignore_ascii_case("path") && val.starts_with('/') {
+                    cookie.path = val.to_owned();
+                } else if key.eq_ignore_ascii_case("domain") && !val.is_empty() {
+                    cookie.domain = Some(val.to_owned());
+                }
+            } else if attr.eq_ignore_ascii_case("secure") {
+                cookie.secure = true;
+            } else if attr.eq_ignore_ascii_case("httponly") {
+                cookie.http_only = true;
+            }
+        }
+        Some(cookie)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -411,4 +458,56 @@ fn validate_no_control(field: &str, value: &str) -> Result<(), NetError> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_set_cookie_extracts_attributes_and_base64_values() {
+        let basic = Cookie::parse_set_cookie("sid=abc==");
+        assert_eq!(basic, Some(Cookie::new("sid", "abc==")));
+
+        let full = Cookie::parse_set_cookie(
+            "session=tok123; Path=/app; Domain=.example.com; Secure; HttpOnly; SameSite=Lax",
+        );
+        assert_eq!(
+            full,
+            Some(Cookie {
+                name: "session".to_owned(),
+                value: "tok123".to_owned(),
+                domain: Some(".example.com".to_owned()),
+                path: "/app".to_owned(),
+                secure: true,
+                http_only: true,
+            })
+        );
+
+        let relative_path = Cookie::parse_set_cookie("k=v; Path=relative");
+        assert_eq!(relative_path, Some(Cookie::new("k", "v")));
+    }
+
+    #[test]
+    fn parse_set_cookie_fails_closed_on_malformed_or_control_inputs() {
+        for bad in [
+            "",
+            "=value",
+            "noequals",
+            "bad name=val",
+            "bad\tname=val",
+            "k=v\r\nX-Injected: 1",
+            "k=v\x00",
+            "k=v\x7f",
+        ] {
+            assert_eq!(
+                Cookie::parse_set_cookie(bad),
+                None,
+                "expected None for {bad:?}"
+            );
+        }
+
+        let oversize = format!("k={}", "a".repeat(MAX_COOKIE_BYTES));
+        assert_eq!(Cookie::parse_set_cookie(&oversize), None);
+    }
 }

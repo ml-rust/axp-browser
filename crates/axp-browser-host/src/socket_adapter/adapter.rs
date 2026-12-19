@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axp_browser_ipc::{
-    FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError, RendererToHost,
-    WireNodeRef, WireObservation, WireRequest, WireResponse,
+    FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError,
+    MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost, WireNodeRef, WireObservation, WireRequest,
+    WireResponse,
 };
 use axp_browser_net::NetworkClient;
 use tokio::sync::{Mutex, oneshot};
@@ -32,12 +33,6 @@ struct PendingGuard {
     pending: Arc<Mutex<PendingState>>,
     request_id: u64,
     armed: bool,
-}
-
-impl PendingGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
 }
 
 impl Drop for PendingGuard {
@@ -227,6 +222,50 @@ impl SocketPairAdapter {
         self.state.lock().await.validity.frame_len(frame_id)
     }
 
+    /// Push a host-fetched subresource response over the live IPC transport in bounded chunks.
+    pub async fn push_subresource(
+        &self,
+        stream_id: u64,
+        url: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<(), HostError> {
+        let headers = vec![
+            ("x-axp-url".to_owned(), url.to_owned()),
+            ("content-type".to_owned(), content_type.to_owned()),
+        ];
+        let reply = self
+            .call(HostToRenderer::SubresourceHeaders {
+                stream_id,
+                status: 200,
+                headers,
+                total_len: Some(bytes.len() as u64),
+            })
+            .await?;
+        check_subresource_ack(reply, stream_id)?;
+
+        let chunks: Vec<&[u8]> = if bytes.is_empty() {
+            vec![&[]]
+        } else {
+            bytes.chunks(MAX_SUBRESOURCE_CHUNK_BYTES).collect()
+        };
+        let last_idx = chunks.len().saturating_sub(1);
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let seq = u32::try_from(idx)
+                .map_err(|_| HostError::InvalidParams("subresource chunk index overflow".into()))?;
+            let reply = self
+                .call(HostToRenderer::SubresourceChunk {
+                    stream_id,
+                    seq,
+                    bytes: chunk.to_vec(),
+                    eof: idx == last_idx,
+                })
+                .await?;
+            check_subresource_ack(reply, stream_id)?;
+        }
+        Ok(())
+    }
+
     async fn fetch_html_for_url(&self, url: &str) -> Result<Option<String>, HostError> {
         if !should_fetch_url(url, self.fetch_https) {
             return Ok(None);
@@ -255,15 +294,13 @@ impl SocketPairAdapter {
             request_id,
             command,
         };
-        let send_result = self.writer.lock().await.send_request(&request).await;
-        if let Err(err) = send_result {
+        if let Err(err) = self.writer.lock().await.send_request(&request).await {
             self.pending.lock().await.waiters.remove(&request_id);
-            guard.disarm();
+            guard.armed = false;
             return Err(map_ipc(err));
         }
-
         let result = rx.await;
-        guard.disarm();
+        guard.armed = false;
         result.map_err(|_| HostError::TransportClosed)?
     }
 
@@ -306,9 +343,8 @@ impl SocketPairAdapter {
                 .frames
                 .get(&frame_id)
                 .ok_or(HostError::UnknownFrame(frame_id))?;
-            let origin_id = meta.origin_id;
-            let document_epoch = meta.document_epoch;
-            let tab_id = meta.tab_id;
+            let (origin_id, document_epoch, tab_id) =
+                (meta.origin_id, meta.document_epoch, meta.tab_id);
             state
                 .validity
                 .apply_and_check_patch(frame_id, origin_id, document_epoch, patch)?;
@@ -338,14 +374,16 @@ impl SocketPairAdapter {
                 ))
             })?;
         if frame_origin != &target_origin {
+            let src = format!(
+                "{}://{}:{}",
+                frame_origin.scheme, frame_origin.host, frame_origin.port
+            );
+            let dst = format!(
+                "{}://{}:{}",
+                target_origin.scheme, target_origin.host, target_origin.port
+            );
             return Err(HostError::SiteIsolationViolation(format!(
-                "cross-origin HTTP POST blocked: frame origin {}://{}:{} vs target {}://{}:{}",
-                frame_origin.scheme,
-                frame_origin.host,
-                frame_origin.port,
-                target_origin.scheme,
-                target_origin.host,
-                target_origin.port
+                "cross-origin HTTP POST blocked: frame origin {src} vs target {dst}"
             )));
         }
         Ok(())
@@ -388,8 +426,7 @@ impl EngineAdapter for SocketPairAdapter {
     }
 
     async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
-        let reply = self.call(HostToRenderer::Watermark { frame_id }).await?;
-        match reply {
+        match self.call(HostToRenderer::Watermark { frame_id }).await? {
             RendererToHost::Watermark {
                 frame_id,
                 document_epoch,
@@ -401,10 +438,7 @@ impl EngineAdapter for SocketPairAdapter {
                 mutation_seq,
                 cursor,
             }),
-            RendererToHost::Error { code, message } => {
-                Err(HostError::RendererError { code, message })
-            }
-            _ => Err(HostError::UnexpectedReply("Watermark")),
+            other => Err(unexpected_or_error(other, "Watermark")),
         }
     }
 
@@ -422,14 +456,10 @@ impl EngineAdapter for SocketPairAdapter {
             })
             .await?;
         match reply {
-            RendererToHost::Observation(observation) => {
-                self.validate_and_cache_observation(frame_id, observation)
-                    .await
+            RendererToHost::Observation(obs) => {
+                self.validate_and_cache_observation(frame_id, obs).await
             }
-            RendererToHost::Error { code, message } => {
-                Err(HostError::RendererError { code, message })
-            }
-            _ => Err(HostError::UnexpectedReply("Observation")),
+            other => Err(unexpected_or_error(other, "Observation")),
         }
     }
 
@@ -448,10 +478,7 @@ impl EngineAdapter for SocketPairAdapter {
             .await?;
         match reply {
             RendererToHost::FindResult { matches, .. } => Ok(matches),
-            RendererToHost::Error { code, message } => {
-                Err(HostError::RendererError { code, message })
-            }
-            _ => Err(HostError::UnexpectedReply("FindResult")),
+            other => Err(unexpected_or_error(other, "FindResult")),
         }
     }
 
@@ -486,10 +513,7 @@ impl EngineAdapter for SocketPairAdapter {
                 let client = require_network_client(&self.net_client)?;
                 execute_host_post(client, &url, &payload_json, mutation_seq).await
             }
-            RendererToHost::Error { code, message } => {
-                Err(HostError::RendererError { code, message })
-            }
-            _ => Err(HostError::UnexpectedReply("ActionOutcome")),
+            other => Err(unexpected_or_error(other, "ActionOutcome")),
         }
     }
 
@@ -499,10 +523,7 @@ impl EngineAdapter for SocketPairAdapter {
             .await?;
         match reply {
             RendererToHost::ControlGenAck { control_generation } => Ok(control_generation),
-            RendererToHost::Error { code, message } => {
-                Err(HostError::RendererError { code, message })
-            }
-            _ => Err(HostError::UnexpectedReply("ControlGenAck")),
+            other => Err(unexpected_or_error(other, "ControlGenAck")),
         }
     }
 
@@ -529,10 +550,7 @@ impl EngineAdapter for SocketPairAdapter {
                 height,
                 rgba,
             }),
-            RendererToHost::Error { code, message } => {
-                Err(HostError::RendererError { code, message })
-            }
-            _ => Err(HostError::UnexpectedReply("CaptureFrame")),
+            other => Err(unexpected_or_error(other, "CaptureFrame")),
         }
     }
 
@@ -550,10 +568,7 @@ impl EngineAdapter for SocketPairAdapter {
                 self.cleanup_tab(tab_id).await;
                 Ok(())
             }
-            RendererToHost::Error { code, message } => {
-                Err(HostError::RendererError { code, message })
-            }
-            _ => Err(HostError::UnexpectedReply("Closed")),
+            other => Err(unexpected_or_error(other, "Closed")),
         }
     }
 }
@@ -569,10 +584,9 @@ pub async fn serve_renderer_loop<A: EngineAdapter>(
             Err(IpcError::TransportClosed) => return Ok(()),
             Err(err) => return Err(map_ipc(err)),
         };
-        let reply = dispatch_command(&adapter, request.command).await;
         let response = WireResponse {
             request_id: request.request_id,
-            reply,
+            reply: dispatch_command(&adapter, request.command).await,
         };
         if let Err(err) = transport.send_response(&response).await {
             if matches!(err, IpcError::TransportClosed) {
@@ -615,16 +629,14 @@ async fn dispatch_command<A: EngineAdapter>(
     command: HostToRenderer,
 ) -> RendererToHost {
     let result = match command {
-        HostToRenderer::OpenUrl {
-            tab_id,
-            url,
-            html: _,
-        } => adapter.open_url(tab_id, &url).await.map(nav_to_wire),
+        HostToRenderer::OpenUrl { tab_id, url, .. } => {
+            adapter.open_url(tab_id, &url).await.map(nav_to_wire)
+        }
         HostToRenderer::Navigate {
             tab_id,
             frame_id,
             url,
-            html: _,
+            ..
         } => adapter
             .navigate(tab_id, frame_id, &url)
             .await
@@ -707,10 +719,7 @@ async fn dispatch_command<A: EngineAdapter>(
         }
     };
 
-    match result {
-        Ok(reply) => reply,
-        Err(err) => host_error_to_wire(err),
-    }
+    result.unwrap_or_else(host_error_to_wire)
 }
 
 fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
@@ -738,8 +747,14 @@ fn expect_navigated(reply: RendererToHost) -> Result<NavigatedState, HostError> 
             document_epoch,
             url,
         }),
-        RendererToHost::Error { code, message } => Err(HostError::RendererError { code, message }),
-        _ => Err(HostError::UnexpectedReply("Navigated")),
+        other => Err(unexpected_or_error(other, "Navigated")),
+    }
+}
+
+fn unexpected_or_error(reply: RendererToHost, expected: &'static str) -> HostError {
+    match reply {
+        RendererToHost::Error { code, message } => HostError::RendererError { code, message },
+        _ => HostError::UnexpectedReply(expected),
     }
 }
 
@@ -753,6 +768,21 @@ fn host_error_to_wire(err: HostError) -> RendererToHost {
     RendererToHost::Error {
         code,
         message: err.to_string(),
+    }
+}
+
+fn check_subresource_ack(reply: RendererToHost, stream_id: u64) -> Result<(), HostError> {
+    match reply {
+        RendererToHost::ActionOutcome { applied: true, .. } => Ok(()),
+        RendererToHost::ActionOutcome { detail, .. } => Err(HostError::RendererError {
+            code: 4,
+            message: detail.unwrap_or_else(|| format!("subresource stream {stream_id} rejected")),
+        }),
+        RendererToHost::SubresourceCancel { stream_id: id } => Err(HostError::RendererError {
+            code: 4,
+            message: format!("renderer cancelled subresource stream {id}"),
+        }),
+        other => Err(unexpected_or_error(other, "ActionOutcome")),
     }
 }
 

@@ -63,6 +63,29 @@ impl CoreRenderer {
         self.font_slab = Some(slab);
     }
 
+    /// Resolve active font bytes for an optional CSS font family.
+    ///
+    /// On Linux, queries the attached `SharedFontSlab` for `family` (weight `400`,
+    /// non-italic) when provided, falling back to slot `0` of the slab or raw
+    /// `font_bytes`.
+    #[must_use]
+    pub fn active_font_for_family(&self, family: Option<&str>) -> Option<&[u8]> {
+        #[cfg(target_os = "linux")]
+        if let Some(slab) = self.font_slab.as_ref() {
+            if let Some(name) = family
+                && let Some(bytes) = slab.find_font(name, 400, false)
+            {
+                return Some(bytes);
+            }
+            if let Some(bytes) = slab.font_bytes(0) {
+                return Some(bytes);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = family;
+        self.font_bytes.as_deref()
+    }
+
     /// Return a reference to the renderer's decoded image cache.
     #[must_use]
     pub fn image_cache(&self) -> &DecodedImageCache {
@@ -393,5 +416,63 @@ impl CoreRenderer {
             })
             .unwrap_or_else(|| format!("stream:{}", completed.stream_id));
         let _ = self.image_cache.insert_or_decode(key, &completed.body);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_font_for_family_falls_back_to_font_bytes() {
+        let mut renderer = CoreRenderer::new();
+        assert_eq!(renderer.active_font_for_family(None), None);
+        assert_eq!(renderer.active_font_for_family(Some("DejaVu Sans")), None);
+
+        renderer.set_font_bytes(b"RAW-FONT".to_vec());
+        assert_eq!(
+            renderer.active_font_for_family(None),
+            Some(b"RAW-FONT".as_slice())
+        );
+        assert_eq!(
+            renderer.active_font_for_family(Some("DejaVu Sans")),
+            Some(b"RAW-FONT".as_slice())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn active_font_for_family_matches_slab_family_and_falls_back_to_slot_zero() {
+        use axp_browser_ipc::{SharedFontSlab, SharedFontSlabBuilder};
+
+        let mut builder = SharedFontSlabBuilder::new();
+        builder
+            .add_font("DejaVu Sans", 400, false, b"DEJAVU-BYTES")
+            .expect("add DejaVu Sans");
+        builder
+            .add_font("Liberation Sans", 400, false, b"LIBERATION-BYTES")
+            .expect("add Liberation Sans");
+        let fd = builder.seal_to_memfd().expect("seal font slab");
+        let slab = SharedFontSlab::from_fd(fd).expect("map font slab");
+
+        let mut renderer = CoreRenderer::new();
+        renderer.set_font_slab(slab);
+
+        assert_eq!(
+            renderer.active_font_for_family(Some("Liberation Sans")),
+            Some(b"LIBERATION-BYTES".as_slice())
+        );
+        assert_eq!(
+            renderer.active_font_for_family(Some("liberation sans")),
+            Some(b"LIBERATION-BYTES".as_slice())
+        );
+        assert_eq!(
+            renderer.active_font_for_family(Some("Missing Family")),
+            Some(b"DEJAVU-BYTES".as_slice())
+        );
+        assert_eq!(
+            renderer.active_font_for_family(None),
+            Some(b"DEJAVU-BYTES".as_slice())
+        );
     }
 }

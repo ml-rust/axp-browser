@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axp_browser_proto::{
-    ALL_BROWSER_CAPABILITIES, BROWSER_ACT, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL,
-    BROWSER_FIND, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TRANSFER, BROWSER_WAIT,
-    ControlAction, axp_protocol_version,
+    ALL_BROWSER_CAPABILITIES, BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE,
+    BROWSER_CONTROL, BROWSER_FIND, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TRANSFER,
+    BROWSER_WAIT, ControlAction, axp_protocol_version,
 };
 use serde_json::{Map, Value, json};
 
@@ -155,6 +155,26 @@ impl AxpBrowserClient {
     pub async fn act(&self, params: &ActParams) -> Result<Value, ClientError> {
         let payload = serde_json::to_value(params)?;
         self.call_capability(BROWSER_ACT, payload).await
+    }
+
+    /// Execute a bounded sequence of semantic actions (`browser.batch`).
+    pub async fn batch(
+        &self,
+        batch_op_id: &str,
+        op_seq: u64,
+        control_gen: u64,
+        steps: Value,
+    ) -> Result<Value, ClientError> {
+        self.call_capability(
+            BROWSER_BATCH,
+            json!({
+                "batch_op_id": batch_op_id,
+                "op_seq": op_seq,
+                "control_gen": control_gen,
+                "steps": steps,
+            }),
+        )
+        .await
     }
 
     /// Wait until `tab_id` reaches `min_mutation_seq` or matches `query` (`browser.wait`).

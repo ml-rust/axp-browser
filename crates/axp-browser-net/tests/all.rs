@@ -1189,3 +1189,92 @@ async fn network_client_send_deduped_get_deduplicates_concurrent_fetches()
     srv.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn network_client_stores_set_cookie_and_respects_cors_denial()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let captured_profile = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let captured_srv = Arc::clone(&captured_profile);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let head = read_http_request_head(&mut stream)
+                .await
+                .unwrap_or_default();
+            let resp = if head.starts_with("GET /login ") {
+                "HTTP/1.1 200 OK\r\nset-cookie: sid=live123; Path=/; HttpOnly\r\nset-cookie: =malformed\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+            } else if head.starts_with("GET /cors-denied ") {
+                "HTTP/1.1 200 OK\r\nset-cookie: leaked=nope; Path=/\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+            } else {
+                captured_srv.lock().await.push(head);
+                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+            };
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let origin = format!("http://{addr}");
+    let jar = Arc::new(Mutex::new(CookieJar::new()));
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        ..NetworkClientConfig::default()
+    })?
+    .with_cookie_jar(Arc::clone(&jar));
+
+    let mut login_req = NetworkRequest::get(format!("{origin}/login"));
+    login_req.cookie_context = Some(("default".to_owned(), origin.clone()));
+    let login_resp = client.send(login_req).await?;
+    assert_eq!(login_resp.status, 200);
+    {
+        let guard = jar
+            .lock()
+            .map_err(|_| "cookie jar mutex poisoned".to_owned())?;
+        let stored = guard.cookies_for("default", &origin, &origin);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].name, "sid");
+        assert_eq!(stored[0].value, "live123");
+        assert!(stored[0].http_only);
+    }
+
+    let mut profile_req = NetworkRequest::get(format!("{origin}/profile"));
+    profile_req.cookie_context = Some(("default".to_owned(), origin.clone()));
+    let profile_resp = client.send(profile_req).await?;
+    assert_eq!(profile_resp.status, 200);
+
+    let mut denied_req = NetworkRequest::get(format!("{origin}/cors-denied"));
+    denied_req.cookie_context = Some(("default".to_owned(), origin.clone()));
+    denied_req.cors_request_origin = Some("https://other.example".to_owned());
+    let denied_resp = client.send(denied_req).await?;
+    assert_eq!(denied_resp.status, 200);
+    assert!(
+        !denied_resp
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+    );
+    {
+        let guard = jar
+            .lock()
+            .map_err(|_| "cookie jar mutex poisoned".to_owned())?;
+        let stored = guard.cookies_for("default", &origin, &origin);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].name, "sid");
+    }
+
+    let mut profile_req2 = NetworkRequest::get(format!("{origin}/profile"));
+    profile_req2.cookie_context = Some(("default".to_owned(), origin));
+    let profile_resp2 = client.send(profile_req2).await?;
+    assert_eq!(profile_resp2.status, 200);
+
+    let heads = captured_profile.lock().await;
+    assert_eq!(heads.len(), 2);
+    let first = heads[0].to_ascii_lowercase();
+    assert!(first.contains("cookie: sid=live123"));
+    let second = heads[1].to_ascii_lowercase();
+    assert!(second.contains("cookie: sid=live123"));
+    assert!(!second.contains("leaked=nope"));
+
+    srv.abort();
+    Ok(())
+}

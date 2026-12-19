@@ -19,7 +19,7 @@ use tokio_rustls::TlsConnector;
 use url::{Host, Url};
 
 use crate::broker::sanitize_redirect_headers;
-use crate::cookies::CookieJar;
+use crate::cookies::{Cookie, CookieJar};
 use crate::cors::{CorsRequest, CorsResponseHeaders, evaluate_cors};
 use crate::error::NetError;
 use crate::loopback::MAX_HTTP_BODY_BYTES;
@@ -227,20 +227,24 @@ impl NetworkClient {
                 )
                 .await?;
 
+            let cors_strip_set_cookie = apply_cors_set_cookie_policy(
+                cors_request_origin.as_deref(),
+                &target,
+                &method,
+                &hop_headers,
+                cookie_context.is_some(),
+                &mut resp_headers,
+            );
+            if !cors_strip_set_cookie {
+                self.store_response_cookies(&target, cookie_context.as_ref(), &resp_headers);
+            }
+
             let next_location = if is_redirect_status(status) {
                 find_header_value(&resp_headers, "location").map(ToOwned::to_owned)
             } else {
                 None
             };
             let Some(location) = next_location else {
-                apply_cors_set_cookie_policy(
-                    cors_request_origin.as_deref(),
-                    &target,
-                    &method,
-                    &hop_headers,
-                    cookie_context.is_some(),
-                    &mut resp_headers,
-                );
                 return Ok(NetworkResponse {
                     final_url: target.url.to_string(),
                     status,
@@ -358,6 +362,33 @@ impl NetworkClient {
             hop_headers.push(("cookie".to_owned(), cookie_val));
         }
         hop_headers
+    }
+
+    fn store_response_cookies(
+        &self,
+        target: &TargetUrl,
+        cookie_context: Option<&(String, String)>,
+        resp_headers: &[(String, String)],
+    ) {
+        let (Some(jar), Some((profile_id, top_site))) = (self.cookie_jar.as_ref(), cookie_context)
+        else {
+            return;
+        };
+        if !resp_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        {
+            return;
+        }
+        let mut guard = jar.lock().unwrap_or_else(PoisonError::into_inner);
+        for (name, value) in resp_headers {
+            if !name.eq_ignore_ascii_case("set-cookie") {
+                continue;
+            }
+            if let Some(cookie) = Cookie::parse_set_cookie(value) {
+                let _ = guard.set_cookie(profile_id, top_site, &target.origin, cookie);
+            }
+        }
     }
 }
 
@@ -599,9 +630,9 @@ fn apply_cors_set_cookie_policy(
     request_headers: &[(String, String)],
     has_cookie_context: bool,
     resp_headers: &mut Vec<(String, String)>,
-) {
+) -> bool {
     let Some(req_origin) = cors_request_origin else {
-        return;
+        return false;
     };
     let credentials_include = has_cookie_context
         || request_headers.iter().any(|(name, _)| {
@@ -620,6 +651,7 @@ fn apply_cors_set_cookie_policy(
     if decision.strip_set_cookie {
         resp_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"));
     }
+    decision.strip_set_cookie
 }
 
 fn parse_cors_response_headers(headers: &[(String, String)]) -> CorsResponseHeaders {

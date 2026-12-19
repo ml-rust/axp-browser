@@ -1,0 +1,403 @@
+//! Multi-process `EngineAdapter` spawning one OS renderer child per [`SiteInstanceKey`].
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use axp_browser_ipc::{WireNodeRef, WireObservation};
+use tokio::sync::Mutex;
+
+use crate::adapter::{
+    ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
+};
+use crate::error::HostError;
+use crate::process_pool::{CoopCoepGroup, ProcessSlotId, SiteInstanceKey, SiteProcessPool};
+use crate::security_policy::ChildProcessSecurityPolicy;
+use crate::spawn::ChildRendererConfig;
+use crate::supervisor::SupervisedRenderer;
+
+#[derive(Debug, Clone, Copy)]
+struct FrameRoute {
+    tab_id: u64,
+    child_frame_id: u64,
+}
+
+struct MultiProcessState {
+    pool: SiteProcessPool,
+    policy: ChildProcessSecurityPolicy,
+    processes: HashMap<ProcessSlotId, Arc<SupervisedRenderer>>,
+    frame_slots: HashMap<u64, ProcessSlotId>,
+    frame_routes: HashMap<u64, FrameRoute>,
+    next_frame_id: u64,
+    live_control_generation: u64,
+}
+
+impl MultiProcessState {
+    fn new() -> Self {
+        Self {
+            pool: SiteProcessPool::new(),
+            policy: ChildProcessSecurityPolicy::new(),
+            processes: HashMap::new(),
+            frame_slots: HashMap::new(),
+            frame_routes: HashMap::new(),
+            next_frame_id: 1,
+            live_control_generation: 0,
+        }
+    }
+
+    fn alloc_frame_id(&mut self) -> u64 {
+        let id = self.next_frame_id;
+        self.next_frame_id = self.next_frame_id.saturating_add(1);
+        id
+    }
+}
+
+/// Site-isolated multi-process [`EngineAdapter`] managing one supervised child OS
+/// process per `(profile_id, site_origin, coop_coep)` [`SiteInstanceKey`].
+pub struct MultiProcessEngine {
+    config: ChildRendererConfig,
+    state: Mutex<MultiProcessState>,
+}
+
+impl MultiProcessEngine {
+    /// Construct a new [`MultiProcessEngine`] using `config` to spawn per-site renderer children.
+    #[must_use]
+    pub fn new(config: ChildRendererConfig) -> Self {
+        Self {
+            config,
+            state: Mutex::new(MultiProcessState::new()),
+        }
+    }
+
+    /// Return the OS process ID currently hosting `frame_id`, if mapped and alive.
+    pub async fn process_pid_for_frame(&self, frame_id: u64) -> Option<u32> {
+        let renderer = {
+            let state = self.state.lock().await;
+            let slot_id = *state.frame_slots.get(&frame_id)?;
+            Arc::clone(state.processes.get(&slot_id)?)
+        };
+        renderer.pid().await
+    }
+
+    /// Return the number of currently live child renderer OS processes.
+    pub async fn active_process_count(&self) -> usize {
+        let renderers: Vec<Arc<SupervisedRenderer>> = {
+            let state = self.state.lock().await;
+            state.processes.values().cloned().collect()
+        };
+        let mut alive = 0usize;
+        for renderer in renderers {
+            if renderer.pid().await.is_some() {
+                alive = alive.saturating_add(1);
+            }
+        }
+        alive
+    }
+
+    async fn resolve_or_spawn_slot(
+        &self,
+        key: SiteInstanceKey,
+    ) -> Result<(ProcessSlotId, Arc<SupervisedRenderer>), HostError> {
+        let (slot_id, existing, control_gen) = {
+            let mut state = self.state.lock().await;
+            let slot_id = state.pool.allocate_or_reuse(key.clone())?;
+            if state.policy.site_instance(slot_id) != Some(&key) {
+                state.policy.bind_process(slot_id, key);
+            }
+            let existing = state.processes.get(&slot_id).cloned();
+            (slot_id, existing, state.live_control_generation)
+        };
+
+        let dead_prev = match existing {
+            Some(renderer) if renderer.pid().await.is_some() => {
+                return Ok((slot_id, renderer));
+            }
+            Some(renderer) => Some(renderer),
+            None => None,
+        };
+
+        let spawned = Arc::new(SupervisedRenderer::start(self.config.clone()).await?);
+        if control_gen > 0 {
+            let _ = spawned.push_control_generation(control_gen).await?;
+        }
+
+        let (winner, duplicate) = {
+            let mut state = self.state.lock().await;
+            let same_as_dead = state
+                .processes
+                .get(&slot_id)
+                .zip(dead_prev.as_ref())
+                .is_some_and(|(cur, dead)| Arc::ptr_eq(cur, dead));
+            if !state.processes.contains_key(&slot_id) || same_as_dead {
+                state.processes.insert(slot_id, Arc::clone(&spawned));
+                (spawned, None)
+            } else if let Some(current) = state.processes.get(&slot_id).cloned() {
+                (current, Some(spawned))
+            } else {
+                state.processes.insert(slot_id, Arc::clone(&spawned));
+                (spawned, None)
+            }
+        };
+
+        if let Some(extra) = duplicate {
+            let _ = extra.terminate_child().await;
+        }
+        Ok((slot_id, winner))
+    }
+
+    async fn route_for_frame(
+        &self,
+        frame_id: u64,
+    ) -> Result<(ProcessSlotId, FrameRoute, Arc<SupervisedRenderer>), HostError> {
+        let state = self.state.lock().await;
+        let slot_id = *state
+            .frame_slots
+            .get(&frame_id)
+            .ok_or(HostError::UnknownFrame(frame_id))?;
+        state.policy.check_frame_access(slot_id, frame_id)?;
+        let route = *state
+            .frame_routes
+            .get(&frame_id)
+            .ok_or(HostError::UnknownFrame(frame_id))?;
+        let renderer = state
+            .processes
+            .get(&slot_id)
+            .cloned()
+            .ok_or(HostError::TransportClosed)?;
+        Ok((slot_id, route, renderer))
+    }
+}
+
+impl EngineAdapter for MultiProcessEngine {
+    async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
+        let key = site_key_for_url(url)?;
+        let (slot_id, renderer) = self.resolve_or_spawn_slot(key).await?;
+        let child_nav = renderer.open_url(tab_id, url).await?;
+
+        let global_frame_id = {
+            let mut state = self.state.lock().await;
+            let frame_id = state.alloc_frame_id();
+            state.policy.bind_frame(slot_id, frame_id)?;
+            state.frame_slots.insert(frame_id, slot_id);
+            state.frame_routes.insert(
+                frame_id,
+                FrameRoute {
+                    tab_id,
+                    child_frame_id: child_nav.frame_id,
+                },
+            );
+            frame_id
+        };
+
+        Ok(NavigatedState {
+            tab_id: child_nav.tab_id,
+            frame_id: global_frame_id,
+            origin_id: child_nav.origin_id,
+            document_epoch: child_nav.document_epoch,
+            url: child_nav.url,
+        })
+    }
+
+    async fn navigate(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        url: &str,
+    ) -> Result<NavigatedState, HostError> {
+        let (old_slot, route, old_renderer) = self.route_for_frame(frame_id).await?;
+        let key = site_key_for_url(url)?;
+        let (target_slot, target_renderer) = self.resolve_or_spawn_slot(key).await?;
+
+        let child_nav = if target_slot == old_slot {
+            old_renderer
+                .navigate(tab_id, route.child_frame_id, url)
+                .await?
+        } else {
+            let nav = target_renderer.open_url(tab_id, url).await?;
+            let mut state = self.state.lock().await;
+            state.policy.rebind_frame(old_slot, target_slot, frame_id)?;
+            state.frame_slots.insert(frame_id, target_slot);
+            state.frame_routes.insert(
+                frame_id,
+                FrameRoute {
+                    tab_id,
+                    child_frame_id: nav.frame_id,
+                },
+            );
+            nav
+        };
+
+        Ok(NavigatedState {
+            tab_id: child_nav.tab_id,
+            frame_id,
+            origin_id: child_nav.origin_id,
+            document_epoch: child_nav.document_epoch,
+            url: child_nav.url,
+        })
+    }
+
+    async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        let mut wm = renderer.watermark(route.child_frame_id).await?;
+        wm.frame_id = frame_id;
+        Ok(wm)
+    }
+
+    async fn observe(
+        &self,
+        frame_id: u64,
+        since_cursor: Option<u64>,
+        max_nodes: u32,
+    ) -> Result<WireObservation, HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        let observation = renderer
+            .observe(route.child_frame_id, since_cursor, max_nodes)
+            .await?;
+        Ok(rewrite_observation_frame_id(observation, frame_id))
+    }
+
+    async fn find(
+        &self,
+        frame_id: u64,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<WireNodeRef>, HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        let mut matches = renderer.find(route.child_frame_id, query, limit).await?;
+        for node_ref in &mut matches {
+            node_ref.frame_id = frame_id;
+        }
+        Ok(matches)
+    }
+
+    async fn act(&self, request: ActRequest) -> Result<ActionResult, HostError> {
+        let (_, route, renderer) = self.route_for_frame(request.frame_id).await?;
+        renderer
+            .act(ActRequest {
+                frame_id: route.child_frame_id,
+                ..request
+            })
+            .await
+    }
+
+    async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
+        let renderers: Vec<Arc<SupervisedRenderer>> = {
+            let mut state = self.state.lock().await;
+            if control_generation > state.live_control_generation {
+                state.live_control_generation = control_generation;
+            }
+            state.processes.values().cloned().collect()
+        };
+        let mut acked = control_generation;
+        for renderer in renderers {
+            let child_ack = renderer.push_control_generation(control_generation).await?;
+            acked = acked.max(child_ack);
+        }
+        Ok(acked)
+    }
+
+    async fn capture(
+        &self,
+        frame_id: u64,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<CaptureResult, HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        renderer
+            .capture(route.child_frame_id, max_width, max_height)
+            .await
+    }
+
+    async fn close(&self, tab_id: u64) -> Result<(), HostError> {
+        let (targets, idle_renderers) = {
+            let mut state = self.state.lock().await;
+            let frame_ids: Vec<u64> = state
+                .frame_routes
+                .iter()
+                .filter_map(|(&fid, route)| (route.tab_id == tab_id).then_some(fid))
+                .collect();
+
+            let mut touched_slots = HashSet::new();
+            for fid in frame_ids {
+                state.frame_routes.remove(&fid);
+                if let Some(slot_id) = state.frame_slots.remove(&fid) {
+                    touched_slots.insert(slot_id);
+                }
+                state.policy.unbind_frame(fid);
+            }
+
+            let mut targets = Vec::new();
+            let mut idle_renderers = Vec::new();
+            for slot_id in touched_slots {
+                let still_used = state.frame_slots.values().any(|&s| s == slot_id);
+                if let Some(renderer) = state.processes.get(&slot_id).cloned() {
+                    targets.push(renderer);
+                }
+                if !still_used && let Some(idle) = state.processes.remove(&slot_id) {
+                    idle_renderers.push(idle);
+                }
+            }
+            (targets, idle_renderers)
+        };
+
+        let mut first_err: Option<HostError> = None;
+        for renderer in targets {
+            if let Err(err) = renderer.close(tab_id).await
+                && !matches!(err, HostError::TransportClosed)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        for idle in idle_renderers {
+            let _ = idle.terminate_child().await;
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+fn site_key_for_url(url: &str) -> Result<SiteInstanceKey, HostError> {
+    SiteInstanceKey::new("default", origin_from_url(url), CoopCoepGroup::Default)
+}
+
+fn origin_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if !scheme.is_empty() && !authority.is_empty() {
+            return format!("{scheme}://{authority}");
+        }
+    }
+    if trimmed.is_empty() {
+        "about:blank".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn rewrite_observation_frame_id(
+    observation: WireObservation,
+    global_frame_id: u64,
+) -> WireObservation {
+    match observation {
+        WireObservation::Unchanged {
+            cursor,
+            mutation_seq,
+            ..
+        } => WireObservation::Unchanged {
+            frame_id: global_frame_id,
+            cursor,
+            mutation_seq,
+        },
+        WireObservation::ResetRequired { document_epoch, .. } => WireObservation::ResetRequired {
+            frame_id: global_frame_id,
+            document_epoch,
+        },
+        WireObservation::Patch(mut patch) => {
+            patch.frame_id = global_frame_id;
+            WireObservation::Patch(patch)
+        }
+    }
+}

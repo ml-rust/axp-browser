@@ -2268,3 +2268,214 @@ async fn assert_batch_e2e(
     );
     Ok(())
 }
+
+struct RecordedSubresourceHeaders {
+    stream_id: u64,
+    status: u16,
+    headers: Vec<(String, String)>,
+    total_len: Option<u64>,
+}
+
+#[tokio::test]
+async fn socketpair_push_subresource_streams_headers_and_chunks() -> TestResult {
+    use axp_browser_ipc::{
+        HostToRenderer, MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost, WireResponse,
+    };
+
+    let (host_tx, mut renderer_tx) = FramedTransport::pair()?;
+    let payload = vec![b'a'; MAX_SUBRESOURCE_CHUNK_BYTES + 128];
+    let expected_len = payload.len();
+
+    let server = tokio::spawn(async move {
+        renderer_tx.handshake_renderer("axpb-subres").await?;
+        let mut received_headers: Option<RecordedSubresourceHeaders> = None;
+        let mut received_chunks: Vec<(u32, usize, bool)> = Vec::new();
+        let mut cancelled_stream = false;
+
+        while let Ok(req) = renderer_tx.recv_request().await {
+            let reply = match req.command {
+                HostToRenderer::SubresourceHeaders { stream_id: 99, .. } => {
+                    cancelled_stream = true;
+                    RendererToHost::SubresourceCancel { stream_id: 99 }
+                }
+                HostToRenderer::SubresourceHeaders {
+                    stream_id,
+                    status,
+                    headers,
+                    total_len,
+                } => {
+                    received_headers = Some(RecordedSubresourceHeaders {
+                        stream_id,
+                        status,
+                        headers,
+                        total_len,
+                    });
+                    RendererToHost::ActionOutcome {
+                        applied: true,
+                        mutation_seq: 0,
+                        detail: None,
+                    }
+                }
+                HostToRenderer::SubresourceChunk {
+                    seq, bytes, eof, ..
+                } => {
+                    received_chunks.push((seq, bytes.len(), eof));
+                    RendererToHost::ActionOutcome {
+                        applied: true,
+                        mutation_seq: 0,
+                        detail: None,
+                    }
+                }
+                _ => RendererToHost::Error {
+                    code: 4,
+                    message: "unexpected command".to_owned(),
+                },
+            };
+            renderer_tx
+                .send_response(&WireResponse {
+                    request_id: req.request_id,
+                    reply,
+                })
+                .await?;
+        }
+        Ok::<_, axp_browser_ipc::IpcError>((received_headers, received_chunks, cancelled_stream))
+    });
+
+    let host = SocketPairAdapter::connect_loopback(host_tx, "axpb-subres").await?;
+    host.push_subresource(7, "https://cdn.example/app.css", "text/css", &payload)
+        .await?;
+
+    let cancel_err = host
+        .push_subresource(
+            99,
+            "https://cdn.example/blocked.js",
+            "text/javascript",
+            b"x",
+        )
+        .await
+        .expect_err("cancelled stream must return error");
+    assert!(matches!(
+        cancel_err,
+        HostError::RendererError { code: 4, .. }
+    ));
+
+    drop(host);
+    let (headers, chunks, cancelled) = server.await??;
+    assert!(cancelled);
+    let hdr = headers.ok_or("missing subresource headers")?;
+    assert_eq!(
+        (hdr.stream_id, hdr.status, hdr.total_len),
+        (7, 200, Some(expected_len as u64))
+    );
+    assert!(hdr.headers.contains(&(
+        "x-axp-url".to_owned(),
+        "https://cdn.example/app.css".to_owned()
+    )));
+    assert!(
+        hdr.headers
+            .contains(&("content-type".to_owned(), "text/css".to_owned()))
+    );
+    assert_eq!(
+        chunks,
+        vec![(0, MAX_SUBRESOURCE_CHUNK_BYTES, false), (1, 128, true)]
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handle_act_rejects_tab_without_site_isolation_binding() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{
+        BROWSER_CAPABILITIES, build_browser_runtime, serve_browser_unix_with_shutdown,
+    };
+    use axp_proto::EnforcementTier;
+    use axp_transport::{AppState, ServerPolicy};
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("axp-act-iso-test-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("axp.sock");
+
+    let adapter = Arc::new(InProcessTestAdapter::new());
+    let (runtime, state) = build_browser_runtime(Arc::clone(&adapter))?;
+    let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
+        .iter()
+        .map(|cap| axp_proto::Capability(format!("tool:{cap}")))
+        .collect();
+    let policy = ServerPolicy::default()
+        .with_min_protocol_version(axp_proto::PROTOCOL_VERSION)
+        .with_allow_dev_none(true)
+        .with_allow_in_process_providers(true)
+        .with_default_workspace_empty()
+        .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_default_capabilities_wire(&default_caps)?;
+    let app_state = AppState::with_runtime(runtime).try_with_policy(policy)?;
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_path = socket_path.clone();
+    let task = tokio::spawn(async move {
+        serve_browser_unix_with_shutdown(&server_path, app_state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    for _ in 0..50 {
+        if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let (sid, token) = open_v1_session(&socket_path).await?;
+    let opened = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://isolated.example/page" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+    let origin_id = opened["result"]["origin_id"]
+        .as_u64()
+        .ok_or("missing origin_id")?;
+    let doc_epoch = opened["result"]["document_epoch"]
+        .as_u64()
+        .ok_or("missing document_epoch")?;
+    let opaque_ref = state.seal_ref(tab_id, frame_id, origin_id, doc_epoch, 0, 1)?;
+
+    // Detach site isolation binding while the tab record still exists.
+    state.detach_tab_site_isolation(tab_id, frame_id);
+
+    let act_res = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({ "opaque_ref": opaque_ref, "action": "activate" }),
+    )
+    .await?;
+    assert_eq!(
+        act_res["status"], "failed",
+        "act without site isolation binding must fail: {act_res}"
+    );
+
+    let _ = shutdown_tx.send(());
+    task.await??;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

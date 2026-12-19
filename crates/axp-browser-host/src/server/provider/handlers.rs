@@ -241,6 +241,9 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
             "opaque_ref identity does not match live tab state",
         ));
     }
+    state
+        .check_tab_frame_isolation(tab.tab_id, payload.frame_id)
+        .map_err(map_host_err)?;
     tab.arbiter
         .check_agent_dispatch(expected_control_gen)
         .map_err(map_host_err)?;

@@ -1,8 +1,10 @@
 //! Host network bridge routing HTTP/HTTPS navigation and POST requests through `NetworkClient`.
 
+use std::sync::{Arc, Mutex};
+
 use axp_browser_ipc::MAX_FRAME_BYTES;
 use axp_browser_net::{
-    IpFilterPolicy, NetworkClient, NetworkClientConfig, NetworkRequest, SingleFlightKey,
+    CookieJar, IpFilterPolicy, NetworkClient, NetworkClientConfig, NetworkRequest, SingleFlightKey,
 };
 use http::Method;
 
@@ -24,7 +26,10 @@ pub(crate) fn build_default_network_client() -> Result<NetworkClient, String> {
         max_body_bytes: MAX_IPC_HTML_BYTES,
         ..NetworkClientConfig::default()
     };
-    NetworkClient::new(config).map_err(|err| err.to_string())
+    let jar = Arc::new(Mutex::new(CookieJar::new()));
+    NetworkClient::new(config)
+        .map(|client| client.with_cookie_jar(jar))
+        .map_err(|err| err.to_string())
 }
 
 pub(crate) fn build_loopback_network_client() -> Result<NetworkClient, String> {
@@ -33,7 +38,10 @@ pub(crate) fn build_loopback_network_client() -> Result<NetworkClient, String> {
         max_body_bytes: MAX_IPC_HTML_BYTES,
         ..NetworkClientConfig::default()
     };
-    NetworkClient::new(config).map_err(|err| err.to_string())
+    let jar = Arc::new(Mutex::new(CookieJar::new()));
+    NetworkClient::new(config)
+        .map(|client| client.with_cookie_jar(jar))
+        .map_err(|err| err.to_string())
 }
 
 pub(crate) fn require_network_client(
@@ -66,11 +74,11 @@ pub(crate) async fn fetch_document_html(
     }
     let mut request = NetworkRequest::get(url);
     request.max_body_bytes = Some(MAX_IPC_HTML_BYTES);
-    let origin_scope = parse_origin(url).map_or_else(
-        || "default".to_owned(),
-        |o| format!("{}://{}:{}", o.scheme, o.host, o.port),
-    );
-    let key = SingleFlightKey::new("default", origin_scope, url);
+    let origin_str = parse_origin(url)
+        .as_ref()
+        .map_or_else(|| "default".to_owned(), format_origin);
+    request.cookie_context = Some(("default".to_owned(), origin_str.clone()));
+    let key = SingleFlightKey::new("default", origin_str, url);
     let resp =
         client
             .send_deduped_get(key, request)
@@ -109,14 +117,18 @@ pub(crate) async fn execute_host_post(
         code: 4,
         message: format!("failed to serialize JSON payload: {err}"),
     })?;
+    let parsed_origin = parse_origin(url).as_ref().map(format_origin);
+    let origin_str = parsed_origin
+        .clone()
+        .unwrap_or_else(|| "default".to_owned());
     let request = NetworkRequest {
         method: Method::POST,
         url: url.to_owned(),
         headers: vec![("content-type".to_owned(), "application/json".to_owned())],
         body: Some(body),
         max_body_bytes: Some(MAX_POST_RESPONSE_BYTES),
-        cookie_context: None,
-        cors_request_origin: None,
+        cookie_context: Some(("default".to_owned(), origin_str)),
+        cors_request_origin: parsed_origin,
     };
     let resp = client
         .send(request)
@@ -171,4 +183,19 @@ pub(crate) fn parse_origin(raw_url: &str) -> Option<OriginTuple> {
     }
     let host = host_raw.to_ascii_lowercase();
     Some(OriginTuple { scheme, host, port })
+}
+
+fn format_origin(origin: &OriginTuple) -> String {
+    let host = if origin.host.contains(':') {
+        format!("[{}]", origin.host)
+    } else {
+        origin.host.clone()
+    };
+    let is_default_port = (origin.scheme == "http" && origin.port == 80)
+        || (origin.scheme == "https" && origin.port == 443);
+    if is_default_port {
+        format!("{}://{host}", origin.scheme)
+    } else {
+        format!("{}://{host}:{}", origin.scheme, origin.port)
+    }
 }

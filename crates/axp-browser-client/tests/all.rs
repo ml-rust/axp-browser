@@ -209,6 +209,17 @@ fn mock_capability_outcome(cap: &str, params: &Value) -> (&'static str, Value) {
                 ("exited", json!({ "applied": true }))
             }
         }
+        "browser.batch" => (
+            "exited",
+            json!({
+                "batch_op_id": params["batch_op_id"],
+                "op_seq": params["op_seq"],
+                "control_generation": params["control_gen"],
+                "steps": params["steps"],
+                "stopped_early": false,
+                "stop_reason": Value::Null,
+            }),
+        ),
         "browser.wait" => {
             if params["query"].as_str() == Some("never-ready") {
                 ("running", Value::Null)
@@ -274,6 +285,23 @@ async fn client_sdk_executes_full_typed_axp_v1_lifecycle() -> TestResult {
 
     let acted = client.act(&ActParams::activate("ref-submit-1")).await?;
     assert_eq!(acted["applied"], true);
+
+    let batched = client
+        .batch(
+            "batch-op-1",
+            10,
+            0,
+            json!([
+                { "tab": opened.tab_id, "ref": "ref-submit-1", "action": "focus" },
+                { "tab": opened.tab_id, "ref": "ref-submit-1", "action": "activate" }
+            ]),
+        )
+        .await?;
+    assert_eq!(batched["batch_op_id"], "batch-op-1");
+    assert_eq!(batched["op_seq"], 10);
+    assert_eq!(batched["control_generation"], 0);
+    assert_eq!(batched["stopped_early"], false);
+    assert_eq!(batched["steps"].as_array().map(Vec::len), Some(2));
 
     let waited = client
         .wait(opened.tab_id, Some(3), Some("Submit"), Some(500))

@@ -8,6 +8,8 @@ mod cache;
 mod control;
 mod error;
 mod frame_tree;
+#[cfg(unix)]
+mod multi_process_adapter;
 mod oopif;
 mod process_pool;
 mod receipts;
@@ -36,6 +38,8 @@ pub use cache::{
 pub use control::{ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, host_protocol_version};
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
+#[cfg(unix)]
+pub use multi_process_adapter::MultiProcessEngine;
 pub use oopif::{OpenerEdge, OpenerOp, OpenerRegistry};
 pub use process_pool::{
     BfCacheEntry, CoopCoepGroup, MAX_PROCESS_SLOTS, ProcessSlotId, ProcessSwapOutcome,

@@ -968,6 +968,126 @@ async fn supervised_renderer_recovers_from_crash_and_reconciles_receipt_ledger()
     Ok(())
 }
 
+#[cfg(unix)]
+fn has_non_white_pixels(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[3] > 0 && (px[0] < 250 || px[1] < 250 || px[2] < 250))
+}
+
+#[cfg(unix)]
+const ORIGIN_A_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<style>
+  h1 { display: block; color: #000000; font-size: 32px; height: 48px; }
+</style>
+</head>
+<body>
+  <h1>Origin Alpha Glyph Check</h1>
+</body>
+</html>
+"#;
+
+#[cfg(unix)]
+const ORIGIN_B_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<style>
+  header { display: block; background-color: #102030; color: #ffffff; height: 48px; }
+  p { display: block; color: #111111; height: 32px; }
+</style>
+</head>
+<body>
+  <header>Origin Beta Banner</header>
+  <p>Cross-origin process B</p>
+</body>
+</html>
+"#;
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_cross_origin_isolates_pids_and_renders_shared_font_slab() -> TestResult {
+    use axp_browser_host::{ChildRendererConfig, EngineAdapter, MultiProcessEngine};
+
+    let (url_a, shutdown_a, server_a) = spawn_html_server(ORIGIN_A_HTML, "/origin-a").await?;
+    let (url_b, shutdown_b, server_b) = spawn_html_server(ORIGIN_B_HTML, "/origin-b").await?;
+
+    let config = ChildRendererConfig {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: false,
+        open_timeout: Duration::from_secs(5),
+        allow_loopback: true,
+    };
+    let engine = MultiProcessEngine::new(config);
+
+    let nav_a = engine.open_url(1, &url_a).await?;
+    let nav_b = engine.open_url(2, &url_b).await?;
+
+    let pid_a = engine
+        .process_pid_for_frame(nav_a.frame_id)
+        .await
+        .ok_or("missing child pid for origin A frame")?;
+    let pid_b = engine
+        .process_pid_for_frame(nav_b.frame_id)
+        .await
+        .ok_or("missing child pid for origin B frame")?;
+    assert_ne!(
+        pid_a,
+        std::process::id(),
+        "origin A must run out-of-process"
+    );
+    assert_ne!(
+        pid_b,
+        std::process::id(),
+        "origin B must run out-of-process"
+    );
+    assert_ne!(
+        pid_a, pid_b,
+        "cross-origin frames must be isolated into distinct OS processes"
+    );
+    assert_eq!(engine.active_process_count().await, 2);
+
+    let cap_b = engine.capture(nav_b.frame_id, 320, 160).await?;
+    assert_eq!(cap_b.width, 320);
+    assert_eq!(cap_b.height, 160);
+    assert_eq!(cap_b.rgba.len(), 320 * 160 * 4);
+    assert!(
+        has_non_white_pixels(&cap_b.rgba),
+        "expected non-white styled/glyph pixels from origin B child process"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let system_font_present = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ]
+        .iter()
+        .any(|path| Path::new(path).exists());
+        if system_font_present {
+            let cap_a = engine.capture(nav_a.frame_id, 320, 160).await?;
+            assert_eq!(cap_a.width, 320);
+            assert_eq!(cap_a.height, 160);
+            assert!(
+                has_non_white_pixels(&cap_a.rgba),
+                "expected non-white rasterized glyph pixels from child pre-sandbox SharedFontSlab"
+            );
+        }
+    }
+
+    let _ = engine.close(1).await;
+    let _ = engine.close(2).await;
+    drop(engine);
+    let _ = shutdown_a.send(());
+    let _ = shutdown_b.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_a).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_b).await;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 const TAKEOVER_PORTAL_HTML: &str = r#"<!doctype html>
 <html>
