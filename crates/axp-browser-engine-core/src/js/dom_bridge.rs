@@ -1,0 +1,392 @@
+//! Bounded global DOM bridge (`console`, `document`, `window`) for `boa_engine`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
+use boa_engine::property::Attribute;
+use boa_engine::{
+    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
+    NativeFunction, Trace, js_string,
+};
+use boa_gc::GcRefCell;
+
+use crate::dom::{NodeKind, NodeSlot, SlabDom};
+use crate::js::element::{ElementHandle, make_element_object, set_text_content};
+use crate::js::runtime::JsLimits;
+
+const MAX_TRAVERSAL_NODES: usize = 65_536;
+const MAX_SCROLL_COORD: f32 = 1_000_000.0;
+
+/// Mutable DOM and side-effect state shared across JS host callbacks.
+#[derive(Debug)]
+pub(crate) struct DomBridgeState {
+    pub(crate) dom: SlabDom,
+    pub(crate) limits: JsLimits,
+    pub(crate) dom_mutated: bool,
+    pub(crate) console_logs: Vec<String>,
+    pub(crate) scroll_to: Option<(f32, f32)>,
+    pub(crate) created_elements: usize,
+    pub(crate) event_dispatch_depth: usize,
+}
+
+impl DomBridgeState {
+    pub(crate) fn new(dom: SlabDom, limits: JsLimits) -> Self {
+        Self {
+            dom,
+            limits,
+            dom_mutated: false,
+            console_logs: Vec::new(),
+            scroll_to: None,
+            created_elements: 0,
+            event_dispatch_depth: 0,
+        }
+    }
+}
+
+/// GC-compatible wrapper storing a shared handle to [`DomBridgeState`] inside [`Context`].
+#[derive(Clone, Trace, Finalize, JsData)]
+pub(crate) struct BridgeData {
+    #[unsafe_ignore_trace]
+    inner: Rc<RefCell<DomBridgeState>>,
+}
+
+impl BridgeData {
+    pub(crate) fn new(inner: Rc<RefCell<DomBridgeState>>) -> Self {
+        Self { inner }
+    }
+}
+
+/// One registered JS event listener tied to a generational DOM slot.
+#[derive(Clone, Trace, Finalize)]
+pub(crate) struct ListenerEntry {
+    pub(crate) handle: ElementHandle,
+    pub(crate) event_type: String,
+    pub(crate) callback: JsObject,
+}
+
+/// GC-traced event listener registry stored inside [`Context`].
+#[derive(Default, Trace, Finalize, JsData)]
+pub(crate) struct ListenerStore {
+    pub(crate) entries: GcRefCell<Vec<ListenerEntry>>,
+}
+
+/// Register `console`, `document`, and `window` globals on `context`.
+pub(crate) fn install_dom_globals(
+    context: &mut Context,
+    state: Rc<RefCell<DomBridgeState>>,
+) -> JsResult<()> {
+    context.insert_data(BridgeData::new(state));
+    context.insert_data(ListenerStore::default());
+
+    let console_obj = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(console_log),
+            js_string!("log"),
+            0,
+        )
+        .build();
+    context.register_global_property(js_string!("console"), console_obj, Attribute::all())?;
+
+    let body_getter = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(document_get_body),
+    )
+    .name(js_string!("get body"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let title_getter = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(document_get_title),
+    )
+    .name(js_string!("get title"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let title_setter = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(document_set_title),
+    )
+    .name(js_string!("set title"))
+    .length(1)
+    .constructor(false)
+    .build();
+
+    let accessor_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
+    let document_obj = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(document_get_element_by_id),
+            js_string!("getElementById"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_query_selector),
+            js_string!("querySelector"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_create_element),
+            js_string!("createElement"),
+            1,
+        )
+        .accessor(js_string!("body"), Some(body_getter), None, accessor_attrs)
+        .accessor(
+            js_string!("title"),
+            Some(title_getter),
+            Some(title_setter),
+            accessor_attrs,
+        )
+        .build();
+
+    let window_obj = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(window_scroll_to),
+            js_string!("scrollTo"),
+            2,
+        )
+        .property(
+            js_string!("document"),
+            document_obj.clone(),
+            Attribute::all(),
+        )
+        .build();
+
+    context.register_global_property(js_string!("document"), document_obj, Attribute::all())?;
+    context.register_global_property(js_string!("window"), window_obj, Attribute::all())?;
+    Ok(())
+}
+
+/// Borrow [`DomBridgeState`] mutably for a short synchronous operation.
+pub(crate) fn with_bridge<R>(
+    context: &Context,
+    f: impl FnOnce(&mut DomBridgeState) -> R,
+) -> JsResult<R> {
+    let data = context
+        .get_data::<BridgeData>()
+        .ok_or_else(|| JsNativeError::error().with_message("DOM bridge not initialized"))?;
+    let mut guard = data
+        .inner
+        .try_borrow_mut()
+        .map_err(|_| JsNativeError::error().with_message("DOM bridge re-entrancy error"))?;
+    Ok(f(&mut guard))
+}
+
+/// Enforce the configured maximum string byte length.
+pub(crate) fn check_string_limit(value: &str, max_bytes: usize, label: &str) -> JsResult<()> {
+    if value.len() > max_bytes {
+        return Err(JsNativeError::range()
+            .with_message(format!(
+                "{label} exceeded maximum length of {max_bytes} bytes"
+            ))
+            .into());
+    }
+    Ok(())
+}
+
+fn console_log(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let max_string_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    let mut parts = Vec::with_capacity(args.len());
+    let mut total_bytes = 0usize;
+    for arg in args {
+        let part = arg.to_string(context)?.to_std_string_escaped();
+        total_bytes = total_bytes.saturating_add(part.len()).saturating_add(1);
+        if total_bytes > max_string_bytes {
+            return Err(JsNativeError::range()
+                .with_message(format!(
+                    "console.log message exceeded maximum length of {max_string_bytes} bytes"
+                ))
+                .into());
+        }
+        parts.push(part);
+    }
+    let line = parts.join(" ");
+    with_bridge(context, |state| {
+        if state.console_logs.len() < state.limits.max_console_logs {
+            state.console_logs.push(line);
+        }
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn window_scroll_to(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let raw_x = args.get_or_undefined(0).to_number(context)?;
+    let raw_y = args.get_or_undefined(1).to_number(context)?;
+    let x = if raw_x.is_finite() {
+        (raw_x as f32).clamp(0.0, MAX_SCROLL_COORD)
+    } else {
+        0.0
+    };
+    let y = if raw_y.is_finite() {
+        (raw_y as f32).clamp(0.0, MAX_SCROLL_COORD)
+    } else {
+        0.0
+    };
+    with_bridge(context, |state| {
+        state.scroll_to = Some((x, y));
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn document_get_element_by_id(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let id = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    let found = with_bridge(context, |state| {
+        find_first_matching(&state.dom, |slot| slot.attr("id") == Some(id.as_str()))
+    })?;
+    Ok(found.map_or_else(JsValue::null, |handle| {
+        make_element_object(handle, context).into()
+    }))
+}
+
+fn document_query_selector(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let selector = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    let found = with_bridge(context, |state| {
+        find_first_matching(&state.dom, |slot| matches_selector(slot, &selector))
+    })?;
+    Ok(found.map_or_else(JsValue::null, |handle| {
+        make_element_object(handle, context).into()
+    }))
+}
+
+fn document_create_element(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let tag = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped()
+        .to_ascii_lowercase();
+    let max_string_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&tag, max_string_bytes, "tag name")?;
+    let handle = with_bridge(context, |state| {
+        if state.created_elements >= state.limits.max_created_elements {
+            return None;
+        }
+        state.created_elements = state.created_elements.saturating_add(1);
+        state.dom_mutated = true;
+        let slot = state.dom.alloc_slot(NodeKind::Element { tag }, Vec::new());
+        let generation = state.dom.get(slot).map_or(0, |node| node.generation);
+        Some(ElementHandle { slot, generation })
+    })?
+    .ok_or_else(|| JsNativeError::range().with_message("createElement limit exceeded"))?;
+    Ok(make_element_object(handle, context).into())
+}
+
+fn document_get_body(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let found = with_bridge(context, |state| {
+        find_first_matching(&state.dom, |slot| {
+            slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("body"))
+        })
+    })?;
+    Ok(found.map_or_else(JsValue::null, |handle| {
+        make_element_object(handle, context).into()
+    }))
+}
+
+fn document_get_title(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let title = with_bridge(context, |state| {
+        find_first_matching(&state.dom, |slot| {
+            slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("title"))
+        })
+        .map_or_else(String::new, |h| state.dom.text_content(h.slot))
+    })?;
+    Ok(JsString::from(title).into())
+}
+
+fn document_set_title(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let title = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    let max_string_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&title, max_string_bytes, "document.title")?;
+    with_bridge(context, |state| {
+        if let Some(handle) = find_first_matching(&state.dom, |s| {
+            s.tag().is_some_and(|t| t.eq_ignore_ascii_case("title"))
+        }) && set_text_content(&mut state.dom, handle, title)
+        {
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn find_first_matching(
+    dom: &SlabDom,
+    predicate: impl Fn(&NodeSlot) -> bool,
+) -> Option<ElementHandle> {
+    let mut stack = vec![dom.document_slot()];
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= MAX_TRAVERSAL_NODES {
+            break;
+        }
+        let Some(slot) = dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if matches!(slot.kind, NodeKind::Element { .. }) && predicate(slot) {
+            return Some(ElementHandle {
+                slot: slot.slot_index,
+                generation: slot.generation,
+            });
+        }
+        for &child in slot.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    None
+}
+
+fn matches_selector(slot: &NodeSlot, raw_selector: &str) -> bool {
+    let selector = raw_selector.trim();
+    if selector.is_empty() {
+        return false;
+    }
+    if let Some(id) = selector.strip_prefix('#') {
+        return slot.attr("id") == Some(id);
+    }
+    if let Some(cls) = selector.strip_prefix('.') {
+        return slot
+            .attr("class")
+            .is_some_and(|classes| classes.split_ascii_whitespace().any(|tok| tok == cls));
+    }
+    if let Some(inner) = selector.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return if let Some((key, raw_val)) = inner.split_once('=') {
+            let val = raw_val.trim().trim_matches(|c| c == '"' || c == '\'');
+            slot.attr(key.trim()) == Some(val)
+        } else {
+            slot.attr(inner.trim()).is_some()
+        };
+    }
+    slot.tag()
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(selector))
+}

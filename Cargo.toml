@@ -20,6 +20,8 @@ axp-proto = { version = "1.0.0-beta.1", default-features = false }
 axp-transport = { version = "0.11.0-beta.1", default-features = false }
 
 # External dependencies
+boa_engine = { version = "0.21", default-features = false }
+boa_gc = "0.21"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 cssparser = "0.38"

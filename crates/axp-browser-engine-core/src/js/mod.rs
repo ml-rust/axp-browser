@@ -1,0 +1,8 @@
+//! Embedded pure-Rust JavaScript runtime (`boa_engine`) with bounded DOM bridge.
+
+mod dom_bridge;
+mod element;
+mod runtime;
+
+pub use runtime::{JsLimits, JsRunOutcome, execute_document_scripts};
+pub(crate) use runtime::{eval_script_on_dom_with_partial, execute_document_scripts_with_partial};

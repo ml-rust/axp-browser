@@ -13,6 +13,8 @@ categories.workspace = true
 
 [dependencies]
 axp-browser-ipc = { workspace = true }
+boa_engine = { workspace = true }
+boa_gc = { workspace = true }
 bytes = { workspace = true }
 cssparser = { workspace = true }
 html5ever = { workspace = true }

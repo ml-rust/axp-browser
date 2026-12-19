@@ -13,6 +13,9 @@ use crate::css::{StyleMap, compute_styles};
 use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
 use crate::http::LoopbackHttpClient;
+use crate::js::{
+    JsLimits, JsRunOutcome, eval_script_on_dom_with_partial, execute_document_scripts_with_partial,
+};
 use crate::layout::{HitTestOutcome, LayoutTree, Viewport, compute_layout};
 use crate::project::{find_wire_refs_with_layout, project_snapshot_with_layout};
 
@@ -44,6 +47,7 @@ struct FrameState {
     ime_events: Vec<ImeTraceEvent>,
     ime_seq: u64,
     ime_cancelled: bool,
+    last_script_error: Option<String>,
 }
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
@@ -108,6 +112,43 @@ impl CoreRenderer {
     #[must_use]
     pub fn ime_events(&self, frame_id: u64) -> Option<&[ImeTraceEvent]> {
         self.frames.get(&frame_id).map(|f| f.ime_events.as_slice())
+    }
+
+    /// Return the most recent inline script error recorded during navigation for `frame_id`.
+    #[must_use]
+    pub fn last_script_error(&self, frame_id: u64) -> Option<&str> {
+        self.frames
+            .get(&frame_id)
+            .and_then(|f| f.last_script_error.as_deref())
+    }
+
+    /// Evaluate a JavaScript snippet against `frame_id` and refresh styles and layout on mutation.
+    pub fn eval_script(
+        &mut self,
+        frame_id: u64,
+        source: &str,
+    ) -> Result<JsRunOutcome, CoreEngineError> {
+        let frame = self
+            .frames
+            .get_mut(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let (outcome, err) =
+            eval_script_on_dom_with_partial(&mut frame.dom, source, JsLimits::default());
+        if let Some((x, y)) = outcome.scroll_to {
+            frame.viewport.scroll_x = x.max(0.0);
+            frame.viewport.scroll_y = y.max(0.0);
+        }
+        if outcome.dom_mutated || outcome.scroll_to.is_some() {
+            frame.styles = compute_styles(&frame.dom);
+            frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+            frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+            frame.cursor = frame.cursor.saturating_add(1);
+        }
+        if let Some(error) = err {
+            frame.last_script_error = Some(error.to_string());
+            return Err(error);
+        }
+        Ok(outcome)
     }
 
     /// Perform the renderer IPC handshake and serve requests until transport close.
@@ -207,10 +248,7 @@ impl CoreRenderer {
         url: &str,
     ) -> Result<RendererToHost, CoreEngineError> {
         let html = self.http.get_text(url).await?;
-        let dom = parse_html_chunked(&html);
-        let viewport = Viewport::default();
-        let styles = compute_styles(&dom);
-        let layout = compute_layout(&dom, &styles, viewport);
+        let (dom, viewport, styles, layout, last_script_error) = build_document_state(&html);
         self.next_frame_id = self.next_frame_id.saturating_add(1);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let frame_id = self.next_frame_id;
@@ -230,6 +268,7 @@ impl CoreRenderer {
             ime_events: Vec::new(),
             ime_seq: 0,
             ime_cancelled: false,
+            last_script_error,
         };
         self.frames.insert(frame_id, frame);
         Ok(RendererToHost::Navigated {
@@ -251,10 +290,7 @@ impl CoreRenderer {
             return Err(CoreEngineError::UnknownFrame(frame_id));
         }
         let html = self.http.get_text(url).await?;
-        let dom = parse_html_chunked(&html);
-        let viewport = Viewport::default();
-        let styles = compute_styles(&dom);
-        let layout = compute_layout(&dom, &styles, viewport);
+        let (dom, viewport, styles, layout, last_script_error) = build_document_state(&html);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let origin_id = self.next_origin_id;
         let frame = self
@@ -274,6 +310,7 @@ impl CoreRenderer {
         frame.ime_events.clear();
         frame.ime_seq = 0;
         frame.ime_cancelled = false;
+        frame.last_script_error = last_script_error;
         Ok(RendererToHost::Navigated {
             tab_id: frame.tab_id,
             frame_id: frame.frame_id,
@@ -526,6 +563,20 @@ impl CoreRenderer {
             rgba,
         })
     }
+}
+
+fn build_document_state(html: &str) -> (SlabDom, Viewport, StyleMap, LayoutTree, Option<String>) {
+    let mut dom = parse_html_chunked(html);
+    let mut viewport = Viewport::default();
+    let (outcome, err) = execute_document_scripts_with_partial(&mut dom, JsLimits::default());
+    if let Some((x, y)) = outcome.scroll_to {
+        viewport.scroll_x = x.max(0.0);
+        viewport.scroll_y = y.max(0.0);
+    }
+    let last_script_error = err.map(|e| e.to_string());
+    let styles = compute_styles(&dom);
+    let layout = compute_layout(&dom, &styles, viewport);
+    (dom, viewport, styles, layout, last_script_error)
 }
 
 fn validate_act_target(

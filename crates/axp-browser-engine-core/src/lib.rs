@@ -5,6 +5,7 @@ mod dom;
 mod engine;
 mod error;
 mod http;
+mod js;
 mod layout;
 mod project;
 mod raster;
@@ -19,6 +20,7 @@ pub use dom::{
 pub use engine::{CoreRenderer, ImeTraceEvent};
 pub use error::CoreEngineError;
 pub use http::{HttpResponse, LoopbackHttpClient, MAX_HTTP_BODY_BYTES};
+pub use js::{JsLimits, JsRunOutcome, execute_document_scripts};
 pub use layout::{HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout};
 pub use project::{
     FindPage, FindQuery, NodeSlotRef, find_nodes, find_wire_refs, find_wire_refs_with_layout,

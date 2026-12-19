@@ -3,10 +3,10 @@
 use std::fmt::Write as _;
 
 use axp_browser_engine_core::{
-    Color, CoreRenderer, Display, FindQuery, HTML_CHUNK_BYTES, HitTestOutcome, LoopbackHttpClient,
-    NodeKind, SlabDom, Viewport, compute_layout, compute_styles, find_nodes,
-    find_wire_refs_with_layout, parse_html_chunked, project_snapshot, project_snapshot_with_layout,
-    utf8_to_utf16_offset, utf16_to_utf8_offset,
+    Color, CoreEngineError, CoreRenderer, Display, FindQuery, HTML_CHUNK_BYTES, HitTestOutcome,
+    JsLimits, LoopbackHttpClient, NodeKind, SlabDom, Viewport, compute_layout, compute_styles,
+    execute_document_scripts, find_nodes, find_wire_refs_with_layout, parse_html_chunked,
+    project_snapshot, project_snapshot_with_layout, utf8_to_utf16_offset, utf16_to_utf8_offset,
 };
 use axp_browser_ipc::{
     FramedTransport, HostToRenderer, MAX_NODES_PER_PATCH, MAX_TREE_DEPTH, RendererToHost,
@@ -672,6 +672,268 @@ async fn core_renderer_blocks_activation_behind_open_dialog() -> TestResult {
     drop(host_tx);
     let (serve_res, _) = renderer_task.await?;
     assert!(serve_res.is_ok());
+    http_handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn inline_script_mutates_dom_and_scroll_in_observe_and_layout() -> TestResult {
+    let html = r#"<!doctype html><html><head><title>Initial</title></head><body>
+        <div id="status">pending</div>
+        <script type="application/json">{"ignored": true}</script>
+        <script src="/external.js"></script>
+        <script>
+            const el = document.getElementById("status");
+            el.setText("ready");
+            el.setAttribute("data-state", "ok");
+            window.scrollTo(0, 240);
+            console.log("script done");
+            const badge = document.createElement("span");
+            badge.setAttribute("id", "badge");
+            badge.textContent = "live";
+            document.body.appendChild(badge);
+        </script>
+    </body></html>"#;
+
+    let (base, http_handle) = spawn_mini_http_server(html.to_owned()).await?;
+    let (mut host_tx, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let res = renderer.serve_loop(renderer_tx, "test-build").await;
+        (res, renderer)
+    });
+
+    host_tx.handshake_host("test-build").await?;
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 1,
+            command: HostToRenderer::OpenUrl {
+                tab_id: 1,
+                url: format!("{base}/scripted"),
+            },
+        })
+        .await?;
+    let frame_id = match host_tx.recv_response().await?.reply {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => return Err(format!("unexpected OpenUrl reply: {other:?}").into()),
+    };
+
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 2,
+            command: HostToRenderer::Observe {
+                frame_id,
+                since_cursor: None,
+                max_nodes: 64,
+            },
+        })
+        .await?;
+    match host_tx.recv_response().await?.reply {
+        RendererToHost::Observation(WireObservation::Patch(patch)) => {
+            assert!(patch.nodes.iter().any(|n| n.label.contains("ready")));
+            assert!(
+                patch
+                    .geometry_scroll_deltas
+                    .iter()
+                    .any(|d| (d.scroll_y - 240.0).abs() < 0.01)
+            );
+        }
+        other => return Err(format!("unexpected Observe reply: {other:?}").into()),
+    }
+
+    drop(host_tx);
+    let (serve_res, mut renderer) = renderer_task.await?;
+    assert!(serve_res.is_ok());
+
+    let dom = renderer.dom(frame_id).ok_or("missing DOM")?;
+    let status = find_slot_by_id(dom, "status").ok_or("missing status node")?;
+    assert_eq!(dom.text_content(status), "ready");
+    assert_eq!(dom.attr(status, "data-state"), Some("ok"));
+    let badge = find_slot_by_id(dom, "badge").ok_or("missing dynamically appended badge")?;
+    assert_eq!(dom.text_content(badge), "live");
+    assert!(
+        renderer
+            .layout(frame_id)
+            .is_some_and(|l| l.is_rendered(badge))
+    );
+    assert_eq!(renderer.last_script_error(frame_id), None);
+
+    let eval_out = renderer.eval_script(
+        frame_id,
+        "document.querySelector('#status').setText('updated'); console.log('ok');",
+    )?;
+    assert_eq!(eval_out.scripts_executed, 1);
+    assert!(eval_out.dom_mutated);
+    assert_eq!(eval_out.console_logs, vec!["ok".to_owned()]);
+    let dom_after = renderer.dom(frame_id).ok_or("missing DOM after eval")?;
+    assert_eq!(dom_after.text_content(status), "updated");
+
+    http_handle.abort();
+    Ok(())
+}
+
+#[test]
+fn hostile_infinite_loop_aborts_cleanly_at_iteration_limit() {
+    let html = "<!doctype html><html><body><script>while (true) {}</script></body></html>";
+    let mut dom = parse_html_chunked(html);
+    let err = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(matches!(err, Err(CoreEngineError::Script(_))));
+}
+
+#[test]
+fn hostile_recursion_aborts_cleanly_at_recursion_limit() {
+    let html = "<!doctype html><html><body><script>function f() { return f() + 1; } f();</script></body></html>";
+    let mut dom = parse_html_chunked(html);
+    let err = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(matches!(err, Err(CoreEngineError::Script(_))));
+}
+
+#[test]
+fn dom_bridge_rejects_forged_stale_and_cyclic_handles() {
+    let html = "<!doctype html><html><body><div id=\"parent\"><span id=\"child\">hi</span></div></body></html>";
+    let mut dom = parse_html_chunked(html);
+
+    let forged = execute_document_scripts(
+        &mut parse_html_chunked(
+            "<!doctype html><html><body><script>\
+            const real = document.getElementById('child');\
+            real.setText.call({ _slot: 0 }, 'pwn');\
+            </script><span id=\"child\">hi</span></body></html>",
+        ),
+        JsLimits::default(),
+    );
+    assert!(matches!(forged, Err(CoreEngineError::Script(_))));
+
+    let stale = execute_document_scripts(
+        &mut parse_html_chunked(
+            "<!doctype html><html><body><div id=\"d\">x</div><script>\
+            const el = document.getElementById('d');\
+            el.remove();\
+            el.setText('after-remove');\
+            </script></body></html>",
+        ),
+        JsLimits::default(),
+    );
+    assert!(matches!(stale, Err(CoreEngineError::Script(_))));
+
+    let self_cycle = execute_document_scripts(
+        &mut parse_html_chunked(
+            "<!doctype html><html><body><div id=\"p\"></div><script>\
+            const p = document.getElementById('p');\
+            p.appendChild(p);\
+            </script></body></html>",
+        ),
+        JsLimits::default(),
+    );
+    assert!(matches!(self_cycle, Err(CoreEngineError::Script(_))));
+
+    let ancestor_cycle = execute_document_scripts(
+        &mut parse_html_chunked(
+            "<!doctype html><html><body><div id=\"p\"><span id=\"c\"></span></div><script>\
+            const p = document.getElementById('p');\
+            const c = document.getElementById('c');\
+            c.appendChild(p);\
+            </script></body></html>",
+        ),
+        JsLimits::default(),
+    );
+    assert!(matches!(ancestor_cycle, Err(CoreEngineError::Script(_))));
+
+    let _ = &mut dom;
+}
+
+#[test]
+fn add_event_listener_and_click_mutate_dom_without_reentrancy_error() {
+    let html = "<!doctype html><html><body>\
+        <button id=\"btn\">go</button><div id=\"out\">idle</div>\
+        <script>\
+            const btn = document.getElementById('btn');\
+            const out = document.getElementById('out');\
+            btn.addEventListener('click', function () { out.setText('clicked'); });\
+            btn.click();\
+        </script></body></html>";
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok());
+    let out = find_slot_by_id(&dom, "out").unwrap_or(0);
+    assert_eq!(dom.text_content(out), "clicked");
+}
+
+#[tokio::test]
+async fn core_renderer_recovers_from_partial_script_error_and_refreshes_layout() -> TestResult {
+    let html = r#"<!doctype html><html><body>
+        <div id="status">initial</div>
+        <script>
+            document.getElementById('status').setText('partial-ok');
+            window.scrollTo(0, 120);
+            throw new Error('boom');
+        </script>
+    </body></html>"#;
+
+    let (base, http_handle) = spawn_mini_http_server(html.to_owned()).await?;
+    let (mut host_tx, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let res = renderer.serve_loop(renderer_tx, "test-build").await;
+        (res, renderer)
+    });
+
+    host_tx.handshake_host("test-build").await?;
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 1,
+            command: HostToRenderer::OpenUrl {
+                tab_id: 1,
+                url: format!("{base}/partial-err"),
+            },
+        })
+        .await?;
+    let frame_id = match host_tx.recv_response().await?.reply {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => return Err(format!("unexpected OpenUrl reply: {other:?}").into()),
+    };
+
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 2,
+            command: HostToRenderer::Observe {
+                frame_id,
+                since_cursor: None,
+                max_nodes: 64,
+            },
+        })
+        .await?;
+    match host_tx.recv_response().await?.reply {
+        RendererToHost::Observation(WireObservation::Patch(patch)) => {
+            assert!(patch.nodes.iter().any(|n| n.label.contains("partial-ok")));
+            assert!(
+                patch
+                    .geometry_scroll_deltas
+                    .iter()
+                    .any(|d| (d.scroll_y - 120.0).abs() < 0.01)
+            );
+        }
+        other => return Err(format!("unexpected Observe reply: {other:?}").into()),
+    }
+
+    drop(host_tx);
+    let (serve_res, mut renderer) = renderer_task.await?;
+    assert!(serve_res.is_ok());
+    assert!(
+        renderer
+            .last_script_error(frame_id)
+            .is_some_and(|e| e.contains("boom"))
+    );
+
+    let eval_res = renderer.eval_script(
+        frame_id,
+        "document.getElementById('status').setText('recovered'); throw new Error('second');",
+    );
+    assert!(matches!(eval_res, Err(CoreEngineError::Script(_))));
+    let dom = renderer.dom(frame_id).ok_or("missing DOM")?;
+    let status = find_slot_by_id(dom, "status").ok_or("missing status node")?;
+    assert_eq!(dom.text_content(status), "recovered");
+
     http_handle.abort();
     Ok(())
 }

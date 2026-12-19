@@ -53,4 +53,7 @@ pub enum CoreEngineError {
     /// Requested action cannot be completed for the target DOM node.
     #[error("action rejected: {0}")]
     ActionRejected(String),
+    /// Embedded JavaScript execution or runtime limit error.
+    #[error("script error: {0}")]
+    Script(String),
 }
