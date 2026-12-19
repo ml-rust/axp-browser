@@ -166,6 +166,12 @@ impl DecodedImageCache {
         Ok(arc)
     }
 
+    /// Look up `key` without updating LRU recency.
+    #[must_use]
+    pub fn peek(&self, key: &str) -> Option<Arc<DecodedImage>> {
+        self.entries.get(key).map(|entry| Arc::clone(&entry.image))
+    }
+
     /// Look up `key` and mark it as most recently used.
     pub fn get(&mut self, key: &str) -> Option<Arc<DecodedImage>> {
         let seq = self.next_seq();

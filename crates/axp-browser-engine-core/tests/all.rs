@@ -1421,3 +1421,124 @@ fn image_header_probe_and_lru_cache_decode_png_and_evict_under_budget() -> TestR
     assert_eq!(cache.used_bytes(), 0);
     Ok(())
 }
+
+#[test]
+fn render_rgba_with_resources_paints_rounded_box_border_and_image_pixels() -> TestResult {
+    use axp_browser_engine_core::{DecodedImageCache, PaintContext, render_rgba_with_resources};
+
+    let img_color = [200, 50, 100, 255];
+    let png = encode_solid_png(4, 4, img_color)?;
+    let mut cache = DecodedImageCache::new(1024);
+    let _ = cache.insert_or_decode("https://example.test/img.png", &png)?;
+
+    let html = r#"<!doctype html><html><head><style>
+        #card { position: absolute; left: 10px; top: 10px; width: 100px; height: 60px; background: rgb(0, 120, 240); border: 4px solid rgb(20, 20, 20); border-radius: 16px; }
+        #pic { position: absolute; left: 140px; top: 10px; width: 40px; height: 40px; }
+    </style></head><body>
+        <div id="card"></div>
+        <img id="pic" src="https://example.test/img.png">
+    </body></html>"#;
+
+    let dom = parse_html_chunked(html);
+    let styles = compute_styles(&dom);
+    let vp = Viewport {
+        width: 200.0,
+        height: 100.0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+    };
+    let layout = compute_layout(&dom, &styles, vp);
+    let ctx = PaintContext {
+        font_bytes: None,
+        images: Some(&cache),
+    };
+    let frame = render_rgba_with_resources(&dom, &layout, &styles, &ctx, 200, 100)?;
+    assert_eq!((frame.width, frame.height), (200, 100));
+
+    let pixel = |x: u32, y: u32| -> [u8; 4] {
+        let idx = ((y * frame.width + x) * 4) as usize;
+        [
+            frame.rgba[idx],
+            frame.rgba[idx + 1],
+            frame.rgba[idx + 2],
+            frame.rgba[idx + 3],
+        ]
+    };
+
+    // Exterior rounded corner stays white.
+    assert_eq!(pixel(11, 11), [255, 255, 255, 255]);
+    // Interior of rounded box matches fill color.
+    assert_eq!(pixel(60, 40), [0, 120, 240, 255]);
+    // Top border edge matches border color.
+    assert_eq!(pixel(60, 12), [20, 20, 20, 255]);
+    // Composited PNG image pixel inside <img> matches source RGBA.
+    assert_eq!(pixel(160, 30), img_color);
+    Ok(())
+}
+
+#[test]
+fn render_rgba_with_resources_renders_glyphs_and_redacts_sensitive_fields() -> TestResult {
+    use axp_browser_engine_core::{PaintContext, render_rgba_with_resources};
+
+    let font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+    let font_bytes = std::fs::read(font_path).ok();
+
+    let html = r#"<!doctype html><html><head><style>
+        #label { position: absolute; left: 10px; top: 10px; width: 140px; height: 40px; color: rgb(0, 0, 0); font-size: 24px; }
+        #pw { position: absolute; left: 10px; top: 60px; width: 100px; height: 30px; background: red; }
+        #cc { position: absolute; left: 10px; top: 100px; width: 100px; height: 30px; background: green; }
+        #sec { position: absolute; left: 10px; top: 140px; width: 100px; height: 30px; background: blue; color: yellow; }
+    </style></head><body>
+        <div id="label">AXP</div>
+        <input id="pw" type="password" value="secret">
+        <input id="cc" type="text" autocomplete="cc-number" value="4242">
+        <div id="sec" data-axp-sensitive="1">PRIVATE</div>
+    </body></html>"#;
+
+    let dom = parse_html_chunked(html);
+    let styles = compute_styles(&dom);
+    let vp = Viewport {
+        width: 200.0,
+        height: 200.0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+    };
+    let layout = compute_layout(&dom, &styles, vp);
+    let ctx = PaintContext {
+        font_bytes: font_bytes.as_deref(),
+        images: None,
+    };
+    let frame = render_rgba_with_resources(&dom, &layout, &styles, &ctx, 200, 200)?;
+
+    let pixel = |x: u32, y: u32| -> [u8; 4] {
+        let idx = ((y * frame.width + x) * 4) as usize;
+        [
+            frame.rgba[idx],
+            frame.rgba[idx + 1],
+            frame.rgba[idx + 2],
+            frame.rgba[idx + 3],
+        ]
+    };
+
+    // Sensitive controls are always overpainted with opaque redaction pixels.
+    assert_eq!(pixel(50, 75), [0x18, 0x18, 0x18, 0xFF]);
+    assert_eq!(pixel(50, 115), [0x18, 0x18, 0x18, 0xFF]);
+    assert_eq!(pixel(50, 155), [0x18, 0x18, 0x18, 0xFF]);
+
+    if font_bytes.is_some() {
+        let mut dark_glyph_pixels = 0usize;
+        for y in 10..50 {
+            for x in 10..150 {
+                let px = pixel(x, y);
+                if px[0] < 200 && px[1] < 200 && px[2] < 200 {
+                    dark_glyph_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            dark_glyph_pixels > 0,
+            "expected glyph pixels inside text box when TTF font bytes are provided"
+        );
+    }
+    Ok(())
+}

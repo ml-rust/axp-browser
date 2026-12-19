@@ -21,10 +21,12 @@ image = { workspace = true }
 markup5ever = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+skrifa = { workspace = true }
 taffy = { workspace = true }
 tendril = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
+vello_cpu = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

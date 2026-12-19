@@ -81,6 +81,8 @@ fn walk_cascade(
             visibility: parent_style.visibility,
             pointer_events_none: parent_style.pointer_events_none,
             webkit_text_security: parent_style.webkit_text_security,
+            color: parent_style.color,
+            font_size: parent_style.font_size,
             ..ComputedStyle::default()
         },
         NodeKind::Element { tag } => {
@@ -194,6 +196,12 @@ fn resolve_element_style(
     }
     if !flags.text_security_set {
         style.webkit_text_security = parent_style.webkit_text_security;
+    }
+    if !flags.color_set {
+        style.color = parent_style.color;
+    }
+    if !flags.font_size_set {
+        style.font_size = parent_style.font_size;
     }
     style
 }

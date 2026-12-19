@@ -123,10 +123,16 @@ pub struct LayoutBox {
     pub is_fixed: bool,
     /// Optional background fill color.
     pub background: Option<Color>,
+    /// Inherited text foreground color.
+    pub color: Option<Color>,
     /// Optional border stroke color.
     pub border_color: Option<Color>,
     /// Uniform border stroke width in CSS pixels.
     pub border_width: f32,
+    /// Uniform border corner radius in CSS pixels.
+    pub border_radius: f32,
+    /// Inherited font size in CSS pixels.
+    pub font_size: f32,
     /// Effective opacity clamped to `0.0..=1.0`.
     pub opacity: f32,
 }

@@ -322,9 +322,21 @@ pub(super) fn apply_declaration(
         "padding-bottom" => style.padding.bottom = parse_px(&v).max(0.0),
         "padding-left" => style.padding.left = parse_px(&v).max(0.0),
         "background" | "background-color" => style.background = parse_color(&v),
+        "color" => {
+            style.color = parse_color(&v);
+            flags.color_set = true;
+        }
         "border-color" => style.border_color = parse_color(&v),
         "border-width" => style.border_width = parse_px(&v).max(0.0),
+        "border-radius" => style.border_radius = parse_px(&v).max(0.0),
         "border" => apply_border_shorthand(style, &v),
+        "font-size" => {
+            let px = parse_px(&v);
+            if px > 0.0 {
+                style.font_size = px;
+                flags.font_size_set = true;
+            }
+        }
         "-webkit-text-security" => {
             style.webkit_text_security = v != "none";
             flags.text_security_set = true;
@@ -654,7 +666,7 @@ fn apply_border_shorthand(style: &mut ComputedStyle, value: &str) {
         style.border_color = None;
         return;
     }
-    for token in value.split_ascii_whitespace() {
+    for token in split_top_level_whitespace(value) {
         if let Some(color) = parse_color(token) {
             style.border_color = Some(color);
         } else if token.ends_with("px") || token.chars().all(|c| c.is_ascii_digit() || c == '.') {

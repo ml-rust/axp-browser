@@ -31,6 +31,7 @@ struct ExtractCtx {
     layer: HitLayer,
     z_index: i32,
     inert: bool,
+    sensitive: bool,
     in_flex_or_grid: bool,
     depth: usize,
 }
@@ -88,6 +89,7 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
         layer: HitLayer::Normal,
         z_index: 0,
         inert: false,
+        sensitive: false,
         in_flex_or_grid: false,
         depth: 0,
     };
@@ -187,7 +189,7 @@ impl Bridge<'_> {
         let is_open_dialog = is_open_dialog_slot(slot);
         let (layer, z_index) = resolve_stacking(slot, style, ctx, is_open_dialog);
         let inert_or_disabled = ctx.inert || slot.attr("inert").is_some() || slot.disabled;
-        let is_sensitive = style.webkit_text_security || is_password_input(slot);
+        let is_sensitive = ctx.sensitive || style.webkit_text_security || is_sensitive_slot(slot);
 
         let (raw_x, raw_y) = resolve_viewport_origin(
             style,
@@ -225,8 +227,11 @@ impl Bridge<'_> {
             is_sticky: style.position == Position::Sticky,
             is_fixed: style.position == Position::Fixed,
             background: style.background,
+            color: style.color,
             border_color: style.border_color,
             border_width: style.border_width,
+            border_radius: style.border_radius,
+            font_size: style.font_size,
             opacity: style.opacity,
         });
 
@@ -240,6 +245,7 @@ impl Bridge<'_> {
             layer,
             z_index,
             inert_or_disabled,
+            is_sensitive,
         );
         if let Ok(children) = self.taffy.children(node_id) {
             for child_id in children {
@@ -553,6 +559,7 @@ fn build_child_ctx(
     layer: HitLayer,
     z_index: i32,
     inert: bool,
+    sensitive: bool,
 ) -> ExtractCtx {
     let clip = if style.overflow_hidden {
         let clip_box = Rect {
@@ -577,6 +584,7 @@ fn build_child_ctx(
         layer,
         z_index,
         inert,
+        sensitive,
         in_flex_or_grid: matches!(style.display, Display::Flex | Display::Grid),
         depth: ctx.depth.saturating_add(1),
     }
@@ -591,7 +599,17 @@ fn is_form_control(slot: &NodeSlot) -> bool {
     matches!(slot.tag(), Some("button" | "input" | "textarea" | "select"))
 }
 
-fn is_password_input(slot: &NodeSlot) -> bool {
+fn is_sensitive_slot(slot: &NodeSlot) -> bool {
+    if slot.attr("data-axp-sensitive").is_some() {
+        return true;
+    }
+    if let Some(ac) = slot.attr("autocomplete")
+        && ac
+            .split_ascii_whitespace()
+            .any(|tok| tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("cc-")))
+    {
+        return true;
+    }
     slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("input"))
         && slot
             .attr("type")

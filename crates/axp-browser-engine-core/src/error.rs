@@ -39,4 +39,7 @@ pub enum CoreEngineError {
     /// Image header probing, decoding, or cache limit error.
     #[error("image error: {0}")]
     Image(String),
+    /// Software rasterization or paint resource error.
+    #[error("paint error: {0}")]
+    Paint(String),
 }

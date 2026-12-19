@@ -31,4 +31,6 @@ pub use project::{
     FindPage, FindQuery, NodeSlotRef, find_nodes, find_wire_refs, find_wire_refs_with_layout,
     project_snapshot, project_snapshot_with_layout,
 };
-pub use raster::{MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM};
+pub use raster::{
+    MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, PaintContext, RasterFrame, render_rgba_with_resources,
+};

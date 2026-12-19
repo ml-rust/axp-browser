@@ -185,10 +185,16 @@ pub struct ComputedStyle {
     pub padding: BoxEdges,
     /// Optional background fill color.
     pub background: Option<Color>,
+    /// Inherited text foreground color.
+    pub color: Option<Color>,
     /// Optional border stroke color.
     pub border_color: Option<Color>,
     /// Uniform border stroke width in CSS pixels.
     pub border_width: f32,
+    /// Uniform border corner radius in CSS pixels.
+    pub border_radius: f32,
+    /// Inherited font size in CSS pixels (default `16.0`).
+    pub font_size: f32,
     /// Inherited `-webkit-text-security` flag marking masked sensitive input text.
     pub webkit_text_security: bool,
     /// Whether `isolation: isolate` creates a stacking context.
@@ -242,8 +248,11 @@ impl Default for ComputedStyle {
             margin: BoxEdges::default(),
             padding: BoxEdges::default(),
             background: None,
+            color: None,
             border_color: None,
             border_width: 0.0,
+            border_radius: 0.0,
+            font_size: 16.0,
             webkit_text_security: false,
             isolation_isolate: false,
             has_transform: false,
@@ -273,6 +282,8 @@ pub(super) struct InheritedFlags {
     pub(super) visibility_set: bool,
     pub(super) pointer_events_set: bool,
     pub(super) text_security_set: bool,
+    pub(super) color_set: bool,
+    pub(super) font_size_set: bool,
 }
 
 #[derive(Debug, Clone, Default)]
