@@ -4,6 +4,7 @@ mod css;
 mod dom;
 mod engine;
 mod error;
+mod images;
 mod js;
 mod layout;
 mod project;
@@ -20,6 +21,10 @@ pub use dom::{
 };
 pub use engine::{CoreRenderer, ImeTraceEvent};
 pub use error::CoreEngineError;
+pub use images::{
+    DEFAULT_IMAGE_CACHE_BYTES, DecodedImage, DecodedImageCache, ImageDimensions, MAX_IMAGE_DIM,
+    decode_image_rgba, probe_image_dimensions,
+};
 pub use js::{JsLimits, JsRunOutcome, execute_document_scripts};
 pub use layout::{HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout};
 pub use project::{

@@ -36,4 +36,7 @@ pub enum CoreEngineError {
     /// Embedded JavaScript execution or runtime limit error.
     #[error("script error: {0}")]
     Script(String),
+    /// Image header probing, decoding, or cache limit error.
+    #[error("image error: {0}")]
+    Image(String),
 }

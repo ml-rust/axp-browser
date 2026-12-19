@@ -17,6 +17,7 @@ boa_engine = { workspace = true }
 boa_gc = { workspace = true }
 cssparser = { workspace = true }
 html5ever = { workspace = true }
+image = { workspace = true }
 markup5ever = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

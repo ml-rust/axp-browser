@@ -1336,3 +1336,88 @@ fn mutation_observer_delivers_child_and_attr_records_and_stops_on_disconnect() {
         vec!["childList:,attributes:data-a,attributes:class,attributes:id,childList:".to_owned()]
     );
 }
+
+fn encode_solid_png(width: u32, height: u32, rgba: [u8; 4]) -> TestResult<Vec<u8>> {
+    use std::io::Cursor;
+
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)?;
+    Ok(out)
+}
+
+#[test]
+fn image_header_probe_and_lru_cache_decode_png_and_evict_under_budget() -> TestResult {
+    use axp_browser_engine_core::{
+        DecodedImageCache, ImageDimensions, MAX_IMAGE_DIM, decode_image_rgba,
+        probe_image_dimensions,
+    };
+
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let png_a = encode_solid_png(2, 2, red)?;
+    let png_b = encode_solid_png(2, 2, green)?;
+    let png_c = encode_solid_png(2, 2, blue)?;
+    let png_big = encode_solid_png(4, 4, red)?;
+
+    // Header-only probe reads exact dimensions.
+    assert_eq!(
+        probe_image_dimensions(&png_a)?,
+        ImageDimensions {
+            width: 2,
+            height: 2
+        }
+    );
+
+    // Full decode matches expected dimensions and RGBA pixels.
+    let decoded_a = decode_image_rgba(&png_a)?;
+    assert_eq!((decoded_a.width, decoded_a.height), (2, 2));
+    assert_eq!(decoded_a.rgba.len(), 16);
+    assert_eq!(&decoded_a.rgba[0..4], &red);
+
+    // Oversized PNG header (width > MAX_IMAGE_DIM) must fail closed during probe.
+    let too_wide = encode_solid_png(MAX_IMAGE_DIM + 1, 1, red)?;
+    assert!(matches!(
+        probe_image_dimensions(&too_wide),
+        Err(CoreEngineError::Image(_))
+    ));
+    assert!(matches!(
+        decode_image_rgba(&too_wide),
+        Err(CoreEngineError::Image(_))
+    ));
+
+    // Tight budget holds at most two 2x2 RGBA images (32 bytes).
+    let mut cache = DecodedImageCache::new(32);
+    assert!(cache.is_empty());
+    let _ = cache.insert_or_decode("a", &png_a)?;
+    let _ = cache.insert_or_decode("b", &png_b)?;
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.used_bytes(), 32);
+
+    // Touch "a" so "b" becomes least recently used.
+    let hit_a = cache.get("a");
+    assert!(hit_a.is_some());
+    assert_eq!(hit_a.map(|img| img.rgba[0..4].to_vec()), Some(red.to_vec()));
+
+    // Inserting "c" must evict "b", keeping "a" and "c" within 32 bytes.
+    let _ = cache.insert_or_decode("c", &png_c)?;
+    assert_eq!(cache.len(), 2);
+    assert!(cache.used_bytes() <= 32);
+    assert!(cache.get("b").is_none());
+    assert!(cache.get("a").is_some());
+    assert!(cache.get("c").is_some());
+
+    // Single image larger than cache budget (64 > 32) is rejected without eviction.
+    assert!(matches!(
+        cache.insert_or_decode("big", &png_big),
+        Err(CoreEngineError::Image(_))
+    ));
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.used_bytes(), 32);
+
+    cache.evict_all();
+    assert!(cache.is_empty());
+    assert_eq!(cache.used_bytes(), 0);
+    Ok(())
+}
