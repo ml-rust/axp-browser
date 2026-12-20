@@ -114,7 +114,7 @@ impl JsLimits {
             max_observers: 1_024,
             max_mutation_records: 8_192,
             max_observer_drains: 512,
-            hard_turn_ceiling_ms: 60_000,
+            hard_turn_ceiling_ms: 300_000,
             raf_mode: RafMode::Faithful,
             ..Self::default()
         }
