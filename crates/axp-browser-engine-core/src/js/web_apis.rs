@@ -80,6 +80,7 @@ pub(crate) fn install_window_web_apis(
     install_dom_exception(context, window_obj)?;
     install_xml_http_request(context, window_obj)?;
     crate::js::wasm::install_wasm_api(context)?;
+    crate::js::worker::install_worker_api(context, window_obj)?;
     Ok(())
 }
 

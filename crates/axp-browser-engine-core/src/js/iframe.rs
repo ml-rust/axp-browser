@@ -260,6 +260,9 @@ const SHARED_WINDOW_PROPS: &[&str] = &[
     "history",
     "Image",
     "Path2D",
+    "customElements",
+    "CSSStyleSheet",
+    "Worker",
 ];
 
 /// Return the cached child `window` JS object for `(iframe_slot, generation)`.

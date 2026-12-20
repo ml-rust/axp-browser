@@ -37,6 +37,7 @@ mod wasm;
 mod web_apis;
 mod web_std;
 mod web_storage;
+mod worker;
 mod xhr;
 
 pub(crate) use actor::{JsRealmActor, TurnState};
