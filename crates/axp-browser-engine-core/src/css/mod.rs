@@ -16,7 +16,7 @@ pub use cascade::{
     compute_styles_with_state,
 };
 pub(crate) use selector::{
-    matches_selector_str, parse_selector_list_strict, selector_list_matches,
+    SelectorList, matches_selector_str, parse_selector_list_strict, selector_list_matches,
 };
 pub use types::{
     AlignItems, BorderRadii, BoxEdges, BoxShadow, Color, ComputedStyle, Display, FlexDirection,

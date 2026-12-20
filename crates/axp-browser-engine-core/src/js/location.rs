@@ -1,11 +1,18 @@
 //! Full `window.location` object backed by `url::Url` parsing over frame URL state.
 
-use boa_engine::object::ObjectInitializer;
+use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
-use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string};
+use boa_engine::{
+    Context, JsArgs, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
+};
 use url::Url;
 
-use crate::js::dom_bridge::{dispatch_window_event, make_accessor_fn, with_bridge};
+use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
+use crate::js::dom_bridge::{
+    check_string_limit, dispatch_window_event, make_accessor_fn, with_bridge,
+};
+use crate::js::element::{ElementHandle, make_element_object};
+use crate::js::iframe::{ChildWindowStore, read_doc_id, with_doc_dom};
 use crate::js::web_std::enqueue_microtask;
 
 /// Register `location` on `window` and global scope.
@@ -161,6 +168,130 @@ pub(crate) fn document_get_default_view(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     Ok(context.global_object().into())
+}
+
+/// Property getter for `document.location`.
+pub(crate) fn document_get_location(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let child_win = read_doc_id(this).and_then(|doc_id| {
+        context.get_data::<ChildWindowStore>().and_then(|store| {
+            store
+                .windows
+                .try_borrow()
+                .ok()?
+                .get(&doc_id)
+                .map(|(_, w)| w.clone())
+        })
+    });
+    if let Some(win_obj) = child_win {
+        return win_obj.get(js_string!("location"), context);
+    }
+    context.global_object().get(js_string!("location"), context)
+}
+
+/// Register the global `DOMParser` constructor on `window` and global scope.
+pub(crate) fn install_dom_parser_api(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
+    let ctor = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(dom_parser_ctor),
+    )
+    .name(js_string!("DOMParser"))
+    .length(0)
+    .constructor(true)
+    .build();
+    let name = js_string!("DOMParser");
+    window_obj.set(name.clone(), ctor.clone(), false, context)?;
+    context.register_global_property(name, ctor, Attribute::all())?;
+    Ok(())
+}
+
+fn dom_parser_ctor(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let obj = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(dom_parser_parse_from_string),
+            js_string!("parseFromString"),
+            2,
+        )
+        .build();
+    Ok(obj.into())
+}
+
+fn clone_parsed_subtree(
+    src_dom: &SlabDom,
+    src_idx: u32,
+    dst_dom: &mut SlabDom,
+    dst_parent: u32,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    let Some(node) = src_dom.get(src_idx) else {
+        return;
+    };
+    match &node.kind {
+        NodeKind::Text(text) => {
+            let slot = dst_dom.alloc_slot(NodeKind::Text(text.clone()), Vec::new());
+            dst_dom.append_child(dst_parent, slot);
+        }
+        NodeKind::Element { tag } => {
+            let slot =
+                dst_dom.alloc_slot(NodeKind::Element { tag: tag.clone() }, node.attrs.clone());
+            dst_dom.append_child(dst_parent, slot);
+            for &child in &node.children {
+                clone_parsed_subtree(src_dom, child, dst_dom, slot, depth.saturating_add(1));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn dom_parser_parse_from_string(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let html = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    let max_bytes = with_bridge(context, |st| st.limits.max_string_bytes)?;
+    check_string_limit(&html, max_bytes, "DOMParser.parseFromString")?;
+    let active_doc = with_bridge(context, |st| st.active_doc)?;
+    let parsed = parse_html_chunked(&html);
+    let body_children = parsed
+        .iter_slots()
+        .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
+        .map_or_else(Vec::new, |b| b.children.clone());
+    let body_handle = with_doc_dom(context, active_doc, |st| {
+        let body_slot = st.dom.alloc_slot(
+            NodeKind::Element {
+                tag: "body".to_owned(),
+            },
+            Vec::new(),
+        );
+        for src_idx in body_children {
+            clone_parsed_subtree(&parsed, src_idx, &mut st.dom, body_slot, 0);
+        }
+        let generation = st.dom.get(body_slot).map_or(0, |n| n.generation);
+        ElementHandle {
+            slot: body_slot,
+            generation,
+            doc_id: active_doc,
+        }
+    })?;
+    let body_obj = make_element_object(body_handle, context);
+    let doc_obj = ObjectInitializer::new(context)
+        .property(
+            js_string!("body"),
+            body_obj,
+            Attribute::READONLY | Attribute::ENUMERABLE | Attribute::CONFIGURABLE,
+        )
+        .build();
+    Ok(doc_obj.into())
 }
 
 #[derive(Default, boa_engine::Trace, boa_engine::Finalize, boa_engine::JsData)]

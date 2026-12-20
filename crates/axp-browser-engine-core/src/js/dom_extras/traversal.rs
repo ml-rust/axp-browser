@@ -4,11 +4,20 @@ use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::{JsArray, JsProxy};
 use boa_engine::{Context, JsArgs, JsNativeError, JsResult, JsString, JsValue};
 
-use crate::dom::NodeKind;
+use crate::css::{parse_selector_list_strict, selector_list_matches};
+use crate::dom::{NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom, parse_html_chunked};
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::element::{
-    ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
+    ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
+    require_live_handle,
 };
 use crate::js::iframe::with_doc_dom;
+use crate::js::web_apis::make_dom_exception_error;
+
+use super::element::clone_subtree_into;
+
+const MAX_DESCENDANT_VISITS: usize = 65_536;
+const MAX_DESCENDANT_RESULTS: usize = 4_096;
 
 pub(super) fn el_noop(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::undefined())
@@ -191,11 +200,7 @@ pub(super) fn el_get_tbodies(
                     .collect()
             })
     })?;
-    let arr = JsArray::new(ctx);
-    for h in handles {
-        arr.push(make_element_object(h, ctx), ctx)?;
-    }
-    Ok(arr.into())
+    handles_to_js_array(handles, ctx)
 }
 
 fn el_insert_row_or_cell(this: &JsValue, tag: &str, ctx: &mut Context) -> JsResult<JsValue> {
@@ -326,11 +331,7 @@ pub(super) fn el_get_child_nodes(
                     .collect()
             })
     })?;
-    let arr = JsArray::new(ctx);
-    for h in handles {
-        arr.push(make_element_object(h, ctx), ctx)?;
-    }
-    Ok(arr.into())
+    handles_to_js_array(handles, ctx)
 }
 
 pub(super) fn el_get_node_type(
@@ -384,4 +385,349 @@ pub(super) fn el_get_owner_doc(
 ) -> JsResult<JsValue> {
     ctx.global_object()
         .get(boa_engine::js_string!("document"), ctx)
+}
+
+pub(super) fn el_get_parent_element(
+    this: &JsValue,
+    _args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, ctx)?;
+    let found = with_doc_dom(ctx, handle.doc_id, |st| {
+        let node = st.dom.get_checked(handle.slot, handle.generation)?;
+        if node.parent == NO_NODE {
+            return None;
+        }
+        let parent = st.dom.get(node.parent)?;
+        matches!(parent.kind, NodeKind::Element { .. }).then_some(ElementHandle {
+            slot: parent.slot_index,
+            generation: parent.generation,
+            doc_id: handle.doc_id,
+        })
+    })?;
+    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, ctx).into()))
+}
+
+pub(super) fn el_has_attribute(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, ctx)?;
+    let name = args
+        .get_or_undefined(0)
+        .to_string(ctx)?
+        .to_std_string_escaped();
+    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+    check_string_limit(&name, max_bytes, "attribute name")?;
+    let has = with_doc_dom(ctx, handle.doc_id, |st| {
+        st.dom
+            .get_checked(handle.slot, handle.generation)
+            .is_some_and(|n| n.attr(&name).is_some())
+    })?;
+    Ok(JsValue::from(has))
+}
+
+fn find_descendants(
+    dom: &SlabDom,
+    root_slot: u32,
+    doc_id: Option<u32>,
+    limit: usize,
+    predicate: impl Fn(&NodeSlot) -> bool,
+) -> Vec<ElementHandle> {
+    let mut results = Vec::new();
+    let Some(root) = dom.get(root_slot) else {
+        return results;
+    };
+    let mut stack: Vec<u32> = root.children.iter().rev().copied().collect();
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= MAX_DESCENDANT_VISITS || results.len() >= limit {
+            break;
+        }
+        let Some(slot) = dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
+            continue;
+        }
+        if matches!(slot.kind, NodeKind::Element { .. }) && predicate(slot) {
+            results.push(ElementHandle {
+                slot: slot.slot_index,
+                generation: slot.generation,
+                doc_id,
+            });
+            if results.len() >= limit {
+                break;
+            }
+        }
+        for &child in slot.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    results
+}
+
+fn handles_to_js_array(handles: Vec<ElementHandle>, ctx: &mut Context) -> JsResult<JsValue> {
+    let arr = JsArray::new(ctx);
+    for h in handles {
+        arr.push(make_element_object(h, ctx), ctx)?;
+    }
+    Ok(arr.into())
+}
+
+fn parse_selector_arg(args: &[JsValue], ctx: &mut Context) -> JsResult<crate::css::SelectorList> {
+    let selector = args
+        .get_or_undefined(0)
+        .to_string(ctx)?
+        .to_std_string_escaped();
+    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+    check_string_limit(&selector, max_bytes, "selector")?;
+    parse_selector_list_strict(&selector)
+        .map_err(|()| make_dom_exception_error(ctx, "invalid selector", "SyntaxError"))
+}
+
+pub(super) fn el_query_selector(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, ctx)?;
+    let list = parse_selector_arg(args, ctx)?;
+    let found = with_doc_dom(ctx, handle.doc_id, |st| {
+        find_descendants(&st.dom, handle.slot, handle.doc_id, 1, |slot| {
+            selector_list_matches(&st.dom, slot.slot_index, &list)
+        })
+        .into_iter()
+        .next()
+    })?;
+    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, ctx).into()))
+}
+
+pub(super) fn el_query_selector_all(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, ctx)?;
+    let list = parse_selector_arg(args, ctx)?;
+    let handles = with_doc_dom(ctx, handle.doc_id, |st| {
+        find_descendants(
+            &st.dom,
+            handle.slot,
+            handle.doc_id,
+            MAX_DESCENDANT_RESULTS,
+            |slot| selector_list_matches(&st.dom, slot.slot_index, &list),
+        )
+    })?;
+    handles_to_js_array(handles, ctx)
+}
+
+pub(super) fn el_get_elements_by_tag_name(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, ctx)?;
+    let tag = args
+        .get_or_undefined(0)
+        .to_string(ctx)?
+        .to_std_string_escaped();
+    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+    check_string_limit(&tag, max_bytes, "tag name")?;
+    let match_all = tag == "*";
+    let handles = with_doc_dom(ctx, handle.doc_id, |st| {
+        find_descendants(
+            &st.dom,
+            handle.slot,
+            handle.doc_id,
+            MAX_DESCENDANT_RESULTS,
+            |slot| match_all || slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(&tag)),
+        )
+    })?;
+    handles_to_js_array(handles, ctx)
+}
+
+pub(super) fn el_get_elements_by_class_name(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, ctx)?;
+    let raw = args
+        .get_or_undefined(0)
+        .to_string(ctx)?
+        .to_std_string_escaped();
+    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+    check_string_limit(&raw, max_bytes, "class name")?;
+    let wanted: Vec<&str> = raw.split_ascii_whitespace().collect();
+    if wanted.is_empty() {
+        return Ok(JsArray::new(ctx).into());
+    }
+    let handles = with_doc_dom(ctx, handle.doc_id, |st| {
+        find_descendants(
+            &st.dom,
+            handle.slot,
+            handle.doc_id,
+            MAX_DESCENDANT_RESULTS,
+            |slot| {
+                slot.attr("class").is_some_and(|cls| {
+                    wanted
+                        .iter()
+                        .all(|w| cls.split_ascii_whitespace().any(|c| c == *w))
+                })
+            },
+        )
+    })?;
+    handles_to_js_array(handles, ctx)
+}
+
+pub(super) fn el_replace_children(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let parent = require_live_handle(this, ctx)?;
+    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+    let mut new_items: Vec<(Option<ElementHandle>, Option<String>)> =
+        Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(child) = read_handle_from_value(arg) {
+            new_items.push((Some(child), None));
+        } else {
+            let text = arg.to_string(ctx)?.to_std_string_escaped();
+            check_string_limit(&text, max_bytes, "replaceChildren text")?;
+            new_items.push((None, Some(text)));
+        }
+    }
+    let ok = with_doc_dom(ctx, parent.doc_id, |st| {
+        let Some(node) = st.dom.get_checked(parent.slot, parent.generation) else {
+            return true;
+        };
+        for (handle_opt, _) in &new_items {
+            if let Some(child) = handle_opt
+                && (child.doc_id != parent.doc_id
+                    || st.dom.get_checked(child.slot, child.generation).is_none()
+                    || is_ancestor_or_too_deep(&st.dom, child.slot, parent.slot))
+            {
+                return false;
+            }
+        }
+        let existing = node.children.clone();
+        for child in existing {
+            st.dom.detach(child);
+        }
+        for (handle_opt, text_opt) in new_items {
+            if let Some(child) = handle_opt {
+                st.dom.append_child(parent.slot, child.slot);
+            } else if let Some(text) = text_opt {
+                let txt_slot = st.dom.alloc_slot(NodeKind::Text(text), Vec::new());
+                st.dom.append_child(parent.slot, txt_slot);
+            }
+        }
+        st.dom_mutated = true;
+        true
+    })?;
+    if !ok {
+        return Err(make_dom_exception_error(
+            ctx,
+            "invalid child node in replaceChildren",
+            "HierarchyRequestError",
+        ));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn insert_cloned_children(
+    parsed: &SlabDom,
+    top_children: &[u32],
+    dom: &mut SlabDom,
+    target_parent: u32,
+    before: Option<u32>,
+) {
+    for &src_idx in top_children {
+        let prev_len = dom.get(target_parent).map_or(0, |n| n.children.len());
+        clone_subtree_into(parsed, src_idx, dom, target_parent, 0);
+        if let Some(anchor) = before
+            && let Some(new_slot) = dom
+                .get(target_parent)
+                .and_then(|n| n.children.get(prev_len).copied())
+        {
+            dom.insert_before(target_parent, new_slot, anchor);
+        }
+    }
+}
+
+pub(super) fn el_insert_adjacent_html(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, ctx)?;
+    let position = args
+        .get_or_undefined(0)
+        .to_string(ctx)?
+        .to_std_string_escaped()
+        .to_ascii_lowercase();
+    if !matches!(
+        position.as_str(),
+        "beforebegin" | "afterbegin" | "beforeend" | "afterend"
+    ) {
+        return Err(make_dom_exception_error(
+            ctx,
+            "invalid insertAdjacentHTML position",
+            "SyntaxError",
+        ));
+    }
+    let html = args
+        .get_or_undefined(1)
+        .to_string(ctx)?
+        .to_std_string_escaped();
+    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+    check_string_limit(&html, max_bytes, "insertAdjacentHTML")?;
+    with_doc_dom(ctx, handle.doc_id, |st| {
+        let Some(node) = st.dom.get_checked(handle.slot, handle.generation) else {
+            return;
+        };
+        let parent_slot = node.parent;
+        if matches!(position.as_str(), "beforebegin" | "afterend") && parent_slot == NO_NODE {
+            return;
+        }
+        let parsed =
+            parse_html_chunked(&format!("<!doctype html><html><body>{html}</body></html>"));
+        let Some(body_slot) = parsed
+            .iter_slots()
+            .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
+            .map(|s| s.slot_index)
+        else {
+            return;
+        };
+        let top = parsed
+            .get(body_slot)
+            .map_or_else(Vec::new, |b| b.children.clone());
+        match position.as_str() {
+            "beforeend" => insert_cloned_children(&parsed, &top, &mut st.dom, handle.slot, None),
+            "afterbegin" => {
+                let first = st
+                    .dom
+                    .get(handle.slot)
+                    .and_then(|n| n.children.first().copied());
+                insert_cloned_children(&parsed, &top, &mut st.dom, handle.slot, first);
+            }
+            "beforebegin" => {
+                insert_cloned_children(&parsed, &top, &mut st.dom, parent_slot, Some(handle.slot));
+            }
+            "afterend" => {
+                let next = st.dom.get(parent_slot).and_then(|p| {
+                    let pos = p.children.iter().position(|&c| c == handle.slot)?;
+                    p.children.get(pos + 1).copied()
+                });
+                insert_cloned_children(&parsed, &top, &mut st.dom, parent_slot, next);
+            }
+            _ => return,
+        }
+        st.dom_mutated = true;
+    })?;
+    Ok(JsValue::undefined())
 }

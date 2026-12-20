@@ -40,31 +40,69 @@ pub(crate) fn install_dom_constructors(
     context: &mut Context,
     window_obj: &JsObject,
 ) -> JsResult<()> {
+    let mut node_proto: Option<JsObject> = None;
+    let mut element_proto: Option<JsObject> = None;
     for name in [
         "NodeList",
         "HTMLCollection",
         "Node",
         "Element",
         "HTMLElement",
+        "Document",
     ] {
-        let ctor = FunctionObjectBuilder::new(
+        let ctor: JsObject = FunctionObjectBuilder::new(
             context.realm(),
             NativeFunction::from_fn_ptr(illegal_dom_ctor),
         )
         .name(JsString::from(name))
         .length(0)
         .constructor(true)
-        .build();
-        if name == "Node" {
-            for (k, v) in [
-                ("ELEMENT_NODE", 1),
-                ("TEXT_NODE", 3),
-                ("COMMENT_NODE", 8),
-                ("DOCUMENT_NODE", 9),
-                ("DOCUMENT_FRAGMENT_NODE", 11),
-            ] {
-                ctor.set(JsString::from(k), JsValue::from(v), false, context)?;
+        .build()
+        .into();
+        let proto = match ctor.get(js_string!("prototype"), context)?.as_object() {
+            Some(existing) => existing,
+            None => {
+                let created = ObjectInitializer::new(context)
+                    .property(
+                        js_string!("constructor"),
+                        ctor.clone(),
+                        Attribute::WRITABLE | Attribute::CONFIGURABLE,
+                    )
+                    .build();
+                ctor.set(js_string!("prototype"), created.clone(), false, context)?;
+                created
             }
+        };
+        match name {
+            "Node" => {
+                node_proto = Some(proto);
+                for (k, v) in [
+                    ("ELEMENT_NODE", 1),
+                    ("TEXT_NODE", 3),
+                    ("COMMENT_NODE", 8),
+                    ("DOCUMENT_NODE", 9),
+                    ("DOCUMENT_FRAGMENT_NODE", 11),
+                ] {
+                    ctor.set(JsString::from(k), JsValue::from(v), false, context)?;
+                }
+            }
+            "Element" => {
+                if let Some(np) = node_proto.clone() {
+                    proto.set_prototype(Some(np));
+                }
+                element_proto = Some(proto);
+            }
+            "HTMLElement" => {
+                if let Some(ep) = element_proto.clone() {
+                    proto.set_prototype(Some(ep));
+                }
+            }
+            "Document" => {
+                if let Some(np) = node_proto.clone() {
+                    proto.set_prototype(Some(np));
+                }
+            }
+            _ => {}
         }
         window_obj.set(JsString::from(name), ctor.clone(), false, context)?;
         context.register_global_property(JsString::from(name), ctor, Attribute::all())?;

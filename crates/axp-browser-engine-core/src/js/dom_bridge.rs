@@ -34,8 +34,9 @@ use crate::js::iframe::{
     ChildFrameDoc, ChildWindowStore, DocumentHandle, read_doc_id, with_doc_dom,
 };
 use crate::js::location::{
-    document_get_base_uri, document_get_default_view, document_get_ready_state,
-    install_post_message_queue, window_post_message,
+    document_get_base_uri, document_get_default_view, document_get_location,
+    document_get_ready_state, install_dom_parser_api, install_post_message_queue,
+    window_post_message,
 };
 use crate::js::media_mse::install_blob_api;
 use crate::js::observer::{
@@ -247,6 +248,7 @@ pub(crate) fn install_dom_globals(
     window_obj.set(js_string!("document"), document_obj.clone(), false, context)?;
 
     install_dom_constructors(context, &window_obj)?;
+    install_dom_parser_api(context, &window_obj)?;
     install_post_message_queue(context);
     install_event_constructors(context, &window_obj)?;
     install_window_web_apis(context, &window_obj)?;
@@ -299,6 +301,7 @@ pub(crate) fn build_document_object_for(context: &mut Context, doc_id: Option<u3
     let ready_getter = make_accessor_fn(context, "get readyState", 0, document_get_ready_state);
     let base_uri_getter = make_accessor_fn(context, "get baseURI", 0, document_get_base_uri);
     let view_getter = make_accessor_fn(context, "get defaultView", 0, document_get_default_view);
+    let location_getter = make_accessor_fn(context, "get location", 0, document_get_location);
 
     let accessor_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
     let mut builder = ObjectInitializer::with_native_data(DocumentHandle { doc_id }, context);
@@ -332,6 +335,12 @@ pub(crate) fn build_document_object_for(context: &mut Context, doc_id: Option<u3
         .accessor(
             js_string!("defaultView"),
             Some(view_getter),
+            None,
+            accessor_attrs,
+        )
+        .accessor(
+            js_string!("location"),
+            Some(location_getter),
             None,
             accessor_attrs,
         )

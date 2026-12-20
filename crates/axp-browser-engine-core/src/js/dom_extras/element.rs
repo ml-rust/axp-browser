@@ -17,10 +17,12 @@ use crate::js::iframe::with_doc_dom;
 
 use super::style::element_get_style;
 use super::traversal::{
-    el_get_checked, el_get_child_nodes, el_get_dataset, el_get_last_el_child, el_get_next_el_sib,
-    el_get_node_name, el_get_node_type, el_get_owner_doc, el_get_prev_el_sib, el_get_scroll_top,
-    el_get_tbodies, el_insert_cell, el_insert_row, el_noop, el_replace_child, el_set_checked,
-    el_set_scroll_top,
+    el_get_checked, el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name,
+    el_get_elements_by_tag_name, el_get_last_el_child, el_get_next_el_sib, el_get_node_name,
+    el_get_node_type, el_get_owner_doc, el_get_parent_element, el_get_prev_el_sib,
+    el_get_scroll_top, el_get_tbodies, el_has_attribute, el_insert_adjacent_html, el_insert_cell,
+    el_insert_row, el_noop, el_query_selector, el_query_selector_all, el_replace_child,
+    el_replace_children, el_set_checked, el_set_scroll_top,
 };
 use super::window::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
 
@@ -64,6 +66,7 @@ pub(crate) struct ExtraElementAccessors {
     node_type_g: boa_engine::object::builtins::JsFunction,
     node_name_g: boa_engine::object::builtins::JsFunction,
     owner_doc_g: boa_engine::object::builtins::JsFunction,
+    parent_el_g: boa_engine::object::builtins::JsFunction,
 }
 
 /// Build extra element accessors before borrowing `context` for `ObjectInitializer`.
@@ -94,6 +97,7 @@ pub(crate) fn build_extra_element_accessors(context: &mut Context) -> ExtraEleme
         node_type_g: build_fn(context, "get nodeType", 0, el_get_node_type),
         node_name_g: build_fn(context, "get nodeName", 0, el_get_node_name),
         owner_doc_g: build_fn(context, "get ownerDocument", 0, el_get_owner_doc),
+        parent_el_g: build_fn(context, "get parentElement", 0, el_get_parent_element),
     }
 }
 
@@ -168,40 +172,32 @@ pub(crate) fn attach_extra_element_apis(
             attrs,
         )
         .accessor(js_string!("dataset"), Some(acc.dataset_g), None, attrs)
-        .accessor(js_string!("tBodies"), Some(acc.tbodies_g), None, attrs)
-        .accessor(
-            js_string!("nextElementSibling"),
-            Some(acc.next_el_g),
-            None,
-            attrs,
-        )
-        .accessor(
-            js_string!("previousElementSibling"),
-            Some(acc.prev_el_g),
-            None,
-            attrs,
-        )
-        .accessor(
-            js_string!("lastElementChild"),
-            Some(acc.last_el_g),
-            None,
-            attrs,
-        )
-        .accessor(
-            js_string!("childNodes"),
-            Some(acc.child_nodes_g),
-            None,
-            attrs,
-        )
-        .accessor(js_string!("nodeType"), Some(acc.node_type_g), None, attrs)
-        .accessor(js_string!("nodeName"), Some(acc.node_name_g), None, attrs)
-        .accessor(
-            js_string!("ownerDocument"),
-            Some(acc.owner_doc_g),
-            None,
-            attrs,
-        );
+        .accessor(js_string!("tBodies"), Some(acc.tbodies_g), None, attrs);
+    attach_node_relation_accessors(
+        builder,
+        [
+            ("nextElementSibling", acc.next_el_g),
+            ("previousElementSibling", acc.prev_el_g),
+            ("lastElementChild", acc.last_el_g),
+            ("childNodes", acc.child_nodes_g),
+            ("nodeType", acc.node_type_g),
+            ("nodeName", acc.node_name_g),
+            ("ownerDocument", acc.owner_doc_g),
+            ("parentElement", acc.parent_el_g),
+        ],
+        attrs,
+    );
     attach_extra_element_methods(builder);
+}
+
+fn attach_node_relation_accessors(
+    builder: &mut ObjectInitializer<'_>,
+    entries: [(&str, boa_engine::object::builtins::JsFunction); 8],
+    attrs: Attribute,
+) {
+    for (name, getter) in entries {
+        builder.accessor(JsString::from(name), Some(getter), None, attrs);
+    }
 }
 
 fn attach_extra_element_methods(builder: &mut ObjectInitializer<'_>) {
@@ -247,6 +243,41 @@ fn attach_extra_element_methods(builder: &mut ObjectInitializer<'_>) {
             NativeFunction::from_fn_ptr(element_set_attribute_ns),
             js_string!("setAttributeNS"),
             3,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_has_attribute),
+            js_string!("hasAttribute"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_query_selector),
+            js_string!("querySelector"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_query_selector_all),
+            js_string!("querySelectorAll"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_get_elements_by_tag_name),
+            js_string!("getElementsByTagName"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_get_elements_by_class_name),
+            js_string!("getElementsByClassName"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_replace_children),
+            js_string!("replaceChildren"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_insert_adjacent_html),
+            js_string!("insertAdjacentHTML"),
+            2,
         );
 }
 
@@ -455,7 +486,7 @@ fn element_set_inner_html(
     })?;
     Ok(JsValue::undefined())
 }
-fn clone_subtree_into(
+pub(super) fn clone_subtree_into(
     src_dom: &SlabDom,
     src_idx: u32,
     dst_dom: &mut SlabDom,
