@@ -23,6 +23,8 @@ const NETWORK_EMPTY: u32 = 0;
 const NETWORK_IDLE: u32 = 1;
 const HAVE_NOTHING: u32 = 0;
 const HAVE_METADATA: u32 = 1;
+const HAVE_CURRENT_DATA: u32 = 2;
+const HAVE_ENOUGH_DATA: u32 = 4;
 
 /// Per-element state for `<video>` and `<audio>` nodes.
 #[derive(Debug, Clone)]
@@ -139,6 +141,7 @@ pub(crate) struct MediaAccessors {
     vw_g: boa_engine::object::builtins::JsFunction,
     vh_g: boa_engine::object::builtins::JsFunction,
     buf_g: boa_engine::object::builtins::JsFunction,
+    mk_g: boa_engine::object::builtins::JsFunction,
 }
 
 /// Build `HTMLMediaElement` accessor functions on `context`.
@@ -163,6 +166,7 @@ pub(crate) fn build_media_accessors(context: &mut Context) -> MediaAccessors {
         vw_g: make_accessor_fn(context, "get videoWidth", 0, media_get_video_width),
         vh_g: make_accessor_fn(context, "get videoHeight", 0, media_get_video_height),
         buf_g: make_accessor_fn(context, "get buffered", 0, media_get_buffered),
+        mk_g: make_accessor_fn(context, "get mediaKeys", 0, media_get_media_keys),
     }
 }
 
@@ -188,6 +192,11 @@ pub(crate) fn attach_media_element_api(builder: &mut ObjectInitializer<'_>, acc:
         .function(
             NativeFunction::from_fn_ptr(media_can_play_type),
             js_string!("canPlayType"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(media_set_media_keys),
+            js_string!("setMediaKeys"),
             1,
         )
         .accessor(js_string!("src"), Some(acc.src_g), Some(acc.src_s), attrs)
@@ -223,7 +232,8 @@ pub(crate) fn attach_media_element_api(builder: &mut ObjectInitializer<'_>, acc:
         .accessor(js_string!("networkState"), Some(acc.net_g), None, attrs)
         .accessor(js_string!("videoWidth"), Some(acc.vw_g), None, attrs)
         .accessor(js_string!("videoHeight"), Some(acc.vh_g), None, attrs)
-        .accessor(js_string!("buffered"), Some(acc.buf_g), None, attrs);
+        .accessor(js_string!("buffered"), Some(acc.buf_g), None, attrs)
+        .accessor(js_string!("mediaKeys"), Some(acc.mk_g), None, attrs);
 }
 
 fn ensure_media_state(
@@ -543,9 +553,30 @@ fn media_get_ready_state(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    Ok(JsValue::from(read_media_state(&handle, context, |st| {
-        st.ready_state
-    })?))
+    let (src, stored_state) =
+        read_media_state(&handle, context, |st| (st.src.clone(), st.ready_state))?;
+    let effective = if !src.is_empty()
+        && let Some(store) = context.get_data::<MediaStore>()
+        && let Ok(urls) = store.object_urls.try_borrow()
+        && let Some(ms_rc) = urls.get(&src)
+        && let Ok(ms) = ms_rc.try_borrow()
+    {
+        let max_end = ms
+            .combined_buffered()
+            .into_iter()
+            .map(|(_, e)| e)
+            .fold(0.0_f64, f64::max);
+        if max_end >= 1.0 || (max_end > 0.0 && ms.ready_state == "ended") {
+            HAVE_ENOUGH_DATA
+        } else if max_end > 0.0 {
+            HAVE_CURRENT_DATA
+        } else {
+            stored_state
+        }
+    } else {
+        stored_state
+    };
+    Ok(JsValue::from(effective))
 }
 
 fn media_get_network_state(
@@ -600,6 +631,46 @@ fn media_get_buffered(
         elem_ranges
     };
     Ok(build_time_ranges_object(ranges, context).into())
+}
+
+fn media_get_media_keys(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let _ = require_live_handle(this, context)?;
+    let obj = this
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid HTMLMediaElement receiver"))?;
+    let val = obj.get(js_string!("__axp_media_keys"), context)?;
+    if val.is_undefined() {
+        Ok(JsValue::null())
+    } else {
+        Ok(val)
+    }
+}
+
+fn media_set_media_keys(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let _ = require_live_handle(this, context)?;
+    let keys = args.get_or_undefined(0);
+    let stored = if keys.is_null_or_undefined() {
+        JsValue::null()
+    } else if crate::js::web_std::is_media_keys_object(keys) {
+        keys.clone()
+    } else {
+        let err =
+            JsNativeError::typ().with_message("setMediaKeys requires a MediaKeys object or null");
+        return Ok(JsPromise::reject(err, context).into());
+    };
+    let obj = this
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid HTMLMediaElement receiver"))?;
+    obj.set(js_string!("__axp_media_keys"), stored, false, context)?;
+    Ok(JsPromise::resolve(JsValue::undefined(), context).into())
 }
 
 #[cfg(test)]

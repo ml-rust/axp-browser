@@ -17,7 +17,13 @@ use crate::js::web_apis::make_dom_exception_error;
 
 /// Aggregate byte quota for all `SourceBuffer` appends within one `MediaSource` (`16 MiB`).
 const MAX_MSE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SOURCE_BUFFERS: usize = 16;
+const MAX_SB_LISTENERS: u64 = 32;
+const MAX_SB_EVENT_TYPE_BYTES: usize = 64;
+const MAX_SB_EVENT_DEPTH: u32 = 8;
 const BYTES_PER_SECOND_ESTIMATE: f64 = 65_536.0;
+const HAVE_CURRENT_DATA: u32 = 2;
+const HAVE_ENOUGH_DATA: u32 = 4;
 
 /// Internal state for a single `SourceBuffer`.
 #[derive(Debug, Clone)]
@@ -25,6 +31,7 @@ pub(crate) struct SourceBufferState {
     pub(crate) _mime: String,
     pub(crate) byte_len: usize,
     pub(crate) buffered: Vec<(f64, f64)>,
+    pub(crate) event_depth: u32,
 }
 
 /// Internal state for a `MediaSource` instance.
@@ -352,12 +359,25 @@ fn ms_add_source_buffer(
         _mime: mime,
         byte_len: 0,
         buffered: Vec::new(),
+        event_depth: 0,
     }));
-    {
+    let full = {
         let mut state = rc
             .try_borrow_mut()
             .map_err(|_| JsNativeError::error().with_message("MediaSource re-entrancy error"))?;
-        state.source_buffers.push(sb.clone());
+        if state.source_buffers.len() >= MAX_SOURCE_BUFFERS {
+            true
+        } else {
+            state.source_buffers.push(sb.clone());
+            false
+        }
+    };
+    if full {
+        return Err(make_dom_exception_error(
+            context,
+            "Maximum number of SourceBuffers (16) exceeded",
+            "QuotaExceededError",
+        ));
     }
     Ok(build_source_buffer_object(rc, sb, context).into())
 }
@@ -387,7 +407,166 @@ fn build_source_buffer_object(
             js_string!("appendBuffer"),
             1,
         )
+        .function(
+            NativeFunction::from_fn_ptr(sb_add_event_listener),
+            js_string!("addEventListener"),
+            2,
+        )
         .build()
+}
+
+fn sb_add_event_listener(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let event_type = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    if event_type.len() > MAX_SB_EVENT_TYPE_BYTES {
+        return Err(make_dom_exception_error(
+            context,
+            "SourceBuffer event type exceeds maximum length (64 bytes)",
+            "TypeError",
+        ));
+    }
+    let Some(cb) = args.get_or_undefined(1).as_callable() else {
+        return Ok(JsValue::undefined());
+    };
+    let obj = this
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid SourceBuffer receiver"))?;
+    let key = JsString::from(format!("__axp_sb_on_{event_type}"));
+    let arr = match obj.get(key.clone(), context)? {
+        val if val.is_object() => JsArray::from_object(
+            val.as_object()
+                .ok_or_else(|| JsNativeError::error().with_message("listener list invalid"))?,
+        )?,
+        _ => {
+            let created = JsArray::new(context);
+            obj.set(key, created.clone(), false, context)?;
+            created
+        }
+    };
+    if arr.length(context)? >= MAX_SB_LISTENERS {
+        return Err(make_dom_exception_error(
+            context,
+            "Maximum SourceBuffer event listeners (32) exceeded",
+            "QuotaExceededError",
+        ));
+    }
+    arr.push(cb, context)?;
+    Ok(JsValue::undefined())
+}
+
+struct EventDepthGuard {
+    state: Rc<RefCell<SourceBufferState>>,
+}
+
+impl Drop for EventDepthGuard {
+    fn drop(&mut self) {
+        if let Ok(mut sb) = self.state.try_borrow_mut() {
+            sb.event_depth = sb.event_depth.saturating_sub(1);
+        }
+    }
+}
+
+fn sb_fire_event(
+    this_obj: &JsObject,
+    sb_rc: &Rc<RefCell<SourceBufferState>>,
+    event_type: &str,
+    context: &mut Context,
+) -> JsResult<()> {
+    let depth_exceeded = {
+        let mut sb = sb_rc
+            .try_borrow_mut()
+            .map_err(|_| JsNativeError::error().with_message("SourceBuffer re-entrancy error"))?;
+        if sb.event_depth >= MAX_SB_EVENT_DEPTH {
+            true
+        } else {
+            sb.event_depth = sb.event_depth.saturating_add(1);
+            false
+        }
+    };
+    if depth_exceeded {
+        return Err(make_dom_exception_error(
+            context,
+            "SourceBuffer event dispatch depth exceeded",
+            "InvalidStateError",
+        ));
+    }
+    let _depth_guard = EventDepthGuard {
+        state: sb_rc.clone(),
+    };
+    let key = JsString::from(format!("__axp_sb_on_{event_type}"));
+    let listeners = this_obj.get(key, context)?;
+    let Some(list_obj) = listeners.as_object() else {
+        return Ok(());
+    };
+    let len = list_obj
+        .get(js_string!("length"), context)?
+        .to_u32(context)?;
+    let event = ObjectInitializer::new(context)
+        .property(
+            js_string!("type"),
+            JsString::from(event_type),
+            Attribute::all(),
+        )
+        .build();
+    for idx in 0..len {
+        let cb = list_obj.get(idx, context)?;
+        if let Some(callable) = cb.as_callable() {
+            let _ = callable.call(&this_obj.clone().into(), &[event.clone().into()], context)?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_attached_elements_ready_state(
+    parent_rc: &Rc<RefCell<MediaSourceState>>,
+    context: &Context,
+) {
+    let (max_end, ended) = match parent_rc.try_borrow() {
+        Ok(ms) => {
+            let end = ms
+                .combined_buffered()
+                .into_iter()
+                .map(|(_, e)| e)
+                .fold(0.0_f64, f64::max);
+            (end, ms.ready_state == "ended")
+        }
+        Err(_) => return,
+    };
+    if max_end <= 0.0 {
+        return;
+    }
+    let next_state = if max_end >= 1.0 || ended {
+        HAVE_ENOUGH_DATA
+    } else {
+        HAVE_CURRENT_DATA
+    };
+    let Some(store) = context.get_data::<MediaStore>() else {
+        return;
+    };
+    let matching_urls: Vec<String> = match store.object_urls.try_borrow() {
+        Ok(urls) => urls
+            .iter()
+            .filter(|(_, rc)| Rc::ptr_eq(rc, parent_rc))
+            .map(|(url, _)| url.clone())
+            .collect(),
+        Err(_) => return,
+    };
+    if matching_urls.is_empty() {
+        return;
+    }
+    if let Ok(mut elements) = store.elements.try_borrow_mut() {
+        for elem in elements.values_mut() {
+            if matching_urls.iter().any(|u| u == &elem.src) && elem.ready_state < next_state {
+                elem.ready_state = next_state;
+            }
+        }
+    }
 }
 
 fn sb_get_updating(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
@@ -449,13 +628,20 @@ fn sb_append_buffer(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
             "QuotaExceededError",
         ));
     }
-    let mut sb = sb_rc
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("SourceBuffer re-entrancy error"))?;
-    sb.byte_len = sb.byte_len.saturating_add(add_len);
-    if sb.byte_len > 0 {
-        let end = (sb.byte_len as f64 / BYTES_PER_SECOND_ESTIMATE).max(0.001);
-        sb.buffered = vec![(0.0, end)];
+    let sb_obj = this
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid SourceBuffer receiver"))?;
+    {
+        let mut sb = sb_rc
+            .try_borrow_mut()
+            .map_err(|_| JsNativeError::error().with_message("SourceBuffer re-entrancy error"))?;
+        sb.byte_len = sb.byte_len.saturating_add(add_len);
+        if sb.byte_len > 0 {
+            let end = (sb.byte_len as f64 / BYTES_PER_SECOND_ESTIMATE).max(0.001);
+            sb.buffered = vec![(0.0, end)];
+        }
     }
+    sync_attached_elements_ready_state(&parent_rc, context);
+    sb_fire_event(&sb_obj, &sb_rc, "updateend", context)?;
     Ok(JsValue::undefined())
 }

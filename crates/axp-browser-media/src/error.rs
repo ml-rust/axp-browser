@@ -42,6 +42,9 @@ pub enum MediaError {
     /// Requested codec or pixel format is not supported.
     #[error("unsupported media codec: {0}")]
     UnsupportedCodec(String),
+    /// Requested media feature, key system, or external CDM is not supported.
+    #[error("unsupported media capability: {0}")]
+    Unsupported(String),
     /// Input or queue exceeded a bounded media resource limit.
     #[error("media resource limit exceeded: {0}")]
     ResourceLimit(String),

@@ -17,6 +17,7 @@ use crate::js::realtime::install_realtime_apis;
 use super::abort_sched::install_abort_and_sched;
 use super::canvas::install_canvas_store;
 use super::collections::install_collections;
+use super::eme::install_eme_apis;
 use super::url::install_url_apis;
 
 pub(super) const MAX_COLLECTION_ENTRIES: usize = 256;
@@ -27,6 +28,7 @@ pub(crate) fn install_web_std_apis(context: &mut Context, window_obj: &JsObject)
     install_media_store(context);
     install_url_apis(context, window_obj)?;
     install_media_source_api(context, window_obj)?;
+    install_eme_apis(context, window_obj)?;
     install_collections(context, window_obj)?;
     install_abort_and_sched(context, window_obj)?;
     install_indexed_db(context, window_obj)?;

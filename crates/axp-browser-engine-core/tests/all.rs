@@ -2525,3 +2525,91 @@ fn devtools_console_repl_persists_globals_mutates_dom_logs_and_bounds_expr()
 
     Ok(())
 }
+
+#[tokio::test]
+async fn js_eme_clearkey_and_mse_ready_state_progression() -> TestResult {
+    let html = r#"<!doctype html><html><body><video id="player"></video><div id="out">pending</div>
+        <script>
+            var v = document.getElementById('player');
+            var ms = new MediaSource();
+            var url = URL.createObjectURL(ms);
+            v.src = url;
+            var initialReady = v.readyState;
+
+            var sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+            var updateEndCount = 0;
+            sb.addEventListener('updateend', function(ev) {
+                if (ev.type === 'updateend') {
+                    updateEndCount += 1;
+                }
+            });
+
+            // 32 KiB -> 0.5s buffered -> HAVE_CURRENT_DATA (2)
+            sb.appendBuffer(new Uint8Array(32768));
+            var midReady = v.readyState;
+            var midEnd = sb.buffered.end(0);
+
+            // +64 KiB -> 1.5s buffered -> HAVE_ENOUGH_DATA (4)
+            sb.appendBuffer(new Uint8Array(65536));
+            var finalReady = v.readyState;
+            var finalLen = v.buffered.length;
+            var finalEnd = v.buffered.end(0);
+
+            var out = document.getElementById('out');
+            var emeStatus = 'pending';
+            navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{ initDataTypes: ['cenc'] }])
+                .then(function(access) {
+                    if (access.keySystem !== 'org.w3.clearkey') {
+                        throw new Error('unexpected keySystem: ' + access.keySystem);
+                    }
+                    return access.createMediaKeys();
+                })
+                .then(function(keys) {
+                    return v.setMediaKeys(keys).then(function() {
+                        if (v.mediaKeys !== keys) {
+                            throw new Error('mediaKeys mismatch');
+                        }
+                        var session = keys.createSession();
+                        return session.generateRequest('cenc', new Uint8Array([1, 2, 3, 4]))
+                            .then(function() {
+                                if (session.sessionId.indexOf('clearkey-') !== 0) {
+                                    throw new Error('bad sessionId: ' + session.sessionId);
+                                }
+                                return session.update(new Uint8Array([123, 125]));
+                            })
+                            .then(function() {
+                                return session.close();
+                            });
+                    });
+                })
+                .then(function() {
+                    return navigator.requestMediaKeySystemAccess('com.example.unknown', [{ initDataTypes: ['cenc'] }])
+                        .then(
+                            function() { throw new Error('unknown keySystem must reject'); },
+                            function(err) {
+                                emeStatus = err.name;
+                                out.setText(
+                                    'init=' + initialReady
+                                    + ';mid=' + midReady
+                                    + ';final=' + finalReady
+                                    + ';len=' + finalLen
+                                    + ';midEnd=' + midEnd.toFixed(1)
+                                    + ';finalEnd=' + finalEnd.toFixed(1)
+                                    + ';ue=' + updateEndCount
+                                    + ';eme=' + emeStatus
+                                );
+                            }
+                        );
+                });
+        </script></body></html>"#;
+
+    let mut dom = parse_html_chunked(html);
+    let _outcome = execute_document_scripts(&mut dom, JsLimits::default())?;
+    let out_slot = find_slot_by_id(&dom, "out").ok_or("missing #out element")?;
+    let text = dom.text_content(out_slot);
+    assert_eq!(
+        text,
+        "init=1;mid=2;final=4;len=1;midEnd=0.5;finalEnd=1.5;ue=2;eme=NotSupportedError"
+    );
+    Ok(())
+}

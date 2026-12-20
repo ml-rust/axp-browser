@@ -7,7 +7,9 @@ mod demux_bridge;
 mod demux_mp4;
 mod demux_wav;
 mod demux_y4m;
+mod eme;
 mod error;
+mod live_pump;
 mod pdf;
 mod playback;
 mod video;
@@ -27,7 +29,13 @@ pub use demux_bridge::{
 pub use demux_mp4::{MAX_MP4_BOXES, MAX_MP4_DEPTH, Mp4BoxInspector, Mp4Inspection, Mp4TrackInfo};
 pub use demux_wav::{AudioChunk, MAX_WAV_CHUNK_FRAMES, WavDemuxer};
 pub use demux_y4m::{MAX_Y4M_DIMENSION, Y4mDemuxer};
+pub use eme::{
+    CLEAR_KEY_SYSTEM_ID, CdmAdapter, CdmKey, CdmSession, ClearKeyCdm, ExternalCdmAdapter,
+    KeySystemId, MAX_CDM_KEYS_PER_SESSION, MAX_CDM_SESSIONS, MAX_LICENSE_BYTES,
+    PLAYREADY_KEY_SYSTEM_ID, WIDEVINE_KEY_SYSTEM_ID, aes128_ctr_apply, parse_clearkey_jwk_license,
+};
 pub use error::MediaError;
+pub use live_pump::{DemuxSegmentSummary, LiveMediaPipeline, MAX_DEMUXED_PACKETS, MediaReadyState};
 pub use pdf::encode_rgba_to_pdf;
 pub use playback::{
     DEFAULT_MAX_VIDEO_QUEUE, HwDecodeCapability, MediaPlaybackSession, probe_hw_decode_capabilities,

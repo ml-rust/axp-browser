@@ -155,3 +155,103 @@ fn ml_rust_media_bridges_end_to_end() -> Result<(), MediaError> {
     assert_eq!(bridge.clock().samples_played(), 64);
     Ok(())
 }
+
+#[test]
+fn live_media_pipeline_pumps_demux_audio_and_synced_video() -> Result<(), MediaError> {
+    let mut pipeline = axp_browser_media::LiveMediaPipeline::new(
+        axp_browser_media::StreamingDemuxFormat::FragmentedMp4,
+        128 * 1024,
+        48_000,
+        1,
+        2_048,
+        8,
+    )?;
+    assert_eq!(
+        pipeline.ready_state(),
+        axp_browser_media::MediaReadyState::HaveNothing
+    );
+
+    let ftyp = [
+        0, 0, 0, 16, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0,
+    ];
+    let summary = pipeline.push_mse_segment(&ftyp)?;
+    assert_eq!(summary.bytes_ingested, ftyp.len());
+    assert!(summary.ready_state >= axp_browser_media::MediaReadyState::HaveMetadata);
+
+    pipeline.play();
+    let frame_early = axp_browser_media::VideoPlaneFrame {
+        width: 2,
+        height: 2,
+        pts_us: 10_000,
+        format: axp_browser_media::VideoPixelFormat::Yuv420p,
+        color_matrix: axp_browser_media::ColorMatrix::Bt601,
+        y_plane: vec![16; 4],
+        u_plane: vec![128; 1],
+        v_plane: vec![128; 1],
+    };
+    let frame_late = axp_browser_media::VideoPlaneFrame {
+        pts_us: 50_000,
+        ..frame_early.clone()
+    };
+    pipeline.push_decoded_video_frame(frame_early)?;
+    pipeline.push_decoded_video_frame(frame_late)?;
+    assert!(pipeline.present_synced_video_frame().is_none());
+
+    // 960 samples at 48 kHz = 20_000 us.
+    let pushed = pipeline.push_decoded_audio_pcm(&vec![0.25_f32; 960])?;
+    assert_eq!(pushed, 960);
+    assert_eq!(pipeline.audio_clock_pts_us(), 20_000);
+
+    let synced = pipeline.present_synced_video_frame();
+    assert_eq!(synced.map(|f| f.pts_us), Some(10_000));
+
+    let mut out = vec![0.0_f32; 960];
+    let drained = pipeline.drain_audio_to_output(&mut out);
+    assert_eq!(drained, 960);
+    assert!((out[0] - 0.25).abs() < 1e-5);
+    assert_eq!(
+        pipeline.session().clock().current_pts_us(),
+        pipeline.audio_clock_pts_us()
+    );
+    Ok(())
+}
+
+#[test]
+fn clearkey_cdm_jwk_aes128_ctr_roundtrip_and_external_boundary() -> Result<(), MediaError> {
+    use axp_browser_media::CdmAdapter;
+
+    // 16-byte key id (0x00..=0x0f) and key (0x10..=0x1f) as unpadded base64url.
+    let kid: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let key: [u8; 16] = core::array::from_fn(|i| 0x10 + i as u8);
+    let cdm_key = axp_browser_media::CdmKey::new(kid, key);
+    let dbg = format!("{cdm_key:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("16, 17, 18"));
+
+    let license =
+        r#"{"keys":[{"kty":"oct","kid":"AAECAwQFBgcICQoLDA0ODw","k":"EBESExQVFhcYGRobHB0eHw"}]}"#;
+    let mut cdm = axp_browser_media::ClearKeyCdm::new();
+    let session_id = cdm.create_session(b"pssh-init-data")?;
+    let loaded = cdm.update_license(&session_id, license.as_bytes())?;
+    assert_eq!(loaded, 1);
+
+    let iv = [0x01u8; 16];
+    let plaintext = b"AXP encrypted media sample payload 12345";
+    let mut buf = plaintext.to_vec();
+    axp_browser_media::aes128_ctr_apply(&key, &iv, &mut buf);
+    assert_ne!(&buf[..], &plaintext[..]);
+
+    cdm.decrypt_sample(&session_id, &kid, &iv, &mut buf)?;
+    assert_eq!(&buf[..], &plaintext[..]);
+
+    let session_dbg = format!("{:?}", cdm.session(&session_id));
+    assert!(!session_dbg.contains("16, 17, 18"));
+    cdm.close_session(&session_id)?;
+
+    let missing_wv = axp_browser_media::ExternalCdmAdapter::new(
+        axp_browser_media::KeySystemId::Widevine,
+        "/nonexistent/path/libwidevinecdm.so",
+    );
+    assert!(matches!(missing_wv, Err(MediaError::Unsupported(_))));
+    Ok(())
+}
