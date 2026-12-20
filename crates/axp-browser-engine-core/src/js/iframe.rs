@@ -29,6 +29,7 @@ use crate::js::iframe_lifecycle::{
 pub(crate) use crate::js::iframe_lifecycle::{
     dispatch_iframe_lifecycle_and_load, eval_child_script_in_context, record_child_listener,
 };
+use crate::js::location::{compute_next_hash, compute_next_href, compute_next_search};
 
 /// Minimal HTML document created synchronously for `about:blank` / src-less `<iframe>`s.
 pub(crate) const ABOUT_BLANK_HTML: &str = "<!doctype html><html><head></head><body></body></html>";
@@ -462,20 +463,24 @@ fn build_child_location(
 ) -> JsObject {
     type LocFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
     let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let getters: &[(&str, LocFn)] = &[
-        ("href", child_loc_href),
-        ("protocol", child_loc_protocol),
-        ("host", child_loc_host),
-        ("hostname", child_loc_hostname),
-        ("port", child_loc_port),
-        ("pathname", child_loc_pathname),
-        ("search", child_loc_search),
-        ("hash", child_loc_hash),
-        ("origin", child_loc_origin),
+    let accessors: &[(&str, LocFn, Option<LocFn>)] = &[
+        ("href", child_loc_href, Some(child_loc_set_href)),
+        ("protocol", child_loc_protocol, None),
+        ("host", child_loc_host, None),
+        ("hostname", child_loc_hostname, None),
+        ("port", child_loc_port, None),
+        ("pathname", child_loc_pathname, None),
+        ("search", child_loc_search, Some(child_loc_set_search)),
+        ("hash", child_loc_hash, Some(child_loc_set_hash)),
+        ("origin", child_loc_origin, None),
     ];
-    let fns: Vec<(&str, boa_engine::object::builtins::JsFunction)> = getters
+    let fns: Vec<_> = accessors
         .iter()
-        .map(|(n, f)| (*n, make_accessor_fn(context, &format!("get {n}"), 0, *f)))
+        .map(|(n, g, s)| {
+            let getter = make_accessor_fn(context, &format!("get {n}"), 0, *g);
+            let setter = s.map(|sf| make_accessor_fn(context, &format!("set {n}"), 1, sf));
+            (*n, getter, setter)
+        })
         .collect();
     let mut init = ObjectInitializer::with_native_data(
         ChildWindowHandle {
@@ -486,43 +491,96 @@ fn build_child_location(
         },
         context,
     );
-    for (name, g) in fns {
-        init.accessor(JsString::from(name), Some(g), None, attrs);
+    for (name, g, s) in fns {
+        init.accessor(JsString::from(name), Some(g), s, attrs);
     }
     init.function(
         NativeFunction::from_fn_ptr(child_loc_href),
         js_string!("toString"),
         0,
     )
+    .function(
+        NativeFunction::from_fn_ptr(child_loc_set_href),
+        js_string!("assign"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(child_loc_set_href),
+        js_string!("replace"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(child_loc_reload),
+        js_string!("reload"),
+        0,
+    )
     .build()
 }
 
-fn child_loc_part(this: &JsValue, ctx: &Context, f: impl FnOnce(Url) -> String) -> JsValue {
-    let doc_id = this
-        .as_object()
-        .and_then(|o| o.downcast_ref::<ChildWindowHandle>().map(|h| h.doc_id));
-    let u = doc_id
+fn read_child_loc_doc_id(this: &JsValue) -> Option<u32> {
+    this.as_object()
+        .and_then(|o| o.downcast_ref::<ChildWindowHandle>().map(|h| h.doc_id))
+}
+
+fn read_child_loc_url(this: &JsValue, ctx: &Context) -> String {
+    read_child_loc_doc_id(this)
         .and_then(|id| {
             with_bridge(ctx, |st| st.child_frames.get(&id).map(|c| c.url.clone()))
                 .ok()
                 .flatten()
         })
-        .unwrap_or_else(|| "about:blank".to_owned());
+        .unwrap_or_else(|| "about:blank".to_owned())
+}
+
+fn write_child_loc_url(this: &JsValue, ctx: &Context, next: String) {
+    if let Some(id) = read_child_loc_doc_id(this) {
+        let _ = with_bridge(ctx, |st| {
+            if let Some(frame) = st.child_frames.get_mut(&id) {
+                frame.url = next;
+            }
+        });
+    }
+}
+
+fn child_loc_part(this: &JsValue, ctx: &Context, f: impl FnOnce(Url) -> String) -> JsValue {
+    let u = read_child_loc_url(this, ctx);
     JsString::from(Url::parse(&u).map_or_else(|_| String::new(), f)).into()
 }
 
 fn child_loc_href(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let doc_id = this
-        .as_object()
-        .and_then(|o| o.downcast_ref::<ChildWindowHandle>().map(|h| h.doc_id));
-    let u = doc_id
-        .and_then(|id| {
-            with_bridge(ctx, |st| st.child_frames.get(&id).map(|c| c.url.clone()))
-                .ok()
-                .flatten()
-        })
-        .unwrap_or_else(|| "about:blank".to_owned());
+    let u = read_child_loc_url(this, ctx);
     Ok(JsString::from(Url::parse(&u).map_or(u, |p| p.to_string())).into())
+}
+
+fn child_loc_set_href(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let raw = args.first().map_or(Ok(String::new()), |v| {
+        v.to_string(ctx).map(|s| s.to_std_string_escaped())
+    })?;
+    let next = compute_next_href(&read_child_loc_url(this, ctx), raw);
+    write_child_loc_url(this, ctx, next);
+    Ok(JsValue::undefined())
+}
+
+fn child_loc_set_search(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let raw = args.first().map_or(Ok(String::new()), |v| {
+        v.to_string(ctx).map(|s| s.to_std_string_escaped())
+    })?;
+    let next = compute_next_search(&read_child_loc_url(this, ctx), &raw);
+    write_child_loc_url(this, ctx, next);
+    Ok(JsValue::undefined())
+}
+
+fn child_loc_set_hash(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let raw = args.first().map_or(Ok(String::new()), |v| {
+        v.to_string(ctx).map(|s| s.to_std_string_escaped())
+    })?;
+    let next = compute_next_hash(&read_child_loc_url(this, ctx), &raw);
+    write_child_loc_url(this, ctx, next);
+    Ok(JsValue::undefined())
+}
+
+fn child_loc_reload(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::undefined())
 }
 
 fn child_loc_protocol(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {

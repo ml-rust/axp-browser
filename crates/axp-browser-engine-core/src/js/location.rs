@@ -46,6 +46,21 @@ pub(crate) fn install_location_api(context: &mut Context, window_obj: &JsObject)
             js_string!("toString"),
             0,
         )
+        .function(
+            NativeFunction::from_fn_ptr(location_assign),
+            js_string!("assign"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(location_replace),
+            js_string!("replace"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(location_reload),
+            js_string!("reload"),
+            0,
+        )
         .build();
 
     let name = js_string!("location");
@@ -65,6 +80,50 @@ fn current_url_string(context: &Context) -> JsResult<String> {
     })
 }
 
+/// Resolve `raw` against `current` URL string as `location.href` / `assign` / `replace`.
+pub(crate) fn compute_next_href(current: &str, raw: String) -> String {
+    Url::parse(current)
+        .ok()
+        .and_then(|base| base.join(&raw).ok())
+        .map_or(raw, |u| u.to_string())
+}
+
+/// Apply a query string update (`location.search = raw`) to `current`.
+pub(crate) fn compute_next_search(current: &str, raw: &str) -> String {
+    let trimmed = raw.strip_prefix('?').unwrap_or(raw);
+    if let Ok(mut parsed) = Url::parse(current) {
+        parsed.set_query((!trimmed.is_empty()).then_some(trimmed));
+        parsed.to_string()
+    } else {
+        let (before_hash, hash) = match current.split_once('#') {
+            Some((b, h)) => (b, format!("#{h}")),
+            None => (current, String::new()),
+        };
+        let base = before_hash.split('?').next().unwrap_or(before_hash);
+        if trimmed.is_empty() {
+            format!("{base}{hash}")
+        } else {
+            format!("{base}?{trimmed}{hash}")
+        }
+    }
+}
+
+/// Apply a fragment update (`location.hash = raw`) to `current`.
+pub(crate) fn compute_next_hash(current: &str, raw: &str) -> String {
+    let trimmed = raw.strip_prefix('#').unwrap_or(raw);
+    if let Ok(mut parsed) = Url::parse(current) {
+        parsed.set_fragment((!trimmed.is_empty()).then_some(trimmed));
+        parsed.to_string()
+    } else {
+        let base = current.split('#').next().unwrap_or(current);
+        if trimmed.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}#{trimmed}")
+        }
+    }
+}
+
 fn location_set_href(
     _this: &JsValue,
     args: &[JsValue],
@@ -74,13 +133,26 @@ fn location_set_href(
         v.to_string(context).map(|s| s.to_std_string_escaped())
     })?;
     let current = current_url_string(context)?;
-    let next = Url::parse(&current)
-        .ok()
-        .and_then(|base| base.join(&raw).ok())
-        .map_or(raw, |u| u.to_string());
+    let next = compute_next_href(&current, raw);
     with_bridge(context, |state| {
         state.last_url = Some(next);
     })?;
+    Ok(JsValue::undefined())
+}
+
+fn location_assign(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    location_set_href(this, args, context)
+}
+
+fn location_replace(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    location_set_href(this, args, context)
+}
+
+fn location_reload(
+    _this: &JsValue,
+    _args: &[JsValue],
+    _context: &mut Context,
+) -> JsResult<JsValue> {
     Ok(JsValue::undefined())
 }
 
@@ -92,23 +164,8 @@ fn location_set_search(
     let raw = args.first().map_or(Ok(String::new()), |v| {
         v.to_string(context).map(|s| s.to_std_string_escaped())
     })?;
-    let trimmed = raw.strip_prefix('?').unwrap_or(&raw);
     let current = current_url_string(context)?;
-    let next = if let Ok(mut parsed) = Url::parse(&current) {
-        parsed.set_query((!trimmed.is_empty()).then_some(trimmed));
-        parsed.to_string()
-    } else {
-        let (before_hash, hash) = match current.split_once('#') {
-            Some((b, h)) => (b, format!("#{h}")),
-            None => (current.as_str(), String::new()),
-        };
-        let base = before_hash.split('?').next().unwrap_or(before_hash);
-        if trimmed.is_empty() {
-            format!("{base}{hash}")
-        } else {
-            format!("{base}?{trimmed}{hash}")
-        }
-    };
+    let next = compute_next_search(&current, &raw);
     with_bridge(context, |state| {
         state.last_url = Some(next);
     })?;
@@ -123,19 +180,8 @@ fn location_set_hash(
     let raw = args.first().map_or(Ok(String::new()), |v| {
         v.to_string(context).map(|s| s.to_std_string_escaped())
     })?;
-    let trimmed = raw.strip_prefix('#').unwrap_or(&raw);
     let current = current_url_string(context)?;
-    let next = if let Ok(mut parsed) = Url::parse(&current) {
-        parsed.set_fragment((!trimmed.is_empty()).then_some(trimmed));
-        parsed.to_string()
-    } else {
-        let base = current.split('#').next().unwrap_or(&current);
-        if trimmed.is_empty() {
-            base.to_owned()
-        } else {
-            format!("{base}#{trimmed}")
-        }
-    };
+    let next = compute_next_hash(&current, &raw);
     with_bridge(context, |state| {
         state.last_url = Some(next);
     })?;
