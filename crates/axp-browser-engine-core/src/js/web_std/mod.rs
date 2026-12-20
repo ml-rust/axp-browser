@@ -8,6 +8,7 @@ mod collections;
 mod eme;
 mod helpers;
 mod url;
+mod webgl2;
 
 pub(crate) use abort_sched::{
     drain_animation_frames, drain_animation_frames_with_mode, drain_microtasks, enqueue_microtask,

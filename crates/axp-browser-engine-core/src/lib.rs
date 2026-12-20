@@ -9,9 +9,13 @@ mod fonts;
 mod images;
 mod js;
 mod layout;
+mod pdf_viewer;
 mod project;
 mod raster;
 mod subresource;
+mod text_shaping;
+mod webgl2;
+mod webgl2_raster;
 
 pub use canvas2d::{
     Canvas2D, CanvasImageData, MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES,
@@ -48,10 +52,21 @@ pub use layout::{
     HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout,
     measure_text_block, wrap_text_lines,
 };
+pub use pdf_viewer::{
+    MAX_PDF_BYTES, MAX_PDF_PAGES, PdfDocumentSummary, PdfPageSummary, is_pdf_bytes,
+    parse_pdf_document, render_pdf_viewer_html,
+};
 pub use project::{
     FindPage, FindQuery, NodeSlotRef, find_nodes, find_wire_refs, find_wire_refs_with_layout,
     project_snapshot, project_snapshot_with_layout,
 };
 pub use raster::{
     MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, PaintContext, RasterFrame, render_rgba_with_resources,
+};
+pub use text_shaping::{ScriptKind, ShapedRun, TextDirection, shape_paragraph};
+pub use webgl2::{
+    ARRAY_BUFFER, COLOR_BUFFER_BIT, COMPILE_STATUS, DEPTH_BUFFER_BIT, DYNAMIC_DRAW,
+    ELEMENT_ARRAY_BUFFER, FLOAT, FRAGMENT_SHADER, LINK_STATUS, MAX_BUFFERS, MAX_PROGRAMS,
+    MAX_SHADERS, MAX_VERTICES, MAX_WEBGL_BYTES, MAX_WEBGL_DIM, RGBA, STATIC_DRAW, TRIANGLES,
+    UNSIGNED_BYTE, VERTEX_SHADER, WebGl2Command, WebGl2Context,
 };

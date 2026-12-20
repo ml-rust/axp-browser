@@ -1009,8 +1009,8 @@ fn wpt_web_apis_canvas2d_draw_readback_and_taint_rejection() {
         <script>
             const divCtx = document.getElementById('not-canvas').getContext('2d');
             const canvas = document.getElementById('c');
-            const webgl = canvas.getContext('webgl');
             const ctx = canvas.getContext('2d');
+            const webgl = canvas.getContext('webgl');
             ctx.fillStyle = '#ff0000';
             ctx.fillRect(0, 0, 16, 16);
             ctx.clearRect(4, 4, 4, 4);

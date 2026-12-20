@@ -27,7 +27,7 @@ use super::frame_state::{
     parse_fetch_subresource_meta, primary_document_font_style, record_ime_cancel,
     replay_document_scripts, target_frame_id,
 };
-use super::navigation::{NavigationCommit, commit_navigation_frame};
+use super::navigation::{NavigationCommit, commit_navigation_frame, resolve_navigation_html};
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
 pub struct CoreRenderer {
@@ -274,10 +274,12 @@ impl CoreRenderer {
         html: Option<&str>,
         local_storage_seed: Vec<(String, String)>,
     ) -> Result<RendererToHost, CoreEngineError> {
-        let html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
+        let raw_html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
             url: url.to_owned(),
             reason: "renderer requires pre-fetched HTML from host".to_owned(),
         })?;
+        let html = resolve_navigation_html(url, raw_html)?;
+        let html = html.as_ref();
         self.subresources.clear();
         self.image_cache.evict_all();
         self.fetch_cache.clear();
@@ -363,10 +365,12 @@ impl CoreRenderer {
                 .ok_or(CoreEngineError::UnknownFrame(frame_id))?
                 .url,
         );
-        let html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
+        let raw_html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
             url: url.to_owned(),
             reason: "renderer requires pre-fetched HTML from host".to_owned(),
         })?;
+        let html = resolve_navigation_html(url, raw_html)?;
+        let html = html.as_ref();
         self.subresources.clear();
         self.image_cache.evict_all();
         self.fetch_cache.clear();

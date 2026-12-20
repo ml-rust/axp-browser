@@ -1,8 +1,23 @@
 //! Navigation commit helper updating a [`FrameState`] for a new document.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use crate::error::CoreEngineError;
+use crate::pdf_viewer::{is_pdf_bytes, parse_pdf_document, render_pdf_viewer_html};
+
 use super::frame_state::{BuiltDocumentState, FrameState};
+
+pub(super) fn resolve_navigation_html<'a>(
+    url: &str,
+    raw: &'a str,
+) -> Result<Cow<'a, str>, CoreEngineError> {
+    if is_pdf_bytes(raw.as_bytes()) {
+        let summary = parse_pdf_document(raw.as_bytes())?;
+        return Ok(Cow::Owned(render_pdf_viewer_html(&summary, url)));
+    }
+    Ok(Cow::Borrowed(raw))
+}
 
 pub(super) struct NavigationCommit<'a> {
     pub(super) tab_id: u64,

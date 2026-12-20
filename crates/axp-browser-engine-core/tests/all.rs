@@ -2613,3 +2613,174 @@ async fn js_eme_clearkey_and_mse_ready_state_progression() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn shape_paragraph_handles_mixed_bidi_arabic_cjk_and_emoji() {
+    use axp_browser_engine_core::{ScriptKind, TextDirection, shape_paragraph};
+
+    let sample = "Hi سلام 你好 🚀";
+    let runs = shape_paragraph(sample, TextDirection::Ltr, 16.0);
+    assert!(runs.iter().any(|r| r.script == ScriptKind::Latin));
+    assert!(
+        runs.iter()
+            .any(|r| r.script == ScriptKind::Arabic && r.direction == TextDirection::Rtl)
+    );
+    let arabic_run = runs
+        .iter()
+        .find(|r| r.script == ScriptKind::Arabic)
+        .expect("Arabic run missing");
+    // Contextual shaping maps bare Arabic letters into Presentation Forms-B.
+    assert!(
+        arabic_run
+            .text
+            .chars()
+            .any(|c| ('\u{FB50}'..='\u{FEFF}').contains(&c))
+    );
+
+    let cjk_run = runs
+        .iter()
+        .find(|r| r.script == ScriptKind::Cjk)
+        .expect("CJK run missing");
+    // Two full-width CJK ideographs at 16px should have advance >= 32px.
+    assert!(cjk_run.advance_px >= 32.0);
+
+    let emoji_run = runs
+        .iter()
+        .find(|r| r.script == ScriptKind::Emoji)
+        .expect("Emoji run missing");
+    assert!(emoji_run.advance_px >= 16.0);
+
+    // Verify RTL base paragraph reorders Latin + Arabic visually.
+    let rtl_runs = shape_paragraph("ABC سلام", TextDirection::Rtl, 16.0);
+    assert_eq!(rtl_runs[0].script, ScriptKind::Arabic);
+    assert_eq!(rtl_runs[0].direction, TextDirection::Rtl);
+    assert_eq!(rtl_runs[1].script, ScriptKind::Latin);
+    assert_eq!(rtl_runs[1].direction, TextDirection::Ltr);
+
+    // Verify Jawi letter (چ U+0686) shapes into Presentation Form.
+    let jawi_runs = shape_paragraph("چي", TextDirection::Rtl, 16.0);
+    assert_eq!(jawi_runs[0].script, ScriptKind::Arabic);
+    assert!(
+        jawi_runs[0]
+            .text
+            .chars()
+            .any(|c| ('\u{FB50}'..='\u{FDFF}').contains(&c))
+    );
+}
+
+#[test]
+fn webgl2_triangle_renders_read_pixels_and_composites_into_capture() {
+    let html = r#"<!doctype html><html><body style="margin:0;background:#ffffff">
+        <canvas id="glc" width="64" height="64" style="display:block;width:64px;height:64px"></canvas>
+        <div id="out"></div>
+        <script>
+            var canvas = document.getElementById('glc');
+            var gl = canvas.getContext('webgl2');
+            gl.viewport(0, 0, 64, 64);
+            gl.clearColor(0.0, 0.0, 1.0, 1.0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+
+            var vs = gl.createShader(gl.VERTEX_SHADER);
+            gl.shaderSource(vs, 'attribute vec2 a_pos; void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }');
+            gl.compileShader(vs);
+
+            var fs = gl.createShader(gl.FRAGMENT_SHADER);
+            gl.shaderSource(fs, 'precision mediump float; void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }');
+            gl.compileShader(fs);
+
+            var prog = gl.createProgram();
+            gl.attachShader(prog, vs);
+            gl.attachShader(prog, fs);
+            gl.linkProgram(prog);
+            gl.useProgram(prog);
+
+            var buf = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+            gl.bufferData(gl.ARRAY_BUFFER, [
+                -0.8, -0.8, 1.0, 0.0, 0.0, 1.0,
+                 0.8, -0.8, 1.0, 0.0, 0.0, 1.0,
+                 0.0,  0.8, 1.0, 0.0, 0.0, 1.0
+            ], gl.STATIC_DRAW);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+            var px = new Uint8Array(4);
+            gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            var bg = new Uint8Array(4);
+            gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bg);
+            document.getElementById('out').setText(
+                'c=' + px[0] + ',' + px[1] + ',' + px[2] + ',' + px[3]
+                + ';b=' + bg[0] + ',' + bg[1] + ',' + bg[2] + ',' + bg[3]
+            );
+        </script></body></html>"#;
+
+    let mut renderer = CoreRenderer::new();
+    let frame_id = match renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 1,
+        url: "https://example.test/webgl2".to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    }) {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => panic!("unexpected open reply: {other:?}"),
+    };
+
+    let dom = renderer.dom(frame_id).expect("missing dom");
+    let out_slot = find_slot_by_id(dom, "out").expect("missing #out");
+    assert_eq!(dom.text_content(out_slot), "c=255,0,0,255;b=0,0,255,255");
+
+    let (w, h, rgba) = match renderer.handle_command_sync(HostToRenderer::Capture {
+        frame_id,
+        max_width: 1280,
+        max_height: 720,
+    }) {
+        RendererToHost::CaptureFrame {
+            width,
+            height,
+            rgba,
+            ..
+        } => (width, height, rgba),
+        other => panic!("unexpected capture reply: {other:?}"),
+    };
+    assert!(w >= 64 && h >= 64);
+    let mut red_pixels = 0usize;
+    let mut blue_pixels = 0usize;
+    for px in rgba.as_chunks::<4>().0 {
+        if px[0] > 200 && px[1] < 50 && px[2] < 50 {
+            red_pixels += 1;
+        }
+        if px[2] > 200 && px[0] < 50 && px[1] < 50 {
+            blue_pixels += 1;
+        }
+    }
+    assert!(red_pixels > 100, "expected rasterized red triangle pixels");
+    assert!(blue_pixels > 100, "expected WebGL2 blue clear background");
+}
+
+#[test]
+fn pdf_navigation_renders_native_viewer_with_find_in_page() {
+    let pdf = "%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\n\
+4 0 obj << /Length 44 >> stream\n\
+BT /F1 12 Tf 72 720 Td (Hello Browsr PDF) Tj ET\n\
+endstream endobj\n\
+%%EOF\n";
+
+    let mut renderer = CoreRenderer::new();
+    let frame_id = match renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 1,
+        url: "https://example.test/sample.pdf".to_owned(),
+        html: Some(pdf.to_owned()),
+        local_storage_seed: Vec::new(),
+    }) {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => panic!("unexpected open reply: {other:?}"),
+    };
+
+    let found = renderer
+        .find_in_page(frame_id, "Hello Browsr PDF", 0)
+        .expect("find_in_page failed");
+    assert_eq!(found.match_count, 1);
+    assert!(!found.highlight_rects.is_empty());
+}

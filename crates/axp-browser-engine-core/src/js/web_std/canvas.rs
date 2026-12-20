@@ -38,28 +38,28 @@ struct CanvasCtxHandle {
 
 pub(super) fn install_canvas_store(context: &mut Context) {
     context.insert_data(CanvasStore::default());
+    super::webgl2::install_webgl2_store(context);
 }
 
-/// Snapshot all allocated `<canvas>` 2D RGBA8 buffers keyed by DOM slot index.
+/// Snapshot all allocated `<canvas>` 2D and WebGL2 RGBA8 buffers keyed by DOM slot index.
 pub(crate) fn snapshot_canvas_frames(context: &mut Context) -> HashMap<u32, (u32, u32, Vec<u8>)> {
-    let Some(store) = context.get_data::<CanvasStore>() else {
-        return HashMap::new();
-    };
-    let Ok(mut map) = store.surfaces.try_borrow_mut() else {
-        return HashMap::new();
-    };
     let mut frames = HashMap::new();
-    for (&(slot, _gen), canvas) in map.iter_mut() {
-        if let Some(frame) = canvas.snapshot_rgba() {
-            frames.insert(slot, frame);
+    if let Some(store) = context.get_data::<CanvasStore>()
+        && let Ok(mut map) = store.surfaces.try_borrow_mut()
+    {
+        for (&(slot, _gen), canvas) in map.iter_mut() {
+            if let Some(frame) = canvas.snapshot_rgba() {
+                frames.insert(slot, frame);
+            }
         }
     }
+    frames.extend(super::webgl2::snapshot_webgl2_frames(context));
     frames
 }
 
 /// Implementation of `canvas.getContext(contextId)` wired on `ElementHandle`.
 ///
-/// Allocates the offscreen [`Canvas2D`] surface lazily only on `getContext('2d')`
+/// Allocates the offscreen [`Canvas2D`] or [`crate::webgl2::WebGl2Context`] surface lazily
 /// for live `<canvas>` elements.
 pub(crate) fn element_get_context(
     this: &JsValue,
@@ -71,7 +71,8 @@ pub(crate) fn element_get_context(
         .get_or_undefined(0)
         .to_string(context)?
         .to_std_string_escaped();
-    if kind != "2d" {
+    let is_webgl = kind == "webgl2" || kind == "webgl";
+    if kind != "2d" && !is_webgl {
         return Ok(JsValue::null());
     }
     let dims = with_bridge(context, |state| {
@@ -87,6 +88,25 @@ pub(crate) fn element_get_context(
         return Ok(JsValue::null());
     };
     let key = (handle.slot, handle.generation);
+    if is_webgl {
+        let has_2d = context
+            .get_data::<CanvasStore>()
+            .and_then(|s| s.surfaces.try_borrow().ok())
+            .is_some_and(|map| map.contains_key(&key));
+        if has_2d {
+            return Ok(JsValue::null());
+        }
+        return super::webgl2::get_webgl2_context(
+            handle.slot,
+            handle.generation,
+            width,
+            height,
+            context,
+        );
+    }
+    if super::webgl2::has_webgl2_context(handle.slot, handle.generation, context) {
+        return Ok(JsValue::null());
+    }
     {
         let store = context
             .get_data::<CanvasStore>()
