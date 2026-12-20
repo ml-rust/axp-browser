@@ -1,8 +1,10 @@
 //! Host-brokered `XMLHttpRequest` bindings for `boa_engine`.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use boa_engine::object::builtins::{AlignedVec, JsArrayBuffer};
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
@@ -25,6 +27,9 @@ struct XhrInner {
     method: String,
     url: String,
     response_type: String,
+    override_mime: Option<String>,
+    timeout: u32,
+    with_credentials: bool,
     request_headers: Vec<(String, String)>,
     response_headers: Vec<(String, String)>,
     ready_state: u8,
@@ -85,14 +90,22 @@ pub(crate) fn install_xml_http_request(
 
 fn xhr_ctor(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let attrs = Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
+    let accessor_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
     let response_type_getter =
         make_accessor_fn(context, "get responseType", 0, xhr_get_response_type);
     let response_type_setter =
         make_accessor_fn(context, "set responseType", 1, xhr_set_response_type);
+    let timeout_getter = make_accessor_fn(context, "get timeout", 0, xhr_get_timeout);
+    let timeout_setter = make_accessor_fn(context, "set timeout", 1, xhr_set_timeout);
+    let with_creds_getter =
+        make_accessor_fn(context, "get withCredentials", 0, xhr_get_with_credentials);
+    let with_creds_setter =
+        make_accessor_fn(context, "set withCredentials", 1, xhr_set_with_credentials);
     let obj = ObjectInitializer::with_native_data(XhrData::default(), context)
         .property(js_string!("readyState"), JsValue::from(0), attrs)
         .property(js_string!("status"), JsValue::from(0), attrs)
         .property(js_string!("statusText"), js_string!(""), attrs)
+        .property(js_string!("responseURL"), js_string!(""), attrs)
         .property(js_string!("responseText"), js_string!(""), attrs)
         .property(js_string!("response"), js_string!(""), attrs)
         .property(js_string!("onload"), JsValue::null(), attrs)
@@ -103,13 +116,30 @@ fn xhr_ctor(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResu
             js_string!("responseType"),
             Some(response_type_getter),
             Some(response_type_setter),
-            Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+            accessor_attrs,
+        )
+        .accessor(
+            js_string!("timeout"),
+            Some(timeout_getter),
+            Some(timeout_setter),
+            accessor_attrs,
+        )
+        .accessor(
+            js_string!("withCredentials"),
+            Some(with_creds_getter),
+            Some(with_creds_setter),
+            accessor_attrs,
         )
         .function(NativeFunction::from_fn_ptr(xhr_open), js_string!("open"), 2)
         .function(
             NativeFunction::from_fn_ptr(xhr_set_request_header),
             js_string!("setRequestHeader"),
             2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(xhr_override_mime_type),
+            js_string!("overrideMimeType"),
+            1,
         )
         .function(NativeFunction::from_fn_ptr(xhr_send), js_string!("send"), 1)
         .function(
@@ -176,12 +206,79 @@ fn xhr_set_response_type(
 ) -> JsResult<JsValue> {
     let (_this_obj, inner_rc) = require_xhr_object(this)?;
     let raw = read_str_arg(args, 0, context)?;
-    if matches!(raw.as_str(), "" | "text" | "json") {
+    if matches!(raw.as_str(), "" | "text" | "json" | "arraybuffer") {
         let mut inner = inner_rc
             .try_borrow_mut()
             .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
         inner.response_type = raw;
     }
+    Ok(JsValue::undefined())
+}
+
+fn xhr_get_timeout(this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
+    let (_this_obj, inner_rc) = require_xhr_object(this)?;
+    let inner = inner_rc
+        .try_borrow()
+        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+    Ok(JsValue::from(inner.timeout))
+}
+
+fn xhr_set_timeout(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (_this_obj, inner_rc) = require_xhr_object(this)?;
+    let ms = args.get_or_undefined(0).to_u32(context)?;
+    let mut inner = inner_rc
+        .try_borrow_mut()
+        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+    inner.timeout = ms;
+    Ok(JsValue::undefined())
+}
+
+fn xhr_get_with_credentials(
+    this: &JsValue,
+    _args: &[JsValue],
+    _context: &mut Context,
+) -> JsResult<JsValue> {
+    let (_this_obj, inner_rc) = require_xhr_object(this)?;
+    let inner = inner_rc
+        .try_borrow()
+        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+    Ok(JsValue::from(inner.with_credentials))
+}
+
+fn xhr_set_with_credentials(
+    this: &JsValue,
+    args: &[JsValue],
+    _context: &mut Context,
+) -> JsResult<JsValue> {
+    let (_this_obj, inner_rc) = require_xhr_object(this)?;
+    let flag = args.get_or_undefined(0).to_boolean();
+    let mut inner = inner_rc
+        .try_borrow_mut()
+        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+    inner.with_credentials = flag;
+    Ok(JsValue::undefined())
+}
+
+fn xhr_override_mime_type(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (_this_obj, inner_rc) = require_xhr_object(this)?;
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    let mime = read_str_arg(args, 0, context)?;
+    check_string_limit(&mime, max_bytes, "XMLHttpRequest MIME type")?;
+    let mut inner = inner_rc
+        .try_borrow_mut()
+        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+    if inner.ready_state >= 3 {
+        return Err(make_dom_exception_error(
+            context,
+            "XMLHttpRequest cannot override MIME type in LOADING or DONE state",
+            "InvalidStateError",
+        ));
+    }
+    inner.override_mime = Some(mime);
     Ok(JsValue::undefined())
 }
 
@@ -292,7 +389,7 @@ fn dispatch_xhr_event(
 }
 
 fn empty_response_for_type(response_type: &str) -> JsValue {
-    if response_type == "json" {
+    if matches!(response_type, "json" | "arraybuffer") {
         JsValue::null()
     } else {
         js_string!("").into()
@@ -313,6 +410,7 @@ fn reset_xhr_response_props(
     )?;
     this_obj.set(js_string!("status"), JsValue::from(0), false, context)?;
     this_obj.set(js_string!("statusText"), js_string!(""), false, context)?;
+    this_obj.set(js_string!("responseURL"), js_string!(""), false, context)?;
     this_obj.set(js_string!("responseText"), js_string!(""), false, context)?;
     this_obj.set(
         js_string!("response"),
@@ -442,13 +540,17 @@ fn compute_xhr_response_value(
     body: &str,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    if response_type == "json" {
-        match serde_json::from_str::<serde_json::Value>(body) {
+    match response_type {
+        "json" => match serde_json::from_str::<serde_json::Value>(body) {
             Ok(parsed) => JsValue::from_json(&parsed, context),
             Err(_) => Ok(JsValue::null()),
+        },
+        "arraybuffer" => {
+            let block = AlignedVec::from_iter(0, body.as_bytes().iter().copied());
+            let buf = JsArrayBuffer::from_byte_block(block, context)?;
+            Ok(buf.into())
         }
-    } else {
-        Ok(JsString::from(body).into())
+        _ => Ok(JsString::from(body).into()),
     }
 }
 
@@ -479,6 +581,12 @@ fn complete_xhr_success(
     this_obj.set(
         js_string!("statusText"),
         JsString::from(http_status_text(resp.status)),
+        false,
+        context,
+    )?;
+    this_obj.set(
+        js_string!("responseURL"),
+        JsString::from(resp.url),
         false,
         context,
     )?;
@@ -585,11 +693,19 @@ fn xhr_get_response_header(
     let inner = inner_rc
         .try_borrow()
         .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+    if inner.ready_state < 2 {
+        return Ok(JsValue::null());
+    }
+    if name.eq_ignore_ascii_case("content-type")
+        && let Some(ref mime) = inner.override_mime
+    {
+        return Ok(JsString::from(mime.as_str()).into());
+    }
     let vals: Vec<&str> = inner
         .response_headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case(&name))
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| v.trim())
         .collect();
     if vals.is_empty() {
         Ok(JsValue::null())
@@ -610,17 +726,18 @@ fn xhr_get_all_response_headers(
     if inner.ready_state < 2 || inner.response_headers.is_empty() {
         return Ok(js_string!("").into());
     }
-    let mut pairs: Vec<(String, &str)> = inner
-        .response_headers
-        .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim()))
-        .collect();
-    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut grouped: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for (k, v) in &inner.response_headers {
+        grouped
+            .entry(k.to_ascii_lowercase())
+            .or_default()
+            .push(v.trim());
+    }
     let mut out = String::new();
-    for (k, v) in pairs {
+    for (k, vals) in grouped {
         out.push_str(&k);
         out.push_str(": ");
-        out.push_str(v);
+        out.push_str(&vals.join(", "));
         out.push_str("\r\n");
     }
     Ok(JsString::from(out).into())
@@ -807,5 +924,142 @@ mod tests {
         );
         assert!(err.is_none(), "unexpected script error: {err:?}");
         assert_eq!(text_by_id(&dom, "out"), "prop:abort:0|listener:abort:0::");
+    }
+
+    #[test]
+    fn xhr_arraybuffer_response_url_timeout_and_with_credentials() {
+        let html = r#"<!doctype html><html><body>
+            <div id="ab">init</div>
+            <div id="props">init</div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let mut cache = HashMap::new();
+        cache.insert(
+            (
+                "GET".to_owned(),
+                "https://example.test/bin".to_owned(),
+                String::new(),
+            ),
+            JsFetchResponse {
+                status: 200,
+                url: "https://example.test/final-bin".to_owned(),
+                headers: Vec::new(),
+                body: "hello".to_owned(),
+            },
+        );
+
+        let script = r#"
+            var x = new XMLHttpRequest();
+            var initProps = [x.responseURL, x.timeout, x.withCredentials].join('|');
+            x.timeout = 2500;
+            x.withCredentials = true;
+            var updatedProps = [x.timeout, x.withCredentials].join('|');
+            x.withCredentials = 0;
+            x.responseType = 'arraybuffer';
+            x.open('GET', '/bin');
+            var preResp = String(x.response);
+            x.addEventListener('load', function() {
+                var bytes = new Uint8Array(x.response);
+                document.getElementById('ab').textContent =
+                    preResp + '|' +
+                    String(x.response instanceof ArrayBuffer) + '|' +
+                    x.response.byteLength + '|' +
+                    bytes[0] + ',' + bytes[4] + '|' +
+                    x.responseURL;
+            });
+            x.send();
+            var afterCreds = x.withCredentials;
+            x.abort();
+            document.getElementById('props').textContent =
+                initProps + '|' + updatedProps + '|' + afterCreds + '|' + x.responseURL;
+        "#;
+        let (_outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &cache,
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(
+            text_by_id(&dom, "ab"),
+            "null|true|5|104,111|https://example.test/final-bin"
+        );
+        assert_eq!(text_by_id(&dom, "props"), "|0|false|2500|true|false|");
+    }
+
+    #[test]
+    fn xhr_override_mime_type_and_comma_joined_duplicate_headers() {
+        let html = r#"<!doctype html><html><body>
+            <div id="hdrs">init</div>
+            <div id="mime">init</div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let mut cache = HashMap::new();
+        cache.insert(
+            (
+                "GET".to_owned(),
+                "https://example.test/headers".to_owned(),
+                String::new(),
+            ),
+            JsFetchResponse {
+                status: 200,
+                url: "https://example.test/headers".to_owned(),
+                headers: vec![
+                    ("X-Tag".to_owned(), "first".to_owned()),
+                    (
+                        "Content-Type".to_owned(),
+                        "application/octet-stream".to_owned(),
+                    ),
+                    ("x-tag".to_owned(), " second ".to_owned()),
+                    ("Cache-Control".to_owned(), "no-cache".to_owned()),
+                    ("cache-control".to_owned(), "no-store".to_owned()),
+                ],
+                body: "ok".to_owned(),
+            },
+        );
+
+        let script = r#"
+            var x = new XMLHttpRequest();
+            x.open('GET', '/headers');
+            x.overrideMimeType('text/plain; charset=utf-8');
+            var preCt = String(x.getResponseHeader('content-type'));
+            x.addEventListener('load', function() {
+                var all = x.getAllResponseHeaders();
+                var expected =
+                    'cache-control: no-cache, no-store\r\n' +
+                    'content-type: application/octet-stream\r\n' +
+                    'x-tag: first, second\r\n';
+                document.getElementById('hdrs').textContent =
+                    x.getResponseHeader('X-Tag') + '|' + String(all === expected);
+                var lateErr = 'none';
+                try {
+                    x.overrideMimeType('text/html');
+                } catch (e) {
+                    lateErr = e.name;
+                }
+                document.getElementById('mime').textContent =
+                    preCt + '|' +
+                    x.getResponseHeader('content-type') + '|' +
+                    x.getResponseHeader('Content-Type') + '|' +
+                    lateErr;
+            });
+            x.send();
+        "#;
+        let (_outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &cache,
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(text_by_id(&dom, "hdrs"), "first, second|true");
+        assert_eq!(
+            text_by_id(&dom, "mime"),
+            "null|text/plain; charset=utf-8|text/plain; charset=utf-8|InvalidStateError"
+        );
     }
 }

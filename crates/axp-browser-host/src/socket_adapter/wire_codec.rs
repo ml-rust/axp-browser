@@ -1,0 +1,200 @@
+//! IPC wire codec and command dispatch helpers for `SocketPairAdapter`.
+
+use axp_browser_ipc::{HostToRenderer, IpcError, RendererToHost, WireSubresourceHint};
+
+use crate::adapter::{ActRequest, EngineAdapter, NavigatedState};
+use crate::error::HostError;
+
+pub(crate) struct NavigatedReply {
+    pub(crate) state: NavigatedState,
+    pub(crate) subresources: Vec<WireSubresourceHint>,
+    pub(crate) local_storage_writes: Vec<(String, Option<String>)>,
+}
+
+pub(crate) fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
+    RendererToHost::Navigated {
+        tab_id: nav.tab_id,
+        frame_id: nav.frame_id,
+        origin_id: nav.origin_id,
+        document_epoch: nav.document_epoch,
+        url: nav.url,
+        subresources: Vec::new(),
+        local_storage_writes: Vec::new(),
+    }
+}
+
+pub(crate) fn expect_navigated(reply: RendererToHost) -> Result<NavigatedReply, HostError> {
+    match reply {
+        RendererToHost::Navigated {
+            tab_id,
+            frame_id,
+            origin_id,
+            document_epoch,
+            url,
+            subresources,
+            local_storage_writes,
+        } => Ok(NavigatedReply {
+            state: NavigatedState {
+                tab_id,
+                frame_id,
+                origin_id,
+                document_epoch,
+                url,
+            },
+            subresources,
+            local_storage_writes,
+        }),
+        other => Err(unexpected_or_error(other, "Navigated")),
+    }
+}
+
+pub(crate) fn unexpected_or_error(reply: RendererToHost, expected: &'static str) -> HostError {
+    match reply {
+        RendererToHost::Error { code, message } => HostError::RendererError { code, message },
+        _ => HostError::UnexpectedReply(expected),
+    }
+}
+
+pub(crate) fn host_error_to_wire(err: HostError) -> RendererToHost {
+    let code = match err {
+        HostError::StaleControlGeneration { .. } => 1,
+        HostError::UnknownFrame(_) => 2,
+        HostError::InvalidPatch(_) => 3,
+        _ => 4,
+    };
+    RendererToHost::Error {
+        code,
+        message: err.to_string(),
+    }
+}
+
+pub(crate) type SubresourceAckData = (u32, Vec<(String, Option<String>)>);
+
+pub(crate) fn check_subresource_ack(
+    reply: RendererToHost,
+    stream_id: u64,
+) -> Result<SubresourceAckData, HostError> {
+    match reply {
+        RendererToHost::SubresourceAck {
+            stream_id: ack_id,
+            credits,
+            local_storage_writes,
+        } if ack_id == stream_id => Ok((credits, local_storage_writes)),
+        RendererToHost::SubresourceAck {
+            stream_id: ack_id, ..
+        } => Err(HostError::RendererError {
+            code: 4,
+            message: format!(
+                "subresource ack stream_id mismatch: expected {stream_id}, got {ack_id}"
+            ),
+        }),
+        RendererToHost::SubresourceCancel { stream_id: id } => Err(HostError::RendererError {
+            code: 4,
+            message: format!("renderer cancelled subresource stream {id}"),
+        }),
+        other => Err(unexpected_or_error(other, "SubresourceAck")),
+    }
+}
+
+pub(crate) async fn dispatch_command<A: EngineAdapter>(
+    adapter: &A,
+    command: HostToRenderer,
+) -> RendererToHost {
+    let result = match command {
+        HostToRenderer::OpenUrl { tab_id, url, .. } => {
+            adapter.open_url(tab_id, &url).await.map(nav_to_wire)
+        }
+        HostToRenderer::Navigate {
+            tab_id,
+            frame_id,
+            url,
+            ..
+        } => adapter
+            .navigate(tab_id, frame_id, &url)
+            .await
+            .map(nav_to_wire),
+        HostToRenderer::Watermark { frame_id } => {
+            adapter
+                .watermark(frame_id)
+                .await
+                .map(|wm| RendererToHost::Watermark {
+                    frame_id: wm.frame_id,
+                    document_epoch: wm.document_epoch,
+                    mutation_seq: wm.mutation_seq,
+                    cursor: wm.cursor,
+                })
+        }
+        HostToRenderer::Observe {
+            frame_id: f,
+            since_cursor: s,
+            max_nodes: m,
+        } => adapter
+            .observe(f, s, m)
+            .await
+            .map(RendererToHost::Observation),
+        HostToRenderer::Find {
+            frame_id,
+            query,
+            limit,
+        } => adapter
+            .find(frame_id, &query, limit)
+            .await
+            .map(|matches| RendererToHost::FindResult { frame_id, matches }),
+        HostToRenderer::Act {
+            frame_id,
+            origin_id,
+            document_epoch,
+            control_generation,
+            slot_index,
+            slot_generation,
+            op,
+        } => adapter
+            .act(ActRequest {
+                frame_id,
+                origin_id,
+                document_epoch,
+                control_generation,
+                slot_index,
+                slot_generation,
+                op,
+            })
+            .await
+            .map(|o| RendererToHost::ActionOutcome {
+                applied: o.applied,
+                mutation_seq: o.mutation_seq,
+                detail: o.detail,
+            }),
+        HostToRenderer::PushControlGeneration { control_generation } => adapter
+            .push_control_generation(control_generation)
+            .await
+            .map(|control_generation| RendererToHost::ControlGenAck { control_generation }),
+        HostToRenderer::Capture {
+            frame_id: f,
+            max_width: w,
+            max_height: h,
+        } => adapter
+            .capture(f, w, h)
+            .await
+            .map(|frame| RendererToHost::CaptureFrame {
+                width: frame.width,
+                height: frame.height,
+                rgba: frame.rgba,
+            }),
+        HostToRenderer::Close { tab_id } => adapter
+            .close(tab_id)
+            .await
+            .map(|()| RendererToHost::Closed { tab_id }),
+        HostToRenderer::SubresourceHeaders { .. } | HostToRenderer::SubresourceChunk { .. } => {
+            Err(HostError::UnexpectedReply("SubresourceStream"))
+        }
+    };
+
+    result.unwrap_or_else(host_error_to_wire)
+}
+
+pub(crate) fn map_ipc(err: IpcError) -> HostError {
+    match err {
+        IpcError::TransportClosed => HostError::TransportClosed,
+        other => HostError::Ipc(other.to_string()),
+    }
+}

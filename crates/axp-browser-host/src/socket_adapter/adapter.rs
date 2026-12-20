@@ -15,10 +15,11 @@ use tokio::sync::{Mutex, oneshot};
 use super::net_bridge::{
     OriginTuple, build_default_network_client, build_default_network_client_with_jar,
     build_loopback_network_client, build_loopback_network_client_with_jar,
-    build_subresource_headers, check_same_origin_post, check_subresource_ack, dispatch_command,
-    execute_host_post, expect_navigated, fetch_document_html, fetch_page_subresources,
-    format_origin, map_ipc, parse_origin, require_network_client, should_fetch_url,
-    unexpected_or_error,
+    build_subresource_headers, check_same_origin_post, execute_host_post, fetch_document_html,
+    fetch_page_subresources, format_origin, parse_origin, require_network_client, should_fetch_url,
+};
+use super::wire_codec::{
+    check_subresource_ack, dispatch_command, expect_navigated, map_ipc, unexpected_or_error,
 };
 use crate::adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
@@ -256,17 +257,16 @@ impl SocketPairAdapter {
                 let wm = tokio::time::timeout(confirm_timeout, self.watermark(frame_id))
                     .await
                     .map_err(|_| HostError::RendererUnresponsive { last_known_rev })??;
+                let mut state = self.state.lock().await;
+                if let Some(c) =
+                    state
+                        .cache
+                        .get_if_fresh(frame_id, wm.document_epoch, wm.mutation_seq)
                 {
-                    let mut state = self.state.lock().await;
-                    if let Some(cached) =
-                        state
-                            .cache
-                            .get_if_fresh(frame_id, wm.document_epoch, wm.mutation_seq)
-                    {
-                        return Ok(WireObservation::Patch(cached.patch.clone()));
-                    }
-                    state.cache.invalidate_frame(frame_id);
+                    return Ok(WireObservation::Patch(c.patch.clone()));
                 }
+                state.cache.invalidate_frame(frame_id);
+                drop(state);
                 tokio::time::timeout(confirm_timeout, self.observe(frame_id, None, max_nodes))
                     .await
                     .map_err(|_| HostError::RendererUnresponsive { last_known_rev })?
@@ -324,9 +324,10 @@ impl SocketPairAdapter {
                 total_len: Some(bytes.len() as u64),
             })
             .await?;
-        let mut writes = check_subresource_ack(reply, stream_id)?;
+        let (hdr_credits, mut writes) = check_subresource_ack(reply, stream_id)?;
         writes.truncate(MAX_LOCAL_STORAGE_WRITES);
 
+        let mut remaining_credits = hdr_credits;
         let chunks: Vec<&[u8]> = if bytes.is_empty() {
             vec![&[]]
         } else {
@@ -334,6 +335,12 @@ impl SocketPairAdapter {
         };
         let last_idx = chunks.len().saturating_sub(1);
         for (idx, chunk) in chunks.into_iter().enumerate() {
+            if remaining_credits == 0 {
+                return Err(HostError::Ipc(
+                    "renderer granted zero subresource credits".to_owned(),
+                ));
+            }
+            remaining_credits -= 1;
             let seq = u32::try_from(idx)
                 .map_err(|_| HostError::InvalidParams("subresource chunk index overflow".into()))?;
             let reply = self
@@ -344,7 +351,8 @@ impl SocketPairAdapter {
                     eof: idx == last_idx,
                 })
                 .await?;
-            let ack = check_subresource_ack(reply, stream_id)?;
+            let (chunk_credits, ack) = check_subresource_ack(reply, stream_id)?;
+            remaining_credits = remaining_credits.saturating_add(chunk_credits);
             let cap = MAX_LOCAL_STORAGE_WRITES.saturating_sub(writes.len());
             writes.extend(ack.into_iter().take(cap));
         }
@@ -438,17 +446,10 @@ impl SocketPairAdapter {
         Ok(observation)
     }
 
-    async fn check_post_same_origin(
-        &self,
-        frame_id: u64,
-        target_url: &str,
-    ) -> Result<String, HostError> {
+    async fn check_post_same_origin(&self, frame_id: u64, url: &str) -> Result<String, HostError> {
         let state = self.state.lock().await;
-        let frame_origin = state
-            .frames
-            .get(&frame_id)
-            .and_then(|meta| meta.origin.as_ref());
-        check_same_origin_post(frame_id, frame_origin, target_url)
+        let origin = state.frames.get(&frame_id).and_then(|m| m.origin.as_ref());
+        check_same_origin_post(frame_id, origin, url)
     }
 
     fn storage_target(&self, url: &str) -> Option<(&PartitionedStorage, String)> {
@@ -458,18 +459,21 @@ impl SocketPairAdapter {
         ))
     }
 
-    fn read_storage(&self, s: &PartitionedStorage, origin: &str) -> BTreeMap<String, String> {
+    fn read_storage(
+        &self,
+        s: &PartitionedStorage,
+        origin: &str,
+    ) -> Result<BTreeMap<String, String>, ()> {
         let bytes = match s.get(&self.profile_id, origin, LOCAL_STORAGE_KEY) {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return BTreeMap::new(),
+            Ok(None) => return Ok(BTreeMap::new()),
             Err(_) => {
                 self.storage_errors.fetch_add(1, Ordering::Relaxed);
-                return BTreeMap::new();
+                return Err(());
             }
         };
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        serde_json::from_slice(&bytes).map_err(|_| {
             self.storage_errors.fetch_add(1, Ordering::Relaxed);
-            BTreeMap::new()
         })
     }
 
@@ -477,7 +481,10 @@ impl SocketPairAdapter {
         let Some((storage, origin)) = self.storage_target(url) else {
             return Vec::new();
         };
-        self.read_storage(storage, &origin).into_iter().collect()
+        self.read_storage(storage, &origin)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
     }
 
     fn persist_local_storage_writes(&self, url: &str, writes: Vec<(String, Option<String>)>) {
@@ -487,7 +494,9 @@ impl SocketPairAdapter {
         let Some((storage, origin)) = self.storage_target(url) else {
             return;
         };
-        let mut entries = self.read_storage(storage, &origin);
+        let Ok(mut entries) = self.read_storage(storage, &origin) else {
+            return;
+        };
         for (key, value) in writes.into_iter().take(MAX_LOCAL_STORAGE_WRITES) {
             if let Some(val) = value {
                 entries.insert(key, val);
@@ -495,16 +504,12 @@ impl SocketPairAdapter {
                 entries.remove(&key);
             }
         }
+        let profile = &self.profile_id;
         let ok = if entries.is_empty() {
-            storage
-                .remove(&self.profile_id, &origin, LOCAL_STORAGE_KEY)
-                .is_ok()
+            storage.remove(profile, &origin, LOCAL_STORAGE_KEY).is_ok()
         } else {
-            serde_json::to_vec(&entries).is_ok_and(|bytes| {
-                storage
-                    .set(&self.profile_id, &origin, LOCAL_STORAGE_KEY, &bytes)
-                    .is_ok()
-            })
+            serde_json::to_vec(&entries)
+                .is_ok_and(|b| storage.set(profile, &origin, LOCAL_STORAGE_KEY, &b).is_ok())
         };
         if !ok {
             self.storage_errors.fetch_add(1, Ordering::Relaxed);
@@ -863,19 +868,29 @@ mod tests {
                         local_storage_writes: Vec::new(),
                     }
                 }
-                HostToRenderer::SubresourceHeaders { .. } => {
+                HostToRenderer::SubresourceHeaders { stream_id, .. } => {
                     header_count += 1;
-                    RendererToHost::ActionOutcome {
-                        applied: accept_subresources,
-                        mutation_seq: 1,
-                        detail: (!accept_subresources).then(|| "rejected".to_owned()),
+                    if accept_subresources {
+                        RendererToHost::SubresourceAck {
+                            stream_id,
+                            credits: 1,
+                            local_storage_writes: Vec::new(),
+                        }
+                    } else {
+                        RendererToHost::SubresourceCancel { stream_id }
                     }
                 }
-                HostToRenderer::SubresourceChunk { .. } => RendererToHost::ActionOutcome {
-                    applied: accept_subresources,
-                    mutation_seq: 1,
-                    detail: None,
-                },
+                HostToRenderer::SubresourceChunk { stream_id, .. } => {
+                    if accept_subresources {
+                        RendererToHost::SubresourceAck {
+                            stream_id,
+                            credits: 1,
+                            local_storage_writes: Vec::new(),
+                        }
+                    } else {
+                        RendererToHost::SubresourceCancel { stream_id }
+                    }
+                }
                 _ => RendererToHost::Error {
                     code: 4,
                     message: "unexpected command".to_owned(),
@@ -1243,7 +1258,8 @@ mod tests {
             .expect("seed corrupt json");
 
         let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
-        let adapter = SocketPairAdapter::for_loopback(host_transport).with_web_storage(storage);
+        let adapter =
+            SocketPairAdapter::for_loopback(host_transport).with_web_storage(Arc::clone(&storage));
         assert_eq!(adapter.storage_error_count(), 0);
 
         let child_task = tokio::spawn(run_storage_fake_child(
@@ -1260,19 +1276,95 @@ mod tests {
             .expect("open_url with corrupt seed");
         assert_eq!(adapter.storage_error_count(), 2);
 
+        let raw_after_nav = storage
+            .get(
+                "default",
+                "https://corrupt.example.test",
+                super::LOCAL_STORAGE_KEY,
+            )
+            .expect("read raw storage");
+        assert_eq!(
+            raw_after_nav.as_deref(),
+            Some(b"{not valid json".as_slice())
+        );
+
+        adapter.persist_local_storage_writes(
+            "https://corrupt.example.test/page",
+            vec![("extra".to_owned(), Some("value".to_owned()))],
+        );
+        assert_eq!(adapter.storage_error_count(), 3);
+        let raw_after_write = storage
+            .get(
+                "default",
+                "https://corrupt.example.test",
+                super::LOCAL_STORAGE_KEY,
+            )
+            .expect("read raw storage after persist");
+        assert_eq!(
+            raw_after_write.as_deref(),
+            Some(b"{not valid json".as_slice())
+        );
+
         let _ = adapter
             .open_url(2, "https://corrupt.example.test/next")
             .await
-            .expect("open_url with recovered seed");
-        assert_eq!(adapter.storage_error_count(), 2);
+            .expect("open_url still succeeds with empty seed");
+        assert_eq!(adapter.storage_error_count(), 4);
 
         drop(adapter);
         let seeds = child_task.await.expect("child task joins");
         assert_eq!(seeds.len(), 2);
         assert!(seeds[0].is_empty());
-        assert_eq!(seeds[1], vec![("recovered".to_owned(), "yes".to_owned())]);
+        assert!(seeds[1].is_empty());
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn push_subresource_enforces_renderer_credit_flow_control() {
+        let (host_transport, mut child_transport) =
+            FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::for_loopback(host_transport);
+        let child_task = tokio::spawn(async move {
+            while let Ok(req) = child_transport.recv_request().await {
+                let reply = match req.command {
+                    HostToRenderer::SubresourceHeaders { stream_id, .. } => {
+                        RendererToHost::SubresourceAck {
+                            stream_id,
+                            credits: 0,
+                            local_storage_writes: Vec::new(),
+                        }
+                    }
+                    _ => RendererToHost::Error {
+                        code: 4,
+                        message: "unexpected command".to_owned(),
+                    },
+                };
+                if child_transport
+                    .send_response(&WireResponse {
+                        request_id: req.request_id,
+                        reply,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let err = adapter
+            .push_subresource(1, "/asset.bin", "application/octet-stream", b"abc")
+            .await
+            .expect_err("zero credits must fail");
+        assert!(matches!(
+            err,
+            crate::error::HostError::Ipc(ref msg)
+                if msg == "renderer granted zero subresource credits"
+        ));
+
+        drop(adapter);
+        let _ = child_task.await;
     }
 
     #[tokio::test]

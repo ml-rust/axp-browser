@@ -3384,6 +3384,130 @@ async fn multiprocess_async_fetch_local_storage_persists_across_restart_and_full
 }
 
 #[cfg(unix)]
+async fn spawn_cors_cross_origin_api_server() -> TestResult<(String, ServerTaskGuard)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let body = b"ABCD";
+        let mut ok_bytes = format!(
+            "HTTP/1.1 200 OK\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Access-Control-Expose-Headers: X-Public-Hdr\r\n\
+             X-Public-Hdr: visible-w16\r\n\
+             X-Secret-Hdr: hidden-w16\r\n\
+             Set-Cookie: secret=1\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        ok_bytes.extend_from_slice(body);
+        let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let raw_req = read_http_request(&mut stream).await;
+                    let req_text = String::from_utf8_lossy(&raw_req);
+                    let req_line = req_text.lines().next().unwrap_or("");
+                    let payload: &[u8] = if req_line.starts_with("GET /api/cross ") {
+                        &ok_bytes
+                    } else {
+                        not_found
+                    };
+                    let _ = stream.write_all(payload).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((
+        format!("http://{addr}"),
+        ServerTaskGuard::new(shutdown_tx, task),
+    ))
+}
+
+#[cfg(unix)]
+async fn spawn_cors_origin_a_server(origin_b: &str) -> TestResult<(String, ServerTaskGuard)> {
+    let html = format!(
+        r#"<!doctype html><html><body><div id="cors">p</div><div id="ab">p</div><script>var x = new XMLHttpRequest(); x.responseType = 'arraybuffer'; x.open('GET', '{origin_b}/api/cross'); x.addEventListener('load', function(){{ var pub = x.getResponseHeader('x-public-hdr'); var sec = x.getResponseHeader('x-secret-hdr'); var ck = x.getResponseHeader('set-cookie'); document.getElementById('cors').textContent = 'pub:' + pub + ':sec:' + sec + ':ck:' + ck; document.getElementById('ab').textContent = 'len:' + x.response.byteLength + ':url:' + (x.responseURL.indexOf('/api/cross') >= 0); }}); x.send();</script></body></html>"#
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let html_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let _ = read_http_request(&mut stream).await;
+                    let _ = stream.write_all(html_resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((
+        format!("http://{addr}/"),
+        ServerTaskGuard::new(shutdown_tx, task),
+    ))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_cors_expose_headers_and_xhr_arraybuffer_e2e() -> TestResult {
+    use axp_browser_host::EngineAdapter;
+    use axp_browser_ipc::WireObservation;
+
+    let (origin_b, server_b_guard) = spawn_cors_cross_origin_api_server().await?;
+    let (origin_a_url, server_a_guard) = spawn_cors_origin_a_server(&origin_b).await?;
+    let (engine, nav) = open_live_fetch_engine(&origin_a_url).await?;
+    let child_pid = engine
+        .process_pid_for_frame(nav.frame_id)
+        .await
+        .ok_or("missing child pid for CORS/arraybuffer frame")?;
+    assert_ne!(
+        child_pid,
+        std::process::id(),
+        "CORS/arraybuffer renderer must run out-of-process"
+    );
+
+    let WireObservation::Patch(patch) = engine.observe(nav.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation after cross-origin XHR".into());
+    };
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("pub:visible-w16:sec:null:ck:null")),
+        "expected cross-origin Access-Control-Expose-Headers result \"pub:visible-w16:sec:null:ck:null\" in observed nodes: {:?}",
+        patch.nodes
+    );
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("len:4:url:true")),
+        "expected XHR arraybuffer/responseURL result \"len:4:url:true\" in observed nodes: {:?}",
+        patch.nodes
+    );
+
+    let _ = engine.close(1).await;
+    drop(engine);
+    server_a_guard.shutdown().await;
+    server_b_guard.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn spawn_html_server(
     html: &'static str,
     path: &str,

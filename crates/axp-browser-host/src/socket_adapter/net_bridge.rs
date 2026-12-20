@@ -2,22 +2,29 @@
 
 use std::sync::{Arc, Mutex};
 
-use axp_browser_ipc::{
-    HostToRenderer, IpcError, MAX_FRAME_BYTES, RendererToHost, WireSubresourceHint,
-    WireSubresourceKind,
-};
+use axp_browser_ipc::{MAX_FRAME_BYTES, WireSubresourceHint, WireSubresourceKind};
 use axp_browser_net::{
     CookieJar, IpFilterPolicy, NetworkClient, NetworkClientConfig, NetworkRequest, SingleFlightKey,
 };
 use http::Method;
 
-use crate::adapter::{ActRequest, ActionResult, EngineAdapter, NavigatedState};
+use crate::adapter::ActionResult;
 use crate::error::HostError;
 
 pub(crate) const MAX_IPC_HTML_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
 const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_SUBRESOURCE_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_SUBRESOURCES: usize = 4;
+const MAX_FETCH_RESPONSE_HEADERS: usize = 64;
+const CORS_SAFELISTED_RESPONSE_HEADERS: &[&str] = &[
+    "cache-control",
+    "content-language",
+    "content-length",
+    "content-type",
+    "expires",
+    "last-modified",
+    "pragma",
+];
 
 pub(crate) struct FetchedSubresource {
     pub(crate) kind: WireSubresourceKind,
@@ -37,57 +44,77 @@ pub(crate) struct OriginTuple {
     pub(crate) port: u16,
 }
 
+fn active_profile(client: &NetworkClient, fallback: &str) -> String {
+    client
+        .attached_cookie_profile()
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+#[derive(Clone)]
+struct FetchCtx {
+    client: NetworkClient,
+    profile: String,
+    cookie_origin: String,
+    page_origin: Option<String>,
+}
+
+fn net_err(message: impl Into<String>) -> HostError {
+    HostError::RendererError {
+        code: 4,
+        message: message.into(),
+    }
+}
+
+fn build_network_client(
+    allow_loopback: bool,
+    jar: Arc<Mutex<CookieJar>>,
+) -> Result<NetworkClient, String> {
+    let mut config = NetworkClientConfig {
+        max_body_bytes: MAX_IPC_HTML_BYTES,
+        ..NetworkClientConfig::default()
+    };
+    if allow_loopback {
+        config.ip_policy = IpFilterPolicy::AllowLoopback;
+    }
+    NetworkClient::new(config)
+        .map(|client| client.with_cookie_jar(jar))
+        .map_err(|err| err.to_string())
+}
+
 pub(crate) fn build_default_network_client() -> Result<NetworkClient, String> {
-    build_default_network_client_with_jar(Arc::new(Mutex::new(CookieJar::new())))
+    build_network_client(false, Arc::new(Mutex::new(CookieJar::new())))
 }
 
 pub(crate) fn build_default_network_client_with_jar(
     jar: Arc<Mutex<CookieJar>>,
 ) -> Result<NetworkClient, String> {
-    let config = NetworkClientConfig {
-        max_body_bytes: MAX_IPC_HTML_BYTES,
-        ..NetworkClientConfig::default()
-    };
-    NetworkClient::new(config)
-        .map(|client| client.with_cookie_jar(jar))
-        .map_err(|err| err.to_string())
+    build_network_client(false, jar)
 }
 
 pub(crate) fn build_loopback_network_client() -> Result<NetworkClient, String> {
-    build_loopback_network_client_with_jar(Arc::new(Mutex::new(CookieJar::new())))
+    build_network_client(true, Arc::new(Mutex::new(CookieJar::new())))
 }
 
 pub(crate) fn build_loopback_network_client_with_jar(
     jar: Arc<Mutex<CookieJar>>,
 ) -> Result<NetworkClient, String> {
-    let config = NetworkClientConfig {
-        ip_policy: IpFilterPolicy::AllowLoopback,
-        max_body_bytes: MAX_IPC_HTML_BYTES,
-        ..NetworkClientConfig::default()
-    };
-    NetworkClient::new(config)
-        .map(|client| client.with_cookie_jar(jar))
-        .map_err(|err| err.to_string())
+    build_network_client(true, jar)
 }
 
 pub(crate) fn require_network_client(
     slot: &Result<NetworkClient, String>,
 ) -> Result<&NetworkClient, HostError> {
-    slot.as_ref().map_err(|msg| HostError::RendererError {
-        code: 4,
-        message: format!("network client initialization failed: {msg}"),
-    })
+    slot.as_ref()
+        .map_err(|msg| net_err(format!("network client initialization failed: {msg}")))
 }
 
 pub(crate) fn should_fetch_url(url: &str, fetch_https: bool) -> bool {
-    let is_http = url
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
-    let is_https = fetch_https
-        && url
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
-    is_http || is_https
+    url.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || (fetch_https
+            && url
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
 }
 
 pub(crate) async fn fetch_document_html(
@@ -101,33 +128,24 @@ pub(crate) async fn fetch_document_html(
     }
     let mut request = NetworkRequest::get(url);
     request.max_body_bytes = Some(MAX_IPC_HTML_BYTES);
-    let active_profile = client
-        .attached_cookie_profile()
-        .unwrap_or_else(|| profile_id.to_owned());
+    let active_profile = active_profile(client, profile_id);
     let origin_str = parse_origin(url)
         .as_ref()
         .map_or_else(|| "default".to_owned(), format_origin);
     request.cookie_context = Some((active_profile.clone(), origin_str.clone()));
     let key = SingleFlightKey::new(active_profile, origin_str, url);
-    let resp =
-        client
-            .send_deduped_get(key, request)
-            .await
-            .map_err(|err| HostError::RendererError {
-                code: 4,
-                message: err.to_string(),
-            })?;
+    let resp = client
+        .send_deduped_get(key, request)
+        .await
+        .map_err(|err| net_err(err.to_string()))?;
     if resp.status >= 400 {
-        return Err(HostError::RendererError {
-            code: 4,
-            message: format!("HTTP status {} for {}", resp.status, resp.final_url),
-        });
+        return Err(net_err(format!(
+            "HTTP status {} for {}",
+            resp.status, resp.final_url
+        )));
     }
     let html = std::str::from_utf8(&resp.body)
-        .map_err(|err| HostError::RendererError {
-            code: 4,
-            message: format!("invalid UTF-8 in HTTP response: {err}"),
-        })?
+        .map_err(|err| net_err(format!("invalid UTF-8 in HTTP response: {err}")))?
         .to_owned();
     Ok(Some(html))
 }
@@ -140,18 +158,11 @@ pub(crate) async fn execute_host_post(
     initiator_origin: Option<String>,
     profile_id: &str,
 ) -> Result<ActionResult, HostError> {
-    let payload: serde_json::Value =
-        serde_json::from_str(payload_json).map_err(|err| HostError::RendererError {
-            code: 4,
-            message: format!("invalid JSON payload from renderer: {err}"),
-        })?;
-    let body = serde_json::to_vec(&payload).map_err(|err| HostError::RendererError {
-        code: 4,
-        message: format!("failed to serialize JSON payload: {err}"),
-    })?;
-    let active_profile = client
-        .attached_cookie_profile()
-        .unwrap_or_else(|| profile_id.to_owned());
+    let payload: serde_json::Value = serde_json::from_str(payload_json)
+        .map_err(|err| net_err(format!("invalid JSON payload from renderer: {err}")))?;
+    let body = serde_json::to_vec(&payload)
+        .map_err(|err| net_err(format!("failed to serialize JSON payload: {err}")))?;
+    let active_profile = active_profile(client, profile_id);
     let origin_str = initiator_origin
         .clone()
         .or_else(|| parse_origin(url).as_ref().map(format_origin))
@@ -168,20 +179,13 @@ pub(crate) async fn execute_host_post(
     let resp = client
         .send(request)
         .await
-        .map_err(|err| HostError::RendererError {
-            code: 4,
-            message: err.to_string(),
-        })?;
-    let resp_body = String::from_utf8(resp.body).map_err(|err| HostError::RendererError {
-        code: 4,
-        message: format!("invalid UTF-8 in HTTP response: {err}"),
-    })?;
-    let detail = format!("http {}: {resp_body}", resp.status);
-    let applied = (200..300).contains(&resp.status);
+        .map_err(|err| net_err(err.to_string()))?;
+    let resp_body = String::from_utf8(resp.body)
+        .map_err(|err| net_err(format!("invalid UTF-8 in HTTP response: {err}")))?;
     Ok(ActionResult {
-        applied,
+        applied: (200..300).contains(&resp.status),
         mutation_seq,
-        detail: Some(detail),
+        detail: Some(format!("http {}: {resp_body}", resp.status)),
     })
 }
 
@@ -262,17 +266,64 @@ pub(crate) fn check_same_origin_post(
 }
 
 fn fnv1a_64_hex(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() {
-        return None;
-    }
-    Some(axp_browser_ipc::fnv1a_64_hex(bytes))
+    (!bytes.is_empty()).then(|| axp_browser_ipc::fnv1a_64_hex(bytes))
 }
 
 fn fetch_body_hash(kind: WireSubresourceKind, body: Option<&[u8]>) -> Option<String> {
-    if kind != WireSubresourceKind::Fetch {
-        return None;
+    (kind == WireSubresourceKind::Fetch)
+        .then_some(body)
+        .flatten()
+        .and_then(fnv1a_64_hex)
+}
+
+fn is_forbidden_fetch_header(lower: &str) -> bool {
+    lower.starts_with("x-axp-") || lower == "set-cookie" || lower == "set-cookie2"
+}
+
+fn parse_exposed_headers(headers: &[(String, String)]) -> (bool, Vec<String>) {
+    let (mut allow_all, mut exposed) = (false, Vec::new());
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("access-control-expose-headers") {
+            continue;
+        }
+        for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            if token == "*" {
+                allow_all = true;
+            } else {
+                exposed.push(token.to_ascii_lowercase());
+            }
+        }
     }
-    body.and_then(fnv1a_64_hex)
+    (allow_all, exposed)
+}
+
+pub(crate) fn sanitize_fetch_response_headers(
+    headers: &[(String, String)],
+    is_cross_origin: bool,
+) -> Vec<(String, String)> {
+    let (allow_all, exposed) = if is_cross_origin {
+        parse_exposed_headers(headers)
+    } else {
+        (false, Vec::new())
+    };
+    let mut out = Vec::new();
+    for (name, value) in headers {
+        if out.len() >= MAX_FETCH_RESPONSE_HEADERS {
+            break;
+        }
+        let lower = name.to_ascii_lowercase();
+        if is_forbidden_fetch_header(&lower) || (!is_cross_origin && lower == "content-type") {
+            continue;
+        }
+        let allowed = !is_cross_origin
+            || allow_all
+            || CORS_SAFELISTED_RESPONSE_HEADERS.contains(&lower.as_str())
+            || exposed.iter().any(|h| h == &lower);
+        if allowed {
+            out.push((lower, value.clone()));
+        }
+    }
+    out
 }
 
 fn normalized_fetch_method(raw: Option<&str>) -> String {
@@ -318,12 +369,9 @@ fn record_failed_fetch(
 }
 
 async fn fetch_single_subresource(
-    client: NetworkClient,
+    ctx: FetchCtx,
     hint: WireSubresourceHint,
     resolved: String,
-    active_profile: String,
-    cookie_origin: String,
-    page_origin: Option<String>,
 ) -> Option<FetchedSubresource> {
     let is_fetch = hint.kind == WireSubresourceKind::Fetch;
     let method_str = normalized_fetch_method(hint.method.as_deref());
@@ -331,34 +379,27 @@ async fn fetch_single_subresource(
     let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
         return is_fetch.then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash));
     };
-    let result = if method == Method::GET && hint.headers.is_empty() && hint.body.is_none() {
-        let mut request = NetworkRequest::get(&resolved);
-        request.max_body_bytes = Some(MAX_SUBRESOURCE_BYTES);
-        request.cookie_context = Some((active_profile.clone(), cookie_origin.clone()));
-        request.cors_request_origin = page_origin;
-        let key = SingleFlightKey::new(active_profile, cookie_origin, &resolved);
-        client.send_deduped_get(key, request).await.map(|resp| {
-            let content_type = response_content_type(&resp.headers).map(str::to_owned);
-            (
-                resp.status,
-                content_type,
-                resp.headers.clone(),
-                resp.body.clone(),
-            )
+    let is_cross_origin = parse_origin(&resolved).map(|o| format_origin(&o)) != ctx.page_origin;
+    let use_dedup = method == Method::GET && hint.headers.is_empty() && hint.body.is_none();
+    let request = NetworkRequest {
+        method,
+        url: resolved.clone(),
+        headers: hint.headers,
+        body: hint.body,
+        max_body_bytes: Some(MAX_SUBRESOURCE_BYTES),
+        cookie_context: Some((ctx.profile.clone(), ctx.cookie_origin.clone())),
+        cors_request_origin: ctx.page_origin,
+    };
+    let result = if use_dedup {
+        let key = SingleFlightKey::new(ctx.profile, ctx.cookie_origin, &resolved);
+        ctx.client.send_deduped_get(key, request).await.map(|resp| {
+            let ct = response_content_type(&resp.headers).map(str::to_owned);
+            (resp.status, ct, resp.headers.clone(), resp.body.clone())
         })
     } else {
-        let request = NetworkRequest {
-            method,
-            url: resolved,
-            headers: hint.headers,
-            body: hint.body,
-            max_body_bytes: Some(MAX_SUBRESOURCE_BYTES),
-            cookie_context: Some((active_profile, cookie_origin)),
-            cors_request_origin: page_origin,
-        };
-        client.send(request).await.map(|resp| {
-            let content_type = response_content_type(&resp.headers).map(str::to_owned);
-            (resp.status, content_type, resp.headers, resp.body)
+        ctx.client.send(request).await.map(|resp| {
+            let ct = response_content_type(&resp.headers).map(str::to_owned);
+            (resp.status, ct, resp.headers, resp.body)
         })
     };
     let Ok((status, content_type, headers, body)) = result else {
@@ -372,7 +413,11 @@ async fn fetch_single_subresource(
         raw_url: hint.raw_url,
         status,
         content_type,
-        headers: if is_fetch { headers } else { Vec::new() },
+        headers: if is_fetch {
+            sanitize_fetch_response_headers(&headers, is_cross_origin)
+        } else {
+            Vec::new()
+        },
         body,
         method: is_fetch.then_some(method_str),
         body_hash,
@@ -389,15 +434,16 @@ pub(crate) async fn fetch_page_subresources(
     if hints.is_empty() {
         return (Vec::new(), 0);
     }
-    let active_profile = client
-        .attached_cookie_profile()
-        .unwrap_or_else(|| profile_id.to_owned());
     let page_origin = parse_origin(base_url).as_ref().map(format_origin);
-    let cookie_origin = page_origin.clone().unwrap_or_else(|| "default".to_owned());
+    let ctx = FetchCtx {
+        client: client.clone(),
+        profile: active_profile(client, profile_id),
+        cookie_origin: page_origin.clone().unwrap_or_else(|| "default".to_owned()),
+        page_origin,
+    };
     let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBRESOURCES));
     let mut join_set = tokio::task::JoinSet::new();
-    let total = hints.len();
-    let mut ordered: Vec<Option<FetchedSubresource>> = (0..total).map(|_| None).collect();
+    let mut ordered: Vec<Option<FetchedSubresource>> = (0..hints.len()).map(|_| None).collect();
     let mut failures = 0u64;
 
     for (idx, hint) in hints.into_iter().enumerate() {
@@ -418,24 +464,15 @@ pub(crate) async fn fetch_page_subresources(
         }
         record_failed_fetch(&mut ordered, idx, &hint);
         let permit_sem = Arc::clone(&semaphore);
-        let client_clone = client.clone();
-        let active_profile_clone = active_profile.clone();
-        let cookie_origin_clone = cookie_origin.clone();
-        let page_origin_clone = page_origin.clone();
+        let ctx_clone = ctx.clone();
         join_set.spawn(async move {
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return (idx, None);
             };
-            let fetched = fetch_single_subresource(
-                client_clone,
-                hint,
-                resolved,
-                active_profile_clone,
-                cookie_origin_clone,
-                page_origin_clone,
+            (
+                idx,
+                fetch_single_subresource(ctx_clone, hint, resolved).await,
             )
-            .await;
-            (idx, fetched)
         });
     }
 
@@ -449,9 +486,7 @@ pub(crate) async fn fetch_page_subresources(
                     *slot = Some(item);
                 }
             }
-            Ok((_, None)) | Err(_) => {
-                failures = failures.saturating_add(1);
-            }
+            Ok((_, None)) | Err(_) => failures = failures.saturating_add(1),
         }
     }
     (ordered.into_iter().flatten().collect(), failures)
@@ -461,7 +496,7 @@ fn is_data_url(raw_url: &str) -> bool {
     raw_url
         .trim()
         .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
 }
 
 pub(crate) fn build_subresource_headers(
@@ -474,10 +509,11 @@ pub(crate) fn build_subresource_headers(
         WireSubresourceKind::Script => "script",
         WireSubresourceKind::Fetch => "fetch",
     };
-    let mut headers = Vec::with_capacity(6);
-    headers.push(("x-axp-url".to_owned(), item.raw_url.clone()));
-    headers.push(("x-axp-kind".to_owned(), kind_str.to_owned()));
-    headers.push(("x-axp-frame-id".to_owned(), frame_id.to_string()));
+    let mut headers = vec![
+        ("x-axp-url".to_owned(), item.raw_url.clone()),
+        ("x-axp-kind".to_owned(), kind_str.to_owned()),
+        ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+    ];
     if let Some(method) = &item.method {
         headers.push(("x-axp-method".to_owned(), method.clone()));
     } else if item.kind == WireSubresourceKind::Fetch {
@@ -491,16 +527,11 @@ pub(crate) fn build_subresource_headers(
     } else if item.kind == WireSubresourceKind::Image {
         headers.push(("content-type".to_owned(), "image/png".to_owned()));
     }
-    for (name, value) in item.headers.iter().take(64) {
+    for (name, value) in item.headers.iter().take(MAX_FETCH_RESPONSE_HEADERS) {
         let lower = name.to_ascii_lowercase();
-        if lower.starts_with("x-axp-")
-            || lower == "content-type"
-            || lower == "set-cookie"
-            || lower == "set-cookie2"
-        {
-            continue;
+        if !is_forbidden_fetch_header(&lower) && lower != "content-type" {
+            headers.push((lower, value.clone()));
         }
-        headers.push((lower, value.clone()));
     }
     headers
 }
@@ -538,14 +569,10 @@ pub(crate) fn resolve_subresource_url(base_url: &str, raw_src: &str) -> Option<S
         let clean_path = if base_path.is_empty() { "/" } else { base_path };
         return Some(format!("{origin_prefix}{clean_path}{trimmed}"));
     }
-    let dir = match base_path.rfind('/') {
-        Some(idx) => &base_path[..=idx],
-        None => "/",
-    };
-    let (rel_path, suffix) = match trimmed.find(['?', '#']) {
-        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
-        None => (trimmed, ""),
-    };
+    let dir = base_path.rfind('/').map_or("/", |idx| &base_path[..=idx]);
+    let (rel_path, suffix) = trimmed
+        .find(['?', '#'])
+        .map_or((trimmed, ""), |idx| (&trimmed[..idx], &trimmed[idx..]));
     let normalized = normalize_url_path(&format!("{dir}{rel_path}"));
     Some(format!("{origin_prefix}{normalized}{suffix}"))
 }
@@ -595,205 +622,6 @@ fn normalize_url_path(path: &str) -> String {
     out
 }
 
-pub(crate) struct NavigatedReply {
-    pub(crate) state: NavigatedState,
-    pub(crate) subresources: Vec<WireSubresourceHint>,
-    pub(crate) local_storage_writes: Vec<(String, Option<String>)>,
-}
-
-pub(crate) fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
-    RendererToHost::Navigated {
-        tab_id: nav.tab_id,
-        frame_id: nav.frame_id,
-        origin_id: nav.origin_id,
-        document_epoch: nav.document_epoch,
-        url: nav.url,
-        subresources: Vec::new(),
-        local_storage_writes: Vec::new(),
-    }
-}
-
-pub(crate) fn expect_navigated(reply: RendererToHost) -> Result<NavigatedReply, HostError> {
-    match reply {
-        RendererToHost::Navigated {
-            tab_id,
-            frame_id,
-            origin_id,
-            document_epoch,
-            url,
-            subresources,
-            local_storage_writes,
-        } => Ok(NavigatedReply {
-            state: NavigatedState {
-                tab_id,
-                frame_id,
-                origin_id,
-                document_epoch,
-                url,
-            },
-            subresources,
-            local_storage_writes,
-        }),
-        other => Err(unexpected_or_error(other, "Navigated")),
-    }
-}
-
-pub(crate) fn unexpected_or_error(reply: RendererToHost, expected: &'static str) -> HostError {
-    match reply {
-        RendererToHost::Error { code, message } => HostError::RendererError { code, message },
-        _ => HostError::UnexpectedReply(expected),
-    }
-}
-
-pub(crate) fn host_error_to_wire(err: HostError) -> RendererToHost {
-    let code = match err {
-        HostError::StaleControlGeneration { .. } => 1,
-        HostError::UnknownFrame(_) => 2,
-        HostError::InvalidPatch(_) => 3,
-        _ => 4,
-    };
-    RendererToHost::Error {
-        code,
-        message: err.to_string(),
-    }
-}
-
-pub(crate) fn check_subresource_ack(
-    reply: RendererToHost,
-    stream_id: u64,
-) -> Result<Vec<(String, Option<String>)>, HostError> {
-    match reply {
-        RendererToHost::SubresourceAck {
-            stream_id: ack_id,
-            local_storage_writes,
-            ..
-        } if ack_id == stream_id => Ok(local_storage_writes),
-        RendererToHost::SubresourceAck {
-            stream_id: ack_id, ..
-        } => Err(HostError::RendererError {
-            code: 4,
-            message: format!(
-                "subresource ack stream_id mismatch: expected {stream_id}, got {ack_id}"
-            ),
-        }),
-        RendererToHost::ActionOutcome { applied: true, .. } => Ok(Vec::new()),
-        RendererToHost::ActionOutcome { detail, .. } => Err(HostError::RendererError {
-            code: 4,
-            message: detail.unwrap_or_else(|| format!("subresource stream {stream_id} rejected")),
-        }),
-        RendererToHost::SubresourceCancel { stream_id: id } => Err(HostError::RendererError {
-            code: 4,
-            message: format!("renderer cancelled subresource stream {id}"),
-        }),
-        other => Err(unexpected_or_error(other, "SubresourceAck")),
-    }
-}
-
-pub(crate) async fn dispatch_command<A: EngineAdapter>(
-    adapter: &A,
-    command: HostToRenderer,
-) -> RendererToHost {
-    let result = match command {
-        HostToRenderer::OpenUrl { tab_id, url, .. } => {
-            adapter.open_url(tab_id, &url).await.map(nav_to_wire)
-        }
-        HostToRenderer::Navigate {
-            tab_id,
-            frame_id,
-            url,
-            ..
-        } => adapter
-            .navigate(tab_id, frame_id, &url)
-            .await
-            .map(nav_to_wire),
-        HostToRenderer::Watermark { frame_id } => {
-            adapter
-                .watermark(frame_id)
-                .await
-                .map(|wm| RendererToHost::Watermark {
-                    frame_id: wm.frame_id,
-                    document_epoch: wm.document_epoch,
-                    mutation_seq: wm.mutation_seq,
-                    cursor: wm.cursor,
-                })
-        }
-        HostToRenderer::Observe {
-            frame_id,
-            since_cursor,
-            max_nodes,
-        } => adapter
-            .observe(frame_id, since_cursor, max_nodes)
-            .await
-            .map(RendererToHost::Observation),
-        HostToRenderer::Find {
-            frame_id,
-            query,
-            limit,
-        } => adapter
-            .find(frame_id, &query, limit)
-            .await
-            .map(|matches| RendererToHost::FindResult { frame_id, matches }),
-        HostToRenderer::Act {
-            frame_id,
-            origin_id,
-            document_epoch,
-            control_generation,
-            slot_index,
-            slot_generation,
-            op,
-        } => adapter
-            .act(ActRequest {
-                frame_id,
-                origin_id,
-                document_epoch,
-                control_generation,
-                slot_index,
-                slot_generation,
-                op,
-            })
-            .await
-            .map(|outcome| RendererToHost::ActionOutcome {
-                applied: outcome.applied,
-                mutation_seq: outcome.mutation_seq,
-                detail: outcome.detail,
-            }),
-        HostToRenderer::PushControlGeneration { control_generation } => adapter
-            .push_control_generation(control_generation)
-            .await
-            .map(|cg| RendererToHost::ControlGenAck {
-                control_generation: cg,
-            }),
-        HostToRenderer::Capture {
-            frame_id,
-            max_width,
-            max_height,
-        } => adapter
-            .capture(frame_id, max_width, max_height)
-            .await
-            .map(|frame| RendererToHost::CaptureFrame {
-                width: frame.width,
-                height: frame.height,
-                rgba: frame.rgba,
-            }),
-        HostToRenderer::Close { tab_id } => adapter
-            .close(tab_id)
-            .await
-            .map(|()| RendererToHost::Closed { tab_id }),
-        HostToRenderer::SubresourceHeaders { .. } | HostToRenderer::SubresourceChunk { .. } => {
-            Err(HostError::UnexpectedReply("SubresourceStream"))
-        }
-    };
-
-    result.unwrap_or_else(host_error_to_wire)
-}
-
-pub(crate) fn map_ipc(err: IpcError) -> HostError {
-    match err {
-        IpcError::TransportClosed => HostError::TransportClosed,
-        other => HostError::Ipc(other.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -805,11 +633,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    use super::super::wire_codec::check_subresource_ack;
     use super::{
         FetchedSubresource, OriginTuple, build_loopback_network_client,
-        build_loopback_network_client_with_jar, build_subresource_headers, check_subresource_ack,
-        execute_host_post, fetch_document_html, fetch_page_subresources, fnv1a_64_hex,
-        parse_origin, resolve_subresource_url,
+        build_loopback_network_client_with_jar, build_subresource_headers, execute_host_post,
+        fetch_document_html, fetch_page_subresources, fnv1a_64_hex, parse_origin,
+        resolve_subresource_url, sanitize_fetch_response_headers,
     };
 
     #[test]
@@ -1425,21 +1254,22 @@ mod tests {
     }
 
     #[test]
-    fn check_subresource_ack_extracts_writes_and_rejects_mismatch() {
+    fn check_subresource_ack_extracts_credits_writes_and_rejects_legacy_or_mismatch() {
         let writes = vec![
             ("k1".to_owned(), Some("v1".to_owned())),
             ("k2".to_owned(), None),
         ];
-        let ok = check_subresource_ack(
+        let (credits, ok_writes) = check_subresource_ack(
             RendererToHost::SubresourceAck {
                 stream_id: 7,
-                credits: 1,
+                credits: 3,
                 local_storage_writes: writes.clone(),
             },
             7,
         )
         .expect("matching stream_id ack");
-        assert_eq!(ok, writes);
+        assert_eq!(credits, 3);
+        assert_eq!(ok_writes, writes);
 
         let mismatch = check_subresource_ack(
             RendererToHost::SubresourceAck {
@@ -1451,19 +1281,120 @@ mod tests {
         );
         assert!(mismatch.is_err());
 
-        let legacy_ok = check_subresource_ack(
+        let legacy = check_subresource_ack(
             RendererToHost::ActionOutcome {
                 applied: true,
                 mutation_seq: 1,
                 detail: None,
             },
             7,
-        )
-        .expect("legacy ActionOutcome ack");
-        assert!(legacy_ok.is_empty());
+        );
+        assert!(legacy.is_err());
 
         let cancelled =
             check_subresource_ack(RendererToHost::SubresourceCancel { stream_id: 7 }, 7);
         assert!(cancelled.is_err());
+    }
+
+    #[test]
+    fn sanitize_fetch_response_headers_enforces_cors_expose_headers_and_same_origin() {
+        let raw = vec![
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            ("Cache-Control".to_owned(), "no-cache".to_owned()),
+            ("X-Public-Hdr".to_owned(), "visible".to_owned()),
+            ("X-Secret-Hdr".to_owned(), "hidden".to_owned()),
+            (
+                "Access-Control-Expose-Headers".to_owned(),
+                " X-Public-Hdr , Set-Cookie , X-Axp-Url ".to_owned(),
+            ),
+            ("Set-Cookie".to_owned(), "sid=1".to_owned()),
+            ("Set-Cookie2".to_owned(), "sid2=2".to_owned()),
+            ("X-Axp-Url".to_owned(), "spoofed".to_owned()),
+        ];
+
+        let cross = sanitize_fetch_response_headers(&raw, true);
+        assert!(cross.contains(&("content-type".to_owned(), "application/json".to_owned())));
+        assert!(cross.contains(&("cache-control".to_owned(), "no-cache".to_owned())));
+        assert!(cross.contains(&("x-public-hdr".to_owned(), "visible".to_owned())));
+        assert!(!cross.iter().any(|(k, _)| k == "x-secret-hdr"));
+        assert!(!cross.iter().any(|(k, _)| k == "set-cookie"));
+        assert!(!cross.iter().any(|(k, _)| k == "set-cookie2"));
+        assert!(!cross.iter().any(|(k, _)| k.starts_with("x-axp-")));
+
+        let same = sanitize_fetch_response_headers(&raw, false);
+        assert!(same.contains(&("x-public-hdr".to_owned(), "visible".to_owned())));
+        assert!(same.contains(&("x-secret-hdr".to_owned(), "hidden".to_owned())));
+        assert!(!same.iter().any(|(k, _)| k == "content-type"));
+        assert!(!same.iter().any(|(k, _)| k == "set-cookie"));
+        assert!(!same.iter().any(|(k, _)| k == "set-cookie2"));
+        assert!(!same.iter().any(|(k, _)| k.starts_with("x-axp-")));
+
+        let wildcard_raw = vec![
+            ("X-Secret-Hdr".to_owned(), "allowed-by-star".to_owned()),
+            ("Access-Control-Expose-Headers".to_owned(), "*".to_owned()),
+            ("Set-Cookie".to_owned(), "sid=1".to_owned()),
+            ("X-Axp-Kind".to_owned(), "spoof".to_owned()),
+        ];
+        let wildcard = sanitize_fetch_response_headers(&wildcard_raw, true);
+        assert!(wildcard.contains(&("x-secret-hdr".to_owned(), "allowed-by-star".to_owned())));
+        assert!(!wildcard.iter().any(|(k, _)| k == "set-cookie"));
+        assert!(!wildcard.iter().any(|(k, _)| k.starts_with("x-axp-")));
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_filters_cross_origin_fetch_headers_by_cors_expose() {
+        let same_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind same-origin listener");
+        let same_addr = same_listener.local_addr().expect("same addr");
+        let cross_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind cross-origin listener");
+        let cross_addr = cross_listener.local_addr().expect("cross addr");
+
+        let same_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = same_listener.accept().await {
+                let _ = read_full_http_request(&mut stream).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Public-Hdr: pub\r\nX-Secret-Hdr: sec\r\nSet-Cookie: s=1\r\nX-Axp-Spoof: bad\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let cross_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = cross_listener.accept().await {
+                let _ = read_full_http_request(&mut stream).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Public-Hdr\r\nX-Public-Hdr: pub\r\nX-Secret-Hdr: sec\r\nSet-Cookie: c=1\r\nX-Axp-Spoof: bad\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let base_url = format!("http://{same_addr}/index.html");
+        let cross_url = format!("http://{cross_addr}/api");
+        let hints = vec![
+            WireSubresourceHint::get(WireSubresourceKind::Fetch, "/same"),
+            WireSubresourceHint::get(WireSubresourceKind::Fetch, cross_url),
+        ];
+
+        let (fetched, failures) =
+            fetch_page_subresources(&client, &base_url, hints, false, "default").await;
+        same_srv.abort();
+        cross_srv.abort();
+
+        assert_eq!(failures, 0);
+        assert_eq!(fetched.len(), 2);
+
+        let same_hdrs = build_subresource_headers(&fetched[0], 1);
+        assert!(same_hdrs.contains(&("x-public-hdr".to_owned(), "pub".to_owned())));
+        assert!(same_hdrs.contains(&("x-secret-hdr".to_owned(), "sec".to_owned())));
+        assert!(!same_hdrs.iter().any(|(k, _)| k == "set-cookie"));
+        assert!(!same_hdrs.iter().any(|(k, _)| k == "x-axp-spoof"));
+
+        let cross_hdrs = build_subresource_headers(&fetched[1], 1);
+        assert!(cross_hdrs.contains(&("x-public-hdr".to_owned(), "pub".to_owned())));
+        assert!(!cross_hdrs.iter().any(|(k, _)| k == "x-secret-hdr"));
+        assert!(!cross_hdrs.iter().any(|(k, _)| k == "set-cookie"));
+        assert!(!cross_hdrs.iter().any(|(k, _)| k == "x-axp-spoof"));
     }
 }

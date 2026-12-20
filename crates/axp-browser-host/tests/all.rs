@@ -2310,20 +2310,23 @@ async fn socketpair_push_subresource_streams_headers_and_chunks() -> TestResult 
                         headers,
                         total_len,
                     });
-                    RendererToHost::ActionOutcome {
-                        applied: true,
-                        mutation_seq: 0,
-                        detail: None,
+                    RendererToHost::SubresourceAck {
+                        stream_id,
+                        credits: 4,
+                        local_storage_writes: Vec::new(),
                     }
                 }
                 HostToRenderer::SubresourceChunk {
-                    seq, bytes, eof, ..
+                    stream_id,
+                    seq,
+                    bytes,
+                    eof,
                 } => {
                     received_chunks.push((seq, bytes.len(), eof));
-                    RendererToHost::ActionOutcome {
-                        applied: true,
-                        mutation_seq: 0,
-                        detail: None,
+                    RendererToHost::SubresourceAck {
+                        stream_id,
+                        credits: 4,
+                        local_storage_writes: Vec::new(),
                     }
                 }
                 _ => RendererToHost::Error {
