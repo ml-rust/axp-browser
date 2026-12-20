@@ -1,7 +1,7 @@
 //! ES Modules (`<script type="module">`) and `<script type="importmap">` support for `boa_engine`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use boa_engine::builtins::promise::PromiseState;
@@ -15,22 +15,105 @@ use crate::js::backend::WatchdogTimer;
 use crate::js::dom_bridge::DomBridgeState;
 use crate::js::runtime::drain_all_microtasks_watched;
 
-/// Classification of an inline `<script>` element discovered in document order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScriptKind {
-    /// Classic JavaScript `<script>`.
-    Classic,
-    /// ES module `<script type="module">`.
-    Module,
-    /// Import map `<script type="importmap">`.
-    ImportMap,
+/// Maximum number of external modules fetched in a single script execution context.
+pub const MAX_MODULES: usize = 256;
+
+/// Response returned by a [`ModuleFetcher`] for an external ES module URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleFetchResponse {
+    /// UTF-8 JavaScript module source text.
+    pub source: String,
+    /// Optional `Access-Control-Allow-Origin` response header value.
+    pub allow_origin: Option<String>,
 }
 
-/// Inline `<script>` source paired with its execution kind.
+/// Pluggable fetcher supplying external ES module sources to the JS module loader.
+pub trait ModuleFetcher {
+    /// Fetch module source text and optional CORS header for `url`.
+    fn fetch(&self, url: &str) -> Result<ModuleFetchResponse, CoreEngineError>;
+}
+
+/// In-memory [`ModuleFetcher`] backed by a map of resolved URLs to responses.
+#[derive(Debug, Clone, Default)]
+pub struct MapModuleFetcher {
+    entries: HashMap<String, ModuleFetchResponse>,
+}
+
+impl MapModuleFetcher {
+    /// Create an empty map-backed module fetcher.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert a module response under `url`.
+    pub fn insert(
+        &mut self,
+        url: impl Into<String>,
+        source: impl Into<String>,
+        allow_origin: Option<String>,
+    ) {
+        self.entries.insert(
+            url.into(),
+            ModuleFetchResponse {
+                source: source.into(),
+                allow_origin,
+            },
+        );
+    }
+}
+
+impl ModuleFetcher for MapModuleFetcher {
+    fn fetch(&self, url: &str) -> Result<ModuleFetchResponse, CoreEngineError> {
+        self.entries
+            .get(url)
+            .cloned()
+            .ok_or_else(|| CoreEngineError::Script(format!("module not found: `{url}`")))
+    }
+}
+
+/// Return whether loading `target_url` from `base_url` satisfies same-origin or CORS checks.
+#[must_use]
+pub fn same_origin_or_cors(
+    base_url: Option<&str>,
+    target_url: &str,
+    allow_origin: Option<&str>,
+) -> bool {
+    let Ok(target) = Url::parse(target_url) else {
+        return false;
+    };
+    let Some(base) = base_url.and_then(|u| Url::parse(u).ok()) else {
+        return allow_origin.is_some_and(|v| v.trim() == "*");
+    };
+    if base.origin() == target.origin() {
+        return true;
+    }
+    let Some(header) = allow_origin.map(str::trim) else {
+        return false;
+    };
+    if header == "*" {
+        return true;
+    }
+    let base_origin = base.origin().ascii_serialization();
+    header.eq_ignore_ascii_case(&base_origin)
+}
+
+/// Document `<script>` element discovered in tree order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ScriptItem {
-    pub(crate) kind: ScriptKind,
-    pub(crate) source: String,
+pub(crate) enum ScriptItem {
+    /// Classic inline JavaScript `<script>`.
+    Classic(String),
+    /// Inline ES module `<script type="module">`.
+    Module(String),
+    /// Inline import map `<script type="importmap">`.
+    ImportMap(String),
+    /// External ES module `<script type="module" src="...">`.
+    ExternalModule {
+        /// Raw `src` attribute value.
+        src: String,
+        /// Optional `crossorigin` attribute value.
+        crossorigin: Option<String>,
+    },
 }
 
 /// Parsed W3C import map (`imports` and optional `scopes`) for resolving module specifiers.
@@ -171,8 +254,11 @@ fn resolve_target_url(target: &str, referrer_url: Option<&str>) -> String {
 /// Custom `boa_engine` [`ModuleLoader`] backed by an [`ImportMap`] and in-memory module cache.
 pub(crate) struct ImportMapModuleLoader {
     import_map: Rc<RefCell<ImportMap>>,
-    sources: Rc<RefCell<HashMap<String, String>>>,
+    sources: Rc<RefCell<HashMap<String, ModuleFetchResponse>>>,
     modules: Rc<RefCell<HashMap<String, Module>>>,
+    in_progress: Rc<RefCell<HashSet<String>>>,
+    fetched_count: Rc<RefCell<usize>>,
+    fetcher: Option<Rc<dyn ModuleFetcher>>,
     base_url: Option<String>,
 }
 
@@ -183,6 +269,9 @@ impl ImportMapModuleLoader {
             import_map: Rc::new(RefCell::new(ImportMap::new())),
             sources: Rc::new(RefCell::new(HashMap::new())),
             modules: Rc::new(RefCell::new(HashMap::new())),
+            in_progress: Rc::new(RefCell::new(HashSet::new())),
+            fetched_count: Rc::new(RefCell::new(0)),
+            fetcher: None,
             base_url,
         }
     }
@@ -192,11 +281,131 @@ impl ImportMapModuleLoader {
         Rc::clone(&self.import_map)
     }
 
+    /// Attach a pluggable [`ModuleFetcher`] for uncached external module URLs.
+    pub(crate) fn set_fetcher(&mut self, fetcher: Rc<dyn ModuleFetcher>) {
+        self.fetcher = Some(fetcher);
+    }
+
     /// Register JavaScript module source text under a resolved specifier key.
     #[cfg(test)]
     pub(crate) fn register_source(&self, url: impl Into<String>, source: impl Into<String>) {
+        self.register_source_with_cors(url, source, None);
+    }
+
+    /// Register JavaScript module source text with an optional CORS allow-origin header.
+    pub(crate) fn register_source_with_cors(
+        &self,
+        url: impl Into<String>,
+        source: impl Into<String>,
+        allow_origin: Option<String>,
+    ) {
         if let Ok(mut guard) = self.sources.try_borrow_mut() {
-            guard.insert(url.into(), source.into());
+            guard.insert(
+                url.into(),
+                ModuleFetchResponse {
+                    source: source.into(),
+                    allow_origin,
+                },
+            );
+        }
+    }
+
+    /// Resolve `specifier` using the import map and optional `referrer_url`.
+    pub(crate) fn resolve_specifier(
+        &self,
+        specifier: &str,
+        referrer_url: Option<&str>,
+    ) -> Result<String, CoreEngineError> {
+        let base = referrer_url.or(self.base_url.as_deref());
+        self.import_map
+            .try_borrow()
+            .map_err(|_| CoreEngineError::Script("import map re-entrancy error".to_owned()))?
+            .resolve(specifier, base)
+            .ok_or_else(|| {
+                CoreEngineError::Script(format!("cannot resolve module specifier `{specifier}`"))
+            })
+    }
+
+    /// Return source text for `resolved`, enforcing cycle detection, fetch cap, and CORS.
+    pub(crate) fn fetch_module_source(&self, resolved: &str) -> Result<String, CoreEngineError> {
+        if self
+            .in_progress
+            .try_borrow()
+            .map_err(|_| CoreEngineError::Script("module cycle set re-entrancy error".to_owned()))?
+            .contains(resolved)
+        {
+            return Err(CoreEngineError::Script(format!(
+                "cyclic module dependency detected: `{resolved}`"
+            )));
+        }
+
+        if let Some(entry) = self
+            .sources
+            .try_borrow()
+            .map_err(|_| CoreEngineError::Script("module source re-entrancy error".to_owned()))?
+            .get(resolved)
+            .cloned()
+        {
+            if !same_origin_or_cors(
+                self.base_url.as_deref(),
+                resolved,
+                entry.allow_origin.as_deref(),
+            ) {
+                return Err(CoreEngineError::Script(format!(
+                    "CORS policy blocked module load: `{resolved}`"
+                )));
+            }
+            return Ok(entry.source);
+        }
+
+        let Some(ref fetcher) = self.fetcher else {
+            return Err(CoreEngineError::Script(format!(
+                "module not found: `{resolved}`"
+            )));
+        };
+        let mut count = self
+            .fetched_count
+            .try_borrow_mut()
+            .map_err(|_| CoreEngineError::Script("module counter re-entrancy error".to_owned()))?;
+        if *count >= MAX_MODULES {
+            return Err(CoreEngineError::Script(format!(
+                "module fetch limit exceeded (max {MAX_MODULES})"
+            )));
+        }
+        *count = count.saturating_add(1);
+        drop(count);
+
+        let resp = fetcher.fetch(resolved)?;
+        if !same_origin_or_cors(
+            self.base_url.as_deref(),
+            resolved,
+            resp.allow_origin.as_deref(),
+        ) {
+            return Err(CoreEngineError::Script(format!(
+                "CORS policy blocked module load: `{resolved}`"
+            )));
+        }
+        let source = resp.source.clone();
+        if let Ok(mut guard) = self.sources.try_borrow_mut() {
+            guard.insert(resolved.to_owned(), resp);
+        }
+        Ok(source)
+    }
+
+    fn mark_in_progress(&self, url: &str) {
+        if let Ok(mut guard) = self.in_progress.try_borrow_mut() {
+            guard.insert(url.to_owned());
+        }
+    }
+
+    fn unmark_in_progress(&self, url: &str) {
+        if let Ok(mut guard) = self.in_progress.try_borrow_mut() {
+            guard.remove(url);
+        }
+    }
+    fn clear_in_progress(&self) {
+        if let Ok(mut guard) = self.in_progress.try_borrow_mut() {
+            guard.clear();
         }
     }
 }
@@ -215,14 +424,19 @@ impl ModuleLoader for ImportMapModuleLoader {
             .or(self.base_url.as_deref());
 
         let resolved = self
-            .import_map
+            .resolve_specifier(&spec_str, ref_url)
+            .map_err(|err| JsNativeError::typ().with_message(err.to_string()))?;
+
+        if self
+            .in_progress
             .try_borrow()
-            .map_err(|_| JsNativeError::error().with_message("import map re-entrancy error"))?
-            .resolve(&spec_str, ref_url)
-            .ok_or_else(|| {
-                JsNativeError::typ()
-                    .with_message(format!("cannot resolve module specifier `{spec_str}`"))
-            })?;
+            .map_err(|_| JsNativeError::error().with_message("module cycle set re-entrancy error"))?
+            .contains(&resolved)
+        {
+            return Err(JsNativeError::typ()
+                .with_message(format!("cyclic module dependency detected: `{resolved}`"))
+                .into());
+        }
 
         if let Some(cached) = self
             .modules
@@ -235,34 +449,49 @@ impl ModuleLoader for ImportMapModuleLoader {
         }
 
         let source_text = self
-            .sources
-            .try_borrow()
-            .map_err(|_| JsNativeError::error().with_message("module source re-entrancy error"))?
-            .get(&resolved)
-            .cloned()
-            .ok_or_else(|| {
-                JsNativeError::typ().with_message(format!("module not found: `{resolved}`"))
-            })?;
+            .fetch_module_source(&resolved)
+            .map_err(|err| JsNativeError::typ().with_message(err.to_string()))?;
 
+        self.mark_in_progress(&resolved);
         let parsed = {
             let mut ctx = context
                 .try_borrow_mut()
                 .map_err(|_| JsNativeError::error().with_message("JS context re-entrancy error"))?;
             let src = Source::from_bytes(source_text.as_bytes())
                 .with_path(std::path::Path::new(resolved.as_str()));
-            Module::parse(src, None, &mut ctx)?
+            Module::parse(src, None, &mut ctx)
+        };
+        let module = match parsed {
+            Ok(m) => m,
+            Err(err) => {
+                self.unmark_in_progress(&resolved);
+                return Err(err);
+            }
         };
         if let Ok(mut cache) = self.modules.try_borrow_mut() {
-            cache.insert(resolved, parsed.clone());
+            cache.insert(resolved.clone(), module.clone());
         }
-        Ok(parsed)
+        Ok(module)
     }
 }
 
 /// Parse, load, link, and evaluate an ES module source string on `context`.
+#[cfg(test)]
 pub(crate) fn evaluate_module_source(
     source: &str,
     path: Option<&str>,
+    state: &Rc<RefCell<DomBridgeState>>,
+    context: &mut Context,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    evaluate_module_source_with_loader(source, path, None, state, context, watchdog)
+}
+
+/// Parse, load, link, and evaluate an ES module source string with explicit cycle tracking.
+pub(crate) fn evaluate_module_source_with_loader(
+    source: &str,
+    path: Option<&str>,
+    loader: Option<&Rc<ImportMapModuleLoader>>,
     state: &Rc<RefCell<DomBridgeState>>,
     context: &mut Context,
     watchdog: Option<&WatchdogTimer>,
@@ -276,8 +505,15 @@ pub(crate) fn evaluate_module_source(
     };
     let module = Module::parse(src, None, context)
         .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+    if let (Some(ldr), Some(p)) = (loader, path) {
+        ldr.mark_in_progress(p);
+    }
     let promise = module.load_link_evaluate(context);
-    drain_all_microtasks_watched(state, context, watchdog)?;
+    let drain_res = drain_all_microtasks_watched(state, context, watchdog);
+    if let Some(ldr) = loader {
+        ldr.clear_in_progress();
+    }
+    drain_res?;
     match promise.state() {
         PromiseState::Rejected(reason) => Err(CoreEngineError::Script(
             JsError::from_opaque(reason).to_string(),

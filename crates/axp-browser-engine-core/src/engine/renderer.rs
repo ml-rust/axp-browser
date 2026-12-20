@@ -12,7 +12,8 @@ use crate::fonts::canonical_generic_orlo_family;
 use crate::fonts::resolve_bundled_orlo_font;
 use crate::images::DecodedImageCache;
 use crate::js::{
-    JsFetchResponse, JsLimits, JsRunOutcome, RafMode, execute_document_scripts_with_partial,
+    JsFetchResponse, JsLimits, JsRunOutcome, ModuleFetchResponse, RafMode,
+    execute_document_scripts_with_modules_partial,
 };
 use crate::layout::{LayoutTree, compute_layout};
 use crate::project::{
@@ -25,8 +26,8 @@ use super::frame_state::{
     FrameState, ImeTraceEvent, SubresourceKind, append_external_stylesheet,
     append_pending_fetch_hints, apply_script_to_frame, build_document_state, classify_subresource,
     collect_pending_fetch_keys, diff_local_storage, discover_subresource_hints,
-    merge_local_storage_seed, normalized_origin, parse_fetch_subresource_meta,
-    primary_document_font_style, record_ime_cancel, target_frame_id,
+    is_module_script_url, merge_local_storage_seed, normalized_origin,
+    parse_fetch_subresource_meta, primary_document_font_style, record_ime_cancel, target_frame_id,
 };
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
@@ -301,6 +302,7 @@ impl CoreRenderer {
             pointer_down_slot: None,
             last_script_error: built.last_script_error,
             pending_fetch_urls,
+            module_sources: HashMap::new(),
             initial_html,
             replay_local_storage,
             replay_session_storage,
@@ -391,6 +393,7 @@ impl CoreRenderer {
         frame.pointer_down_slot = None;
         frame.last_script_error = built.last_script_error;
         frame.pending_fetch_urls = pending_fetch_urls;
+        frame.module_sources.clear();
         frame.initial_html = initial_html;
         frame.replay_local_storage = replay_local_storage;
         frame.replay_session_storage = replay_session_storage;
@@ -630,10 +633,11 @@ impl CoreRenderer {
             if let Some(saved_session) = frame.replay_session_storage.take() {
                 frame.session_storage = saved_session;
             }
-            let (outcome, err) = execute_document_scripts_with_partial(
+            let (outcome, err) = execute_document_scripts_with_modules_partial(
                 &mut dom,
                 Some(frame.url.as_str()),
                 Some(&self.fetch_cache),
+                Some(&frame.module_sources),
                 JsLimits::default(),
                 Some(0),
                 Some((local_storage, &mut frame.session_storage)),
@@ -706,6 +710,30 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
+        let mut is_module_url = false;
+        if let Some(url) = completed.headers.iter().find_map(|(name, value)| {
+            let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
+                || name.eq_ignore_ascii_case("content-location")
+                || name.eq_ignore_ascii_case("location");
+            let trimmed = value.trim();
+            (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
+        }) {
+            is_module_url = is_module_script_url(&frame.dom, &frame.url, &url);
+            let allow_origin = completed.headers.iter().find_map(|(name, value)| {
+                name.eq_ignore_ascii_case("access-control-allow-origin")
+                    .then(|| value.trim().to_owned())
+            });
+            frame.module_sources.insert(
+                url,
+                ModuleFetchResponse {
+                    source: source.to_owned(),
+                    allow_origin,
+                },
+            );
+        }
+        if is_module_url {
+            return Vec::new();
+        }
         let origin = normalized_origin(&frame.url);
         let local_storage = self.local_storage_by_origin.entry(origin).or_default();
         let before_local_storage = local_storage.clone();

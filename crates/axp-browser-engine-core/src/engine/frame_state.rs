@@ -13,8 +13,8 @@ use crate::css::{StyleMap, compute_styles};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
 use crate::js::{
-    FarblingSeed, FrameJsRealm, JsFetchResponse, JsLimits, JsPendingFetch, JsRunOutcome, RafMode,
-    execute_document_scripts_with_partial,
+    FarblingSeed, FrameJsRealm, JsFetchResponse, JsLimits, JsPendingFetch, JsRunOutcome,
+    ModuleFetchResponse, RafMode, execute_document_scripts_with_modules_partial,
 };
 use crate::layout::{LayoutTree, Viewport, compute_layout};
 
@@ -50,6 +50,7 @@ pub(super) struct FrameState {
     pub(super) pointer_down_slot: Option<(u32, u32)>,
     pub(super) last_script_error: Option<String>,
     pub(super) pending_fetch_urls: HashSet<(String, String, String, String)>,
+    pub(super) module_sources: HashMap<String, ModuleFetchResponse>,
     pub(super) initial_html: Option<String>,
     pub(super) replay_local_storage: Option<HashMap<String, String>>,
     pub(super) replay_session_storage: Option<HashMap<String, String>>,
@@ -135,9 +136,10 @@ pub(super) fn build_document_state(
 ) -> BuiltDocumentState {
     let mut dom = parse_html_chunked(html);
     let mut viewport = Viewport::default();
-    let (outcome, err) = execute_document_scripts_with_partial(
+    let (outcome, err) = execute_document_scripts_with_modules_partial(
         &mut dom,
         Some(url),
+        None,
         None,
         JsLimits::default(),
         Some(0),
@@ -568,6 +570,30 @@ pub(super) fn parse_fetch_subresource_meta(
     })
 }
 
+pub(super) fn is_module_script_url(dom: &SlabDom, base_url: &str, script_url: &str) -> bool {
+    let base = Url::parse(base_url).ok();
+    dom.iter_slots().any(|slot| {
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
+            return false;
+        }
+        let is_module = slot
+            .attr("type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
+        if !is_module {
+            return false;
+        }
+        let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if src == script_url {
+            return true;
+        }
+        base.as_ref()
+            .and_then(|b| b.join(src).ok())
+            .is_some_and(|resolved| resolved.as_str() == script_url)
+    })
+}
+
 pub(super) fn target_frame_id(headers: &[(String, String)], fallback: Option<u64>) -> Option<u64> {
     headers
         .iter()
@@ -588,6 +614,9 @@ pub(super) fn apply_script_to_frame(
 ) -> Result<JsRunOutcome, CoreEngineError> {
     let mut realm = FrameJsRealm::new(frame.document_epoch);
     realm.set_raf_mode(frame.js_raf_mode);
+    if !frame.module_sources.is_empty() {
+        realm.set_module_sources(frame.module_sources.clone());
+    }
     if let Some(seed) = frame.js_farbling_seed {
         realm.set_farbling_seed(seed);
     }

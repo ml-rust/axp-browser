@@ -143,6 +143,27 @@ pub enum GridTrack {
     Auto,
 }
 
+/// CSS Grid line placement token (`auto`, integer line, or `span N`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GridLine {
+    /// Automatic placement.
+    #[default]
+    Auto,
+    /// Explicit 1-based (or negative) grid line index.
+    Line(i16),
+    /// Span across `N` grid tracks.
+    Span(u16),
+}
+
+/// Start and end line placements for a grid item along one axis.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GridPlacement {
+    /// Starting grid line or span.
+    pub start: GridLine,
+    /// Ending grid line or span.
+    pub end: GridLine,
+}
+
 /// Boxed explicit CSS Grid track lists attached lazily to [`ComputedStyle`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GridTracks {
@@ -186,6 +207,14 @@ pub struct ComputedStyle {
     pub width: Length,
     /// Preferred box height.
     pub height: Length,
+    /// Minimum box width constraint.
+    pub min_width: Length,
+    /// Maximum box width constraint.
+    pub max_width: Length,
+    /// Minimum box height constraint.
+    pub min_height: Length,
+    /// Maximum box height constraint.
+    pub max_height: Length,
     /// Top positioning offset.
     pub top: Length,
     /// Left positioning offset.
@@ -244,6 +273,10 @@ pub struct ComputedStyle {
     pub column_gap: f32,
     /// Optional boxed explicit CSS Grid column and row track definitions.
     pub grid_tracks: Option<Box<GridTracks>>,
+    /// CSS Grid item column placement (`grid-column`).
+    pub grid_column: GridPlacement,
+    /// CSS Grid item row placement (`grid-row`).
+    pub grid_row: GridPlacement,
 }
 
 impl ComputedStyle {
@@ -276,6 +309,10 @@ impl Default for ComputedStyle {
             overflow_hidden: false,
             width: Length::Auto,
             height: Length::Auto,
+            min_width: Length::Auto,
+            max_width: Length::Auto,
+            min_height: Length::Auto,
+            max_height: Length::Auto,
             top: Length::Auto,
             left: Length::Auto,
             margin: BoxEdges::default(),
@@ -305,6 +342,8 @@ impl Default for ComputedStyle {
             row_gap: 0.0,
             column_gap: 0.0,
             grid_tracks: None,
+            grid_column: GridPlacement::default(),
+            grid_row: GridPlacement::default(),
         }
     }
 }

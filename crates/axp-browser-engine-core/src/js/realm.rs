@@ -14,7 +14,7 @@ use crate::js::backend::{
     configure_context_limits,
 };
 use crate::js::dom_bridge::{DomBridgeState, FetchCacheKey, install_dom_globals};
-use crate::js::modules::ImportMapModuleLoader;
+use crate::js::modules::{ImportMapModuleLoader, ModuleFetchResponse};
 use crate::js::observer::drain_mutation_observers;
 use crate::js::runtime::drain_all_microtasks_watched;
 use crate::js::web_apis::drain_timers;
@@ -29,6 +29,7 @@ pub struct FrameJsRealm {
     document_epoch: u64,
     context: Option<Context>,
     bridge_state: Option<Rc<RefCell<DomBridgeState>>>,
+    module_sources: HashMap<String, ModuleFetchResponse>,
     raf_mode: RafMode,
     /// Deterministic `(profile_id, eTLD+1)` noise seed ready for canvas/audio/font farbling consumers.
     farbling_seed: Option<FarblingSeed>,
@@ -53,9 +54,15 @@ impl FrameJsRealm {
             document_epoch,
             context: None,
             bridge_state: None,
+            module_sources: HashMap::new(),
             raf_mode: RafMode::default(),
             farbling_seed: None,
         }
+    }
+
+    /// Replace the pre-fetched external ES module sources available to this realm.
+    pub fn set_module_sources(&mut self, sources: HashMap<String, ModuleFetchResponse>) {
+        self.module_sources = sources;
     }
 
     /// Return whether a [`boa_engine::Context`] has been allocated for this epoch.
@@ -96,6 +103,7 @@ impl FrameJsRealm {
     pub fn reset_for_epoch(&mut self, new_epoch: u64) {
         self.context = None;
         self.bridge_state = None;
+        self.module_sources.clear();
         self.document_epoch = new_epoch;
     }
 
@@ -153,7 +161,15 @@ impl FrameJsRealm {
             owned_local,
             owned_session,
         )));
-        let loader = Rc::new(ImportMapModuleLoader::new(base_url.map(str::to_owned)));
+        let loader = ImportMapModuleLoader::new(base_url.map(str::to_owned));
+        for (url, resp) in &self.module_sources {
+            loader.register_source_with_cors(
+                url.clone(),
+                resp.source.clone(),
+                resp.allow_origin.clone(),
+            );
+        }
+        let loader = Rc::new(loader);
         let mut context = match Context::builder().module_loader(loader).build() {
             Ok(ctx) => ctx,
             Err(js_err) => {

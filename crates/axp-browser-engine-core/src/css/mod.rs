@@ -3,6 +3,7 @@
 mod at_rules;
 mod cascade;
 mod custom_props;
+mod flex_grid;
 mod parser;
 mod selector;
 mod types;
@@ -13,6 +14,7 @@ pub(crate) use selector::{
     matches_selector_str, parse_selector_list_strict, selector_list_matches,
 };
 pub use types::{
-    AlignItems, BoxEdges, Color, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack,
-    GridTracks, JustifyContent, Length, MAX_GRID_TRACKS, Position, StyleMap, Visibility,
+    AlignItems, BoxEdges, Color, ComputedStyle, Display, FlexDirection, FlexWrap, GridLine,
+    GridPlacement, GridTrack, GridTracks, JustifyContent, Length, MAX_GRID_TRACKS, Position,
+    StyleMap, Visibility,
 };

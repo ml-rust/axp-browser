@@ -12,7 +12,7 @@ use crate::css::{Color, StyleMap};
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::images::{DecodedImage, DecodedImageCache};
-use crate::layout::{LayoutBox, LayoutTree, Viewport};
+use crate::layout::{LayoutBox, LayoutTree, Viewport, line_height_px, wrap_text_lines};
 
 use super::glyphs::{append_text_run, scaled_ascent};
 
@@ -314,16 +314,22 @@ fn paint_text_with_font(
     };
     let font_px = (b.font_size.max(6.0) * scale_min).min(256.0);
     let ascent = scaled_ascent(font, font_px).min(rect.height());
+    let line_h = f64::from(line_height_px(Some(font), font_px)).max(1.0);
+    let lines = wrap_text_lines(Some(font), text, font_px, rect.width());
     let mut path = BezPath::new();
-    if append_text_run(
-        font,
-        text,
-        font_px,
-        rect.x0,
-        rect.y0 + ascent,
-        rect.x1,
-        &mut path,
-    ) {
+    let mut emitted = false;
+    for (line_idx, line_text) in lines.iter().enumerate() {
+        let baseline_y = rect.y0 + ascent + (line_idx as f64) * line_h;
+        if baseline_y - ascent > rect.y1 + line_h {
+            break;
+        }
+        if append_text_run(
+            font, line_text, font_px, rect.x0, baseline_y, rect.x1, &mut path,
+        ) {
+            emitted = true;
+        }
+    }
+    if emitted {
         ctx.set_paint(paint);
         ctx.fill_path(&path);
     }

@@ -18,8 +18,8 @@ pub use canvas2d::{
 };
 pub use css::{
     AlignItems, BoxEdges, Color, ColorScheme, ComputedStyle, Display, FlexDirection, FlexWrap,
-    GridTrack, GridTracks, JustifyContent, Length, MAX_GRID_TRACKS, MediaEnv, Position, StyleMap,
-    Visibility, compute_styles, compute_styles_with_media,
+    GridLine, GridPlacement, GridTrack, GridTracks, JustifyContent, Length, MAX_GRID_TRACKS,
+    MediaEnv, Position, StyleMap, Visibility, compute_styles, compute_styles_with_media,
 };
 pub use dom::{
     HTML_CHUNK_BYTES, NO_NODE, NodeKind, NodeSlot, ShadowMode, ShadowRootMeta, SlabDom,
@@ -35,10 +35,14 @@ pub use images::{
     decode_image_rgba, probe_image_dimensions,
 };
 pub use js::{
-    FarblingSeed, FrameJsRealm, ImportMap, JsLimits, JsPendingFetch, JsRunOutcome, RafMode,
-    WatchdogTimer, execute_document_scripts,
+    FarblingSeed, FrameJsRealm, ImportMap, JsLimits, JsPendingFetch, JsRunOutcome, MAX_MODULES,
+    MapModuleFetcher, ModuleFetchResponse, ModuleFetcher, RafMode, WatchdogTimer,
+    execute_document_scripts, execute_document_scripts_with_modules, same_origin_or_cors,
 };
-pub use layout::{HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout};
+pub use layout::{
+    HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout,
+    measure_text_block, wrap_text_lines,
+};
 pub use project::{
     FindPage, FindQuery, NodeSlotRef, find_nodes, find_wire_refs, find_wire_refs_with_layout,
     project_snapshot, project_snapshot_with_layout,

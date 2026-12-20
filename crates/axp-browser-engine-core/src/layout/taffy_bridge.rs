@@ -2,19 +2,25 @@
 
 use std::collections::{HashMap, HashSet};
 
-use taffy::style_helpers::{auto as taffy_auto, fr as taffy_fr, length as taffy_length};
+use skrifa::FontRef;
+use taffy::style_helpers::{
+    auto as taffy_auto, fr as taffy_fr, length as taffy_length, line as taffy_line,
+    span as taffy_span,
+};
 use taffy::{
     AvailableSpace, Dimension, GridTemplateComponent, LengthPercentage, LengthPercentageAuto,
     NodeId, Size, TaffyTree, TrackSizingFunction,
 };
 
 use crate::css::{
-    AlignItems, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack, JustifyContent, Length,
-    Position, StyleMap, Visibility,
+    AlignItems, ComputedStyle, Display, FlexDirection, FlexWrap, GridLine, GridPlacement,
+    GridTrack, JustifyContent, Length, Position, StyleMap, Visibility,
 };
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
+use crate::fonts::resolve_bundled_orlo_font;
 
 use super::block_fast::{compute_block_fast_layout, uses_flex_or_grid};
+use super::text_measure::measure_text_block;
 use super::tree::{HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
 
 pub(super) const MAX_LAYOUT_DEPTH: usize = 256;
@@ -77,11 +83,50 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
         return LayoutTree::new(safe_viewport, Vec::new(), HashMap::new());
     };
 
+    let default_font_bytes = resolve_bundled_orlo_font(None, 400, false);
+    let default_font = FontRef::new(default_font_bytes).ok();
     let available = Size {
         width: AvailableSpace::Definite(vp_w),
         height: AvailableSpace::Definite(vp_h),
     };
-    if bridge.taffy.compute_layout(root_id, available).is_err() {
+    let layout_res = bridge.taffy.compute_layout_with_measure(
+        root_id,
+        available,
+        |inputs, _node_id, node_ctx, _style| {
+            let fallback = Size {
+                width: inputs.known_dimensions.width.unwrap_or(0.0),
+                height: inputs.known_dimensions.height.unwrap_or(0.0),
+            };
+            let Some(&mut slot_idx) = node_ctx else {
+                return taffy::LayoutOutput::from_outer_size(fallback);
+            };
+            let Some(slot) = dom.get(slot_idx) else {
+                return taffy::LayoutOutput::from_outer_size(fallback);
+            };
+            let NodeKind::Text(ref text) = slot.kind else {
+                return taffy::LayoutOutput::from_outer_size(fallback);
+            };
+            if text.trim().is_empty() {
+                return taffy::LayoutOutput::from_outer_size(fallback);
+            }
+            let font_px = styles.get(&slot_idx).map_or(16.0, |s| s.font_size.max(6.0));
+            let max_w = inputs
+                .known_dimensions
+                .width
+                .or(match inputs.available_space.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    AvailableSpace::MinContent => Some(1.0),
+                    AvailableSpace::MaxContent => None,
+                });
+            let (measured_w, measured_h) =
+                measure_text_block(default_font.as_ref(), text, font_px, max_w);
+            taffy::LayoutOutput::from_outer_size(Size {
+                width: inputs.known_dimensions.width.unwrap_or(measured_w),
+                height: inputs.known_dimensions.height.unwrap_or(measured_h),
+            })
+        },
+    );
+    if layout_res.is_err() {
         return LayoutTree::new(safe_viewport, Vec::new(), HashMap::new());
     }
 
@@ -309,9 +354,9 @@ fn translate_style(
     };
 
     let min_height = if is_open_dialog_slot(slot) && style.position == Position::Static {
-        to_lpa(Length::Px(finite_or(viewport.height, 0.0).max(0.0)))
+        LengthPercentageAuto::length(finite_or(viewport.height, 0.0).max(0.0))
     } else {
-        taffy_auto()
+        to_lpa(style.min_height)
     };
 
     let mut out = taffy::Style {
@@ -323,9 +368,15 @@ fn translate_style(
             height: resolve_taffy_height(slot, style),
         },
         min_size: Size {
-            width: taffy_auto(),
+            width: to_lpa(style.min_width),
             height: min_height,
         },
+        max_size: Size {
+            width: to_lpa(style.max_width),
+            height: to_lpa(style.max_height),
+        },
+        grid_column: map_grid_placement(style.grid_column),
+        grid_row: map_grid_placement(style.grid_row),
         ..Default::default()
     };
     apply_box_edges(&mut out, style);
@@ -456,7 +507,7 @@ fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle) -> Dimension {
         Length::Px(px) => Dimension::length(px.max(0.0)),
         Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
         Length::Auto => match &slot.kind {
-            NodeKind::Text(t) if !t.trim().is_empty() => Dimension::length(DEFAULT_TEXT_HEIGHT),
+            NodeKind::Text(_) => Dimension::auto(),
             NodeKind::Element { .. } if is_form_control(slot) => {
                 Dimension::length(DEFAULT_CONTROL_HEIGHT)
             }
@@ -465,6 +516,21 @@ fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle) -> Dimension {
             }
             _ => Dimension::auto(),
         },
+    }
+}
+
+fn map_grid_placement(placement: GridPlacement) -> taffy::Line<taffy::GridPlacement> {
+    taffy::Line {
+        start: map_grid_line(placement.start),
+        end: map_grid_line(placement.end),
+    }
+}
+
+fn map_grid_line(gl: GridLine) -> taffy::GridPlacement {
+    match gl {
+        GridLine::Auto => taffy::GridPlacement::Auto,
+        GridLine::Line(n) => taffy_line(n),
+        GridLine::Span(n) => taffy_span(n),
     }
 }
 

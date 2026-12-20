@@ -13,7 +13,10 @@ use crate::js::backend::{WatchdogTimer, configure_context_limits};
 use crate::js::dom_bridge::{
     DomBridgeState, FetchCacheKey, dispatch_lifecycle_event, install_dom_globals,
 };
-use crate::js::modules::{ImportMapModuleLoader, ScriptItem, ScriptKind, evaluate_module_source};
+use crate::js::modules::{
+    ImportMapModuleLoader, ModuleFetchResponse, ModuleFetcher, ScriptItem,
+    evaluate_module_source_with_loader,
+};
 use crate::js::observer::drain_mutation_observers;
 use crate::js::web_apis::drain_timers;
 use crate::js::web_std::{drain_animation_frames, drain_microtasks};
@@ -35,11 +38,60 @@ pub fn execute_document_scripts(
     }
 }
 
+/// Execute all inline JavaScript `<script>` elements and external `<script type="module" src>`
+/// elements in document order against `dom`, using `fetcher` for external ES module sources.
+pub fn execute_document_scripts_with_modules(
+    dom: &mut SlabDom,
+    base_url: Option<&str>,
+    limits: JsLimits,
+    fetcher: Rc<dyn ModuleFetcher>,
+) -> Result<JsRunOutcome, CoreEngineError> {
+    let items = collect_script_items(dom);
+    if items.is_empty() {
+        return Ok(JsRunOutcome::default());
+    }
+    let (outcome, err) = run_script_items_with_partial(
+        dom,
+        &items,
+        (base_url, true, None),
+        limits,
+        None,
+        None,
+        None,
+        Some(fetcher),
+    );
+    match err {
+        Some(error) => Err(error),
+        None => Ok(outcome),
+    }
+}
+
 /// Execute inline document scripts and return both any partial outcome and an optional error.
 pub(crate) fn execute_document_scripts_with_partial(
     dom: &mut SlabDom,
     base_url: Option<&str>,
     fetch_cache: Option<&HashMap<FetchCacheKey, JsFetchResponse>>,
+    limits: JsLimits,
+    max_timer_delay_ms: Option<u64>,
+    storage: Option<StoragePair<'_>>,
+) -> (JsRunOutcome, Option<CoreEngineError>) {
+    execute_document_scripts_with_modules_partial(
+        dom,
+        base_url,
+        fetch_cache,
+        None,
+        limits,
+        max_timer_delay_ms,
+        storage,
+    )
+}
+
+/// Execute inline and external-module document scripts with optional pre-fetched module sources.
+pub(crate) fn execute_document_scripts_with_modules_partial(
+    dom: &mut SlabDom,
+    base_url: Option<&str>,
+    fetch_cache: Option<&HashMap<FetchCacheKey, JsFetchResponse>>,
+    module_sources: Option<&HashMap<String, ModuleFetchResponse>>,
     limits: JsLimits,
     max_timer_delay_ms: Option<u64>,
     storage: Option<StoragePair<'_>>,
@@ -55,6 +107,8 @@ pub(crate) fn execute_document_scripts_with_partial(
         limits,
         fetch_cache,
         storage,
+        module_sources,
+        None,
     )
 }
 
@@ -68,10 +122,7 @@ pub(crate) fn eval_script_on_dom_with_fetch(
     fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
     storage: Option<StoragePair<'_>>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
-    let item = ScriptItem {
-        kind: ScriptKind::Classic,
-        source: source.to_owned(),
-    };
+    let item = ScriptItem::Classic(source.to_owned());
     run_script_items_with_partial(
         dom,
         &[item],
@@ -79,6 +130,8 @@ pub(crate) fn eval_script_on_dom_with_fetch(
         limits,
         Some(fetch_cache),
         storage,
+        None,
+        None,
     )
 }
 
@@ -108,8 +161,23 @@ pub(crate) fn drain_all_microtasks_watched(
 
 fn build_module_context(
     base_url: Option<&str>,
+    module_sources: Option<&HashMap<String, ModuleFetchResponse>>,
+    fetcher: Option<Rc<dyn ModuleFetcher>>,
 ) -> Result<(Context, Rc<ImportMapModuleLoader>), CoreEngineError> {
-    let loader = Rc::new(ImportMapModuleLoader::new(base_url.map(str::to_owned)));
+    let mut loader = ImportMapModuleLoader::new(base_url.map(str::to_owned));
+    if let Some(sources) = module_sources {
+        for (url, resp) in sources {
+            loader.register_source_with_cors(
+                url.clone(),
+                resp.source.clone(),
+                resp.allow_origin.clone(),
+            );
+        }
+    }
+    if let Some(f) = fetcher {
+        loader.set_fetcher(f);
+    }
+    let loader = Rc::new(loader);
     let context = Context::builder()
         .module_loader(Rc::clone(&loader))
         .build()
@@ -127,27 +195,50 @@ fn execute_script_items(
     scripts_executed: &mut usize,
 ) -> Result<(), CoreEngineError> {
     for item in items {
-        if item.kind == ScriptKind::ImportMap {
+        if let ScriptItem::ImportMap(source) = item {
             let import_map = loader.import_map();
             let mut map = import_map
                 .try_borrow_mut()
                 .map_err(|_| CoreEngineError::Script("import map re-entrancy error".to_owned()))?;
-            map.merge_json(&item.source)?;
+            map.merge_json(source)?;
         }
     }
     for item in items {
         watchdog.check()?;
-        match item.kind {
-            ScriptKind::ImportMap => {}
-            ScriptKind::Classic => {
+        match item {
+            ScriptItem::ImportMap(_) => {}
+            ScriptItem::Classic(source) => {
                 context
-                    .eval(Source::from_bytes(item.source.as_str()))
+                    .eval(Source::from_bytes(source.as_str()))
                     .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
                 *scripts_executed = scripts_executed.saturating_add(1);
                 drain_all_microtasks_watched(shared, context, Some(watchdog))?;
             }
-            ScriptKind::Module => {
-                evaluate_module_source(&item.source, base_url, shared, context, Some(watchdog))?;
+            ScriptItem::Module(source) => {
+                evaluate_module_source_with_loader(
+                    source,
+                    base_url,
+                    Some(loader),
+                    shared,
+                    context,
+                    Some(watchdog),
+                )?;
+                *scripts_executed = scripts_executed.saturating_add(1);
+            }
+            ScriptItem::ExternalModule {
+                src,
+                crossorigin: _,
+            } => {
+                let resolved = loader.resolve_specifier(src, base_url)?;
+                let source = loader.fetch_module_source(&resolved)?;
+                evaluate_module_source_with_loader(
+                    &source,
+                    Some(resolved.as_str()),
+                    Some(loader),
+                    shared,
+                    context,
+                    Some(watchdog),
+                )?;
                 *scripts_executed = scripts_executed.saturating_add(1);
             }
         }
@@ -155,6 +246,7 @@ fn execute_script_items(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_script_items_with_partial(
     dom: &mut SlabDom,
     scripts: &[ScriptItem],
@@ -162,6 +254,8 @@ fn run_script_items_with_partial(
     limits: JsLimits,
     fetch_cache: Option<&HashMap<FetchCacheKey, JsFetchResponse>>,
     mut storage: Option<StoragePair<'_>>,
+    module_sources: Option<&HashMap<String, ModuleFetchResponse>>,
+    fetcher: Option<Rc<dyn ModuleFetcher>>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     let watchdog = WatchdogTimer::new(limits);
     if let Err(err) = watchdog.check() {
@@ -181,7 +275,7 @@ fn run_script_items_with_partial(
         owned_local,
         owned_session,
     )));
-    let (mut context, loader) = match build_module_context(base_url) {
+    let (mut context, loader) = match build_module_context(base_url, module_sources, fetcher) {
         Ok(pair) => pair,
         Err(err) => {
             if let Ok(mut guard) = shared.try_borrow_mut() {
@@ -285,12 +379,24 @@ fn collect_script_items(dom: &SlabDom) -> Vec<ScriptItem> {
         };
         visited = visited.saturating_add(1);
         if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
-            if slot.attr("src").is_none()
-                && let Some(kind) = classify_script_type(slot.attr("type"))
-            {
+            let raw_type = slot.attr("type");
+            if let Some(src) = slot.attr("src") {
+                if raw_type.is_some_and(|t| t.trim().eq_ignore_ascii_case("module"))
+                    && !src.trim().is_empty()
+                {
+                    scripts.push(ScriptItem::ExternalModule {
+                        src: src.trim().to_owned(),
+                        crossorigin: slot.attr("crossorigin").map(str::to_owned),
+                    });
+                }
+            } else if let Some(kind) = classify_script_type(raw_type) {
                 let text = dom.text_content(idx);
                 if !text.trim().is_empty() {
-                    scripts.push(ScriptItem { kind, source: text });
+                    scripts.push(match kind {
+                        InlineScriptKind::Classic => ScriptItem::Classic(text),
+                        InlineScriptKind::Module => ScriptItem::Module(text),
+                        InlineScriptKind::ImportMap => ScriptItem::ImportMap(text),
+                    });
                 }
             }
             continue;
@@ -304,7 +410,14 @@ fn collect_script_items(dom: &SlabDom) -> Vec<ScriptItem> {
     scripts
 }
 
-fn classify_script_type(raw_type: Option<&str>) -> Option<ScriptKind> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineScriptKind {
+    Classic,
+    Module,
+    ImportMap,
+}
+
+fn classify_script_type(raw_type: Option<&str>) -> Option<InlineScriptKind> {
     const CLASSIC_TYPES: &[&str] = &[
         "",
         "text/javascript",
@@ -313,19 +426,19 @@ fn classify_script_type(raw_type: Option<&str>) -> Option<ScriptKind> {
         "application/ecmascript",
     ];
     let Some(trimmed) = raw_type.map(str::trim) else {
-        return Some(ScriptKind::Classic);
+        return Some(InlineScriptKind::Classic);
     };
     if trimmed.eq_ignore_ascii_case("importmap") {
-        return Some(ScriptKind::ImportMap);
+        return Some(InlineScriptKind::ImportMap);
     }
     if trimmed.eq_ignore_ascii_case("module") {
-        return Some(ScriptKind::Module);
+        return Some(InlineScriptKind::Module);
     }
     if CLASSIC_TYPES
         .iter()
         .any(|k| trimmed.eq_ignore_ascii_case(k))
     {
-        return Some(ScriptKind::Classic);
+        return Some(InlineScriptKind::Classic);
     }
     None
 }

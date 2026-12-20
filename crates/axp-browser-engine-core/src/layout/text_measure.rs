@@ -1,0 +1,186 @@
+//! `skrifa`-backed text block measurement and greedy word-boundary line wrapping.
+
+use skrifa::instance::{LocationRef, Size};
+use skrifa::{FontRef, MetadataProvider};
+
+/// Fallback horizontal advance multiplier when a glyph metric is unavailable.
+const FALLBACK_ADVANCE_FACTOR: f32 = 0.5;
+/// Fallback line height multiplier when font metrics are unavailable.
+const FALLBACK_LINE_HEIGHT_FACTOR: f32 = 1.25;
+
+/// Measure the advance width of a single character in CSS pixels.
+#[must_use]
+pub(crate) fn char_advance(font: Option<&FontRef<'_>>, ch: char, font_px: f32) -> f32 {
+    if !font_px.is_finite() || font_px <= 0.0 {
+        return 0.0;
+    }
+    let fallback = font_px * FALLBACK_ADVANCE_FACTOR;
+    let Some(f) = font else {
+        return fallback;
+    };
+    let size = Size::new(font_px);
+    let location = LocationRef::default();
+    let glyph_id = f.charmap().map(ch).unwrap_or_default();
+    let adv = f.glyph_metrics(size, location).advance_width(glyph_id);
+    match adv {
+        Some(w) if w.is_finite() && w >= 0.0 => w,
+        _ => fallback,
+    }
+}
+
+/// Return the scaled line height in CSS pixels for `font_px`.
+#[must_use]
+pub(crate) fn line_height_px(font: Option<&FontRef<'_>>, font_px: f32) -> f32 {
+    if !font_px.is_finite() || font_px <= 0.0 {
+        return 0.0;
+    }
+    let fallback = font_px * FALLBACK_LINE_HEIGHT_FACTOR;
+    let Some(f) = font else {
+        return fallback;
+    };
+    let m = f.metrics(Size::new(font_px), LocationRef::default());
+    let computed = m.ascent - m.descent + m.leading;
+    if computed.is_finite() && computed > 0.0 {
+        computed
+    } else {
+        fallback
+    }
+}
+
+/// Measure a single line's horizontal advance width in CSS pixels.
+#[must_use]
+fn measure_line_width(font: Option<&FontRef<'_>>, line: &str, font_px: f32) -> f32 {
+    line.chars().map(|ch| char_advance(font, ch, font_px)).sum()
+}
+
+/// Wrap `text` into borrowed line slices fitting within `max_width` CSS pixels.
+///
+/// Prefers breaking on ASCII whitespace boundaries and falls back to hard char-boundary
+/// splits for tokens wider than `max_width`.
+#[must_use]
+pub fn wrap_text_lines<'a>(
+    font: Option<&FontRef<'_>>,
+    text: &'a str,
+    font_px: f32,
+    max_width: f64,
+) -> Vec<&'a str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let unbounded =
+        !max_width.is_finite() || max_width <= 0.0 || !font_px.is_finite() || font_px <= 0.0;
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        let trimmed_para = para.trim_end_matches('\r');
+        if trimmed_para.is_empty() {
+            lines.push(trimmed_para);
+            continue;
+        }
+        if unbounded {
+            lines.push(trimmed_para);
+            continue;
+        }
+        wrap_paragraph(font, trimmed_para, font_px, max_width, &mut lines);
+    }
+    lines
+}
+
+fn wrap_paragraph<'a>(
+    font: Option<&FontRef<'_>>,
+    para: &'a str,
+    font_px: f32,
+    max_width: f64,
+    out: &mut Vec<&'a str>,
+) {
+    let mut line_start = 0usize;
+    let mut line_width = 0.0f64;
+    let mut last_break_end: Option<usize> = None;
+    let mut last_break_next: Option<usize> = None;
+    let iter = para.char_indices().peekable();
+
+    for (byte_idx, ch) in iter {
+        let ch_len = ch.len_utf8();
+        let adv = f64::from(char_advance(font, ch, font_px));
+
+        if line_width + adv > max_width && byte_idx > line_start {
+            if let (Some(brk_end), Some(brk_next)) = (last_break_end, last_break_next) {
+                let slice = para[line_start..brk_end].trim_end();
+                if !slice.is_empty() {
+                    out.push(slice);
+                }
+                line_start = brk_next;
+                line_width = f64::from(measure_line_width(
+                    font,
+                    &para[line_start..byte_idx],
+                    font_px,
+                ));
+                last_break_end = None;
+                last_break_next = None;
+                if ch.is_ascii_whitespace() {
+                    line_start = byte_idx + ch_len;
+                    line_width = 0.0;
+                    continue;
+                }
+                if line_width + adv > max_width && byte_idx > line_start {
+                    out.push(&para[line_start..byte_idx]);
+                    line_start = byte_idx;
+                    line_width = adv;
+                } else {
+                    line_width += adv;
+                }
+                continue;
+            }
+            out.push(&para[line_start..byte_idx]);
+            line_start = byte_idx;
+            line_width = adv;
+            last_break_end = None;
+            last_break_next = None;
+            continue;
+        }
+
+        if ch.is_ascii_whitespace() {
+            if last_break_end.is_none() || line_width > 0.0 {
+                last_break_end = Some(byte_idx);
+                last_break_next = Some(byte_idx + ch_len);
+            }
+            line_width += adv;
+        } else {
+            line_width += adv;
+        }
+    }
+
+    if line_start < para.len() {
+        let tail = para[line_start..].trim_end();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+    }
+}
+
+/// Measure `(width, height)` in CSS pixels for a text block under optional `max_width`.
+#[must_use]
+pub fn measure_text_block(
+    font: Option<&FontRef<'_>>,
+    text: &str,
+    font_px: f32,
+    max_width: Option<f32>,
+) -> (f32, f32) {
+    if text.is_empty() || !font_px.is_finite() || font_px <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let lh = line_height_px(font, font_px);
+    let max_w = match max_width {
+        Some(w) if w.is_finite() && w > 0.0 => f64::from(w),
+        _ => f64::INFINITY,
+    };
+    let lines = wrap_text_lines(font, text, font_px, max_w);
+    if lines.is_empty() {
+        return (0.0, lh);
+    }
+    let width = lines
+        .iter()
+        .map(|line| measure_line_width(font, line, font_px))
+        .fold(0.0f32, f32::max);
+    let height = (lines.len() as f32) * lh;
+    (width, height)
+}

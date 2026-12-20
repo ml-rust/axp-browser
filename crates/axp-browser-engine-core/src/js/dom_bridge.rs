@@ -17,7 +17,7 @@ use url::Url;
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, SlabDom};
 use crate::js::backend::{JsFetchResponse, JsLimits};
-use crate::js::crypto_api::install_crypto_api;
+use crate::js::crypto::install_crypto_api;
 use crate::js::element::{ElementHandle, make_element_object, set_text_content};
 use crate::js::events::ListenerStore;
 use crate::js::observer::install_mutation_observer;

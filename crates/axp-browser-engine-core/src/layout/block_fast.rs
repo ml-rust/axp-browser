@@ -15,9 +15,13 @@ use super::tree::{HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
 
 /// Return `true` when any styled node in `styles` uses Flexbox or Grid layout.
 pub(super) fn uses_flex_or_grid(styles: &StyleMap) -> bool {
-    styles
-        .values()
-        .any(|s| matches!(s.display, Display::Flex | Display::Grid))
+    styles.values().any(|s| {
+        matches!(s.display, Display::Flex | Display::Grid)
+            || s.min_width != Length::Auto
+            || s.max_width != Length::Auto
+            || s.min_height != Length::Auto
+            || s.max_height != Length::Auto
+    })
 }
 
 struct FastLayouter<'a> {
