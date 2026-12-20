@@ -3,6 +3,9 @@
 
 mod a11y;
 mod app;
+mod chrome;
+mod chrome_font;
+mod chrome_paint;
 mod control;
 mod error;
 mod gpu;
@@ -11,6 +14,10 @@ mod sideband_bridge;
 
 pub use a11y::{build_chrome_a11y_tree, pane_node_id, tab_node_id};
 pub use app::{ShellApp, ShellLaunchConfig, run_desktop_shell};
+pub use chrome::{
+    ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout, hit_test_chrome,
+};
+pub use chrome_paint::render_browser_frame;
 pub use control::{
     ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth, ShellControlCommand,
     ShellControlRequest, ShellControlResponse, decode_control_frame, decode_control_request,

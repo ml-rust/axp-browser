@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axp_browser_present::{ViewerInputEvent, ViewportTransform};
+use axp_browser_present::{DamageRect, ViewerInputEvent, ViewportTransform};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -11,6 +11,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
+use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
+use crate::chrome_paint::render_browser_frame;
 use crate::error::ShellError;
 use crate::gpu::GpuCompositor;
 use crate::model::{ShellState, SplitAxis};
@@ -58,6 +60,8 @@ pub struct ShellApp {
     modifiers: ModifiersState,
     transform: ViewportTransform,
     last_pointer_phys: (f64, f64),
+    latest_web_frame: Option<(u32, u32, Vec<u8>)>,
+    last_layout: Option<ChromeLayout>,
     pending_inputs: Vec<ViewerInputEvent>,
     init_error: Option<ShellError>,
 }
@@ -85,6 +89,8 @@ impl ShellApp {
             modifiers: ModifiersState::empty(),
             transform,
             last_pointer_phys: (0.0, 0.0),
+            latest_web_frame: None,
+            last_layout: None,
             pending_inputs: Vec::new(),
             init_error: None,
         }
@@ -131,19 +137,30 @@ impl ShellApp {
         }
     }
 
-    fn map_physical_to_css_u32(&self, x: f64, y: f64) -> (u32, u32) {
-        let (cx, cy) = self.transform.physical_to_css(x as f32, y as f32);
-        let px = if cx.is_finite() && cx > 0.0 {
-            cx.round() as u32
+    fn update_viewport_size(&mut self, phys_width: u32, phys_height: u32) {
+        let scale = self.transform.scale;
+        if scale.is_finite() && scale > 0.0 {
+            self.transform.width = (phys_width as f32 / scale).round().max(0.0) as u32;
+            self.transform.height = (phys_height as f32 / scale).round().max(0.0) as u32;
+        } else {
+            self.transform.width = phys_width;
+            self.transform.height = phys_height;
+        }
+        self.transform.viewport_revision = self.transform.viewport_revision.saturating_add(1);
+    }
+
+    fn hit_test_pointer(&self, phys_x: f64, phys_y: f64) -> Option<ChromeHitTarget> {
+        let layout = self.last_layout.as_ref()?;
+        let (cx, cy) = self.transform.physical_to_css(phys_x as f32, phys_y as f32);
+        Some(hit_test_chrome(layout, cx, cy))
+    }
+
+    fn css_coord_u32(v: f32) -> u32 {
+        if v.is_finite() && v > 0.0 {
+            v.round() as u32
         } else {
             0
-        };
-        let py = if cy.is_finite() && cy > 0.0 {
-            cy.round() as u32
-        } else {
-            0
-        };
-        (px, py)
+        }
     }
 
     fn handle_shortcut(&mut self, event: &KeyEvent) -> bool {
@@ -192,9 +209,7 @@ impl ShellApp {
 
     fn handle_key_event(&mut self, event: &KeyEvent) {
         if self.handle_shortcut(event) {
-            if let Some(win) = &self.window {
-                win.request_redraw();
-            }
+            self.request_redraw_with_chrome();
             return;
         }
         if event.state != ElementState::Pressed {
@@ -223,22 +238,82 @@ impl ShellApp {
         }
     }
 
+    fn composite_and_upload(&mut self) -> Result<(), ShellError> {
+        let width = self.transform.width.max(1);
+        let height = self.transform.height.max(1);
+        let web_pane = self
+            .latest_web_frame
+            .as_ref()
+            .map(|(pw, ph, rgba)| (*pw, *ph, rgba.as_slice()));
+        let (layout, rgba) = render_browser_frame(&self.state, width, height, web_pane)?;
+        self.last_layout = Some(layout);
+        if let Some(comp) = self.compositor.as_mut() {
+            comp.upload_damage(
+                width,
+                height,
+                &rgba,
+                DamageRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn request_redraw_with_chrome(&mut self) {
+        if let Err(err) = self.composite_and_upload() {
+            self.init_error = Some(err);
+        }
+        if let Some(win) = &self.window {
+            win.request_redraw();
+        }
+    }
+
     fn handle_pointer_button(&mut self, state: ElementState, button: MouseButton) {
-        let (x, y) =
-            self.map_physical_to_css_u32(self.last_pointer_phys.0, self.last_pointer_phys.1);
-        let btn = match button {
-            MouseButton::Left => 0,
-            MouseButton::Middle => 1,
-            MouseButton::Right => 2,
-            MouseButton::Back => 3,
-            MouseButton::Forward => 4,
-            MouseButton::Other(n) => u8::try_from(n).unwrap_or(5),
+        let Some(hit) = self.hit_test_pointer(self.last_pointer_phys.0, self.last_pointer_phys.1)
+        else {
+            return;
         };
-        let ev = match state {
-            ElementState::Pressed => ViewerInputEvent::PointerDown { x, y, button: btn },
-            ElementState::Released => ViewerInputEvent::PointerUp { x, y, button: btn },
-        };
-        self.pending_inputs.push(ev);
+        let is_left_press = state == ElementState::Pressed && button == MouseButton::Left;
+        match hit {
+            ChromeHitTarget::Tab(tab_id) if is_left_press => {
+                let profile_id = self.state.active_profile_id.clone();
+                if let Some(ws_id) = self.state.active_workspace().map(|ws| ws.id.clone()) {
+                    let _ = self.state.switch_to(&profile_id, &ws_id, Some(tab_id));
+                }
+                self.request_redraw_with_chrome();
+            }
+            ChromeHitTarget::Omnibox if is_left_press => {
+                self.state.omnibox.focused = true;
+                self.request_redraw_with_chrome();
+            }
+            ChromeHitTarget::ContentPane {
+                local_x, local_y, ..
+            } => {
+                let x = Self::css_coord_u32(local_x);
+                let y = Self::css_coord_u32(local_y);
+                let btn = match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Middle => 1,
+                    MouseButton::Right => 2,
+                    MouseButton::Back => 3,
+                    MouseButton::Forward => 4,
+                    MouseButton::Other(n) => u8::try_from(n).unwrap_or(5),
+                };
+                let ev = match state {
+                    ElementState::Pressed => ViewerInputEvent::PointerDown { x, y, button: btn },
+                    ElementState::Released => ViewerInputEvent::PointerUp { x, y, button: btn },
+                };
+                self.pending_inputs.push(ev);
+            }
+            ChromeHitTarget::Tab(_)
+            | ChromeHitTarget::Omnibox
+            | ChromeHitTarget::TakeoverBanner
+            | ChromeHitTarget::ChromeBackground => {}
+        }
     }
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta) {
@@ -279,6 +354,11 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
         match GpuCompositor::new(Arc::clone(&window)) {
             Ok(comp) => {
                 self.compositor = Some(comp);
+                if let Err(err) = self.composite_and_upload() {
+                    self.init_error = Some(err);
+                    event_loop.exit();
+                    return;
+                }
                 window.request_redraw();
                 self.window = Some(window);
                 self.spawn_sideband_if_configured();
@@ -298,12 +378,11 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
             ShellUserEvent::Frame {
                 width,
                 height,
-                damage,
+                damage: _,
                 rgba,
             } => {
-                if let Some(comp) = self.compositor.as_mut()
-                    && let Err(err) = comp.upload_damage(width, height, &rgba, damage)
-                {
+                self.latest_web_frame = Some((width, height, rgba));
+                if let Err(err) = self.composite_and_upload() {
                     self.init_error = Some(err);
                     event_loop.exit();
                     return;
@@ -330,18 +409,14 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
-                let scale = self.transform.scale;
-                if scale.is_finite() && scale > 0.0 {
-                    self.transform.width = (size.width as f32 / scale).round().max(0.0) as u32;
-                    self.transform.height = (size.height as f32 / scale).round().max(0.0) as u32;
-                } else {
-                    self.transform.width = size.width;
-                    self.transform.height = size.height;
-                }
-                self.transform.viewport_revision =
-                    self.transform.viewport_revision.saturating_add(1);
+                self.update_viewport_size(size.width, size.height);
                 if let Some(comp) = self.compositor.as_mut() {
                     comp.resize(size.width, size.height);
+                }
+                if let Err(err) = self.composite_and_upload() {
+                    self.init_error = Some(err);
+                    event_loop.exit();
+                    return;
                 }
                 if let Some(win) = &self.window {
                     win.request_redraw();
@@ -352,16 +427,36 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 if s.is_finite() && s > 0.0 {
                     self.transform.scale = s;
                 }
+                if let Some(size) = self.window.as_ref().map(|win| win.inner_size()) {
+                    self.update_viewport_size(size.width, size.height);
+                } else {
+                    self.transform.viewport_revision =
+                        self.transform.viewport_revision.saturating_add(1);
+                }
+                if let Err(err) = self.composite_and_upload() {
+                    self.init_error = Some(err);
+                    event_loop.exit();
+                    return;
+                }
+                if let Some(win) = &self.window {
+                    win.request_redraw();
+                }
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_pointer_phys = (position.x, position.y);
-                let (x, y) = self.map_physical_to_css_u32(position.x, position.y);
-                self.pending_inputs
-                    .push(ViewerInputEvent::PointerMove { x, y });
-                self.flush_inputs_to_sideband();
+                if let Some(ChromeHitTarget::ContentPane {
+                    local_x, local_y, ..
+                }) = self.hit_test_pointer(position.x, position.y)
+                {
+                    let x = Self::css_coord_u32(local_x);
+                    let y = Self::css_coord_u32(local_y);
+                    self.pending_inputs
+                        .push(ViewerInputEvent::PointerMove { x, y });
+                    self.flush_inputs_to_sideband();
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.handle_pointer_button(state, button);
@@ -383,6 +478,13 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if self.last_layout.is_none()
+                    && let Err(err) = self.composite_and_upload()
+                {
+                    self.init_error = Some(err);
+                    event_loop.exit();
+                    return;
+                }
                 if let Some(comp) = self.compositor.as_mut()
                     && let Err(err) = comp.render()
                 {

@@ -3,10 +3,10 @@
 use accesskit::Role;
 use axp_browser_present::DamageRect;
 use axp_browser_shell::{
-    ControlPrivilege, MAX_CONTROL_FRAME_BYTES, PaneRect, ProfileMeta, ShellControlAuth,
-    ShellControlCommand, ShellError, ShellState, SplitAxis, SplitNode, TabItem, Workspace,
-    build_chrome_a11y_tree, decode_control_frame, encode_control_frame, pack_damage_subrect,
-    pane_node_id, tab_node_id,
+    ChromeHitTarget, ControlPrivilege, MAX_CONTROL_FRAME_BYTES, PaneRect, ProfileMeta,
+    ShellControlAuth, ShellControlCommand, ShellError, ShellState, SplitAxis, SplitNode, TabItem,
+    Workspace, build_chrome_a11y_tree, decode_control_frame, encode_control_frame, hit_test_chrome,
+    pack_damage_subrect, pane_node_id, render_browser_frame, tab_node_id,
 };
 
 #[test]
@@ -112,4 +112,43 @@ fn shell_workflow_state_a11y_and_control_end_to_end() {
     assert_eq!(packed.bytes_per_row % 256, 0);
     assert_eq!(packed.rect.width, 3);
     assert_eq!(packed.rect.height, 2);
+}
+
+#[test]
+fn chrome_render_and_tab_click_hit_testing() {
+    let mut state = ShellState::new("default", Some("https://example.com"));
+    let second_tab = state.open_tab("Docs", "https://docs.example.com");
+    if let Some(profile) = state.active_profile_mut() {
+        profile.meta.accent_rgb = [32, 164, 240];
+    }
+
+    let pane_w = 120u32;
+    let pane_h = 80u32;
+    let mut pane = vec![0u8; (pane_w * pane_h * 4) as usize];
+    for px in pane.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[24, 190, 96, 255]);
+    }
+
+    let (layout, rgba) =
+        render_browser_frame(&state, 960, 640, Some((pane_w, pane_h, &pane))).expect("render");
+    assert_eq!(rgba.len(), 960 * 640 * 4);
+
+    // Accent rail pixel matches active profile accent color.
+    let rail_idx = (10 * 960 + 1) * 4;
+    assert_eq!(&rgba[rail_idx..rail_idx + 4], &[32, 164, 240, 255]);
+
+    // Composited web pane pixel inside content area matches pane source color.
+    let pane_px_idx = ((layout.content.y + 10) * 960 + (layout.content.x + 10)) as usize * 4;
+    assert_eq!(&rgba[pane_px_idx..pane_px_idx + 4], &[24, 190, 96, 255]);
+
+    // Clicking the second tab pill hits Tab(second_tab).
+    let (_, tab_rect) = layout
+        .tab_rects
+        .iter()
+        .find(|(id, _)| *id == second_tab)
+        .expect("second tab rect");
+    assert_eq!(
+        hit_test_chrome(&layout, tab_rect.x as f32 + 4.0, tab_rect.y as f32 + 4.0),
+        ChromeHitTarget::Tab(second_tab)
+    );
 }
