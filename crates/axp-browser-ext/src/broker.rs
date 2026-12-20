@@ -19,20 +19,20 @@ struct ExtensionStorage {
     used_bytes: usize,
 }
 
-struct InstalledExtension {
-    kind: ExtensionKind,
-    granted_capabilities: HashSet<String>,
-    wasm_module: Option<CompiledWasmModule>,
-    mv3_manifest: Option<Mv3Manifest>,
-    dnr_filter: Option<FilterEngine>,
+pub(crate) struct InstalledExtension {
+    pub(crate) kind: ExtensionKind,
+    pub(crate) granted_capabilities: HashSet<String>,
+    pub(crate) wasm_module: Option<CompiledWasmModule>,
+    pub(crate) mv3_manifest: Option<Mv3Manifest>,
+    pub(crate) dnr_filter: Option<FilterEngine>,
     storage: ExtensionStorage,
 }
 
 /// Host-side broker owning installed extensions, network filter compilation,
 /// capability checks, and sandboxed WebAssembly execution.
 pub struct ExtensionBroker {
-    runtime: WasmExtensionRuntime,
-    extensions: BTreeMap<ExtensionId, InstalledExtension>,
+    pub(crate) runtime: WasmExtensionRuntime,
+    pub(crate) extensions: BTreeMap<ExtensionId, InstalledExtension>,
 }
 
 impl ExtensionBroker {

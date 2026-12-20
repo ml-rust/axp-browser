@@ -1,8 +1,9 @@
 //! End-to-end integration tests for the dual extension broker.
 
 use axp_browser_ext::{
-    DnrAction, DnrActionType, DnrCondition, DnrRule, ExtError, ExtensionBroker,
-    MAX_EXT_STORAGE_BYTES, WasmLimits,
+    ContentScriptAction, DnrAction, DnrActionType, DnrCondition, DnrRule, ExtError, ExtHostCommand,
+    ExtHostEvent, ExtensionBroker, MAX_EXT_STORAGE_BYTES, WasmLimits, matches_url_pattern,
+    parse_mv3_manifest,
 };
 use axp_browser_net::{FilterDecision, FilterRequest, FilterResourceType};
 use axp_browser_proto::{ExtensionId, ExtensionKind, ShieldMode};
@@ -141,4 +142,233 @@ fn broker_denies_ungranted_capability_and_enforces_storage_quota() {
         Some("value".to_owned())
     );
     assert_eq!(broker.read_storage(&id, "k").expect("read ok"), None);
+}
+
+// (module (func (export "on_tab_navigated") (param i32) (result i32) local.get 0 i32.const 10 i32.add))
+const ON_TAB_NAVIGATED_WASM: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+    0x03, 0x02, 0x01, 0x00, 0x07, 0x14, 0x01, 0x10, b'o', b'n', b'_', b't', b'a', b'b', b'_', b'n',
+    b'a', b'v', b'i', b'g', b'a', b't', b'e', b'd', 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20,
+    0x00, 0x41, 0x0a, 0x6a, 0x0b,
+];
+
+#[test]
+fn mv3_manifest_parses_background_and_content_scripts() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_json = r#"{
+        "manifest_version": 3,
+        "name": "Reader Enhancer",
+        "version": "2.0.0",
+        "background": {
+            "service_worker": "sw.js",
+            "wasm_module": "worker.wasm"
+        },
+        "content_scripts": [
+            {
+                "matches": ["https://*.example.com/articles/*"],
+                "js": ["content.js"],
+                "css": ["reader.css"],
+                "run_at": "document_end"
+            }
+        ]
+    }"#;
+    let parsed = parse_mv3_manifest(manifest_json)?;
+    let bg = parsed
+        .background
+        .ok_or("expected background config in manifest")?;
+    assert_eq!(bg.service_worker.as_deref(), Some("sw.js"));
+    assert_eq!(bg.wasm_module.as_deref(), Some("worker.wasm"));
+    assert_eq!(parsed.content_scripts.len(), 1);
+    assert_eq!(
+        parsed.content_scripts[0].run_at.as_deref(),
+        Some("document_end")
+    );
+
+    assert!(matches_url_pattern("<all_urls>", "https://docs.rs/"));
+    assert!(matches_url_pattern(
+        "https://*.example.com/articles/*",
+        "https://news.example.com/articles/42"
+    ));
+    assert!(matches_url_pattern(
+        "https://*.example.com/articles/*",
+        "https://example.com/articles/home"
+    ));
+    assert!(!matches_url_pattern(
+        "https://*.example.com/articles/*",
+        "http://news.example.com/articles/42"
+    ));
+    assert!(!matches_url_pattern(
+        "https://*.example.com/articles/*",
+        "https://other.org/articles/42"
+    ));
+    Ok(())
+}
+
+#[test]
+fn broker_handles_typed_host_commands_and_enforces_storage_quota()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut broker = ExtensionBroker::new()?;
+    let id = ExtensionId::new("cmd-ext")?;
+    let manifest = r#"{
+        "manifest_version": 3,
+        "name": "Command Extension",
+        "version": "1.0.0"
+    }"#;
+    broker.install_mv3(
+        id.clone(),
+        manifest,
+        &[],
+        &[
+            "tabs.read",
+            "storage.read",
+            "storage.write",
+            "rules.reload",
+            "cap.emit",
+        ],
+    )?;
+
+    let tab_res = broker.handle_command(&id, ExtHostCommand::QueryActiveTab)?;
+    assert_eq!(tab_res["status"], "ok");
+
+    let write_res = broker.handle_command(
+        &id,
+        ExtHostCommand::WriteStorage {
+            key: "theme".to_owned(),
+            value: "dark".to_owned(),
+        },
+    )?;
+    assert_eq!(write_res["written"], true);
+
+    let read_res = broker.handle_command(
+        &id,
+        ExtHostCommand::ReadStorage {
+            key: "theme".to_owned(),
+        },
+    )?;
+    assert_eq!(read_res["value"], "dark");
+
+    let quota_err = broker.handle_command(
+        &id,
+        ExtHostCommand::WriteStorage {
+            key: "huge".to_owned(),
+            value: "z".repeat(MAX_EXT_STORAGE_BYTES),
+        },
+    );
+    assert!(matches!(quota_err, Err(ExtError::StorageQuotaExceeded(_))));
+
+    let remove_res = broker.handle_command(
+        &id,
+        ExtHostCommand::RemoveStorage {
+            key: "theme".to_owned(),
+        },
+    )?;
+    assert_eq!(remove_res["removed"], true);
+
+    let rules_json = serde_json::json!([
+        {
+            "id": 99,
+            "action": { "type": "block" },
+            "condition": { "urlFilter": "||bad.example/", "resourceTypes": ["script"] }
+        }
+    ])
+    .to_string();
+    let dnr_res = broker.handle_command(
+        &id,
+        ExtHostCommand::RegisterDnrRules {
+            ruleset_id: "main".to_owned(),
+            rules_json,
+        },
+    )?;
+    assert_eq!(dnr_res["rule_count"], 1);
+
+    let emit_res = broker.handle_command(
+        &id,
+        ExtHostCommand::EmitCapabilityResult {
+            capability: "ext.cmd-ext.cap.emit".to_owned(),
+            payload: serde_json::json!({ "ok": true }),
+        },
+    )?;
+    assert_eq!(emit_res["payload"]["ok"], true);
+
+    let denied = broker.handle_command(
+        &id,
+        ExtHostCommand::EmitCapabilityResult {
+            capability: "ext.cmd-ext.ungranted".to_owned(),
+            payload: serde_json::json!({}),
+        },
+    );
+    assert!(matches!(denied, Err(ExtError::CapabilityDenied(_))));
+
+    let css_denied = broker.handle_command(
+        &id,
+        ExtHostCommand::InjectCss {
+            tab_id: 1,
+            css: "body { color: red; }".to_owned(),
+        },
+    );
+    assert!(matches!(css_denied, Err(ExtError::CapabilityDenied(_))));
+
+    let summaries = broker.list_extensions();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].id, id);
+    assert!(summaries[0].has_dnr_filter);
+    Ok(())
+}
+
+#[test]
+fn broker_dispatches_content_scripts_and_wasm_event_hooks() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut broker = ExtensionBroker::new()?;
+    let mv3_id = ExtensionId::new("cs-ext")?;
+    let wasm_id = ExtensionId::new("hook-ext")?;
+
+    let manifest = r#"{
+        "manifest_version": 3,
+        "name": "Content Script Ext",
+        "version": "1.0.0",
+        "content_scripts": [
+            {
+                "matches": ["https://docs.example/*"],
+                "js": ["inject.js"],
+                "css": ["style.css"],
+                "run_at": "document_idle"
+            }
+        ]
+    }"#;
+    broker.install_mv3(mv3_id.clone(), manifest, &[], &[])?;
+    broker.install_wasm(wasm_id.clone(), ON_TAB_NAVIGATED_WASM, &[])?;
+
+    let matched = broker.dispatch_content_scripts(7, "https://docs.example/guide/intro");
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].0, mv3_id);
+    assert!(matched[0].1.iter().any(|action| matches!(
+        action,
+        ContentScriptAction::InjectCss { css } if css == "style.css"
+    )));
+    assert!(matched[0].1.iter().any(|action| matches!(
+        action,
+        ContentScriptAction::DispatchWasmHook { export_name, .. } if export_name == "on_content_script"
+    )));
+    assert!(matched[0].1.iter().any(|action| matches!(
+        action,
+        ContentScriptAction::NotifyEvent {
+            event: ExtHostEvent::TabNavigated { tab_id: 7, .. }
+        }
+    )));
+
+    let unmatched = broker.dispatch_content_scripts(8, "https://other.example/");
+    assert!(unmatched.is_empty());
+
+    let event = ExtHostEvent::TabNavigated {
+        tab_id: 7,
+        url: "https://docs.example/guide/intro".to_owned(),
+    };
+    let hook_results = broker.dispatch_event(&event, &WasmLimits::default());
+    assert_eq!(hook_results.len(), 1);
+    assert_eq!(hook_results[0].0, wasm_id);
+    // event_code for TabNavigated is 1; ON_TAB_NAVIGATED_WASM returns event_code + 10 = 11.
+    assert_eq!(hook_results[0].1, Ok(11));
+
+    let summaries = broker.list_extensions();
+    assert_eq!(summaries.len(), 2);
+    Ok(())
 }

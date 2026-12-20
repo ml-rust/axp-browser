@@ -10,6 +10,34 @@ use crate::ExtError;
 /// Maximum number of `declarativeNetRequest` rules permitted in a single ruleset.
 pub const MAX_DNR_RULES: usize = 10_000;
 
+/// Background execution entry point declared in a Manifest V3 package.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mv3Background {
+    /// Optional JavaScript service worker script path inside the extension package.
+    #[serde(default)]
+    pub service_worker: Option<String>,
+    /// Optional WebAssembly module path inside the extension package.
+    #[serde(default)]
+    pub wasm_module: Option<String>,
+}
+
+/// Content script declaration specifying URL match patterns and assets to inject.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mv3ContentScript {
+    /// Match patterns (`<all_urls>` or `scheme://host/path` with `*` wildcards).
+    #[serde(default)]
+    pub matches: Vec<String>,
+    /// JavaScript asset paths (or Wasm hook identifiers) to dispatch on match.
+    #[serde(default)]
+    pub js: Vec<String>,
+    /// Stylesheet paths or inline CSS entries to inject on match.
+    #[serde(default)]
+    pub css: Vec<String>,
+    /// Optional injection timing (`document_start`, `document_end`, `document_idle`).
+    #[serde(default)]
+    pub run_at: Option<String>,
+}
+
 /// Parsed Manifest V3 extension descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mv3Manifest {
@@ -28,6 +56,12 @@ pub struct Mv3Manifest {
     /// Optional host permission patterns.
     #[serde(default)]
     pub host_permissions: Vec<String>,
+    /// Optional background service worker or Wasm module configuration.
+    #[serde(default)]
+    pub background: Option<Mv3Background>,
+    /// Optional content script definitions matched against navigated URLs.
+    #[serde(default)]
+    pub content_scripts: Vec<Mv3ContentScript>,
 }
 
 /// Supported MV3 `declarativeNetRequest` action types.
@@ -158,6 +192,105 @@ pub fn compile_dnr_rules(rules: &[DnrRule]) -> Result<FilterEngine, ExtError> {
     let json =
         serde_json::to_string(rules).map_err(|err| ExtError::Serialization(err.to_string()))?;
     Ok(FilterEngine::from_mv3_dnr_json(&json))
+}
+
+/// Returns `true` when `url` matches an MV3 match pattern.
+///
+/// Supports `<all_urls>` and `scheme://host/path` with `*` wildcards in scheme,
+/// host (including `*.example.com`), and path segments.
+#[must_use]
+pub fn matches_url_pattern(pattern: &str, url: &str) -> bool {
+    let Some((url_scheme, url_rest)) = url.split_once("://") else {
+        return false;
+    };
+    if pattern == "<all_urls>" {
+        return matches!(
+            url_scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ws" | "wss" | "file" | "ftp"
+        );
+    }
+    let Some((pat_scheme, pat_rest)) = pattern.split_once("://") else {
+        return false;
+    };
+    if !scheme_matches(pat_scheme, url_scheme) {
+        return false;
+    }
+    let (pat_host, pat_path) = split_host_and_path(pat_rest);
+    let (url_host, url_path) = split_host_and_path(url_rest);
+    if !host_matches(pat_host, url_host) {
+        return false;
+    }
+    wildcard_matches(pat_path, url_path)
+}
+
+fn scheme_matches(pattern_scheme: &str, url_scheme: &str) -> bool {
+    if pattern_scheme == "*" {
+        return url_scheme.eq_ignore_ascii_case("http") || url_scheme.eq_ignore_ascii_case("https");
+    }
+    pattern_scheme.eq_ignore_ascii_case(url_scheme)
+}
+
+fn split_host_and_path(rest: &str) -> (&str, &str) {
+    match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    }
+}
+
+fn host_matches(pattern_host: &str, url_host: &str) -> bool {
+    if pattern_host == "*" {
+        return true;
+    }
+    let clean_url_host = strip_default_or_any_port(pattern_host, url_host);
+    if let Some(suffix) = pattern_host.strip_prefix("*.") {
+        return clean_url_host.eq_ignore_ascii_case(suffix)
+            || clean_url_host
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", suffix.to_ascii_lowercase()));
+    }
+    pattern_host.eq_ignore_ascii_case(clean_url_host)
+}
+
+fn strip_default_or_any_port<'a>(pattern_host: &str, url_host: &'a str) -> &'a str {
+    if pattern_host.contains(':') {
+        return url_host;
+    }
+    match url_host.rsplit_once(':') {
+        Some((host, port)) if !host.contains(']') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            host
+        }
+        _ => url_host,
+    }
+}
+
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(star) = star_idx {
+            pi = star + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[cfg(test)]

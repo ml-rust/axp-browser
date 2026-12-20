@@ -117,6 +117,21 @@ impl WasmExtensionRuntime {
         func.call(&mut store, arg).map_err(map_wasm_error)
     }
 
+    /// Execute a typed `(i32) -> i32` event handler export under fuel, epoch,
+    /// and `StoreLimits` bounds.
+    ///
+    /// Uses only in-memory Cranelift compilation (zero `Module::deserialize`,
+    /// zero `.cwasm` loading, zero `unsafe`).
+    pub fn execute_event_export(
+        &self,
+        module: &CompiledWasmModule,
+        export_name: &str,
+        event_code: i32,
+        limits: &WasmLimits,
+    ) -> Result<i32, ExtError> {
+        self.execute_i32_export(module, export_name, event_code, limits)
+    }
+
     /// Advance the engine epoch counter to interrupt timed-out guest executions.
     pub fn increment_epoch(&self) {
         self.engine.increment_epoch();
