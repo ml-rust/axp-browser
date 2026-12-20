@@ -4,6 +4,7 @@
 mod ai;
 mod capabilities;
 mod error;
+mod ext;
 mod lifecycle;
 mod opaque_ref;
 mod permissions;
@@ -18,6 +19,7 @@ pub use capabilities::{
     axp_protocol_version,
 };
 pub use error::ProtoError;
+pub use ext::{ExtensionCapability, ExtensionId, ExtensionKind, ext_capability_name};
 pub use lifecycle::{DiscardBlocker, DiscardBlockers, TabLifecycleState};
 pub use opaque_ref::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
 pub use permissions::{AgentGrantScope, ModalityKind, PermissionDecision, PermissionKind};

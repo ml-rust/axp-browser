@@ -1,0 +1,26 @@
+[package]
+name = "axp-browser-ext"
+description = "Dual extension broker (sandboxed Wasmtime runtime and MV3 declarativeNetRequest compiler) for axp-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+axp-browser-proto = { workspace = true }
+axp-browser-net = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+wasmtime = { workspace = true }
+
+[dev-dependencies]
+url = { workspace = true }
+
+[lints]
+workspace = true

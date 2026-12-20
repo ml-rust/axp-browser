@@ -37,6 +37,12 @@ ALLOWED_WORKSPACE_DEPS: dict[str, set[str]] = {
     "axp-browser-client": {"axp-browser-proto"},
     "axp-browser-sync": {"axp-browser-proto"},
     "axp-browser-ai": {"axp-browser-proto", "axp-browser-net"},
+    "axp-browser-ext": {
+        "axp-browser-proto",
+        "axp-browser-ipc",
+        "axp-browser-sandbox",
+        "axp-browser-net",
+    },
     "axp-browser-shell": {"axp-browser-proto", "axp-browser-present"},
     "axp-browser-bin": {
         "axp-browser-proto",
@@ -156,6 +162,19 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "axp-browser-projection",
         "axp-browser-sandbox",
         "axp-browser-ipc",
+        "axp-browser-sync",
+        "axp-browser-client",
+        "axp-browser-bin",
+        "winit",
+        "wgpu",
+    },
+    "axp-browser-ext": {
+        "axp-browser-host",
+        "axp-browser-engine-core",
+        "axp-browser-shell",
+        "axp-browser-present",
+        "axp-browser-projection",
+        "axp-browser-ai",
         "axp-browser-sync",
         "axp-browser-client",
         "axp-browser-bin",
@@ -376,6 +395,26 @@ else:
                     errors.append(
                         f"{rel}:{lineno}: `unsafe` forbidden outside "
                         f"{sorted(UNSAFE_ALLOWED_CRATES)}"
+                    )
+
+        # Extension broker: forbid unsafe precompiled wasm deserialization
+        if crate_name == "axp-browser-ext" and "src" in rel.parts:
+            for lineno, line in enumerate(cleaned.splitlines(), start=1):
+                if "Module::deserialize" in line:
+                    errors.append(
+                        f"{rel}:{lineno}: `Module::deserialize` is forbidden in `axp-browser-ext`"
+                    )
+                if "Component::deserialize" in line:
+                    errors.append(
+                        f"{rel}:{lineno}: `Component::deserialize` is forbidden in `axp-browser-ext`"
+                    )
+            for lineno, line in enumerate(lines, start=1):
+                stripped = line.strip()
+                if stripped.startswith("//"):
+                    continue
+                if ".cwasm" in line:
+                    errors.append(
+                        f"{rel}:{lineno}: `.cwasm` precompiled artifacts are forbidden in `axp-browser-ext`"
                     )
 
 # 2. Crate layer boundaries + consolidated tests/all.rs check

@@ -42,4 +42,12 @@ pub enum ProtoError {
     /// JSON control frame serialization or deserialization failed.
     #[error("serialization error: {0}")]
     Serialization(String),
+
+    /// Extension identifier failed validation (`[a-z0-9_-]{1,64}`).
+    #[error("invalid extension id: {0}")]
+    InvalidExtensionId(String),
+
+    /// Extension capability action failed validation.
+    #[error("invalid extension capability action: {0}")]
+    InvalidCapabilityAction(String),
 }
