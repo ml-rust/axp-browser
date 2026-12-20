@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use axp_browser_ipc::{RendererToHost, WireCredentialsMode, WireObservation};
 
-use crate::css::{MediaEnv, StyleMap, compute_styles_with_cosmetic};
+use crate::css::{MediaEnv, StyleMap, compute_styles_with_state};
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
 #[cfg(target_os = "linux")]
@@ -298,7 +298,9 @@ impl CoreRenderer {
             ime_seq: 0,
             ime_cancelled: false,
             focused_slot: None,
+            hovered_slot: None,
             pointer_down_slot: None,
+            canvas_frames: built.canvas_frames,
             last_script_error: built.last_script_error,
             console_logs: built.console_logs,
             layout_us: built.layout_us,
@@ -517,6 +519,7 @@ impl CoreRenderer {
             ),
             images: Some(&self.image_cache),
             video_frames: None,
+            canvas_frames: Some(&frame.canvas_frames),
         };
         let raster = render_rgba_with_font_resolver(
             &frame.dom,
@@ -667,10 +670,12 @@ impl CoreRenderer {
             return;
         };
         append_external_stylesheet(&mut frame.dom, css);
-        frame.styles = compute_styles_with_cosmetic(
+        let interaction = frame.interaction_state();
+        frame.styles = compute_styles_with_state(
             &frame.dom,
             &MediaEnv::default(),
             &frame.cosmetic_selectors,
+            &interaction,
         );
         frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);

@@ -1460,6 +1460,7 @@ fn render_rgba_with_resources_paints_rounded_box_border_and_image_pixels() -> Te
         font_bytes: None,
         images: Some(&cache),
         video_frames: None,
+        canvas_frames: None,
     };
     let frame = render_rgba_with_resources(&dom, &layout, &styles, &ctx, 200, 100)?;
     assert_eq!((frame.width, frame.height), (200, 100));
@@ -1517,6 +1518,7 @@ fn render_rgba_with_resources_renders_glyphs_and_redacts_sensitive_fields() -> T
         font_bytes: font_bytes.as_deref(),
         images: None,
         video_frames: None,
+        canvas_frames: None,
     };
     let frame = render_rgba_with_resources(&dom, &layout, &styles, &ctx, 200, 200)?;
 
@@ -2096,4 +2098,260 @@ fn find_in_page_matches_cycles_and_reports_highlight_rects() {
         .expect("empty query succeeds");
     assert_eq!(empty.match_count, 0);
     assert!(empty.highlight_rects.is_empty());
+}
+
+#[test]
+fn modern_css_stacking_opacity_radius_gradient_and_calc_clamp() {
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html><html><head><style>
+        body { margin: 0; }
+        #low {
+            position: absolute; left: 0px; top: 0px; width: 100px; height: 100px;
+            background: rgb(255, 0, 0); z-index: 1;
+        }
+        #high {
+            position: absolute; left: 0px; top: 0px; width: 100px; height: 100px;
+            background: rgb(0, 0, 255); z-index: 5; opacity: 0.5;
+        }
+        #grad {
+            position: absolute; left: 120px; top: 0px;
+            width: calc(50% - 40px); height: clamp(40px, 60px, 100px);
+            background: linear-gradient(90deg, #ff0000, #00ff00);
+            border-radius: 16px 4px 16px 4px;
+            box-shadow: 4px 4px 8px rgba(0, 0, 0, 0.5);
+            transform: translate(10px, 20px) scale(1);
+        }
+    </style></head><body>
+        <div id="high"></div>
+        <div id="low"></div>
+        <div id="grad"></div>
+    </body></html>"#;
+
+    let nav = renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 10,
+        url: "https://modern-css.example/".to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    });
+    let frame_id = match nav {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => panic!("expected Navigated, got {other:?}"),
+    };
+
+    let dom = renderer.dom(frame_id).expect("dom");
+    let styles = renderer.styles(frame_id).expect("styles");
+    let layout = renderer.layout(frame_id).expect("layout");
+    let grad_slot = find_slot_by_id(dom, "grad").expect("grad slot");
+
+    let grad_style = styles.get(&grad_slot).expect("grad style");
+    assert_eq!(grad_style.border_radii.top_left, 16.0);
+    assert_eq!(grad_style.border_radii.top_right, 4.0);
+    assert_eq!(grad_style.border_radii.bottom_right, 16.0);
+    assert_eq!(grad_style.border_radii.bottom_left, 4.0);
+    assert!(grad_style.box_shadow.is_some());
+    assert!(grad_style.background_gradient.is_some());
+    assert_eq!(grad_style.transform.translate_x, 10.0);
+    assert_eq!(grad_style.transform.translate_y, 20.0);
+
+    // Viewport width is 1280px, so calc(50% - 40px) = 600px, clamp(40px, 60px, 100px) = 60px.
+    let grad_bounds = layout.get(grad_slot).expect("grad box").bounds;
+    assert!((grad_bounds.width - 600.0).abs() < 0.5);
+    assert!((grad_bounds.height - 60.0).abs() < 0.5);
+
+    let capture = renderer.handle_command_sync(HostToRenderer::Capture {
+        frame_id,
+        max_width: 1280,
+        max_height: 720,
+    });
+    let RendererToHost::CaptureFrame { width, rgba, .. } = capture else {
+        panic!("expected CaptureFrame");
+    };
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let idx = ((y * width + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    // Overlapping pixel at (50, 50) blends blue (z-index 5, opacity 0.5) over red (z-index 1).
+    let overlap = px(50, 50);
+    assert!(
+        overlap[0] > 80 && overlap[0] < 180,
+        "red channel blended: {overlap:?}"
+    );
+    assert!(
+        overlap[2] > 80 && overlap[2] < 180,
+        "blue channel blended: {overlap:?}"
+    );
+
+    // Gradient box shifted by translate(10px, 20px) paints red on left and green on right.
+    let grad_left = px(140, 40);
+    let grad_right = px(710, 40);
+    assert!(
+        grad_left[0] > grad_left[1],
+        "left side favors red: {grad_left:?}"
+    );
+    assert!(
+        grad_right[1] > grad_right[0],
+        "right side favors green: {grad_right:?}"
+    );
+}
+
+#[test]
+fn dynamic_hover_and_focus_pseudo_classes_update_computed_style() {
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html><html><head><style>
+        body { margin: 0; }
+        #btn {
+            position: absolute; left: 10px; top: 10px; width: 120px; height: 40px;
+            background: rgb(20, 20, 20);
+        }
+        #btn:hover { background: rgb(0, 200, 0); }
+        #btn:focus { background: rgb(0, 0, 220); }
+    </style></head><body>
+        <button id="btn">Click</button>
+    </body></html>"#;
+
+    let nav = renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 11,
+        url: "https://pseudo.example/".to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    });
+    let frame_id = match nav {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => panic!("expected Navigated, got {other:?}"),
+    };
+    let btn_slot = find_slot_by_id(renderer.dom(frame_id).expect("dom"), "btn").expect("btn slot");
+
+    let initial_bg = renderer
+        .styles(frame_id)
+        .expect("styles")
+        .get(&btn_slot)
+        .and_then(|s| s.background);
+    assert_eq!(
+        initial_bg,
+        Some(Color {
+            r: 20,
+            g: 20,
+            b: 20,
+            a: 255
+        })
+    );
+
+    // Move pointer over #btn -> :hover matches.
+    let _ = renderer
+        .handle_input_event(
+            frame_id,
+            axp_browser_ipc::WireInputEvent::PointerMove { x: 40, y: 25 },
+        )
+        .expect("pointer move");
+    let hover_bg = renderer
+        .styles(frame_id)
+        .expect("styles")
+        .get(&btn_slot)
+        .and_then(|s| s.background);
+    assert_eq!(
+        hover_bg,
+        Some(Color {
+            r: 0,
+            g: 200,
+            b: 0,
+            a: 255
+        })
+    );
+
+    // Press pointer on #btn -> :focus matches and overrides :hover (later source order).
+    let _ = renderer
+        .handle_input_event(
+            frame_id,
+            axp_browser_ipc::WireInputEvent::PointerDown {
+                x: 40,
+                y: 25,
+                button: 0,
+            },
+        )
+        .expect("pointer down");
+    let focus_bg = renderer
+        .styles(frame_id)
+        .expect("styles")
+        .get(&btn_slot)
+        .and_then(|s| s.background);
+    assert_eq!(
+        focus_bg,
+        Some(Color {
+            r: 0,
+            g: 0,
+            b: 220,
+            a: 255
+        })
+    );
+}
+
+#[test]
+fn canvas_2d_js_api_draws_and_composites_into_page_capture() {
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html><html><head><style>
+        body { margin: 0; }
+        canvas { position: absolute; left: 20px; top: 30px; }
+    </style></head><body>
+        <canvas id="c" width="100" height="80"></canvas>
+        <div id="probe"></div>
+        <script>
+            const c = document.getElementById('c');
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#00cc44';
+            ctx.fillRect(0, 0, 60, 60);
+            ctx.clearRect(20, 20, 10, 10);
+            ctx.strokeStyle = '#ff0000';
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            ctx.moveTo(70, 10);
+            ctx.lineTo(95, 70);
+            ctx.stroke();
+            const img = ctx.getImageData(5, 5, 1, 1);
+            const cleared = ctx.getImageData(25, 25, 1, 1);
+            ctx.putImageData(img, 80, 10);
+            document.getElementById('probe').textContent =
+                img.data[1] + ':' + cleared.data[3];
+        </script>
+    </body></html>"#;
+
+    let nav = renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 12,
+        url: "https://canvas.example/".to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    });
+    let frame_id = match nav {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => panic!("expected Navigated, got {other:?}"),
+    };
+    let dom = renderer.dom(frame_id).expect("dom");
+    let probe_slot = find_slot_by_id(dom, "probe").expect("probe slot");
+    assert_eq!(dom.text_content(probe_slot), "204:0");
+
+    let capture = renderer.handle_command_sync(HostToRenderer::Capture {
+        frame_id,
+        max_width: 1280,
+        max_height: 720,
+    });
+    let RendererToHost::CaptureFrame { width, rgba, .. } = capture else {
+        panic!("expected CaptureFrame");
+    };
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let idx = ((y * width + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    // Canvas is at (20, 30); fillRect(0, 0, 60, 60) paints green at (25, 35).
+    let filled = px(25, 35);
+    assert!(
+        filled[1] > 180 && filled[0] < 30,
+        "canvas green pixel: {filled:?}"
+    );
+    // Cleared hole at canvas (25, 25) -> page (45, 55) shows white page background.
+    let cleared = px(45, 55);
+    assert_eq!(cleared, [255, 255, 255, 255]);
+    // putImageData placed green pixel at canvas (80, 10) -> page (100, 40).
+    let put = px(100, 40);
+    assert!(put[1] > 180 && put[0] < 30, "putImageData pixel: {put:?}");
 }

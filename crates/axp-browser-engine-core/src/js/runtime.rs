@@ -320,10 +320,20 @@ fn run_script_items_with_partial(
             Ok(())
         });
 
+    let canvas_frames = crate::js::web_std::snapshot_canvas_frames(&mut context);
+
     // Drop the context before extracting the DOM so no Rc clones remain in host data.
     drop(context);
 
-    extract_script_outcome(dom, storage, &shared, scripts_executed, eval_res, &watchdog)
+    extract_script_outcome(
+        dom,
+        storage,
+        &shared,
+        scripts_executed,
+        eval_res,
+        &watchdog,
+        canvas_frames,
+    )
 }
 
 fn extract_script_outcome(
@@ -333,6 +343,7 @@ fn extract_script_outcome(
     scripts_executed: usize,
     eval_res: Result<(), CoreEngineError>,
     watchdog: &WatchdogTimer,
+    canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     match shared.try_borrow_mut() {
         Ok(mut guard) => {
@@ -351,6 +362,7 @@ fn extract_script_outcome(
                 submitted_forms: std::mem::take(&mut guard.submitted_forms),
                 pending_fetches: std::mem::take(&mut guard.pending_fetches),
                 default_prevented: false,
+                canvas_frames,
             };
             let err = eval_res.err().or_else(|| watchdog.check().err());
             (outcome, err)

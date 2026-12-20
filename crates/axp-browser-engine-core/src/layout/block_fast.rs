@@ -184,12 +184,16 @@ impl<'a> FastLayouter<'a> {
             is_sticky: style.position == Position::Sticky,
             is_fixed: style.position == Position::Fixed,
             background: style.background,
+            background_gradient: style.background_gradient.clone(),
             color: style.color,
             border_color: style.border_color,
             border_width: style.border_width,
             border_radius: style.border_radius,
+            border_radii: style.border_radii,
+            box_shadow: style.box_shadow,
             font_size: style.font_size,
             opacity: style.opacity,
+            transform: style.transform,
         });
 
         let bw = finite_or(style.border_width, 0.0).max(0.0);
@@ -360,6 +364,9 @@ impl<'a> FastLayouter<'a> {
                 Length::Percent(pct) => {
                     fixed_used += (container_w * pct / 100.0).max(0.0) + mar_x;
                 }
+                Length::Calc { px, pct } => {
+                    fixed_used += (container_w * pct / 100.0 + px).max(0.0) + mar_x;
+                }
             }
         }
         (auto_count, fixed_used)
@@ -375,6 +382,7 @@ fn resolve_fast_width(
     match style.width {
         Length::Px(px) => finite_or(px, 0.0).max(0.0),
         Length::Percent(pct) => finite_or(container_w * pct / 100.0, 0.0).max(0.0),
+        Length::Calc { px, pct } => finite_or(container_w * pct / 100.0 + px, 0.0).max(0.0),
         Length::Auto => {
             if matches!(slot.kind, NodeKind::Document) {
                 viewport_w.max(1.0)
@@ -394,13 +402,17 @@ fn resolve_fast_height(slot: &NodeSlot, style: &ComputedStyle, container_h: f32)
     match style.height {
         Length::Px(px) => Some(finite_or(px, 0.0).max(0.0)),
         Length::Percent(pct) => Some(finite_or(container_h * pct / 100.0, 0.0).max(0.0)),
+        Length::Calc { px, pct } => Some(finite_or(container_h * pct / 100.0 + px, 0.0).max(0.0)),
         Length::Auto => match &slot.kind {
             NodeKind::Text(t) if !t.trim().is_empty() => Some(DEFAULT_TEXT_HEIGHT),
             NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
                 intrinsic_media_size(slot).map(|(_, h)| h)
             }
             NodeKind::Element { .. } if is_form_control(slot) => Some(DEFAULT_CONTROL_HEIGHT),
-            _ if style.border_width > 0.0 || style.background.is_some() => {
+            _ if style.border_width > 0.0
+                || style.background.is_some()
+                || style.background_gradient.is_some() =>
+            {
                 Some(DEFAULT_TEXT_HEIGHT)
             }
             _ => None,

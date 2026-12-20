@@ -5,14 +5,16 @@ use std::sync::Arc;
 
 use skrifa::FontRef;
 use vello_cpu::color::{AlphaColor, Srgb};
-use vello_cpu::kurbo::{Affine, BezPath, Rect as KRect, RoundedRect, Shape, Stroke};
-use vello_cpu::peniko::{Extend, ImageAlphaType, ImageQuality, ImageSampler};
+use vello_cpu::kurbo::{
+    Affine, BezPath, Rect as KRect, RoundedRect, RoundedRectRadii, Shape, Stroke,
+};
+use vello_cpu::peniko::{ColorStop, Extend, Gradient, ImageAlphaType, ImageQuality, ImageSampler};
 use vello_cpu::{
     Image, ImageSource, PixelMetadata, Pixmap, RasterizerSettings, RenderContext, Resources,
     TargetInit,
 };
 
-use crate::css::{Color, StyleMap};
+use crate::css::{BorderRadii, BoxShadow, Color, LinearGradient, StyleMap, Transform2D};
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::images::{DecodedImage, DecodedImageCache};
@@ -47,6 +49,8 @@ pub struct PaintContext<'a> {
     pub images: Option<&'a DecodedImageCache>,
     /// Optional decoded RGBA8 video frames keyed by DOM slot index.
     pub video_frames: Option<&'a VideoFrameMap>,
+    /// Optional `<canvas>` 2D RGBA8 pixel buffers keyed by DOM slot index.
+    pub canvas_frames: Option<&'a VideoFrameMap>,
 }
 
 /// Rendered RGBA8 frame produced by [`render_rgba_with_resources`].
@@ -89,6 +93,7 @@ where
         resolve_font: Some(&resolve_font),
         images: paint_ctx.images,
         video_frames: paint_ctx.video_frames,
+        canvas_frames: paint_ctx.canvas_frames,
     };
     let rgba = render_scene(layout.boxes(), layout.viewport(), &resources, width, height)?;
     Ok(RasterFrame {
@@ -144,6 +149,7 @@ pub(crate) fn render_boxes_rgba(
         resolve_font: None,
         images: None,
         video_frames: None,
+        canvas_frames: None,
     };
     match render_scene(boxes, viewport, &empty, width, height) {
         Ok(rgba) => (width, height, rgba),
@@ -160,6 +166,7 @@ struct SceneResources<'a, 'b, 'f> {
     resolve_font: Option<FontResolver<'a, 'f>>,
     images: Option<&'a DecodedImageCache>,
     video_frames: Option<&'a VideoFrameMap>,
+    canvas_frames: Option<&'a VideoFrameMap>,
 }
 
 fn checked_target_dims(max_width: u32, max_height: u32) -> Result<(u32, u32), CoreEngineError> {
@@ -258,17 +265,24 @@ fn paint_single_box(
     scale_min: f32,
     resources: &SceneResources<'_, '_, '_>,
 ) {
-    let radius = if b.border_radius.is_finite() {
-        f64::from(b.border_radius.max(0.0) * scale_min).min(0.5 * rect.width().min(rect.height()))
-    } else {
-        0.0
-    };
+    let has_tf = !b.transform.is_identity();
+    if has_tf {
+        ctx.set_transform(compute_box_transform(b.transform, rect, scale_min));
+    }
 
-    if let Some(bg) = b.background
+    let radii = scaled_radii(b.border_radii, rect, scale_min);
+
+    if let Some(shadow) = b.box_shadow {
+        paint_box_shadow(ctx, rect, radii, shadow, b.opacity, scale_min);
+    }
+
+    if let Some(ref grad) = b.background_gradient {
+        paint_linear_gradient(ctx, rect, radii, grad, b.opacity);
+    } else if let Some(bg) = b.background
         && let Some(paint) = color_with_opacity(bg, b.opacity)
     {
         ctx.set_paint(paint);
-        fill_rect_or_rounded(ctx, rect, radius);
+        fill_rect_or_rounded(ctx, rect, radii);
     }
 
     if let (Some(dom), Some(images)) = (resources.dom, resources.images)
@@ -284,7 +298,15 @@ fn paint_single_box(
         && let Some(slot) = dom.get(b.slot_index)
         && slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("video"))
     {
-        paint_video_box(ctx, b.slot_index, rect, radius, b.opacity, resources);
+        paint_video_box(ctx, b.slot_index, rect, radii, b.opacity, resources);
+    }
+
+    if let (Some(dom), Some(canvas_frames)) = (resources.dom, resources.canvas_frames)
+        && let Some(slot) = dom.get(b.slot_index)
+        && slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("canvas"))
+        && let Some((cw, ch, rgba)) = canvas_frames.get(&b.slot_index)
+    {
+        let _ = draw_raw_rgba_frame(ctx, *cw, *ch, rgba, rect, b.opacity);
     }
 
     if b.border_width.is_finite()
@@ -299,8 +321,13 @@ fn paint_single_box(
         if stroke_rect.width() > 0.0 && stroke_rect.height() > 0.0 {
             ctx.set_stroke(Stroke::new(bw));
             ctx.set_paint(paint);
-            let inner_radius = (radius - inset).max(0.0);
-            stroke_rect_or_rounded(ctx, stroke_rect, inner_radius);
+            let inner_radii = RoundedRectRadii::new(
+                (radii.top_left - inset).max(0.0),
+                (radii.top_right - inset).max(0.0),
+                (radii.bottom_right - inset).max(0.0),
+                (radii.bottom_left - inset).max(0.0),
+            );
+            stroke_rect_or_rounded(ctx, stroke_rect, inner_radii);
         }
     }
 
@@ -318,6 +345,147 @@ fn paint_single_box(
             paint_text_with_font(ctx, default_font, text, b, rect, scale_min);
         }
     }
+
+    if has_tf {
+        ctx.reset_transform();
+    }
+}
+
+fn compute_box_transform(tf: Transform2D, rect: KRect, scale_min: f32) -> Affine {
+    let cx = 0.5 * (rect.x0 + rect.x1);
+    let cy = 0.5 * (rect.y0 + rect.y1);
+    let scale = f64::from(scale_min);
+    let tx = f64::from(tf.translate_x) * scale;
+    let ty = f64::from(tf.translate_y) * scale;
+    let sx = f64::from(tf.scale_x);
+    let sy = f64::from(tf.scale_y);
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !tx.is_finite()
+        || !ty.is_finite()
+        || !sx.is_finite()
+        || !sy.is_finite()
+    {
+        return Affine::IDENTITY;
+    }
+    Affine::translate((-cx, -cy))
+        .then_scale_non_uniform(sx, sy)
+        .then_translate((cx + tx, cy + ty).into())
+}
+
+fn scaled_radii(radii: BorderRadii, rect: KRect, scale_min: f32) -> RoundedRectRadii {
+    let max_r = 0.5 * rect.width().min(rect.height());
+    let clamp = |r: f32| {
+        if r.is_finite() {
+            f64::from(r.max(0.0) * scale_min).min(max_r)
+        } else {
+            0.0
+        }
+    };
+    RoundedRectRadii::new(
+        clamp(radii.top_left),
+        clamp(radii.top_right),
+        clamp(radii.bottom_right),
+        clamp(radii.bottom_left),
+    )
+}
+
+fn radii_is_nonzero(radii: RoundedRectRadii) -> bool {
+    radii.top_left > 0.01
+        || radii.top_right > 0.01
+        || radii.bottom_right > 0.01
+        || radii.bottom_left > 0.01
+}
+
+fn paint_box_shadow(
+    ctx: &mut RenderContext,
+    rect: KRect,
+    radii: RoundedRectRadii,
+    shadow: BoxShadow,
+    opacity: f32,
+    scale_min: f32,
+) {
+    let scale = f64::from(scale_min);
+    let ox = f64::from(shadow.offset_x) * scale;
+    let oy = f64::from(shadow.offset_y) * scale;
+    let spread = f64::from(shadow.spread) * scale;
+    let blur = f64::from(shadow.blur.max(0.0)) * scale;
+    if !ox.is_finite() || !oy.is_finite() || !spread.is_finite() || !blur.is_finite() {
+        return;
+    }
+    let base = KRect::new(
+        rect.x0 + ox - spread,
+        rect.y0 + oy - spread,
+        rect.x1 + ox + spread,
+        rect.y1 + oy + spread,
+    );
+    if !base.x0.is_finite()
+        || !base.y0.is_finite()
+        || !base.x1.is_finite()
+        || !base.y1.is_finite()
+        || base.width() <= 0.0
+        || base.height() <= 0.0
+    {
+        return;
+    }
+    if blur <= 0.5 {
+        if let Some(paint) = color_with_opacity(shadow.color, opacity) {
+            ctx.set_paint(paint);
+            fill_rect_or_rounded(ctx, base, radii);
+        }
+        return;
+    }
+    let layers = 4u32;
+    for i in (0..layers).rev() {
+        let t = (f64::from(i) + 1.0) / f64::from(layers);
+        let expand = blur * t * 0.5;
+        let layer_alpha = opacity / f32::from(layers as u8);
+        if let Some(paint) = color_with_opacity(shadow.color, layer_alpha) {
+            ctx.set_paint(paint);
+            let r = base.inset(-expand);
+            let layer_radii = RoundedRectRadii::new(
+                radii.top_left + expand,
+                radii.top_right + expand,
+                radii.bottom_right + expand,
+                radii.bottom_left + expand,
+            );
+            fill_rect_or_rounded(ctx, r, layer_radii);
+        }
+    }
+}
+
+fn paint_linear_gradient(
+    ctx: &mut RenderContext,
+    rect: KRect,
+    radii: RoundedRectRadii,
+    grad: &LinearGradient,
+    opacity: f32,
+) {
+    if grad.stops.len() < 2 {
+        return;
+    }
+    let rad = f64::from(grad.angle_deg).to_radians();
+    let dx = rad.sin();
+    let dy = -rad.cos();
+    let cx = 0.5 * (rect.x0 + rect.x1);
+    let cy = 0.5 * (rect.y0 + rect.y1);
+    let half_len = 0.5 * (rect.width() * dx.abs() + rect.height() * dy.abs());
+    let start = (cx - dx * half_len, cy - dy * half_len);
+    let end = (cx + dx * half_len, cy + dy * half_len);
+
+    let mut gradient = Gradient::new_linear(start, end);
+    let stops: Vec<ColorStop> = grad
+        .stops
+        .iter()
+        .map(|s| {
+            let color = color_with_opacity(s.color, opacity)
+                .unwrap_or_else(|| AlphaColor::from_rgba8(s.color.r, s.color.g, s.color.b, 0));
+            ColorStop::from((s.position, color))
+        })
+        .collect();
+    gradient.stops.extend(stops);
+    ctx.set_paint(gradient);
+    fill_rect_or_rounded(ctx, rect, radii);
 }
 
 fn paint_text_with_font(
@@ -370,18 +538,18 @@ fn resolve_element_font<'f>(
     FontRef::new(bytes).ok()
 }
 
-fn fill_rect_or_rounded(ctx: &mut RenderContext, rect: KRect, radius: f64) {
-    if radius > 0.01 {
-        let rrect = RoundedRect::from_rect(rect, radius);
+fn fill_rect_or_rounded(ctx: &mut RenderContext, rect: KRect, radii: RoundedRectRadii) {
+    if radii_is_nonzero(radii) {
+        let rrect = RoundedRect::from_rect(rect, radii);
         ctx.fill_path(&rrect.to_path(0.1));
     } else {
         ctx.fill_rect(&rect);
     }
 }
 
-fn stroke_rect_or_rounded(ctx: &mut RenderContext, rect: KRect, radius: f64) {
-    if radius > 0.01 {
-        let rrect = RoundedRect::from_rect(rect, radius);
+fn stroke_rect_or_rounded(ctx: &mut RenderContext, rect: KRect, radii: RoundedRectRadii) {
+    if radii_is_nonzero(radii) {
+        let rrect = RoundedRect::from_rect(rect, radii);
         ctx.stroke_path(&rrect.to_path(0.1));
     } else {
         ctx.stroke_rect(&rect);
@@ -392,7 +560,7 @@ fn paint_video_box(
     ctx: &mut RenderContext,
     slot_index: u32,
     rect: KRect,
-    radius: f64,
+    radii: RoundedRectRadii,
     opacity: f32,
     resources: &SceneResources<'_, '_, '_>,
 ) {
@@ -410,7 +578,7 @@ fn paint_video_box(
     };
     if let Some(paint) = color_with_opacity(poster, opacity) {
         ctx.set_paint(paint);
-        fill_rect_or_rounded(ctx, rect, radius);
+        fill_rect_or_rounded(ctx, rect, radii);
     }
     let cx = 0.5 * (rect.x0 + rect.x1);
     let cy = 0.5 * (rect.y0 + rect.y1);
@@ -681,6 +849,7 @@ mod tests {
             font_bytes: None,
             images: None,
             video_frames: Some(&video_frames),
+            canvas_frames: None,
         };
         let rendered = render_rgba_with_resources(&dom, &layout, &styles, &ctx, 200, 80)
             .expect("render video boxes");

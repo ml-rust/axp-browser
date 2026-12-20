@@ -136,6 +136,8 @@ pub struct JsRunOutcome {
     pub pending_fetches: Vec<JsPendingFetch>,
     /// Whether a dispatched DOM event called `preventDefault()`.
     pub default_prevented: bool,
+    /// Snapshot of allocated `<canvas>` 2D RGBA8 pixel buffers keyed by DOM slot index.
+    pub canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
 }
 
 /// Scheduling mode for draining `requestAnimationFrame` callbacks.

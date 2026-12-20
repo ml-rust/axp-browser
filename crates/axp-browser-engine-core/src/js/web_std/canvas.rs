@@ -12,7 +12,7 @@ use boa_engine::{
 };
 use url::Url;
 
-use crate::canvas2d::{Canvas2D, MAX_TOTAL_CANVAS_BYTES};
+use crate::canvas2d::{Canvas2D, MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES};
 use crate::js::dom_bridge::with_bridge;
 use crate::js::element::{read_handle_from_value, require_live_handle};
 
@@ -38,6 +38,23 @@ struct CanvasCtxHandle {
 
 pub(super) fn install_canvas_store(context: &mut Context) {
     context.insert_data(CanvasStore::default());
+}
+
+/// Snapshot all allocated `<canvas>` 2D RGBA8 buffers keyed by DOM slot index.
+pub(crate) fn snapshot_canvas_frames(context: &mut Context) -> HashMap<u32, (u32, u32, Vec<u8>)> {
+    let Some(store) = context.get_data::<CanvasStore>() else {
+        return HashMap::new();
+    };
+    let Ok(mut map) = store.surfaces.try_borrow_mut() else {
+        return HashMap::new();
+    };
+    let mut frames = HashMap::new();
+    for (&(slot, _gen), canvas) in map.iter_mut() {
+        if let Some(frame) = canvas.snapshot_rgba() {
+            frames.insert(slot, frame);
+        }
+    }
+    frames
 }
 
 /// Implementation of `canvas.getContext(contextId)` wired on `ElementHandle`.
@@ -120,6 +137,8 @@ fn build_canvas_ctx_object(handle: CanvasCtxHandle, ctx: &mut Context) -> JsObje
     let stroke_s = make_fn(ctx, "set strokeStyle", 1, c2d_set_stroke_style);
     let lw_g = make_fn(ctx, "get lineWidth", 0, c2d_get_line_width);
     let lw_s = make_fn(ctx, "set lineWidth", 1, c2d_set_line_width);
+    let ga_g = make_fn(ctx, "get globalAlpha", 0, c2d_get_global_alpha);
+    let ga_s = make_fn(ctx, "set globalAlpha", 1, c2d_set_global_alpha);
     ObjectInitializer::with_native_data(handle, ctx)
         .accessor(js_string!("fillStyle"), Some(fill_g), Some(fill_s), attrs)
         .accessor(
@@ -129,6 +148,7 @@ fn build_canvas_ctx_object(handle: CanvasCtxHandle, ctx: &mut Context) -> JsObje
             attrs,
         )
         .accessor(js_string!("lineWidth"), Some(lw_g), Some(lw_s), attrs)
+        .accessor(js_string!("globalAlpha"), Some(ga_g), Some(ga_s), attrs)
         .function(
             NativeFunction::from_fn_ptr(c2d_fill_rect),
             js_string!("fillRect"),
@@ -159,6 +179,7 @@ fn build_canvas_ctx_object(handle: CanvasCtxHandle, ctx: &mut Context) -> JsObje
             js_string!("lineTo"),
             2,
         )
+        .function(NativeFunction::from_fn_ptr(c2d_arc), js_string!("arc"), 5)
         .function(
             NativeFunction::from_fn_ptr(c2d_close_path),
             js_string!("closePath"),
@@ -174,6 +195,11 @@ fn build_canvas_ctx_object(handle: CanvasCtxHandle, ctx: &mut Context) -> JsObje
             NativeFunction::from_fn_ptr(c2d_get_image_data),
             js_string!("getImageData"),
             4,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(c2d_put_image_data),
+            js_string!("putImageData"),
+            3,
         )
         .function(
             NativeFunction::from_fn_ptr(c2d_draw_image),
@@ -245,6 +271,84 @@ fn c2d_set_line_width(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
     let w = args.get_or_undefined(0).to_number(ctx)?;
     with_canvas_mut(this, ctx, |c| {
         c.set_line_width(w);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_get_global_alpha(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let a = with_canvas_mut(this, ctx, |c| Ok(c.global_alpha()))?;
+    Ok(JsValue::from(a))
+}
+
+fn c2d_set_global_alpha(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let a = args.get_or_undefined(0).to_number(ctx)?;
+    with_canvas_mut(this, ctx, |c| {
+        c.set_global_alpha(a);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_arc(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let x = args.get_or_undefined(0).to_number(ctx)?;
+    let y = args.get_or_undefined(1).to_number(ctx)?;
+    let r = args.get_or_undefined(2).to_number(ctx)?;
+    let start = args.get_or_undefined(3).to_number(ctx)?;
+    let end = args.get_or_undefined(4).to_number(ctx)?;
+    let anticlockwise = args.get_or_undefined(5).to_boolean();
+    with_canvas_mut(this, ctx, |c| {
+        c.arc(x, y, r, start, end, anticlockwise);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_put_image_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let img_obj = args
+        .get_or_undefined(0)
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("putImageData expects ImageData"))?;
+    let dx = args.get_or_undefined(1).to_i32(ctx)?;
+    let dy = args.get_or_undefined(2).to_i32(ctx)?;
+    let w = img_obj.get(js_string!("width"), ctx)?.to_u32(ctx)?;
+    let h = img_obj.get(js_string!("height"), ctx)?.to_u32(ctx)?;
+    if w == 0 || h == 0 {
+        return Err(JsNativeError::range()
+            .with_message("ImageData width and height must be non-zero")
+            .into());
+    }
+    if w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM {
+        return Err(JsNativeError::range()
+            .with_message("ImageData dimensions exceed maximum")
+            .into());
+    }
+    let expected = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| JsNativeError::range().with_message("ImageData size overflow"))?;
+    if (expected as usize) > MAX_CANVAS_BYTES {
+        return Err(JsNativeError::range()
+            .with_message("ImageData byte size exceeds maximum")
+            .into());
+    }
+    let data_val = img_obj.get(js_string!("data"), ctx)?;
+    let data_obj = data_val
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("ImageData.data must be array-like"))?;
+    let len = data_obj.get(js_string!("length"), ctx)?.to_u32(ctx)?;
+    if len < expected {
+        return Err(JsNativeError::range()
+            .with_message("ImageData.data length too short")
+            .into());
+    }
+    let mut bytes = Vec::with_capacity(expected as usize);
+    for idx in 0..expected {
+        let v = data_obj.get(idx, ctx)?.to_u32(ctx)?;
+        bytes.push(v.min(255) as u8);
+    }
+    with_canvas_mut(this, ctx, |c| {
+        c.put_image_data(w, h, &bytes, dx, dy);
         Ok(())
     })?;
     Ok(JsValue::undefined())

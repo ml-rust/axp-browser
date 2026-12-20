@@ -9,7 +9,7 @@ use axp_browser_ipc::{
 use url::Url;
 
 pub(super) use super::ime::ImeTraceEvent;
-use crate::css::{MediaEnv, StyleMap, compute_styles, compute_styles_with_cosmetic};
+use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_styles_with_state};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
 use crate::js::{
@@ -35,7 +35,9 @@ pub(super) struct FrameState {
     pub(super) ime_seq: u64,
     pub(super) ime_cancelled: bool,
     pub(super) focused_slot: Option<(u32, u32)>,
+    pub(super) hovered_slot: Option<(u32, u32)>,
     pub(super) pointer_down_slot: Option<(u32, u32)>,
+    pub(super) canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     pub(super) last_script_error: Option<String>,
     pub(super) console_logs: Vec<String>,
     pub(super) layout_us: u32,
@@ -60,6 +62,18 @@ impl FrameState {
         self.js_epoch = self.document_epoch;
         if let Some(actor) = self.js_actor.as_mut() {
             actor.reset_epoch(self.document_epoch);
+        }
+        self.canvas_frames.clear();
+    }
+
+    pub(super) fn interaction_state(&self) -> InteractionState {
+        let live = |pair: Option<(u32, u32)>| {
+            pair.and_then(|(slot, slot_gen)| self.dom.get_checked(slot, slot_gen).map(|_| slot))
+        };
+        InteractionState {
+            hovered_slot: live(self.hovered_slot),
+            focused_slot: live(self.focused_slot),
+            active_slot: live(self.pointer_down_slot),
         }
     }
 }
@@ -127,6 +141,7 @@ pub(super) struct BuiltDocumentState {
     pub(super) layout_us: u32,
     pub(super) script_us: u32,
     pub(super) pending_fetches: Vec<JsPendingFetch>,
+    pub(super) canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     pub(super) js_actor: Option<JsRealmActor>,
 }
 
@@ -188,6 +203,7 @@ pub(super) fn build_document_state(
         layout_us,
         script_us,
         pending_fetches: outcome.pending_fetches,
+        canvas_frames: outcome.canvas_frames,
         js_actor,
     }
 }
@@ -305,165 +321,7 @@ fn find_element_slot(dom: &SlabDom, tag: &str) -> Option<u32> {
         .map(|slot| slot.slot_index)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DocumentFontStyle {
-    pub(super) family: Option<String>,
-    pub(super) weight: u16,
-    pub(super) italic: bool,
-}
-
-#[derive(Debug, Default)]
-struct PartialFontStyle {
-    family: Option<String>,
-    weight: Option<u16>,
-    italic: Option<bool>,
-}
-
-impl PartialFontStyle {
-    fn fill_from(&mut self, fallback: Self) {
-        if self.family.is_none() {
-            self.family = fallback.family;
-        }
-        if self.weight.is_none() {
-            self.weight = fallback.weight;
-        }
-        if self.italic.is_none() {
-            self.italic = fallback.italic;
-        }
-    }
-}
-
-pub(super) fn primary_document_font_style(dom: &SlabDom) -> DocumentFontStyle {
-    let mut style = element_inline_font_style(dom, "body");
-    style.fill_from(stylesheet_font_style(dom, "body"));
-    style.fill_from(element_inline_font_style(dom, "html"));
-    style.fill_from(stylesheet_font_style(dom, "html"));
-    style.fill_from(stylesheet_font_style(dom, ":root"));
-    DocumentFontStyle {
-        family: style.family,
-        weight: style.weight.unwrap_or(400),
-        italic: style.italic.unwrap_or(false),
-    }
-}
-
-fn element_inline_font_style(dom: &SlabDom, tag: &str) -> PartialFontStyle {
-    let mut out = PartialFontStyle::default();
-    if let Some(decls) = dom
-        .iter_slots()
-        .find(|slot| slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)))
-        .and_then(|slot| slot.attr("style"))
-    {
-        extract_font_decls(decls, &mut out);
-    }
-    out
-}
-
-fn stylesheet_font_style(dom: &SlabDom, target_selector: &str) -> PartialFontStyle {
-    let mut out = PartialFontStyle::default();
-    for slot in dom.iter_slots() {
-        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
-            continue;
-        }
-        let css = dom.text_content(slot.slot_index);
-        extract_rule_font_style(&css, target_selector, &mut out);
-    }
-    out
-}
-
-fn extract_rule_font_style(css: &str, target_selector: &str, out: &mut PartialFontStyle) {
-    let mut rest = css;
-    while let Some((prelude, after_open)) = rest.split_once('{') {
-        let Some((body, after_close)) = after_open.split_once('}') else {
-            break;
-        };
-        rest = after_close;
-        let matches_target = prelude
-            .split(',')
-            .any(|sel| sel.trim().eq_ignore_ascii_case(target_selector));
-        if matches_target {
-            extract_font_decls(body, out);
-        }
-    }
-}
-
-fn extract_font_decls(decls: &str, out: &mut PartialFontStyle) {
-    for decl in decls.split(';') {
-        let Some((prop, raw_val)) = decl.split_once(':') else {
-            continue;
-        };
-        let prop = prop.trim();
-        if prop.eq_ignore_ascii_case("font-family") {
-            if let Some(family) = parse_primary_font_family(raw_val) {
-                out.family = Some(family);
-            }
-        } else if prop.eq_ignore_ascii_case("font-weight") {
-            if let Some(weight) = parse_font_weight(raw_val) {
-                out.weight = Some(weight);
-            }
-        } else if prop.eq_ignore_ascii_case("font-style")
-            && let Some(italic) = parse_font_style(raw_val)
-        {
-            out.italic = Some(italic);
-        }
-    }
-}
-
-fn parse_primary_font_family(raw_val: &str) -> Option<String> {
-    let without_important = strip_css_important(raw_val.trim());
-    let first = without_important.split(',').next()?.trim();
-    let unquoted = first
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| first.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(first)
-        .trim();
-    (!unquoted.is_empty()).then(|| unquoted.to_owned())
-}
-
-fn parse_font_weight(raw_val: &str) -> Option<u16> {
-    let value = strip_css_important(raw_val.trim()).trim();
-    if value.eq_ignore_ascii_case("bold") || value.eq_ignore_ascii_case("bolder") {
-        return Some(700);
-    }
-    if value.eq_ignore_ascii_case("normal") {
-        return Some(400);
-    }
-    if value.eq_ignore_ascii_case("lighter") {
-        return Some(300);
-    }
-    value
-        .parse::<u16>()
-        .ok()
-        .filter(|weight| (100..=900).contains(weight))
-}
-
-fn parse_font_style(raw_val: &str) -> Option<bool> {
-    let value = strip_css_important(raw_val.trim())
-        .split_ascii_whitespace()
-        .next()?;
-    if value.eq_ignore_ascii_case("italic") || value.eq_ignore_ascii_case("oblique") {
-        return Some(true);
-    }
-    if value.eq_ignore_ascii_case("normal") {
-        return Some(false);
-    }
-    None
-}
-
-fn strip_css_important(value: &str) -> &str {
-    let trimmed = value.trim_end();
-    if let Some(idx) = trimmed.len().checked_sub(9)
-        && trimmed
-            .get(idx..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case("important"))
-        && let Some(before) = trimmed
-            .get(..idx)
-            .and_then(|head| head.trim_end().strip_suffix('!'))
-    {
-        return before.trim_end();
-    }
-    trimmed
-}
+pub(super) use super::frame_font::primary_document_font_style;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SubresourceKind {
@@ -649,9 +507,15 @@ pub(super) fn replay_document_scripts(
         frame.viewport.scroll_y = y.max(0.0);
     }
     frame.last_script_error = err.map(|e| e.to_string());
+    frame.canvas_frames = outcome.canvas_frames;
     frame.dom = dom;
-    frame.styles =
-        compute_styles_with_cosmetic(&frame.dom, &MediaEnv::default(), &frame.cosmetic_selectors);
+    let interaction = frame.interaction_state();
+    frame.styles = compute_styles_with_state(
+        &frame.dom,
+        &MediaEnv::default(),
+        &frame.cosmetic_selectors,
+        &interaction,
+    );
     frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
     frame.mutation_seq = frame.mutation_seq.saturating_add(1);
     frame.cursor = frame.cursor.saturating_add(1);
@@ -773,11 +637,18 @@ fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOutcome) {
         frame.viewport.scroll_x = x.max(0.0);
         frame.viewport.scroll_y = y.max(0.0);
     }
-    if outcome.dom_mutated || outcome.scroll_to.is_some() {
-        frame.styles = compute_styles_with_cosmetic(
+    let canvas_changed =
+        !outcome.canvas_frames.is_empty() && frame.canvas_frames != outcome.canvas_frames;
+    if !outcome.canvas_frames.is_empty() {
+        frame.canvas_frames = outcome.canvas_frames.clone();
+    }
+    if outcome.dom_mutated || outcome.scroll_to.is_some() || canvas_changed {
+        let interaction = frame.interaction_state();
+        frame.styles = compute_styles_with_state(
             &frame.dom,
             &MediaEnv::default(),
             &frame.cosmetic_selectors,
+            &interaction,
         );
         frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);

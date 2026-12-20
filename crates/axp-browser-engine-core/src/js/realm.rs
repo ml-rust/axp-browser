@@ -24,7 +24,7 @@ use crate::js::runtime::{
     collect_script_items, drain_all_microtasks_watched, execute_script_items,
 };
 use crate::js::web_apis::drain_timers;
-use crate::js::web_std::drain_animation_frames_with_mode;
+use crate::js::web_std::{drain_animation_frames_with_mode, snapshot_canvas_frames};
 
 /// Lazy persistent JavaScript realm bound to a single frame `document_epoch`.
 ///
@@ -392,12 +392,17 @@ impl FrameJsRealm {
     }
 
     fn take_turn_outcome(
-        &self,
+        &mut self,
         dom: &mut SlabDom,
         storage: &mut Option<StoragePair<'_>>,
         scripts_executed: usize,
         default_prevented: bool,
     ) -> Result<JsRunOutcome, CoreEngineError> {
+        let canvas_frames = self
+            .context
+            .as_mut()
+            .map(snapshot_canvas_frames)
+            .unwrap_or_default();
         let Some(shared) = self.bridge_state.as_ref() else {
             return Err(CoreEngineError::Script(
                 "JS realm bridge state missing after turn".to_owned(),
@@ -421,6 +426,7 @@ impl FrameJsRealm {
             submitted_forms: std::mem::take(&mut guard.submitted_forms),
             pending_fetches: std::mem::take(&mut guard.pending_fetches),
             default_prevented,
+            canvas_frames,
         })
     }
 }

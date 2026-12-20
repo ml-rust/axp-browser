@@ -58,6 +58,133 @@ pub enum Length {
     Px(f32),
     /// Percentage relative to the containing block dimension (`0.0..=100.0`).
     Percent(f32),
+    /// Linear `calc()` expression combining a pixel offset and a percentage basis.
+    Calc {
+        /// Constant CSS pixel term.
+        px: f32,
+        /// Percentage term relative to the containing block (`0.0..=100.0`).
+        pct: f32,
+    },
+}
+
+/// Four-corner border radii in CSS pixels (`top-left`, `top-right`, `bottom-right`, `bottom-left`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BorderRadii {
+    /// Top-left corner radius in CSS pixels.
+    pub top_left: f32,
+    /// Top-right corner radius in CSS pixels.
+    pub top_right: f32,
+    /// Bottom-right corner radius in CSS pixels.
+    pub bottom_right: f32,
+    /// Bottom-left corner radius in CSS pixels.
+    pub bottom_left: f32,
+}
+
+impl BorderRadii {
+    /// Create uniform corner radii.
+    #[must_use]
+    pub const fn uniform(radius: f32) -> Self {
+        Self {
+            top_left: radius,
+            top_right: radius,
+            bottom_right: radius,
+            bottom_left: radius,
+        }
+    }
+
+    /// Return the largest corner radius.
+    #[must_use]
+    pub fn max_radius(self) -> f32 {
+        self.top_left
+            .max(self.top_right)
+            .max(self.bottom_right)
+            .max(self.bottom_left)
+    }
+
+    /// Return `true` when all corner radii are effectively zero.
+    #[must_use]
+    pub fn is_zero(self) -> bool {
+        self.max_radius() <= 0.01
+    }
+}
+
+/// Outer CSS `box-shadow` descriptor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxShadow {
+    /// Horizontal shadow offset in CSS pixels.
+    pub offset_x: f32,
+    /// Vertical shadow offset in CSS pixels.
+    pub offset_y: f32,
+    /// Blur radius in CSS pixels (`>= 0.0`).
+    pub blur: f32,
+    /// Spread radius in CSS pixels.
+    pub spread: f32,
+    /// Shadow fill color.
+    pub color: Color,
+}
+
+/// Single color stop inside a [`LinearGradient`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientStop {
+    /// Stop color.
+    pub color: Color,
+    /// Normalized stop position along the gradient axis (`0.0..=1.0`).
+    pub position: f32,
+}
+
+/// CSS `linear-gradient(...)` background descriptor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinearGradient {
+    /// CSS gradient angle in degrees (`0.0` = to top, `90.0` = to right, `180.0` = to bottom).
+    pub angle_deg: f32,
+    /// Ordered color stops (at least two).
+    pub stops: Vec<GradientStop>,
+}
+
+/// 2D CSS `transform` combining translation and scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform2D {
+    /// Horizontal translation in CSS pixels.
+    pub translate_x: f32,
+    /// Vertical translation in CSS pixels.
+    pub translate_y: f32,
+    /// Horizontal scale factor (default `1.0`).
+    pub scale_x: f32,
+    /// Vertical scale factor (default `1.0`).
+    pub scale_y: f32,
+}
+
+impl Default for Transform2D {
+    fn default() -> Self {
+        Self {
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        }
+    }
+}
+
+impl Transform2D {
+    /// Return `true` when this transform is the identity matrix.
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.translate_x.abs() <= 0.001
+            && self.translate_y.abs() <= 0.001
+            && (self.scale_x - 1.0).abs() <= 0.001
+            && (self.scale_y - 1.0).abs() <= 0.001
+    }
+}
+
+/// Live pointer and focus state used to match `:hover`, `:focus`, and `:active` pseudo-classes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InteractionState {
+    /// Currently hovered DOM slot index, if any.
+    pub hovered_slot: Option<u32>,
+    /// Currently focused DOM slot index, if any.
+    pub focused_slot: Option<u32>,
+    /// Currently pressed/active DOM slot index, if any.
+    pub active_slot: Option<u32>,
 }
 
 /// Four-sided box edge lengths in CSS pixels.
@@ -225,6 +352,8 @@ pub struct ComputedStyle {
     pub padding: BoxEdges,
     /// Optional background fill color.
     pub background: Option<Color>,
+    /// Optional `linear-gradient(...)` background fill.
+    pub background_gradient: Option<LinearGradient>,
     /// Inherited text foreground color.
     pub color: Option<Color>,
     /// Optional border stroke color.
@@ -233,6 +362,10 @@ pub struct ComputedStyle {
     pub border_width: f32,
     /// Uniform border corner radius in CSS pixels.
     pub border_radius: f32,
+    /// Per-corner border radii in CSS pixels.
+    pub border_radii: BorderRadii,
+    /// Optional outer `box-shadow`.
+    pub box_shadow: Option<BoxShadow>,
     /// Inherited font size in CSS pixels (default `16.0`).
     pub font_size: f32,
     /// Inherited primary font family name, or `None` for the default face.
@@ -247,6 +380,8 @@ pub struct ComputedStyle {
     pub isolation_isolate: bool,
     /// Whether a non-`none` `transform` creates a stacking context.
     pub has_transform: bool,
+    /// Parsed 2D `transform` (`translate` / `scale`).
+    pub transform: Transform2D,
     /// Whether a non-`none` `filter` creates a stacking context.
     pub has_filter: bool,
     /// Whether a non-`none` `clip-path` creates a stacking context.
@@ -318,10 +453,13 @@ impl Default for ComputedStyle {
             margin: BoxEdges::default(),
             padding: BoxEdges::default(),
             background: None,
+            background_gradient: None,
             color: None,
             border_color: None,
             border_width: 0.0,
             border_radius: 0.0,
+            border_radii: BorderRadii::default(),
+            box_shadow: None,
             font_size: 16.0,
             font_family: None,
             font_weight: 400,
@@ -329,6 +467,7 @@ impl Default for ComputedStyle {
             webkit_text_security: false,
             isolation_isolate: false,
             has_transform: false,
+            transform: Transform2D::default(),
             has_filter: false,
             has_clip_path: false,
             contain_paint: false,

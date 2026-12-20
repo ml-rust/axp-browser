@@ -34,7 +34,9 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.ime_seq = 0;
     frame.ime_cancelled = false;
     frame.focused_slot = None;
+    frame.hovered_slot = None;
     frame.pointer_down_slot = None;
+    frame.canvas_frames = commit.built.canvas_frames;
     frame.last_script_error = commit.built.last_script_error;
     frame.console_logs = commit.built.console_logs;
     frame.layout_us = commit.built.layout_us;

@@ -335,6 +335,7 @@ fn layout_and_paint_skrifa_wrapped_text() {
             font_bytes: Some(font_bytes),
             images: None,
             video_frames: None,
+            canvas_frames: None,
         },
         200,
         300,

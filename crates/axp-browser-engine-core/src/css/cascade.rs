@@ -7,8 +7,10 @@ use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 use super::at_rules::{LayerRegistry, MediaEnv};
 use super::custom_props::{contains_var_call, resolve_var_references};
 use super::parser::{apply_declaration, parse_declaration_list, parse_stylesheet};
-use super::selector::selector_matches_slot;
-use super::types::{ComputedStyle, Declaration, Display, InheritedFlags, StyleMap, StyleRule};
+use super::selector::selector_matches_slot_with_state;
+use super::types::{
+    ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, StyleMap, StyleRule,
+};
 
 /// Compute cascaded styles for every live node in `dom` using default media values.
 #[must_use]
@@ -30,6 +32,18 @@ pub fn compute_styles_with_cosmetic(
     env: &MediaEnv,
     cosmetic_selectors: &[String],
 ) -> StyleMap {
+    compute_styles_with_state(dom, env, cosmetic_selectors, &InteractionState::default())
+}
+
+/// Compute cascaded styles for every live node in `dom` against `env`, cosmetic selectors,
+/// and live `:hover`/`:focus`/`:active` `state`.
+#[must_use]
+pub fn compute_styles_with_state(
+    dom: &SlabDom,
+    env: &MediaEnv,
+    cosmetic_selectors: &[String],
+    state: &InteractionState,
+) -> StyleMap {
     let mut rules = Vec::new();
     let mut layers = LayerRegistry::default();
     let mut next_order = 0usize;
@@ -47,6 +61,7 @@ pub fn compute_styles_with_cosmetic(
         &root_style,
         None,
         &rules,
+        state,
         &mut styles,
         0,
     );
@@ -115,12 +130,14 @@ fn collect_style_texts(dom: &SlabDom, slot_idx: u32, out: &mut Vec<String>, dept
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_cascade(
     dom: &SlabDom,
     slot_idx: u32,
     parent_style: &ComputedStyle,
     parent_props: Option<&HashMap<String, String>>,
     rules: &[StyleRule],
+    state: &InteractionState,
     out: &mut StyleMap,
     depth: usize,
 ) {
@@ -155,7 +172,7 @@ fn walk_cascade(
             return;
         }
         NodeKind::Element { tag } => {
-            resolve_element_style(dom, slot, tag, parent_style, parent_props, rules)
+            resolve_element_style(dom, slot, tag, parent_style, parent_props, rules, state)
         }
     };
 
@@ -179,6 +196,7 @@ fn walk_cascade(
             &child_parent,
             child_props,
             rules,
+            state,
             out,
             depth.saturating_add(1),
         );
@@ -192,6 +210,7 @@ fn walk_cascade(
             &child_parent,
             child_props,
             rules,
+            state,
             out,
             depth.saturating_add(1),
         );
@@ -227,13 +246,14 @@ fn resolve_element_style(
     parent_style: &ComputedStyle,
     parent_props: Option<&HashMap<String, String>>,
     rules: &[StyleRule],
+    state: &InteractionState,
 ) -> (ComputedStyle, Option<HashMap<String, String>>) {
     let mut style = ua_default_style(tag, slot, parent_style);
     let mut flags = InheritedFlags::default();
 
     let mut matched_rules: Vec<&StyleRule> = Vec::new();
     for rule in rules {
-        if selector_matches_slot(dom, slot.slot_index, &rule.selector) {
+        if selector_matches_slot_with_state(dom, slot.slot_index, &rule.selector, state) {
             matched_rules.push(rule);
         }
     }

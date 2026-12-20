@@ -3,7 +3,7 @@
 use axp_browser_ipc::{RendererToHost, WireInputEvent, WireInputOutcome};
 use url::Url;
 
-use crate::css::compute_styles;
+use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::error::CoreEngineError;
 use crate::layout::{HitTestOutcome, compute_layout};
@@ -28,7 +28,7 @@ impl CoreRenderer {
         let origin = normalized_origin(&frame.url);
         let local_storage = self.local_storage_by_origin.entry(origin).or_default();
         let outcome = match event {
-            WireInputEvent::PointerMove { .. } => unchanged_outcome(frame),
+            WireInputEvent::PointerMove { x, y } => handle_pointer_move(frame, x, y),
             WireInputEvent::PointerDown { x, y, button } => {
                 handle_pointer_down(frame, x, y, button)
             }
@@ -67,6 +67,39 @@ fn hit_test_viewport(frame: &FrameState, x: u32, y: u32) -> HitTestOutcome {
     frame.layout.hit_test_point(px, py)
 }
 
+fn restyle_for_interaction(frame: &mut FrameState) {
+    let interaction = frame.interaction_state();
+    frame.styles = compute_styles_with_state(
+        &frame.dom,
+        &MediaEnv::default(),
+        &frame.cosmetic_selectors,
+        &interaction,
+    );
+    frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+    bump_version(frame);
+}
+
+fn handle_pointer_move(frame: &mut FrameState, x: u32, y: u32) -> WireInputOutcome {
+    let next_hover = match hit_test_viewport(frame, x, y) {
+        HitTestOutcome::Hit { slot_index } => frame
+            .dom
+            .get(slot_index)
+            .map(|slot| (slot_index, slot.generation)),
+        HitTestOutcome::Miss | HitTestOutcome::BlockedByInert { .. } => None,
+    };
+    if next_hover == frame.hovered_slot {
+        return unchanged_outcome(frame);
+    }
+    frame.hovered_slot = next_hover;
+    restyle_for_interaction(frame);
+    WireInputOutcome {
+        applied: true,
+        navigate_url: None,
+        mutation_seq: frame.mutation_seq,
+        cursor: frame.cursor,
+    }
+}
+
 fn handle_pointer_down(frame: &mut FrameState, x: u32, y: u32, button: u8) -> WireInputOutcome {
     if button != 0 {
         return unchanged_outcome(frame);
@@ -74,15 +107,23 @@ fn handle_pointer_down(frame: &mut FrameState, x: u32, y: u32, button: u8) -> Wi
     match hit_test_viewport(frame, x, y) {
         HitTestOutcome::Hit { slot_index } => {
             let Some(slot_gen) = frame.dom.get(slot_index).map(|slot| slot.generation) else {
-                frame.focused_slot = None;
-                frame.pointer_down_slot = None;
+                let changed =
+                    frame.focused_slot.take().is_some() || frame.pointer_down_slot.take().is_some();
+                if changed {
+                    restyle_for_interaction(frame);
+                }
                 return unchanged_outcome(frame);
             };
             let focus_target = find_editable_ancestor(&frame.dom, slot_index)
                 .and_then(|idx| frame.dom.get(idx).map(|slot| (idx, slot.generation)))
                 .unwrap_or((slot_index, slot_gen));
+            let changed = frame.focused_slot != Some(focus_target)
+                || frame.pointer_down_slot != Some((slot_index, slot_gen));
             frame.focused_slot = Some(focus_target);
             frame.pointer_down_slot = Some((slot_index, slot_gen));
+            if changed {
+                restyle_for_interaction(frame);
+            }
             WireInputOutcome {
                 applied: true,
                 navigate_url: None,
@@ -91,8 +132,11 @@ fn handle_pointer_down(frame: &mut FrameState, x: u32, y: u32, button: u8) -> Wi
             }
         }
         HitTestOutcome::Miss | HitTestOutcome::BlockedByInert { .. } => {
-            let changed = frame.focused_slot.take().is_some();
-            frame.pointer_down_slot = None;
+            let changed =
+                frame.focused_slot.take().is_some() || frame.pointer_down_slot.take().is_some();
+            if changed {
+                restyle_for_interaction(frame);
+            }
             WireInputOutcome {
                 applied: changed,
                 navigate_url: None,
@@ -124,25 +168,32 @@ fn handle_pointer_up(
         slot_index: up_slot,
     } = hit_test_viewport(frame, x, y)
     else {
+        restyle_for_interaction(frame);
         return unchanged_outcome(frame);
     };
     if frame.dom.get_checked(down_slot, down_gen).is_none() {
+        restyle_for_interaction(frame);
         return unchanged_outcome(frame);
     }
 
     let same_target = up_slot == down_slot
         || shared_interactive_ancestor(&frame.dom, down_slot, up_slot).is_some();
     if !same_target {
+        restyle_for_interaction(frame);
         return unchanged_outcome(frame);
     }
 
+    let prev_seq = frame.mutation_seq;
     let mut applied = false;
+    let mut focus_changed = false;
     let mut navigate_url = None;
 
     if let Some(editable_idx) = find_editable_ancestor(&frame.dom, up_slot)
         && let Some(slot) = frame.dom.get(editable_idx)
     {
-        frame.focused_slot = Some((editable_idx, slot.generation));
+        let next_focus = (editable_idx, slot.generation);
+        focus_changed = frame.focused_slot != Some(next_focus);
+        frame.focused_slot = Some(next_focus);
         applied = true;
     }
 
@@ -169,6 +220,10 @@ fn handle_pointer_up(
     );
     if frame.js_actor.is_some() {
         applied = true;
+    }
+
+    if focus_changed || frame.mutation_seq == prev_seq {
+        restyle_for_interaction(frame);
     }
 
     if !click_prevented
@@ -266,9 +321,7 @@ fn handle_text_input(
         }
         EditableKind::ContentEditable => {
             append_text_to_contenteditable(&mut frame.dom, slot_index, &filtered);
-            frame.styles = compute_styles(&frame.dom);
-            frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-            bump_version(frame);
+            restyle_for_interaction(frame);
         }
     }
 
@@ -371,9 +424,7 @@ fn handle_backspace(
         }
         EditableKind::ContentEditable => {
             if pop_char_from_contenteditable(&mut frame.dom, slot_index) {
-                frame.styles = compute_styles(&frame.dom);
-                frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-                bump_version(frame);
+                restyle_for_interaction(frame);
                 true
             } else {
                 false
@@ -428,9 +479,7 @@ fn handle_enter(
                 .and_then(|slot| slot.attr("oninput"))
                 .map(str::to_owned);
             append_text_to_contenteditable(&mut frame.dom, slot_index, "\n");
-            frame.styles = compute_styles(&frame.dom);
-            frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-            bump_version(frame);
+            restyle_for_interaction(frame);
             if let Some(script) = oninput {
                 let _ = apply_script_to_frame(frame, &script, fetch_cache, local_storage);
             }
@@ -491,6 +540,9 @@ fn handle_tab(frame: &mut FrameState) -> WireInputOutcome {
     };
     let changed = frame.focused_slot != Some(next);
     frame.focused_slot = Some(next);
+    if changed {
+        restyle_for_interaction(frame);
+    }
     WireInputOutcome {
         applied: changed,
         navigate_url: None,

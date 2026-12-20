@@ -9,6 +9,9 @@ use super::types::{
     BoxEdges, Color, ComputedStyle, Declaration, Display, InheritedFlags, Length, Position,
     StyleRule, Visibility,
 };
+use super::values::{
+    parse_border_radii, parse_box_shadow, parse_linear_gradient, parse_math_length, parse_transform,
+};
 
 const MAX_AT_RULE_DEPTH: usize = 16;
 
@@ -302,15 +305,22 @@ pub(super) fn apply_declaration(
         "padding-right" => style.padding.right = parse_px(&v).max(0.0),
         "padding-bottom" => style.padding.bottom = parse_px(&v).max(0.0),
         "padding-left" => style.padding.left = parse_px(&v).max(0.0),
-        "background" | "background-color" => style.background = parse_color(&v),
+        "background"
+        | "background-image"
+        | "background-color"
+        | "border-color"
+        | "border-width"
+        | "border-radius"
+        | "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
+        | "border-bottom-left-radius"
+        | "box-shadow"
+        | "border" => apply_decoration_declaration(style, property, &v),
         "color" => {
             style.color = parse_color(&v);
             flags.color_set = true;
         }
-        "border-color" => style.border_color = parse_color(&v),
-        "border-width" => style.border_width = parse_px(&v).max(0.0),
-        "border-radius" => style.border_radius = parse_px(&v).max(0.0),
-        "border" => apply_border_shorthand(style, &v),
         "font-size" => {
             let px = parse_px(&v);
             if px > 0.0 {
@@ -323,7 +333,10 @@ pub(super) fn apply_declaration(
             flags.text_security_set = true;
         }
         "isolation" => style.isolation_isolate = v == "isolate",
-        "transform" => style.has_transform = v != "none",
+        "transform" => {
+            style.has_transform = v != "none";
+            style.transform = parse_transform(&v, parse_px);
+        }
         "filter" => style.has_filter = v != "none",
         "clip-path" => style.has_clip_path = v != "none",
         "contain" => {
@@ -331,6 +344,51 @@ pub(super) fn apply_declaration(
                 v.contains("paint") || v.contains("strict") || v.contains("content");
         }
         _ => apply_flex_grid_declaration(style, property, &v),
+    }
+}
+
+fn apply_decoration_declaration(style: &mut ComputedStyle, property: &str, v: &str) {
+    match property {
+        "background" => {
+            if let Some(grad) = parse_linear_gradient(v, parse_color) {
+                style.background_gradient = Some(grad);
+                style.background = None;
+            } else {
+                style.background = parse_color(v);
+                if style.background.is_some() {
+                    style.background_gradient = None;
+                }
+            }
+        }
+        "background-image" => {
+            if v == "none" {
+                style.background_gradient = None;
+            } else if let Some(grad) = parse_linear_gradient(v, parse_color) {
+                style.background_gradient = Some(grad);
+            }
+        }
+        "background-color" => style.background = parse_color(v),
+        "border-color" => style.border_color = parse_color(v),
+        "border-width" => style.border_width = parse_px(v).max(0.0),
+        "border-radius" => {
+            let radii = parse_border_radii(v, parse_px);
+            style.border_radii = radii;
+            style.border_radius = radii.top_left;
+        }
+        "border-top-left-radius" => {
+            let r = parse_px(v).max(0.0);
+            style.border_radii.top_left = r;
+            style.border_radius = r;
+        }
+        "border-top-right-radius" => style.border_radii.top_right = parse_px(v).max(0.0),
+        "border-bottom-right-radius" => style.border_radii.bottom_right = parse_px(v).max(0.0),
+        "border-bottom-left-radius" => style.border_radii.bottom_left = parse_px(v).max(0.0),
+        "box-shadow" => {
+            let tokens = split_top_level_whitespace(v);
+            style.box_shadow = parse_box_shadow(v, &tokens, parse_px, parse_color);
+        }
+        "border" => apply_border_shorthand(style, v),
+        _ => {}
     }
 }
 
@@ -363,6 +421,9 @@ pub(super) fn parse_length(value: &str) -> Length {
     let trimmed = value.trim();
     if trimmed == "auto" {
         return Length::Auto;
+    }
+    if let Some(math_len) = parse_math_length(trimmed) {
+        return math_len;
     }
     if let Some(pct) = trimmed.strip_suffix('%')
         && let Ok(n) = pct.trim().parse::<f32>()
@@ -402,6 +463,7 @@ pub(super) fn clamp_non_negative_length(len: Length) -> Length {
         Length::Auto => Length::Auto,
         Length::Px(n) => Length::Px(n.max(0.0)),
         Length::Percent(n) => Length::Percent(n.max(0.0)),
+        Length::Calc { px, pct } => Length::Calc { px, pct },
     }
 }
 

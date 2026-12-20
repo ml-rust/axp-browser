@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireGeometryScrollDelta};
 
-use crate::css::Color;
+use crate::css::{BorderRadii, BoxShadow, Color, LinearGradient, Transform2D};
 use crate::raster::render_boxes_rgba;
 
 /// Viewport dimensions and scroll offset in CSS pixels.
@@ -123,6 +123,8 @@ pub struct LayoutBox {
     pub is_fixed: bool,
     /// Optional background fill color.
     pub background: Option<Color>,
+    /// Optional `linear-gradient(...)` background fill.
+    pub background_gradient: Option<LinearGradient>,
     /// Inherited text foreground color.
     pub color: Option<Color>,
     /// Optional border stroke color.
@@ -131,10 +133,16 @@ pub struct LayoutBox {
     pub border_width: f32,
     /// Uniform border corner radius in CSS pixels.
     pub border_radius: f32,
+    /// Per-corner border radii in CSS pixels.
+    pub border_radii: BorderRadii,
+    /// Optional outer `box-shadow`.
+    pub box_shadow: Option<BoxShadow>,
     /// Inherited font size in CSS pixels.
     pub font_size: f32,
     /// Effective opacity clamped to `0.0..=1.0`.
     pub opacity: f32,
+    /// Parsed 2D `transform` (`translate` / `scale`).
+    pub transform: Transform2D,
 }
 
 /// Result of a stacking-context hit test at a document coordinate.

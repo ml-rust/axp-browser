@@ -281,12 +281,16 @@ impl Bridge<'_> {
             is_sticky: style.position == Position::Sticky,
             is_fixed: style.position == Position::Fixed,
             background: style.background,
+            background_gradient: style.background_gradient.clone(),
             color: style.color,
             border_color: style.border_color,
             border_width: style.border_width,
             border_radius: style.border_radius,
+            border_radii: style.border_radii,
+            box_shadow: style.box_shadow,
             font_size: style.font_size,
             opacity: style.opacity,
+            transform: style.transform,
         });
 
         let child_ctx = build_child_ctx(
@@ -494,6 +498,7 @@ fn resolve_taffy_width(slot: &NodeSlot, style: &ComputedStyle, viewport: Viewpor
     match style.width {
         Length::Px(px) => Dimension::length(px.max(0.0)),
         Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
+        Length::Calc { px, pct } => Dimension::length((viewport.width * pct / 100.0 + px).max(0.0)),
         Length::Auto => {
             if matches!(slot.kind, NodeKind::Document) {
                 Dimension::length(viewport.width.max(1.0))
@@ -512,6 +517,7 @@ fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle) -> Dimension {
     match style.height {
         Length::Px(px) => Dimension::length(px.max(0.0)),
         Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
+        Length::Calc { px, .. } => Dimension::length(px.max(0.0)),
         Length::Auto => match &slot.kind {
             NodeKind::Text(_) => Dimension::auto(),
             NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
@@ -520,7 +526,10 @@ fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle) -> Dimension {
             NodeKind::Element { .. } if is_form_control(slot) => {
                 Dimension::length(DEFAULT_CONTROL_HEIGHT)
             }
-            _ if style.border_width > 0.0 || style.background.is_some() => {
+            _ if style.border_width > 0.0
+                || style.background.is_some()
+                || style.background_gradient.is_some() =>
+            {
                 Dimension::length(DEFAULT_TEXT_HEIGHT)
             }
             _ => Dimension::auto(),
@@ -548,6 +557,7 @@ fn to_lpa(len: Length) -> LengthPercentageAuto {
         Length::Auto => LengthPercentageAuto::auto(),
         Length::Px(px) => LengthPercentageAuto::length(px),
         Length::Percent(pct) => LengthPercentageAuto::percent(pct / 100.0),
+        Length::Calc { px, .. } => LengthPercentageAuto::length(px),
     }
 }
 
@@ -586,6 +596,7 @@ pub(super) fn resolve_length_px(len: Length, basis: f32) -> Option<f32> {
         Length::Auto => return None,
         Length::Px(px) => px,
         Length::Percent(pct) => finite_or(basis, 0.0) * pct / 100.0,
+        Length::Calc { px, pct } => finite_or(basis, 0.0) * pct / 100.0 + px,
     };
     px.is_finite().then_some(px)
 }
@@ -681,7 +692,7 @@ pub(super) fn is_form_control(slot: &NodeSlot) -> bool {
 
 pub(super) fn intrinsic_media_size(slot: &NodeSlot) -> Option<(f32, f32)> {
     let tag = slot.tag()?;
-    if tag.eq_ignore_ascii_case("video") {
+    if tag.eq_ignore_ascii_case("video") || tag.eq_ignore_ascii_case("canvas") {
         let w = parse_media_dim(slot.attr("width"), DEFAULT_VIDEO_WIDTH);
         let h = parse_media_dim(slot.attr("height"), DEFAULT_VIDEO_HEIGHT);
         return Some((w, h));

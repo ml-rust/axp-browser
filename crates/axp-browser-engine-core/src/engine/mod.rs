@@ -4,6 +4,7 @@ mod actions;
 mod cosmetic;
 mod devtools;
 mod find_in_page;
+mod frame_font;
 mod frame_state;
 mod ime;
 mod input;

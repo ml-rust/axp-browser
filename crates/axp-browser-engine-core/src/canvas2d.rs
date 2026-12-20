@@ -1,14 +1,14 @@
 //! Lazy offscreen HTML5 Canvas 2D surface backed by `vello_cpu`.
 
 use vello_cpu::color::{AlphaColor, Srgb};
-use vello_cpu::kurbo::{BezPath, Rect as KRect, Stroke};
+use vello_cpu::kurbo::{Arc as KArc, BezPath, Rect as KRect, Shape, Stroke};
 use vello_cpu::peniko::ImageAlphaType;
 use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 
 use crate::error::CoreEngineError;
 
 /// Maximum pixel width or height permitted for a `Canvas2D` backing surface.
-pub const MAX_CANVAS_DIM: u32 = 2_048;
+pub const MAX_CANVAS_DIM: u32 = 4_096;
 
 /// Maximum byte size permitted for a `Canvas2D` RGBA8 backing surface (`16 MiB`).
 pub const MAX_CANVAS_BYTES: usize = 16 * 1024 * 1024;
@@ -66,6 +66,7 @@ pub struct Canvas2D {
     stroke_style_str: String,
     stroke_color: [u8; 4],
     line_width: f64,
+    global_alpha: f64,
     current_path: BezPath,
     pending_ops: Vec<DrawOp>,
     pixels: Option<Vec<u8>>,
@@ -86,6 +87,7 @@ impl Canvas2D {
             stroke_style_str: "#000000".to_owned(),
             stroke_color: [0, 0, 0, 255],
             line_width: 1.0,
+            global_alpha: 1.0,
             current_path: BezPath::new(),
             pending_ops: Vec::new(),
             pixels: None,
@@ -174,12 +176,25 @@ impl Canvas2D {
         }
     }
 
+    /// Current `globalAlpha` multiplier (`0.0..=1.0`).
+    #[must_use]
+    pub fn global_alpha(&self) -> f64 {
+        self.global_alpha
+    }
+
+    /// Update `globalAlpha`. Ignores non-finite or out-of-range values per spec.
+    pub fn set_global_alpha(&mut self, alpha: f64) {
+        if alpha.is_finite() && (0.0..=1.0).contains(&alpha) {
+            self.global_alpha = alpha;
+        }
+    }
+
     /// Fill a rectangle with the current `fillStyle`.
     pub fn fill_rect(&mut self, x: f64, y: f64, width: f64, height: f64) {
         let Some(rect) = normalize_rect(x, y, width, height) else {
             return;
         };
-        let color = rgba_to_alpha_color(self.fill_color);
+        let color = rgba_to_alpha_color_with_alpha(self.fill_color, self.global_alpha);
         self.push_draw_op(DrawOp::FillRect { rect, color });
     }
 
@@ -188,7 +203,7 @@ impl Canvas2D {
         let Some(rect) = normalize_rect(x, y, width, height) else {
             return;
         };
-        let color = rgba_to_alpha_color(self.stroke_color);
+        let color = rgba_to_alpha_color_with_alpha(self.stroke_color, self.global_alpha);
         self.push_draw_op(DrawOp::StrokeRect {
             rect,
             color,
@@ -251,6 +266,63 @@ impl Canvas2D {
         }
     }
 
+    /// Append a circular arc sub-path centered at `(x, y)` with `radius`.
+    pub fn arc(
+        &mut self,
+        x: f64,
+        y: f64,
+        radius: f64,
+        start_angle: f64,
+        end_angle: f64,
+        anticlockwise: bool,
+    ) {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !radius.is_finite()
+            || radius < 0.0
+            || !start_angle.is_finite()
+            || !end_angle.is_finite()
+            || self.current_path.elements().len() >= MAX_PATH_ELEMENTS
+        {
+            return;
+        }
+        let tau = std::f64::consts::TAU;
+        let mut sweep = end_angle - start_angle;
+        if anticlockwise {
+            if sweep <= -tau {
+                sweep = -tau;
+            } else {
+                sweep = sweep.rem_euclid(tau);
+                if sweep > 0.0 {
+                    sweep -= tau;
+                }
+            }
+        } else if sweep >= tau {
+            sweep = tau;
+        } else {
+            sweep = sweep.rem_euclid(tau);
+            if sweep == 0.0 && (end_angle - start_angle).abs() > 0.0 {
+                sweep = tau;
+            }
+        }
+        let arc = KArc::new((x, y), (radius, radius), start_angle, sweep, 0.0);
+        let mut first = true;
+        for el in arc.path_elements(0.1) {
+            if self.current_path.elements().len() >= MAX_PATH_ELEMENTS {
+                break;
+            }
+            if first
+                && !self.current_path.elements().is_empty()
+                && let vello_cpu::kurbo::PathEl::MoveTo(pt) = el
+            {
+                self.current_path.line_to(pt);
+            } else {
+                self.current_path.push(el);
+            }
+            first = false;
+        }
+    }
+
     /// Close the current sub-path by connecting back to its starting point.
     pub fn close_path(&mut self) {
         if !self.current_path.elements().is_empty()
@@ -267,7 +339,7 @@ impl Canvas2D {
         }
         let op = DrawOp::FillPath {
             path: self.current_path.clone(),
-            color: rgba_to_alpha_color(self.fill_color),
+            color: rgba_to_alpha_color_with_alpha(self.fill_color, self.global_alpha),
         };
         self.push_draw_op(op);
     }
@@ -279,10 +351,59 @@ impl Canvas2D {
         }
         let op = DrawOp::StrokePath {
             path: self.current_path.clone(),
-            color: rgba_to_alpha_color(self.stroke_color),
+            color: rgba_to_alpha_color_with_alpha(self.stroke_color, self.global_alpha),
             line_width: self.line_width,
         };
         self.push_draw_op(op);
+    }
+
+    /// Write raw RGBA8 pixel bytes into the canvas buffer at `(dx, dy)`.
+    pub fn put_image_data(&mut self, img_w: u32, img_h: u32, data: &[u8], dx: i32, dy: i32) {
+        if img_w == 0 || img_h == 0 {
+            return;
+        }
+        let expected = (img_w as usize)
+            .checked_mul(img_h as usize)
+            .and_then(|px| px.checked_mul(4));
+        if expected.is_none_or(|n| data.len() < n) {
+            return;
+        }
+        self.flush_pending();
+        self.ensure_pixel_buffer();
+        let Some(dst) = self.pixels.as_mut() else {
+            return;
+        };
+        let cw = i64::from(self.width);
+        let ch = i64::from(self.height);
+        let dst_x0 = i64::from(dx).max(0);
+        let dst_y0 = i64::from(dy).max(0);
+        let dst_x1 = (i64::from(dx) + i64::from(img_w)).min(cw);
+        let dst_y1 = (i64::from(dy) + i64::from(img_h)).min(ch);
+        if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+            return;
+        }
+        let row_bytes = ((dst_x1 - dst_x0) as usize) * 4;
+        let src_x0 = (dst_x0 - i64::from(dx)) as usize;
+        let src_y0 = (dst_y0 - i64::from(dy)) as usize;
+        let rows = (dst_y1 - dst_y0) as usize;
+        for row in 0..rows {
+            let s_idx = ((src_y0 + row) * (img_w as usize) + src_x0) * 4;
+            let d_idx = ((dst_y0 as usize + row) * (self.width as usize) + (dst_x0 as usize)) * 4;
+            if let (Some(s_row), Some(d_row)) = (
+                data.get(s_idx..s_idx + row_bytes),
+                dst.get_mut(d_idx..d_idx + row_bytes),
+            ) {
+                d_row.copy_from_slice(s_row);
+            }
+        }
+    }
+
+    /// Flush pending draw ops and clone the allocated RGBA8 backing buffer for compositing.
+    pub fn snapshot_rgba(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        self.flush_pending();
+        self.pixels
+            .as_ref()
+            .map(|px| (self.width, self.height, px.clone()))
     }
 
     /// Read back an RGBA8 pixel rectangle, failing closed if the canvas is origin-tainted.
@@ -463,23 +584,25 @@ fn copy_region_rgba(
 ) {
     let sw = i64::from(src_w);
     let sh = i64::from(src_h);
-    for dy in 0..out_h {
-        let src_y = sy + i64::from(dy);
-        if src_y < 0 || src_y >= sh {
-            continue;
-        }
-        for dx in 0..out_w {
-            let src_x = sx + i64::from(dx);
-            if src_x < 0 || src_x >= sw {
-                continue;
-            }
-            let s_idx = ((src_y as usize) * (src_w as usize) + (src_x as usize)) * 4;
-            let d_idx = ((dy as usize) * (out_w as usize) + (dx as usize)) * 4;
-            if let (Some(s_px), Some(d_px)) =
-                (src.get(s_idx..s_idx + 4), dst.get_mut(d_idx..d_idx + 4))
-            {
-                d_px.copy_from_slice(s_px);
-            }
+    let src_x0 = sx.max(0);
+    let src_y0 = sy.max(0);
+    let src_x1 = sx.saturating_add(i64::from(out_w)).min(sw);
+    let src_y1 = sy.saturating_add(i64::from(out_h)).min(sh);
+    if src_x0 >= src_x1 || src_y0 >= src_y1 {
+        return;
+    }
+    let row_bytes = ((src_x1 - src_x0) as usize) * 4;
+    let dst_x0 = (src_x0 - sx) as usize;
+    let dst_y0 = (src_y0 - sy) as usize;
+    let rows = (src_y1 - src_y0) as usize;
+    for row in 0..rows {
+        let s_idx = ((src_y0 as usize + row) * (src_w as usize) + (src_x0 as usize)) * 4;
+        let d_idx = ((dst_y0 + row) * (out_w as usize) + dst_x0) * 4;
+        if let (Some(s_row), Some(d_row)) = (
+            src.get(s_idx..s_idx + row_bytes),
+            dst.get_mut(d_idx..d_idx + row_bytes),
+        ) {
+            d_row.copy_from_slice(s_row);
         }
     }
 }
@@ -515,8 +638,11 @@ fn composite_source_over(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-fn rgba_to_alpha_color(rgba: [u8; 4]) -> AlphaColor<Srgb> {
-    AlphaColor::<Srgb>::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3])
+fn rgba_to_alpha_color_with_alpha(rgba: [u8; 4], global_alpha: f64) -> AlphaColor<Srgb> {
+    let a = (f64::from(rgba[3]) * global_alpha.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    AlphaColor::<Srgb>::from_rgba8(rgba[0], rgba[1], rgba[2], a)
 }
 
 fn format_css_color(rgba: [u8; 4]) -> String {
