@@ -15,9 +15,9 @@ use tokio::sync::{Mutex, oneshot};
 use super::net_bridge::{
     OriginTuple, build_default_network_client, build_default_network_client_with_jar,
     build_loopback_network_client, build_loopback_network_client_with_jar,
-    build_subresource_headers, check_same_origin_post, check_subresource_ack, execute_host_post,
-    expect_navigated, fetch_document_html, fetch_page_subresources, host_error_to_wire,
-    nav_to_wire, parse_origin, require_network_client, should_fetch_url, unexpected_or_error,
+    build_subresource_headers, check_same_origin_post, check_subresource_ack, dispatch_command,
+    execute_host_post, expect_navigated, fetch_document_html, fetch_page_subresources, map_ipc,
+    parse_origin, require_network_client, should_fetch_url, unexpected_or_error,
 };
 use crate::adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
@@ -80,6 +80,7 @@ pub struct SocketPairAdapter {
     state: Arc<Mutex<AdapterState>>,
     net_client: Result<NetworkClient, String>,
     fetch_https: bool,
+    profile_id: String,
 }
 
 impl SocketPairAdapter {
@@ -115,19 +116,20 @@ impl SocketPairAdapter {
         allow_loopback: bool,
         cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
     ) -> Self {
-        if allow_loopback {
-            Self::build_with_net_client(
-                transport,
-                build_loopback_network_client_with_jar(cookie_jar),
-                false,
-            )
+        let client = if allow_loopback {
+            build_loopback_network_client_with_jar(cookie_jar)
         } else {
-            Self::build_with_net_client(
-                transport,
-                build_default_network_client_with_jar(cookie_jar),
-                true,
-            )
-        }
+            build_default_network_client_with_jar(cookie_jar)
+        };
+        Self::build_with_net_client(transport, client, !allow_loopback)
+    }
+
+    /// Set the ephemeral profile ID used for cookie partitioning when no persistent
+    /// `CookieJar` profile is attached.
+    #[must_use]
+    pub fn with_profile_id(mut self, profile_id: impl Into<String>) -> Self {
+        self.profile_id = profile_id.into();
+        self
     }
 
     fn build_with_net_client(
@@ -150,6 +152,7 @@ impl SocketPairAdapter {
             state: Arc::new(Mutex::new(AdapterState::default())),
             net_client,
             fetch_https,
+            profile_id: "default".to_owned(),
         }
     }
 
@@ -262,7 +265,7 @@ impl SocketPairAdapter {
         self.state.lock().await.validity.frame_len(frame_id)
     }
 
-    /// Return the number of subresource push attempts that failed over IPC.
+    /// Return the number of subresource fetch or IPC push attempts that failed.
     #[must_use]
     pub fn subresource_error_count(&self) -> u64 {
         self.subresource_errors.load(Ordering::Relaxed)
@@ -327,7 +330,7 @@ impl SocketPairAdapter {
             return Ok(None);
         }
         let client = require_network_client(&self.net_client)?;
-        fetch_document_html(client, url, self.fetch_https).await
+        fetch_document_html(client, url, self.fetch_https, &self.profile_id).await
     }
 
     async fn call(&self, command: HostToRenderer) -> Result<RendererToHost, HostError> {
@@ -430,8 +433,16 @@ impl SocketPairAdapter {
         }
         subresources.truncate(MAX_SUBRESOURCE_HINTS);
         if let Ok(client) = &self.net_client {
-            let fetched =
-                fetch_page_subresources(client, &nav.url, subresources, self.fetch_https).await;
+            let (fetched, fetch_failures) = fetch_page_subresources(
+                client,
+                &nav.url,
+                subresources,
+                self.fetch_https,
+                &self.profile_id,
+            )
+            .await;
+            self.subresource_errors
+                .fetch_add(fetch_failures, Ordering::Relaxed);
             for item in fetched {
                 let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
                 let headers = build_subresource_headers(&item, nav.frame_id);
@@ -571,6 +582,7 @@ impl EngineAdapter for SocketPairAdapter {
                     &payload_json,
                     mutation_seq,
                     Some(initiator_origin),
+                    &self.profile_id,
                 )
                 .await
             }
@@ -685,119 +697,16 @@ async fn run_mux_reader(mut reader: FramedReader, pending: Arc<Mutex<PendingStat
     }
 }
 
-async fn dispatch_command<A: EngineAdapter>(
-    adapter: &A,
-    command: HostToRenderer,
-) -> RendererToHost {
-    let result = match command {
-        HostToRenderer::OpenUrl { tab_id, url, .. } => {
-            adapter.open_url(tab_id, &url).await.map(nav_to_wire)
-        }
-        HostToRenderer::Navigate {
-            tab_id,
-            frame_id,
-            url,
-            ..
-        } => adapter
-            .navigate(tab_id, frame_id, &url)
-            .await
-            .map(nav_to_wire),
-        HostToRenderer::Watermark { frame_id } => {
-            adapter
-                .watermark(frame_id)
-                .await
-                .map(|wm| RendererToHost::Watermark {
-                    frame_id: wm.frame_id,
-                    document_epoch: wm.document_epoch,
-                    mutation_seq: wm.mutation_seq,
-                    cursor: wm.cursor,
-                })
-        }
-        HostToRenderer::Observe {
-            frame_id,
-            since_cursor,
-            max_nodes,
-        } => adapter
-            .observe(frame_id, since_cursor, max_nodes)
-            .await
-            .map(RendererToHost::Observation),
-        HostToRenderer::Find {
-            frame_id,
-            query,
-            limit,
-        } => adapter
-            .find(frame_id, &query, limit)
-            .await
-            .map(|matches| RendererToHost::FindResult { frame_id, matches }),
-        HostToRenderer::Act {
-            frame_id,
-            origin_id,
-            document_epoch,
-            control_generation,
-            slot_index,
-            slot_generation,
-            op,
-        } => adapter
-            .act(ActRequest {
-                frame_id,
-                origin_id,
-                document_epoch,
-                control_generation,
-                slot_index,
-                slot_generation,
-                op,
-            })
-            .await
-            .map(|outcome| RendererToHost::ActionOutcome {
-                applied: outcome.applied,
-                mutation_seq: outcome.mutation_seq,
-                detail: outcome.detail,
-            }),
-        HostToRenderer::PushControlGeneration { control_generation } => adapter
-            .push_control_generation(control_generation)
-            .await
-            .map(|cg| RendererToHost::ControlGenAck {
-                control_generation: cg,
-            }),
-        HostToRenderer::Capture {
-            frame_id,
-            max_width,
-            max_height,
-        } => adapter
-            .capture(frame_id, max_width, max_height)
-            .await
-            .map(|frame| RendererToHost::CaptureFrame {
-                width: frame.width,
-                height: frame.height,
-                rgba: frame.rgba,
-            }),
-        HostToRenderer::Close { tab_id } => adapter
-            .close(tab_id)
-            .await
-            .map(|()| RendererToHost::Closed { tab_id }),
-        HostToRenderer::SubresourceHeaders { .. } | HostToRenderer::SubresourceChunk { .. } => {
-            Err(HostError::UnexpectedReply("SubresourceStream"))
-        }
-    };
-
-    result.unwrap_or_else(host_error_to_wire)
-}
-
-fn map_ipc(err: IpcError) -> HostError {
-    match err {
-        IpcError::TransportClosed => HostError::TransportClosed,
-        other => HostError::Ipc(other.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
 
     use axp_browser_ipc::{
         FramedTransport, HostToRenderer, MAX_SUBRESOURCE_HINTS, RendererToHost, WireResponse,
         WireSubresourceHint, WireSubresourceKind,
     };
+    use axp_browser_net::CookieJar;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -915,5 +824,111 @@ mod tests {
         let pushed_streams = child_task.await.expect("child task joins");
         server.abort();
         assert_eq!(pushed_streams, 2);
+    }
+
+    #[tokio::test]
+    async fn finish_navigation_counts_http_subresource_fetch_failures() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/" | "/r0" => {
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        }
+                        "/r1" => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing"
+                        }
+                        _ => {
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom"
+                        }
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/");
+        let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::for_loopback(host_transport);
+        let child_task = tokio::spawn(run_fake_child(child_transport, url.clone(), 3, true));
+
+        let _ = adapter.open_url(1, &url).await.expect("open_url succeeds");
+        assert_eq!(adapter.subresource_error_count(), 2);
+
+        drop(adapter);
+        let pushed_streams = child_task.await.expect("child task joins");
+        server.abort();
+        assert_eq!(pushed_streams, 1);
+    }
+
+    #[tokio::test]
+    async fn with_profile_id_uses_custom_profile_in_cookie_context() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let cookie = if path == "/" {
+                        "sid=custom; Path=/"
+                    } else {
+                        "asset=yes; Path=/"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: {cookie}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let jar = Arc::new(Mutex::new(CookieJar::new()));
+        let url = format!("http://{addr}/");
+        let origin = format!("http://{addr}");
+        let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::with_cookie_jar(host_transport, true, Arc::clone(&jar))
+            .with_profile_id("tenant-alpha");
+        let child_task = tokio::spawn(run_fake_child(child_transport, url.clone(), 1, true));
+
+        let _ = adapter.open_url(1, &url).await.expect("open_url succeeds");
+        assert_eq!(adapter.subresource_error_count(), 0);
+
+        drop(adapter);
+        let pushed_streams = child_task.await.expect("child task joins");
+        server.abort();
+        assert_eq!(pushed_streams, 1);
+
+        let guard = jar.lock().expect("lock cookie jar");
+        let custom_names: Vec<&str> = guard
+            .cookies_for("tenant-alpha", &origin, &origin)
+            .into_iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert!(custom_names.contains(&"sid"));
+        assert!(custom_names.contains(&"asset"));
+        assert!(guard.cookies_for("default", &origin, &origin).is_empty());
     }
 }

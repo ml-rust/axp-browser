@@ -86,6 +86,9 @@ fn walk_cascade(
                     webkit_text_security: parent_style.webkit_text_security,
                     color: parent_style.color,
                     font_size: parent_style.font_size,
+                    font_family: parent_style.font_family.clone(),
+                    font_weight: parent_style.font_weight,
+                    font_italic: parent_style.font_italic,
                     ..ComputedStyle::default()
                 },
             );
@@ -158,7 +161,7 @@ fn resolve_element_style(
     rules: &[StyleRule],
     ancestors: &[u32],
 ) -> ComputedStyle {
-    let mut style = ua_default_style(tag, slot);
+    let mut style = ua_default_style(tag, slot, parent_style);
     let mut flags = InheritedFlags::default();
 
     let mut important_sheet: Vec<&Declaration> = Vec::new();
@@ -175,7 +178,7 @@ fn resolve_element_style(
                 if decl.important {
                     important_sheet.push(decl);
                 } else {
-                    apply_declaration(&mut style, &mut flags, &decl.property, &decl.value);
+                    apply_cascaded_declaration(&mut style, &mut flags, &decl.property, &decl.value);
                 }
             }
         }
@@ -188,16 +191,16 @@ fn resolve_element_style(
             if decl.important {
                 important_inline.push(decl);
             } else {
-                apply_declaration(&mut style, &mut flags, &decl.property, &decl.value);
+                apply_cascaded_declaration(&mut style, &mut flags, &decl.property, &decl.value);
             }
         }
     }
 
     for decl in important_sheet {
-        apply_declaration(&mut style, &mut flags, &decl.property, &decl.value);
+        apply_cascaded_declaration(&mut style, &mut flags, &decl.property, &decl.value);
     }
     for decl in important_inline {
-        apply_declaration(&mut style, &mut flags, &decl.property, &decl.value);
+        apply_cascaded_declaration(&mut style, &mut flags, &decl.property, &decl.value);
     }
 
     if !flags.visibility_set {
@@ -218,7 +221,73 @@ fn resolve_element_style(
     style
 }
 
-fn ua_default_style(tag: &str, slot: &NodeSlot) -> ComputedStyle {
+fn apply_cascaded_declaration(
+    style: &mut ComputedStyle,
+    flags: &mut InheritedFlags,
+    property: &str,
+    value: &str,
+) {
+    match property {
+        "font-family" => {
+            if let Some(family) = parse_primary_font_family(value) {
+                style.font_family = Some(family);
+            }
+        }
+        "font-weight" => {
+            if let Some(weight) = parse_font_weight(value) {
+                style.font_weight = weight;
+            }
+        }
+        "font-style" => {
+            if let Some(italic) = parse_font_style(value) {
+                style.font_italic = italic;
+            }
+        }
+        _ => apply_declaration(style, flags, property, value),
+    }
+}
+
+fn parse_primary_font_family(raw_val: &str) -> Option<String> {
+    let trimmed = raw_val.trim();
+    let unquoted = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()?.trim()
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        rest.split('\'').next()?.trim()
+    } else {
+        trimmed.split(',').next()?.trim()
+    };
+    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+}
+
+fn parse_font_weight(raw_val: &str) -> Option<u16> {
+    let value = raw_val.trim();
+    if value.eq_ignore_ascii_case("bold") || value.eq_ignore_ascii_case("bolder") {
+        return Some(700);
+    }
+    if value.eq_ignore_ascii_case("normal") {
+        return Some(400);
+    }
+    if value.eq_ignore_ascii_case("lighter") {
+        return Some(300);
+    }
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|weight| (100..=900).contains(weight))
+}
+
+fn parse_font_style(raw_val: &str) -> Option<bool> {
+    let value = raw_val.split_ascii_whitespace().next()?;
+    if value.eq_ignore_ascii_case("italic") || value.eq_ignore_ascii_case("oblique") {
+        return Some(true);
+    }
+    if value.eq_ignore_ascii_case("normal") {
+        return Some(false);
+    }
+    None
+}
+
+fn ua_default_style(tag: &str, slot: &NodeSlot, parent_style: &ComputedStyle) -> ComputedStyle {
     let display = match tag {
         "head" | "script" | "style" | "meta" | "link" | "title" | "noscript" | "template" => {
             Display::None
@@ -233,12 +302,23 @@ fn ua_default_style(tag: &str, slot: &NodeSlot) -> ComputedStyle {
         "table" => Display::Table,
         "tr" => Display::TableRow,
         "td" | "th" => Display::TableCell,
-        "span" | "a" | "em" | "strong" | "b" | "i" | "code" | "label" | "small" | "sub" | "sup"
-        | "input" | "button" | "textarea" | "select" => Display::Inline,
+        "span" | "a" | "em" | "strong" | "b" | "i" | "cite" | "var" | "code" | "label"
+        | "small" | "sub" | "sup" | "input" | "button" | "textarea" | "select" => Display::Inline,
         _ => Display::Block,
+    };
+    let font_weight = match tag {
+        "b" | "strong" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => 700,
+        _ => parent_style.font_weight,
+    };
+    let font_italic = match tag {
+        "i" | "em" | "cite" | "var" => true,
+        _ => parent_style.font_italic,
     };
     ComputedStyle {
         display,
+        font_family: parent_style.font_family.clone(),
+        font_weight,
+        font_italic,
         ..ComputedStyle::default()
     }
 }
@@ -309,4 +389,89 @@ fn compound_matches(slot: &NodeSlot, compound: &CompoundSelector) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+
+    use super::*;
+
+    fn find_slot_by_id(dom: &SlabDom, id: &str) -> u32 {
+        for idx in 0..dom.len() as u32 {
+            if let Some(slot) = dom.get(idx)
+                && slot.attr("id") == Some(id)
+            {
+                return idx;
+            }
+        }
+        panic!("missing element with id={id}");
+    }
+
+    fn first_text_child(dom: &SlabDom, parent_slot: u32) -> u32 {
+        let slot = dom.get(parent_slot).expect("parent slot");
+        for &child in &slot.children {
+            if let Some(child_slot) = dom.get(child)
+                && matches!(child_slot.kind, NodeKind::Text(_))
+            {
+                return child;
+            }
+        }
+        panic!("missing text child under slot {parent_slot}");
+    }
+
+    #[test]
+    fn stylesheet_and_inline_font_styles_cascade_and_inherit() {
+        let html = r#"<!doctype html><html><head><style>
+            .promo { font-family: 'Liberation Sans', sans-serif; font-weight: 700; font-style: italic; }
+            .plain { font-weight: normal; font-style: normal; }
+        </style></head><body>
+            <div id="default">Plain</div>
+            <div id="promo" class="promo"><span id="promo-child">Inherited</span></div>
+            <div id="parent-inline" style="font-family: DejaVu Sans, serif; font-weight: bolder;">
+                <span id="child-inline">From parent</span>
+            </div>
+            <strong id="ua-strong">Bold</strong>
+            <em id="ua-em">Italic</em>
+            <h2 id="ua-h2">Heading</h2>
+            <cite id="ua-cite">Citation</cite>
+            <strong id="override-strong" class="plain">Normal strong</strong>
+            <em id="override-em" style="font-style: normal; font-weight: 600;">Normal em</em>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+
+        let default_style = &styles[&find_slot_by_id(&dom, "default")];
+        assert_eq!(default_style.font_family, None);
+        assert_eq!(default_style.font_weight, 400);
+        assert!(!default_style.font_italic);
+
+        let promo_child = find_slot_by_id(&dom, "promo-child");
+        let promo_text = first_text_child(&dom, promo_child);
+        for slot in [find_slot_by_id(&dom, "promo"), promo_child, promo_text] {
+            let st = &styles[&slot];
+            assert_eq!(st.font_family.as_deref(), Some("Liberation Sans"));
+            assert_eq!(st.font_weight, 700);
+            assert!(st.font_italic);
+        }
+
+        let child_inline = &styles[&find_slot_by_id(&dom, "child-inline")];
+        assert_eq!(child_inline.font_family.as_deref(), Some("DejaVu Sans"));
+        assert_eq!(child_inline.font_weight, 700);
+        assert!(!child_inline.font_italic);
+
+        assert_eq!(styles[&find_slot_by_id(&dom, "ua-strong")].font_weight, 700);
+        assert!(!styles[&find_slot_by_id(&dom, "ua-strong")].font_italic);
+        assert_eq!(styles[&find_slot_by_id(&dom, "ua-h2")].font_weight, 700);
+        assert!(styles[&find_slot_by_id(&dom, "ua-em")].font_italic);
+        assert_eq!(styles[&find_slot_by_id(&dom, "ua-em")].font_weight, 400);
+        assert!(styles[&find_slot_by_id(&dom, "ua-cite")].font_italic);
+
+        let override_strong = &styles[&find_slot_by_id(&dom, "override-strong")];
+        assert_eq!(override_strong.font_weight, 400);
+
+        let override_em = &styles[&find_slot_by_id(&dom, "override-em")];
+        assert!(!override_em.font_italic);
+        assert_eq!(override_em.font_weight, 600);
+    }
 }

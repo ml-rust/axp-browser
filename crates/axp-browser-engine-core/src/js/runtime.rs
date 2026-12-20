@@ -1,18 +1,29 @@
 //! Bounded `boa_engine` script execution over [`SlabDom`].
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use boa_engine::{Context, Source};
+use boa_engine::object::ObjectInitializer;
+use boa_engine::object::builtins::JsPromise;
+use boa_engine::property::Attribute;
+use boa_engine::{
+    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
+    NativeFunction, Source, Trace, js_string,
+};
+use url::Url;
 
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
-use crate::js::dom_bridge::{DomBridgeState, install_dom_globals};
+use crate::js::dom_bridge::{
+    DomBridgeState, check_string_limit, dispatch_lifecycle_event, install_dom_globals, with_bridge,
+};
 use crate::js::observer::drain_mutation_observers;
 use crate::js::web_apis::drain_timers;
 use crate::js::web_std::{drain_animation_frames, drain_microtasks};
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
+const MAX_PENDING_FETCHES: usize = 16;
 
 /// Safety limits applied to every embedded JavaScript execution context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +82,19 @@ impl Default for JsLimits {
     }
 }
 
+/// Pre-fetched HTTP response exposed to in-page `fetch(url)` calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsFetchResponse {
+    /// HTTP status code (e.g. `200`, `404`).
+    pub status: u16,
+    /// Final resolved URL for the response.
+    pub url: String,
+    /// Response headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// UTF-8 response body text.
+    pub body: String,
+}
+
 /// Summary returned after evaluating inline document scripts or ad-hoc JavaScript.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct JsRunOutcome {
@@ -88,6 +112,8 @@ pub struct JsRunOutcome {
     pub history_entries: Vec<String>,
     /// Form ids (or `slot:<n>`) submitted via `form.submit()`.
     pub submitted_forms: Vec<String>,
+    /// URLs requested via `fetch(...)` that were not present in the prefetched response cache.
+    pub pending_fetches: Vec<String>,
 }
 
 /// Execute all inline JavaScript `<script>` elements in document order against `dom`.
@@ -116,17 +142,27 @@ pub(crate) fn execute_document_scripts_with_partial(
         return (JsRunOutcome::default(), None);
     }
     let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
-    run_scripts_with_partial(dom, &refs, base_url, limits)
+    run_scripts_with_partial(dom, &refs, base_url, limits, true, None)
 }
 
-/// Evaluate a single JavaScript snippet and return both any partial outcome and an optional error.
-pub(crate) fn eval_script_on_dom_with_partial(
+/// Evaluate a single JavaScript snippet with a pre-fetched response cache for `fetch(...)`.
+pub(crate) fn eval_script_on_dom_with_fetch(
     dom: &mut SlabDom,
     source: &str,
     base_url: Option<&str>,
     limits: JsLimits,
+    fetch_cache: &HashMap<String, JsFetchResponse>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
-    run_scripts_with_partial(dom, &[source], base_url, limits)
+    run_scripts_with_partial(dom, &[source], base_url, limits, false, Some(fetch_cache))
+}
+
+fn drain_all_microtasks(context: &mut Context) -> JsResult<()> {
+    for _ in 0..8 {
+        context.run_jobs()?;
+        drain_microtasks(context)?;
+    }
+    context.run_jobs()?;
+    Ok(())
 }
 
 fn run_scripts_with_partial(
@@ -134,12 +170,16 @@ fn run_scripts_with_partial(
     scripts: &[&str],
     base_url: Option<&str>,
     limits: JsLimits,
+    dispatch_dom_content_loaded: bool,
+    fetch_cache: Option<&HashMap<String, JsFetchResponse>>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     let owned_dom = std::mem::take(dom);
+    let owned_cache = fetch_cache.cloned().unwrap_or_default();
     let shared = Rc::new(RefCell::new(DomBridgeState::new(
         owned_dom,
         limits,
         base_url.map(str::to_owned),
+        owned_cache,
     )));
     let mut context = Context::default();
     configure_limits(&mut context, limits);
@@ -149,12 +189,20 @@ fn run_scripts_with_partial(
         for source in scripts {
             context.eval(Source::from_bytes(*source))?;
             scripts_executed = scripts_executed.saturating_add(1);
-            drain_microtasks(&mut context)?;
+            drain_all_microtasks(&mut context)?;
+        }
+        if dispatch_dom_content_loaded {
+            dispatch_lifecycle_event(&mut context, "DOMContentLoaded")?;
+            drain_all_microtasks(&mut context)?;
         }
         drain_mutation_observers(&mut context)?;
+        drain_all_microtasks(&mut context)?;
         drain_animation_frames(&mut context)?;
+        drain_all_microtasks(&mut context)?;
         drain_timers(&mut context)?;
-        drain_microtasks(&mut context)?;
+        drain_all_microtasks(&mut context)?;
+        drain_mutation_observers(&mut context)?;
+        drain_all_microtasks(&mut context)?;
         Ok(())
     });
 
@@ -172,6 +220,7 @@ fn run_scripts_with_partial(
                 last_url: guard.last_url.take(),
                 history_entries: std::mem::take(&mut guard.history_entries),
                 submitted_forms: std::mem::take(&mut guard.submitted_forms),
+                pending_fetches: std::mem::take(&mut guard.pending_fetches),
             }
         }
         Err(_) => {
@@ -240,4 +289,405 @@ fn is_js_script_type(raw_type: Option<&str>) -> bool {
         || script_type.eq_ignore_ascii_case("text/ecmascript")
         || script_type.eq_ignore_ascii_case("application/ecmascript")
         || script_type.eq_ignore_ascii_case("module")
+}
+
+#[derive(Clone, Trace, Finalize, JsData)]
+struct FetchHeadersData {
+    #[unsafe_ignore_trace]
+    headers: Vec<(String, String)>,
+}
+
+#[derive(Clone, Trace, Finalize, JsData)]
+struct FetchResponseData {
+    #[unsafe_ignore_trace]
+    body: String,
+}
+
+/// Host-brokered `fetch(input, init?)` returning a settled `Promise<Response>`.
+pub(crate) fn global_fetch(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let raw_url = extract_fetch_url(args.get_or_undefined(0), context)?;
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&raw_url, max_bytes, "fetch URL")?;
+
+    if raw_url
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        return match decode_data_url(&raw_url, max_bytes) {
+            Some(resp) => {
+                let obj = build_fetch_response_object(resp, context);
+                Ok(JsPromise::resolve(obj, context).into())
+            }
+            None => Ok(JsPromise::reject(
+                JsNativeError::typ().with_message("invalid data URL in fetch"),
+                context,
+            )
+            .into()),
+        };
+    }
+
+    let cached = with_bridge(context, |state| lookup_or_record_fetch(state, &raw_url))?;
+    match cached {
+        Some(resp) => {
+            let obj = build_fetch_response_object(resp, context);
+            Ok(JsPromise::resolve(obj, context).into())
+        }
+        None => Ok(JsPromise::reject(
+            JsNativeError::typ().with_message("fetch target not prefetched"),
+            context,
+        )
+        .into()),
+    }
+}
+
+fn extract_fetch_url(input: &JsValue, context: &mut Context) -> JsResult<String> {
+    if let Some(obj) = input.as_object() {
+        let url_prop = obj.get(js_string!("url"), context)?;
+        if !url_prop.is_undefined() && !url_prop.is_null() {
+            return Ok(url_prop.to_string(context)?.to_std_string_escaped());
+        }
+    }
+    Ok(input.to_string(context)?.to_std_string_escaped())
+}
+
+fn lookup_or_record_fetch(state: &mut DomBridgeState, raw_url: &str) -> Option<JsFetchResponse> {
+    if let Some(resp) = state.fetch_cache.get(raw_url) {
+        return Some(resp.clone());
+    }
+    let resolved = state
+        .base_url
+        .as_deref()
+        .and_then(|base| Url::parse(base).ok())
+        .and_then(|base| base.join(raw_url).ok())
+        .map(|u| u.to_string());
+    if let Some(ref full_url) = resolved
+        && let Some(resp) = state.fetch_cache.get(full_url.as_str())
+    {
+        return Some(resp.clone());
+    }
+    let recorded = resolved.unwrap_or_else(|| raw_url.to_owned());
+    if state.pending_fetches.len() < MAX_PENDING_FETCHES
+        && !state.pending_fetches.iter().any(|u| u == &recorded)
+    {
+        state.pending_fetches.push(recorded);
+    }
+    None
+}
+
+fn build_fetch_response_object(resp: JsFetchResponse, context: &mut Context) -> JsObject {
+    let headers_obj = ObjectInitializer::with_native_data(
+        FetchHeadersData {
+            headers: resp.headers,
+        },
+        context,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(fetch_headers_get),
+        js_string!("get"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(fetch_headers_has),
+        js_string!("has"),
+        1,
+    )
+    .build();
+    let ok = (200..300).contains(&resp.status);
+    let attrs = Attribute::READONLY | Attribute::ENUMERABLE;
+    ObjectInitializer::with_native_data(FetchResponseData { body: resp.body }, context)
+        .property(js_string!("ok"), JsValue::from(ok), attrs)
+        .property(
+            js_string!("status"),
+            JsValue::from(i32::from(resp.status)),
+            attrs,
+        )
+        .property(js_string!("url"), JsString::from(resp.url), attrs)
+        .property(js_string!("headers"), headers_obj, attrs)
+        .function(
+            NativeFunction::from_fn_ptr(fetch_response_text),
+            js_string!("text"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(fetch_response_json),
+            js_string!("json"),
+            0,
+        )
+        .build()
+}
+
+fn fetch_headers_get(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid Response.headers receiver"))?;
+    let data = obj
+        .downcast_ref::<FetchHeadersData>()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid Response.headers receiver"))?;
+    let name = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    let vals: Vec<&str> = data
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(&name))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if vals.is_empty() {
+        Ok(JsValue::null())
+    } else {
+        Ok(JsString::from(vals.join(", ")).into())
+    }
+}
+
+fn fetch_headers_has(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid Response.headers receiver"))?;
+    let data = obj
+        .downcast_ref::<FetchHeadersData>()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid Response.headers receiver"))?;
+    let name = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    let found = data
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(&name));
+    Ok(JsValue::from(found))
+}
+
+fn read_response_body(this: &JsValue) -> JsResult<String> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid Response receiver"))?;
+    let data = obj
+        .downcast_ref::<FetchResponseData>()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid Response receiver"))?;
+    Ok(data.body.clone())
+}
+
+fn fetch_response_text(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let body = read_response_body(this)?;
+    Ok(JsPromise::resolve(JsString::from(body), context).into())
+}
+
+fn fetch_response_json(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let body = read_response_body(this)?;
+    match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(parsed) => {
+            let js_val = JsValue::from_json(&parsed, context)?;
+            Ok(JsPromise::resolve(js_val, context).into())
+        }
+        Err(err) => Ok(JsPromise::reject(
+            JsNativeError::syntax().with_message(format!("Invalid JSON in fetch response: {err}")),
+            context,
+        )
+        .into()),
+    }
+}
+
+fn decode_data_url(raw_url: &str, max_bytes: usize) -> Option<JsFetchResponse> {
+    let rest = raw_url.get(5..)?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mut is_base64 = false;
+    let mut mime_parts = Vec::new();
+    for part in meta.split(';') {
+        let trimmed = part.trim();
+        if trimmed.eq_ignore_ascii_case("base64") {
+            is_base64 = true;
+        } else if !trimmed.is_empty() {
+            mime_parts.push(trimmed);
+        }
+    }
+    let content_type = if mime_parts.is_empty() {
+        "text/plain;charset=US-ASCII".to_owned()
+    } else {
+        mime_parts.join(";")
+    };
+    let bytes = if is_base64 {
+        decode_base64(payload)?
+    } else {
+        percent_decode(payload)
+    };
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    Some(JsFetchResponse {
+        status: 200,
+        url: raw_url.to_owned(),
+        headers: vec![("content-type".to_owned(), content_type)],
+        body,
+    })
+}
+
+fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
+        {
+            out.push((hi << 4) | lo);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let a = base64_val(chunk[0])?;
+        let b = base64_val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = base64_val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = base64_val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn base64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::parse_html_chunked;
+
+    fn text_by_id(dom: &SlabDom, id: &str) -> String {
+        let slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some(id))
+            .expect("element with id");
+        dom.text_content(slot.slot_index)
+    }
+
+    #[test]
+    fn dom_content_loaded_dispatches_to_document_and_window_listeners() {
+        let html = r#"<!doctype html><html><body>
+            <div id="log">init</div>
+            <script>
+                document.addEventListener("DOMContentLoaded", function(e) {
+                    var el = document.getElementById("log");
+                    el.textContent = e.type + ":doc";
+                });
+                window.addEventListener("DOMContentLoaded", function(e) {
+                    var el = document.getElementById("log");
+                    el.textContent = el.textContent + "+" + e.type + ":win";
+                });
+            </script>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let outcome = execute_document_scripts(&mut dom, JsLimits::default())
+            .expect("execute document scripts");
+        assert!(outcome.dom_mutated);
+        assert_eq!(
+            text_by_id(&dom, "log"),
+            "DOMContentLoaded:doc+DOMContentLoaded:win"
+        );
+    }
+
+    #[test]
+    fn fetch_data_url_json_and_base64_resolve_and_mutate_dom() {
+        let html = r#"<!doctype html><html><body>
+            <div id="json-out">pending</div>
+            <div id="b64-out">pending</div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let script = r#"
+            fetch('data:application/json,{"greeting":"hello"}')
+                .then(function(r) { return r.json(); })
+                .then(function(d) {
+                    document.getElementById("json-out").textContent = d.greeting;
+                });
+            fetch('data:text/plain;base64,V29ybGQ=')
+                .then(function(r) { return r.text(); })
+                .then(function(t) {
+                    document.getElementById("b64-out").textContent = t;
+                });
+        "#;
+        let (outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &HashMap::new(),
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert!(outcome.dom_mutated);
+        assert!(outcome.pending_fetches.is_empty());
+        assert_eq!(text_by_id(&dom, "json-out"), "hello");
+        assert_eq!(text_by_id(&dom, "b64-out"), "World");
+    }
+
+    #[test]
+    fn fetch_uncached_url_records_pending_fetch_and_rejects() {
+        let html = r#"<!doctype html><html><body><div id="err">none</div></body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let script = r#"
+            fetch('/api/missing').catch(function(e) {
+                document.getElementById("err").textContent = e.message;
+            });
+        "#;
+        let (outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/page"),
+            JsLimits::default(),
+            &HashMap::new(),
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(
+            outcome.pending_fetches,
+            vec!["https://example.test/api/missing".to_owned()]
+        );
+        assert_eq!(text_by_id(&dom, "err"), "fetch target not prefetched");
+    }
 }

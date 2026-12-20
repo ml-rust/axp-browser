@@ -9,7 +9,7 @@ use vello_cpu::{
 };
 
 use crate::css::{Color, StyleMap};
-use crate::dom::{NO_NODE, NodeKind, SlabDom};
+use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::images::{DecodedImage, DecodedImageCache};
 use crate::layout::{LayoutBox, LayoutTree, Viewport};
@@ -58,7 +58,7 @@ pub struct RasterFrame {
 pub fn render_rgba_with_font_resolver<'f, F>(
     dom: &SlabDom,
     layout: &LayoutTree,
-    _styles: &StyleMap,
+    styles: &StyleMap,
     paint_ctx: &PaintContext<'_>,
     resolve_font: F,
     max_width: u32,
@@ -74,6 +74,7 @@ where
     };
     let resources = SceneResources {
         dom: Some(dom),
+        styles: Some(styles),
         font: font.as_ref(),
         resolve_font: Some(&resolve_font),
         images: paint_ctx.images,
@@ -127,6 +128,7 @@ pub(crate) fn render_boxes_rgba(
     }
     let empty = SceneResources {
         dom: None,
+        styles: None,
         font: None,
         resolve_font: None,
         images: None,
@@ -141,6 +143,7 @@ type FontResolver<'a, 'f> = &'a dyn Fn(Option<&str>, u16, bool) -> Option<&'f [u
 
 struct SceneResources<'a, 'b, 'f> {
     dom: Option<&'a SlabDom>,
+    styles: Option<&'a StyleMap>,
     font: Option<&'a FontRef<'b>>,
     resolve_font: Option<FontResolver<'a, 'f>>,
     images: Option<&'a DecodedImageCache>,
@@ -287,7 +290,8 @@ fn paint_single_box(
         && let NodeKind::Text(ref text) = slot.kind
         && !text.trim().is_empty()
     {
-        if let Some(ref elem_font) = resolve_element_font(dom, b.slot_index, resources.resolve_font)
+        if let Some(ref elem_font) =
+            resolve_element_font(b.slot_index, resources.styles, resources.resolve_font)
         {
             paint_text_with_font(ctx, elem_font, text, b, rect, scale_min);
         } else if let Some(default_font) = resources.font {
@@ -325,150 +329,19 @@ fn paint_text_with_font(
     }
 }
 
-#[derive(Default)]
-struct InlineFontStyle<'a> {
-    family: Option<&'a str>,
-    weight: Option<u16>,
-    italic: Option<bool>,
-}
-
-impl InlineFontStyle<'_> {
-    fn has_any(&self) -> bool {
-        self.family.is_some() || self.weight.is_some() || self.italic.is_some()
-    }
-}
-
 fn resolve_element_font<'f>(
-    dom: &SlabDom,
     slot_index: u32,
+    styles: Option<&StyleMap>,
     resolve_font: Option<FontResolver<'_, 'f>>,
 ) -> Option<FontRef<'f>> {
     let resolver = resolve_font?;
-    let style = element_inline_font_style(dom, slot_index);
-    if !style.has_any() {
-        return None;
-    }
-    let weight = style.weight.unwrap_or(400);
-    let italic = style.italic.unwrap_or(false);
-    let bytes = resolver(style.family, weight, italic)?;
+    let style = styles?.get(&slot_index)?;
+    let bytes = resolver(
+        style.font_family.as_deref(),
+        style.font_weight,
+        style.font_italic,
+    )?;
     FontRef::new(bytes).ok()
-}
-
-fn element_inline_font_style(dom: &SlabDom, slot_index: u32) -> InlineFontStyle<'_> {
-    let mut out = InlineFontStyle::default();
-    let mut cur = slot_index;
-    for _ in 0..64 {
-        if cur == NO_NODE {
-            break;
-        }
-        let Some(slot) = dom.get(cur) else {
-            break;
-        };
-        if slot
-            .tag()
-            .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("html"))
-        {
-            break;
-        }
-        if let Some(style_attr) = slot.attr("style") {
-            let parsed = parse_inline_font_decls(style_attr);
-            if out.family.is_none() {
-                out.family = parsed.family;
-            }
-            if out.weight.is_none() {
-                out.weight = parsed.weight;
-            }
-            if out.italic.is_none() {
-                out.italic = parsed.italic;
-            }
-            if out.family.is_some() && out.weight.is_some() && out.italic.is_some() {
-                break;
-            }
-        }
-        cur = slot.parent;
-    }
-    out
-}
-
-fn parse_inline_font_decls(decls: &str) -> InlineFontStyle<'_> {
-    let mut out = InlineFontStyle::default();
-    for decl in decls.split(';') {
-        let Some((prop, raw_val)) = decl.split_once(':') else {
-            continue;
-        };
-        let prop = prop.trim();
-        if prop.eq_ignore_ascii_case("font-family") {
-            if let Some(family) = parse_primary_font_family(raw_val) {
-                out.family = Some(family);
-            }
-        } else if prop.eq_ignore_ascii_case("font-weight") {
-            if let Some(weight) = parse_font_weight(raw_val) {
-                out.weight = Some(weight);
-            }
-        } else if prop.eq_ignore_ascii_case("font-style")
-            && let Some(italic) = parse_font_style(raw_val)
-        {
-            out.italic = Some(italic);
-        }
-    }
-    out
-}
-
-fn parse_primary_font_family(raw_val: &str) -> Option<&str> {
-    let without_important = strip_css_important(raw_val.trim());
-    let first = without_important.split(',').next()?.trim();
-    let unquoted = first
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| first.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(first)
-        .trim();
-    (!unquoted.is_empty()).then_some(unquoted)
-}
-
-fn parse_font_weight(raw_val: &str) -> Option<u16> {
-    let value = strip_css_important(raw_val.trim()).trim();
-    if value.eq_ignore_ascii_case("bold") || value.eq_ignore_ascii_case("bolder") {
-        return Some(700);
-    }
-    if value.eq_ignore_ascii_case("normal") {
-        return Some(400);
-    }
-    if value.eq_ignore_ascii_case("lighter") {
-        return Some(300);
-    }
-    value
-        .parse::<u16>()
-        .ok()
-        .filter(|weight| (100..=900).contains(weight))
-}
-
-fn parse_font_style(raw_val: &str) -> Option<bool> {
-    let value = strip_css_important(raw_val.trim())
-        .split_ascii_whitespace()
-        .next()?;
-    if value.eq_ignore_ascii_case("italic") || value.eq_ignore_ascii_case("oblique") {
-        return Some(true);
-    }
-    if value.eq_ignore_ascii_case("normal") {
-        return Some(false);
-    }
-    None
-}
-
-fn strip_css_important(value: &str) -> &str {
-    let trimmed = value.trim_end();
-    if let Some(idx) = trimmed.len().checked_sub(9)
-        && trimmed
-            .get(idx..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case("important"))
-        && let Some(before) = trimmed
-            .get(..idx)
-            .and_then(|head| head.trim_end().strip_suffix('!'))
-    {
-        return before.trim_end();
-    }
-    trimmed
 }
 
 fn fill_rect_or_rounded(ctx: &mut RenderContext, rect: KRect, radius: f64) {
@@ -606,8 +479,58 @@ mod tests {
         assert_eq!(
             recorded,
             vec![
-                (None, 700, false),
+                (Some("DejaVu Sans".to_owned()), 400, false),
+                (Some("DejaVu Sans".to_owned()), 700, false),
                 (Some("Liberation Sans".to_owned()), 600, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn render_rgba_with_font_resolver_uses_computed_stylesheet_ua_and_inherited_fonts() {
+        let html = r#"<!doctype html><html><head><style>
+            div { position: absolute; left: 10px; width: 160px; height: 24px; font-size: 16px; }
+            .promo { font-weight: 700; font-style: italic; }
+            #p1 { top: 10px; }
+            #p2 { top: 40px; }
+            #p3 { top: 70px; }
+            #p4 { top: 100px; }
+        </style></head><body>
+            <div id="p1" class="promo"><span>Promo</span></div>
+            <div id="p2"><strong>Strong</strong></div>
+            <div id="p3"><em>Emphasis</em></div>
+            <div id="p4" style="font-family: 'DejaVu Sans'; font-weight: 700;"><span>Inherited</span></div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let layout = compute_layout(&dom, &styles, Viewport::default());
+        let calls: RefCell<Vec<(Option<String>, u16, bool)>> = RefCell::new(Vec::new());
+
+        let frame = render_rgba_with_font_resolver(
+            &dom,
+            &layout,
+            &styles,
+            &PaintContext::default(),
+            |family, weight, italic| {
+                calls
+                    .borrow_mut()
+                    .push((family.map(ToOwned::to_owned), weight, italic));
+                None
+            },
+            320,
+            240,
+        )
+        .expect("render with computed styles");
+
+        assert_eq!((frame.width, frame.height), (320, 240));
+        let recorded = calls.into_inner();
+        assert_eq!(
+            recorded,
+            vec![
+                (None, 700, true),
+                (None, 700, false),
+                (None, 400, true),
+                (Some("DejaVu Sans".to_owned()), 700, false),
             ]
         );
     }

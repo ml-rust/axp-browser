@@ -11,9 +11,7 @@ use crate::adapter::{
 };
 use crate::error::HostError;
 use crate::socket_adapter::SocketPairAdapter;
-use crate::spawn::{
-    ChildRendererConfig, ChildRendererHandle, spawn_renderer_child_with_cookie_jar,
-};
+use crate::spawn::{ChildRendererConfig, ChildRendererHandle, spawn_renderer_child_with_profile};
 
 struct ActiveRenderer {
     adapter: Arc<SocketPairAdapter>,
@@ -34,6 +32,7 @@ struct SupervisedState {
 pub struct SupervisedRenderer {
     config: ChildRendererConfig,
     cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
+    profile_id: String,
     restart_lock: Mutex<()>,
     state: Mutex<SupervisedState>,
 }
@@ -49,8 +48,20 @@ impl SupervisedRenderer {
         config: ChildRendererConfig,
         cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
     ) -> Result<Self, HostError> {
+        Self::start_with_profile(config, cookie_jar, "default").await
+    }
+
+    /// Spawn an initial renderer child process using `config`, sharing `cookie_jar`,
+    /// and tagging ephemeral cookie contexts with `profile_id`.
+    pub async fn start_with_profile(
+        config: ChildRendererConfig,
+        cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
+        profile_id: impl Into<String>,
+    ) -> Result<Self, HostError> {
+        let profile_id = profile_id.into();
         let (adapter, child) =
-            spawn_renderer_child_with_cookie_jar(&config, Arc::clone(&cookie_jar)).await?;
+            spawn_renderer_child_with_profile(&config, Arc::clone(&cookie_jar), &profile_id)
+                .await?;
         let state = SupervisedState {
             active: Some(ActiveRenderer {
                 adapter: Arc::new(adapter),
@@ -63,6 +74,7 @@ impl SupervisedRenderer {
         Ok(Self {
             config,
             cookie_jar,
+            profile_id,
             restart_lock: Mutex::new(()),
             state: Mutex::new(state),
         })
@@ -115,9 +127,12 @@ impl SupervisedRenderer {
             let _ = reap_child(child).await;
         }
 
-        let (adapter, child) =
-            spawn_renderer_child_with_cookie_jar(&self.config, Arc::clone(&self.cookie_jar))
-                .await?;
+        let (adapter, child) = spawn_renderer_child_with_profile(
+            &self.config,
+            Arc::clone(&self.cookie_jar),
+            &self.profile_id,
+        )
+        .await?;
         let new_pid = child.pid();
         let mut state = self.state.lock().await;
         state.crashed_this_gen = false;

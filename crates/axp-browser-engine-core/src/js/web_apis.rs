@@ -15,6 +15,7 @@ use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::observer::{drain_mutation_observers, record_attribute_mutation};
+use crate::js::runtime::global_fetch;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
@@ -90,6 +91,12 @@ pub(crate) fn install_window_web_apis(
     .length(1)
     .constructor(false)
     .build();
+    let fetch_fn =
+        FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(global_fetch))
+            .name(js_string!("fetch"))
+            .length(2)
+            .constructor(false)
+            .build();
 
     window_obj.set(js_string!("history"), history_obj.clone(), false, context)?;
     window_obj.set(js_string!("location"), location_obj.clone(), false, context)?;
@@ -105,6 +112,7 @@ pub(crate) fn install_window_web_apis(
         false,
         context,
     )?;
+    window_obj.set(js_string!("fetch"), fetch_fn.clone(), false, context)?;
 
     context.register_global_property(js_string!("history"), history_obj, Attribute::all())?;
     context.register_global_property(js_string!("location"), location_obj, Attribute::all())?;
@@ -114,6 +122,7 @@ pub(crate) fn install_window_web_apis(
         clear_timeout_fn,
         Attribute::all(),
     )?;
+    context.register_global_property(js_string!("fetch"), fetch_fn, Attribute::all())?;
     Ok(())
 }
 

@@ -204,6 +204,12 @@ pub struct ComputedStyle {
     pub border_radius: f32,
     /// Inherited font size in CSS pixels (default `16.0`).
     pub font_size: f32,
+    /// Inherited primary font family name, or `None` for the default face.
+    pub font_family: Option<String>,
+    /// Inherited CSS font weight (`100..=900`, default `400`).
+    pub font_weight: u16,
+    /// Inherited italic/oblique font style flag (default `false`).
+    pub font_italic: bool,
     /// Inherited `-webkit-text-security` flag marking masked sensitive input text.
     pub webkit_text_security: bool,
     /// Whether `isolation: isolate` creates a stacking context.
@@ -278,6 +284,9 @@ impl Default for ComputedStyle {
             border_width: 0.0,
             border_radius: 0.0,
             font_size: 16.0,
+            font_family: None,
+            font_weight: 400,
+            font_italic: false,
             webkit_text_security: false,
             isolation_isolate: false,
             has_transform: false,

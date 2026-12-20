@@ -99,6 +99,19 @@ pub async fn spawn_renderer_child_with_cookie_jar(
     config: &ChildRendererConfig,
     cookie_jar: Arc<Mutex<CookieJar>>,
 ) -> Result<(SocketPairAdapter, ChildRendererHandle), HostError> {
+    spawn_renderer_child_with_profile(config, cookie_jar, "default").await
+}
+
+/// Spawn a renderer child process sharing `cookie_jar` and tagging ephemeral
+/// cookie contexts with `profile_id` when no persistent profile is attached.
+///
+/// Must be called inside a Tokio runtime context so the adopted IPC stream can be
+/// registered with the async reactor and response multiplexer.
+pub async fn spawn_renderer_child_with_profile(
+    config: &ChildRendererConfig,
+    cookie_jar: Arc<Mutex<CookieJar>>,
+    profile_id: &str,
+) -> Result<(SocketPairAdapter, ChildRendererHandle), HostError> {
     let (parent_stream, child_fd) = axp_browser_ipc::inheritable_socketpair()
         .map_err(|err| HostError::Ipc(format!("failed to create inheritable socketpair: {err}")))?;
 
@@ -145,6 +158,7 @@ pub async fn spawn_renderer_child_with_cookie_jar(
     })?
     .map_err(|err| HostError::Ipc(err.to_string()))?;
 
-    let adapter = SocketPairAdapter::with_cookie_jar(transport, config.allow_loopback, cookie_jar);
+    let adapter = SocketPairAdapter::with_cookie_jar(transport, config.allow_loopback, cookie_jar)
+        .with_profile_id(profile_id);
     Ok((adapter, handle))
 }

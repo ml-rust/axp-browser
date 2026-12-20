@@ -1,6 +1,7 @@
 //! Bounded global DOM bridge (`console`, `document`, `window`) for `boa_engine`.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
@@ -14,7 +15,7 @@ use boa_gc::GcRefCell;
 use crate::dom::{NodeKind, SlabDom};
 use crate::js::element::{ElementHandle, make_element_object, set_text_content};
 use crate::js::observer::install_mutation_observer;
-use crate::js::runtime::JsLimits;
+use crate::js::runtime::{JsFetchResponse, JsLimits};
 use crate::js::web_apis::{
     document_query_selector_all, find_first_matching, install_window_web_apis, matches_selector,
 };
@@ -38,10 +39,17 @@ pub(crate) struct DomBridgeState {
     pub(crate) created_elements: usize,
     pub(crate) event_dispatch_depth: usize,
     pub(crate) submitted_forms: Vec<String>,
+    pub(crate) fetch_cache: HashMap<String, JsFetchResponse>,
+    pub(crate) pending_fetches: Vec<String>,
 }
 
 impl DomBridgeState {
-    pub(crate) fn new(dom: SlabDom, limits: JsLimits, base_url: Option<String>) -> Self {
+    pub(crate) fn new(
+        dom: SlabDom,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: HashMap<String, JsFetchResponse>,
+    ) -> Self {
         Self {
             dom,
             limits,
@@ -56,6 +64,8 @@ impl DomBridgeState {
             created_elements: 0,
             event_dispatch_depth: 0,
             submitted_forms: Vec::new(),
+            fetch_cache,
+            pending_fetches: Vec::new(),
         }
     }
 }
@@ -87,6 +97,25 @@ pub(crate) struct ListenerStore {
     pub(crate) entries: GcRefCell<Vec<ListenerEntry>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LifecycleTarget {
+    Document,
+    Window,
+}
+
+#[derive(Clone, Trace, Finalize)]
+struct LifecycleListenerEntry {
+    #[unsafe_ignore_trace]
+    target: LifecycleTarget,
+    event_type: String,
+    callback: JsObject,
+}
+
+#[derive(Default, Trace, Finalize, JsData)]
+struct LifecycleListenerStore {
+    entries: GcRefCell<Vec<LifecycleListenerEntry>>,
+}
+
 /// Register `console`, `document`, and `window` globals on `context`.
 pub(crate) fn install_dom_globals(
     context: &mut Context,
@@ -94,6 +123,7 @@ pub(crate) fn install_dom_globals(
 ) -> JsResult<()> {
     context.insert_data(BridgeData::new(state));
     context.insert_data(ListenerStore::default());
+    context.insert_data(LifecycleListenerStore::default());
 
     let console_obj = ObjectInitializer::new(context)
         .function(
@@ -104,6 +134,34 @@ pub(crate) fn install_dom_globals(
         .build();
     context.register_global_property(js_string!("console"), console_obj, Attribute::all())?;
 
+    let document_obj = build_document_object(context);
+    let window_obj = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(window_scroll_to),
+            js_string!("scrollTo"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(window_add_event_listener),
+            js_string!("addEventListener"),
+            2,
+        )
+        .property(
+            js_string!("document"),
+            document_obj.clone(),
+            Attribute::all(),
+        )
+        .build();
+
+    install_window_web_apis(context, &window_obj)?;
+    install_web_std_apis(context, &window_obj)?;
+    install_mutation_observer(context, &window_obj)?;
+    context.register_global_property(js_string!("document"), document_obj, Attribute::all())?;
+    context.register_global_property(js_string!("window"), window_obj, Attribute::all())?;
+    Ok(())
+}
+
+fn build_document_object(context: &mut Context) -> JsObject {
     let body_getter = FunctionObjectBuilder::new(
         context.realm(),
         NativeFunction::from_fn_ptr(document_get_body),
@@ -130,7 +188,7 @@ pub(crate) fn install_dom_globals(
     .build();
 
     let accessor_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let document_obj = ObjectInitializer::new(context)
+    ObjectInitializer::new(context)
         .function(
             NativeFunction::from_fn_ptr(document_get_element_by_id),
             js_string!("getElementById"),
@@ -156,6 +214,11 @@ pub(crate) fn install_dom_globals(
             js_string!("createTextNode"),
             1,
         )
+        .function(
+            NativeFunction::from_fn_ptr(document_add_event_listener),
+            js_string!("addEventListener"),
+            2,
+        )
         .accessor(js_string!("body"), Some(body_getter), None, accessor_attrs)
         .accessor(
             js_string!("title"),
@@ -163,27 +226,7 @@ pub(crate) fn install_dom_globals(
             Some(title_setter),
             accessor_attrs,
         )
-        .build();
-
-    let window_obj = ObjectInitializer::new(context)
-        .function(
-            NativeFunction::from_fn_ptr(window_scroll_to),
-            js_string!("scrollTo"),
-            2,
-        )
-        .property(
-            js_string!("document"),
-            document_obj.clone(),
-            Attribute::all(),
-        )
-        .build();
-
-    install_window_web_apis(context, &window_obj)?;
-    install_web_std_apis(context, &window_obj)?;
-    install_mutation_observer(context, &window_obj)?;
-    context.register_global_property(js_string!("document"), document_obj, Attribute::all())?;
-    context.register_global_property(js_string!("window"), window_obj, Attribute::all())?;
-    Ok(())
+        .build()
 }
 
 /// Borrow [`DomBridgeState`] mutably for a short synchronous operation.
@@ -393,4 +436,140 @@ fn document_set_title(
         }
     })?;
     Ok(JsValue::undefined())
+}
+
+fn document_add_event_listener(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    add_lifecycle_listener(LifecycleTarget::Document, args, context)
+}
+
+fn window_add_event_listener(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    add_lifecycle_listener(LifecycleTarget::Window, args, context)
+}
+
+fn add_lifecycle_listener(
+    target: LifecycleTarget,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let event_type = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped()
+        .to_ascii_lowercase();
+    let (max_string, max_total) = with_bridge(context, |state| {
+        (
+            state.limits.max_string_bytes,
+            state.limits.max_event_listeners,
+        )
+    })?;
+    check_string_limit(&event_type, max_string, "event type")?;
+    let callback = args
+        .get_or_undefined(1)
+        .as_object()
+        .filter(|obj| obj.is_callable())
+        .ok_or_else(|| {
+            JsNativeError::typ().with_message("addEventListener requires a callable listener")
+        })?;
+    let store = context
+        .get_data::<LifecycleListenerStore>()
+        .ok_or_else(|| {
+            JsNativeError::error().with_message("lifecycle listener store not initialized")
+        })?;
+    let mut entries = store.entries.try_borrow_mut().map_err(|_| {
+        JsNativeError::error().with_message("lifecycle listener store re-entrancy error")
+    })?;
+    if entries.len() >= max_total {
+        return Err(JsNativeError::range()
+            .with_message("maximum total event listeners exceeded")
+            .into());
+    }
+    entries.push(LifecycleListenerEntry {
+        target,
+        event_type,
+        callback,
+    });
+    Ok(JsValue::undefined())
+}
+
+/// Dispatch a lifecycle event (such as `DOMContentLoaded`) to `document` then `window` listeners.
+pub(crate) fn dispatch_lifecycle_event(context: &mut Context, event_name: &str) -> JsResult<()> {
+    dispatch_lifecycle_target(context, LifecycleTarget::Document, event_name)?;
+    dispatch_lifecycle_target(context, LifecycleTarget::Window, event_name)
+}
+
+fn dispatch_lifecycle_target(
+    context: &mut Context,
+    target: LifecycleTarget,
+    event_name: &str,
+) -> JsResult<()> {
+    let normalized = event_name.to_ascii_lowercase();
+    let listeners: Vec<JsObject> = {
+        let Some(store) = context.get_data::<LifecycleListenerStore>() else {
+            return Ok(());
+        };
+        let entries = store.entries.try_borrow().map_err(|_| {
+            JsNativeError::error().with_message("lifecycle listener store re-entrancy error")
+        })?;
+        entries
+            .iter()
+            .filter(|entry| entry.target == target && entry.event_type == normalized)
+            .map(|entry| entry.callback.clone())
+            .collect()
+    };
+    if listeners.is_empty() {
+        return Ok(());
+    }
+
+    let entered = with_bridge(context, |state| {
+        if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
+            return false;
+        }
+        state.event_dispatch_depth = state.event_dispatch_depth.saturating_add(1);
+        true
+    })?;
+    if !entered {
+        return Err(JsNativeError::range()
+            .with_message("event dispatch re-entrancy depth exceeded")
+            .into());
+    }
+
+    let global = context.global_object();
+    let prop_name = match target {
+        LifecycleTarget::Document => js_string!("document"),
+        LifecycleTarget::Window => js_string!("window"),
+    };
+    let target_obj = global.get(prop_name, context)?;
+    let event_obj: JsValue = ObjectInitializer::new(context)
+        .property(
+            js_string!("type"),
+            JsString::from(event_name),
+            Attribute::READONLY | Attribute::ENUMERABLE,
+        )
+        .property(
+            js_string!("target"),
+            target_obj.clone(),
+            Attribute::READONLY | Attribute::ENUMERABLE,
+        )
+        .build()
+        .into();
+
+    let mut call_result = Ok(());
+    for listener in listeners {
+        if let Err(err) = listener.call(&target_obj, std::slice::from_ref(&event_obj), context) {
+            call_result = Err(err);
+            break;
+        }
+    }
+    let _ = with_bridge(context, |state| {
+        state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
+    });
+    call_result
 }

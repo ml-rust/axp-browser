@@ -1792,13 +1792,20 @@ async fn verify_stale_rejection_and_human_edit(
 
 #[cfg(unix)]
 async fn spawn_cookie_echo_server() -> TestResult<(String, oneshot::Sender<()>, JoinHandle<()>)> {
+    spawn_cookie_echo_server_with("session=axp-w8-persist; Path=/; Max-Age=3600").await
+}
+
+#[cfg(unix)]
+async fn spawn_cookie_echo_server_with(
+    set_cookie_header: &'static str,
+) -> TestResult<(String, oneshot::Sender<()>, JoinHandle<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         let set_body = "<!doctype html><html><body><p>cookie-set</p></body></html>";
         let set_resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: session=axp-w8-persist; Path=/; Max-Age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{set_body}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: {set_cookie_header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{set_body}",
             set_body.len()
         );
         loop {
@@ -1904,6 +1911,413 @@ async fn multiprocess_cookie_persists_across_engine_restart_e2e() -> TestResult 
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+struct TempDirGuard(PathBuf);
+
+#[cfg(unix)]
+impl TempDirGuard {
+    fn create(prefix: &str) -> TestResult<Self> {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+struct CliDaemonChild {
+    child: std::process::Child,
+    socket_path: PathBuf,
+}
+
+#[cfg(unix)]
+impl CliDaemonChild {
+    fn stop(self) {
+        drop(self);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CliDaemonChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(unix)]
+async fn spawn_cli_serve_daemon(
+    socket_path: &Path,
+    data_dir: &Path,
+    profile: &str,
+    sandbox: bool,
+) -> TestResult<CliDaemonChild> {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_axp-browser"));
+    cmd.arg("serve")
+        .arg("--socket")
+        .arg(socket_path)
+        .arg("--multiprocess");
+    if sandbox {
+        cmd.arg("--sandbox");
+    }
+    cmd.arg("--allow-loopback")
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--profile")
+        .arg(profile)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    let child = cmd.spawn()?;
+    let mut guard = CliDaemonChild {
+        child,
+        socket_path: socket_path.to_path_buf(),
+    };
+
+    for _ in 0..200 {
+        if let Some(status) = guard.child.try_wait()? {
+            return Err(format!("serve daemon exited early with status {status}").into());
+        }
+        if UnixStream::connect(socket_path).await.is_ok() {
+            return Ok(guard);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Err("cli serve socket never became ready".into())
+}
+
+#[cfg(unix)]
+async fn start_cli_daemon_and_set_cookie(
+    socket_path: &Path,
+    data_dir: &Path,
+    set_url: &str,
+) -> TestResult<(CliDaemonChild, bool)> {
+    #[cfg(target_os = "linux")]
+    {
+        let daemon = spawn_cli_serve_daemon(socket_path, data_dir, "cli-persist", true).await?;
+        let (sid, token) = open_v1_session(socket_path).await?;
+        let opened = run_cap_job(
+            socket_path,
+            &sid,
+            &token,
+            "browser.open",
+            json!({ "url": set_url }),
+        )
+        .await?;
+        if opened["status"] == "exited" {
+            if let Some(tab_id) = opened["result"]["tab_id"].as_u64() {
+                let _ = run_cap_job(
+                    socket_path,
+                    &sid,
+                    &token,
+                    "browser.close",
+                    json!({ "tab_id": tab_id }),
+                )
+                .await;
+            }
+            return Ok((daemon, true));
+        }
+        if !kernel_blocks_unprivileged_userns() {
+            daemon.stop();
+            return Err(format!(
+                "sandboxed CLI serve browser.open failed without userns EPERM: {opened}"
+            )
+            .into());
+        }
+        eprintln!(
+            "falling back to unsandboxed CLI serve in serve_cli_data_dir_and_profile_persists_cookies_e2e: \
+             kernel blocks unprivileged user namespaces (EPERM)"
+        );
+        daemon.stop();
+    }
+
+    let daemon = spawn_cli_serve_daemon(socket_path, data_dir, "cli-persist", false).await?;
+    let (sid, token) = open_v1_session(socket_path).await?;
+    let opened = run_cap_job(
+        socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": set_url }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited", "browser.open failed: {opened}");
+    if let Some(tab_id) = opened["result"]["tab_id"].as_u64() {
+        let _ = run_cap_job(
+            socket_path,
+            &sid,
+            &token,
+            "browser.close",
+            json!({ "tab_id": tab_id }),
+        )
+        .await;
+    }
+    Ok((daemon, false))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_sandboxed_cookie_persists_across_restart_e2e() -> TestResult {
+    use axp_browser_host::{ChildRendererConfig, EngineAdapter, MultiProcessEngine};
+    use axp_browser_ipc::WireObservation;
+
+    let (base_url, shutdown_tx, server_task) = spawn_cookie_echo_server().await?;
+    let dir_guard = TempDirGuard::create("axp-mp-sandbox-cookie-persist")?;
+    let storage_path = dir_guard.0.join("storage.redb");
+
+    let config = ChildRendererConfig {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: true,
+        open_timeout: Duration::from_secs(10),
+        allow_loopback: true,
+    };
+
+    {
+        let engine = MultiProcessEngine::open_persistent(
+            config.clone(),
+            "sandbox-persist-profile",
+            &storage_path,
+        )?;
+        match engine.open_url(1, &format!("{base_url}/set")).await {
+            Ok(_nav) => {}
+            Err(err) if is_explicit_userns_eperm(&err) => {
+                eprintln!(
+                    "skipping multiprocess_sandboxed_cookie_persists_across_restart_e2e: \
+                     kernel blocks unprivileged user namespaces (EPERM): {err}"
+                );
+                drop(engine);
+                let _ = shutdown_tx.send(());
+                let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+                return Ok(());
+            }
+            Err(err) => {
+                drop(engine);
+                let _ = shutdown_tx.send(());
+                let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+                return Err(err.into());
+            }
+        }
+        engine.close(1).await?;
+        drop(engine);
+    }
+
+    let engine =
+        MultiProcessEngine::open_persistent(config, "sandbox-persist-profile", &storage_path)?;
+    let nav = engine.open_url(1, &format!("{base_url}/echo")).await?;
+    let WireObservation::Patch(patch) = engine.observe(nav.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation from /echo".into());
+    };
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("session=axp-w8-persist")),
+        "expected persisted cookie in sandboxed /echo observation: {:?}",
+        patch.nodes
+    );
+
+    let _ = engine.close(1).await;
+    drop(engine);
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_cli_data_dir_and_profile_persists_cookies_e2e() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let (base_url, shutdown_tx, server_task) =
+        spawn_cookie_echo_server_with("cli_sess=w9-ok; Path=/; Max-Age=3600").await?;
+    let dir_guard = TempDirGuard::create("axp-cli-cookie-persist")?;
+    let data_dir = dir_guard.0.join("data");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&data_dir)?;
+    let socket_path = dir_guard.0.join("axp.sock");
+
+    let set_url = format!("{base_url}/set");
+    let (daemon1, use_sandbox) =
+        start_cli_daemon_and_set_cookie(&socket_path, &data_dir, &set_url).await?;
+    daemon1.stop();
+
+    let daemon2 =
+        spawn_cli_serve_daemon(&socket_path, &data_dir, "cli-persist", use_sandbox).await?;
+    let (sid, token) = open_v1_session(&socket_path).await?;
+    let opened = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": format!("{base_url}/echo") }),
+    )
+    .await?;
+    assert_eq!(
+        opened["status"], "exited",
+        "browser.open /echo failed: {opened}"
+    );
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id from /echo browser.open")?;
+
+    let observed = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "max_nodes": 64 }),
+    )
+    .await?;
+    assert_eq!(
+        observed["status"], "exited",
+        "browser.observe /echo failed: {observed}"
+    );
+    let nodes = observed["result"]["nodes"]
+        .as_array()
+        .ok_or("missing nodes array in /echo observation")?;
+    assert!(
+        nodes.iter().any(|node| {
+            node["label"]
+                .as_str()
+                .is_some_and(|label| label.contains("cli_sess=w9-ok"))
+        }),
+        "expected persisted cookie cli_sess=w9-ok in observed DOM: {nodes:?}"
+    );
+
+    let _ = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.close",
+        json!({ "tab_id": tab_id }),
+    )
+    .await;
+    daemon2.stop();
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn load_regular_and_bold_system_ttf() -> Option<(Vec<u8>, Vec<u8>)> {
+    let regular_candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    ];
+    let bold_candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    ];
+    let regular = regular_candidates
+        .iter()
+        .find_map(|path| std::fs::read(path).ok().filter(|b| !b.is_empty()))?;
+    let bold = bold_candidates
+        .iter()
+        .find_map(|path| std::fs::read(path).ok().filter(|b| !b.is_empty()))?;
+    Some((regular, bold))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
+    use axp_browser_ipc::{HostToRenderer, RendererToHost, SharedFontSlab, SharedFontSlabBuilder};
+
+    let Some((regular_ttf, bold_ttf)) = load_regular_and_bold_system_ttf() else {
+        eprintln!(
+            "skipping computed_stylesheet_and_ua_fonts_render_e2e: \
+             regular/bold system TrueType fonts not installed"
+        );
+        return Ok(());
+    };
+
+    let mut builder = SharedFontSlabBuilder::new();
+    builder.add_font("DejaVu Sans", 400, false, &regular_ttf)?;
+    builder.add_font("DejaVu Sans", 700, false, &bold_ttf)?;
+    let fd = builder.seal_to_memfd()?;
+    let slab = SharedFontSlab::from_fd(fd)?;
+
+    let mut renderer = CoreRenderer::new();
+    renderer.set_font_slab(slab);
+
+    let html = "<!doctype html><html><head><style>.bold-cls { font-weight: 700; }</style></head><body><div class=\"bold-cls\">Hi</div><strong>Yo</strong></body></html>";
+    assert!(!html.contains("style="));
+
+    let RendererToHost::Navigated { frame_id, .. } =
+        renderer.handle_command_sync(HostToRenderer::OpenUrl {
+            tab_id: 1,
+            url: "https://example.test/computed-fonts".to_owned(),
+            html: Some(html.to_owned()),
+        })
+    else {
+        return Err("expected Navigated reply from CoreRenderer".into());
+    };
+
+    let dom = renderer.dom(frame_id).ok_or("missing SlabDom for frame")?;
+    let styles = renderer
+        .styles(frame_id)
+        .ok_or("missing computed StyleMap for frame")?;
+    let mut bold_div_weight = None;
+    let mut strong_weight = None;
+    for (&slot_idx, style) in styles {
+        if let Some(node) = dom.get(slot_idx) {
+            if node.tag() == Some("div") && node.attr("class") == Some("bold-cls") {
+                bold_div_weight = Some(style.font_weight);
+            } else if node.tag() == Some("strong") {
+                strong_weight = Some(style.font_weight);
+            }
+        }
+    }
+    assert_eq!(
+        bold_div_weight,
+        Some(700),
+        "expected .bold-cls font-weight 700 in computed StyleMap"
+    );
+    assert_eq!(
+        strong_weight,
+        Some(700),
+        "expected <strong> UA font-weight 700 in computed StyleMap"
+    );
+
+    let RendererToHost::CaptureFrame {
+        width,
+        height,
+        rgba,
+    } = renderer.handle_command_sync(HostToRenderer::Capture {
+        frame_id,
+        max_width: 240,
+        max_height: 120,
+    })
+    else {
+        return Err("expected CaptureFrame reply from CoreRenderer".into());
+    };
+    assert_eq!(width, 240);
+    assert_eq!(height, 120);
+    assert_eq!(rgba.len(), 240 * 120 * 4);
+    assert!(
+        has_non_white_pixels(&rgba),
+        "expected non-white rasterized glyph pixels from computed StyleMap and SharedFontSlab"
+    );
     Ok(())
 }
 

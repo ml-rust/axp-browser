@@ -8,7 +8,7 @@ use crate::css::{StyleMap, compute_styles};
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
 use crate::images::DecodedImageCache;
-use crate::js::{JsLimits, JsRunOutcome, eval_script_on_dom_with_partial};
+use crate::js::{JsFetchResponse, JsLimits, JsRunOutcome, eval_script_on_dom_with_fetch};
 use crate::layout::{LayoutTree, compute_layout};
 use crate::project::{find_wire_refs_with_layout, project_snapshot_with_layout};
 use crate::raster::{PaintContext, render_rgba_with_font_resolver};
@@ -31,6 +31,7 @@ pub struct CoreRenderer {
     #[cfg(target_os = "linux")]
     font_slab: Option<axp_browser_ipc::SharedFontSlab>,
     pub(super) image_cache: DecodedImageCache,
+    fetch_cache: HashMap<String, JsFetchResponse>,
 }
 
 impl Default for CoreRenderer {
@@ -54,7 +55,28 @@ impl CoreRenderer {
             #[cfg(target_os = "linux")]
             font_slab: None,
             image_cache: DecodedImageCache::default(),
+            fetch_cache: HashMap::new(),
         }
+    }
+
+    /// Register a pre-fetched HTTP response for in-page `fetch(url)` calls.
+    pub fn register_fetch_response(
+        &mut self,
+        url: impl Into<String>,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: impl Into<String>,
+    ) {
+        let url = url.into();
+        self.fetch_cache.insert(
+            url.clone(),
+            JsFetchResponse {
+                status,
+                url,
+                headers,
+                body: body.into(),
+            },
+        );
     }
 
     /// Attach raw TrueType/OpenType font bytes used by software rasterization during capture.
@@ -180,7 +202,7 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        apply_script_to_frame(frame, source)
+        apply_script_to_frame(frame, source, &self.fetch_cache)
     }
 
     pub(super) fn open_url(
@@ -195,6 +217,7 @@ impl CoreRenderer {
         })?;
         self.subresources.clear();
         self.image_cache.evict_all();
+        self.fetch_cache.clear();
         let (dom, viewport, styles, layout, last_script_error) = build_document_state(url, html);
         let subresources = discover_subresource_hints(&dom);
         self.next_frame_id = self.next_frame_id.saturating_add(1);
@@ -246,6 +269,7 @@ impl CoreRenderer {
         })?;
         self.subresources.clear();
         self.image_cache.evict_all();
+        self.fetch_cache.clear();
         let (dom, viewport, styles, layout, last_script_error) = build_document_state(url, html);
         let subresources = discover_subresource_hints(&dom);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
@@ -397,15 +421,34 @@ impl CoreRenderer {
     }
 
     fn ingest_completed_subresource(&mut self, completed: CompletedSubresource) {
+        let kind = classify_subresource(&completed.headers);
+        if matches!(kind, Some(SubresourceKind::Fetch)) {
+            self.ingest_fetch_subresource(&completed);
+            return;
+        }
         if !(200..300).contains(&completed.status) {
             return;
         }
-        match classify_subresource(&completed.headers) {
+        match kind {
             Some(SubresourceKind::Image) => self.ingest_image_subresource(&completed),
             Some(SubresourceKind::Stylesheet) => self.ingest_stylesheet_subresource(&completed),
             Some(SubresourceKind::Script) => self.ingest_script_subresource(&completed),
-            None => {}
+            Some(SubresourceKind::Fetch) | None => {}
         }
+    }
+
+    fn ingest_fetch_subresource(&mut self, completed: &CompletedSubresource) {
+        let Some(url) = completed.headers.iter().find_map(|(name, value)| {
+            let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
+                || name.eq_ignore_ascii_case("content-location")
+                || name.eq_ignore_ascii_case("location");
+            let trimmed = value.trim();
+            (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
+        }) else {
+            return;
+        };
+        let body = String::from_utf8_lossy(&completed.body).into_owned();
+        self.register_fetch_response(url, completed.status, completed.headers.clone(), body);
     }
 
     fn ingest_image_subresource(&mut self, completed: &CompletedSubresource) {
@@ -456,7 +499,7 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return;
         };
-        let _ = apply_script_to_frame(frame, source);
+        let _ = apply_script_to_frame(frame, source, &self.fetch_cache);
     }
 }
 
@@ -465,6 +508,7 @@ enum SubresourceKind {
     Image,
     Stylesheet,
     Script,
+    Fetch,
 }
 
 fn classify_subresource(headers: &[(String, String)]) -> Option<SubresourceKind> {
@@ -481,6 +525,9 @@ fn classify_subresource(headers: &[(String, String)]) -> Option<SubresourceKind>
         }
         if kind.eq_ignore_ascii_case("script") {
             return Some(SubresourceKind::Script);
+        }
+        if kind.eq_ignore_ascii_case("fetch") {
+            return Some(SubresourceKind::Fetch);
         }
     }
     for (name, value) in headers {
@@ -520,12 +567,14 @@ fn target_frame_id(headers: &[(String, String)], fallback: Option<u64>) -> Optio
 fn apply_script_to_frame(
     frame: &mut FrameState,
     source: &str,
+    fetch_cache: &HashMap<String, JsFetchResponse>,
 ) -> Result<JsRunOutcome, CoreEngineError> {
-    let (outcome, err) = eval_script_on_dom_with_partial(
+    let (outcome, err) = eval_script_on_dom_with_fetch(
         &mut frame.dom,
         source,
         Some(frame.url.as_str()),
         JsLimits::default(),
+        fetch_cache,
     );
     if let Some((x, y)) = outcome.scroll_to {
         frame.viewport.scroll_x = x.max(0.0);
@@ -1171,5 +1220,143 @@ mod tests {
                 "expected distinct glyph coverage from regular vs bold font slots"
             );
         }
+    }
+
+    #[test]
+    fn eval_script_fetch_resolves_registered_response_and_data_url() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body><div id="out">init</div></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/app", Some(html))
+            .expect("open doc")
+        else {
+            panic!("expected Navigated");
+        };
+
+        renderer.register_fetch_response(
+            "https://example.test/api/item",
+            200,
+            vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            r#"{"name":"Widget"}"#,
+        );
+
+        let outcome = renderer
+            .eval_script(
+                frame_id,
+                r#"
+                fetch('/api/item')
+                    .then(function(r) {
+                        if (!r.ok || r.status !== 200 || r.headers.get('content-type') !== 'application/json') {
+                            throw new Error('unexpected response metadata');
+                        }
+                        return r.json();
+                    })
+                    .then(function(d) {
+                        document.getElementById('out').textContent = d.name;
+                    });
+                "#,
+            )
+            .expect("eval fetch registered");
+        assert!(outcome.dom_mutated);
+        assert!(outcome.pending_fetches.is_empty());
+
+        let out_slot = renderer
+            .dom(frame_id)
+            .expect("dom")
+            .iter_slots()
+            .find(|slot| slot.attr("id") == Some("out"))
+            .expect("out slot")
+            .slot_index;
+        assert_eq!(
+            renderer.dom(frame_id).expect("dom").text_content(out_slot),
+            "Widget"
+        );
+
+        let data_outcome = renderer
+            .eval_script(
+                frame_id,
+                r#"
+                fetch('data:application/json,{"name":"Inline"}')
+                    .then(function(r) { return r.json(); })
+                    .then(function(d) {
+                        document.getElementById('out').textContent = d.name;
+                    });
+                "#,
+            )
+            .expect("eval fetch data url");
+        assert!(data_outcome.dom_mutated);
+        assert_eq!(
+            renderer.dom(frame_id).expect("dom").text_content(out_slot),
+            "Inline"
+        );
+    }
+
+    #[test]
+    fn ingest_fetch_subresource_and_navigate_clears_fetch_cache() {
+        use axp_browser_ipc::HostToRenderer;
+
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body><div id="out">init</div></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/app", Some(html))
+            .expect("open doc")
+        else {
+            panic!("expected Navigated");
+        };
+        let out_slot = renderer
+            .dom(frame_id)
+            .expect("dom")
+            .iter_slots()
+            .find(|slot| slot.attr("id") == Some("out"))
+            .expect("out slot")
+            .slot_index;
+
+        let sub_body = br#"{"name":"FromSubresource"}"#.to_vec();
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
+            stream_id: 21,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/api/sub".to_owned(),
+                ),
+                ("content-type".to_owned(), "application/json".to_owned()),
+            ],
+            total_len: Some(sub_body.len() as u64),
+        });
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
+            stream_id: 21,
+            seq: 0,
+            bytes: sub_body,
+            eof: true,
+        });
+        let _ = renderer
+            .eval_script(
+                frame_id,
+                r#"
+                fetch('/api/sub')
+                    .then(function(r) { return r.json(); })
+                    .then(function(d) {
+                        document.getElementById('out').textContent = d.name;
+                    });
+                "#,
+            )
+            .expect("eval fetch subresource");
+        assert_eq!(
+            renderer.dom(frame_id).expect("dom").text_content(out_slot),
+            "FromSubresource"
+        );
+
+        let _ = renderer
+            .navigate(1, frame_id, "https://example.test/next", Some(html))
+            .expect("navigate clears fetch cache");
+        let after_nav = renderer
+            .eval_script(frame_id, r#"fetch('/api/sub').catch(function() {});"#)
+            .expect("eval after navigate");
+        assert_eq!(
+            after_nav.pending_fetches,
+            vec!["https://example.test/api/sub".to_owned()]
+        );
     }
 }

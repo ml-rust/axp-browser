@@ -157,9 +157,10 @@ impl MultiProcessEngine {
         };
 
         let spawned = Arc::new(
-            SupervisedRenderer::start_with_cookie_jar(
+            SupervisedRenderer::start_with_profile(
                 self.config.clone(),
                 Arc::clone(&self.cookie_jar),
+                self.profile_id.as_str(),
             )
             .await?,
         );
@@ -498,7 +499,12 @@ fn rewrite_observation_frame_id(
 
 #[cfg(test)]
 mod tests {
-    use super::{origin_from_url, site_key_for_url};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use crate::spawn::ChildRendererConfig;
+
+    use super::{MultiProcessEngine, origin_from_url, site_key_for_url};
 
     #[test]
     fn origin_from_url_normalizes_case_default_ports_and_ipv6() {
@@ -548,5 +554,20 @@ mod tests {
             .expect("valid profile and origin");
         assert_eq!(key.profile_id, "work");
         assert_eq!(key.site_origin, "http://example.com");
+    }
+
+    #[test]
+    fn multi_process_engine_preserves_ephemeral_profile_id() {
+        let cfg = ChildRendererConfig {
+            binary: PathBuf::from("/nonexistent/axp-browser"),
+            sandbox: false,
+            open_timeout: Duration::from_secs(1),
+            allow_loopback: true,
+        };
+        let default_engine = MultiProcessEngine::new(cfg.clone());
+        assert_eq!(default_engine.profile_id, "default");
+
+        let custom_engine = MultiProcessEngine::with_profile_id(cfg, "ephemeral-work");
+        assert_eq!(custom_engine.profile_id, "ephemeral-work");
     }
 }

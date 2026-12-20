@@ -2,13 +2,16 @@
 
 use std::sync::{Arc, Mutex};
 
-use axp_browser_ipc::{MAX_FRAME_BYTES, RendererToHost, WireSubresourceHint, WireSubresourceKind};
+use axp_browser_ipc::{
+    HostToRenderer, IpcError, MAX_FRAME_BYTES, RendererToHost, WireSubresourceHint,
+    WireSubresourceKind,
+};
 use axp_browser_net::{
     CookieJar, IpFilterPolicy, NetworkClient, NetworkClientConfig, NetworkRequest, SingleFlightKey,
 };
 use http::Method;
 
-use crate::adapter::{ActionResult, NavigatedState};
+use crate::adapter::{ActRequest, ActionResult, EngineAdapter, NavigatedState};
 use crate::error::HostError;
 
 pub(crate) const MAX_IPC_HTML_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
@@ -87,20 +90,21 @@ pub(crate) async fn fetch_document_html(
     client: &NetworkClient,
     url: &str,
     fetch_https: bool,
+    profile_id: &str,
 ) -> Result<Option<String>, HostError> {
     if !should_fetch_url(url, fetch_https) {
         return Ok(None);
     }
     let mut request = NetworkRequest::get(url);
     request.max_body_bytes = Some(MAX_IPC_HTML_BYTES);
-    let profile_id = client
+    let active_profile = client
         .attached_cookie_profile()
-        .unwrap_or_else(|| "default".to_owned());
+        .unwrap_or_else(|| profile_id.to_owned());
     let origin_str = parse_origin(url)
         .as_ref()
         .map_or_else(|| "default".to_owned(), format_origin);
-    request.cookie_context = Some((profile_id.clone(), origin_str.clone()));
-    let key = SingleFlightKey::new(profile_id, origin_str, url);
+    request.cookie_context = Some((active_profile.clone(), origin_str.clone()));
+    let key = SingleFlightKey::new(active_profile, origin_str, url);
     let resp =
         client
             .send_deduped_get(key, request)
@@ -130,6 +134,7 @@ pub(crate) async fn execute_host_post(
     payload_json: &str,
     mutation_seq: u64,
     initiator_origin: Option<String>,
+    profile_id: &str,
 ) -> Result<ActionResult, HostError> {
     let payload: serde_json::Value =
         serde_json::from_str(payload_json).map_err(|err| HostError::RendererError {
@@ -140,9 +145,9 @@ pub(crate) async fn execute_host_post(
         code: 4,
         message: format!("failed to serialize JSON payload: {err}"),
     })?;
-    let profile_id = client
+    let active_profile = client
         .attached_cookie_profile()
-        .unwrap_or_else(|| "default".to_owned());
+        .unwrap_or_else(|| profile_id.to_owned());
     let origin_str = initiator_origin
         .clone()
         .or_else(|| parse_origin(url).as_ref().map(format_origin))
@@ -153,7 +158,7 @@ pub(crate) async fn execute_host_post(
         headers: vec![("content-type".to_owned(), "application/json".to_owned())],
         body: Some(body),
         max_body_bytes: Some(MAX_POST_RESPONSE_BYTES),
-        cookie_context: Some((profile_id, origin_str)),
+        cookie_context: Some((active_profile, origin_str)),
         cors_request_origin: initiator_origin,
     };
     let resp = client
@@ -256,17 +261,15 @@ async fn fetch_single_subresource(
     client: NetworkClient,
     hint: WireSubresourceHint,
     resolved: String,
+    active_profile: String,
     cookie_origin: String,
     page_origin: Option<String>,
 ) -> Option<FetchedSubresource> {
-    let profile_id = client
-        .attached_cookie_profile()
-        .unwrap_or_else(|| "default".to_owned());
     let mut request = NetworkRequest::get(&resolved);
     request.max_body_bytes = Some(MAX_SUBRESOURCE_BYTES);
-    request.cookie_context = Some((profile_id.clone(), cookie_origin.clone()));
+    request.cookie_context = Some((active_profile.clone(), cookie_origin.clone()));
     request.cors_request_origin = page_origin;
-    let key = SingleFlightKey::new(profile_id, cookie_origin, &resolved);
+    let key = SingleFlightKey::new(active_profile, cookie_origin, &resolved);
     let resp = client.send_deduped_get(key, request).await.ok()?;
     if !(200..300).contains(&resp.status) {
         return None;
@@ -285,18 +288,24 @@ pub(crate) async fn fetch_page_subresources(
     base_url: &str,
     hints: Vec<WireSubresourceHint>,
     fetch_https: bool,
-) -> Vec<FetchedSubresource> {
+    profile_id: &str,
+) -> (Vec<FetchedSubresource>, u64) {
     if hints.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
+    let active_profile = client
+        .attached_cookie_profile()
+        .unwrap_or_else(|| profile_id.to_owned());
     let page_origin = parse_origin(base_url).as_ref().map(format_origin);
     let cookie_origin = page_origin.clone().unwrap_or_else(|| "default".to_owned());
     let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBRESOURCES));
     let mut join_set = tokio::task::JoinSet::new();
     let total = hints.len();
+    let mut failures = 0u64;
 
     for (idx, hint) in hints.into_iter().enumerate() {
         let Some(resolved) = resolve_subresource_url(base_url, &hint.raw_url) else {
+            failures = failures.saturating_add(1);
             continue;
         };
         if !should_fetch_url(&resolved, fetch_https) {
@@ -304,6 +313,7 @@ pub(crate) async fn fetch_page_subresources(
         }
         let permit_sem = Arc::clone(&semaphore);
         let client_clone = client.clone();
+        let active_profile_clone = active_profile.clone();
         let cookie_origin_clone = cookie_origin.clone();
         let page_origin_clone = page_origin.clone();
         join_set.spawn(async move {
@@ -314,6 +324,7 @@ pub(crate) async fn fetch_page_subresources(
                 client_clone,
                 hint,
                 resolved,
+                active_profile_clone,
                 cookie_origin_clone,
                 page_origin_clone,
             )
@@ -324,13 +335,18 @@ pub(crate) async fn fetch_page_subresources(
 
     let mut ordered: Vec<Option<FetchedSubresource>> = (0..total).map(|_| None).collect();
     while let Some(joined) = join_set.join_next().await {
-        if let Ok((idx, Some(item))) = joined
-            && let Some(slot) = ordered.get_mut(idx)
-        {
-            *slot = Some(item);
+        match joined {
+            Ok((idx, Some(item))) => {
+                if let Some(slot) = ordered.get_mut(idx) {
+                    *slot = Some(item);
+                }
+            }
+            Ok((_, None)) | Err(_) => {
+                failures = failures.saturating_add(1);
+            }
         }
     }
-    ordered.into_iter().flatten().collect()
+    (ordered.into_iter().flatten().collect(), failures)
 }
 
 pub(crate) fn build_subresource_headers(
@@ -518,18 +534,125 @@ pub(crate) fn check_subresource_ack(
     }
 }
 
+pub(crate) async fn dispatch_command<A: EngineAdapter>(
+    adapter: &A,
+    command: HostToRenderer,
+) -> RendererToHost {
+    let result = match command {
+        HostToRenderer::OpenUrl { tab_id, url, .. } => {
+            adapter.open_url(tab_id, &url).await.map(nav_to_wire)
+        }
+        HostToRenderer::Navigate {
+            tab_id,
+            frame_id,
+            url,
+            ..
+        } => adapter
+            .navigate(tab_id, frame_id, &url)
+            .await
+            .map(nav_to_wire),
+        HostToRenderer::Watermark { frame_id } => {
+            adapter
+                .watermark(frame_id)
+                .await
+                .map(|wm| RendererToHost::Watermark {
+                    frame_id: wm.frame_id,
+                    document_epoch: wm.document_epoch,
+                    mutation_seq: wm.mutation_seq,
+                    cursor: wm.cursor,
+                })
+        }
+        HostToRenderer::Observe {
+            frame_id,
+            since_cursor,
+            max_nodes,
+        } => adapter
+            .observe(frame_id, since_cursor, max_nodes)
+            .await
+            .map(RendererToHost::Observation),
+        HostToRenderer::Find {
+            frame_id,
+            query,
+            limit,
+        } => adapter
+            .find(frame_id, &query, limit)
+            .await
+            .map(|matches| RendererToHost::FindResult { frame_id, matches }),
+        HostToRenderer::Act {
+            frame_id,
+            origin_id,
+            document_epoch,
+            control_generation,
+            slot_index,
+            slot_generation,
+            op,
+        } => adapter
+            .act(ActRequest {
+                frame_id,
+                origin_id,
+                document_epoch,
+                control_generation,
+                slot_index,
+                slot_generation,
+                op,
+            })
+            .await
+            .map(|outcome| RendererToHost::ActionOutcome {
+                applied: outcome.applied,
+                mutation_seq: outcome.mutation_seq,
+                detail: outcome.detail,
+            }),
+        HostToRenderer::PushControlGeneration { control_generation } => adapter
+            .push_control_generation(control_generation)
+            .await
+            .map(|cg| RendererToHost::ControlGenAck {
+                control_generation: cg,
+            }),
+        HostToRenderer::Capture {
+            frame_id,
+            max_width,
+            max_height,
+        } => adapter
+            .capture(frame_id, max_width, max_height)
+            .await
+            .map(|frame| RendererToHost::CaptureFrame {
+                width: frame.width,
+                height: frame.height,
+                rgba: frame.rgba,
+            }),
+        HostToRenderer::Close { tab_id } => adapter
+            .close(tab_id)
+            .await
+            .map(|()| RendererToHost::Closed { tab_id }),
+        HostToRenderer::SubresourceHeaders { .. } | HostToRenderer::SubresourceChunk { .. } => {
+            Err(HostError::UnexpectedReply("SubresourceStream"))
+        }
+    };
+
+    result.unwrap_or_else(host_error_to_wire)
+}
+
+pub(crate) fn map_ipc(err: IpcError) -> HostError {
+    match err {
+        IpcError::TransportClosed => HostError::TransportClosed,
+        other => HostError::Ipc(other.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+    use axp_browser_net::CookieJar;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::{
-        OriginTuple, build_loopback_network_client, fetch_page_subresources, parse_origin,
+        OriginTuple, build_loopback_network_client, build_loopback_network_client_with_jar,
+        execute_host_post, fetch_document_html, fetch_page_subresources, parse_origin,
         resolve_subresource_url,
     };
 
@@ -664,9 +787,11 @@ mod tests {
             })
             .collect();
 
-        let fetched = fetch_page_subresources(&client, &base_url, hints, false).await;
+        let (fetched, failures) =
+            fetch_page_subresources(&client, &base_url, hints, false, "default").await;
         server.abort();
 
+        assert_eq!(failures, 0);
         assert_eq!(fetched.len(), 6);
         for (i, item) in fetched.iter().enumerate() {
             assert_eq!(item.raw_url, format!("/s{i}"));
@@ -678,5 +803,146 @@ mod tests {
             peak <= 4,
             "expected concurrency cap of 4, observed peak={peak}"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_counts_non_2xx_and_unresolvable_failures() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/ok" => {
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        }
+                        "/missing" => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing"
+                        }
+                        _ => {
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom"
+                        }
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let base_url = format!("http://{addr}/index.html");
+        let hints = vec![
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Stylesheet,
+                raw_url: "/ok".to_owned(),
+            },
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Image,
+                raw_url: "/missing".to_owned(),
+            },
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Script,
+                raw_url: "/boom".to_owned(),
+            },
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Image,
+                raw_url: "data:image/png;base64,AA".to_owned(),
+            },
+        ];
+
+        let (fetched, failures) =
+            fetch_page_subresources(&client, &base_url, hints, false, "default").await;
+        server.abort();
+
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].raw_url, "/ok");
+        assert_eq!(failures, 3);
+    }
+
+    #[tokio::test]
+    async fn net_bridge_uses_ephemeral_profile_id_in_cookie_context() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let cookie = match path {
+                        "/page" => "doc=1; Path=/",
+                        "/asset.css" => "sub=2; Path=/",
+                        _ => "post=3; Path=/",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: {cookie}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let jar = Arc::new(Mutex::new(CookieJar::new()));
+        let client =
+            build_loopback_network_client_with_jar(Arc::clone(&jar)).expect("loopback client");
+        let origin = format!("http://{addr}");
+        let page_url = format!("{origin}/page");
+        let post_url = format!("{origin}/submit");
+
+        let html = fetch_document_html(&client, &page_url, false, "ephemeral-prof")
+            .await
+            .expect("fetch document");
+        assert_eq!(html.as_deref(), Some("ok"));
+
+        let hints = vec![WireSubresourceHint {
+            kind: WireSubresourceKind::Stylesheet,
+            raw_url: "/asset.css".to_owned(),
+        }];
+        let (fetched, failures) =
+            fetch_page_subresources(&client, &page_url, hints, false, "ephemeral-prof").await;
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(failures, 0);
+
+        let action = execute_host_post(
+            &client,
+            &post_url,
+            r#"{"ok":true}"#,
+            1,
+            Some(origin.clone()),
+            "ephemeral-prof",
+        )
+        .await
+        .expect("execute post");
+        assert!(action.applied);
+        server.abort();
+
+        let guard = jar.lock().expect("lock cookie jar");
+        let custom_names: Vec<&str> = guard
+            .cookies_for("ephemeral-prof", &origin, &origin)
+            .into_iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert!(custom_names.contains(&"doc"));
+        assert!(custom_names.contains(&"sub"));
+        assert!(custom_names.contains(&"post"));
+        assert!(guard.cookies_for("default", &origin, &origin).is_empty());
     }
 }
