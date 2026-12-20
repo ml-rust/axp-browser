@@ -1,15 +1,23 @@
 //! Pure-Rust cross-OS browser chrome layout and hit-testing.
 
 use crate::model::{PaneRect, ShellState, SidebarMode, TabItem};
+use crate::tokens::{
+    MAX_VISIBLE_PROFILE_ROWS, SIDEBAR_COMPACT_WIDTH, SIDEBAR_EXPANDED_WIDTH, TAB_STRIP_HEIGHT,
+    TOOLBAR_HEIGHT,
+};
 
 const ACCENT_RAIL_W: u32 = 4;
-const SIDEBAR_EXPANDED_W: u32 = 220;
-const SIDEBAR_COMPACT_W: u32 = 56;
-const TOP_TAB_STRIP_H: u32 = 36;
-const OMNIBOX_BAR_H: u32 = 40;
 const TAKEOVER_BANNER_H: u32 = 28;
-const TAB_PILL_H: u32 = 32;
+const TAB_PILL_H: u32 = 34;
 const TAB_PILL_GAP: u32 = 4;
+const TOOLBAR_BTN_GAP: u32 = 8;
+const TOOLBAR_BTN_PAD_X: u32 = 10;
+const LAYOUT_TOGGLE_W: u32 = 64;
+const PROFILE_BUTTON_W: u32 = 148;
+const PROFILE_POPOVER_W: u32 = 240;
+const PROFILE_SEARCH_H: u32 = 34;
+const PROFILE_ROW_H: u32 = 34;
+const PROFILE_FOOTER_H: u32 = 26;
 
 /// Axis-aligned integer pixel rectangle in logical window coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,14 +54,24 @@ pub struct ChromeLayout {
     pub window_w: u32,
     /// Total window height in pixels.
     pub window_h: u32,
-    /// Left-edge profile accent stripe.
+    /// Left-edge profile accent stripe (zero width in `TopTabStrip` mode).
     pub accent_rail: PixelRect,
-    /// Sidebar or top tab strip region, when visible.
+    /// Vertical left sidebar region, when visible (`None` in `TopTabStrip` and `AutoHide`).
     pub sidebar: Option<PixelRect>,
+    /// Horizontal top tab strip region when `SidebarMode::TopTabStrip` is active.
+    pub top_tab_strip: Option<PixelRect>,
     /// Interactive tab pill rectangles as `(tab_id, rect)`.
     pub tab_rects: Vec<(u64, PixelRect)>,
-    /// Omnibox toolbar region at the top of the content column.
+    /// Top toolbar region containing the omnibox, layout toggle, and profile button.
     pub omnibox: PixelRect,
+    /// Button in the top toolbar that toggles between top tabs and sidebar layouts.
+    pub layout_toggle_button: PixelRect,
+    /// Single top-bar profile selector pill.
+    pub profile_button: PixelRect,
+    /// Dropdown popover anchored below `profile_button` when the switcher is open.
+    pub profile_switcher_popover: Option<PixelRect>,
+    /// Clickable rows inside the profile switcher popover as `(profile_id, rect)`.
+    pub profile_switcher_rows: Vec<(String, PixelRect)>,
     /// Optional agent-takeover banner when the active tab has `agent_active == true`.
     pub takeover_banner: Option<PixelRect>,
     /// Content area reserved for web panes.
@@ -63,12 +81,18 @@ pub struct ChromeLayout {
 }
 
 /// Target element identified by hit-testing a window coordinate.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ChromeHitTarget {
     /// Click landed on a tab pill.
     Tab(u64),
     /// Click landed inside the omnibox toolbar.
     Omnibox,
+    /// Click landed on the tab-layout toggle button in the top toolbar.
+    LayoutToggle,
+    /// Click landed on the top-bar profile selector pill.
+    ProfileButton,
+    /// Click landed on a profile row inside the open switcher popover.
+    ProfileSwitcherItem(String),
     /// Click landed on the agent-takeover banner.
     TakeoverBanner,
     /// Click landed inside a web pane, with pane-local coordinates.
@@ -86,6 +110,7 @@ pub enum ChromeHitTarget {
 
 struct SidebarLayout {
     sidebar: Option<PixelRect>,
+    top_tab_strip: Option<PixelRect>,
     tab_rects: Vec<(u64, PixelRect)>,
     col_x: u32,
     col_y: u32,
@@ -96,7 +121,11 @@ struct SidebarLayout {
 /// Compute non-overlapping chrome and pane rectangles for the given shell state and window size.
 #[must_use]
 pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> ChromeLayout {
-    let rail_w = ACCENT_RAIL_W.min(width);
+    let rail_w = if state.sidebar_mode == SidebarMode::TopTabStrip {
+        0
+    } else {
+        ACCENT_RAIL_W.min(width)
+    };
     let accent_rail = PixelRect {
         x: 0,
         y: 0,
@@ -110,6 +139,7 @@ pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> Chr
 
     let SidebarLayout {
         sidebar,
+        top_tab_strip,
         tab_rects,
         col_x,
         col_y,
@@ -117,13 +147,17 @@ pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> Chr
         col_h,
     } = layout_sidebar_and_tabs(state.sidebar_mode, &tabs, rail_w, width, height);
 
-    let omnibox_h = OMNIBOX_BAR_H.min(col_h);
+    let omnibox_h = TOOLBAR_HEIGHT.min(col_h);
     let omnibox = PixelRect {
         x: col_x,
         y: col_y,
         width: col_w,
         height: omnibox_h,
     };
+    let (layout_toggle_button, profile_button) = layout_toolbar_buttons(omnibox);
+    let (profile_switcher_popover, profile_switcher_rows) =
+        layout_profile_switcher(state, profile_button, width, height);
+
     let mut next_y = col_y.saturating_add(omnibox_h);
     let mut rem_h = col_h.saturating_sub(omnibox_h);
 
@@ -156,12 +190,119 @@ pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> Chr
         window_h: height,
         accent_rail,
         sidebar,
+        top_tab_strip,
         tab_rects,
         omnibox,
+        layout_toggle_button,
+        profile_button,
+        profile_switcher_popover,
+        profile_switcher_rows,
         takeover_banner,
         content,
         panes,
     }
+}
+
+fn layout_toolbar_buttons(omnibox: PixelRect) -> (PixelRect, PixelRect) {
+    let pad_y = 12u32.min(omnibox.height / 4);
+    let btn_h = omnibox.height.saturating_sub(pad_y.saturating_mul(2));
+    let btn_y = omnibox.y.saturating_add(pad_y);
+    let right_edge = omnibox
+        .x
+        .saturating_add(omnibox.width)
+        .saturating_sub(TOOLBAR_BTN_PAD_X.min(omnibox.width / 4));
+
+    let max_profile_w = omnibox.width / 3;
+    let profile_w = PROFILE_BUTTON_W.min(max_profile_w);
+    let profile_x = right_edge.saturating_sub(profile_w);
+    let profile_button = PixelRect {
+        x: profile_x,
+        y: btn_y,
+        width: profile_w,
+        height: btn_h,
+    };
+
+    let toggle_w = LAYOUT_TOGGLE_W.min(profile_x.saturating_sub(omnibox.x));
+    let toggle_right = profile_x.saturating_sub(TOOLBAR_BTN_GAP);
+    let toggle_x = toggle_right.saturating_sub(toggle_w).max(omnibox.x);
+    let actual_toggle_w = toggle_right.saturating_sub(toggle_x);
+    let layout_toggle_button = PixelRect {
+        x: toggle_x,
+        y: btn_y,
+        width: actual_toggle_w,
+        height: btn_h,
+    };
+
+    (layout_toggle_button, profile_button)
+}
+
+fn layout_profile_switcher(
+    state: &ShellState,
+    profile_button: PixelRect,
+    window_w: u32,
+    window_h: u32,
+) -> (Option<PixelRect>, Vec<(String, PixelRect)>) {
+    if !state.profile_switcher.open {
+        return (None, Vec::new());
+    }
+    let filtered = state.filtered_profiles();
+    let total = filtered.len();
+    let max_offset = total.saturating_sub(MAX_VISIBLE_PROFILE_ROWS);
+    let offset = state.profile_switcher.scroll_offset.min(max_offset);
+    let visible_count = total.saturating_sub(offset).min(MAX_VISIBLE_PROFILE_ROWS);
+    let has_footer = total > MAX_VISIBLE_PROFILE_ROWS;
+
+    let pop_w = PROFILE_POPOVER_W.min(window_w.saturating_sub(8).max(1));
+    let btn_right = profile_button.x.saturating_add(profile_button.width);
+    let pop_x = btn_right
+        .saturating_sub(pop_w)
+        .min(window_w.saturating_sub(pop_w));
+    let pop_y = profile_button
+        .y
+        .saturating_add(profile_button.height)
+        .saturating_add(6)
+        .min(window_h);
+
+    let rows_h = u32::try_from(visible_count)
+        .unwrap_or(0)
+        .saturating_mul(PROFILE_ROW_H);
+    let footer_h = if has_footer { PROFILE_FOOTER_H } else { 0 };
+    let desired_h = PROFILE_SEARCH_H
+        .saturating_add(rows_h)
+        .saturating_add(footer_h)
+        .saturating_add(8);
+    let pop_h = desired_h.min(window_h.saturating_sub(pop_y));
+
+    let popover = PixelRect {
+        x: pop_x,
+        y: pop_y,
+        width: pop_w,
+        height: pop_h,
+    };
+
+    let mut rows = Vec::with_capacity(visible_count);
+    let mut y = pop_y.saturating_add(PROFILE_SEARCH_H.saturating_add(4));
+    let bottom_limit = pop_y.saturating_add(pop_h).saturating_sub(footer_h);
+    let row_x = pop_x.saturating_add(4);
+    let row_w = pop_w.saturating_sub(8);
+    for meta in filtered.into_iter().skip(offset).take(visible_count) {
+        if row_w == 0 || y >= bottom_limit {
+            break;
+        }
+        let h = PROFILE_ROW_H.min(bottom_limit.saturating_sub(y));
+        rows.push((
+            meta.id.clone(),
+            PixelRect {
+                x: row_x,
+                y,
+                width: row_w,
+                height: h,
+            },
+        ));
+        y = y.saturating_add(h);
+    }
+
+    (Some(popover), rows)
 }
 
 fn layout_sidebar_and_tabs(
@@ -175,9 +316,9 @@ fn layout_sidebar_and_tabs(
     match mode {
         SidebarMode::VerticalExpanded | SidebarMode::VerticalCompact => {
             let target = if mode == SidebarMode::VerticalExpanded {
-                SIDEBAR_EXPANDED_W
+                SIDEBAR_EXPANDED_WIDTH
             } else {
-                SIDEBAR_COMPACT_W
+                SIDEBAR_COMPACT_WIDTH
             };
             let sb_w = target.min(avail_w);
             let sidebar = PixelRect {
@@ -189,6 +330,7 @@ fn layout_sidebar_and_tabs(
             let tab_rects = layout_vertical_tab_pills(sidebar, tabs);
             SidebarLayout {
                 sidebar: Some(sidebar),
+                top_tab_strip: None,
                 tab_rects,
                 col_x: rail_w.saturating_add(sb_w),
                 col_y: 0,
@@ -197,25 +339,27 @@ fn layout_sidebar_and_tabs(
             }
         }
         SidebarMode::TopTabStrip => {
-            let strip_h = TOP_TAB_STRIP_H.min(height);
-            let sidebar = PixelRect {
-                x: rail_w,
+            let strip_h = TAB_STRIP_HEIGHT.min(height);
+            let strip = PixelRect {
+                x: 0,
                 y: 0,
-                width: avail_w,
+                width,
                 height: strip_h,
             };
-            let tab_rects = layout_horizontal_tab_pills(sidebar, tabs);
+            let tab_rects = layout_horizontal_tab_pills(strip, tabs);
             SidebarLayout {
-                sidebar: Some(sidebar),
+                sidebar: None,
+                top_tab_strip: Some(strip),
                 tab_rects,
-                col_x: rail_w,
+                col_x: 0,
                 col_y: strip_h,
-                col_w: avail_w,
+                col_w: width,
                 col_h: height.saturating_sub(strip_h),
             }
         }
         SidebarMode::AutoHide => SidebarLayout {
             sidebar: None,
+            top_tab_strip: None,
             tab_rects: Vec::new(),
             col_x: rail_w,
             col_y: 0,
@@ -336,6 +480,22 @@ pub fn hit_test_chrome(layout: &ChromeLayout, x: f32, y: f32) -> ChromeHitTarget
     if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
         return ChromeHitTarget::ChromeBackground;
     }
+    for (profile_id, rect) in &layout.profile_switcher_rows {
+        if rect.contains(x, y) {
+            return ChromeHitTarget::ProfileSwitcherItem(profile_id.clone());
+        }
+    }
+    if let Some(popover) = layout.profile_switcher_popover
+        && popover.contains(x, y)
+    {
+        return ChromeHitTarget::ChromeBackground;
+    }
+    if layout.layout_toggle_button.contains(x, y) {
+        return ChromeHitTarget::LayoutToggle;
+    }
+    if layout.profile_button.contains(x, y) {
+        return ChromeHitTarget::ProfileButton;
+    }
     for (tab_id, rect) in &layout.tab_rects {
         if rect.contains(x, y) {
             return ChromeHitTarget::Tab(*tab_id);
@@ -408,8 +568,16 @@ mod tests {
             }
             if mode == SidebarMode::AutoHide {
                 assert!(layout.sidebar.is_none());
+                assert!(layout.top_tab_strip.is_none());
                 assert!(layout.tab_rects.is_empty());
+            } else if mode == SidebarMode::TopTabStrip {
+                assert!(layout.sidebar.is_none());
+                assert!(layout.top_tab_strip.is_some());
+                assert_eq!(layout.accent_rail.width, 0);
+                assert_eq!(layout.content.width, 1024);
+                assert_eq!(layout.tab_rects.len(), 2);
             } else {
+                assert!(layout.sidebar.is_some());
                 assert_eq!(layout.tab_rects.len(), 2);
             }
         }

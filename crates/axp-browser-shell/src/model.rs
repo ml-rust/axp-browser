@@ -2,6 +2,10 @@
 //! command palette, omnibox, find bar, glance modal, and DevTools state.
 
 use crate::error::ShellError;
+use crate::palette::CommandPalette;
+use crate::tokens::{
+    MAX_VISIBLE_PROFILE_ROWS, ProfileSwitcherState, derive_initials, derive_tint_rgb,
+};
 
 /// Metadata for a browser profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,10 +14,36 @@ pub struct ProfileMeta {
     pub id: String,
     /// User-facing profile name.
     pub display_name: String,
+    /// Short 1-2 character badge initials.
+    pub initials: String,
     /// Accent RGB color for workspace chrome cues.
     pub accent_rgb: [u8; 3],
+    /// Soft background tint RGB color for the profile badge.
+    pub tint_rgb: [u8; 3],
     /// Whether profile storage is ephemeral (cleared on exit).
     pub is_ephemeral: bool,
+}
+
+impl ProfileMeta {
+    /// Construct a [`ProfileMeta`] with explicit identity badge initials and tint color.
+    #[must_use]
+    pub fn preset(
+        id: &str,
+        display_name: &str,
+        initials: &str,
+        accent_rgb: [u8; 3],
+        tint_rgb: [u8; 3],
+        is_ephemeral: bool,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            display_name: display_name.to_owned(),
+            initials: initials.to_owned(),
+            accent_rgb,
+            tint_rgb,
+            is_ephemeral,
+        }
+    }
 }
 
 /// Metadata for a single tab inside a workspace.
@@ -315,8 +345,43 @@ pub enum DevToolsTab {
     Network,
     /// JavaScript console output.
     Console,
+    /// Script and asset sources debugger.
+    Sources,
+    /// Performance timeline profiler.
+    Performance,
+    /// Storage and cache inspector.
+    Storage,
     /// AXP semantic projection inspector.
     AxpSemantic,
+}
+
+impl DevToolsTab {
+    /// Ordered tabs displayed inside the DevTools dock tab strip.
+    pub const ALL: [Self; 8] = [
+        Self::Dom,
+        Self::Css,
+        Self::Network,
+        Self::Console,
+        Self::Sources,
+        Self::Performance,
+        Self::Storage,
+        Self::AxpSemantic,
+    ];
+
+    /// Short uppercase label for rendering in the DevTools tab strip.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dom => "DOM",
+            Self::Css => "CSS",
+            Self::Network => "NET",
+            Self::Console => "CON",
+            Self::Sources => "SRC",
+            Self::Performance => "PERF",
+            Self::Storage => "STOR",
+            Self::AxpSemantic => "AXP",
+        }
+    }
 }
 
 /// Developer tools drawer state.
@@ -326,110 +391,6 @@ pub struct DevToolsState {
     pub open: bool,
     /// Currently selected DevTools panel tab.
     pub active_tab: DevToolsTab,
-}
-
-/// Entry displayed inside the command palette.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PaletteEntry {
-    /// Category label (`command`, `tab`, or `profile`).
-    pub kind: &'static str,
-    /// Display title matched by fuzzy search.
-    pub label: String,
-    /// Secondary detail (for example URL or profile ID).
-    pub detail: String,
-}
-
-/// Command palette overlay state and case-insensitive fuzzy matcher.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CommandPalette {
-    /// Whether the command palette is visible.
-    pub open: bool,
-    /// Current filter query.
-    pub query: String,
-}
-
-impl CommandPalette {
-    /// Return `true` if every character in `query` appears in `candidate` in order (ASCII case-insensitive).
-    #[must_use]
-    pub fn fuzzy_matches(query: &str, candidate: &str) -> bool {
-        if query.is_empty() {
-            return true;
-        }
-        let mut q_chars = query.chars().flat_map(char::to_lowercase);
-        let mut current = q_chars.next();
-        for ch in candidate.chars().flat_map(char::to_lowercase) {
-            if let Some(target) = current {
-                if ch == target {
-                    current = q_chars.next();
-                }
-            } else {
-                return true;
-            }
-        }
-        current.is_none()
-    }
-
-    /// Filter commands, tabs, and profiles using the active palette query.
-    #[must_use]
-    pub fn matching_entries(&self, state: &ShellState) -> Vec<PaletteEntry> {
-        let mut entries = vec![
-            PaletteEntry {
-                kind: "command",
-                label: "New Tab".to_owned(),
-                detail: "Ctrl+T".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Close Tab".to_owned(),
-                detail: "Ctrl+W".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Toggle Sidebar".to_owned(),
-                detail: "Cycle layout mode".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Split Pane".to_owned(),
-                detail: "Ctrl+\\".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Find in Page".to_owned(),
-                detail: "Ctrl+F".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Focus Omnibox".to_owned(),
-                detail: "Ctrl+L".to_owned(),
-            },
-        ];
-
-        for profile in &state.profiles {
-            entries.push(PaletteEntry {
-                kind: "profile",
-                label: profile.meta.display_name.clone(),
-                detail: profile.meta.id.clone(),
-            });
-            for ws in &profile.workspaces {
-                for tab in &ws.tabs {
-                    entries.push(PaletteEntry {
-                        kind: "tab",
-                        label: tab.title.clone(),
-                        detail: tab.url.clone(),
-                    });
-                }
-            }
-        }
-
-        entries
-            .into_iter()
-            .filter(|entry| {
-                Self::fuzzy_matches(&self.query, &entry.label)
-                    || Self::fuzzy_matches(&self.query, &entry.detail)
-            })
-            .collect()
-    }
 }
 
 /// Profile container holding metadata and workspaces.
@@ -464,6 +425,8 @@ pub struct ShellState {
     pub command_palette: CommandPalette,
     /// Optional Glance preview modal.
     pub glance: Option<GlanceModal>,
+    /// Top-bar profile switcher popover state.
+    pub profile_switcher: ProfileSwitcherState,
     next_tab_id: u64,
 }
 
@@ -487,11 +450,14 @@ impl ShellState {
             active_tab_id: Some(1),
             split_layout: Some(SplitNode::Leaf { tab_id: 1 }),
         };
+        let accent_rgb = [0x08, 0x69, 0x5f];
         let profile = ProfileContainer {
             meta: ProfileMeta {
                 id: profile_id.to_owned(),
                 display_name: profile_id.to_owned(),
-                accent_rgb: [64, 128, 255],
+                initials: derive_initials(profile_id),
+                accent_rgb,
+                tint_rgb: derive_tint_rgb(accent_rgb),
                 is_ephemeral: false,
             },
             workspaces: vec![workspace],
@@ -510,6 +476,7 @@ impl ShellState {
             devtools: DevToolsState::default(),
             command_palette: CommandPalette::default(),
             glance: None,
+            profile_switcher: ProfileSwitcherState::default(),
             next_tab_id: 2,
         }
     }
@@ -705,13 +672,7 @@ impl ShellState {
 
     /// Cycle the sidebar layout mode.
     pub fn toggle_sidebar(&mut self) -> SidebarMode {
-        self.sidebar_mode = match self.sidebar_mode {
-            SidebarMode::VerticalExpanded => SidebarMode::VerticalCompact,
-            SidebarMode::VerticalCompact => SidebarMode::TopTabStrip,
-            SidebarMode::TopTabStrip => SidebarMode::AutoHide,
-            SidebarMode::AutoHide => SidebarMode::VerticalExpanded,
-        };
-        self.sidebar_mode
+        self.cycle_tab_layout()
     }
 
     /// Toggle visibility of the command palette.
@@ -746,6 +707,78 @@ impl ShellState {
     /// Close the Glance preview modal if open.
     pub fn close_glance(&mut self) {
         self.glance = None;
+    }
+
+    /// Cycle between regular top tabs and sidebar tab layouts.
+    pub fn cycle_tab_layout(&mut self) -> SidebarMode {
+        self.sidebar_mode = match self.sidebar_mode {
+            SidebarMode::TopTabStrip => SidebarMode::VerticalExpanded,
+            SidebarMode::VerticalExpanded => SidebarMode::VerticalCompact,
+            SidebarMode::VerticalCompact => SidebarMode::AutoHide,
+            SidebarMode::AutoHide => SidebarMode::TopTabStrip,
+        };
+        self.sidebar_mode
+    }
+
+    /// Toggle visibility of the top-bar profile switcher popover.
+    pub fn toggle_profile_switcher(&mut self) -> bool {
+        self.profile_switcher.open = !self.profile_switcher.open;
+        if !self.profile_switcher.open {
+            self.profile_switcher.query.clear();
+            self.profile_switcher.scroll_offset = 0;
+        }
+        self.profile_switcher.open
+    }
+
+    /// Replace the profile switcher search query and reset its scroll offset.
+    pub fn set_profile_switcher_query(&mut self, query: String) {
+        self.profile_switcher.query = query;
+        self.profile_switcher.scroll_offset = 0;
+    }
+
+    /// Return profiles matching the switcher query (case-insensitive on name or ID).
+    #[must_use]
+    pub fn filtered_profiles(&self) -> Vec<&ProfileMeta> {
+        let q = self.profile_switcher.query.trim().to_ascii_lowercase();
+        self.profiles
+            .iter()
+            .map(|p| &p.meta)
+            .filter(|m| {
+                q.is_empty()
+                    || m.display_name.to_ascii_lowercase().contains(&q)
+                    || m.id.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    /// Switch active profile by ID and close the switcher popover.
+    pub fn select_profile(&mut self, profile_id: &str) -> bool {
+        let Some(ws_id) = self
+            .profiles
+            .iter()
+            .find(|p| p.meta.id == profile_id)
+            .map(|p| p.active_workspace_id.clone())
+        else {
+            return false;
+        };
+        if self.switch_to(profile_id, &ws_id, None).is_err() {
+            return false;
+        }
+        self.profile_switcher.open = false;
+        self.profile_switcher.query.clear();
+        self.profile_switcher.scroll_offset = 0;
+        true
+    }
+
+    /// Adjust the profile switcher scroll offset, clamped to valid row bounds.
+    pub fn scroll_profile_switcher(&mut self, delta: isize) {
+        let total = self.filtered_profiles().len();
+        let max_offset = total.saturating_sub(MAX_VISIBLE_PROFILE_ROWS);
+        let next = self
+            .profile_switcher
+            .scroll_offset
+            .saturating_add_signed(delta);
+        self.profile_switcher.scroll_offset = next.min(max_offset);
     }
 }
 
@@ -800,12 +833,7 @@ mod tests {
             split_layout: Some(SplitNode::Leaf { tab_id: 99 }),
         };
         state.add_profile(
-            ProfileMeta {
-                id: "work".to_owned(),
-                display_name: "Work".to_owned(),
-                accent_rgb: [20, 180, 90],
-                is_ephemeral: false,
-            },
+            ProfileMeta::preset("work", "Work", "W", [20, 180, 90], [211, 241, 229], false),
             work_ws,
         );
 

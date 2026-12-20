@@ -4,72 +4,70 @@ use axp_browser_present::validate_canvas_budget;
 
 use crate::chrome::{ChromeLayout, PixelRect, compute_chrome_layout};
 use crate::chrome_font::{GLYPH_H, draw_text_rgba};
+use crate::chrome_overlays::{draw_overlays, draw_profile_switcher_popover};
 use crate::error::ShellError;
 use crate::model::{ShellState, SidebarMode, TabItem, ThemeMode};
+use crate::tokens::tokens_for_theme;
 
 const SPLIT_DIVIDER_PX: u32 = 2;
 
 #[derive(Debug, Clone, Copy)]
-struct ChromePalette {
-    bg: [u8; 4],
-    sidebar_bg: [u8; 4],
-    omnibox_bg: [u8; 4],
-    input_bg: [u8; 4],
-    input_border: [u8; 4],
-    tab_bg: [u8; 4],
-    tab_active_bg: [u8; 4],
-    divider: [u8; 4],
-    text: [u8; 4],
-    text_muted: [u8; 4],
-    tls_ok: [u8; 4],
-    tls_warn: [u8; 4],
-    banner_bg: [u8; 4],
-    banner_text: [u8; 4],
-    content_bg: [u8; 4],
-    overlay_bg: [u8; 4],
-    overlay_border: [u8; 4],
+pub(crate) struct ChromePalette {
+    pub(crate) bg: [u8; 4],
+    pub(crate) sidebar_bg: [u8; 4],
+    pub(crate) omnibox_bg: [u8; 4],
+    pub(crate) input_bg: [u8; 4],
+    pub(crate) input_border: [u8; 4],
+    pub(crate) tab_bg: [u8; 4],
+    pub(crate) tab_active_bg: [u8; 4],
+    pub(crate) hover_bg: [u8; 4],
+    pub(crate) divider: [u8; 4],
+    pub(crate) text: [u8; 4],
+    pub(crate) text_muted: [u8; 4],
+    pub(crate) tls_ok: [u8; 4],
+    pub(crate) tls_warn: [u8; 4],
+    pub(crate) banner_bg: [u8; 4],
+    pub(crate) banner_text: [u8; 4],
+    pub(crate) content_bg: [u8; 4],
+    pub(crate) overlay_bg: [u8; 4],
+    pub(crate) overlay_border: [u8; 4],
 }
 
 fn resolve_palette(theme: ThemeMode) -> ChromePalette {
-    match theme {
-        ThemeMode::Light => ChromePalette {
-            bg: [238, 241, 245, 255],
-            sidebar_bg: [228, 232, 238, 255],
-            omnibox_bg: [244, 246, 249, 255],
-            input_bg: [255, 255, 255, 255],
-            input_border: [198, 206, 218, 255],
-            tab_bg: [216, 222, 230, 255],
-            tab_active_bg: [255, 255, 255, 255],
-            divider: [190, 198, 210, 255],
-            text: [24, 30, 40, 255],
-            text_muted: [92, 102, 118, 255],
-            tls_ok: [22, 150, 78, 255],
-            tls_warn: [188, 120, 24, 255],
-            banner_bg: [236, 178, 56, 255],
-            banner_text: [30, 24, 12, 255],
-            content_bg: [250, 251, 252, 255],
-            overlay_bg: [255, 255, 255, 236],
-            overlay_border: [152, 164, 182, 255],
-        },
-        ThemeMode::Dark | ThemeMode::System => ChromePalette {
-            bg: [18, 21, 27, 255],
-            sidebar_bg: [24, 28, 36, 255],
-            omnibox_bg: [28, 33, 42, 255],
-            input_bg: [16, 19, 25, 255],
-            input_border: [58, 66, 82, 255],
-            tab_bg: [32, 38, 48, 255],
-            tab_active_bg: [48, 56, 72, 255],
-            divider: [52, 60, 76, 255],
-            text: [232, 236, 244, 255],
-            text_muted: [148, 158, 176, 255],
-            tls_ok: [56, 198, 118, 255],
-            tls_warn: [232, 164, 52, 255],
-            banner_bg: [204, 134, 24, 255],
-            banner_text: [24, 18, 8, 255],
-            content_bg: [14, 16, 21, 255],
-            overlay_bg: [28, 33, 44, 232],
-            overlay_border: [86, 98, 120, 255],
-        },
+    let t = tokens_for_theme(theme);
+    let (tls_ok, tls_warn, banner_bg, banner_text) = match theme {
+        ThemeMode::Light => (
+            [22, 150, 78, 255],
+            [188, 120, 24, 255],
+            [236, 178, 56, 255],
+            [30, 24, 12, 255],
+        ),
+        ThemeMode::Dark | ThemeMode::System => (
+            [56, 198, 118, 255],
+            [232, 164, 52, 255],
+            [204, 134, 24, 255],
+            [24, 18, 8, 255],
+        ),
+    };
+    ChromePalette {
+        bg: t.shell,
+        sidebar_bg: t.shell,
+        omnibox_bg: t.panel,
+        input_bg: t.canvas,
+        input_border: t.separator,
+        tab_bg: t.shell,
+        tab_active_bg: t.panel,
+        hover_bg: t.hover,
+        divider: t.separator,
+        text: t.ink,
+        text_muted: t.secondary,
+        tls_ok,
+        tls_warn,
+        banner_bg,
+        banner_text,
+        content_bg: t.canvas,
+        overlay_bg: [t.panel[0], t.panel[1], t.panel[2], 244],
+        overlay_border: t.separator,
     }
 }
 
@@ -101,7 +99,9 @@ pub fn render_browser_frame(
         height,
     };
     fill_rect(&mut buf, width, height, full, palette.bg);
-    fill_rect(&mut buf, width, height, layout.accent_rail, accent);
+    if layout.accent_rail.width > 0 {
+        fill_rect(&mut buf, width, height, layout.accent_rail, accent);
+    }
 
     draw_sidebar_and_tabs(&mut buf, width, height, state, &layout, &palette, accent);
     draw_omnibox(&mut buf, width, height, state, &layout, &palette, accent);
@@ -115,6 +115,7 @@ pub fn render_browser_frame(
     }
     draw_split_dividers(&mut buf, width, height, &layout, &palette);
     draw_overlays(&mut buf, width, height, state, &layout, &palette, accent);
+    draw_profile_switcher_popover(&mut buf, width, height, state, &layout, &palette, accent);
 
     Ok((layout, buf))
 }
@@ -128,10 +129,12 @@ fn draw_sidebar_and_tabs(
     palette: &ChromePalette,
     accent: [u8; 4],
 ) {
-    let Some(sidebar) = layout.sidebar else {
+    let container = layout.sidebar.or(layout.top_tab_strip);
+    let Some(container_rect) = container else {
         return;
     };
-    fill_rect(buf, cw, ch, sidebar, palette.sidebar_bg);
+    fill_rect(buf, cw, ch, container_rect, palette.sidebar_bg);
+    let is_top_strip = layout.top_tab_strip.is_some();
 
     let Some(ws) = state.active_workspace() else {
         return;
@@ -151,11 +154,21 @@ fn draw_sidebar_and_tabs(
         };
         fill_rect(buf, cw, ch, *rect, bg);
         if is_active {
-            let stripe = PixelRect {
-                x: rect.x,
-                y: rect.y,
-                width: 3.min(rect.width),
-                height: rect.height,
+            let stripe = if is_top_strip {
+                let h = 3.min(rect.height);
+                PixelRect {
+                    x: rect.x,
+                    y: rect.y.saturating_add(rect.height.saturating_sub(h)),
+                    width: rect.width,
+                    height: h,
+                }
+            } else {
+                PixelRect {
+                    x: rect.x,
+                    y: rect.y,
+                    width: 3.min(rect.width),
+                    height: rect.height,
+                }
             };
             fill_rect(buf, cw, ch, stripe, accent);
         }
@@ -235,6 +248,15 @@ fn draw_omnibox(
         return;
     }
     fill_rect(buf, cw, ch, bar, palette.omnibox_bg);
+    if state.sidebar_mode == SidebarMode::TopTabStrip {
+        let top_accent = PixelRect {
+            x: bar.x,
+            y: bar.y,
+            width: bar.width,
+            height: 3.min(bar.height),
+        };
+        fill_rect(buf, cw, ch, top_accent, accent);
+    }
     let bottom_line = PixelRect {
         x: bar.x,
         y: bar.y.saturating_add(bar.height.saturating_sub(1)),
@@ -243,12 +265,18 @@ fn draw_omnibox(
     };
     fill_rect(buf, cw, ch, bottom_line, palette.divider);
 
-    let pad_x = 10u32.min(bar.width / 4);
-    let pad_y = 6u32.min(bar.height / 4);
+    let pad_x = 12u32.min(bar.width / 4);
+    let pad_y = 12u32.min(bar.height / 4);
+    let right_limit = layout
+        .layout_toggle_button
+        .x
+        .saturating_sub(8)
+        .max(bar.x.saturating_add(pad_x));
+    let box_x = bar.x.saturating_add(pad_x);
     let box_rect = PixelRect {
-        x: bar.x.saturating_add(pad_x),
+        x: box_x,
         y: bar.y.saturating_add(pad_y),
-        width: bar.width.saturating_sub(pad_x.saturating_mul(2)),
+        width: right_limit.saturating_sub(box_x),
         height: bar.height.saturating_sub(pad_y.saturating_mul(2)),
     };
     let border = if state.omnibox.focused {
@@ -298,6 +326,148 @@ fn draw_omnibox(
         1,
         palette.text,
         &state.omnibox.text,
+    );
+
+    draw_layout_toggle_button(buf, cw, ch, state, layout.layout_toggle_button, palette);
+    draw_profile_button(buf, cw, ch, state, layout.profile_button, palette, accent);
+}
+
+fn draw_layout_toggle_button(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    state: &ShellState,
+    rect: PixelRect,
+    palette: &ChromePalette,
+) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let bg = if state.sidebar_mode == SidebarMode::TopTabStrip {
+        palette.hover_bg
+    } else {
+        palette.input_bg
+    };
+    fill_rect(buf, cw, ch, rect, bg);
+    stroke_rect_border(buf, cw, ch, rect, palette.divider);
+    let label = if state.sidebar_mode == SidebarMode::TopTabStrip {
+        "TABS"
+    } else {
+        "SIDE"
+    };
+    let text_y = rect
+        .y
+        .saturating_add(rect.height.saturating_sub(GLYPH_H) / 2);
+    draw_text_rgba(
+        buf,
+        cw,
+        ch,
+        rect.x.saturating_add(10),
+        text_y,
+        rect.width.saturating_sub(14),
+        1,
+        palette.text,
+        label,
+    );
+}
+
+fn draw_profile_button(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    state: &ShellState,
+    rect: PixelRect,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let bg = if state.profile_switcher.open {
+        palette.hover_bg
+    } else {
+        palette.input_bg
+    };
+    let border = if state.profile_switcher.open {
+        accent
+    } else {
+        palette.divider
+    };
+    fill_rect(buf, cw, ch, rect, bg);
+    stroke_rect_border(buf, cw, ch, rect, border);
+
+    let Some(profile) = state.active_profile() else {
+        return;
+    };
+    let badge_size = 24u32.min(rect.height.saturating_sub(6));
+    let badge = PixelRect {
+        x: rect.x.saturating_add(6),
+        y: rect
+            .y
+            .saturating_add(rect.height.saturating_sub(badge_size) / 2),
+        width: badge_size,
+        height: badge_size,
+    };
+    let tint = [
+        profile.meta.tint_rgb[0],
+        profile.meta.tint_rgb[1],
+        profile.meta.tint_rgb[2],
+        255,
+    ];
+    fill_rect(buf, cw, ch, badge, tint);
+    stroke_rect_border(buf, cw, ch, badge, accent);
+    let badge_text_y = badge
+        .y
+        .saturating_add(badge.height.saturating_sub(GLYPH_H) / 2);
+    draw_text_rgba(
+        buf,
+        cw,
+        ch,
+        badge.x.saturating_add(4),
+        badge_text_y,
+        badge.width.saturating_sub(6),
+        1,
+        [20, 44, 50, 255],
+        &profile.meta.initials,
+    );
+
+    let name_x = badge.x.saturating_add(badge.width).saturating_add(8);
+    let text_y = rect
+        .y
+        .saturating_add(rect.height.saturating_sub(GLYPH_H) / 2);
+    let max_name_w = rect
+        .x
+        .saturating_add(rect.width)
+        .saturating_sub(name_x)
+        .saturating_sub(18);
+    draw_text_rgba(
+        buf,
+        cw,
+        ch,
+        name_x,
+        text_y,
+        max_name_w,
+        1,
+        palette.text,
+        &profile.meta.display_name,
+    );
+
+    let chevron = if state.profile_switcher.open {
+        "^"
+    } else {
+        "v"
+    };
+    let chev_x = rect.x.saturating_add(rect.width).saturating_sub(14);
+    draw_text_rgba(
+        buf,
+        cw,
+        ch,
+        chev_x,
+        text_y,
+        12,
+        1,
+        palette.text_muted,
+        chevron,
     );
 }
 
@@ -362,104 +532,7 @@ fn draw_split_dividers(
     }
 }
 
-fn draw_overlays(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    state: &ShellState,
-    layout: &ChromeLayout,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) {
-    let c = layout.content;
-    if c.width == 0 || c.height == 0 {
-        return;
-    }
-    if state.find_bar.open {
-        let w = 260u32.min(c.width);
-        let h = 34u32.min(c.height);
-        let card = PixelRect {
-            x: c.x
-                .saturating_add(c.width)
-                .saturating_sub(w)
-                .saturating_sub(12.min(c.width.saturating_sub(w))),
-            y: c.y.saturating_add(8.min(c.height.saturating_sub(h))),
-            width: w,
-            height: h,
-        };
-        let label = format!(
-            "FIND: {} ({}/{})",
-            state.find_bar.query, state.find_bar.active_match, state.find_bar.match_count
-        );
-        draw_overlay_card(buf, cw, ch, card, &label, palette, palette.overlay_border);
-    }
-    if state.devtools.open {
-        let h = 180u32.min(c.height / 2).max(28.min(c.height));
-        let card = PixelRect {
-            x: c.x,
-            y: c.y.saturating_add(c.height).saturating_sub(h),
-            width: c.width,
-            height: h,
-        };
-        let label = format!("DEVTOOLS: {:?}", state.devtools.active_tab);
-        draw_overlay_card(buf, cw, ch, card, &label, palette, accent);
-    }
-    if state.command_palette.open {
-        let w = 440u32.min(c.width.saturating_sub(16).max(1));
-        let h = 180u32.min(c.height.saturating_sub(16).max(1));
-        let card = PixelRect {
-            x: c.x.saturating_add((c.width.saturating_sub(w)) / 2),
-            y: c.y.saturating_add(24.min(c.height.saturating_sub(h))),
-            width: w,
-            height: h,
-        };
-        let label = format!("> {}", state.command_palette.query);
-        draw_overlay_card(buf, cw, ch, card, &label, palette, accent);
-    }
-    if let Some(glance) = state.glance.as_ref() {
-        let w = 520u32.min(c.width.saturating_sub(24).max(1));
-        let h = 260u32.min(c.height.saturating_sub(24).max(1));
-        let card = PixelRect {
-            x: c.x.saturating_add((c.width.saturating_sub(w)) / 2),
-            y: c.y.saturating_add((c.height.saturating_sub(h)) / 2),
-            width: w,
-            height: h,
-        };
-        let label = format!("GLANCE: {} - {}", glance.title, glance.url);
-        draw_overlay_card(buf, cw, ch, card, &label, palette, accent);
-    }
-}
-
-fn draw_overlay_card(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    card: PixelRect,
-    title: &str,
-    palette: &ChromePalette,
-    border_color: [u8; 4],
-) {
-    if card.width == 0 || card.height == 0 {
-        return;
-    }
-    blend_rect(buf, cw, ch, card, palette.overlay_bg);
-    stroke_rect_border(buf, cw, ch, card, border_color);
-    let max_w = card.width.saturating_sub(20);
-    draw_text_rgba(
-        buf,
-        cw,
-        ch,
-        card.x.saturating_add(10),
-        card.y
-            .saturating_add(10.min(card.height.saturating_sub(GLYPH_H))),
-        max_w,
-        1,
-        palette.text,
-        title,
-    );
-}
-
-fn stroke_rect_border(buf: &mut [u8], cw: u32, ch: u32, r: PixelRect, color: [u8; 4]) {
+pub(crate) fn stroke_rect_border(buf: &mut [u8], cw: u32, ch: u32, r: PixelRect, color: [u8; 4]) {
     let edges = [
         PixelRect {
             x: r.x,
@@ -491,7 +564,7 @@ fn stroke_rect_border(buf: &mut [u8], cw: u32, ch: u32, r: PixelRect, color: [u8
     }
 }
 
-fn fill_rect(buf: &mut [u8], cw: u32, ch: u32, rect: PixelRect, color: [u8; 4]) {
+pub(crate) fn fill_rect(buf: &mut [u8], cw: u32, ch: u32, rect: PixelRect, color: [u8; 4]) {
     let x0 = rect.x.min(cw);
     let y0 = rect.y.min(ch);
     let x1 = rect.x.saturating_add(rect.width).min(cw);
@@ -511,7 +584,7 @@ fn fill_rect(buf: &mut [u8], cw: u32, ch: u32, rect: PixelRect, color: [u8; 4]) 
     }
 }
 
-fn blend_rect(buf: &mut [u8], cw: u32, ch: u32, rect: PixelRect, color: [u8; 4]) {
+pub(crate) fn blend_rect(buf: &mut [u8], cw: u32, ch: u32, rect: PixelRect, color: [u8; 4]) {
     let x0 = rect.x.min(cw);
     let y0 = rect.y.min(ch);
     let x1 = rect.x.saturating_add(rect.width).min(cw);

@@ -246,6 +246,10 @@ impl ShellApp {
         if event.state != ElementState::Pressed {
             return;
         }
+        if self.state.profile_switcher.open {
+            self.handle_profile_switcher_key(event);
+            return;
+        }
         let key_name = match &event.logical_key {
             Key::Named(NamedKey::Enter) => "Enter".to_owned(),
             Key::Named(NamedKey::Escape) => "Escape".to_owned(),
@@ -265,6 +269,38 @@ impl ShellApp {
             if !s.is_empty() {
                 self.pending_inputs
                     .push(ViewerInputEvent::TextInput { text: s });
+            }
+        }
+    }
+
+    fn handle_profile_switcher_key(&mut self, event: &KeyEvent) {
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.state.toggle_profile_switcher();
+                self.request_redraw_with_chrome();
+            }
+            Key::Named(NamedKey::Backspace) => {
+                let mut query = self.state.profile_switcher.query.clone();
+                if query.pop().is_some() {
+                    self.state.set_profile_switcher_query(query);
+                    self.request_redraw_with_chrome();
+                }
+            }
+            _ => {
+                let text = event.text.as_deref().or(match &event.logical_key {
+                    Key::Character(s) => Some(s.as_str()),
+                    _ => None,
+                });
+                let Some(text) = text else {
+                    return;
+                };
+                let printable: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !printable.is_empty() {
+                    let mut query = self.state.profile_switcher.query.clone();
+                    query.push_str(&printable);
+                    self.state.set_profile_switcher_query(query);
+                    self.request_redraw_with_chrome();
+                }
             }
         }
     }
@@ -309,6 +345,21 @@ impl ShellApp {
             return;
         };
         let is_left_press = state == ElementState::Pressed && button == MouseButton::Left;
+        if is_left_press
+            && self.state.profile_switcher.open
+            && matches!(
+                hit,
+                ChromeHitTarget::ContentPane { .. }
+                    | ChromeHitTarget::Omnibox
+                    | ChromeHitTarget::Tab(_)
+                    | ChromeHitTarget::ChromeBackground
+                    | ChromeHitTarget::TakeoverBanner
+            )
+        {
+            self.state.toggle_profile_switcher();
+            self.request_redraw_with_chrome();
+            return;
+        }
         match hit {
             ChromeHitTarget::Tab(tab_id) if is_left_press => {
                 let profile_id = self.state.active_profile_id.clone();
@@ -320,6 +371,19 @@ impl ShellApp {
             ChromeHitTarget::Omnibox if is_left_press => {
                 self.state.omnibox.focused = true;
                 self.request_redraw_with_chrome();
+            }
+            ChromeHitTarget::LayoutToggle if is_left_press => {
+                self.state.cycle_tab_layout();
+                self.request_redraw_with_chrome();
+            }
+            ChromeHitTarget::ProfileButton if is_left_press => {
+                self.state.toggle_profile_switcher();
+                self.request_redraw_with_chrome();
+            }
+            ChromeHitTarget::ProfileSwitcherItem(profile_id) if is_left_press => {
+                if self.state.select_profile(&profile_id) {
+                    self.request_redraw_with_chrome();
+                }
             }
             ChromeHitTarget::ContentPane {
                 local_x, local_y, ..
@@ -348,6 +412,9 @@ impl ShellApp {
             }
             ChromeHitTarget::Tab(_)
             | ChromeHitTarget::Omnibox
+            | ChromeHitTarget::LayoutToggle
+            | ChromeHitTarget::ProfileButton
+            | ChromeHitTarget::ProfileSwitcherItem(_)
             | ChromeHitTarget::TakeoverBanner
             | ChromeHitTarget::ChromeBackground => {}
         }
@@ -419,6 +486,31 @@ impl ShellApp {
     fn send_takeover_command(&mut self, _tab_id: u64, _agent_active: bool) {}
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.state.profile_switcher.open
+            && let Some(popover) = self
+                .last_layout
+                .as_ref()
+                .and_then(|l| l.profile_switcher_popover)
+        {
+            let (cx, cy) = self.transform.physical_to_css(
+                self.last_pointer_phys.0 as f32,
+                self.last_pointer_phys.1 as f32,
+            );
+            if popover.contains(cx, cy) {
+                let row_delta: isize = match delta {
+                    MouseScrollDelta::LineDelta(_, ly) if ly < 0.0 => 1,
+                    MouseScrollDelta::LineDelta(_, ly) if ly > 0.0 => -1,
+                    MouseScrollDelta::PixelDelta(pos) if pos.y < 0.0 => 1,
+                    MouseScrollDelta::PixelDelta(pos) if pos.y > 0.0 => -1,
+                    _ => 0,
+                };
+                if row_delta != 0 {
+                    self.state.scroll_profile_switcher(row_delta);
+                    self.request_redraw_with_chrome();
+                }
+                return;
+            }
+        }
         let (dx, dy) = match delta {
             MouseScrollDelta::LineDelta(lx, ly) => (lx * 16.0, ly * 16.0),
             MouseScrollDelta::PixelDelta(pos) => {
@@ -427,6 +519,38 @@ impl ShellApp {
             }
         };
         self.pending_inputs.push(ViewerInputEvent::Wheel { dx, dy });
+    }
+
+    fn handle_resize(&mut self, event_loop: &ActiveEventLoop, width: u32, height: u32) {
+        self.update_viewport_size(width, height);
+        if let Some(comp) = self.compositor.as_mut() {
+            comp.resize(width, height);
+        }
+        self.redraw_or_exit(event_loop);
+    }
+
+    fn handle_scale_factor_changed(&mut self, event_loop: &ActiveEventLoop, scale_factor: f64) {
+        let s = scale_factor as f32;
+        if s.is_finite() && s > 0.0 {
+            self.transform.scale = s;
+        }
+        if let Some(size) = self.window.as_ref().map(|win| win.inner_size()) {
+            self.update_viewport_size(size.width, size.height);
+        } else {
+            self.transform.viewport_revision = self.transform.viewport_revision.saturating_add(1);
+        }
+        self.redraw_or_exit(event_loop);
+    }
+
+    fn redraw_or_exit(&mut self, event_loop: &ActiveEventLoop) {
+        if let Err(err) = self.composite_and_upload() {
+            self.init_error = Some(err);
+            event_loop.exit();
+            return;
+        }
+        if let Some(win) = &self.window {
+            win.request_redraw();
+        }
     }
 }
 
@@ -515,38 +639,10 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
-                self.update_viewport_size(size.width, size.height);
-                if let Some(comp) = self.compositor.as_mut() {
-                    comp.resize(size.width, size.height);
-                }
-                if let Err(err) = self.composite_and_upload() {
-                    self.init_error = Some(err);
-                    event_loop.exit();
-                    return;
-                }
-                if let Some(win) = &self.window {
-                    win.request_redraw();
-                }
+                self.handle_resize(event_loop, size.width, size.height);
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                let s = scale_factor as f32;
-                if s.is_finite() && s > 0.0 {
-                    self.transform.scale = s;
-                }
-                if let Some(size) = self.window.as_ref().map(|win| win.inner_size()) {
-                    self.update_viewport_size(size.width, size.height);
-                } else {
-                    self.transform.viewport_revision =
-                        self.transform.viewport_revision.saturating_add(1);
-                }
-                if let Err(err) = self.composite_and_upload() {
-                    self.init_error = Some(err);
-                    event_loop.exit();
-                    return;
-                }
-                if let Some(win) = &self.window {
-                    win.request_redraw();
-                }
+                self.handle_scale_factor_changed(event_loop, scale_factor);
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();

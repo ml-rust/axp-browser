@@ -5,12 +5,15 @@ mod a11y;
 mod app;
 mod chrome;
 mod chrome_font;
+mod chrome_overlays;
 mod chrome_paint;
 mod control;
 mod error;
 mod gpu;
 mod model;
+mod palette;
 mod sideband_bridge;
+mod tokens;
 
 pub use a11y::{build_chrome_a11y_tree, pane_node_id, tab_node_id};
 pub use app::{ShellApp, ShellLaunchConfig, run_desktop_shell};
@@ -29,8 +32,15 @@ pub use gpu::{
     clamp_damage_rect, pack_damage_subrect,
 };
 pub use model::{
-    CommandPalette, DevToolsState, DevToolsTab, FindBarState, GlanceModal, OmniboxState,
-    PaletteEntry, PaneRect, ProfileContainer, ProfileMeta, ShellState, SidebarMode, SplitAxis,
-    SplitNode, TabItem, ThemeMode, Workspace,
+    DevToolsState, DevToolsTab, FindBarState, GlanceModal, OmniboxState, PaneRect,
+    ProfileContainer, ProfileMeta, ShellState, SidebarMode, SplitAxis, SplitNode, TabItem,
+    ThemeMode, Workspace,
 };
+pub use palette::{CommandPalette, PaletteEntry};
 pub use sideband_bridge::{ShellUserEvent, SidebandBridgeHandle};
+pub use tokens::{
+    DARK_TOKENS, LIGHT_TOKENS, MAX_VISIBLE_PROFILE_ROWS, PHONE_TOOLBAR_HEIGHT,
+    ProfileSwitcherState, SIDEBAR_COMPACT_WIDTH, SIDEBAR_EXPANDED_WIDTH, TAB_STRIP_HEIGHT,
+    TOOLBAR_HEIGHT, ThemeTokens, derive_initials, derive_tint_rgb, profile_preset,
+    tokens_for_theme,
+};

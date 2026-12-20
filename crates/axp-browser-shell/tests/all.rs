@@ -3,10 +3,12 @@
 use accesskit::Role;
 use axp_browser_present::DamageRect;
 use axp_browser_shell::{
-    ChromeHitTarget, ControlPrivilege, MAX_CONTROL_FRAME_BYTES, PaneRect, ProfileMeta,
-    ShellControlAuth, ShellControlCommand, ShellError, ShellState, SplitAxis, SplitNode, TabItem,
-    Workspace, build_chrome_a11y_tree, decode_control_frame, encode_control_frame, hit_test_chrome,
-    pack_damage_subrect, pane_node_id, render_browser_frame, tab_node_id,
+    ChromeHitTarget, ControlPrivilege, DARK_TOKENS, DevToolsTab, LIGHT_TOKENS,
+    MAX_CONTROL_FRAME_BYTES, MAX_VISIBLE_PROFILE_ROWS, PaneRect, ProfileMeta, ShellControlAuth,
+    ShellControlCommand, ShellError, ShellState, SidebarMode, SplitAxis, SplitNode, TabItem,
+    ThemeMode, Workspace, build_chrome_a11y_tree, compute_chrome_layout, decode_control_frame,
+    encode_control_frame, hit_test_chrome, pack_damage_subrect, pane_node_id, profile_preset,
+    render_browser_frame, tab_node_id,
 };
 
 #[test]
@@ -32,12 +34,7 @@ fn shell_workflow_state_a11y_and_control_end_to_end() {
         split_layout: Some(SplitNode::Leaf { tab_id: 42 }),
     };
     state.add_profile(
-        ProfileMeta {
-            id: "work".to_owned(),
-            display_name: "Work".to_owned(),
-            accent_rgb: [10, 160, 120],
-            is_ephemeral: false,
-        },
+        ProfileMeta::preset("work", "Work", "W", [10, 160, 120], [211, 241, 229], false),
         work_ws,
     );
 
@@ -151,4 +148,162 @@ fn chrome_render_and_tab_click_hit_testing() {
         hit_test_chrome(&layout, tab_rect.x as f32 + 4.0, tab_rect.y as f32 + 4.0),
         ChromeHitTarget::Tab(second_tab)
     );
+}
+
+#[test]
+fn profile_switcher_handles_twelve_plus_profiles_with_search_and_scroll() {
+    let mut state = ShellState::new("personal", Some("https://example.com"));
+    if let Some(p) = state.active_profile_mut()
+        && let Some(preset) = profile_preset("Personal")
+    {
+        p.meta = preset;
+    }
+    for name in ["ML Rust", "Biz Impulse", "Guest"] {
+        let meta = profile_preset(name).expect("preset");
+        let ws = Workspace {
+            id: "main".to_owned(),
+            name: "Main".to_owned(),
+            tabs: vec![TabItem {
+                tab_id: 100,
+                title: name.to_owned(),
+                url: "https://example.org".to_owned(),
+                is_pinned: false,
+                tls_secure: true,
+                agent_active: false,
+            }],
+            active_tab_id: Some(100),
+            split_layout: Some(SplitNode::Leaf { tab_id: 100 }),
+        };
+        state.add_profile(meta, ws);
+    }
+    for idx in 1..=9u64 {
+        let id = format!("client-{idx:02}");
+        let display = format!("Client {idx:02}");
+        let ws = Workspace {
+            id: "main".to_owned(),
+            name: "Main".to_owned(),
+            tabs: vec![TabItem {
+                tab_id: 200 + idx,
+                title: display.clone(),
+                url: format!("https://client-{idx}.example.com"),
+                is_pinned: false,
+                tls_secure: true,
+                agent_active: false,
+            }],
+            active_tab_id: Some(200 + idx),
+            split_layout: Some(SplitNode::Leaf { tab_id: 200 + idx }),
+        };
+        state.add_profile(
+            ProfileMeta::preset(&id, &display, "CL", [54, 86, 198], [224, 230, 255], false),
+            ws,
+        );
+    }
+
+    assert_eq!(state.profiles.len(), 13);
+    assert!(state.toggle_profile_switcher());
+
+    let layout = compute_chrome_layout(&state, 1280, 720);
+    assert!(layout.profile_switcher_popover.is_some());
+    assert_eq!(layout.profile_switcher_rows.len(), MAX_VISIBLE_PROFILE_ROWS);
+    assert_eq!(
+        hit_test_chrome(
+            &layout,
+            layout.profile_button.x as f32 + 4.0,
+            layout.profile_button.y as f32 + 4.0
+        ),
+        ChromeHitTarget::ProfileButton
+    );
+
+    // Scroll down and click the last visible row to switch profile and close popover.
+    state.scroll_profile_switcher(100);
+    assert_eq!(
+        state.profile_switcher.scroll_offset,
+        13 - MAX_VISIBLE_PROFILE_ROWS
+    );
+    let (scrolled_layout, _rgba) = render_browser_frame(&state, 1280, 720, None).expect("render");
+    let (target_id, target_rect) = scrolled_layout
+        .profile_switcher_rows
+        .last()
+        .expect("last row")
+        .clone();
+    assert_eq!(target_id, "client-09");
+    assert_eq!(
+        hit_test_chrome(
+            &scrolled_layout,
+            target_rect.x as f32 + 6.0,
+            target_rect.y as f32 + 6.0
+        ),
+        ChromeHitTarget::ProfileSwitcherItem("client-09".to_owned())
+    );
+    assert!(state.select_profile(&target_id));
+    assert_eq!(state.active_profile_id, "client-09");
+    assert!(!state.profile_switcher.open);
+
+    // Search filter narrows results case-insensitively.
+    state.toggle_profile_switcher();
+    state.profile_switcher.query = "rust".to_owned();
+    let matches = state.filtered_profiles();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].id, "ml-rust");
+}
+
+#[test]
+fn top_tab_strip_renders_zero_sidebar_and_layout_toggle_switches_mode() {
+    let mut state = ShellState::new("default", Some("https://example.com"));
+    state.sidebar_mode = SidebarMode::TopTabStrip;
+
+    let top_layout = compute_chrome_layout(&state, 1200, 720);
+    assert!(top_layout.sidebar.is_none());
+    assert!(top_layout.top_tab_strip.is_some());
+    assert_eq!(top_layout.accent_rail.width, 0);
+    assert_eq!(top_layout.content.x, 0);
+    assert_eq!(top_layout.content.width, 1200);
+    assert_eq!(
+        hit_test_chrome(
+            &top_layout,
+            top_layout.layout_toggle_button.x as f32 + 4.0,
+            top_layout.layout_toggle_button.y as f32 + 4.0
+        ),
+        ChromeHitTarget::LayoutToggle
+    );
+
+    assert_eq!(state.cycle_tab_layout(), SidebarMode::VerticalExpanded);
+    let side_layout = compute_chrome_layout(&state, 1200, 720);
+    assert!(side_layout.sidebar.is_some());
+    assert!(side_layout.top_tab_strip.is_none());
+    assert!(side_layout.content.width < 1200);
+}
+
+#[test]
+fn render_browser_frame_matches_exact_light_and_dark_design_tokens_and_devtools() {
+    let mut state = ShellState::new("personal", Some("https://example.com"));
+    state.devtools.open = true;
+    state.devtools.active_tab = DevToolsTab::Sources;
+    state.sidebar_mode = SidebarMode::VerticalExpanded;
+
+    // Light palette check.
+    state.theme_mode = ThemeMode::Light;
+    let (light_layout, light_rgba) =
+        render_browser_frame(&state, 800, 500, None).expect("light render");
+    let sb = light_layout.sidebar.expect("sidebar");
+    let sb_idx = ((sb.y + 490) * 800 + (sb.x + 2)) as usize * 4;
+    assert_eq!(&light_rgba[sb_idx..sb_idx + 4], &LIGHT_TOKENS.shell);
+    let bar_idx = ((light_layout.omnibox.y + 4) * 800 + (light_layout.omnibox.x + 4)) as usize * 4;
+    assert_eq!(&light_rgba[bar_idx..bar_idx + 4], &LIGHT_TOKENS.panel);
+
+    // Dark palette check.
+    state.theme_mode = ThemeMode::Dark;
+    let (dark_layout, dark_rgba) =
+        render_browser_frame(&state, 800, 500, None).expect("dark render");
+    let dark_sb = dark_layout.sidebar.expect("sidebar");
+    let d_sb_idx = ((dark_sb.y + 490) * 800 + (dark_sb.x + 2)) as usize * 4;
+    assert_eq!(&dark_rgba[d_sb_idx..d_sb_idx + 4], &DARK_TOKENS.shell);
+    let d_bar_idx = ((dark_layout.omnibox.y + 4) * 800 + (dark_layout.omnibox.x + 4)) as usize * 4;
+    assert_eq!(&dark_rgba[d_bar_idx..d_bar_idx + 4], &DARK_TOKENS.panel);
+
+    // Verify all 8 DevTools tabs exist including Sources, Performance, Storage.
+    assert_eq!(DevToolsTab::ALL.len(), 8);
+    assert!(DevToolsTab::ALL.contains(&DevToolsTab::Sources));
+    assert!(DevToolsTab::ALL.contains(&DevToolsTab::Performance));
+    assert!(DevToolsTab::ALL.contains(&DevToolsTab::Storage));
 }
