@@ -7,13 +7,18 @@ use axp_browser_ai::AiRouter;
 use axp_browser_ext::ExtensionBroker;
 use axp_browser_proto::AiMode;
 use axp_browser_sync::{LocalDirBackend, SyncEngine};
+use zeroize::Zeroizing;
 
 use crate::backend_router::EngineBackendRouter;
 use crate::error::HostError;
 use crate::link_router::LinkRouter;
+use crate::os_keyring::{FallbackVaultKeyring, KeyringManager};
 use crate::permissions::AgentGrantBroker;
 
-/// Shared container holding host policy, routing, extension, AI, and sync subsystems.
+const KEYRING_SYNC_SERVICE: &str = "axp-browser-sync-root-key";
+const KEYRING_PASSWORD_SERVICE: &str = "axp-browser-passwords";
+
+/// Shared container holding host policy, routing, extension, AI, sync, and keyring subsystems.
 pub struct HostSubsystems {
     agent_grants: StdMutex<AgentGrantBroker>,
     enforce_agent_grants: AtomicBool,
@@ -22,6 +27,7 @@ pub struct HostSubsystems {
     extensions: StdMutex<ExtensionBroker>,
     ai_router: StdMutex<AiRouter>,
     sync: StdMutex<Option<SyncEngine<LocalDirBackend>>>,
+    keyring: StdMutex<KeyringManager>,
 }
 
 impl HostSubsystems {
@@ -29,6 +35,10 @@ impl HostSubsystems {
     pub fn new(default_profile_id: &str) -> Result<Self, HostError> {
         let extensions =
             ExtensionBroker::new().map_err(|err| HostError::Server(err.to_string()))?;
+        let mut raw_key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *raw_key)
+            .map_err(|err| HostError::Storage(format!("generate keyring fallback key: {err}")))?;
+        let fallback = FallbackVaultKeyring::in_memory(raw_key)?;
         Ok(Self {
             agent_grants: StdMutex::new(AgentGrantBroker::new()),
             enforce_agent_grants: AtomicBool::new(false),
@@ -37,6 +47,7 @@ impl HostSubsystems {
             extensions: StdMutex::new(extensions),
             ai_router: StdMutex::new(AiRouter::new(AiMode::Disabled, None, None)),
             sync: StdMutex::new(None),
+            keyring: StdMutex::new(KeyringManager::new(fallback)),
         })
     }
 
@@ -129,6 +140,64 @@ impl HostSubsystems {
     #[must_use]
     pub fn ai_router(&self) -> &StdMutex<AiRouter> {
         &self.ai_router
+    }
+
+    /// Replace the active [`KeyringManager`].
+    pub fn set_keyring(&self, keyring: KeyringManager) -> Result<(), HostError> {
+        let mut guard = self
+            .keyring
+            .lock()
+            .map_err(|_| HostError::Server("keyring lock poisoned".to_owned()))?;
+        *guard = keyring;
+        Ok(())
+    }
+
+    /// Store a 32-byte `SyncScheduler` root key for `profile_id` via [`KeyringManager`].
+    pub fn store_sync_root_key(&self, profile_id: &str, root_key: &[u8]) -> Result<(), HostError> {
+        let guard = self
+            .keyring
+            .lock()
+            .map_err(|_| HostError::Server("keyring lock poisoned".to_owned()))?;
+        guard.store_secret(KEYRING_SYNC_SERVICE, profile_id, root_key)
+    }
+
+    /// Load a stored `SyncScheduler` root key for `profile_id` via [`KeyringManager`].
+    pub fn load_sync_root_key(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+        let guard = self
+            .keyring
+            .lock()
+            .map_err(|_| HostError::Server("keyring lock poisoned".to_owned()))?;
+        guard.load_secret(KEYRING_SYNC_SERVICE, profile_id)
+    }
+
+    /// Store a `browsr://passwords` secret for `account` via [`KeyringManager`].
+    pub fn store_saved_password(&self, account: &str, secret: &[u8]) -> Result<(), HostError> {
+        let guard = self
+            .keyring
+            .lock()
+            .map_err(|_| HostError::Server("keyring lock poisoned".to_owned()))?;
+        guard.store_secret(KEYRING_PASSWORD_SERVICE, account, secret)
+    }
+
+    /// Load a `browsr://passwords` secret for `account` via [`KeyringManager`].
+    pub fn load_saved_password(
+        &self,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+        let guard = self
+            .keyring
+            .lock()
+            .map_err(|_| HostError::Server("keyring lock poisoned".to_owned()))?;
+        guard.load_secret(KEYRING_PASSWORD_SERVICE, account)
+    }
+
+    /// Borrow the host [`KeyringManager`].
+    #[must_use]
+    pub fn keyring(&self) -> &StdMutex<KeyringManager> {
+        &self.keyring
     }
 
     /// Borrow the optional host [`SyncEngine`] backed by [`LocalDirBackend`].

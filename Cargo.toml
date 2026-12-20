@@ -22,11 +22,11 @@ axp-transport = { version = "0.11.0-beta.1", default-features = false }
 # ml-rust ecosystem (pinned git commits for upstream integration testing prior to crates.io release)
 containr = { git = "https://github.com/ml-rust/containr.git", rev = "2fd9b83", default-features = false, features = ["mp4", "mkv", "hls", "dash"] }
 vidr = { git = "https://github.com/ml-rust/vidr.git", rev = "80991bd", default-features = false, features = ["frame", "vaapi", "videotoolbox", "mediafoundation"] }
-voxr = { git = "https://github.com/ml-rust/voxr.git", rev = "4c069ab", default-features = false, features = ["realtime", "decode"] }
+voxr = { git = "https://github.com/ml-rust/voxr.git", rev = "5c97b92", default-features = false, features = ["realtime", "decode", "audio-out"] }
 sandboxr = { git = "https://github.com/ml-rust/sandboxr.git", rev = "efef8ca", default-features = false, features = ["all-os"] }
 rendr = { git = "https://github.com/ml-rust/rendr.git", rev = "f4fdcb4", default-features = false, features = ["wgpu"] }
 rtcr = { git = "https://github.com/ml-rust/rtcr.git", rev = "a816de7", default-features = false }
-ecmar = { git = "https://github.com/ml-rust/ecmar.git", rev = "462f321", default-features = false }
+ecmar = { git = "https://github.com/ml-rust/ecmar.git", rev = "576d910", default-features = false, features = ["jit"] }
 
 # External dependencies
 accesskit = "0.25.2"

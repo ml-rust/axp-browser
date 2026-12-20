@@ -3021,3 +3021,83 @@ fn assert_canvas_webgl2_and_eme(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn shaped_bidi_and_cjk_layout_and_capture_end_to_end() -> TestResult {
+    use axp_browser_engine_core::{
+        TextDirection, detect_base_direction, measure_text_block, needs_shaping, shape_paragraph,
+    };
+
+    let mixed = "Hello مرحبا 日本語";
+    assert!(needs_shaping(mixed));
+    assert_eq!(detect_base_direction(mixed), TextDirection::Ltr);
+    assert_eq!(detect_base_direction("مرحبا Hello"), TextDirection::Rtl);
+
+    let latin_only = "Hello World";
+    assert!(!needs_shaping(latin_only));
+
+    let (latin_w, _) = measure_text_block(None, "AAA", 16.0, None);
+    let (cjk_w, _) = measure_text_block(None, "日本語", 16.0, None);
+    assert!(
+        cjk_w > latin_w,
+        "expected CJK shaped width ({cjk_w}) > ASCII width ({latin_w})"
+    );
+
+    let runs = shape_paragraph(mixed, TextDirection::Ltr, 16.0);
+    assert!(runs.iter().any(|r| r.direction == TextDirection::Rtl));
+
+    let html = format!(
+        r#"<!doctype html><html><body style="font-size: 16px;">
+            <p id="mixed">{mixed}</p>
+            <p id="rtl">السلام عليكم</p>
+        </body></html>"#
+    );
+    let (mut host_tx, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let renderer_task =
+        tokio::spawn(async move { renderer.serve_loop(renderer_tx, "bidi-test").await });
+
+    host_tx.handshake_host("bidi-test").await?;
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 1,
+            command: HostToRenderer::OpenUrl {
+                tab_id: 1,
+                url: "https://example.test/bidi".to_owned(),
+                html: Some(html),
+                local_storage_seed: Vec::new(),
+            },
+        })
+        .await?;
+    let frame_id = match host_tx.recv_response().await?.reply {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => return Err(format!("unexpected OpenUrl reply: {other:?}").into()),
+    };
+
+    host_tx
+        .send_request(&WireRequest {
+            request_id: 2,
+            command: HostToRenderer::Capture {
+                frame_id,
+                max_width: 320,
+                max_height: 160,
+            },
+        })
+        .await?;
+    match host_tx.recv_response().await?.reply {
+        RendererToHost::CaptureFrame {
+            width,
+            height,
+            rgba,
+            ..
+        } => {
+            assert_eq!((width, height), (320, 160));
+            assert_eq!(rgba.len(), 320 * 160 * 4);
+        }
+        other => return Err(format!("unexpected Capture reply: {other:?}").into()),
+    }
+
+    drop(host_tx);
+    renderer_task.await??;
+    Ok(())
+}

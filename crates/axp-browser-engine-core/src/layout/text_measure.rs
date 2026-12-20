@@ -3,6 +3,10 @@
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 
+use crate::text_shaping::{
+    ScriptKind, ShapedRun, detect_base_direction, needs_shaping, shape_paragraph,
+};
+
 /// Fallback horizontal advance multiplier when a glyph metric is unavailable.
 const FALLBACK_ADVANCE_FACTOR: f32 = 0.5;
 /// Fallback line height multiplier when font metrics are unavailable.
@@ -48,9 +52,52 @@ pub(crate) fn line_height_px(font: Option<&FontRef<'_>>, font_px: f32) -> f32 {
 }
 
 /// Measure a single line's horizontal advance width in CSS pixels.
+///
+/// Uses [`shape_paragraph`] for lines containing Arabic/Jawi, Hebrew, CJK,
+/// Devanagari, or Emoji so shaped and full-width runs report accurate widths.
 #[must_use]
 fn measure_line_width(font: Option<&FontRef<'_>>, line: &str, font_px: f32) -> f32 {
+    if !font_px.is_finite() || font_px <= 0.0 || line.is_empty() {
+        return 0.0;
+    }
+    if needs_shaping(line) {
+        let base_dir = detect_base_direction(line);
+        let runs = shape_paragraph(line, base_dir, font_px);
+        return runs
+            .iter()
+            .map(|run| shaped_run_width(font, run, font_px))
+            .sum();
+    }
     line.chars().map(|ch| char_advance(font, ch, font_px)).sum()
+}
+
+fn shaped_run_width(font: Option<&FontRef<'_>>, run: &ShapedRun, font_px: f32) -> f32 {
+    let Some(f) = font else {
+        return run.advance_px;
+    };
+    let charmap = f.charmap();
+    let is_complex = matches!(
+        run.script,
+        ScriptKind::Arabic
+            | ScriptKind::Hebrew
+            | ScriptKind::Cjk
+            | ScriptKind::Devanagari
+            | ScriptKind::Emoji
+    );
+    if is_complex {
+        let all_mapped = run
+            .text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .all(|ch| charmap.map(ch).is_some_and(|gid| gid.to_u32() != 0));
+        if !all_mapped {
+            return run.advance_px;
+        }
+    }
+    run.text
+        .chars()
+        .map(|ch| char_advance(font, ch, font_px))
+        .sum()
 }
 
 /// Wrap `text` into borrowed line slices fitting within `max_width` CSS pixels.
@@ -85,6 +132,24 @@ pub fn wrap_text_lines<'a>(
     lines
 }
 
+fn char_advance_for_wrap(font: Option<&FontRef<'_>>, ch: char, font_px: f32) -> f32 {
+    if !font_px.is_finite() || font_px <= 0.0 {
+        return 0.0;
+    }
+    let mut buf = [0u8; 4];
+    let s = ch.encode_utf8(&mut buf);
+    if needs_shaping(s) {
+        let missing = font.is_none_or(|f| f.charmap().map(ch).is_none_or(|g| g.to_u32() == 0));
+        if missing {
+            return shape_paragraph(s, detect_base_direction(s), font_px)
+                .iter()
+                .map(|r| r.advance_px)
+                .sum();
+        }
+    }
+    char_advance(font, ch, font_px)
+}
+
 fn wrap_paragraph<'a>(
     font: Option<&FontRef<'_>>,
     para: &'a str,
@@ -100,7 +165,7 @@ fn wrap_paragraph<'a>(
 
     for (byte_idx, ch) in iter {
         let ch_len = ch.len_utf8();
-        let adv = f64::from(char_advance(font, ch, font_px));
+        let adv = f64::from(char_advance_for_wrap(font, ch, font_px));
 
         if line_width + adv > max_width && byte_idx > line_start {
             if let (Some(brk_end), Some(brk_next)) = (last_break_end, last_break_next) {

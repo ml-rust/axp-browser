@@ -19,8 +19,9 @@ use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::images::{DecodedImage, DecodedImageCache};
 use crate::layout::{LayoutBox, LayoutTree, Viewport, line_height_px, wrap_text_lines};
+use crate::text_shaping::{TextDirection, detect_base_direction, shape_paragraph};
 
-use super::glyphs::{append_text_run, scaled_ascent};
+use super::glyphs::{append_text_run_advancing, scaled_ascent};
 
 /// Maximum pixel width or height permitted for a software capture buffer.
 pub const MAX_CAPTURE_DIM: u32 = 4_096;
@@ -503,6 +504,7 @@ fn paint_text_with_font(
     let font_px = (b.font_size.max(6.0) * scale_min).min(256.0);
     let ascent = scaled_ascent(font, font_px).min(rect.height());
     let line_h = f64::from(line_height_px(Some(font), font_px)).max(1.0);
+    let base_dir = detect_base_direction(text);
     let lines = wrap_text_lines(Some(font), text, font_px, rect.width());
     let mut path = BezPath::new();
     let mut emitted = false;
@@ -511,10 +513,32 @@ fn paint_text_with_font(
         if baseline_y - ascent > rect.y1 + line_h {
             break;
         }
-        if append_text_run(
-            font, line_text, font_px, rect.x0, baseline_y, rect.x1, &mut path,
-        ) {
-            emitted = true;
+        let runs = shape_paragraph(line_text, base_dir, font_px);
+        let mut pen_x = rect.x0;
+        for run in runs {
+            if pen_x > rect.x1 {
+                break;
+            }
+            let visual_text: std::borrow::Cow<'_, str> = if run.direction == TextDirection::Rtl {
+                std::borrow::Cow::Owned(run.text.chars().rev().collect())
+            } else {
+                std::borrow::Cow::Borrowed(&run.text)
+            };
+            let (run_emitted, next_x) = append_text_run_advancing(
+                font,
+                &visual_text,
+                font_px,
+                pen_x,
+                baseline_y,
+                rect.x1,
+                &mut path,
+            );
+            if run_emitted {
+                emitted = true;
+                pen_x = next_x;
+            } else {
+                pen_x = pen_x.max(next_x).max(pen_x + f64::from(run.advance_px));
+            }
         }
     }
     if emitted {

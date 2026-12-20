@@ -14,7 +14,7 @@ const MAX_GLYPHS_PER_RUN: usize = 2_048;
 /// or `MAX_GLYPHS_PER_RUN` characters have been visited.
 /// Uses OpenType-to-viewport Y inversion (`baseline_y - y`). Returns `true` if at least one
 /// glyph outline was emitted.
-pub(super) fn append_text_run(
+pub(super) fn append_text_run_advancing(
     font: &FontRef<'_>,
     text: &str,
     font_px: f32,
@@ -22,7 +22,7 @@ pub(super) fn append_text_run(
     baseline_y: f64,
     max_x: f64,
     out: &mut BezPath,
-) -> bool {
+) -> (bool, f64) {
     if text.is_empty()
         || !font_px.is_finite()
         || font_px <= 0.0
@@ -30,7 +30,7 @@ pub(super) fn append_text_run(
         || !baseline_y.is_finite()
         || !max_x.is_finite()
     {
-        return false;
+        return (false, start_x);
     }
     let size = Size::new(font_px);
     let location = LocationRef::default();
@@ -71,7 +71,7 @@ pub(super) fn append_text_run(
             pen_x += fallback_advance;
         }
     }
-    emitted
+    (emitted, pen_x)
 }
 
 /// Return the scaled ascender height in pixels for `font_px`, falling back to `0.8 * font_px`.

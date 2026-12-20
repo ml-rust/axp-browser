@@ -32,6 +32,7 @@ mod rendr_bridge;
 mod session_journal;
 mod sideband_bridge;
 mod tokens;
+mod webgl2_wgpu;
 mod window_manager;
 
 pub use a11y::{build_chrome_a11y_tree, pane_node_id, tab_node_id};
@@ -86,5 +87,9 @@ pub use tokens::{
     PHONE_TOOLBAR_HEIGHT, POPOVER_RADIUS_PX, PROFILE_CARD_RADIUS_PX, ProfileSwitcherState,
     SIDEBAR_COMPACT_WIDTH, SIDEBAR_EXPANDED_WIDTH, TAB_RADIUS_PX, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT,
     ThemeTokens, derive_initials, derive_tint_rgb, ease_standard, profile_preset, tokens_for_theme,
+};
+pub use webgl2_wgpu::{
+    MAX_WEBGL2_VERTICES, WEBGL2_TRIANGLE_WGSL, WEBGL2_VERTEX_STRIDE, WebGl2Vertex,
+    WebGl2WgpuPipeline,
 };
 pub use window_manager::{ShellWindowId, WindowManager};

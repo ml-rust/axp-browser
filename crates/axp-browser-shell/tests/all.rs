@@ -853,3 +853,116 @@ fn rendr_shell_compositor_sync_skips_static_redraws() {
     assert_eq!(second.dirty_tiles, 0);
     assert_eq!(comp.last_dirty_tiles(), 0);
 }
+
+#[test]
+fn shell_app_wires_window_manager_file_dialog_and_skip_upload() {
+    use std::path::PathBuf;
+
+    use axp_browser_shell::{MockFileDialogBackend, ShellApp, ShellLaunchConfig};
+
+    let cfg = ShellLaunchConfig {
+        profile: "work".to_owned(),
+        initial_url: Some("https://example.test".to_owned()),
+        width: 640,
+        height: 480,
+        ..ShellLaunchConfig::default()
+    };
+    let mut app = ShellApp::new(cfg);
+
+    // WindowManager starts with the primary window and opens new windows cleanly.
+    assert_eq!(app.window_manager().window_count(), 1);
+    let w2 = app.open_new_window();
+    assert_eq!(app.window_manager().window_count(), 2);
+    assert_eq!(app.window_manager().active_window_id(), Some(w2));
+
+    // FileDialogBackend handles SavePage dialog requests end-to-end.
+    let mock = MockFileDialogBackend::with_responses([Some(PathBuf::from("/tmp/saved-page.html"))]);
+    app.set_file_dialog_backend(Box::new(mock));
+    let chosen = app
+        .trigger_save_page_dialog()
+        .expect("save page dialog succeeds");
+    assert_eq!(chosen, Some(PathBuf::from("/tmp/saved-page.html")));
+
+    // First composite uploads; second static composite skips upload_damage.
+    app.composite_and_upload().expect("first composite");
+    assert!(!app.last_upload_skipped());
+    app.composite_and_upload().expect("second static composite");
+    assert!(app.last_upload_skipped());
+}
+
+#[test]
+fn webgl2_wgpu_pipeline_validates_shader_and_rejects_bad_vertex_count() {
+    use axp_browser_shell::{WEBGL2_TRIANGLE_WGSL, WebGl2Vertex, WebGl2WgpuPipeline};
+
+    assert!(WEBGL2_TRIANGLE_WGSL.contains("fn vs_main"));
+    assert!(WEBGL2_TRIANGLE_WGSL.contains("fn fs_main"));
+
+    let v = WebGl2Vertex {
+        position: [0.0, 0.5],
+        color: [1.0, 0.5, 0.25, 1.0],
+    };
+    assert_eq!(v.to_le_bytes().len(), 24);
+
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: true,
+        ..Default::default()
+    }))
+    .or_else(|_| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+    });
+    let Ok(adapter) = adapter else {
+        return;
+    };
+    let Ok((device, queue)) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let pipeline = WebGl2WgpuPipeline::new(&device, format);
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("webgl2-it-target"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let tri = [
+        WebGl2Vertex {
+            position: [-1.0, -1.0],
+            color: [1.0, 0.0, 0.0, 1.0],
+        },
+        WebGl2Vertex {
+            position: [1.0, -1.0],
+            color: [0.0, 1.0, 0.0, 1.0],
+        },
+        WebGl2Vertex {
+            position: [0.0, 1.0],
+            color: [0.0, 0.0, 1.0, 1.0],
+        },
+    ];
+    pipeline
+        .render_triangles_to_texture(&device, &queue, &target, [0.0, 0.0, 0.0, 1.0], &tri)
+        .expect("draw succeeds");
+    assert!(
+        pipeline
+            .render_triangles_to_texture(&device, &queue, &target, [0.0; 4], &tri[..1])
+            .is_err()
+    );
+}

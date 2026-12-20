@@ -14,26 +14,26 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::app_input::{
+    ChromeClickOutcome, ContextMenuPointerOutcome, apply_chrome_left_click, apply_chrome_wheel,
     apply_context_menu_key, apply_context_menu_pointer, apply_find_bar_key,
     apply_internal_editor_key, apply_primary_shortcut, apply_profile_switcher_key,
-    translate_page_key,
+    is_new_window_shortcut, save_page_dialog_request, translate_page_key,
 };
 use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
 use crate::chrome_icons::build_browsr_window_icon;
 use crate::chrome_paint::render_browser_frame_with_interaction;
 use crate::control::{ControlEndpoint, ControlSender};
 use crate::error::ShellError;
+use crate::file_dialog::{FileDialogBackend, OsFileDialogBackend};
 use crate::gpu::GpuCompositor;
 use crate::interaction::UiInteractionState;
-use crate::internal_pages::{
-    apply_internal_action, hit_test_internal_page, is_internal_url, open_or_focus_settings,
-    toggle_theme_mode,
-};
+use crate::internal_pages::{apply_internal_action, hit_test_internal_page, is_internal_url};
 use crate::model::ShellState;
 use crate::omnibox::{OmniboxKeyOutcome, blur_omnibox_for_content_click, handle_omnibox_key};
 use crate::rendr_bridge::RendrShellCompositor;
 use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
 use crate::tokens::tokens_for_theme;
+use crate::window_manager::{ShellWindowId, WindowManager};
 
 /// Startup configuration for launching the desktop shell window.
 #[derive(Clone, PartialEq, Eq)]
@@ -65,6 +65,8 @@ pub struct ShellApp {
     config: ShellLaunchConfig,
     /// In-memory desktop shell state (`Profile -> Workspace -> Tab`).
     pub state: ShellState,
+    window_manager: WindowManager,
+    file_dialog: Box<dyn FileDialogBackend>,
     window: Option<Arc<Window>>,
     compositor: Option<GpuCompositor>,
     rendr_compositor: Option<RendrShellCompositor>,
@@ -76,6 +78,8 @@ pub struct ShellApp {
     last_pointer_phys: (f64, f64),
     latest_web_frame: Option<(u32, u32, Vec<u8>)>,
     last_layout: Option<ChromeLayout>,
+    chrome_dirty: bool,
+    last_upload_skipped: bool,
     interaction: UiInteractionState,
     pending_inputs: Vec<ViewerInputEvent>,
     init_error: Option<ShellError>,
@@ -86,6 +90,8 @@ impl ShellApp {
     #[must_use]
     pub fn new(config: ShellLaunchConfig) -> Self {
         let state = ShellState::new(&config.profile, config.initial_url.as_deref());
+        let mut window_manager = WindowManager::new();
+        window_manager.create_window(&config.profile, config.initial_url.as_deref());
         let interaction = UiInteractionState::settled_for(&state);
         let transform = ViewportTransform {
             viewport_revision: 1,
@@ -98,6 +104,8 @@ impl ShellApp {
         Self {
             config,
             state,
+            window_manager,
+            file_dialog: Box::new(OsFileDialogBackend),
             window: None,
             compositor: None,
             rendr_compositor: None,
@@ -109,10 +117,89 @@ impl ShellApp {
             last_pointer_phys: (0.0, 0.0),
             latest_web_frame: None,
             last_layout: None,
+            chrome_dirty: true,
+            last_upload_skipped: false,
             interaction,
             pending_inputs: Vec::new(),
             init_error: None,
         }
+    }
+
+    /// Replace the active [`FileDialogBackend`] (used by tests to inject mocks).
+    pub fn set_file_dialog_backend(&mut self, backend: Box<dyn FileDialogBackend>) {
+        self.file_dialog = backend;
+    }
+
+    /// Borrow the multi-window [`WindowManager`].
+    #[must_use]
+    pub fn window_manager(&self) -> &WindowManager {
+        &self.window_manager
+    }
+
+    /// Open a new independent window entry in [`WindowManager`] for the active profile.
+    pub fn open_new_window(&mut self) -> ShellWindowId {
+        let profile = self.state.active_profile_id.clone();
+        self.window_manager.create_window(&profile, None)
+    }
+
+    /// Present the save-page file picker using the configured [`FileDialogBackend`].
+    pub fn trigger_save_page_dialog(&mut self) -> Result<Option<PathBuf>, ShellError> {
+        let req = save_page_dialog_request();
+        self.file_dialog.pick(&req)
+    }
+
+    /// Return `true` when the most recent `composite_and_upload` skipped `upload_damage`.
+    #[must_use]
+    pub fn last_upload_skipped(&self) -> bool {
+        self.last_upload_skipped
+    }
+
+    /// Run a frame composite check, skipping `upload_damage` when nothing is dirty.
+    pub fn composite_and_upload(&mut self) -> Result<(), ShellError> {
+        let width = self.transform.width.max(1);
+        let height = self.transform.height.max(1);
+        self.state.context_menu.viewport = Some((width, height));
+        let web_pane = self
+            .latest_web_frame
+            .as_ref()
+            .map(|(pw, ph, rgba)| (*pw, *ph, rgba.as_slice()));
+        let (layout, rgba) = render_browser_frame_with_interaction(
+            &self.state,
+            &self.interaction,
+            width,
+            height,
+            web_pane,
+        )?;
+        let tokens = tokens_for_theme(self.state.theme_mode);
+        let rc = match self.rendr_compositor.as_mut() {
+            Some(existing) => existing,
+            None => self
+                .rendr_compositor
+                .insert(RendrShellCompositor::new(&layout, &tokens)?),
+        };
+        let stats = rc.sync_frame(&layout, &tokens, web_pane)?;
+        let can_skip = stats.dirty_tiles == 0 && !self.chrome_dirty && self.last_layout.is_some();
+        self.last_layout = Some(layout);
+        if can_skip {
+            self.last_upload_skipped = true;
+            return Ok(());
+        }
+        if let Some(comp) = self.compositor.as_mut() {
+            comp.upload_damage(
+                width,
+                height,
+                &rgba,
+                DamageRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+            )?;
+        }
+        self.chrome_dirty = false;
+        self.last_upload_skipped = false;
+        Ok(())
     }
 
     /// Attach an [`EventLoopProxy`] used to receive frames from a background sideband bridge.
@@ -218,6 +305,11 @@ impl ShellApp {
     }
 
     fn handle_key_event(&mut self, event: &KeyEvent) {
+        if is_new_window_shortcut(self.modifiers, event) {
+            self.open_new_window();
+            self.request_redraw_with_chrome();
+            return;
+        }
         if apply_primary_shortcut(&mut self.state, self.modifiers, event) {
             self.request_redraw_with_chrome();
             return;
@@ -261,47 +353,8 @@ impl ShellApp {
         translate_page_key(event, &mut self.pending_inputs);
     }
 
-    fn composite_and_upload(&mut self) -> Result<(), ShellError> {
-        let width = self.transform.width.max(1);
-        let height = self.transform.height.max(1);
-        self.state.context_menu.viewport = Some((width, height));
-        let web_pane = self
-            .latest_web_frame
-            .as_ref()
-            .map(|(pw, ph, rgba)| (*pw, *ph, rgba.as_slice()));
-        let (layout, rgba) = render_browser_frame_with_interaction(
-            &self.state,
-            &self.interaction,
-            width,
-            height,
-            web_pane,
-        )?;
-        let tokens = tokens_for_theme(self.state.theme_mode);
-        let rc = match self.rendr_compositor.as_mut() {
-            Some(existing) => existing,
-            None => self
-                .rendr_compositor
-                .insert(RendrShellCompositor::new(&layout, &tokens)?),
-        };
-        let _ = rc.sync_frame(&layout, &tokens, web_pane)?;
-        self.last_layout = Some(layout);
-        if let Some(comp) = self.compositor.as_mut() {
-            comp.upload_damage(
-                width,
-                height,
-                &rgba,
-                DamageRect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                },
-            )?;
-        }
-        Ok(())
-    }
-
     fn request_redraw_with_chrome(&mut self) {
+        self.chrome_dirty = true;
         self.interaction.sync_from_state(&self.state);
         if let Err(err) = self.composite_and_upload() {
             self.init_error = Some(err);
@@ -322,9 +375,19 @@ impl ShellApp {
             self.last_pointer_phys.0 as f32,
             self.last_pointer_phys.1 as f32,
         );
-        if apply_context_menu_pointer(&mut self.state, cx, cy, is_right_press, is_left_press) {
-            self.request_redraw_with_chrome();
-            return;
+        match apply_context_menu_pointer(&mut self.state, cx, cy, is_right_press, is_left_press) {
+            ContextMenuPointerOutcome::Ignored => {}
+            ContextMenuPointerOutcome::Redraw => {
+                self.request_redraw_with_chrome();
+                return;
+            }
+            ContextMenuPointerOutcome::SavePage => {
+                if let Err(err) = self.trigger_save_page_dialog() {
+                    self.init_error = Some(err);
+                }
+                self.request_redraw_with_chrome();
+                return;
+            }
         }
         if is_left_press
             && self.state.profile_switcher.open
@@ -354,63 +417,16 @@ impl ShellApp {
     }
 
     fn dispatch_chrome_left_click(&mut self, hit: ChromeHitTarget) {
-        match hit {
-            ChromeHitTarget::Tab(tab_id) => {
-                self.state.custom_rule_editor_focused = false;
-                let profile_id = self.state.active_profile_id.clone();
-                if let Some(ws_id) = self.state.active_workspace().map(|ws| ws.id.clone()) {
-                    let _ = self.state.switch_to(&profile_id, &ws_id, Some(tab_id));
-                }
+        match apply_chrome_left_click(&mut self.state, hit) {
+            ChromeClickOutcome::None => {}
+            ChromeClickOutcome::Redraw => self.request_redraw_with_chrome(),
+            ChromeClickOutcome::Takeover {
+                tab_id,
+                agent_active,
+            } => {
+                self.send_takeover_command(tab_id, agent_active);
                 self.request_redraw_with_chrome();
             }
-            ChromeHitTarget::Omnibox => {
-                self.state.custom_rule_editor_focused = false;
-                self.state.omnibox.focused = true;
-                self.request_redraw_with_chrome();
-            }
-            ChromeHitTarget::ThemeToggle => {
-                toggle_theme_mode(&mut self.state);
-                self.request_redraw_with_chrome();
-            }
-            ChromeHitTarget::SettingsButton => {
-                open_or_focus_settings(&mut self.state);
-                self.request_redraw_with_chrome();
-            }
-            ChromeHitTarget::Home => {
-                self.state.open_home();
-                self.request_redraw_with_chrome();
-            }
-            ChromeHitTarget::NewTabButton => {
-                self.state.open_tab("New Tab", "about:blank");
-                self.request_redraw_with_chrome();
-            }
-            ChromeHitTarget::LayoutToggle => {
-                self.state.cycle_tab_layout();
-                self.request_redraw_with_chrome();
-            }
-            ChromeHitTarget::ProfileButton => {
-                self.state.toggle_profile_switcher();
-                self.request_redraw_with_chrome();
-            }
-            ChromeHitTarget::ProfileSwitcherItem(profile_id) => {
-                if self.state.select_profile(&profile_id) {
-                    self.state.custom_rule_editor_focused = false;
-                    self.request_redraw_with_chrome();
-                }
-            }
-            ChromeHitTarget::TakeoverBanner => {
-                if let Some((tab_id, new_agent_active)) = self.toggle_active_tab_agent() {
-                    self.send_takeover_command(tab_id, new_agent_active);
-                    self.request_redraw_with_chrome();
-                }
-            }
-            ChromeHitTarget::DevToolsTab(tab) => {
-                self.state.devtools.set_active_tab(tab);
-                self.request_redraw_with_chrome();
-            }
-            ChromeHitTarget::ContentPane { .. }
-            | ChromeHitTarget::ChromeBackground
-            | ChromeHitTarget::DevToolsBody => {}
         }
     }
 
@@ -467,14 +483,6 @@ impl ShellApp {
         self.pending_inputs.push(ev);
     }
 
-    fn toggle_active_tab_agent(&mut self) -> Option<(u64, bool)> {
-        let ws = self.state.active_workspace_mut()?;
-        let active_id = ws.active_tab_id?;
-        let tab = ws.tabs.iter_mut().find(|t| t.tab_id == active_id)?;
-        tab.agent_active = !tab.agent_active;
-        Some((tab.tab_id, tab.agent_active))
-    }
-
     fn send_control_command(&mut self, command: ShellControlCommand) {
         if self.control_sender.is_none() {
             let (Some(endpoint), Some(token)) = (
@@ -499,46 +507,13 @@ impl ShellApp {
         self.send_control_command(command);
     }
 
-    fn wheel_row_delta(delta: MouseScrollDelta) -> isize {
-        match delta {
-            MouseScrollDelta::LineDelta(_, ly) if ly < 0.0 => 1,
-            MouseScrollDelta::LineDelta(_, ly) if ly > 0.0 => -1,
-            MouseScrollDelta::PixelDelta(pos) if pos.y < 0.0 => 1,
-            MouseScrollDelta::PixelDelta(pos) if pos.y > 0.0 => -1,
-            _ => 0,
-        }
-    }
-
     fn handle_wheel(&mut self, delta: MouseScrollDelta) {
         let (cx, cy) = self.transform.physical_to_css(
             self.last_pointer_phys.0 as f32,
             self.last_pointer_phys.1 as f32,
         );
-        if self.state.profile_switcher.open
-            && let Some(popover) = self
-                .last_layout
-                .as_ref()
-                .and_then(|l| l.profile_switcher_popover)
-            && popover.contains(cx, cy)
-        {
-            let row_delta = Self::wheel_row_delta(delta);
-            if row_delta != 0 {
-                self.state.scroll_profile_switcher(row_delta);
-                self.request_redraw_with_chrome();
-            }
-            return;
-        }
-        if self.state.devtools.open
-            && let Some(dock) = self.last_layout.as_ref().and_then(|l| l.devtools_dock)
-            && dock.contains(cx, cy)
-        {
-            let row_delta = Self::wheel_row_delta(delta);
-            if row_delta != 0 {
-                let body_h = dock.height.saturating_sub(56);
-                let visible = usize::try_from((body_h / 18).max(1)).unwrap_or(1);
-                self.state.devtools.scroll_rows(row_delta, visible);
-                self.request_redraw_with_chrome();
-            }
+        if apply_chrome_wheel(&mut self.state, self.last_layout.as_ref(), cx, cy, delta) {
+            self.request_redraw_with_chrome();
             return;
         }
         let (dx, dy) = match delta {
@@ -552,6 +527,7 @@ impl ShellApp {
     }
 
     fn handle_resize(&mut self, event_loop: &ActiveEventLoop, width: u32, height: u32) {
+        self.chrome_dirty = true;
         self.update_viewport_size(width, height);
         if let Some(comp) = self.compositor.as_mut() {
             comp.resize(width, height);
@@ -560,6 +536,7 @@ impl ShellApp {
     }
 
     fn handle_scale_factor_changed(&mut self, event_loop: &ActiveEventLoop, scale_factor: f64) {
+        self.chrome_dirty = true;
         let s = scale_factor as f32;
         if s.is_finite() && s > 0.0 {
             self.transform.scale = s;
@@ -640,6 +617,7 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 devtools,
             } => {
                 self.latest_web_frame = Some((width, height, rgba));
+                self.chrome_dirty = true;
                 if let Some(snapshot) = devtools {
                     self.state.devtools.apply_snapshot(*snapshot);
                 }
@@ -724,6 +702,9 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
             }
             WindowEvent::RedrawRequested => {
                 let animating = self.interaction.step(Instant::now());
+                if animating {
+                    self.chrome_dirty = true;
+                }
                 if (self.last_layout.is_none() || animating)
                     && let Err(err) = self.composite_and_upload()
                 {

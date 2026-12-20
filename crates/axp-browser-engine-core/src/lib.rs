@@ -64,7 +64,9 @@ pub use project::{
 pub use raster::{
     MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, PaintContext, RasterFrame, render_rgba_with_resources,
 };
-pub use text_shaping::{ScriptKind, ShapedRun, TextDirection, shape_paragraph};
+pub use text_shaping::{
+    ScriptKind, ShapedRun, TextDirection, detect_base_direction, needs_shaping, shape_paragraph,
+};
 pub use webgl2::{
     ARRAY_BUFFER, COLOR_BUFFER_BIT, COMPILE_STATUS, DEPTH_BUFFER_BIT, DYNAMIC_DRAW,
     ELEMENT_ARRAY_BUFFER, FLOAT, FRAGMENT_SHADER, LINK_STATUS, MAX_BUFFERS, MAX_PROGRAMS,

@@ -110,6 +110,34 @@ struct RawRun {
     script: ScriptKind,
 }
 
+/// Return `true` when `text` contains any complex, RTL, CJK, Devanagari, or Emoji script.
+#[must_use]
+pub fn needs_shaping(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            classify_char(ch),
+            ScriptKind::Arabic
+                | ScriptKind::Hebrew
+                | ScriptKind::Cjk
+                | ScriptKind::Devanagari
+                | ScriptKind::Emoji
+        )
+    })
+}
+
+/// Detect the paragraph base direction from the first strong BiDi character.
+#[must_use]
+pub fn detect_base_direction(text: &str) -> TextDirection {
+    for ch in text.chars() {
+        match classify_bidi(ch, classify_char(ch)) {
+            BidiClass::StrongR => return TextDirection::Rtl,
+            BidiClass::StrongL => return TextDirection::Ltr,
+            BidiClass::Numeric | BidiClass::Neutral => {}
+        }
+    }
+    TextDirection::Ltr
+}
+
 /// Itemize, shape, and visually reorder a paragraph according to UAX #9 rules.
 #[must_use]
 pub fn shape_paragraph(text: &str, base_dir: TextDirection, font_size: f32) -> Vec<ShapedRun> {

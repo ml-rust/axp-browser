@@ -5618,3 +5618,57 @@ fn keyring_manager_fallback_round_trip_and_redacted_debug() -> Result<(), HostEr
     );
     Ok(())
 }
+
+#[test]
+fn host_subsystems_keyring_round_trips_sync_key_and_saved_password() -> Result<(), HostError> {
+    use axp_browser_host::{FallbackVaultKeyring, HostSubsystems, KeyringBackend, KeyringManager};
+    use zeroize::Zeroizing;
+
+    struct DisabledOsKeyring;
+
+    impl KeyringBackend for DisabledOsKeyring {
+        fn store_secret(
+            &self,
+            _service: &str,
+            _account: &str,
+            _secret: &[u8],
+        ) -> Result<(), HostError> {
+            Err(HostError::Storage("os keyring unavailable".to_owned()))
+        }
+
+        fn load_secret(
+            &self,
+            _service: &str,
+            _account: &str,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+            Err(HostError::Storage("os keyring unavailable".to_owned()))
+        }
+
+        fn delete_secret(&self, _service: &str, _account: &str) -> Result<bool, HostError> {
+            Err(HostError::Storage("os keyring unavailable".to_owned()))
+        }
+    }
+
+    let subsystems = HostSubsystems::new("default")?;
+    let fallback = FallbackVaultKeyring::in_memory(Zeroizing::new([0x7Au8; 32]))?;
+    subsystems.set_keyring(KeyringManager::with_backends(
+        Box::new(DisabledOsKeyring),
+        fallback,
+    ))?;
+
+    let sync_root_key = [0x11u8; 32];
+    subsystems.store_sync_root_key("default", &sync_root_key)?;
+    let loaded_key = subsystems
+        .load_sync_root_key("default")?
+        .expect("sync root key must load");
+    assert_eq!(loaded_key.as_slice(), &sync_root_key);
+
+    let password = b"correct-horse-battery-staple";
+    subsystems.store_saved_password("alice@example.test", password)?;
+    let loaded_pw = subsystems
+        .load_saved_password("alice@example.test")?
+        .expect("saved password must load");
+    assert_eq!(loaded_pw.as_slice(), password);
+
+    Ok(())
+}
