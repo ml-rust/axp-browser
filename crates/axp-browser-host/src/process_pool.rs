@@ -418,6 +418,27 @@ impl SiteProcessPool {
         Some(prev)
     }
 
+    /// Forcefully reclaim `slot_id`, clearing any remaining key, tab, and OOPIF mappings
+    /// pointing to it. Returns the removed [`SiteInstanceKey`] if the slot existed.
+    pub fn reclaim_slot(&mut self, slot_id: ProcessSlotId) -> Option<SiteInstanceKey> {
+        if let Some(tabs) = self.slot_tabs.remove(&slot_id) {
+            for tab_id in tabs {
+                self.tab_slot.remove(&tab_id);
+                self.bfcache.remove(&tab_id);
+            }
+        }
+        self.tab_slot.retain(|_, &mut s| s != slot_id);
+        if let Some(frames) = self.slot_oopif_frames.remove(&slot_id) {
+            for frame_id in frames {
+                self.oopif_frame_slot.remove(&frame_id);
+            }
+        }
+        self.oopif_frame_slot.retain(|_, &mut s| s != slot_id);
+        let key = self.slot_to_key.remove(&slot_id)?;
+        self.key_to_slot.remove(&key);
+        Some(key)
+    }
+
     fn has_oopif_frames(&self, slot_id: ProcessSlotId) -> bool {
         self.slot_oopif_frames
             .get(&slot_id)
@@ -441,5 +462,69 @@ impl SiteProcessPool {
             tabs.remove(&tab_id);
         }
         self.maybe_reclaim_slot(slot_id);
+    }
+}
+
+/// Extract a canonical serialized origin (`scheme://host[:port]`) from `url`,
+/// stripping userinfo, lowercasing scheme/host, normalizing IPv6, and dropping default ports.
+pub(crate) fn origin_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+        let scheme = scheme_raw.to_ascii_lowercase();
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if !scheme.is_empty() && !authority.is_empty() {
+            if let Some(normalized) = normalize_origin_authority(&scheme, authority) {
+                return normalized;
+            }
+            return format!("{scheme}://{}", authority.to_ascii_lowercase());
+        }
+    }
+    if trimmed.is_empty() {
+        "about:blank".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn normalize_origin_authority(scheme: &str, authority: &str) -> Option<String> {
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, rest)) => rest,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+    let default_port = match scheme {
+        "http" => Some(80u16),
+        "https" => Some(443u16),
+        _ => None,
+    };
+    let (host_raw, port, is_ipv6) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let host = &after_open[..close];
+        let tail = &after_open[close + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?.parse::<u16>().ok()?)
+        };
+        (host, port, true)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        (h, Some(p.parse::<u16>().ok()?), false)
+    } else {
+        (host_port, None, false)
+    };
+    if host_raw.is_empty() {
+        return None;
+    }
+    let host = host_raw.to_ascii_lowercase();
+    let formatted_host = if is_ipv6 || host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    match port {
+        Some(p) if default_port != Some(p) => Some(format!("{scheme}://{formatted_host}:{p}")),
+        _ => Some(format!("{scheme}://{formatted_host}")),
     }
 }

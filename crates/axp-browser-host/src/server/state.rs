@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_browser_net::{TransferBroker, TransferLimits};
 use axp_browser_proto::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
@@ -19,7 +18,10 @@ use crate::control::ControlArbiter;
 use crate::error::HostError;
 use crate::frame_tree::{FrameEntry, FrameTree, RectF32};
 use crate::oopif::OpenerRegistry;
-use crate::process_pool::{CoopCoepGroup, ProcessSwapOutcome, SiteInstanceKey, SiteProcessPool};
+use crate::process_pool::{
+    CoopCoepGroup, ProcessSwapOutcome, SiteInstanceKey, SiteProcessPool, origin_from_url,
+};
+use crate::profile_registry::{ProfileRegistry, create_dir_0700, default_transfer_root};
 use crate::receipts::ReceiptLedger;
 use crate::security_policy::ChildProcessSecurityPolicy;
 
@@ -31,6 +33,8 @@ const SURFACE_TOKEN_BYTES: usize = 32;
 pub struct TabRecord {
     /// Host-assigned tab identifier.
     pub tab_id: u64,
+    /// Immutable profile identifier owning this tab.
+    pub profile_id: String,
     /// Root frame identifier reported by the engine adapter.
     pub root_frame_id: u64,
     /// Active origin identifier for the root frame.
@@ -56,6 +60,8 @@ pub struct TabRecord {
 pub struct TabSnapshot {
     /// Host-assigned tab identifier.
     pub tab_id: u64,
+    /// Immutable profile identifier owning this tab.
+    pub profile_id: String,
     /// Root frame identifier.
     pub root_frame_id: u64,
     /// Active origin identifier.
@@ -78,6 +84,7 @@ impl TabSnapshot {
     fn from_record(record: &TabRecord, revision: u64) -> Self {
         Self {
             tab_id: record.tab_id,
+            profile_id: record.profile_id.clone(),
             root_frame_id: record.root_frame_id,
             origin_id: record.origin_id,
             document_epoch: record.document_epoch,
@@ -116,6 +123,8 @@ pub struct BrowserServerOptions {
     pub transfer_root: Option<PathBuf>,
     /// Default profile identifier validated against `[a-z0-9_-]{1,64}`. Defaults to `"default"`.
     pub default_profile_id: String,
+    /// Optional shared [`ProfileRegistry`] for multi-profile container resolution.
+    pub profile_registry: Option<Arc<ProfileRegistry>>,
 }
 
 impl Default for BrowserServerOptions {
@@ -124,6 +133,7 @@ impl Default for BrowserServerOptions {
             receipts: None,
             transfer_root: None,
             default_profile_id: "default".to_owned(),
+            profile_registry: None,
         }
     }
 }
@@ -134,6 +144,7 @@ impl std::fmt::Debug for BrowserServerOptions {
             .field("has_receipts", &self.receipts.is_some())
             .field("transfer_root", &self.transfer_root)
             .field("default_profile_id", &self.default_profile_id)
+            .field("has_profile_registry", &self.profile_registry.is_some())
             .finish()
     }
 }
@@ -143,7 +154,8 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     adapter: Arc<A>,
     receipts: Arc<ReceiptLedger>,
     default_profile_id: String,
-    transfer_broker: Mutex<TransferBroker>,
+    profile_registry: Option<Arc<ProfileRegistry>>,
+    transfer_broker: Arc<Mutex<TransferBroker>>,
     upload_root: PathBuf,
     activation: StdMutex<UserActivationState>,
     observation_cache: StdMutex<ObservationCache>,
@@ -213,7 +225,8 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             adapter,
             receipts,
             default_profile_id: options.default_profile_id,
-            transfer_broker: Mutex::new(transfer_broker),
+            profile_registry: options.profile_registry,
+            transfer_broker: Arc::new(Mutex::new(transfer_broker)),
             upload_root,
             activation: StdMutex::new(UserActivationState::new()),
             observation_cache: StdMutex::new(ObservationCache::new()),
@@ -237,10 +250,44 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         &self.default_profile_id
     }
 
+    /// Borrow the optional shared [`ProfileRegistry`], if configured.
+    #[must_use]
+    pub fn profile_registry(&self) -> Option<&Arc<ProfileRegistry>> {
+        self.profile_registry.as_ref()
+    }
+
     /// Borrow the durable action receipt ledger.
     #[must_use]
     pub fn receipts(&self) -> &ReceiptLedger {
         &self.receipts
+    }
+
+    /// Resolve the isolated [`ReceiptLedger`] for `profile_id`.
+    ///
+    /// When a [`ProfileRegistry`] is configured, delegates to `get_or_open(profile_id)` so
+    /// disposable and non-default profiles never write into the default profile's ledger.
+    pub fn receipts_for_profile(&self, profile_id: &str) -> Result<Arc<ReceiptLedger>, HostError> {
+        match &self.profile_registry {
+            Some(registry) => Ok(Arc::clone(&registry.get_or_open(profile_id)?.receipts)),
+            None => Ok(Arc::clone(&self.receipts)),
+        }
+    }
+
+    /// Resolve the isolated [`TransferBroker`] and upload root directory for `profile_id`.
+    ///
+    /// When a [`ProfileRegistry`] is configured, delegates to `get_or_open(profile_id)` so
+    /// disposable and non-default profiles never write into the default profile's transfer root.
+    pub fn transfer_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<(Arc<Mutex<TransferBroker>>, PathBuf), HostError> {
+        match &self.profile_registry {
+            Some(registry) => {
+                let ctx = registry.get_or_open(profile_id)?;
+                Ok((Arc::clone(&ctx.transfer_broker), ctx.upload_root.clone()))
+            }
+            None => Ok((Arc::clone(&self.transfer_broker), self.upload_root.clone())),
+        }
     }
 
     /// Override the host-allowlisted upload root directory (created with mode `0o700` on Unix).
@@ -287,16 +334,17 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     }
 
     /// Bind or swap `tab_id` and `root_frame_id` into [`SiteProcessPool`] and
-    /// [`ChildProcessSecurityPolicy`] for the origin derived from `url`.
+    /// [`ChildProcessSecurityPolicy`] for `(profile_id, origin(url))`.
     pub fn bind_tab_site_isolation(
         &self,
         tab_id: u64,
+        profile_id: &str,
         root_frame_id: u64,
         origin_id: u64,
         document_epoch: u64,
         url: &str,
     ) -> Result<ProcessSwapOutcome, HostError> {
-        let key = SiteInstanceKey::new("default", origin_from_url(url), CoopCoepGroup::Default)?;
+        let key = SiteInstanceKey::new(profile_id, origin_from_url(url), CoopCoepGroup::Default)?;
         let mut frame_tree = self
             .frame_tree
             .lock()
@@ -609,21 +657,6 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     }
 }
 
-fn origin_from_url(url: &str) -> String {
-    let trimmed = url.trim();
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if !scheme.is_empty() && !authority.is_empty() {
-            return format!("{scheme}://{authority}");
-        }
-    }
-    if trimmed.is_empty() {
-        "about:blank".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// Mint a fresh 32-byte CSPRNG visual surface token encoded as lowercase hex.
 pub fn mint_surface_token() -> Result<String, HostError> {
     let mut raw = [0u8; SURFACE_TOKEN_BYTES];
@@ -634,61 +667,6 @@ pub fn mint_surface_token() -> Result<String, HostError> {
     let hex = encode_hex(&raw);
     raw.zeroize();
     Ok(hex)
-}
-
-fn create_dir_0700(path: &Path) -> Result<(), HostError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(HostError::Storage(format!(
-                    "refusing to use symlink directory at {}",
-                    path.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(HostError::Storage(format!(
-                    "expected directory at {}",
-                    path.display()
-                )));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = meta.permissions().mode() & 0o777;
-                if mode != 0o700 {
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|err| HostError::Storage(err.to_string()))?;
-                }
-            }
-            return Ok(());
-        }
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            return Err(HostError::Storage(err.to_string()));
-        }
-        Err(_) => {}
-    }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder
-        .create(path)
-        .map_err(|err| HostError::Storage(err.to_string()))
-}
-
-fn default_transfer_root() -> Result<PathBuf, HostError> {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |dur| dur.as_nanos());
-    let path = std::env::temp_dir().join(format!(
-        "axp-browser-transfers-{}-{nonce}",
-        std::process::id()
-    ));
-    create_dir_0700(&path)?;
-    Ok(path)
 }
 
 /// Encode raw bytes as a lowercase hexadecimal string.

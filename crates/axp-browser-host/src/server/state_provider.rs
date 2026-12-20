@@ -47,6 +47,7 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
         let value = match leaf {
             "summary" => json!({
                 "tab_id": snap.tab_id,
+                "profile_id": snap.profile_id,
                 "frame_id": snap.root_frame_id,
                 "origin_id": snap.origin_id,
                 "document_epoch": snap.document_epoch,

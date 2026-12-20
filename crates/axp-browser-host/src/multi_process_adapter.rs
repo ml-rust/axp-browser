@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axp_browser_ipc::{WireNodeRef, WireObservation};
-use axp_browser_net::{CookieJar, PartitionedStorage};
+use axp_browser_net::{CookieJar, PartitionedStorage, TransferBroker, TransferLimits};
 use tokio::sync::Mutex;
 
 use crate::adapter::{
@@ -12,7 +12,13 @@ use crate::adapter::{
     WatermarkState,
 };
 use crate::error::HostError;
-use crate::process_pool::{CoopCoepGroup, ProcessSlotId, SiteInstanceKey, SiteProcessPool};
+use crate::process_pool::{
+    CoopCoepGroup, ProcessSlotId, SiteInstanceKey, SiteProcessPool, origin_from_url,
+};
+use crate::profile_registry::{
+    ProfileContext, ProfileKind, ProfileRegistry, default_transfer_root,
+};
+use crate::receipts::ReceiptLedger;
 use crate::security_policy::ChildProcessSecurityPolicy;
 use crate::spawn::ChildRendererConfig;
 use crate::supervisor::SupervisedRenderer;
@@ -57,9 +63,7 @@ impl MultiProcessState {
 /// process per `(profile_id, site_origin, coop_coep)` [`SiteInstanceKey`].
 pub struct MultiProcessEngine {
     config: ChildRendererConfig,
-    profile_id: String,
-    cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
-    web_storage: Option<Arc<PartitionedStorage>>,
+    profiles: Arc<ProfileRegistry>,
     state: Mutex<MultiProcessState>,
 }
 
@@ -87,11 +91,19 @@ impl MultiProcessEngine {
         profile_id: impl Into<String>,
         cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
     ) -> Self {
+        let profiles = Arc::new(ProfileRegistry::lazy_in_memory(profile_id, cookie_jar));
+        Self::with_profile_registry(config, profiles)
+    }
+
+    /// Construct a new [`MultiProcessEngine`] backed by a shared [`ProfileRegistry`].
+    #[must_use]
+    pub fn with_profile_registry(
+        config: ChildRendererConfig,
+        profiles: Arc<ProfileRegistry>,
+    ) -> Self {
         Self {
             config,
-            profile_id: profile_id.into(),
-            cookie_jar,
-            web_storage: None,
+            profiles,
             state: Mutex::new(MultiProcessState::new()),
         }
     }
@@ -109,13 +121,71 @@ impl MultiProcessEngine {
         let web_storage_path = storage_path.with_file_name("webstorage.redb");
         let web_storage = PartitionedStorage::open(&web_storage_path)
             .map_err(|err| HostError::Server(err.to_string()))?;
-        Ok(Self {
-            config,
+        let receipts = Arc::new(ReceiptLedger::in_memory()?);
+        let temp_dir = default_transfer_root()?;
+        let upload_root = temp_dir.join("uploads");
+        crate::profile_registry::create_dir_0700(&upload_root)?;
+        let transfer_broker = Arc::new(Mutex::new(
+            TransferBroker::new(temp_dir, TransferLimits::default())
+                .map_err(|err| HostError::Storage(err.to_string()))?,
+        ));
+        let profile_dir = storage_path.parent().map(std::path::Path::to_path_buf);
+        let context = Arc::new(ProfileContext::from_parts(
             profile_id,
-            cookie_jar: Arc::new(std::sync::Mutex::new(jar)),
-            web_storage: Some(Arc::new(web_storage)),
-            state: Mutex::new(MultiProcessState::new()),
-        })
+            ProfileKind::Persistent,
+            Arc::new(std::sync::Mutex::new(jar)),
+            Some(Arc::new(web_storage)),
+            receipts,
+            transfer_broker,
+            upload_root,
+            profile_dir.clone(),
+        ));
+        let profiles = Arc::new(ProfileRegistry::with_default_context(profile_dir, context));
+        Ok(Self::with_profile_registry(config, profiles))
+    }
+
+    /// Terminate all renderer slots belonging to `profile_id`, clear their frame routes,
+    /// and remove the profile from the registry.
+    pub async fn close_profile(&self, profile_id: &str) -> Result<(), HostError> {
+        let terminated: Vec<Arc<SupervisedRenderer>> = {
+            let mut state = self.state.lock().await;
+            let slots: Vec<ProcessSlotId> = state
+                .processes
+                .keys()
+                .copied()
+                .filter(|&slot| {
+                    state
+                        .policy
+                        .site_instance(slot)
+                        .is_some_and(|key| key.profile_id == profile_id)
+                })
+                .collect();
+            let slot_set: HashSet<ProcessSlotId> = slots.iter().copied().collect();
+            let frame_ids: Vec<u64> = state
+                .frame_slots
+                .iter()
+                .filter_map(|(&fid, slot)| slot_set.contains(slot).then_some(fid))
+                .collect();
+            for fid in frame_ids {
+                state.frame_slots.remove(&fid);
+                state.frame_routes.remove(&fid);
+                state.policy.unbind_frame(fid);
+            }
+            let mut renderers = Vec::new();
+            for slot in slots {
+                state.policy.unbind_process(slot);
+                state.pool.reclaim_slot(slot);
+                if let Some(renderer) = state.processes.remove(&slot) {
+                    renderers.push(renderer);
+                }
+            }
+            renderers
+        };
+        for renderer in terminated {
+            let _ = renderer.terminate_child().await;
+        }
+        let _ = self.profiles.close_profile(profile_id);
+        Ok(())
     }
 
     /// Return the OS process ID currently hosting `frame_id`, if mapped and alive.
@@ -151,7 +221,7 @@ impl MultiProcessEngine {
             let mut state = self.state.lock().await;
             let slot_id = state.pool.allocate_or_reuse(key.clone())?;
             if state.policy.site_instance(slot_id) != Some(&key) {
-                state.policy.bind_process(slot_id, key);
+                state.policy.bind_process(slot_id, key.clone());
             }
             let existing = state.processes.get(&slot_id).cloned();
             (slot_id, existing, state.live_control_generation)
@@ -165,15 +235,27 @@ impl MultiProcessEngine {
             None => None,
         };
 
-        let spawned = Arc::new(
-            SupervisedRenderer::start_with_storage(
-                self.config.clone(),
-                Arc::clone(&self.cookie_jar),
-                self.profile_id.as_str(),
-                self.web_storage.clone(),
-            )
-            .await?,
-        );
+        let ctx = match self.profiles.get_or_open(&key.profile_id) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                self.reclaim_unused_slot(slot_id).await;
+                return Err(err);
+            }
+        };
+        let spawned = match SupervisedRenderer::start_with_storage(
+            self.config.clone(),
+            Arc::clone(&ctx.cookie_jar),
+            key.profile_id.as_str(),
+            ctx.web_storage.clone(),
+        )
+        .await
+        {
+            Ok(renderer) => Arc::new(renderer),
+            Err(err) => {
+                self.reclaim_unused_slot(slot_id).await;
+                return Err(err);
+            }
+        };
         if control_gen > 0 {
             let _ = spawned.push_control_generation(control_gen).await?;
         }
@@ -202,6 +284,16 @@ impl MultiProcessEngine {
         Ok((slot_id, winner))
     }
 
+    async fn reclaim_unused_slot(&self, slot_id: ProcessSlotId) {
+        let mut state = self.state.lock().await;
+        if !state.processes.contains_key(&slot_id)
+            && !state.frame_slots.values().any(|&s| s == slot_id)
+        {
+            state.pool.reclaim_slot(slot_id);
+            state.policy.unbind_process(slot_id);
+        }
+    }
+
     async fn route_for_frame(
         &self,
         frame_id: u64,
@@ -227,7 +319,17 @@ impl MultiProcessEngine {
 
 impl EngineAdapter for MultiProcessEngine {
     async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
-        let key = site_key_for_url(&self.profile_id, url)?;
+        self.open_url_in_profile(tab_id, self.profiles.default_profile_id(), url)
+            .await
+    }
+
+    async fn open_url_in_profile(
+        &self,
+        tab_id: u64,
+        profile_id: &str,
+        url: &str,
+    ) -> Result<NavigatedState, HostError> {
+        let key = site_key_for_url(profile_id, url)?;
         let (slot_id, renderer) = self.resolve_or_spawn_slot(key).await?;
         let child_nav = renderer.open_url(tab_id, url).await?;
 
@@ -261,8 +363,41 @@ impl EngineAdapter for MultiProcessEngine {
         frame_id: u64,
         url: &str,
     ) -> Result<NavigatedState, HostError> {
+        let profile_id = {
+            let state = self.state.lock().await;
+            state
+                .frame_slots
+                .get(&frame_id)
+                .and_then(|&slot_id| state.policy.site_instance(slot_id))
+                .map_or_else(
+                    || self.profiles.default_profile_id().to_owned(),
+                    |key| key.profile_id.clone(),
+                )
+        };
+        self.navigate_in_profile(tab_id, frame_id, &profile_id, url)
+            .await
+    }
+
+    async fn navigate_in_profile(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        profile_id: &str,
+        url: &str,
+    ) -> Result<NavigatedState, HostError> {
         let (old_slot, route, old_renderer) = self.route_for_frame(frame_id).await?;
-        let key = site_key_for_url(&self.profile_id, url)?;
+        {
+            let state = self.state.lock().await;
+            if let Some(old_key) = state.policy.site_instance(old_slot)
+                && old_key.profile_id != profile_id
+            {
+                return Err(HostError::SiteIsolationViolation(format!(
+                    "frame {frame_id} belongs to profile `{}` and cannot navigate in profile `{profile_id}`",
+                    old_key.profile_id
+                )));
+            }
+        }
+        let key = site_key_for_url(profile_id, url)?;
         let (target_slot, target_renderer) = self.resolve_or_spawn_slot(key).await?;
 
         let child_nav = if target_slot == old_slot {
@@ -405,6 +540,8 @@ impl EngineAdapter for MultiProcessEngine {
                     targets.push(renderer);
                 }
                 if !still_used && let Some(idle) = state.processes.remove(&slot_id) {
+                    state.pool.reclaim_slot(slot_id);
+                    state.policy.unbind_process(slot_id);
                     idle_renderers.push(idle);
                 }
             }
@@ -432,68 +569,6 @@ impl EngineAdapter for MultiProcessEngine {
 
 fn site_key_for_url(profile_id: &str, url: &str) -> Result<SiteInstanceKey, HostError> {
     SiteInstanceKey::new(profile_id, origin_from_url(url), CoopCoepGroup::Default)
-}
-
-fn origin_from_url(url: &str) -> String {
-    let trimmed = url.trim();
-    if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
-        let scheme = scheme_raw.to_ascii_lowercase();
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if !scheme.is_empty() && !authority.is_empty() {
-            if let Some(normalized) = normalize_origin_authority(&scheme, authority) {
-                return normalized;
-            }
-            return format!("{scheme}://{}", authority.to_ascii_lowercase());
-        }
-    }
-    if trimmed.is_empty() {
-        "about:blank".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn normalize_origin_authority(scheme: &str, authority: &str) -> Option<String> {
-    let host_port = match authority.rsplit_once('@') {
-        Some((_, rest)) => rest,
-        None => authority,
-    };
-    if host_port.is_empty() {
-        return None;
-    }
-    let default_port = match scheme {
-        "http" => Some(80u16),
-        "https" => Some(443u16),
-        _ => None,
-    };
-    let (host_raw, port, is_ipv6) = if let Some(after_open) = host_port.strip_prefix('[') {
-        let close = after_open.find(']')?;
-        let host = &after_open[..close];
-        let tail = &after_open[close + 1..];
-        let port = if tail.is_empty() {
-            None
-        } else {
-            Some(tail.strip_prefix(':')?.parse::<u16>().ok()?)
-        };
-        (host, port, true)
-    } else if let Some((h, p)) = host_port.rsplit_once(':') {
-        (h, Some(p.parse::<u16>().ok()?), false)
-    } else {
-        (host_port, None, false)
-    };
-    if host_raw.is_empty() {
-        return None;
-    }
-    let host = host_raw.to_ascii_lowercase();
-    let formatted_host = if is_ipv6 || host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host
-    };
-    match port {
-        Some(p) if default_port != Some(p) => Some(format!("{scheme}://{formatted_host}:{p}")),
-        _ => Some(format!("{scheme}://{formatted_host}")),
-    }
 }
 
 fn rewrite_observation_frame_id(
@@ -589,11 +664,13 @@ mod tests {
             allow_loopback: true,
         };
         let default_engine = MultiProcessEngine::new(cfg.clone());
-        assert_eq!(default_engine.profile_id, "default");
+        assert_eq!(default_engine.profiles.default_profile_id(), "default");
 
         let custom_engine = MultiProcessEngine::with_profile_id(cfg, "ephemeral-work");
-        assert_eq!(custom_engine.profile_id, "ephemeral-work");
-        assert!(custom_engine.web_storage.is_none());
+        assert_eq!(
+            custom_engine.profiles.default_profile_id(),
+            "ephemeral-work"
+        );
     }
 
     #[test]
@@ -611,8 +688,15 @@ mod tests {
 
         let engine = MultiProcessEngine::open_persistent(cfg, "work", &storage_path)
             .expect("open persistent engine");
-        assert_eq!(engine.profile_id, "work");
-        assert!(engine.web_storage.is_some());
+        assert_eq!(engine.profiles.default_profile_id(), "work");
+        assert!(
+            engine
+                .profiles
+                .get_or_open("work")
+                .expect("work profile")
+                .web_storage
+                .is_some()
+        );
         assert!(storage_path.exists());
         assert!(sibling_path.exists());
         drop(engine);

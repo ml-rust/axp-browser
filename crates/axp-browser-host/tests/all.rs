@@ -2629,6 +2629,7 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
         receipts: Some(Arc::clone(&ledger)),
         transfer_root: Some(transfer_root.clone()),
         default_profile_id: "work-1".to_owned(),
+        profile_registry: None,
     };
     let (_runtime, state) = build_browser_runtime_with_options(adapter, options)?;
     assert_eq!(state.default_profile_id(), "work-1");
@@ -3408,5 +3409,462 @@ async fn handle_observe_settled_status_timeout_and_cancel() -> TestResult {
     let _ = srv.shutdown_tx.send(());
     srv.task.await??;
     let _ = std::fs::remove_dir_all(&srv.dir);
+    Ok(())
+}
+
+async fn spawn_test_unix_server_with_options(
+    options: axp_browser_host::BrowserServerOptions,
+) -> TestResult<(
+    TestUnixServer,
+    std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+)> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{
+        BROWSER_CAPABILITIES, build_browser_runtime_with_options, serve_browser_unix_with_shutdown,
+    };
+    use axp_proto::EnforcementTier;
+    use axp_transport::{AppState, ServerPolicy};
+    use tokio::sync::oneshot;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("axp-browser-opts-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("axp.sock");
+
+    let adapter = Arc::new(InProcessTestAdapter::new());
+    let (runtime, state) = build_browser_runtime_with_options(Arc::clone(&adapter), options)?;
+    let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
+        .iter()
+        .map(|cap| axp_proto::Capability(format!("tool:{cap}")))
+        .collect();
+    let policy = ServerPolicy::default()
+        .with_min_protocol_version(axp_proto::PROTOCOL_VERSION)
+        .with_allow_dev_none(true)
+        .with_allow_in_process_providers(true)
+        .with_default_workspace_empty()
+        .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_default_capabilities_wire(&default_caps)?;
+    let app_state = AppState::with_runtime(runtime).try_with_policy(policy)?;
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_path = socket_path.clone();
+    let task = tokio::spawn(async move {
+        serve_browser_unix_with_shutdown(&server_path, app_state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    for _ in 0..50 {
+        if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {
+            return Ok((
+                TestUnixServer {
+                    dir,
+                    socket_path,
+                    adapter,
+                    shutdown_tx,
+                    task,
+                },
+                state,
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Err("unix socket never became ready".into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_open_defaults_profile_id_and_binds_site_isolation() -> TestResult {
+    use axp_browser_host::BrowserServerOptions;
+    use serde_json::json;
+
+    let options = BrowserServerOptions {
+        default_profile_id: "primary".to_owned(),
+        ..BrowserServerOptions::default()
+    };
+    let (srv, state) = spawn_test_unix_server_with_options(options).await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/home" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited", "open failed: {opened}");
+    assert_eq!(opened["result"]["profile_id"], "primary");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let slot_id = state
+        .process_pool()
+        .lock()
+        .map_err(|_| "process_pool lock poisoned")?
+        .slot_for_tab(tab_id)
+        .ok_or("missing slot_id")?;
+    let site_key = state
+        .security_policy()
+        .lock()
+        .map_err(|_| "security_policy lock poisoned")?
+        .site_instance(slot_id)
+        .cloned()
+        .ok_or("missing site_instance")?;
+    assert_eq!(site_key.profile_id, "primary");
+
+    let snap = state.get_snapshot(tab_id).ok_or("missing tab snapshot")?;
+    assert_eq!(snap.profile_id, "primary");
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_open_isolates_distinct_profiles_on_same_origin() -> TestResult {
+    use axp_browser_host::BrowserServerOptions;
+    use serde_json::json;
+
+    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let work_open = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://same-origin.test/app", "profile_id": "work" }),
+    )
+    .await?;
+    let personal_open = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://same-origin.test/app", "profile_id": "personal" }),
+    )
+    .await?;
+    assert_eq!(work_open["status"], "exited");
+    assert_eq!(personal_open["status"], "exited");
+    assert_eq!(work_open["result"]["profile_id"], "work");
+    assert_eq!(personal_open["result"]["profile_id"], "personal");
+    let work_tab = work_open["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing work tab_id")?;
+    let work_frame = work_open["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing work frame_id")?;
+    let personal_tab = personal_open["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing personal tab_id")?;
+    let personal_frame = personal_open["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing personal frame_id")?;
+
+    let work_slot = work_open["result"]["process_slot"]
+        .as_u64()
+        .ok_or("missing work process_slot")?;
+    let personal_slot = personal_open["result"]["process_slot"]
+        .as_u64()
+        .ok_or("missing personal process_slot")?;
+    assert_ne!(work_slot, personal_slot);
+
+    let (work_key_profile, personal_key_profile) = {
+        let pool = state
+            .process_pool()
+            .lock()
+            .map_err(|_| "process_pool lock poisoned")?;
+        let policy = state
+            .security_policy()
+            .lock()
+            .map_err(|_| "security_policy lock poisoned")?;
+        let ws = pool.slot_for_tab(work_tab).ok_or("missing work slot")?;
+        let ps = pool
+            .slot_for_tab(personal_tab)
+            .ok_or("missing personal slot")?;
+        let wk = policy
+            .site_instance(ws)
+            .ok_or("missing work site_instance")?
+            .profile_id
+            .clone();
+        let pk = policy
+            .site_instance(ps)
+            .ok_or("missing personal site_instance")?
+            .profile_id
+            .clone();
+        (wk, pk)
+    };
+    assert_eq!(work_key_profile, "work");
+    assert_eq!(personal_key_profile, "personal");
+
+    // Cross-profile OpaqueRef (work tab_id paired with personal frame_id) must be rejected.
+    let forged_ref = state.seal_ref(
+        work_tab,
+        personal_frame,
+        personal_open["result"]["origin_id"]
+            .as_u64()
+            .ok_or("origin_id")?,
+        personal_open["result"]["document_epoch"]
+            .as_u64()
+            .ok_or("document_epoch")?,
+        0,
+        1,
+    )?;
+    assert_ne!(work_frame, personal_frame);
+    let err = state.check_tab_frame_isolation(work_tab, personal_frame);
+    assert!(err.is_err(), "cross-profile frame access must be denied");
+
+    let act_res = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({ "opaque_ref": forged_ref, "action": "activate" }),
+    )
+    .await?;
+    assert_eq!(act_res["status"], "failed");
+    shutdown_test_unix_server(srv).await
+}
+
+#[test]
+fn profile_registry_disposable_writes_zero_files_under_data_dir() -> TestResult {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{ProfileKind, ProfileRegistry};
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("axp-disposable-reg-{}-{nonce}", std::process::id()));
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir)?;
+
+    let registry = ProfileRegistry::with_data_dir(data_dir.clone(), "default")?;
+    let profiles_dir = data_dir.join("profiles");
+    let before: Vec<_> = std::fs::read_dir(&profiles_dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(before, vec![std::ffi::OsString::from("default")]);
+
+    let disposable = registry.open_disposable()?;
+    assert_eq!(disposable.kind, ProfileKind::Disposable);
+    assert!(disposable.profile_id.starts_with("ephemeral:"));
+    assert!(disposable.profile_dir.is_none());
+    let temp_upload_root = disposable.upload_root.clone();
+    assert!(temp_upload_root.is_dir());
+    assert!(!temp_upload_root.starts_with(&data_dir));
+
+    if let Some(storage) = &disposable.web_storage {
+        storage.set("https://example.test", "https://example.test", "k", b"v")?;
+        assert_eq!(
+            storage
+                .get("https://example.test", "https://example.test", "k")?
+                .as_deref(),
+            Some(&b"v"[..])
+        );
+    }
+
+    let after: Vec<_> = std::fs::read_dir(&profiles_dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(after, before, "disposable profile must not touch data_dir");
+
+    let disp_id = disposable.profile_id.clone();
+    assert!(registry.contains(&disp_id));
+    let removed = registry.close_profile(&disp_id);
+    assert!(removed.is_some());
+    assert!(!registry.contains(&disp_id));
+
+    drop(disposable);
+    drop(removed);
+    let temp_parent = temp_upload_root
+        .parent()
+        .ok_or("missing disposable temp parent")?;
+    assert!(
+        !temp_parent.exists(),
+        "disposable temp dir must be deleted on Drop"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn site_process_pool_reclaim_slot_allows_unlimited_disposable_churn() -> TestResult {
+    use axp_browser_host::{CoopCoepGroup, MAX_PROCESS_SLOTS, SiteInstanceKey, SiteProcessPool};
+
+    let mut pool = SiteProcessPool::new();
+    let total = MAX_PROCESS_SLOTS + 4;
+    for i in 0..total {
+        let key = SiteInstanceKey::new(
+            format!("ephemeral:churn-{i}"),
+            "https://example.test",
+            CoopCoepGroup::Default,
+        )?;
+        let slot = pool.allocate_or_reuse(key.clone())?;
+        assert_eq!(pool.slot_count(), 1);
+        let reclaimed = pool.reclaim_slot(slot);
+        assert_eq!(reclaimed, Some(key));
+        assert_eq!(pool.slot_count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn profile_registry_concurrent_get_or_open_persistent_shares_context() -> TestResult {
+    use std::sync::{Arc, Barrier};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::ProfileRegistry;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "axp-prof-concurrent-{}-{nonce}",
+        std::process::id()
+    ));
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir)?;
+
+    let registry = Arc::new(ProfileRegistry::with_data_dir(data_dir, "default")?);
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let reg = Arc::clone(&registry);
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            reg.get_or_open("shared-work")
+        }));
+    }
+
+    let mut opened = Vec::new();
+    for handle in handles {
+        let ctx = handle.join().map_err(|_| "worker thread panicked")??;
+        opened.push(ctx);
+    }
+    assert_eq!(opened.len(), 8);
+    let first = &opened[0];
+    for ctx in &opened[1..] {
+        assert!(
+            Arc::ptr_eq(first, ctx),
+            "concurrent get_or_open must return identical Arc<ProfileContext>"
+        );
+    }
+
+    drop(opened);
+    drop(registry);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_open_ephemeral_isolates_receipts_and_transfers_from_default() -> TestResult {
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{BrowserServerOptions, ProfileRegistry};
+    use serde_json::json;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("axp-eph-iso-{}-{nonce}", std::process::id()));
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir)?;
+
+    let registry = Arc::new(ProfileRegistry::with_data_dir(data_dir.clone(), "default")?);
+    let default_ctx = registry.get_or_open("default")?;
+    let options = BrowserServerOptions {
+        receipts: Some(Arc::clone(&default_ctx.receipts)),
+        transfer_root: default_ctx
+            .profile_dir
+            .as_ref()
+            .map(|p| p.join("transfers")),
+        default_profile_id: "default".to_owned(),
+        profile_registry: Some(Arc::clone(&registry)),
+    };
+    let (srv, _state) = spawn_test_unix_server_with_options(options).await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/eph", "profile_id": "ephemeral:iso1" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited");
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+
+    let found = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.find",
+        json!({ "tab_id": tab_id, "query": "example.test", "limit": 1 }),
+    )
+    .await?;
+    let opaque_ref = found["result"]["matches"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let acted = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({ "opaque_ref": opaque_ref, "action": "activate", "op_id": "eph-op-1", "op_seq": 1 }),
+    )
+    .await?;
+    assert_eq!(acted["status"], "exited", "eph act failed: {acted}");
+
+    let transferred = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.transfer",
+        json!({
+            "action": "stage_and_commit",
+            "tab_id": tab_id,
+            "transfer_id": "eph-tx-1",
+            "filename": "secret.txt",
+            "data": "ephemeral-only"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        transferred["status"], "exited",
+        "eph transfer failed: {transferred}"
+    );
+    assert_eq!(transferred["result"]["profile_id"], "ephemeral:iso1");
+
+    assert!(
+        default_ctx.receipts.get("eph-op-1")?.is_none(),
+        "ephemeral receipt leaked into default persistent receipts.redb"
+    );
+    assert!(!data_dir.join("profiles").join("ephemeral:iso1").exists());
+    let default_published = data_dir
+        .join("profiles")
+        .join("default")
+        .join("transfers")
+        .join("published");
+    let default_count = std::fs::read_dir(&default_published)
+        .map(|it| it.filter_map(Result::ok).count())
+        .unwrap_or(0);
+    assert_eq!(
+        default_count, 0,
+        "ephemeral transfer leaked into default profile published dir"
+    );
+
+    let _ = registry.close_profile("ephemeral:iso1");
+    shutdown_test_unix_server(srv).await?;
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

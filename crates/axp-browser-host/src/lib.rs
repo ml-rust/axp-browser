@@ -12,6 +12,7 @@ mod frame_tree;
 mod multi_process_adapter;
 mod oopif;
 mod process_pool;
+mod profile_registry;
 mod receipts;
 mod security_policy;
 mod server;
@@ -46,6 +47,9 @@ pub use oopif::{OpenerEdge, OpenerOp, OpenerRegistry};
 pub use process_pool::{
     BfCacheEntry, CoopCoepGroup, MAX_PROCESS_SLOTS, ProcessSlotId, ProcessSwapOutcome,
     SiteInstanceKey, SiteProcessPool,
+};
+pub use profile_registry::{
+    ProfileContext, ProfileKind, ProfileRegistry, validate_profile_id_or_ephemeral,
 };
 pub use receipts::{DispatchDecision, HOT_RECEIPT_CAPACITY, OutcomeWrite, ReceiptLedger};
 pub use security_policy::{ChildProcessSecurityPolicy, PostMessageRequest, StampedPostMessage};

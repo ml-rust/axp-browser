@@ -14,6 +14,7 @@ use crate::cache::{
 };
 use crate::control::ControlArbiter;
 use crate::error::HostError;
+use crate::profile_registry::validate_profile_id_or_ephemeral;
 use crate::receipts::{DispatchDecision, OutcomeWrite};
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u32, optional_u64, require_str,
@@ -33,31 +34,41 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     let url = require_str(params, "url")?;
+    let profile_id =
+        optional_str(params, "profile_id")?.unwrap_or_else(|| state.default_profile_id());
+    validate_profile_id_or_ephemeral(profile_id).map_err(map_host_err)?;
     let tab_id = state.alloc_tab_id();
     let nav = state
         .adapter()
-        .open_url(tab_id, url)
+        .open_url_in_profile(tab_id, profile_id, url)
         .await
         .map_err(map_host_err)?;
     if nav.tab_id != tab_id {
+        let _ = state.adapter().close(tab_id).await;
         return Err(map_host_err(HostError::Protocol(format!(
             "renderer returned mismatched tab_id {} for requested tab_id {tab_id}",
             nav.tab_id
         ))));
     }
-    let swap = state
-        .bind_tab_site_isolation(
-            nav.tab_id,
-            nav.frame_id,
-            nav.origin_id,
-            nav.document_epoch,
-            &nav.url,
-        )
-        .map_err(map_host_err)?;
+    let swap = match state.bind_tab_site_isolation(
+        nav.tab_id,
+        profile_id,
+        nav.frame_id,
+        nav.origin_id,
+        nav.document_epoch,
+        &nav.url,
+    ) {
+        Ok(swap) => swap,
+        Err(err) => {
+            let _ = state.adapter().close(tab_id).await;
+            return Err(map_host_err(err));
+        }
+    };
     let arbiter = ControlArbiter::default();
     let control_generation = arbiter.control_generation();
     let record = TabRecord {
         tab_id: nav.tab_id,
+        profile_id: profile_id.to_owned(),
         root_frame_id: nav.frame_id,
         origin_id: nav.origin_id,
         document_epoch: nav.document_epoch,
@@ -71,6 +82,7 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
     state.upsert_tab(record).await;
     InProcessOutput::json(&json!({
         "tab_id": nav.tab_id,
+        "profile_id": profile_id,
         "frame_id": nav.frame_id,
         "origin_id": nav.origin_id,
         "document_epoch": nav.document_epoch,
@@ -485,8 +497,10 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
     op_id: &str,
     op_seq: u64,
 ) -> Result<InProcessOutput, AxpError> {
-    match state
-        .receipts()
+    let receipts = state
+        .receipts_for_profile(&tab.profile_id)
+        .map_err(map_host_err)?;
+    match receipts
         .begin_dispatch(op_id, op_seq)
         .map_err(map_host_err)?
     {
@@ -522,7 +536,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
                 document_epoch: tab.document_epoch,
             };
             record_and_format_receipt(
-                state,
+                &receipts,
                 tab.mutation_seq,
                 outcome.applied,
                 outcome.mutation_seq,
@@ -540,7 +554,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
                 document_epoch: tab.document_epoch,
             };
             record_and_format_receipt(
-                state,
+                &receipts,
                 tab.mutation_seq,
                 false,
                 tab.mutation_seq,
@@ -556,11 +570,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
                 reason: Some(err.to_string()),
                 document_epoch: tab.document_epoch,
             };
-            match state
-                .receipts()
-                .record_outcome(receipt)
-                .map_err(map_host_err)?
-            {
+            match receipts.record_outcome(receipt).map_err(map_host_err)? {
                 OutcomeWrite::Applied => Err(map_host_err(err)),
                 OutcomeWrite::AlreadyTerminal(existing) => {
                     format_replayed_receipt(tab.mutation_seq, existing)
@@ -570,16 +580,15 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
     }
 }
 
-fn record_and_format_receipt<A: EngineAdapter + 'static>(
-    state: &BrowserServerState<A>,
+fn record_and_format_receipt(
+    receipts: &crate::receipts::ReceiptLedger,
     fallback_mutation_seq: u64,
     applied: bool,
     mutation_seq: u64,
     detail: Option<String>,
     receipt: ActionReceipt,
 ) -> Result<InProcessOutput, AxpError> {
-    match state
-        .receipts()
+    match receipts
         .record_outcome(receipt.clone())
         .map_err(map_host_err)?
     {

@@ -103,6 +103,18 @@ pub trait EngineAdapter: Send + Sync {
         url: &str,
     ) -> impl Future<Output = Result<NavigatedState, HostError>> + Send;
 
+    /// Open `url` in a new tab root frame bound to `profile_id`.
+    ///
+    /// Adapters that do not isolate multiple profiles delegate to [`Self::open_url`].
+    fn open_url_in_profile(
+        &self,
+        tab_id: u64,
+        _profile_id: &str,
+        url: &str,
+    ) -> impl Future<Output = Result<NavigatedState, HostError>> + Send {
+        self.open_url(tab_id, url)
+    }
+
     /// Navigate an existing frame to `url`.
     fn navigate(
         &self,
@@ -110,6 +122,19 @@ pub trait EngineAdapter: Send + Sync {
         frame_id: u64,
         url: &str,
     ) -> impl Future<Output = Result<NavigatedState, HostError>> + Send;
+
+    /// Navigate an existing frame to `url` within `profile_id`.
+    ///
+    /// Adapters that do not isolate multiple profiles delegate to [`Self::navigate`].
+    fn navigate_in_profile(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        _profile_id: &str,
+        url: &str,
+    ) -> impl Future<Output = Result<NavigatedState, HostError>> + Send {
+        self.navigate(tab_id, frame_id, url)
+    }
 
     /// Query the renderer's live `(document_epoch, mutation_seq, cursor)` watermark.
     fn watermark(

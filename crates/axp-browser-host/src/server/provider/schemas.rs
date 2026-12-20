@@ -73,14 +73,17 @@ fn register_open<A: EngineAdapter + 'static>(
 ) -> InProcessProviderBuilder {
     let schema = json!({
         "type": "object",
-        "properties": { "url": { "type": "string" } },
+        "properties": {
+            "url": { "type": "string" },
+            "profile_id": { "type": "string" }
+        },
         "required": ["url"],
         "additionalProperties": false
     });
     builder.capability(
         BROWSER_OPEN,
         "Open a URL in a new browser tab and return its handle.",
-        "browser.open(url: string): object",
+        "browser.open(url: string, profile_id?: string): object",
         schema,
         move |params, _ctx| {
             let state = Arc::clone(&state);
@@ -358,7 +361,9 @@ fn register_transfer<A: EngineAdapter + 'static>(
             "transfer_id": { "type": "string" },
             "filename": { "type": "string" },
             "data": { "type": "string" },
-            "rel_path": { "type": "string" }
+            "rel_path": { "type": "string" },
+            "profile_id": { "type": "string" },
+            "tab_id": { "type": "integer", "minimum": 1 }
         },
         "required": ["action"],
         "additionalProperties": false

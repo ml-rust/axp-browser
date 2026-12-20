@@ -13,8 +13,9 @@ use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
+use crate::profile_registry::validate_profile_id_or_ephemeral;
 use crate::server::provider::schemas::{
-    invalid_params, map_host_err, map_net_err, optional_u64, require_str, require_u64,
+    invalid_params, map_host_err, map_net_err, optional_str, optional_u64, require_str, require_u64,
 };
 use crate::server::state::{BrowserServerState, mint_surface_token};
 
@@ -160,12 +161,16 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     let action = require_str(params, "action")?;
+    let profile_id = resolve_transfer_profile_id(state, params).await?;
+    let (broker_lock, upload_root) = state
+        .transfer_for_profile(&profile_id)
+        .map_err(map_host_err)?;
     match action {
         "stage_and_commit" => {
             let transfer_id = require_str(params, "transfer_id")?;
             let filename = require_str(params, "filename")?;
             let data = require_str(params, "data")?;
-            let mut broker = state.transfer_broker().lock().await;
+            let mut broker = broker_lock.lock().await;
             broker
                 .begin_download(transfer_id, filename)
                 .map_err(map_net_err)?;
@@ -180,12 +185,13 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
                 "bytes": receipt.bytes,
                 "sha256_hex": receipt.sha256_hex,
                 "path": receipt.path.display().to_string(),
+                "profile_id": profile_id,
             }))
         }
         "cancel" => {
             let transfer_id = require_str(params, "transfer_id")?;
             validate_transfer_id(transfer_id).map_err(map_net_err)?;
-            let mut broker = state.transfer_broker().lock().await;
+            let mut broker = broker_lock.lock().await;
             match broker.cancel_download(transfer_id) {
                 Ok(()) | Err(NetError::TransferNotFound { .. }) => {}
                 Err(err) => return Err(map_net_err(err)),
@@ -193,6 +199,7 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
             InProcessOutput::json(&json!({
                 "transfer_id": transfer_id,
                 "cancelled": true,
+                "profile_id": profile_id,
             }))
         }
         "check_upload" => {
@@ -202,21 +209,37 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
                 ));
             }
             let rel_path = require_str(params, "rel_path")?;
-            let broker = state.transfer_broker().lock().await;
+            let broker = broker_lock.lock().await;
             let (_file, receipt) = broker
-                .open_approved_upload(state.upload_root(), Path::new(rel_path))
+                .open_approved_upload(&upload_root, Path::new(rel_path))
                 .map_err(map_net_err)?;
             InProcessOutput::json(&json!({
                 "transfer_id": receipt.transfer_id,
                 "filename": receipt.filename,
                 "bytes": receipt.bytes,
                 "sha256_hex": receipt.sha256_hex,
+                "profile_id": profile_id,
             }))
         }
         other => Err(invalid_params(format!(
             "unsupported transfer action `{other}`; expected stage_and_commit, cancel, or check_upload"
         ))),
     }
+}
+
+async fn resolve_transfer_profile_id<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    params: &Value,
+) -> Result<String, AxpError> {
+    if let Some(profile_id) = optional_str(params, "profile_id")? {
+        validate_profile_id_or_ephemeral(profile_id).map_err(map_host_err)?;
+        return Ok(profile_id.to_owned());
+    }
+    if let Some(tab_id) = optional_u64(params, "tab_id")? {
+        let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+        return Ok(tab.profile_id);
+    }
+    Ok(state.default_profile_id().to_owned())
 }
 
 pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(

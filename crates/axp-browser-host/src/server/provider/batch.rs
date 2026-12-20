@@ -34,9 +34,19 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
 
     let mut steps = Vec::with_capacity(steps_raw.len());
     let mut primary_arbiter: Option<ControlArbiter> = None;
+    let mut batch_profile_id: Option<String> = None;
 
     for raw_step in steps_raw {
-        let (step, arbiter) = resolve_batch_step(state, raw_step, control_gen).await?;
+        let (step, arbiter, profile_id) = resolve_batch_step(state, raw_step, control_gen).await?;
+        if let Some(expected_profile) = batch_profile_id.as_deref() {
+            if expected_profile != profile_id {
+                return Err(invalid_params(format!(
+                    "batch cannot mix tabs from profile `{expected_profile}` and `{profile_id}`"
+                )));
+            }
+        } else {
+            batch_profile_id = Some(profile_id);
+        }
         if primary_arbiter.is_none() {
             primary_arbiter = Some(arbiter);
         }
@@ -45,10 +55,14 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
 
     let arbiter =
         primary_arbiter.ok_or_else(|| invalid_params("batch must contain at least one step"))?;
+    let profile_id = batch_profile_id.unwrap_or_else(|| state.default_profile_id().to_owned());
+    let receipts = state
+        .receipts_for_profile(&profile_id)
+        .map_err(map_host_err)?;
 
     let result = execute_bounded_batch(
         state.adapter(),
-        state.receipts(),
+        &receipts,
         &arbiter,
         batch_op_id,
         base_op_seq,
@@ -71,7 +85,7 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     item: &Value,
     control_gen: u64,
-) -> Result<(BatchStep, ControlArbiter), AxpError> {
+) -> Result<(BatchStep, ControlArbiter, String), AxpError> {
     let tab_id = require_u64(item, "tab")?;
     let ref_hex = require_str(item, "ref")?;
     let action = parse_batch_action(item)?;
@@ -116,7 +130,7 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
         expected_doc_epoch: payload.document_epoch,
         irreversible,
     };
-    Ok((step, tab.arbiter))
+    Ok((step, tab.arbiter, tab.profile_id))
 }
 
 fn parse_batch_action(item: &Value) -> Result<WireActionOp, AxpError> {

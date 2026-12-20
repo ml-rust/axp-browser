@@ -4398,3 +4398,192 @@ async fn serve_migrates_legacy_storage_redb_and_preserves_backup() -> TestResult
     assert_eq!(header.as_deref(), Some("legacy_sess=migrated-ok"));
     Ok(())
 }
+
+#[cfg(unix)]
+async fn spawn_profile_isolation_server()
+-> TestResult<(String, oneshot::Sender<()>, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let cookie_hdr = req
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("cookie").then(|| v.trim().to_owned())
+                        })
+                        .unwrap_or_else(|| "none".to_owned());
+
+                    let (extra_hdr, body) = match path {
+                        "/set-work" => (
+                            "Set-Cookie: acct=work; Path=/\r\n",
+                            "<!doctype html><html><body><div>set-work</div><script>localStorage.setItem('acct','work');</script></body></html>".to_owned(),
+                        ),
+                        "/set-personal" => (
+                            "Set-Cookie: acct=personal; Path=/\r\n",
+                            "<!doctype html><html><body><div>set-personal</div><script>localStorage.setItem('acct','personal');</script></body></html>".to_owned(),
+                        ),
+                        _ => (
+                            "",
+                            format!(
+                                "<!doctype html><html><body><div id='ck'>ck:{cookie_hdr}</div><div id='ls'>ls:unset</div><script>var v = localStorage.getItem('acct') || 'none'; document.getElementById('ls').textContent = 'ls:' + v;</script></body></html>"
+                            ),
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((format!("http://{addr}"), shutdown_tx, server_task))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_two_profiles_isolate_pids_cookies_and_storage() -> TestResult {
+    use std::sync::Arc;
+
+    use axp_browser_host::{
+        ChildRendererConfig, EngineAdapter, MultiProcessEngine, ProfileRegistry,
+    };
+    use axp_browser_ipc::WireObservation;
+
+    let (base_url, shutdown_tx, server_task) = spawn_profile_isolation_server().await?;
+    let dir = TempDirGuard::create("axp-mp-two-profiles")?;
+    let registry = Arc::new(ProfileRegistry::with_data_dir(
+        dir.0.join("data"),
+        "default",
+    )?);
+    let config = ChildRendererConfig {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: false,
+        open_timeout: Duration::from_secs(10),
+        allow_loopback: true,
+    };
+    let engine = MultiProcessEngine::with_profile_registry(config, registry);
+
+    let work_set = engine
+        .open_url_in_profile(1, "work", &format!("{base_url}/set-work"))
+        .await?;
+    let personal_set = engine
+        .open_url_in_profile(2, "personal", &format!("{base_url}/set-personal"))
+        .await?;
+
+    let work_pid = engine
+        .process_pid_for_frame(work_set.frame_id)
+        .await
+        .ok_or("missing work renderer PID")?;
+    let personal_pid = engine
+        .process_pid_for_frame(personal_set.frame_id)
+        .await
+        .ok_or("missing personal renderer PID")?;
+    assert_ne!(
+        work_pid, personal_pid,
+        "distinct profiles on same origin must run in distinct OS PIDs"
+    );
+
+    let work_read = engine
+        .navigate_in_profile(1, work_set.frame_id, "work", &format!("{base_url}/read"))
+        .await?;
+    let personal_read = engine
+        .navigate_in_profile(
+            2,
+            personal_set.frame_id,
+            "personal",
+            &format!("{base_url}/read"),
+        )
+        .await?;
+
+    let WireObservation::Patch(work_patch) = engine.observe(work_read.frame_id, None, 64).await?
+    else {
+        return Err("expected patch for work /read".into());
+    };
+    let WireObservation::Patch(personal_patch) =
+        engine.observe(personal_read.frame_id, None, 64).await?
+    else {
+        return Err("expected patch for personal /read".into());
+    };
+
+    let work_labels: Vec<&str> = work_patch.nodes.iter().map(|n| n.label.as_str()).collect();
+    let personal_labels: Vec<&str> = personal_patch
+        .nodes
+        .iter()
+        .map(|n| n.label.as_str())
+        .collect();
+
+    assert_profile_labels(&work_labels, "work", "personal");
+    assert_profile_labels(&personal_labels, "personal", "work");
+
+    engine.close_profile("work").await?;
+    engine.close_profile("personal").await?;
+    drop(engine);
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_profile_labels(labels: &[&str], expected: &str, forbidden: &str) {
+    let ck = format!("ck:acct={expected}");
+    let ls = format!("ls:{expected}");
+    assert!(
+        labels.iter().any(|l| l.contains(&ck)),
+        "expected {ck} in {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l.contains(&ls)),
+        "expected {ls} in {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains(forbidden)),
+        "{forbidden} data leaked into {expected} profile: {labels:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn navigate_in_profile_rejects_mismatched_profile_id() -> TestResult {
+    use axp_browser_host::{ChildRendererConfig, EngineAdapter, HostError, MultiProcessEngine};
+
+    let (base_url, shutdown_tx, server_task) = spawn_profile_isolation_server().await?;
+    let cfg = ChildRendererConfig {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: false,
+        open_timeout: Duration::from_secs(10),
+        allow_loopback: true,
+    };
+    let engine = MultiProcessEngine::new(cfg);
+    let url = format!("{base_url}/read");
+    let nav = engine.open_url_in_profile(1, "work", &url).await?;
+    let err = engine
+        .navigate_in_profile(1, nav.frame_id, "personal", &url)
+        .await
+        .expect_err("cross-profile navigate_in_profile must fail");
+    assert!(
+        matches!(err, HostError::SiteIsolationViolation(_)),
+        "expected SiteIsolationViolation, got {err:?}"
+    );
+    engine.close_profile("work").await?;
+    drop(engine);
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}

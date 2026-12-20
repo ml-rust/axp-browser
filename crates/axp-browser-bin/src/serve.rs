@@ -97,6 +97,7 @@ fn open_profile_storage(
                 receipts: None,
                 transfer_root: None,
                 default_profile_id: profile.to_owned(),
+                profile_registry: None,
             },
         ));
     };
@@ -123,6 +124,7 @@ fn open_profile_storage(
         receipts: Some(Arc::new(ledger)),
         transfer_root: Some(layout.transfers_dir.clone()),
         default_profile_id: profile.to_owned(),
+        profile_registry: None,
     };
     Ok((Some(layout), options))
 }
@@ -223,7 +225,10 @@ async fn serve_multiprocess(
     data_dir: Option<PathBuf>,
     profile: String,
 ) -> Result<(), String> {
-    use axp_browser_host::{ChildRendererConfig, MultiProcessEngine};
+    use axp_browser_host::{
+        ChildRendererConfig, MultiProcessEngine, ProfileContext, ProfileKind, ProfileRegistry,
+    };
+    use axp_browser_net::{PartitionedStorage, TransferBroker, TransferLimits};
 
     let binary = std::env::current_exe()
         .map_err(|err| format!("failed to resolve current executable: {err}"))?;
@@ -233,21 +238,53 @@ async fn serve_multiprocess(
         open_timeout: MULTIPROCESS_OPEN_TIMEOUT,
         allow_loopback,
     };
-    let (layout, server_options) = open_profile_storage(data_dir.as_deref(), &profile)?;
-    let engine = match layout.as_ref() {
-        Some(profile_layout) => {
-            let persistent =
-                MultiProcessEngine::open_persistent(config, profile, &profile_layout.cookies_path)
-                    .map_err(|err| {
-                        format!(
-                            "failed to open persistent storage at {}: {err}",
-                            profile_layout.cookies_path.display()
-                        )
-                    })?;
-            Arc::new(persistent)
+    let (layout, mut server_options) = open_profile_storage(data_dir.as_deref(), &profile)?;
+    let registry = match (data_dir.as_deref(), layout.as_ref()) {
+        (Some(dir), Some(profile_layout)) => {
+            let jar = CookieJar::open_persistent(&profile_layout.cookies_path, &profile).map_err(
+                |err| {
+                    format!(
+                        "failed to open persistent cookie store at {}: {err}",
+                        profile_layout.cookies_path.display()
+                    )
+                },
+            )?;
+            let web_storage =
+                PartitionedStorage::open(&profile_layout.webstorage_path).map_err(|err| {
+                    format!(
+                        "failed to open persistent web storage at {}: {err}",
+                        profile_layout.webstorage_path.display()
+                    )
+                })?;
+            let receipts = server_options
+                .receipts
+                .clone()
+                .ok_or_else(|| "missing persistent receipt ledger".to_owned())?;
+            let transfer_broker = TransferBroker::new(
+                profile_layout.transfers_dir.clone(),
+                TransferLimits::default(),
+            )
+            .map_err(|err| format!("failed to open transfer broker: {err}"))?;
+            let upload_root = profile_layout.transfers_dir.join("uploads");
+            let ctx = Arc::new(ProfileContext::from_parts(
+                profile.clone(),
+                ProfileKind::Persistent,
+                Arc::new(std::sync::Mutex::new(jar)),
+                Some(Arc::new(web_storage)),
+                receipts,
+                Arc::new(tokio::sync::Mutex::new(transfer_broker)),
+                upload_root,
+                Some(profile_layout.profile_dir.clone()),
+            ));
+            Arc::new(ProfileRegistry::with_default_context(
+                Some(dir.to_path_buf()),
+                ctx,
+            ))
         }
-        None => Arc::new(MultiProcessEngine::with_profile_id(config, profile)),
+        _ => Arc::new(ProfileRegistry::in_memory(&profile).map_err(|err| err.to_string())?),
     };
+    server_options.profile_registry = Some(Arc::clone(&registry));
+    let engine = Arc::new(MultiProcessEngine::with_profile_registry(config, registry));
     let app_state = build_browser_app_state_with_options(Arc::clone(&engine), server_options)
         .map_err(|err| err.to_string())?;
 
