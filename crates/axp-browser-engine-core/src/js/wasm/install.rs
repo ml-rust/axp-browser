@@ -312,13 +312,27 @@ fn wasm_memory_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
     Ok(build_memory_object(mem, ctx).into())
 }
 
+fn apply_proto(obj: JsObject, name: &str, ctx: &mut Context) -> JsObject {
+    if let Ok(wa) = ctx.global_object().get(js_string!("WebAssembly"), ctx)
+        && let Some(proto) = wa
+            .as_object()
+            .and_then(|w| w.get(JsString::from(name), ctx).ok())
+            .and_then(|c| c.as_object())
+            .and_then(|c| c.get(js_string!("prototype"), ctx).ok())
+            .and_then(|p| p.as_object())
+    {
+        obj.set_prototype(Some(proto));
+    }
+    obj
+}
+
 pub(super) fn build_memory_object(memory: Memory, ctx: &mut Context) -> JsObject {
     let buf_getter = make_fn(ctx, "get buffer", 0, wasm_memory_buffer);
     let data = WasmMemoryData {
         memory,
         cached_buffer: Gc::new(GcRefCell::new(None)),
     };
-    ObjectInitializer::with_native_data(data, ctx)
+    let obj = ObjectInitializer::with_native_data(data, ctx)
         .accessor(
             js_string!("buffer"),
             Some(buf_getter),
@@ -330,7 +344,8 @@ pub(super) fn build_memory_object(memory: Memory, ctx: &mut Context) -> JsObject
             js_string!("grow"),
             1,
         )
-        .build()
+        .build();
+    apply_proto(obj, "Memory", ctx)
 }
 
 pub(super) fn refresh_js_memory_buffer(
@@ -469,7 +484,7 @@ fn wasm_table_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
 
 pub(super) fn build_table_object(table: Table, ctx: &mut Context) -> JsObject {
     let len_getter = make_fn(ctx, "get length", 0, wasm_table_length);
-    ObjectInitializer::with_native_data(WasmTableData { table }, ctx)
+    let obj = ObjectInitializer::with_native_data(WasmTableData { table }, ctx)
         .accessor(
             js_string!("length"),
             Some(len_getter),
@@ -491,7 +506,8 @@ pub(super) fn build_table_object(table: Table, ctx: &mut Context) -> JsObject {
             js_string!("grow"),
             1,
         )
-        .build()
+        .build();
+    apply_proto(obj, "Table", ctx)
 }
 
 fn table_from_this(this: &JsValue) -> JsResult<Table> {
@@ -622,7 +638,7 @@ fn wasm_global_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
 pub(super) fn build_global_object(global: Global, ctx: &mut Context) -> JsObject {
     let g = make_fn(ctx, "get value", 0, wasm_global_get_value);
     let s = make_fn(ctx, "set value", 1, wasm_global_set_value);
-    ObjectInitializer::with_native_data(WasmGlobalData { global }, ctx)
+    let obj = ObjectInitializer::with_native_data(WasmGlobalData { global }, ctx)
         .accessor(
             js_string!("value"),
             Some(g),
@@ -634,7 +650,8 @@ pub(super) fn build_global_object(global: Global, ctx: &mut Context) -> JsObject
             js_string!("valueOf"),
             0,
         )
-        .build()
+        .build();
+    apply_proto(obj, "Global", ctx)
 }
 
 fn wasm_global_get_value(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -677,7 +694,8 @@ fn compile_module_from_bytes(bytes: &[u8], ctx: &Context) -> JsResult<Module> {
 }
 
 fn build_module_object(module: Module, ctx: &mut Context) -> JsObject {
-    ObjectInitializer::with_native_data(WasmModuleData { module }, ctx).build()
+    let obj = ObjectInitializer::with_native_data(WasmModuleData { module }, ctx).build();
+    apply_proto(obj, "Module", ctx)
 }
 
 fn wasm_module_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -703,13 +721,13 @@ fn wasm_instantiate(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
     {
         let module = md.module.clone();
         return Ok(match instantiate_module(&module, imports, ctx) {
-            Ok(inst) => JsPromise::resolve(inst, ctx).into(),
+            Ok(inst) => JsPromise::resolve(apply_proto(inst, "Instance", ctx), ctx).into(),
             Err(e) => JsPromise::reject(e, ctx).into(),
         });
     }
     let res = extract_wasm_bytes(src, ctx).and_then(|bytes| {
         let module = compile_module_from_bytes(&bytes, ctx)?;
-        let inst_obj = instantiate_module(&module, imports, ctx)?;
+        let inst_obj = apply_proto(instantiate_module(&module, imports, ctx)?, "Instance", ctx);
         let mod_obj = build_module_object(module, ctx);
         let pair = ObjectInitializer::new(ctx)
             .property(js_string!("module"), mod_obj, Attribute::all())
@@ -733,5 +751,10 @@ fn wasm_instance_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
         .ok_or_else(|| JsNativeError::typ().with_message("Instance requires WebAssembly.Module"))?
         .module
         .clone();
-    Ok(instantiate_module(&module, args.get(1), ctx)?.into())
+    Ok(apply_proto(
+        instantiate_module(&module, args.get(1), ctx)?,
+        "Instance",
+        ctx,
+    )
+    .into())
 }
