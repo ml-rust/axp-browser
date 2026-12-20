@@ -9,8 +9,8 @@ pub const IPC_MAGIC: [u8; 4] = *b"AXPB";
 /// Wire IPC protocol version checked during renderer handshake.
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
-/// Maximum permitted payload bytes per IPC control or projection frame (4 MiB).
-pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum permitted payload bytes per IPC control or projection frame (16 MiB).
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum nodes permitted inside a single semantic projection patch.
 pub const MAX_NODES_PER_PATCH: usize = 4_096;

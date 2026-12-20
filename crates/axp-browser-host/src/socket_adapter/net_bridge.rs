@@ -21,7 +21,7 @@ pub(crate) use crate::socket_adapter::url_util::{
 pub(crate) const MAX_IPC_HTML_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
 const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_SUBRESOURCE_BYTES: usize = 1024 * 1024;
-pub(crate) const MAX_BENCH_SUBRESOURCE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_BENCH_SUBRESOURCE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_CONCURRENT_SUBRESOURCES: usize = 4;
 const MAX_FETCH_RESPONSE_HEADERS: usize = 64;
 const MIN_FETCH_TIMEOUT_MS: u32 = 1;

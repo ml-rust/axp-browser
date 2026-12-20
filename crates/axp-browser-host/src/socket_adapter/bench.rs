@@ -18,7 +18,7 @@ use super::wire_codec::unexpected_or_error;
 use crate::error::HostError;
 
 /// Maximum multi-round subresource fetch iterations per [`SocketPairAdapter::drain_subresources`] call.
-pub const MAX_SUBRESOURCE_ROUNDS: usize = 16;
+pub const MAX_SUBRESOURCE_ROUNDS: usize = 32;
 
 /// Result returned by [`SocketPairAdapter::tick_frame`].
 #[derive(Debug, Clone, PartialEq, Eq)]
