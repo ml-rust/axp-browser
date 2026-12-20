@@ -22,6 +22,7 @@ const MAX_CONCURRENT_SUBRESOURCES: usize = 4;
 pub(crate) struct FetchedSubresource {
     pub(crate) kind: WireSubresourceKind,
     pub(crate) raw_url: String,
+    pub(crate) status: u16,
     pub(crate) content_type: Option<String>,
     pub(crate) body: Vec<u8>,
 }
@@ -265,21 +266,43 @@ async fn fetch_single_subresource(
     cookie_origin: String,
     page_origin: Option<String>,
 ) -> Option<FetchedSubresource> {
-    let mut request = NetworkRequest::get(&resolved);
-    request.max_body_bytes = Some(MAX_SUBRESOURCE_BYTES);
-    request.cookie_context = Some((active_profile.clone(), cookie_origin.clone()));
-    request.cors_request_origin = page_origin;
-    let key = SingleFlightKey::new(active_profile, cookie_origin, &resolved);
-    let resp = client.send_deduped_get(key, request).await.ok()?;
-    if !(200..300).contains(&resp.status) {
+    let method = match hint.method.as_deref() {
+        Some(raw) => Method::from_bytes(raw.trim().to_ascii_uppercase().as_bytes()).ok()?,
+        None => Method::GET,
+    };
+    let (status, content_type, body) =
+        if method == Method::GET && hint.headers.is_empty() && hint.body.is_none() {
+            let mut request = NetworkRequest::get(&resolved);
+            request.max_body_bytes = Some(MAX_SUBRESOURCE_BYTES);
+            request.cookie_context = Some((active_profile.clone(), cookie_origin.clone()));
+            request.cors_request_origin = page_origin;
+            let key = SingleFlightKey::new(active_profile, cookie_origin, &resolved);
+            let resp = client.send_deduped_get(key, request).await.ok()?;
+            let content_type = response_content_type(&resp.headers).map(str::to_owned);
+            (resp.status, content_type, resp.body.clone())
+        } else {
+            let request = NetworkRequest {
+                method,
+                url: resolved,
+                headers: hint.headers,
+                body: hint.body,
+                max_body_bytes: Some(MAX_SUBRESOURCE_BYTES),
+                cookie_context: Some((active_profile, cookie_origin)),
+                cors_request_origin: page_origin,
+            };
+            let resp = client.send(request).await.ok()?;
+            let content_type = response_content_type(&resp.headers).map(str::to_owned);
+            (resp.status, content_type, resp.body)
+        };
+    if hint.kind != WireSubresourceKind::Fetch && !(200..300).contains(&status) {
         return None;
     }
-    let content_type = response_content_type(&resp.headers).map(str::to_owned);
     Some(FetchedSubresource {
         kind: hint.kind,
         raw_url: hint.raw_url,
+        status,
         content_type,
-        body: resp.body.clone(),
+        body,
     })
 }
 
@@ -672,6 +695,7 @@ mod tests {
         let item = FetchedSubresource {
             kind: WireSubresourceKind::Fetch,
             raw_url: "/api/items.json".to_owned(),
+            status: 200,
             content_type: Some("application/json".to_owned()),
             body: br#"{"items":[]}"#.to_vec(),
         };
@@ -807,10 +831,7 @@ mod tests {
         let client = build_loopback_network_client().expect("loopback client");
         let base_url = format!("http://{addr}/index.html");
         let hints: Vec<WireSubresourceHint> = (0..6)
-            .map(|i| WireSubresourceHint {
-                kind: WireSubresourceKind::Image,
-                raw_url: format!("/s{i}"),
-            })
+            .map(|i| WireSubresourceHint::get(WireSubresourceKind::Image, format!("/s{i}")))
             .collect();
 
         let (fetched, failures) =
@@ -868,30 +889,12 @@ mod tests {
         let client = build_loopback_network_client().expect("loopback client");
         let base_url = format!("http://{addr}/index.html");
         let hints = vec![
-            WireSubresourceHint {
-                kind: WireSubresourceKind::Stylesheet,
-                raw_url: "/ok".to_owned(),
-            },
-            WireSubresourceHint {
-                kind: WireSubresourceKind::Image,
-                raw_url: "/missing".to_owned(),
-            },
-            WireSubresourceHint {
-                kind: WireSubresourceKind::Script,
-                raw_url: "/boom".to_owned(),
-            },
-            WireSubresourceHint {
-                kind: WireSubresourceKind::Image,
-                raw_url: "data:image/png;base64,AA".to_owned(),
-            },
-            WireSubresourceHint {
-                kind: WireSubresourceKind::Stylesheet,
-                raw_url: "  DATA:text/css,body{}".to_owned(),
-            },
-            WireSubresourceHint {
-                kind: WireSubresourceKind::Script,
-                raw_url: "javascript:void(0)".to_owned(),
-            },
+            WireSubresourceHint::get(WireSubresourceKind::Stylesheet, "/ok"),
+            WireSubresourceHint::get(WireSubresourceKind::Image, "/missing"),
+            WireSubresourceHint::get(WireSubresourceKind::Script, "/boom"),
+            WireSubresourceHint::get(WireSubresourceKind::Image, "data:image/png;base64,AA"),
+            WireSubresourceHint::get(WireSubresourceKind::Stylesheet, "  DATA:text/css,body{}"),
+            WireSubresourceHint::get(WireSubresourceKind::Script, "javascript:void(0)"),
         ];
 
         let (fetched, failures) =
@@ -902,14 +905,8 @@ mod tests {
         assert_eq!(failures, 3);
 
         let data_only = vec![
-            WireSubresourceHint {
-                kind: WireSubresourceKind::Image,
-                raw_url: "data:image/png;base64,AA".to_owned(),
-            },
-            WireSubresourceHint {
-                kind: WireSubresourceKind::Image,
-                raw_url: "  DATA:image/svg+xml,<svg/>".to_owned(),
-            },
+            WireSubresourceHint::get(WireSubresourceKind::Image, "data:image/png;base64,AA"),
+            WireSubresourceHint::get(WireSubresourceKind::Image, "  DATA:image/svg+xml,<svg/>"),
         ];
         let (data_fetched, data_failures) =
             fetch_page_subresources(&client, &base_url, data_only, false, "default").await;
@@ -962,10 +959,10 @@ mod tests {
             .expect("fetch document");
         assert_eq!(html.as_deref(), Some("ok"));
 
-        let hints = vec![WireSubresourceHint {
-            kind: WireSubresourceKind::Stylesheet,
-            raw_url: "/asset.css".to_owned(),
-        }];
+        let hints = vec![WireSubresourceHint::get(
+            WireSubresourceKind::Stylesheet,
+            "/asset.css",
+        )];
         let (fetched, failures) =
             fetch_page_subresources(&client, &page_url, hints, false, "ephemeral-prof").await;
         assert_eq!(fetched.len(), 1);
@@ -994,5 +991,144 @@ mod tests {
         assert!(custom_names.contains(&"sub"));
         assert!(custom_names.contains(&"post"));
         assert!(guard.cookies_for("default", &origin, &origin).is_empty());
+    }
+
+    async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        while let Ok(n) = stream.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if header_end.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let head = String::from_utf8_lossy(&raw[..pos]);
+                for line in head.lines().skip(1) {
+                    if let Some((name, val)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && raw.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        raw
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_delivers_fetch_post_method_headers_and_body() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let captured_c = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let req = read_full_http_request(&mut stream).await;
+                *captured_c.lock().expect("lock captured") = req;
+                let body = r#"{"created":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let base_url = format!("http://{addr}/index.html");
+        let payload = br#"{"name":"widget"}"#.to_vec();
+        let hints = vec![WireSubresourceHint {
+            kind: WireSubresourceKind::Fetch,
+            raw_url: "/api/items".to_owned(),
+            method: Some("POST".to_owned()),
+            headers: vec![
+                ("x-axp-test".to_owned(), "w11".to_owned()),
+                ("content-type".to_owned(), "application/json".to_owned()),
+            ],
+            body: Some(payload),
+        }];
+
+        let (fetched, failures) =
+            fetch_page_subresources(&client, &base_url, hints, false, "default").await;
+        server.abort();
+
+        assert_eq!(failures, 0);
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].kind, WireSubresourceKind::Fetch);
+        assert_eq!(fetched[0].raw_url, "/api/items");
+        assert_eq!(fetched[0].status, 201);
+        assert_eq!(fetched[0].body, br#"{"created":true}"#);
+
+        let raw_req = captured.lock().expect("lock captured").clone();
+        let req_text = String::from_utf8(raw_req).expect("utf-8 request");
+        let (head, body) = req_text
+            .split_once("\r\n\r\n")
+            .expect("http header/body separator");
+        let mut lines = head.lines();
+        let req_line = lines.next().expect("request line");
+        assert!(
+            req_line.starts_with("POST /api/items "),
+            "unexpected request line: {req_line}"
+        );
+        let has_custom_header = lines.any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("x-axp-test") && v.trim() == "w11"
+            })
+        });
+        assert!(has_custom_header, "missing x-axp-test: w11 in:\n{head}");
+        assert_eq!(body, r#"{"name":"widget"}"#);
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_preserves_non_2xx_status_for_fetch_kind() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_full_http_request(&mut stream).await;
+                let body = r#"{"error":"not found"}"#;
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let base_url = format!("http://{addr}/index.html");
+        let hints = vec![WireSubresourceHint::get(
+            WireSubresourceKind::Fetch,
+            "/api/missing",
+        )];
+
+        let (fetched, failures) =
+            fetch_page_subresources(&client, &base_url, hints, false, "default").await;
+        server.abort();
+
+        assert_eq!(failures, 0);
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].kind, WireSubresourceKind::Fetch);
+        assert_eq!(fetched[0].raw_url, "/api/missing");
+        assert_eq!(fetched[0].status, 404);
+        assert_eq!(fetched[0].content_type.as_deref(), Some("application/json"));
+        assert_eq!(fetched[0].body, br#"{"error":"not found"}"#);
     }
 }

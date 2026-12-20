@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::css::{StyleMap, compute_styles};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
-use crate::js::{JsLimits, execute_document_scripts_with_partial};
+use crate::js::{JsLimits, JsPendingFetch, execute_document_scripts_with_partial};
 use crate::layout::{LayoutTree, Viewport, compute_layout};
 
 /// Canonical IME or input trace event recorded during `InputText`.
@@ -49,14 +49,19 @@ pub(super) struct BuiltDocumentState {
     pub(super) styles: StyleMap,
     pub(super) layout: LayoutTree,
     pub(super) last_script_error: Option<String>,
-    pub(super) pending_fetches: Vec<String>,
+    pub(super) pending_fetches: Vec<JsPendingFetch>,
 }
 
 pub(super) fn build_document_state(url: &str, html: &str) -> BuiltDocumentState {
     let mut dom = parse_html_chunked(html);
     let mut viewport = Viewport::default();
-    let (outcome, err) =
-        execute_document_scripts_with_partial(&mut dom, Some(url), None, JsLimits::default());
+    let (outcome, err) = execute_document_scripts_with_partial(
+        &mut dom,
+        Some(url),
+        None,
+        JsLimits::default(),
+        Some(0),
+    );
     if let Some((x, y)) = outcome.scroll_to {
         viewport.scroll_x = x.max(0.0);
         viewport.scroll_y = y.max(0.0);
@@ -121,10 +126,7 @@ pub(super) fn discover_subresource_hints(dom: &SlabDom) -> Vec<WireSubresourceHi
         {
             continue;
         }
-        hints.push(WireSubresourceHint {
-            kind,
-            raw_url: trimmed.to_owned(),
-        });
+        hints.push(WireSubresourceHint::get(kind, trimmed.to_owned()));
         if hints.len() >= MAX_SUBRESOURCE_HINTS {
             break;
         }
@@ -134,25 +136,29 @@ pub(super) fn discover_subresource_hints(dom: &SlabDom) -> Vec<WireSubresourceHi
 
 pub(super) fn append_pending_fetch_hints(
     hints: &mut Vec<WireSubresourceHint>,
-    pending_fetches: &[String],
+    pending_fetches: &[JsPendingFetch],
 ) {
-    for raw_url in pending_fetches {
+    for pf in pending_fetches {
         if hints.len() >= MAX_SUBRESOURCE_HINTS {
             break;
         }
-        let trimmed = raw_url.trim();
+        let trimmed = pf.url.trim();
         if trimmed.is_empty() || is_data_url(trimmed) {
             continue;
         }
-        if hints
-            .iter()
-            .any(|hint| hint.kind == WireSubresourceKind::Fetch && hint.raw_url == trimmed)
-        {
+        if hints.iter().any(|hint| {
+            hint.kind == WireSubresourceKind::Fetch
+                && hint.raw_url == trimmed
+                && hint.method.as_deref() == Some(pf.method.as_str())
+        }) {
             continue;
         }
         hints.push(WireSubresourceHint {
             kind: WireSubresourceKind::Fetch,
             raw_url: trimmed.to_owned(),
+            method: Some(pf.method.clone()),
+            headers: pf.headers.clone(),
+            body: pf.body.clone(),
         });
     }
 }

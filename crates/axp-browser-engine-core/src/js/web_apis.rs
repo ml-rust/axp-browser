@@ -733,8 +733,11 @@ fn global_clear_timeout(
 
 /// Drain pending ready timers ordered by `(delay_ms, id)` up to `max_timer_drains`.
 ///
-/// Drops every borrow of `TimerStore` and `DomBridgeState` before invoking JS callbacks.
-pub(crate) fn drain_timers(context: &mut Context) -> JsResult<()> {
+/// When `max_delay_ms` is `Some(cap)`, only timers with `delay_ms <= cap` are drained
+/// (so delayed timers such as `setTimeout(fn, 100)` do not fire prematurely at `t = 0`
+/// during initial document load). Drops every borrow of `TimerStore` and `DomBridgeState`
+/// before invoking JS callbacks.
+pub(crate) fn drain_timers(context: &mut Context, max_delay_ms: Option<u64>) -> JsResult<()> {
     let max_drains = with_bridge(context, |state| state.limits.max_timer_drains)?;
     for _ in 0..max_drains {
         let next_callback = {
@@ -747,6 +750,7 @@ pub(crate) fn drain_timers(context: &mut Context) -> JsResult<()> {
             let Some((best_idx, _)) = entries
                 .iter()
                 .enumerate()
+                .filter(|(_, entry)| max_delay_ms.is_none_or(|cap| entry.delay_ms <= cap))
                 .min_by_key(|(_, entry)| (entry.delay_ms, entry.id))
             else {
                 return Ok(());

@@ -11,10 +11,10 @@ use boa_engine::{
     Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
     NativeFunction, Source, Trace, js_string,
 };
-use url::Url;
 
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
+pub use crate::js::dom_bridge::JsPendingFetch;
 use crate::js::dom_bridge::{
     DomBridgeState, check_string_limit, dispatch_lifecycle_event, install_dom_globals, with_bridge,
 };
@@ -23,7 +23,6 @@ use crate::js::web_apis::drain_timers;
 use crate::js::web_std::{drain_animation_frames, drain_microtasks};
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
-const MAX_PENDING_FETCHES: usize = 16;
 const MAX_FETCH_HEADERS: usize = 64;
 
 /// Safety limits applied to every embedded JavaScript execution context.
@@ -113,8 +112,8 @@ pub struct JsRunOutcome {
     pub history_entries: Vec<String>,
     /// Form ids (or `slot:<n>`) submitted via `form.submit()`.
     pub submitted_forms: Vec<String>,
-    /// URLs requested via `fetch(...)` that were not present in the prefetched response cache.
-    pub pending_fetches: Vec<String>,
+    /// Requests emitted via `fetch(...)` that were not present in the prefetched response cache.
+    pub pending_fetches: Vec<JsPendingFetch>,
 }
 
 /// Execute all inline JavaScript `<script>` elements in document order against `dom`.
@@ -125,7 +124,7 @@ pub fn execute_document_scripts(
     dom: &mut SlabDom,
     limits: JsLimits,
 ) -> Result<JsRunOutcome, CoreEngineError> {
-    let (outcome, err) = execute_document_scripts_with_partial(dom, None, None, limits);
+    let (outcome, err) = execute_document_scripts_with_partial(dom, None, None, limits, None);
     match err {
         Some(error) => Err(error),
         None => Ok(outcome),
@@ -138,13 +137,22 @@ pub(crate) fn execute_document_scripts_with_partial(
     base_url: Option<&str>,
     fetch_cache: Option<&HashMap<String, JsFetchResponse>>,
     limits: JsLimits,
+    max_timer_delay_ms: Option<u64>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     let scripts = collect_inline_scripts(dom);
     if scripts.is_empty() {
         return (JsRunOutcome::default(), None);
     }
     let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
-    run_scripts_with_partial(dom, &refs, base_url, limits, true, fetch_cache)
+    run_scripts_with_partial(
+        dom,
+        &refs,
+        base_url,
+        limits,
+        true,
+        fetch_cache,
+        max_timer_delay_ms,
+    )
 }
 
 /// Evaluate a single JavaScript snippet with a pre-fetched response cache for `fetch(...)`.
@@ -155,7 +163,15 @@ pub(crate) fn eval_script_on_dom_with_fetch(
     limits: JsLimits,
     fetch_cache: &HashMap<String, JsFetchResponse>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
-    run_scripts_with_partial(dom, &[source], base_url, limits, false, Some(fetch_cache))
+    run_scripts_with_partial(
+        dom,
+        &[source],
+        base_url,
+        limits,
+        false,
+        Some(fetch_cache),
+        None,
+    )
 }
 
 fn drain_all_microtasks(context: &mut Context) -> JsResult<()> {
@@ -174,6 +190,7 @@ fn run_scripts_with_partial(
     limits: JsLimits,
     dispatch_dom_content_loaded: bool,
     fetch_cache: Option<&HashMap<String, JsFetchResponse>>,
+    max_timer_delay_ms: Option<u64>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     let owned_dom = std::mem::take(dom);
     let owned_cache = fetch_cache.cloned().unwrap_or_default();
@@ -201,7 +218,7 @@ fn run_scripts_with_partial(
         drain_all_microtasks(&mut context)?;
         drain_animation_frames(&mut context)?;
         drain_all_microtasks(&mut context)?;
-        drain_timers(&mut context)?;
+        drain_timers(&mut context, max_timer_delay_ms)?;
         drain_all_microtasks(&mut context)?;
         drain_mutation_observers(&mut context)?;
         drain_all_microtasks(&mut context)?;
@@ -323,8 +340,8 @@ pub(crate) fn global_fetch(
 
     let ParsedFetchInit {
         method,
-        headers: _request_headers,
-        body: _request_body,
+        headers: request_headers,
+        body: request_body,
     } = match parse_fetch_init(args.get_or_undefined(1), max_bytes, context)? {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -352,7 +369,14 @@ pub(crate) fn global_fetch(
         };
     }
 
-    let cached = with_bridge(context, |state| lookup_or_record_fetch(state, &raw_url))?;
+    let cached = with_bridge(context, |state| {
+        state.lookup_or_record_fetch(
+            &raw_url,
+            &method,
+            request_headers,
+            request_body.map(String::into_bytes),
+        )
+    })?;
     match cached {
         Some(mut resp) => {
             if method == "HEAD" {
@@ -536,30 +560,6 @@ fn extract_fetch_url(input: &JsValue, context: &mut Context) -> JsResult<String>
         }
     }
     Ok(input.to_string(context)?.to_std_string_escaped())
-}
-
-fn lookup_or_record_fetch(state: &mut DomBridgeState, raw_url: &str) -> Option<JsFetchResponse> {
-    if let Some(resp) = state.fetch_cache.get(raw_url) {
-        return Some(resp.clone());
-    }
-    let resolved = state
-        .base_url
-        .as_deref()
-        .and_then(|base| Url::parse(base).ok())
-        .and_then(|base| base.join(raw_url).ok())
-        .map(|u| u.to_string());
-    if let Some(ref full_url) = resolved
-        && let Some(resp) = state.fetch_cache.get(full_url.as_str())
-    {
-        return Some(resp.clone());
-    }
-    let recorded = resolved.unwrap_or_else(|| raw_url.to_owned());
-    if state.pending_fetches.len() < MAX_PENDING_FETCHES
-        && !state.pending_fetches.iter().any(|u| u == &recorded)
-    {
-        state.pending_fetches.push(recorded);
-    }
-    None
 }
 
 fn build_fetch_response_object(resp: JsFetchResponse, context: &mut Context) -> JsObject {
@@ -870,7 +870,48 @@ mod tests {
         assert!(err.is_none(), "unexpected script error: {err:?}");
         assert_eq!(
             outcome.pending_fetches,
-            vec!["https://example.test/api/missing".to_owned()]
+            vec![JsPendingFetch {
+                url: "https://example.test/api/missing".to_owned(),
+                method: "GET".to_owned(),
+                headers: Vec::new(),
+                body: None,
+            }]
+        );
+        assert_eq!(text_by_id(&dom, "err"), "fetch target not prefetched");
+    }
+
+    #[test]
+    fn fetch_uncached_post_records_method_headers_and_body() {
+        let html = r#"<!doctype html><html><body><div id="err">none</div></body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let script = r#"
+            fetch('/api/items', {
+                method: 'post',
+                headers: { 'Content-Type': 'application/json', 'X-Token': 'abc' },
+                body: '{"name":"widget"}'
+            }).catch(function(e) {
+                document.getElementById("err").textContent = e.message;
+            });
+        "#;
+        let (outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/app"),
+            JsLimits::default(),
+            &HashMap::new(),
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(
+            outcome.pending_fetches,
+            vec![JsPendingFetch {
+                url: "https://example.test/api/items".to_owned(),
+                method: "POST".to_owned(),
+                headers: vec![
+                    ("Content-Type".to_owned(), "application/json".to_owned()),
+                    ("X-Token".to_owned(), "abc".to_owned()),
+                ],
+                body: Some(br#"{"name":"widget"}"#.to_vec()),
+            }]
         );
         assert_eq!(text_by_id(&dom, "err"), "fetch target not prefetched");
     }

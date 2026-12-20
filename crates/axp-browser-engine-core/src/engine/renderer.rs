@@ -7,6 +7,9 @@ use axp_browser_ipc::{RendererToHost, WireObservation, WireSubresourceKind};
 use crate::css::{StyleMap, compute_styles};
 use crate::dom::{SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
+#[cfg(target_os = "linux")]
+use crate::fonts::canonical_generic_orlo_family;
+use crate::fonts::resolve_bundled_orlo_font;
 use crate::images::DecodedImageCache;
 use crate::js::{
     JsFetchResponse, JsLimits, JsRunOutcome, eval_script_on_dom_with_fetch,
@@ -96,8 +99,11 @@ impl CoreRenderer {
 
     /// Resolve active font bytes for an optional CSS font family list, weight, and italic style.
     ///
-    /// On Linux, splits comma-separated `family` candidates and returns the first match in the
-    /// attached `SharedFontSlab`, falling back to slot `0` of the slab or raw `font_bytes`.
+    /// On Linux, splits comma-separated `family` candidates (mapping generic CSS keywords such as
+    /// `sans-serif`/`system-ui`/`ui-sans-serif`/`serif` to `"Orlo Sans"` and
+    /// `monospace`/`ui-monospace` to `"Orlo Mono"`) and returns the first match in the attached
+    /// `SharedFontSlab`, falling back to slot `0` of the slab, explicit `font_bytes`, or the
+    /// bundled Orlo font face matching `family`, `weight`, and `italic`.
     #[must_use]
     pub fn active_font_for_style(
         &self,
@@ -107,33 +113,18 @@ impl CoreRenderer {
     ) -> Option<&[u8]> {
         #[cfg(target_os = "linux")]
         if let Some(slab) = self.font_slab.as_ref() {
-            if let Some(family_list) = family {
-                for raw_candidate in family_list.split(',') {
-                    let trimmed = raw_candidate.trim();
-                    let candidate = trimmed
-                        .strip_prefix('"')
-                        .and_then(|s| s.strip_suffix('"'))
-                        .or_else(|| {
-                            trimmed
-                                .strip_prefix('\'')
-                                .and_then(|s| s.strip_suffix('\''))
-                        })
-                        .unwrap_or(trimmed)
-                        .trim();
-                    if !candidate.is_empty()
-                        && let Some(bytes) = slab.find_font(candidate, weight, italic)
-                    {
-                        return Some(bytes);
-                    }
-                }
+            if let Some(family_list) = family
+                && let Some(bytes) = find_font_in_slab(slab, family_list, weight, italic)
+            {
+                return Some(bytes);
             }
             if let Some(bytes) = slab.font_bytes(0) {
                 return Some(bytes);
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (family, weight, italic);
-        self.font_bytes.as_deref()
+        self.font_bytes
+            .as_deref()
+            .or_else(|| Some(resolve_bundled_orlo_font(family, weight, italic)))
     }
 
     /// Resolve active font bytes for an optional CSS font family.
@@ -507,6 +498,7 @@ impl CoreRenderer {
                 Some(frame.url.as_str()),
                 Some(&self.fetch_cache),
                 JsLimits::default(),
+                Some(0),
             );
             if let Some((x, y)) = outcome.scroll_to {
                 frame.viewport.scroll_x = x.max(0.0);
@@ -571,6 +563,48 @@ impl CoreRenderer {
         };
         let _ = apply_script_to_frame(frame, source, &self.fetch_cache);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn find_font_in_slab<'a>(
+    slab: &'a axp_browser_ipc::SharedFontSlab,
+    family_list: &str,
+    weight: u16,
+    italic: bool,
+) -> Option<&'a [u8]> {
+    let normalized_weight = if weight >= 600 { 700 } else { 400 };
+    for raw_candidate in family_list.split(',') {
+        let trimmed = raw_candidate.trim();
+        let candidate = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(trimmed)
+            .trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Some(bytes) = slab.find_font(candidate, weight, italic) {
+            return Some(bytes);
+        }
+        if let Some(mapped) = canonical_generic_orlo_family(candidate)
+            && let Some(bytes) = slab
+                .find_font(mapped, weight, italic)
+                .or_else(|| slab.find_font(mapped, normalized_weight, italic))
+                .or_else(|| {
+                    italic
+                        .then(|| slab.find_font(mapped, normalized_weight, false))
+                        .flatten()
+                })
+        {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -673,13 +707,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn active_font_for_family_falls_back_to_font_bytes() {
+    fn active_font_for_family_falls_back_to_bundled_orlo_and_font_bytes() {
         let mut renderer = CoreRenderer::new();
-        assert_eq!(renderer.active_font_for_family(None), None);
-        assert_eq!(renderer.active_font_for_family(Some("DejaVu Sans")), None);
+        assert_eq!(
+            renderer.active_font_for_family(None),
+            Some(resolve_bundled_orlo_font(None, 400, false))
+        );
+        assert_eq!(
+            renderer.active_font_for_family(Some("monospace")),
+            Some(resolve_bundled_orlo_font(Some("monospace"), 400, false))
+        );
         assert_eq!(
             renderer.active_font_for_style(Some("DejaVu Sans"), 700, true),
-            None
+            Some(resolve_bundled_orlo_font(Some("DejaVu Sans"), 700, true))
         );
 
         renderer.set_font_bytes(b"RAW-FONT".to_vec());
@@ -918,22 +958,16 @@ mod tests {
         assert_eq!(
             subresources,
             vec![
-                WireSubresourceHint {
-                    kind: WireSubresourceKind::Stylesheet,
-                    raw_url: "/styles/main.css".to_owned(),
-                },
-                WireSubresourceHint {
-                    kind: WireSubresourceKind::Stylesheet,
-                    raw_url: "/styles/alt.css".to_owned(),
-                },
-                WireSubresourceHint {
-                    kind: WireSubresourceKind::Script,
-                    raw_url: "/app.js".to_owned(),
-                },
-                WireSubresourceHint {
-                    kind: WireSubresourceKind::Image,
-                    raw_url: "/img/hero.png".to_owned(),
-                },
+                WireSubresourceHint::get(
+                    WireSubresourceKind::Stylesheet,
+                    "/styles/main.css".to_owned(),
+                ),
+                WireSubresourceHint::get(
+                    WireSubresourceKind::Stylesheet,
+                    "/styles/alt.css".to_owned(),
+                ),
+                WireSubresourceHint::get(WireSubresourceKind::Script, "/app.js".to_owned()),
+                WireSubresourceHint::get(WireSubresourceKind::Image, "/img/hero.png".to_owned()),
             ]
         );
 
@@ -1426,7 +1460,12 @@ mod tests {
             .expect("eval after navigate");
         assert_eq!(
             after_nav.pending_fetches,
-            vec!["https://example.test/api/sub".to_owned()]
+            vec![crate::js::JsPendingFetch {
+                url: "https://example.test/api/sub".to_owned(),
+                method: "GET".to_owned(),
+                headers: Vec::new(),
+                body: None,
+            }]
         );
     }
 
@@ -1462,6 +1501,9 @@ mod tests {
             vec![WireSubresourceHint {
                 kind: WireSubresourceKind::Fetch,
                 raw_url: "https://example.test/api/items".to_owned(),
+                method: Some("GET".to_owned()),
+                headers: Vec::new(),
+                body: None,
             }]
         );
         let status_slot = renderer
@@ -1556,5 +1598,163 @@ mod tests {
             renderer.active_font_for_style(Some("\"Missing One\", 'Missing Two'"), 400, false,),
             Some(b"DEJAVU-BYTES".as_slice())
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn active_font_for_style_maps_generic_families_in_bundled_orlo_slab() {
+        let slab = crate::fonts::build_bundled_orlo_font_slab().expect("build orlo slab");
+        let mut renderer = CoreRenderer::new();
+        renderer.set_font_slab(slab);
+
+        assert_eq!(
+            renderer.active_font_for_style(Some("sans-serif"), 400, false),
+            Some(resolve_bundled_orlo_font(Some("Orlo Sans"), 400, false))
+        );
+        assert_eq!(
+            renderer.active_font_for_style(Some("system-ui"), 700, true),
+            Some(resolve_bundled_orlo_font(Some("Orlo Sans"), 700, true))
+        );
+        assert_eq!(
+            renderer.active_font_for_style(Some("monospace"), 400, false),
+            Some(resolve_bundled_orlo_font(Some("Orlo Mono"), 400, false))
+        );
+        assert_eq!(
+            renderer.active_font_for_style(Some("ui-monospace"), 700, true),
+            Some(resolve_bundled_orlo_font(Some("Orlo Mono"), 700, false))
+        );
+    }
+
+    #[test]
+    fn pending_post_fetch_emits_method_headers_and_body_hint() {
+        use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <script>
+                fetch('/api/submit', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-Trace': '42' },
+                    body: '{"ok":true}'
+                }).catch(function() {});
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated { subresources, .. } = renderer
+            .open_url(1, "https://example.test/form", Some(html))
+            .expect("open doc with POST fetch")
+        else {
+            panic!("expected Navigated");
+        };
+
+        assert_eq!(
+            subresources,
+            vec![WireSubresourceHint {
+                kind: WireSubresourceKind::Fetch,
+                raw_url: "https://example.test/api/submit".to_owned(),
+                method: Some("POST".to_owned()),
+                headers: vec![
+                    ("Content-Type".to_owned(), "application/json".to_owned()),
+                    ("X-Trace".to_owned(), "42".to_owned()),
+                ],
+                body: Some(br#"{"ok":true}"#.to_vec()),
+            }]
+        );
+    }
+
+    #[test]
+    fn ingest_non_2xx_fetch_subresource_populates_cache_and_clears_pending() {
+        use axp_browser_ipc::HostToRenderer;
+
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="status">loading</div>
+            <script>
+                fetch('/api/missing')
+                    .then(function(r) {
+                        return r.text().then(function(body) {
+                            document.getElementById('status').textContent =
+                                String(r.ok) + ':' + String(r.status) + ':' + body;
+                        });
+                    })
+                    .catch(function() {});
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/page", Some(html))
+            .expect("open doc with missing fetch")
+        else {
+            panic!("expected Navigated");
+        };
+
+        let body = b"not found".to_vec();
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
+            stream_id: 41,
+            status: 404,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/api/missing".to_owned(),
+                ),
+                ("content-type".to_owned(), "text/plain".to_owned()),
+            ],
+            total_len: Some(body.len() as u64),
+        });
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
+            stream_id: 41,
+            seq: 0,
+            bytes: body,
+            eof: true,
+        });
+
+        let status_slot = renderer
+            .dom(frame_id)
+            .expect("dom after 404 fetch ingest")
+            .iter_slots()
+            .find(|slot| slot.attr("id") == Some("status"))
+            .expect("status slot")
+            .slot_index;
+        assert_eq!(
+            renderer
+                .dom(frame_id)
+                .expect("dom after 404 fetch ingest")
+                .text_content(status_slot),
+            "false:404:not found"
+        );
+        let RendererToHost::Watermark {
+            mutation_seq,
+            cursor,
+            ..
+        } = renderer.watermark(frame_id).expect("watermark after 404")
+        else {
+            panic!("expected Watermark");
+        };
+        assert_eq!(mutation_seq, 2);
+        assert_eq!(cursor, 2);
+    }
+
+    #[test]
+    fn open_url_does_not_fire_delayed_set_timeout_fetch_hints() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body><script>
+            setTimeout(function() {
+                fetch('/api/delayed', { method: 'POST' }).catch(function() {});
+            }, 50);
+            setTimeout(function() {
+                fetch('/api/immediate', { method: 'POST' }).catch(function() {});
+            }, 0);
+        </script></body></html>"#;
+        let RendererToHost::Navigated { subresources, .. } = renderer
+            .open_url(1, "https://example.test/page", Some(html))
+            .expect("open_url")
+        else {
+            panic!("expected Navigated");
+        };
+        assert_eq!(subresources.len(), 1);
+        assert_eq!(
+            subresources[0].raw_url,
+            "https://example.test/api/immediate"
+        );
+        assert_eq!(subresources[0].method.as_deref(), Some("POST"));
     }
 }

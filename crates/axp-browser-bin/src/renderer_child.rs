@@ -54,13 +54,27 @@ const SYSTEM_FONT_CANDIDATES: &[(&str, u16, bool, &str)] = &[
 ];
 
 #[cfg(target_os = "linux")]
-fn load_system_font_slab() -> Option<axp_browser_ipc::SharedFontSlab> {
+fn load_renderer_font_slab() -> Option<axp_browser_ipc::SharedFontSlab> {
+    use axp_browser_engine_core::BUNDLED_ORLO_FONTS;
     use axp_browser_ipc::{SharedFontSlab, SharedFontSlabBuilder};
 
     let mut builder = SharedFontSlabBuilder::new();
-    let mut loaded = 0usize;
+    let mut total_loaded = 0usize;
+    for face in BUNDLED_ORLO_FONTS {
+        if face.bytes.is_empty() {
+            continue;
+        }
+        if builder
+            .add_font(face.family, face.weight, face.italic, face.bytes)
+            .is_ok()
+        {
+            total_loaded += 1;
+        }
+    }
+
+    let mut system_loaded = 0usize;
     for &(family, weight, italic, path) in SYSTEM_FONT_CANDIDATES {
-        if loaded >= MAX_PRELOADED_SYSTEM_FONTS {
+        if system_loaded >= MAX_PRELOADED_SYSTEM_FONTS {
             break;
         }
         let Ok(bytes) = std::fs::read(path) else {
@@ -70,10 +84,11 @@ fn load_system_font_slab() -> Option<axp_browser_ipc::SharedFontSlab> {
             continue;
         }
         if builder.add_font(family, weight, italic, &bytes).is_ok() {
-            loaded += 1;
+            system_loaded += 1;
+            total_loaded += 1;
         }
     }
-    if loaded == 0 {
+    if total_loaded == 0 {
         return None;
     }
     let fd = builder.seal_to_memfd().ok()?;
@@ -100,10 +115,11 @@ fn run_renderer_child_inner(
         .set_nonblocking(false)
         .map_err(|err| format!("failed to set ipc stream blocking: {err}"))?;
 
-    // Pack and map standard system fonts into one sealed `SharedFontSlab` before
-    // `apply_renderer_sandbox` / `close_extra_fds` hides `/usr/share/fonts` via `pivot_root`.
+    // Pack and map bundled Orlo fonts plus optional host system fonts into one sealed
+    // `SharedFontSlab` before `apply_renderer_sandbox` / `close_extra_fds` hides
+    // `/usr/share/fonts` via `pivot_root`.
     #[cfg(target_os = "linux")]
-    let font_slab = load_system_font_slab();
+    let font_slab = load_renderer_font_slab();
 
     if sandbox {
         let profile = SandboxProfile::default();

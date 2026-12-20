@@ -11,6 +11,7 @@ use boa_engine::{
     NativeFunction, Trace, js_string,
 };
 use boa_gc::GcRefCell;
+use url::Url;
 
 use crate::dom::{NodeKind, SlabDom};
 use crate::js::element::{ElementHandle, make_element_object, set_text_content};
@@ -22,6 +23,20 @@ use crate::js::web_apis::{
 use crate::js::web_std::install_web_std_apis;
 
 const MAX_SCROLL_COORD: f32 = 1_000_000.0;
+const MAX_PENDING_FETCHES: usize = 16;
+
+/// Pending in-page `fetch(url, init)` request awaiting host subresource fulfillment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsPendingFetch {
+    /// Resolved request URL.
+    pub url: String,
+    /// Normalized uppercase HTTP method (e.g. `GET`, `POST`).
+    pub method: String,
+    /// Request headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Optional raw request body bytes.
+    pub body: Option<Vec<u8>>,
+}
 
 /// Mutable DOM and side-effect state shared across JS host callbacks.
 #[derive(Debug)]
@@ -40,7 +55,7 @@ pub(crate) struct DomBridgeState {
     pub(crate) event_dispatch_depth: usize,
     pub(crate) submitted_forms: Vec<String>,
     pub(crate) fetch_cache: HashMap<String, JsFetchResponse>,
-    pub(crate) pending_fetches: Vec<String>,
+    pub(crate) pending_fetches: Vec<JsPendingFetch>,
 }
 
 impl DomBridgeState {
@@ -67,6 +82,44 @@ impl DomBridgeState {
             fetch_cache,
             pending_fetches: Vec::new(),
         }
+    }
+
+    pub(crate) fn lookup_or_record_fetch(
+        &mut self,
+        raw_url: &str,
+        method: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Option<JsFetchResponse> {
+        if let Some(resp) = self.fetch_cache.get(raw_url) {
+            return Some(resp.clone());
+        }
+        let resolved = self
+            .base_url
+            .as_deref()
+            .and_then(|base| Url::parse(base).ok())
+            .and_then(|base| base.join(raw_url).ok())
+            .map(|u| u.to_string());
+        if let Some(ref full_url) = resolved
+            && let Some(resp) = self.fetch_cache.get(full_url.as_str())
+        {
+            return Some(resp.clone());
+        }
+        let recorded = resolved.unwrap_or_else(|| raw_url.to_owned());
+        if self.pending_fetches.len() < MAX_PENDING_FETCHES
+            && !self
+                .pending_fetches
+                .iter()
+                .any(|pf| pf.url == recorded && pf.method == method)
+        {
+            self.pending_fetches.push(JsPendingFetch {
+                url: recorded,
+                method: method.to_owned(),
+                headers,
+                body,
+            });
+        }
+        None
     }
 }
 

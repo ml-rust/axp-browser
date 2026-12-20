@@ -283,20 +283,21 @@ impl SocketPairAdapter {
             ("x-axp-url".to_owned(), url.to_owned()),
             ("content-type".to_owned(), content_type.to_owned()),
         ];
-        self.push_subresource_with_headers(stream_id, headers, bytes)
+        self.push_subresource_with_headers(stream_id, 200, headers, bytes)
             .await
     }
 
     async fn push_subresource_with_headers(
         &self,
         stream_id: u64,
+        status: u16,
         headers: Vec<(String, String)>,
         bytes: &[u8],
     ) -> Result<(), HostError> {
         let reply = self
             .call(HostToRenderer::SubresourceHeaders {
                 stream_id,
-                status: 200,
+                status,
                 headers,
                 total_len: Some(bytes.len() as u64),
             })
@@ -447,7 +448,7 @@ impl SocketPairAdapter {
                 let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
                 let headers = build_subresource_headers(&item, nav.frame_id);
                 if self
-                    .push_subresource_with_headers(stream_id, headers, &item.body)
+                    .push_subresource_with_headers(stream_id, item.status, headers, &item.body)
                     .await
                     .is_err()
                 {
@@ -743,9 +744,8 @@ mod tests {
             let reply = match req.command {
                 HostToRenderer::OpenUrl { tab_id, .. } => {
                     let subresources = (0..hint_count)
-                        .map(|i| WireSubresourceHint {
-                            kind: WireSubresourceKind::Image,
-                            raw_url: format!("/r{i}"),
+                        .map(|i| {
+                            WireSubresourceHint::get(WireSubresourceKind::Image, format!("/r{i}"))
                         })
                         .collect();
                     RendererToHost::Navigated {

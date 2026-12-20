@@ -47,6 +47,26 @@ pub struct WireSubresourceHint {
     pub kind: WireSubresourceKind,
     /// Raw URL attribute value from the document.
     pub raw_url: String,
+    /// Optional HTTP method for `Fetch` hints (`None` defaults to `GET`).
+    pub method: Option<String>,
+    /// Optional request headers for `Fetch` hints.
+    pub headers: Vec<(String, String)>,
+    /// Optional request body bytes for `Fetch` hints.
+    pub body: Option<Vec<u8>>,
+}
+
+impl WireSubresourceHint {
+    /// Construct a simple GET subresource hint with no custom headers or body.
+    #[must_use]
+    pub fn get(kind: WireSubresourceKind, raw_url: impl Into<String>) -> Self {
+        Self {
+            kind,
+            raw_url: raw_url.into(),
+            method: None,
+            headers: Vec::new(),
+            body: None,
+        }
+    }
 }
 
 /// Action operation dispatched from the host to a renderer target node.
@@ -680,18 +700,12 @@ mod tests {
                 document_epoch: 4,
                 url: "https://example.test/page".to_string(),
                 subresources: vec![
-                    WireSubresourceHint {
-                        kind: WireSubresourceKind::Image,
-                        raw_url: "/assets/logo.png".to_string(),
-                    },
-                    WireSubresourceHint {
-                        kind: WireSubresourceKind::Stylesheet,
-                        raw_url: "/assets/main.css".to_string(),
-                    },
-                    WireSubresourceHint {
-                        kind: WireSubresourceKind::Script,
-                        raw_url: "https://cdn.example.test/app.js".to_string(),
-                    },
+                    WireSubresourceHint::get(WireSubresourceKind::Image, "/assets/logo.png"),
+                    WireSubresourceHint::get(WireSubresourceKind::Stylesheet, "/assets/main.css"),
+                    WireSubresourceHint::get(
+                        WireSubresourceKind::Script,
+                        "https://cdn.example.test/app.js",
+                    ),
                 ],
             },
         };
@@ -736,10 +750,10 @@ mod tests {
                 origin_id: 3,
                 document_epoch: 5,
                 url: "https://example.test/app".to_owned(),
-                subresources: vec![WireSubresourceHint {
-                    kind: WireSubresourceKind::Fetch,
-                    raw_url: "/api/part".to_owned(),
-                }],
+                subresources: vec![WireSubresourceHint::get(
+                    WireSubresourceKind::Fetch,
+                    "/api/part",
+                )],
             },
         };
 
@@ -748,6 +762,37 @@ mod tests {
             .expect("encode navigated with fetch subresource");
         let decoded = WireResponse::decode_checked(&encoded)
             .expect("decode navigated with fetch subresource");
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn navigated_with_post_fetch_subresource_hint_round_trips() {
+        let response = WireResponse {
+            request_id: 100,
+            reply: RendererToHost::Navigated {
+                tab_id: 1,
+                frame_id: 2,
+                origin_id: 3,
+                document_epoch: 6,
+                url: "https://example.test/app".to_owned(),
+                subresources: vec![WireSubresourceHint {
+                    kind: WireSubresourceKind::Fetch,
+                    raw_url: "/api/submit".to_owned(),
+                    method: Some("POST".to_owned()),
+                    headers: vec![
+                        ("content-type".to_owned(), "application/json".to_owned()),
+                        ("x-csrf-token".to_owned(), "tok-123".to_owned()),
+                    ],
+                    body: Some(br#"{"item":"widget","qty":2}"#.to_vec()),
+                }],
+            },
+        };
+
+        let encoded = response
+            .encode_checked()
+            .expect("encode navigated with post fetch subresource");
+        let decoded = WireResponse::decode_checked(&encoded)
+            .expect("decode navigated with post fetch subresource");
         assert_eq!(decoded, response);
     }
 }

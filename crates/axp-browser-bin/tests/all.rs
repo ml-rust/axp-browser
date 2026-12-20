@@ -2218,94 +2218,23 @@ async fn serve_cli_data_dir_and_profile_persists_cookies_e2e() -> TestResult {
 }
 
 #[cfg(target_os = "linux")]
-fn load_regular_and_bold_system_ttf() -> Option<(Vec<u8>, Vec<u8>)> {
-    let regular_candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    ];
-    let bold_candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    ];
-    let regular = regular_candidates
-        .iter()
-        .find_map(|path| std::fs::read(path).ok().filter(|b| !b.is_empty()))?;
-    let bold = bold_candidates
-        .iter()
-        .find_map(|path| std::fs::read(path).ok().filter(|b| !b.is_empty()))?;
-    Some((regular, bold))
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
-    use axp_browser_ipc::{HostToRenderer, RendererToHost, SharedFontSlab, SharedFontSlabBuilder};
-
-    let Some((regular_ttf, bold_ttf)) = load_regular_and_bold_system_ttf() else {
-        eprintln!(
-            "skipping computed_stylesheet_and_ua_fonts_render_e2e: \
-             regular/bold system TrueType fonts not installed"
-        );
-        return Ok(());
-    };
-
-    let mut builder = SharedFontSlabBuilder::new();
-    builder.add_font("DejaVu Sans", 400, false, &regular_ttf)?;
-    builder.add_font("DejaVu Sans", 700, false, &bold_ttf)?;
-    let fd = builder.seal_to_memfd()?;
-    let slab = SharedFontSlab::from_fd(fd)?;
-
-    let mut renderer = CoreRenderer::new();
-    renderer.set_font_slab(slab);
-
-    let html = "<!doctype html><html><head><style>.bold-cls { font-weight: 700; font-family: \"NonExistentFont\", \"DejaVu Sans\"; }</style></head><body><div class=\"bold-cls\">Hi</div><strong>Yo</strong></body></html>";
-    assert!(!html.contains("style="));
+fn assert_bundled_orlo_html_renders_glyphs(
+    renderer: &mut CoreRenderer,
+    tab_id: u64,
+    url: &str,
+    html: &str,
+) -> TestResult<u64> {
+    use axp_browser_ipc::{HostToRenderer, RendererToHost};
 
     let RendererToHost::Navigated { frame_id, .. } =
         renderer.handle_command_sync(HostToRenderer::OpenUrl {
-            tab_id: 1,
-            url: "https://example.test/computed-fonts".to_owned(),
+            tab_id,
+            url: url.to_owned(),
             html: Some(html.to_owned()),
         })
     else {
-        return Err("expected Navigated reply from CoreRenderer".into());
+        return Err(format!("expected Navigated reply for {url}").into());
     };
-
-    let dom = renderer.dom(frame_id).ok_or("missing SlabDom for frame")?;
-    let styles = renderer
-        .styles(frame_id)
-        .ok_or("missing computed StyleMap for frame")?;
-    let mut bold_div_weight = None;
-    let mut bold_div_family = None;
-    let mut strong_weight = None;
-    for (&slot_idx, style) in styles {
-        if let Some(node) = dom.get(slot_idx) {
-            if node.tag() == Some("div") && node.attr("class") == Some("bold-cls") {
-                bold_div_weight = Some(style.font_weight);
-                bold_div_family.clone_from(&style.font_family);
-            } else if node.tag() == Some("strong") {
-                strong_weight = Some(style.font_weight);
-            }
-        }
-    }
-    assert_eq!(
-        bold_div_weight,
-        Some(700),
-        "expected .bold-cls font-weight 700 in computed StyleMap"
-    );
-    assert_eq!(
-        bold_div_family.as_deref(),
-        Some("NonExistentFont, DejaVu Sans"),
-        "expected comma-separated font-family fallback list in computed StyleMap"
-    );
-    assert_eq!(
-        strong_weight,
-        Some(700),
-        "expected <strong> UA font-weight 700 in computed StyleMap"
-    );
-
     let RendererToHost::CaptureFrame {
         width,
         height,
@@ -2316,14 +2245,103 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
         max_height: 120,
     })
     else {
-        return Err("expected CaptureFrame reply from CoreRenderer".into());
+        return Err(format!("expected CaptureFrame reply for {url}").into());
     };
     assert_eq!(width, 240);
     assert_eq!(height, 120);
     assert_eq!(rgba.len(), 240 * 120 * 4);
     assert!(
         has_non_white_pixels(&rgba),
-        "expected non-white rasterized glyph pixels from computed StyleMap and SharedFontSlab"
+        "expected non-white rasterized Orlo glyph pixels for {url}"
+    );
+    Ok(frame_id)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
+    let slab = axp_browser_engine_core::build_bundled_orlo_font_slab()?;
+    let mut renderer = CoreRenderer::new();
+    renderer.set_font_slab(slab);
+
+    let sans_html = "<!doctype html><html><head><style>.bold-cls { font-weight: 700; font-family: \"NonExistentFont\", sans-serif; }</style></head><body><div class=\"bold-cls\">Hi</div></body></html>";
+    assert!(!sans_html.contains("style="));
+    let sans_frame = assert_bundled_orlo_html_renders_glyphs(
+        &mut renderer,
+        1,
+        "https://example.test/orlo-sans",
+        sans_html,
+    )?;
+    let sans_dom = renderer
+        .dom(sans_frame)
+        .ok_or("missing SlabDom for sans frame")?;
+    let sans_styles = renderer
+        .styles(sans_frame)
+        .ok_or("missing computed StyleMap for sans frame")?;
+    let bold_div_style = sans_styles
+        .iter()
+        .find_map(|(&slot_idx, style)| {
+            let node = sans_dom.get(slot_idx)?;
+            (node.tag() == Some("div") && node.attr("class") == Some("bold-cls")).then_some(style)
+        })
+        .ok_or("missing .bold-cls style")?;
+    assert_eq!(
+        bold_div_style.font_weight, 700,
+        "expected .bold-cls font-weight 700 in computed StyleMap"
+    );
+    assert_eq!(
+        bold_div_style.font_family.as_deref(),
+        Some("NonExistentFont, sans-serif"),
+        "expected comma-separated sans-serif fallback list in computed StyleMap"
+    );
+
+    let mono_html = "<!doctype html><html><head><style>.mono-cls { font-family: monospace; }</style></head><body><div class=\"mono-cls\">Code</div></body></html>";
+    let mono_frame = assert_bundled_orlo_html_renders_glyphs(
+        &mut renderer,
+        2,
+        "https://example.test/orlo-mono",
+        mono_html,
+    )?;
+    let mono_dom = renderer
+        .dom(mono_frame)
+        .ok_or("missing SlabDom for mono frame")?;
+    let mono_styles = renderer
+        .styles(mono_frame)
+        .ok_or("missing computed StyleMap for mono frame")?;
+    let mono_style = mono_styles
+        .iter()
+        .find_map(|(&slot_idx, style)| {
+            let node = mono_dom.get(slot_idx)?;
+            (node.tag() == Some("div") && node.attr("class") == Some("mono-cls")).then_some(style)
+        })
+        .ok_or("missing .mono-cls style")?;
+    assert_eq!(
+        mono_style.font_family.as_deref(),
+        Some("monospace"),
+        "expected monospace font-family in computed StyleMap"
+    );
+
+    let strong_html = "<!doctype html><html><body><strong>Yo</strong></body></html>";
+    let strong_frame = assert_bundled_orlo_html_renders_glyphs(
+        &mut renderer,
+        3,
+        "https://example.test/orlo-strong",
+        strong_html,
+    )?;
+    let strong_dom = renderer
+        .dom(strong_frame)
+        .ok_or("missing SlabDom for strong frame")?;
+    let strong_styles = renderer
+        .styles(strong_frame)
+        .ok_or("missing computed StyleMap for strong frame")?;
+    let strong_weight = strong_styles.iter().find_map(|(&slot_idx, style)| {
+        let node = strong_dom.get(slot_idx)?;
+        (node.tag() == Some("strong")).then_some(style.font_weight)
+    });
+    assert_eq!(
+        strong_weight,
+        Some(700),
+        "expected <strong> UA font-weight 700 in computed StyleMap"
     );
     Ok(())
 }
@@ -2480,6 +2498,158 @@ async fn multiprocess_live_js_fetch_over_ipc_e2e() -> TestResult {
             .iter()
             .any(|node| node.label.contains("P-104:approved")),
         "expected live IPC fetch('/api/part') DOM update \"P-104:approved\" in observed nodes: {:?}",
+        patch.nodes
+    );
+
+    let _ = engine.close(1).await;
+    drop(engine);
+    server_guard.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    while buf.len() < 16_384 {
+        let n = stream.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let end = pos + 4;
+            header_end = Some(end);
+            let head = String::from_utf8_lossy(&buf[..end]);
+            content_len = head
+                .lines()
+                .skip(1)
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| val.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+        }
+        if let Some(end) = header_end
+            && buf.len() >= end + content_len
+        {
+            break;
+        }
+    }
+    buf
+}
+
+#[cfg(unix)]
+fn build_post_and_404_response(raw_req: &[u8], html_resp: &str) -> Vec<u8> {
+    let req_text = String::from_utf8_lossy(raw_req);
+    let (head, body) = req_text.split_once("\r\n\r\n").unwrap_or((&req_text, ""));
+    let req_line = head.lines().next().unwrap_or("");
+    if req_line.starts_with("POST /api/submit ") {
+        let header_ok = head.lines().skip(1).any(|line| {
+            let Some((name, val)) = line.split_once(':') else {
+                return false;
+            };
+            name.trim().eq_ignore_ascii_case("x-axp-test") && val.trim() == "wave11"
+        });
+        let body_ok = body.trim() == r#"{"part":"P-104"}"#;
+        if header_ok && body_ok {
+            let ok_body = r#"{"echo":"POST-OK:P-104"}"#;
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                ok_body.len()
+            )
+            .into_bytes();
+        }
+        let bad_body = "bad-submit";
+        return format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+            bad_body.len()
+        )
+        .into_bytes();
+    }
+    if req_line.starts_with("GET /api/missing ") {
+        let miss_body = "missing";
+        return format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{miss_body}",
+            miss_body.len()
+        )
+        .into_bytes();
+    }
+    html_resp.as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+async fn spawn_fetch_post_and_404_server() -> TestResult<(String, ServerTaskGuard)> {
+    let html = r#"<!doctype html><html><body><div id="post-out">pending</div><div id="err-out">pending</div><script>fetch('/api/submit', { method: 'POST', headers: { 'X-Axp-Test': 'wave11' }, body: '{"part":"P-104"}' }).then(function(r){ return r.json(); }).then(function(d){ document.getElementById('post-out').textContent = d.echo; }); fetch('/api/missing').then(function(r){ document.getElementById('err-out').textContent = 'status:' + r.status + ':ok:' + r.ok; });</script></body></html>"#;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let html_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let raw_req = read_http_request(&mut stream).await;
+                    let payload = build_post_and_404_response(&raw_req, &html_resp);
+                    let _ = stream.write_all(&payload).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((
+        format!("http://{addr}/"),
+        ServerTaskGuard::new(shutdown_tx, task),
+    ))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_live_js_fetch_post_and_404_over_ipc_e2e() -> TestResult {
+    use axp_browser_host::EngineAdapter;
+    use axp_browser_ipc::WireObservation;
+
+    let (url, server_guard) = spawn_fetch_post_and_404_server().await?;
+    let (engine, nav) = open_live_fetch_engine(&url).await?;
+    let child_pid = engine
+        .process_pid_for_frame(nav.frame_id)
+        .await
+        .ok_or("missing child pid for live POST/404 fetch frame")?;
+    assert_ne!(
+        child_pid,
+        std::process::id(),
+        "live POST/404 fetch renderer must run out-of-process"
+    );
+
+    let WireObservation::Patch(patch) = engine.observe(nav.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation after live JS POST/404 fetch".into());
+    };
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("POST-OK:P-104")),
+        "expected live IPC POST /api/submit DOM update \"POST-OK:P-104\" in observed nodes: {:?}",
+        patch.nodes
+    );
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("status:404:ok:false")),
+        "expected live IPC GET /api/missing DOM update \"status:404:ok:false\" in observed nodes: {:?}",
         patch.nodes
     );
 
