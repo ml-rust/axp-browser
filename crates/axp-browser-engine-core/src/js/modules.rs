@@ -310,6 +310,15 @@ impl ImportMapModuleLoader {
         }
     }
 
+    /// Update the loader's `base_url` if it was previously unset or changed.
+    pub(crate) fn register_sources_from_map(&self, sources: &HashMap<String, ModuleFetchResponse>) {
+        if let Ok(mut guard) = self.sources.try_borrow_mut() {
+            for (url, resp) in sources {
+                guard.entry(url.clone()).or_insert_with(|| resp.clone());
+            }
+        }
+    }
+
     /// Resolve `specifier` using the import map and optional `referrer_url`.
     pub(crate) fn resolve_specifier(
         &self,
@@ -427,6 +436,16 @@ impl ModuleLoader for ImportMapModuleLoader {
             .resolve_specifier(&spec_str, ref_url)
             .map_err(|err| JsNativeError::typ().with_message(err.to_string()))?;
 
+        if let Some(cached) = self
+            .modules
+            .try_borrow()
+            .map_err(|_| JsNativeError::error().with_message("module cache re-entrancy error"))?
+            .get(&resolved)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+
         if self
             .in_progress
             .try_borrow()
@@ -436,16 +455,6 @@ impl ModuleLoader for ImportMapModuleLoader {
             return Err(JsNativeError::typ()
                 .with_message(format!("cyclic module dependency detected: `{resolved}`"))
                 .into());
-        }
-
-        if let Some(cached) = self
-            .modules
-            .try_borrow()
-            .map_err(|_| JsNativeError::error().with_message("module cache re-entrancy error"))?
-            .get(&resolved)
-            .cloned()
-        {
-            return Ok(cached);
         }
 
         let source_text = self
@@ -471,6 +480,7 @@ impl ModuleLoader for ImportMapModuleLoader {
         if let Ok(mut cache) = self.modules.try_borrow_mut() {
             cache.insert(resolved.clone(), module.clone());
         }
+        self.unmark_in_progress(&resolved);
         Ok(module)
     }
 }
@@ -622,6 +632,58 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out element");
         assert_eq!(guard.dom.text_content(slot.slot_index), "from-module");
+    }
+
+    #[test]
+    fn module_loader_handles_diamond_dependency_without_false_cycle() {
+        let loader = Rc::new(ImportMapModuleLoader::new(Some(
+            "https://example.test/".to_owned(),
+        )));
+        loader.register_source("https://example.test/shared.js", "export const value = 21;");
+        loader.register_source(
+            "https://example.test/left.js",
+            "import { value } from './shared.js'; export const left = value;",
+        );
+        loader.register_source(
+            "https://example.test/right.js",
+            "import { value } from './shared.js'; export const right = value;",
+        );
+
+        let mut context = Context::builder()
+            .module_loader(Rc::clone(&loader))
+            .build()
+            .expect("build context with module loader");
+        let limits = JsLimits::default();
+        configure_context_limits(&mut context, limits);
+        let dom = parse_html_chunked(r#"<html><body><div id="out">init</div></body></html>"#);
+        let shared = Rc::new(RefCell::new(DomBridgeState::new(
+            dom,
+            limits,
+            Some("https://example.test/".to_owned()),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        )));
+        install_dom_globals(&mut context, Rc::clone(&shared)).expect("install globals");
+
+        evaluate_module_source_with_loader(
+            "import { left } from './left.js'; import { right } from './right.js'; document.getElementById('out').textContent = String(left + right);",
+            Some("https://example.test/entry.js"),
+            Some(&loader),
+            &shared,
+            &mut context,
+            None,
+        )
+        .expect("evaluate diamond module graph");
+
+        drop(context);
+        let guard = shared.borrow();
+        let slot = guard
+            .dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out element");
+        assert_eq!(guard.dom.text_content(slot.slot_index), "42");
     }
 
     #[test]

@@ -1,26 +1,39 @@
 //! Embedded pure-Rust JavaScript runtime (`boa_engine`) with bounded DOM bridge.
 
 mod actor;
+mod actor_ops;
 mod backend;
+mod blob;
 mod crypto;
 mod dom_bridge;
+mod dom_constructors;
+mod dom_extras;
+mod dom_ranges;
 mod ecmar_backend;
 mod ecmar_dom;
 mod element;
+mod event_ctors;
 mod events;
 mod fetch_api;
 mod fetch_response;
 mod history;
+mod iframe;
+mod iframe_lifecycle;
 mod indexed_db;
 mod isolated_world;
+mod location;
 mod media_api;
 mod media_mse;
+mod module_imports;
 mod modules;
 mod observer;
+mod performance;
 mod realm;
+mod realm_ops;
 mod realtime;
 mod runtime;
 mod shadow;
+mod wasm;
 mod web_apis;
 mod web_std;
 mod web_storage;
@@ -33,7 +46,9 @@ pub use ecmar_backend::{EcmarEvalReport, JsEngineKind, eval_with_ecmar};
 pub use ecmar_dom::{
     EcmarDomOutcome, MAX_DOM_MUTATIONS, MAX_TEXT_BYTES, execute_dom_script_with_ecmar,
 };
+pub(crate) use iframe::ChildFrameDoc;
 pub use isolated_world::{IsolatedWorldOutcome, execute_isolated_content_scripts};
+pub(crate) use module_imports::parse_static_module_imports;
 pub use modules::{
     ImportMap, MAX_MODULES, MapModuleFetcher, ModuleFetchResponse, ModuleFetcher,
     same_origin_or_cors,

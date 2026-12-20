@@ -65,6 +65,8 @@ pub struct JsLimits {
     pub slice_background_ms: u64,
     /// Hard wall-clock turn ceiling in milliseconds before aborting with a watchdog error.
     pub hard_turn_ceiling_ms: u64,
+    /// Scheduling mode for draining `requestAnimationFrame` callbacks.
+    pub raf_mode: RafMode,
 }
 
 impl Default for JsLimits {
@@ -88,6 +90,26 @@ impl Default for JsLimits {
             slice_interactive_ms: DEFAULT_SLICE_INTERACTIVE_MS,
             slice_background_ms: DEFAULT_SLICE_BACKGROUND_MS,
             hard_turn_ceiling_ms: DEFAULT_HARD_TURN_CEILING_MS,
+            raf_mode: RafMode::Efficient,
+        }
+    }
+}
+
+impl JsLimits {
+    /// Return benchmark-oriented limits with expanded iteration, DOM, timer, and timing budgets.
+    #[must_use]
+    pub fn benchmark() -> Self {
+        Self {
+            max_loop_iterations: 100_000_000,
+            max_recursion_depth: 1_024,
+            max_stack_size: 100_000,
+            max_created_elements: 250_000,
+            max_string_bytes: 16 * 1024 * 1024,
+            max_timers: 4_096,
+            max_timer_drains: 4_096,
+            hard_turn_ceiling_ms: 60_000,
+            raf_mode: RafMode::Faithful,
+            ..Self::default()
         }
     }
 }

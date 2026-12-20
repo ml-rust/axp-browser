@@ -1,6 +1,7 @@
 //! Length-capped framed IPC transport, DoS caps, and `rkyv` + `bytecheck`
 //! wire types shared between `axp-browser-host` and sandboxed renderers.
 
+mod codec;
 mod error;
 #[cfg(target_os = "linux")]
 mod font_slab;
@@ -22,6 +23,10 @@ mod surface_transport;
 mod sync_transport;
 mod transport;
 
+pub use codec::{
+    decode_checked_patch, decode_checked_request, decode_checked_response, encode_checked_patch,
+    encode_checked_request, encode_checked_response,
+};
 pub use error::IpcError;
 #[cfg(target_os = "linux")]
 pub use font_slab::{
@@ -38,8 +43,8 @@ pub use input_wire::{
     ArchivedWireInputEvent, ArchivedWireInputOutcome, WireInputEvent, WireInputOutcome,
 };
 pub use limits::{
-    FRAME_HEADER_BYTES, IPC_MAGIC, IPC_PROTOCOL_VERSION, MAX_FDS_PER_MSG, MAX_FRAME_BYTES,
-    MAX_NODES_PER_PATCH, MAX_TREE_DEPTH,
+    FRAME_HEADER_BYTES, IPC_MAGIC, IPC_PROTOCOL_VERSION, MAX_BENCH_SUBRESOURCE_HINTS,
+    MAX_FDS_PER_MSG, MAX_FRAME_BYTES, MAX_NODES_PER_PATCH, MAX_TREE_DEPTH,
 };
 pub use messages::{
     ArchivedHostToRenderer, ArchivedRendererToHost, ArchivedWireActionOp,
@@ -50,9 +55,7 @@ pub use messages::{
     MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_CREDITS, MAX_SUBRESOURCE_HINTS, NO_PARENT_SLOT,
     RendererToHost, WireActionOp, WireCredentialsMode, WireGeometryScrollDelta, WireNodeEntry,
     WireNodeRef, WireObservation, WireProjectionPatch, WireRect, WireRequest, WireResponse,
-    WireSubresourceHint, WireSubresourceKind, decode_checked_patch, decode_checked_request,
-    decode_checked_response, encode_checked_patch, encode_checked_request, encode_checked_response,
-    fnv1a_64_hex,
+    WireSubresourceHint, WireSubresourceKind, fnv1a_64_hex,
 };
 pub use patch_limits::check_patch_limits;
 #[cfg(unix)]

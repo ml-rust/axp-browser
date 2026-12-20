@@ -6,33 +6,39 @@ use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
     Context, Finalize, JsArgs, JsData, JsError, JsNativeError, JsObject, JsResult, JsString,
-    JsValue, NativeFunction, Trace, js_string,
+    JsValue, NativeFunction, Source, Trace, js_string,
 };
 use boa_gc::GcRefCell;
-use url::Url;
 
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::error::CoreEngineError;
 use crate::js::backend::WatchdogTimer;
-use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, with_bridge};
+use crate::js::dom_bridge::{
+    check_string_limit, dispatch_window_event, make_accessor_fn, with_bridge,
+};
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::fetch_api::global_fetch;
 use crate::js::history::install_history_api;
+use crate::js::iframe::{read_doc_id, with_doc_dom};
+use crate::js::location::install_location_api;
 use crate::js::observer::{drain_mutation_observers, record_attribute_mutation};
+use crate::js::performance::install_performance_api;
 use crate::js::xhr::install_xml_http_request;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
 const MAX_TIMER_DELAY_MS: u64 = 3_600_000;
 
-/// One pending timer registered via `setTimeout`.
+/// One pending timer registered via `setTimeout` or `setInterval`.
 #[derive(Clone, Trace, Finalize)]
 pub(crate) struct TimerEntry {
     #[unsafe_ignore_trace]
     pub(crate) id: u64,
     #[unsafe_ignore_trace]
     pub(crate) delay_ms: u64,
+    #[unsafe_ignore_trace]
+    pub(crate) interval_ms: Option<u64>,
     pub(crate) callback: JsObject,
 }
 
@@ -42,32 +48,30 @@ pub(crate) struct TimerStore {
     pub(crate) entries: GcRefCell<Vec<TimerEntry>>,
 }
 
-/// Register `history`, `location`, `setTimeout`, and `clearTimeout` on globals and `window`.
+/// Register `history`, `location`, `performance`, timer APIs, and `fetch` on globals and `window`.
 pub(crate) fn install_window_web_apis(
     context: &mut Context,
     window_obj: &JsObject,
 ) -> JsResult<()> {
     context.insert_data(TimerStore::default());
     install_history_api(context, window_obj)?;
-
-    let pathname_getter = make_accessor_fn(context, "get pathname", 0, location_get_pathname);
-    let location_obj = ObjectInitializer::new(context)
-        .accessor(
-            js_string!("pathname"),
-            Some(pathname_getter),
-            None,
-            Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .build();
+    install_location_api(context, window_obj)?;
+    install_performance_api(context, window_obj)?;
 
     let set_timeout_fn = make_accessor_fn(context, "setTimeout", 2, global_set_timeout);
     let clear_timeout_fn = make_accessor_fn(context, "clearTimeout", 1, global_clear_timeout);
+    let set_interval_fn = make_accessor_fn(context, "setInterval", 2, global_set_interval);
+    let clear_interval_fn = make_accessor_fn(context, "clearInterval", 1, global_clear_timeout);
     let fetch_fn = make_accessor_fn(context, "fetch", 2, global_fetch);
 
     for (name, val) in [
-        (js_string!("location"), JsValue::from(location_obj)),
         (js_string!("setTimeout"), JsValue::from(set_timeout_fn)),
         (js_string!("clearTimeout"), JsValue::from(clear_timeout_fn)),
+        (js_string!("setInterval"), JsValue::from(set_interval_fn)),
+        (
+            js_string!("clearInterval"),
+            JsValue::from(clear_interval_fn),
+        ),
         (js_string!("fetch"), JsValue::from(fetch_fn)),
     ] {
         window_obj.set(name.clone(), val.clone(), false, context)?;
@@ -75,7 +79,39 @@ pub(crate) fn install_window_web_apis(
     }
     install_dom_exception(context, window_obj)?;
     install_xml_http_request(context, window_obj)?;
+    crate::js::wasm::install_wasm_api(context)?;
     Ok(())
+}
+
+/// Fire `<body onload="...">` (if present) and dispatch `load` listeners on `window`.
+pub(crate) fn dispatch_document_load_event(context: &mut Context) -> JsResult<()> {
+    let onload_src = with_bridge(context, |state| {
+        find_first_matching(&state.dom, |slot| {
+            slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("body"))
+        })
+        .and_then(|handle| state.dom.get_checked(handle.slot, handle.generation))
+        .and_then(|node| node.attr("onload"))
+        .map(str::to_owned)
+        .filter(|src| !src.trim().is_empty())
+    })?;
+    if let Some(src) = onload_src {
+        let _ = context.eval(Source::from_bytes(src.as_str()))?;
+    }
+    let window_obj = context.global_object().get(js_string!("window"), context)?;
+    let event_obj = ObjectInitializer::new(context)
+        .property(
+            js_string!("type"),
+            js_string!("load"),
+            Attribute::READONLY | Attribute::ENUMERABLE,
+        )
+        .property(
+            js_string!("target"),
+            window_obj,
+            Attribute::READONLY | Attribute::ENUMERABLE,
+        )
+        .build()
+        .into();
+    dispatch_window_event(context, "load", event_obj)
 }
 
 /// Find the first element in document order matching `predicate`.
@@ -110,6 +146,7 @@ pub(crate) fn find_all_matching(
             results.push(ElementHandle {
                 slot: slot.slot_index,
                 generation: slot.generation,
+                doc_id: None,
             });
             if results.len() >= limit {
                 break;
@@ -124,10 +161,11 @@ pub(crate) fn find_all_matching(
 
 /// Implementation of `document.querySelectorAll(selector)`.
 pub(crate) fn document_query_selector_all(
-    _this: &JsValue,
+    this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let doc_id = read_doc_id(this);
     let selector = args
         .get_or_undefined(0)
         .to_string(context)?
@@ -136,12 +174,18 @@ pub(crate) fn document_query_selector_all(
     check_string_limit(&selector, max_bytes, "selector")?;
     let list = parse_selector_list_strict(&selector)
         .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
-    let handles = with_bridge(context, |state| {
+    let handles = with_doc_dom(context, doc_id, |state| {
         find_all_matching(
             &state.dom,
             |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
             MAX_QUERY_RESULTS,
         )
+        .into_iter()
+        .map(|mut h| {
+            h.doc_id = doc_id;
+            h
+        })
+        .collect::<Vec<_>>()
     })?;
     let array = JsArray::new(context);
     for handle in handles {
@@ -425,43 +469,17 @@ fn class_list_contains(
     Ok(JsValue::from(contains))
 }
 
-fn location_get_pathname(
-    _this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let current = with_bridge(context, |state| {
-        state
-            .last_url
-            .clone()
-            .or_else(|| state.base_url.clone())
-            .unwrap_or_else(|| "/".to_owned())
-    })?;
-    let pathname = if let Ok(parsed) = Url::parse(&current) {
-        parsed.path().to_owned()
-    } else {
-        let stripped = current.split(['?', '#']).next().unwrap_or("/");
-        if stripped.is_empty() {
-            "/".to_owned()
-        } else if stripped.starts_with('/') {
-            stripped.to_owned()
-        } else {
-            format!("/{stripped}")
-        }
-    };
-    Ok(JsString::from(pathname).into())
-}
-
-fn global_set_timeout(
-    _this: &JsValue,
+fn schedule_timer(
     args: &[JsValue],
     context: &mut Context,
+    repeating: bool,
+    label: &'static str,
 ) -> JsResult<JsValue> {
     let callback = args
         .get_or_undefined(0)
         .as_object()
         .filter(|obj| obj.is_callable())
-        .ok_or_else(|| JsNativeError::typ().with_message("setTimeout requires a callable"))?;
+        .ok_or_else(|| JsNativeError::typ().with_message(format!("{label} requires a callable")))?;
     let raw_delay = args.get_or_undefined(1).to_number(context)?;
     let delay_ms = if raw_delay.is_finite() && raw_delay > 0.0 {
         (raw_delay as u64).min(MAX_TIMER_DELAY_MS)
@@ -488,9 +506,26 @@ fn global_set_timeout(
     entries.push(TimerEntry {
         id,
         delay_ms,
+        interval_ms: repeating.then_some(delay_ms),
         callback,
     });
     Ok(JsValue::from(id as f64))
+}
+
+fn global_set_timeout(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    schedule_timer(args, context, false, "setTimeout")
+}
+
+fn global_set_interval(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    schedule_timer(args, context, true, "setInterval")
 }
 
 fn global_clear_timeout(
@@ -513,12 +548,118 @@ fn global_clear_timeout(
     Ok(JsValue::undefined())
 }
 
+/// Return the number of currently queued timers (`setTimeout` / `setInterval`).
+pub(crate) fn pending_timer_count(context: &Context) -> u32 {
+    let Some(store) = context.get_data::<TimerStore>() else {
+        return 0;
+    };
+    let Ok(entries) = store.entries.try_borrow() else {
+        return 0;
+    };
+    u32::try_from(entries.len()).unwrap_or(u32::MAX)
+}
+
+/// Advance queued timers by `advance_ms`, firing every due timer once (and zero-delay
+/// follow-ups) while re-scheduling repeating `setInterval` timers for the next tick.
+pub(crate) fn drain_due_timers(
+    context: &mut Context,
+    advance_ms: u64,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    let max_drains = with_bridge(context, |state| state.limits.max_timer_drains)
+        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+
+    let mut fired_ids = std::collections::HashSet::new();
+    let mut ready: Vec<(u64, Option<u64>, JsObject)> = Vec::new();
+    if let Some(store) = context.get_data::<TimerStore>() {
+        let mut entries = store
+            .entries
+            .try_borrow_mut()
+            .map_err(|_| CoreEngineError::Script("timer store re-entrancy error".to_owned()))?;
+        let mut remaining = Vec::with_capacity(entries.len());
+        for mut entry in entries.drain(..) {
+            if entry.delay_ms <= advance_ms {
+                fired_ids.insert(entry.id);
+                if let Some(interval) = entry.interval_ms {
+                    remaining.push(TimerEntry {
+                        id: entry.id,
+                        delay_ms: interval,
+                        interval_ms: Some(interval),
+                        callback: entry.callback.clone(),
+                    });
+                }
+                ready.push((entry.delay_ms, Some(entry.id), entry.callback.clone()));
+            } else {
+                entry.delay_ms -= advance_ms;
+                remaining.push(entry);
+            }
+        }
+        *entries = remaining;
+    }
+
+    ready.sort_by_key(|(delay, id, _)| (*delay, id.unwrap_or(0)));
+    let mut drains = 0usize;
+    for (_, _, callback) in ready {
+        if drains >= max_drains {
+            return Ok(());
+        }
+        if let Some(wd) = watchdog {
+            wd.check()?;
+        }
+        drains = drains.saturating_add(1);
+        callback
+            .call(&JsValue::undefined(), &[], context)
+            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+        drain_mutation_observers(context, watchdog)?;
+    }
+
+    // Drain any 0ms timeouts scheduled during this tick.
+    while drains < max_drains {
+        if let Some(wd) = watchdog {
+            wd.check()?;
+        }
+        let next_zero = {
+            let Some(store) = context.get_data::<TimerStore>() else {
+                return Ok(());
+            };
+            let mut entries = store
+                .entries
+                .try_borrow_mut()
+                .map_err(|_| CoreEngineError::Script("timer store re-entrancy error".to_owned()))?;
+            let Some((idx, _)) = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.delay_ms == 0 && !fired_ids.contains(&e.id))
+                .min_by_key(|(_, e)| e.id)
+            else {
+                return Ok(());
+            };
+            let entry = entries.remove(idx);
+            fired_ids.insert(entry.id);
+            if let Some(interval) = entry.interval_ms {
+                entries.push(TimerEntry {
+                    id: entry.id,
+                    delay_ms: interval,
+                    interval_ms: Some(interval),
+                    callback: entry.callback.clone(),
+                });
+            }
+            entry.callback.clone()
+        };
+        drains = drains.saturating_add(1);
+        next_zero
+            .call(&JsValue::undefined(), &[], context)
+            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+        drain_mutation_observers(context, watchdog)?;
+    }
+    Ok(())
+}
+
 /// Drain pending ready timers ordered by `(delay_ms, id)` up to `max_timer_drains`.
 ///
-/// When `max_delay_ms` is `Some(cap)`, only timers with `delay_ms <= cap` are drained
-/// (so delayed timers such as `setTimeout(fn, 100)` do not fire prematurely at `t = 0`
-/// during initial document load). Drops every borrow of `TimerStore` and `DomBridgeState`
-/// before invoking JS callbacks.
+/// Repeating `setInterval` timers are re-scheduled before invoking their callback so
+/// calling `clearInterval(id)` inside the callback stops subsequent fires immediately.
+/// When `max_delay_ms` is `Some(cap)`, only timers with `delay_ms <= cap` are drained.
 pub(crate) fn drain_timers(
     context: &mut Context,
     max_delay_ms: Option<u64>,
@@ -546,7 +687,16 @@ pub(crate) fn drain_timers(
             else {
                 return Ok(());
             };
-            entries.remove(best_idx).callback.clone()
+            let entry = entries.remove(best_idx);
+            if let Some(interval) = entry.interval_ms {
+                entries.push(TimerEntry {
+                    id: entry.id,
+                    delay_ms: entry.delay_ms.saturating_add(interval),
+                    interval_ms: Some(interval),
+                    callback: entry.callback.clone(),
+                });
+            }
+            entry.callback.clone().clone()
         };
         next_callback
             .call(&JsValue::undefined(), &[], context)

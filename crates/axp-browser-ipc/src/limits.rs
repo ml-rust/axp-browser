@@ -20,3 +20,6 @@ pub const MAX_TREE_DEPTH: usize = 256;
 
 /// Maximum file descriptors permitted on `PresentFrame` or `SharedFontMap` messages.
 pub const MAX_FDS_PER_MSG: usize = 2;
+
+/// Maximum subresource hints reported per round when benchmark mode is enabled.
+pub const MAX_BENCH_SUBRESOURCE_HINTS: usize = 256;

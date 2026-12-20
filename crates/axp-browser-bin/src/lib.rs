@@ -3,6 +3,7 @@
 mod ai_cli;
 mod attach;
 mod bench_core;
+mod bench_url;
 mod cli;
 #[cfg(feature = "desktop")]
 mod desktop;
@@ -21,6 +22,7 @@ mod viewer;
 pub use ai_cli::{AiAction, AiArgs, AiProviderCli, run_ai};
 pub use attach::{resolve_attach_socket_path, run_attach, validate_session_id};
 pub use bench_core::{BenchFixture, BenchSummary, parse_fixture, run_bench_core};
+pub use bench_url::{BenchUrlOptions, BenchUrlReport, bench_url_async, run_bench_url};
 pub use cli::{Cli, Command, ExtractFormat, run, run_from};
 #[cfg(feature = "desktop")]
 pub use desktop::run_desktop;

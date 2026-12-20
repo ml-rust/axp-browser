@@ -1,13 +1,12 @@
 //! `rkyv` + `bytecheck` wire command, patch, and reply types shared between
 //! `axp-browser-host` and sandboxed renderers.
 
-use rkyv::rancor::Error as RkyvError;
-use rkyv::util::AlignedVec;
-
+use crate::codec::{
+    decode_checked_patch, decode_checked_request, decode_checked_response, encode_checked_patch,
+    encode_checked_request, encode_checked_response,
+};
 use crate::error::IpcError;
 use crate::input_wire::{WireInputEvent, WireInputOutcome};
-use crate::limits::{MAX_FRAME_BYTES, MAX_NODES_PER_PATCH};
-use crate::patch_limits::check_patch_limits;
 
 /// Sentinel `parent_slot` indicating a root semantic node with no parent.
 pub const NO_PARENT_SLOT: u32 = u32::MAX;
@@ -54,6 +53,8 @@ pub enum WireSubresourceKind {
     Script,
     /// Programmatic JavaScript `fetch()` network request.
     Fetch,
+    /// Same-origin HTML document subresource referenced by an `<iframe>`.
+    Document,
 }
 
 /// Fetch and XMLHttpRequest credentials mode governing cookie attachment and CORS checks.
@@ -310,6 +311,32 @@ pub enum HostToRenderer {
         bytes: Vec<u8>,
         /// `true` when this chunk terminates the response body.
         eof: bool,
+    },
+    /// Enable or disable opt-in benchmark limits for the renderer.
+    SetBenchMode {
+        /// `true` to enable expanded benchmark JS and subresource limits.
+        enabled: bool,
+    },
+    /// Advance a frame's event loop, draining due timers and one animation frame wave.
+    TickFrame {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Virtual time advance in milliseconds for due timers.
+        advance_ms: u64,
+    },
+    /// Click the first element matching a CSS selector in a frame.
+    ClickSelector {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// CSS selector matching the target element.
+        selector: String,
+    },
+    /// Query the trimmed `textContent` of the first element matching a CSS selector.
+    QuerySelectorText {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// CSS selector matching the target element.
+        selector: String,
     },
 }
 
@@ -601,23 +628,38 @@ pub enum RendererToHost {
         /// Human-readable error message.
         message: String,
     },
-}
-
-fn ensure_frame_size(len: usize) -> Result<(), IpcError> {
-    if len > MAX_FRAME_BYTES {
-        return Err(IpcError::FrameTooLarge {
-            limit: MAX_FRAME_BYTES,
-            actual: len,
-        });
-    }
-    Ok(())
-}
-
-fn copy_aligned(bytes: &[u8]) -> Result<AlignedVec<16>, IpcError> {
-    ensure_frame_size(bytes.len())?;
-    let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
-    aligned.extend_from_slice(bytes);
-    Ok(aligned)
+    /// Acknowledgement of `SetBenchMode`.
+    BenchModeAck {
+        /// Active benchmark mode state in the renderer.
+        enabled: bool,
+    },
+    /// Result of `TickFrame`.
+    TickFrameResult {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Newly discovered subresources (dynamic scripts, module imports, fetches).
+        pending_subresources: Vec<WireSubresourceHint>,
+        /// Number of timers still queued after this tick.
+        pending_timers: u32,
+        /// Number of `requestAnimationFrame` callbacks still queued after this tick.
+        pending_raf: u32,
+        /// Most recent JavaScript error recorded on the frame, if any.
+        last_script_error: Option<String>,
+    },
+    /// Result of `ClickSelector`.
+    ClickSelectorResult {
+        /// `true` when a matching element was found and clicked.
+        clicked: bool,
+        /// Most recent JavaScript error recorded on the frame, if any.
+        last_script_error: Option<String>,
+    },
+    /// Result of `QuerySelectorText`.
+    QuerySelectorTextResult {
+        /// `true` when a matching element was found.
+        found: bool,
+        /// Trimmed `textContent` of the matched element when found.
+        text: Option<String>,
+    },
 }
 
 impl WireRequest {
@@ -654,121 +696,6 @@ impl WireProjectionPatch {
     pub fn decode_checked(bytes: &[u8]) -> Result<Self, IpcError> {
         decode_checked_patch(bytes)
     }
-}
-
-fn check_request_limits(command: &HostToRenderer) -> Result<(), IpcError> {
-    if let HostToRenderer::SubresourceChunk { bytes, .. } = command
-        && bytes.len() > MAX_SUBRESOURCE_CHUNK_BYTES
-    {
-        return Err(IpcError::FrameTooLarge {
-            limit: MAX_SUBRESOURCE_CHUNK_BYTES,
-            actual: bytes.len(),
-        });
-    }
-    Ok(())
-}
-
-fn check_archived_request_limits(command: &ArchivedHostToRenderer) -> Result<(), IpcError> {
-    if let ArchivedHostToRenderer::SubresourceChunk { bytes, .. } = command
-        && bytes.len() > MAX_SUBRESOURCE_CHUNK_BYTES
-    {
-        return Err(IpcError::FrameTooLarge {
-            limit: MAX_SUBRESOURCE_CHUNK_BYTES,
-            actual: bytes.len(),
-        });
-    }
-    Ok(())
-}
-
-/// Serialize a `WireRequest` enforcing `MAX_FRAME_BYTES` and `MAX_SUBRESOURCE_CHUNK_BYTES`.
-pub fn encode_checked_request(request: &WireRequest) -> Result<Vec<u8>, IpcError> {
-    check_request_limits(&request.command)?;
-    let bytes = rkyv::to_bytes::<RkyvError>(request).map_err(|e| IpcError::Codec(e.to_string()))?;
-    ensure_frame_size(bytes.len())?;
-    Ok(bytes.to_vec())
-}
-
-/// Run `bytecheck` verification and deserialize a `WireRequest`.
-pub fn decode_checked_request(bytes: &[u8]) -> Result<WireRequest, IpcError> {
-    let aligned = copy_aligned(bytes)?;
-    let archived = rkyv::access::<ArchivedWireRequest, RkyvError>(&aligned)
-        .map_err(|e| IpcError::Codec(e.to_string()))?;
-    check_archived_request_limits(&archived.command)?;
-    let request = rkyv::deserialize::<WireRequest, RkyvError>(archived)
-        .map_err(|e| IpcError::Codec(e.to_string()))?;
-    check_request_limits(&request.command)?;
-    Ok(request)
-}
-
-/// Serialize a `WireResponse` enforcing `MAX_FRAME_BYTES`, `MAX_NODES_PER_PATCH`, and `MAX_TREE_DEPTH`.
-pub fn encode_checked_response(response: &WireResponse) -> Result<Vec<u8>, IpcError> {
-    if let RendererToHost::Observation(WireObservation::Patch(ref patch)) = response.reply {
-        check_patch_limits(patch)?;
-    }
-    let bytes =
-        rkyv::to_bytes::<RkyvError>(response).map_err(|e| IpcError::Codec(e.to_string()))?;
-    ensure_frame_size(bytes.len())?;
-    Ok(bytes.to_vec())
-}
-
-fn check_archived_patch_limits(archived: &ArchivedWireProjectionPatch) -> Result<(), IpcError> {
-    if archived.nodes.len() > MAX_NODES_PER_PATCH {
-        return Err(IpcError::PatchTooLarge {
-            limit: MAX_NODES_PER_PATCH,
-            actual: archived.nodes.len(),
-        });
-    }
-    if archived.removed_slots.len() > MAX_NODES_PER_PATCH {
-        return Err(IpcError::PatchTooLarge {
-            limit: MAX_NODES_PER_PATCH,
-            actual: archived.removed_slots.len(),
-        });
-    }
-    if archived.geometry_scroll_deltas.len() > MAX_NODES_PER_PATCH {
-        return Err(IpcError::PatchTooLarge {
-            limit: MAX_NODES_PER_PATCH,
-            actual: archived.geometry_scroll_deltas.len(),
-        });
-    }
-    Ok(())
-}
-
-/// Run `bytecheck` verification and deserialize a `WireResponse`, enforcing patch limits.
-pub fn decode_checked_response(bytes: &[u8]) -> Result<WireResponse, IpcError> {
-    let aligned = copy_aligned(bytes)?;
-    let archived = rkyv::access::<ArchivedWireResponse, RkyvError>(&aligned)
-        .map_err(|e| IpcError::Codec(e.to_string()))?;
-    if let ArchivedRendererToHost::Observation(ArchivedWireObservation::Patch(ref patch)) =
-        archived.reply
-    {
-        check_archived_patch_limits(patch)?;
-    }
-    let response = rkyv::deserialize::<WireResponse, RkyvError>(archived)
-        .map_err(|e| IpcError::Codec(e.to_string()))?;
-    if let RendererToHost::Observation(WireObservation::Patch(ref patch)) = response.reply {
-        check_patch_limits(patch)?;
-    }
-    Ok(response)
-}
-
-/// Serialize a `WireProjectionPatch` enforcing `MAX_FRAME_BYTES`, `MAX_NODES_PER_PATCH`, and `MAX_TREE_DEPTH`.
-pub fn encode_checked_patch(patch: &WireProjectionPatch) -> Result<Vec<u8>, IpcError> {
-    check_patch_limits(patch)?;
-    let bytes = rkyv::to_bytes::<RkyvError>(patch).map_err(|e| IpcError::Codec(e.to_string()))?;
-    ensure_frame_size(bytes.len())?;
-    Ok(bytes.to_vec())
-}
-
-/// Run `bytecheck` verification and deserialize a `WireProjectionPatch`, enforcing patch limits.
-pub fn decode_checked_patch(bytes: &[u8]) -> Result<WireProjectionPatch, IpcError> {
-    let aligned = copy_aligned(bytes)?;
-    let archived = rkyv::access::<ArchivedWireProjectionPatch, RkyvError>(&aligned)
-        .map_err(|e| IpcError::Codec(e.to_string()))?;
-    check_archived_patch_limits(archived)?;
-    let patch = rkyv::deserialize::<WireProjectionPatch, RkyvError>(archived)
-        .map_err(|e| IpcError::Codec(e.to_string()))?;
-    check_patch_limits(&patch)?;
-    Ok(patch)
 }
 
 #[cfg(test)]

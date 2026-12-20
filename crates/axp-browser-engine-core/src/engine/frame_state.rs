@@ -3,21 +3,30 @@
 use std::collections::{HashMap, HashSet};
 
 use axp_browser_ipc::{
-    MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_HINTS, WireCredentialsMode, WireSubresourceHint,
-    WireSubresourceKind, fnv1a_64_hex,
+    MAX_LOCAL_STORAGE_WRITES, WireCredentialsMode, WireSubresourceHint, WireSubresourceKind,
+    fnv1a_64_hex,
 };
 use url::Url;
 
+use super::bench::{PendingScriptEntry, resolve_url_against_base};
 pub(super) use super::ime::ImeTraceEvent;
 use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_styles_with_state};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
 use crate::js::{
-    FarblingSeed, IsolatedWorldOutcome, JsFetchResponse, JsLimits, JsPendingFetch, JsRealmActor,
-    JsRunOutcome, ModuleFetchResponse, RafMode, TurnState, collect_script_items,
-    execute_isolated_content_scripts,
+    ChildFrameDoc, FarblingSeed, ImportMap, IsolatedWorldOutcome, JsFetchResponse, JsLimits,
+    JsPendingFetch, JsRealmActor, JsRunOutcome, ModuleFetchResponse, RafMode, TurnState,
+    collect_script_items, execute_isolated_content_scripts,
 };
 use crate::layout::{LayoutTree, Viewport, compute_layout};
+
+#[derive(Debug)]
+pub(super) struct PendingIframeLoad {
+    pub(super) generation: u32,
+    pub(super) resolved_url: String,
+    pub(super) pending_script_urls: HashSet<String>,
+    pub(super) pending_script_order: Vec<PendingScriptEntry>,
+}
 
 #[derive(Debug)]
 pub(super) struct FrameState {
@@ -48,6 +57,15 @@ pub(super) struct FrameState {
     pub(super) last_frame_bytes: u64,
     pub(super) pending_fetch_urls: HashSet<(String, String, String, String)>,
     pub(super) module_sources: HashMap<String, ModuleFetchResponse>,
+    pub(super) pending_script_urls: HashSet<String>,
+    pub(super) pending_script_order: Vec<PendingScriptEntry>,
+    pub(super) script_sources: HashMap<String, String>,
+    pub(super) import_map: ImportMap,
+    pub(super) lifecycle_dispatched: bool,
+    pub(super) seen_subresource_urls: HashSet<String>,
+    pub(super) pending_tick_subresources: Vec<WireSubresourceHint>,
+    pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
+    pub(super) pending_iframes: HashMap<u32, PendingIframeLoad>,
     pub(super) initial_html: Option<String>,
     pub(super) replay_local_storage: Option<HashMap<String, String>>,
     pub(super) replay_session_storage: Option<HashMap<String, String>>,
@@ -152,12 +170,14 @@ pub(super) fn build_document_state(
     url: &str,
     html: &str,
     document_epoch: u64,
+    limits: JsLimits,
+    defer_scripts: bool,
     local_storage: &mut HashMap<String, String>,
     session_storage: &mut HashMap<String, String>,
 ) -> BuiltDocumentState {
     let mut dom = parse_html_chunked(html);
     let mut viewport = Viewport::default();
-    let has_scripts = !collect_script_items(&dom).is_empty();
+    let has_scripts = !defer_scripts && !collect_script_items(&dom).is_empty();
     let script_start = std::time::Instant::now();
     let (outcome, last_script_error, js_actor) = if has_scripts {
         let mut actor = JsRealmActor::new(document_epoch);
@@ -165,15 +185,16 @@ pub(super) fn build_document_state(
             dom: std::mem::take(&mut dom),
             local_storage: std::mem::take(local_storage),
             session_storage: std::mem::take(session_storage),
+            child_frames: HashMap::new(),
         };
         let (returned, outcome, err) = actor.eval_document_scripts(
             turn_state,
-            JsLimits::default(),
+            limits,
             Some(url.to_owned()),
             Some(0),
             HashMap::new(),
             HashMap::new(),
-            RafMode::default(),
+            limits.raf_mode,
             None,
         );
         dom = returned.dom;
@@ -213,7 +234,10 @@ pub(super) fn build_document_state(
 
 pub(super) use super::ime::{record_ime_cancel, record_ime_sequence};
 
-pub(super) fn discover_subresource_hints(dom: &SlabDom) -> Vec<WireSubresourceHint> {
+pub(super) fn discover_subresource_hints(
+    dom: &SlabDom,
+    max_hints: usize,
+) -> Vec<WireSubresourceHint> {
     let mut hints: Vec<WireSubresourceHint> = Vec::new();
     for slot in dom.iter_slots() {
         let Some((kind, raw_url)) = slot_subresource_hint(slot) else {
@@ -230,19 +254,30 @@ pub(super) fn discover_subresource_hints(dom: &SlabDom) -> Vec<WireSubresourceHi
             continue;
         }
         hints.push(WireSubresourceHint::get(kind, trimmed.to_owned()));
-        if hints.len() >= MAX_SUBRESOURCE_HINTS {
+        if hints.len() >= max_hints {
             break;
         }
     }
     hints
 }
 
+pub(super) fn seed_seen_subresources(
+    base_url: &str,
+    hints: &[WireSubresourceHint],
+) -> HashSet<String> {
+    hints
+        .iter()
+        .map(|h| resolve_url_against_base(base_url, &h.raw_url))
+        .collect()
+}
+
 pub(super) fn append_pending_fetch_hints(
     hints: &mut Vec<WireSubresourceHint>,
     pending_fetches: &[JsPendingFetch],
+    max_hints: usize,
 ) {
     for pf in pending_fetches {
-        if hints.len() >= MAX_SUBRESOURCE_HINTS {
+        if hints.len() >= max_hints {
             break;
         }
         let trimmed = pf.url.trim();
@@ -286,6 +321,12 @@ fn slot_subresource_hint(slot: &NodeSlot) -> Option<(WireSubresourceKind, &str)>
         return slot
             .attr("src")
             .map(|url| (WireSubresourceKind::Script, url));
+    }
+    if tag.eq_ignore_ascii_case("iframe") {
+        return slot
+            .attr("src")
+            .filter(|url| !url.trim().eq_ignore_ascii_case("about:blank"))
+            .map(|url| (WireSubresourceKind::Document, url));
     }
     None
 }
@@ -332,6 +373,7 @@ pub(super) enum SubresourceKind {
     Stylesheet,
     Script,
     Fetch,
+    Document,
 }
 
 pub(super) fn classify_subresource(headers: &[(String, String)]) -> Option<SubresourceKind> {
@@ -351,6 +393,9 @@ pub(super) fn classify_subresource(headers: &[(String, String)]) -> Option<Subre
         }
         if kind.eq_ignore_ascii_case("fetch") {
             return Some(SubresourceKind::Fetch);
+        }
+        if kind.eq_ignore_ascii_case("document") {
+            return Some(SubresourceKind::Document);
         }
     }
     for (name, value) in headers {
@@ -486,6 +531,7 @@ pub(super) fn replay_document_scripts(
             dom,
             local_storage: std::mem::take(local_storage),
             session_storage: std::mem::take(&mut frame.session_storage),
+            child_frames: std::mem::take(&mut frame.child_frames),
         };
         let (returned, outcome, err) = actor.eval_document_scripts(
             turn_state,
@@ -500,6 +546,7 @@ pub(super) fn replay_document_scripts(
         dom = returned.dom;
         *local_storage = returned.local_storage;
         frame.session_storage = returned.session_storage;
+        frame.child_frames = returned.child_frames;
         (outcome, err, Some(actor))
     } else {
         (JsRunOutcome::default(), None, None)
@@ -539,6 +586,7 @@ pub(super) fn apply_script_to_frame(
         dom: std::mem::take(&mut frame.dom),
         local_storage: std::mem::take(local_storage),
         session_storage: std::mem::take(&mut frame.session_storage),
+        child_frames: std::mem::take(&mut frame.child_frames),
     };
     let actor = frame
         .js_actor
@@ -556,6 +604,7 @@ pub(super) fn apply_script_to_frame(
     frame.dom = returned.dom;
     *local_storage = returned.local_storage;
     frame.session_storage = returned.session_storage;
+    frame.child_frames = returned.child_frames;
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -615,6 +664,7 @@ pub(super) fn dispatch_dom_event_to_frame(
         dom: std::mem::take(&mut frame.dom),
         local_storage: std::mem::take(local_storage),
         session_storage: std::mem::take(&mut frame.session_storage),
+        child_frames: std::mem::take(&mut frame.child_frames),
     };
     let (returned, result) = actor.dispatch_dom_event(
         turn_state,
@@ -633,6 +683,7 @@ pub(super) fn dispatch_dom_event_to_frame(
     frame.dom = returned.dom;
     *local_storage = returned.local_storage;
     frame.session_storage = returned.session_storage;
+    frame.child_frames = returned.child_frames;
     match result {
         Ok(outcome) => {
             apply_turn_side_effects(frame, &outcome);

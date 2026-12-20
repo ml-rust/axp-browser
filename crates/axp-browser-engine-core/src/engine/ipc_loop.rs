@@ -167,9 +167,30 @@ impl CoreRenderer {
                 bytes,
                 eof,
             } => Ok(self.handle_subresource_chunk(stream_id, seq, bytes, eof)),
+            other => self.handle_bench_command_sync(other),
         };
 
         result.unwrap_or_else(error_to_reply)
+    }
+
+    fn handle_bench_command_sync(
+        &mut self,
+        command: HostToRenderer,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        match command {
+            HostToRenderer::SetBenchMode { enabled } => Ok(self.set_bench_mode(enabled)),
+            HostToRenderer::TickFrame {
+                frame_id,
+                advance_ms,
+            } => self.tick_frame(frame_id, advance_ms),
+            HostToRenderer::ClickSelector { frame_id, selector } => {
+                self.click_selector(frame_id, &selector)
+            }
+            HostToRenderer::QuerySelectorText { frame_id, selector } => {
+                self.query_selector_text(frame_id, &selector)
+            }
+            _ => Err(CoreEngineError::UnknownFrame(0)),
+        }
     }
 }
 

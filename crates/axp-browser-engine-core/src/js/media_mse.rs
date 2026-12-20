@@ -11,6 +11,8 @@ use boa_engine::{
     NativeFunction, Trace, js_string,
 };
 
+pub(crate) use crate::js::blob::install_blob_api;
+use crate::js::blob::{register_blob_url, revoke_blob_url};
 use crate::js::dom_bridge::make_accessor_fn;
 use crate::js::media_api::{MediaStore, can_play_mime};
 use crate::js::web_apis::make_dom_exception_error;
@@ -122,19 +124,23 @@ pub(crate) fn install_media_source_api(
     Ok(())
 }
 
-/// Native `URL.createObjectURL(mediaSource)` implementation.
+/// Native `URL.createObjectURL(blobOrMediaSource)` implementation.
 pub(crate) fn url_create_object_url(
     _this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let obj = args
-        .get_or_undefined(0)
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("createObjectURL requires MediaSource"))?;
+    let obj = args.get_or_undefined(0).as_object().ok_or_else(|| {
+        JsNativeError::typ().with_message("createObjectURL requires Blob or MediaSource")
+    })?;
+    if let Some(url) = register_blob_url(&obj, context)? {
+        return Ok(JsString::from(url).into());
+    }
     let ms_state = obj
         .downcast_ref::<MediaSourceHandle>()
-        .ok_or_else(|| JsNativeError::typ().with_message("createObjectURL requires MediaSource"))?
+        .ok_or_else(|| {
+            JsNativeError::typ().with_message("createObjectURL requires Blob or MediaSource")
+        })?
         .state
         .clone();
     const MAX_OBJECT_URLS: usize = 256;
@@ -176,6 +182,7 @@ pub(crate) fn url_revoke_object_url(
         .get_or_undefined(0)
         .to_string(context)?
         .to_std_string_escaped();
+    revoke_blob_url(context, &url);
     if let Some(store) = context.get_data::<MediaStore>()
         && let Ok(mut map) = store.object_urls.try_borrow_mut()
     {

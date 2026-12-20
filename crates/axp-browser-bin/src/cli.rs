@@ -69,6 +69,26 @@ pub enum Command {
         #[arg(long)]
         fixture: String,
     },
+    /// Drive an interactive benchmark URL end-to-end and emit a JSON result summary.
+    BenchUrl {
+        /// Target HTTP/HTTPS URL to benchmark.
+        url: String,
+        /// Optional CSS selector to wait for and click before polling.
+        #[arg(long)]
+        click: Option<String>,
+        /// Optional CSS selector whose text is polled until ready.
+        #[arg(long)]
+        wait_for: Option<String>,
+        /// Require the matched `--wait-for` text to parse as a finite number.
+        #[arg(long)]
+        numeric: bool,
+        /// Timeout in seconds before reporting `timeout`.
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
+        /// Allow fetches to loopback `http://` targets for local fixtures or tests.
+        #[arg(long)]
+        allow_loopback: bool,
+    },
     /// Run as an out-of-process renderer child bound to an inherited IPC descriptor.
     RendererChild {
         /// Inherited Unix domain socket file descriptor (`>= 3`).
@@ -381,6 +401,21 @@ fn dispatch_command(command: Command) -> ExitCode {
 
 fn dispatch_media(command: Command) -> ExitCode {
     match command {
+        Command::BenchUrl {
+            url,
+            click,
+            wait_for,
+            numeric,
+            timeout_secs,
+            allow_loopback,
+        } => crate::bench_url::run_bench_url(crate::bench_url::BenchUrlOptions {
+            url,
+            click,
+            wait_for,
+            numeric,
+            timeout_secs,
+            allow_loopback,
+        }),
         Command::Pdf {
             url,
             width,

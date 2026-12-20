@@ -216,6 +216,17 @@ impl Canvas2D {
         let Some(rect) = normalize_rect(x, y, width, height) else {
             return;
         };
+        let full_clear = rect.x0 <= 0.0
+            && rect.y0 <= 0.0
+            && rect.x1 >= f64::from(self.width)
+            && rect.y1 >= f64::from(self.height);
+        if full_clear {
+            self.pending_ops.clear();
+            if let Some(pixels) = self.pixels.as_mut() {
+                pixels.fill(0);
+            }
+            return;
+        }
         self.flush_pending();
         let Some(pixels) = self.pixels.as_mut() else {
             return;

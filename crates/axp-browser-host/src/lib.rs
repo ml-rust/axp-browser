@@ -98,7 +98,10 @@ pub use server::{
 };
 #[cfg(target_os = "linux")]
 pub use shell_control::{SHELL_CONTROL_IO_TIMEOUT, ShellControlServer, send_shell_control_request};
-pub use socket_adapter::{SocketPairAdapter, serve_renderer_loop};
+pub use socket_adapter::{
+    ClickSelectorOutcome, MAX_SUBRESOURCE_ROUNDS, QuerySelectorTextOutcome, SocketPairAdapter,
+    TickFrameOutcome, serve_renderer_loop,
+};
 #[cfg(unix)]
 pub use spawn::{
     ChildRendererConfig, ChildRendererHandle, DEFAULT_RENDERER_BUILD_ID, spawn_renderer_child,

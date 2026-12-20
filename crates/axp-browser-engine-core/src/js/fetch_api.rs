@@ -5,10 +5,8 @@ use boa_engine::object::builtins::{JsArray, JsPromise};
 use boa_engine::property::PropertyKey;
 use boa_engine::{Context, JsArgs, JsObject, JsResult, JsValue, js_string};
 
-use crate::js::dom_bridge::{
-    check_string_limit, decode_data_url, parse_fetch_method, validate_fetch_header_name,
-    with_bridge,
-};
+use crate::js::backend::JsFetchResponse;
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object, reject_type_error};
 use crate::js::web_apis::make_dom_exception_error;
 
@@ -57,6 +55,25 @@ pub(crate) fn global_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
     if aborted {
         let err = make_dom_exception_error(ctx, "The operation was aborted.", "AbortError");
         return Ok(JsPromise::reject(err, ctx).into());
+    }
+
+    if raw_url
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("blob:"))
+    {
+        return match crate::js::blob::lookup_blob(ctx, &raw_url) {
+            Some((bytes, mime)) => {
+                let resp = JsFetchResponse {
+                    status: 200,
+                    url: raw_url,
+                    headers: vec![("content-type".to_owned(), mime)],
+                    body_bytes: if method == "HEAD" { Vec::new() } else { bytes },
+                    timed_out: false,
+                };
+                Ok(JsPromise::resolve(build_fetch_response_object(resp, ctx), ctx).into())
+            }
+            None => Ok(reject_type_error("blob URL not found", ctx)),
+        };
     }
 
     if raw_url
@@ -267,4 +284,123 @@ fn extract_fetch_url(input: &JsValue, ctx: &mut Context) -> JsResult<String> {
         return Ok(url);
     }
     js_str(input, ctx)
+}
+
+/// Decode a `data:` URL into a synthetic [`JsFetchResponse`] bounded by `max_bytes`.
+pub(crate) fn decode_data_url(raw_url: &str, max_bytes: usize) -> Option<JsFetchResponse> {
+    let rest = raw_url.get(5..)?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mut is_base64 = false;
+    let mut mime_parts = Vec::new();
+    for part in meta.split(';') {
+        let trimmed = part.trim();
+        if trimmed.eq_ignore_ascii_case("base64") {
+            is_base64 = true;
+        } else if !trimmed.is_empty() {
+            mime_parts.push(trimmed);
+        }
+    }
+    let content_type = if mime_parts.is_empty() {
+        "text/plain;charset=US-ASCII".to_owned()
+    } else {
+        mime_parts.join(";")
+    };
+    let bytes = if is_base64 {
+        decode_base64(payload)?
+    } else {
+        percent_decode(payload)
+    };
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(JsFetchResponse {
+        status: 200,
+        url: raw_url.to_owned(),
+        headers: vec![("content-type".to_owned(), content_type)],
+        body_bytes: bytes,
+        timed_out: false,
+    })
+}
+
+pub(crate) fn parse_fetch_method(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("invalid fetch method");
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    match upper.as_str() {
+        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH" => Ok(upper),
+        _ => Err("unsupported or forbidden fetch method"),
+    }
+}
+
+pub(crate) fn validate_fetch_header_name(name: &str) -> Result<(), &'static str> {
+    const SEPARATORS: &[u8] = b":()<>@,;\\\"/[]?={}";
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !SEPARATORS.contains(&b))
+    {
+        return Err("invalid fetch header name");
+    }
+    Ok(())
+}
+
+fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[idx + 1] as char).to_digit(16),
+                (bytes[idx + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi as u8) << 4) | (lo as u8));
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let a = base64_val(chunk[0])?;
+        let b = base64_val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = base64_val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = base64_val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn base64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }

@@ -4,8 +4,10 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::error::CoreEngineError;
+use crate::js::ImportMap;
 use crate::pdf_viewer::{is_pdf_bytes, parse_pdf_document, render_pdf_viewer_html};
 
+use super::bench::PendingScriptEntry;
 use super::frame_state::{BuiltDocumentState, FrameState};
 
 pub(super) fn resolve_navigation_html<'a>(
@@ -25,6 +27,11 @@ pub(super) struct NavigationCommit<'a> {
     pub(super) url: &'a str,
     pub(super) built: BuiltDocumentState,
     pub(super) pending_fetch_urls: HashSet<(String, String, String, String)>,
+    pub(super) pending_script_urls: HashSet<String>,
+    pub(super) pending_script_order: Vec<PendingScriptEntry>,
+    pub(super) import_map: ImportMap,
+    pub(super) lifecycle_dispatched: bool,
+    pub(super) seen_subresource_urls: HashSet<String>,
     pub(super) initial_html: Option<String>,
     pub(super) replay_local_storage: Option<HashMap<String, String>>,
     pub(super) replay_session_storage: Option<HashMap<String, String>>,
@@ -61,6 +68,15 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.last_frame_bytes = 0;
     frame.pending_fetch_urls = commit.pending_fetch_urls;
     frame.module_sources.clear();
+    frame.pending_script_urls = commit.pending_script_urls;
+    frame.pending_script_order = commit.pending_script_order;
+    frame.script_sources.clear();
+    frame.import_map = commit.import_map;
+    frame.lifecycle_dispatched = commit.lifecycle_dispatched;
+    frame.seen_subresource_urls = commit.seen_subresource_urls;
+    frame.pending_tick_subresources.clear();
+    frame.child_frames.clear();
+    frame.pending_iframes.clear();
     frame.initial_html = commit.initial_html;
     frame.replay_local_storage = commit.replay_local_storage;
     frame.replay_session_storage = commit.replay_session_storage;

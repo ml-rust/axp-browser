@@ -13,6 +13,10 @@ use crate::dom::{NO_NODE, NodeKind};
 use crate::error::CoreEngineError;
 use crate::js::backend::WatchdogTimer;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
+pub(crate) use crate::js::dom_ranges::{
+    document_create_document_fragment, document_create_range, document_create_tree_walker,
+    document_element_from_point,
+};
 use crate::js::element::{
     ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
     require_live_handle,
@@ -96,7 +100,89 @@ fn build_observer_object(id: u64, context: &mut Context) -> JsObject {
             js_string!("disconnect"),
             0,
         )
+        .function(
+            NativeFunction::from_fn_ptr(observer_take_records),
+            js_string!("takeRecords"),
+            0,
+        )
         .build()
+}
+
+fn observer_take_records(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let id = read_observer_id(this)
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid MutationObserver handle"))?;
+    let records = {
+        let Some(store) = context.get_data::<ObserverStore>() else {
+            return Ok(JsArray::new(context).into());
+        };
+        let mut entries = store.entries.try_borrow_mut().map_err(|_| {
+            JsNativeError::error().with_message("MutationObserver store re-entrancy error")
+        })?;
+        entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .map(|e| std::mem::take(&mut e.records))
+            .unwrap_or_default()
+    };
+    build_record_array(records, context)
+}
+
+/// Register the `ResizeObserver` constructor on globals and `window`.
+pub(crate) fn install_resize_observer(
+    context: &mut Context,
+    window_obj: &JsObject,
+) -> JsResult<()> {
+    let ctor = boa_engine::object::FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(resize_observer_ctor),
+    )
+    .name(js_string!("ResizeObserver"))
+    .length(1)
+    .constructor(true)
+    .build();
+    window_obj.set(js_string!("ResizeObserver"), ctor.clone(), false, context)?;
+    context.register_global_property(js_string!("ResizeObserver"), ctor, Attribute::all())?;
+    Ok(())
+}
+
+fn ro_noop(_this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::undefined())
+}
+
+fn resize_observer_ctor(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let _ = args
+        .get_or_undefined(0)
+        .as_object()
+        .filter(|obj| obj.is_callable())
+        .ok_or_else(|| {
+            JsNativeError::typ().with_message("ResizeObserver requires a callable callback")
+        })?;
+    let obj = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(ro_noop),
+            js_string!("observe"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(ro_noop),
+            js_string!("unobserve"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(ro_noop),
+            js_string!("disconnect"),
+            0,
+        )
+        .build();
+    Ok(obj.into())
 }
 
 fn mutation_observer_ctor(
@@ -387,6 +473,7 @@ pub(crate) fn element_get_parent_node(
         Some(ElementHandle {
             slot: parent_slot.slot_index,
             generation: parent_slot.generation,
+            doc_id: handle.doc_id,
         })
     })?;
     Ok(parent.map_or_else(JsValue::null, |h| make_element_object(h, context).into()))
@@ -410,6 +497,7 @@ pub(crate) fn element_get_children(
                 matches!(child.kind, NodeKind::Element { .. }).then_some(ElementHandle {
                     slot: child.slot_index,
                     generation: child.generation,
+                    doc_id: handle.doc_id,
                 })
             })
             .take(MAX_CHILDREN_RESULTS)
@@ -437,6 +525,7 @@ pub(crate) fn element_get_first_element_child(
             matches!(child.kind, NodeKind::Element { .. }).then_some(ElementHandle {
                 slot: child.slot_index,
                 generation: child.generation,
+                doc_id: handle.doc_id,
             })
         })
     })?;

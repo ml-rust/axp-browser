@@ -5262,3 +5262,101 @@ fn ai_cli_status_and_frame_commands() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_mode_defer_script_click_and_tick_loop_updates_score() -> TestResult {
+    use axp_browser_host::EngineAdapter;
+
+    let html = r#"<!doctype html>
+<html>
+<head><script src="/app.js" defer></script></head>
+<body>
+  <button id="go" onclick="start()">Go</button>
+  <div id="score">pending</div>
+</body>
+</html>"#;
+    let app_js = r#"window.start = function() {
+  setTimeout(function() {
+    requestAnimationFrame(function() {
+      document.getElementById("score").textContent = "42";
+    });
+  }, 10);
+};"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (ctype, body) = if first_line.contains("/app.js") {
+                        ("application/javascript; charset=utf-8", app_js)
+                    } else {
+                        ("text/html; charset=utf-8", html)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+
+    let url = format!("http://{addr}/");
+    let (host_tx, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let _ = renderer.serve_loop(renderer_tx, DEMO_BUILD_ID).await;
+    });
+    let adapter = SocketPairAdapter::connect_loopback(host_tx, DEMO_BUILD_ID).await?;
+
+    assert!(adapter.set_bench_mode(true).await?);
+    let nav = adapter.open_url(1, &url).await?;
+    adapter.drain_subresources(nav.frame_id, Vec::new()).await?;
+
+    let click = adapter.click_selector(nav.frame_id, "#go").await?;
+    assert!(click.clicked, "expected #go button to be clicked");
+    assert_eq!(click.last_script_error, None);
+
+    let mut score = None;
+    for _ in 0..20 {
+        let tick = adapter.tick_frame(nav.frame_id, 16).await?;
+        assert_eq!(tick.last_script_error, None);
+        let q = adapter.query_selector_text(nav.frame_id, "#score").await?;
+        if q.found && q.text.as_deref() == Some("42") {
+            score = q.text;
+            break;
+        }
+    }
+    assert_eq!(score.as_deref(), Some("42"));
+
+    let _ = adapter.close(1).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), renderer_task).await;
+
+    let report = axp_browser_bin::bench_url_async(axp_browser_bin::BenchUrlOptions {
+        url,
+        click: Some("#go".to_owned()),
+        wait_for: Some("#score".to_owned()),
+        numeric: true,
+        timeout_secs: 10,
+        allow_loopback: true,
+    })
+    .await?;
+    assert_eq!(report.status, "ok");
+    assert_eq!(report.result.as_deref(), Some("42"));
+    assert_eq!(report.last_script_error, None);
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    Ok(())
+}

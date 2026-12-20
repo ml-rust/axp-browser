@@ -72,6 +72,7 @@ impl CoreRenderer {
             dom: std::mem::take(&mut frame.dom),
             local_storage: std::mem::take(local_storage),
             session_storage: std::mem::take(&mut frame.session_storage),
+            child_frames: std::mem::take(&mut frame.child_frames),
         };
         let actor = frame
             .js_actor
@@ -89,6 +90,7 @@ impl CoreRenderer {
         frame.dom = returned.dom;
         *local_storage = returned.local_storage;
         frame.session_storage = returned.session_storage;
+        frame.child_frames = returned.child_frames;
 
         apply_turn_side_effects(frame, &outcome);
 

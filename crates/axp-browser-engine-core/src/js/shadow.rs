@@ -54,6 +54,7 @@ pub(crate) fn element_attach_shadow(
         Some(ElementHandle {
             slot: root_slot,
             generation,
+            doc_id: host.doc_id,
         })
     })?
     .ok_or_else(|| {
@@ -82,6 +83,7 @@ pub(crate) fn element_get_shadow_root(
         Some(ElementHandle {
             slot: root_slot,
             generation,
+            doc_id: host.doc_id,
         })
     })?;
     Ok(open_root.map_or_else(JsValue::null, |handle| {
@@ -204,6 +206,7 @@ fn shadow_get_host(this: &JsValue, _args: &[JsValue], context: &mut Context) -> 
         Some(ElementHandle {
             slot: host_node.slot_index,
             generation: host_node.generation,
+            doc_id: handle.doc_id,
         })
     })?;
     Ok(host.map_or_else(JsValue::null, |h| make_element_object(h, context).into()))
@@ -382,6 +385,7 @@ fn find_in_subtree(
             results.push(ElementHandle {
                 slot: slot.slot_index,
                 generation: slot.generation,
+                doc_id: None,
             });
             if results.len() >= limit {
                 break;

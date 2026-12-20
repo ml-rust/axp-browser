@@ -159,8 +159,8 @@ fn build_canvas_ctx_object(handle: CanvasCtxHandle, ctx: &mut Context) -> JsObje
     let lw_s = make_fn(ctx, "set lineWidth", 1, c2d_set_line_width);
     let ga_g = make_fn(ctx, "get globalAlpha", 0, c2d_get_global_alpha);
     let ga_s = make_fn(ctx, "set globalAlpha", 1, c2d_set_global_alpha);
-    ObjectInitializer::with_native_data(handle, ctx)
-        .accessor(js_string!("fillStyle"), Some(fill_g), Some(fill_s), attrs)
+    let mut init = ObjectInitializer::with_native_data(handle, ctx);
+    init.accessor(js_string!("fillStyle"), Some(fill_g), Some(fill_s), attrs)
         .accessor(
             js_string!("strokeStyle"),
             Some(stroke_g),
@@ -199,34 +199,102 @@ fn build_canvas_ctx_object(handle: CanvasCtxHandle, ctx: &mut Context) -> JsObje
             js_string!("lineTo"),
             2,
         )
-        .function(NativeFunction::from_fn_ptr(c2d_arc), js_string!("arc"), 5)
-        .function(
-            NativeFunction::from_fn_ptr(c2d_close_path),
-            js_string!("closePath"),
-            0,
-        )
-        .function(NativeFunction::from_fn_ptr(c2d_fill), js_string!("fill"), 0)
-        .function(
-            NativeFunction::from_fn_ptr(c2d_stroke),
-            js_string!("stroke"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(c2d_get_image_data),
-            js_string!("getImageData"),
-            4,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(c2d_put_image_data),
-            js_string!("putImageData"),
-            3,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(c2d_draw_image),
-            js_string!("drawImage"),
-            3,
-        )
-        .build()
+        .function(NativeFunction::from_fn_ptr(c2d_arc), js_string!("arc"), 5);
+    attach_canvas_state_and_curves(&mut init);
+    init.function(
+        NativeFunction::from_fn_ptr(c2d_close_path),
+        js_string!("closePath"),
+        0,
+    )
+    .function(NativeFunction::from_fn_ptr(c2d_fill), js_string!("fill"), 0)
+    .function(
+        NativeFunction::from_fn_ptr(c2d_stroke),
+        js_string!("stroke"),
+        0,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(c2d_get_image_data),
+        js_string!("getImageData"),
+        4,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(c2d_put_image_data),
+        js_string!("putImageData"),
+        3,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(c2d_draw_image),
+        js_string!("drawImage"),
+        3,
+    )
+    .build()
+}
+
+fn attach_canvas_state_and_curves(init: &mut ObjectInitializer<'_>) {
+    init.function(
+        NativeFunction::from_fn_ptr(c2d_quadratic_curve_to),
+        js_string!("quadraticCurveTo"),
+        4,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(c2d_bezier_curve_to),
+        js_string!("bezierCurveTo"),
+        6,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(c2d_create_linear_gradient),
+        js_string!("createLinearGradient"),
+        4,
+    )
+    .function(NativeFunction::from_fn_ptr(c2d_noop), js_string!("save"), 0)
+    .function(
+        NativeFunction::from_fn_ptr(c2d_noop),
+        js_string!("restore"),
+        0,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(c2d_noop),
+        js_string!("translate"),
+        2,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(c2d_noop),
+        js_string!("rotate"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(c2d_noop),
+        js_string!("scale"),
+        2,
+    )
+    .function(NativeFunction::from_fn_ptr(c2d_noop), js_string!("clip"), 0)
+    .function(
+        NativeFunction::from_fn_ptr(c2d_noop),
+        js_string!("setLineDash"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(c2d_arc_to),
+        js_string!("arcTo"),
+        5,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(c2d_ellipse),
+        js_string!("ellipse"),
+        7,
+    )
+    .function(NativeFunction::from_fn_ptr(c2d_rect), js_string!("rect"), 4)
+    .property(js_string!("lineCap"), js_string!("butt"), Attribute::all())
+    .property(
+        js_string!("lineJoin"),
+        js_string!("miter"),
+        Attribute::all(),
+    )
+    .property(
+        js_string!("lineDashOffset"),
+        JsValue::from(0.0),
+        Attribute::all(),
+    );
 }
 
 fn with_canvas_mut<R>(
@@ -259,8 +327,19 @@ fn c2d_get_fill_style(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> J
     Ok(JsString::from(s).into())
 }
 
+fn read_paint_style(args: &[JsValue], label: &str, ctx: &mut Context) -> JsResult<String> {
+    let val = args.get_or_undefined(0);
+    if let Some(obj) = val.as_object()
+        && let Ok(stop) = obj.get(js_string!("__axp_last_color"), ctx)
+        && stop.is_string()
+    {
+        return Ok(stop.to_string(ctx)?.to_std_string_escaped());
+    }
+    read_str_arg(args, 0, label, ctx)
+}
+
 fn c2d_set_fill_style(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let s = read_str_arg(args, 0, "fillStyle", ctx)?;
+    let s = read_paint_style(args, "fillStyle", ctx)?;
     with_canvas_mut(this, ctx, |c| {
         c.set_fill_style(&s);
         Ok(())
@@ -274,11 +353,110 @@ fn c2d_get_stroke_style(this: &JsValue, _args: &[JsValue], ctx: &mut Context) ->
 }
 
 fn c2d_set_stroke_style(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let s = read_str_arg(args, 0, "strokeStyle", ctx)?;
+    let s = read_paint_style(args, "strokeStyle", ctx)?;
     with_canvas_mut(this, ctx, |c| {
         c.set_stroke_style(&s);
         Ok(())
     })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_noop(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::undefined())
+}
+
+fn c2d_quadratic_curve_to(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let x = args.get_or_undefined(2).to_number(ctx).unwrap_or(0.0);
+    let y = args.get_or_undefined(3).to_number(ctx).unwrap_or(0.0);
+    with_canvas_mut(this, ctx, |c| {
+        c.line_to(x, y);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_bezier_curve_to(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let x = args.get_or_undefined(4).to_number(ctx).unwrap_or(0.0);
+    let y = args.get_or_undefined(5).to_number(ctx).unwrap_or(0.0);
+    with_canvas_mut(this, ctx, |c| {
+        c.line_to(x, y);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_arc_to(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let x2 = args.get_or_undefined(2).to_number(ctx).unwrap_or(0.0);
+    let y2 = args.get_or_undefined(3).to_number(ctx).unwrap_or(0.0);
+    with_canvas_mut(this, ctx, |c| {
+        c.line_to(x2, y2);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_ellipse(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let x = args.get_or_undefined(0).to_number(ctx)?;
+    let y = args.get_or_undefined(1).to_number(ctx)?;
+    let rx = args.get_or_undefined(2).to_number(ctx)?;
+    let ry = args.get_or_undefined(3).to_number(ctx)?;
+    let start = args.get_or_undefined(5).to_number(ctx)?;
+    let end = args.get_or_undefined(6).to_number(ctx)?;
+    let anticlockwise = args.get_or_undefined(7).to_boolean();
+    let r = if rx.is_finite() && ry.is_finite() {
+        rx.max(ry)
+    } else {
+        rx
+    };
+    with_canvas_mut(this, ctx, |c| {
+        c.arc(x, y, r, start, end, anticlockwise);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_rect(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (x, y, w, h) = read_rect_args(args, ctx)?;
+    with_canvas_mut(this, ctx, |c| {
+        c.move_to(x, y);
+        c.line_to(x + w, y);
+        c.line_to(x + w, y + h);
+        c.line_to(x, y + h);
+        c.close_path();
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn c2d_create_linear_gradient(
+    _this: &JsValue,
+    _args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let grad = ObjectInitializer::new(ctx)
+        .property(
+            js_string!("__axp_last_color"),
+            js_string!("#000"),
+            Attribute::all(),
+        )
+        .function(
+            NativeFunction::from_fn_ptr(grad_add_color_stop),
+            js_string!("addColorStop"),
+            2,
+        )
+        .build();
+    Ok(grad.into())
+}
+
+fn grad_add_color_stop(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    if let Some(obj) = this.as_object() {
+        let color = args.get_or_undefined(1).to_string(ctx)?;
+        let _ = obj.set(js_string!("__axp_last_color"), color, false, ctx);
+    }
     Ok(JsValue::undefined())
 }
 

@@ -18,7 +18,7 @@ use crate::js::modules::{
     evaluate_module_source_with_loader,
 };
 use crate::js::observer::drain_mutation_observers;
-use crate::js::web_apis::drain_timers;
+use crate::js::web_apis::{dispatch_document_load_event, drain_timers};
 use crate::js::web_std::{drain_animation_frames, drain_microtasks};
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
@@ -302,6 +302,10 @@ fn run_script_items_with_partial(
             if dispatch_dom_content_loaded {
                 watchdog.check()?;
                 dispatch_lifecycle_event(&mut context, "DOMContentLoaded")
+                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                drain_all_microtasks_watched(&shared, &mut context, Some(&watchdog))?;
+                watchdog.check()?;
+                dispatch_document_load_event(&mut context)
                     .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
                 drain_all_microtasks_watched(&shared, &mut context, Some(&watchdog))?;
             }

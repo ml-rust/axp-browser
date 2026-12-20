@@ -1,0 +1,625 @@
+//! Completed subresource ingestion (images, stylesheets, scripts, and `fetch()` replies)
+//! for [`CoreRenderer`].
+
+use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+
+use crate::css::{MediaEnv, compute_styles_with_state};
+use crate::dom::parse_html_chunked;
+use crate::js::{ChildFrameDoc, JsFetchResponse, JsRealmActor, ModuleFetchResponse, TurnState};
+use crate::layout::compute_layout;
+use crate::subresource::CompletedSubresource;
+
+use super::bench::{
+    PendingScriptEntry, collect_ordered_scripts, is_tracked_script_url,
+    queue_module_static_imports, resolve_url_against_base,
+};
+use super::frame_state::{
+    PendingIframeLoad, SubresourceKind, append_external_stylesheet, apply_script_to_frame,
+    apply_turn_side_effects, classify_subresource, diff_local_storage, is_module_script_url,
+    normalized_origin, parse_fetch_subresource_meta, replay_document_scripts, target_frame_id,
+};
+use super::renderer::CoreRenderer;
+
+impl CoreRenderer {
+    pub(super) fn ingest_completed_subresource(
+        &mut self,
+        completed: CompletedSubresource,
+    ) -> Vec<(String, Option<String>)> {
+        let kind = classify_subresource(&completed.headers);
+        if matches!(kind, Some(SubresourceKind::Fetch)) {
+            return self.ingest_fetch_subresource(&completed);
+        }
+        if !(200..300).contains(&completed.status) {
+            return Vec::new();
+        }
+        match kind {
+            Some(SubresourceKind::Image) => {
+                self.ingest_image_subresource(&completed);
+                Vec::new()
+            }
+            Some(SubresourceKind::Stylesheet) => {
+                self.ingest_stylesheet_subresource(&completed);
+                Vec::new()
+            }
+            Some(SubresourceKind::Script) => self.ingest_script_subresource(&completed),
+            Some(SubresourceKind::Document) => self.ingest_document_subresource(&completed),
+            Some(SubresourceKind::Fetch) | None => Vec::new(),
+        }
+    }
+
+    fn ingest_fetch_subresource(
+        &mut self,
+        completed: &CompletedSubresource,
+    ) -> Vec<(String, Option<String>)> {
+        let Some(meta) = parse_fetch_subresource_meta(&completed.headers) else {
+            return Vec::new();
+        };
+        let body_bytes = completed.body.clone();
+        let response_headers: Vec<(String, String)> = completed
+            .headers
+            .iter()
+            .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("x-axp-"))
+            .cloned()
+            .collect();
+        self.fetch_cache.insert(
+            (
+                meta.method.clone(),
+                meta.url.clone(),
+                meta.body_hash.clone(),
+                meta.credentials.clone(),
+            ),
+            JsFetchResponse {
+                status: completed.status,
+                url: meta.url.clone(),
+                headers: response_headers,
+                body_bytes,
+                timed_out: meta.timed_out,
+            },
+        );
+        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
+            return Vec::new();
+        };
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return Vec::new();
+        };
+        frame
+            .pending_fetch_urls
+            .remove(&(meta.method, meta.url, meta.body_hash, meta.credentials));
+        if frame.pending_fetch_urls.is_empty()
+            && let Some(html) = frame.initial_html.take()
+        {
+            let origin = normalized_origin(&frame.url);
+            let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+            let before_local_storage = local_storage.clone();
+            replay_document_scripts(frame, &html, &self.fetch_cache, local_storage);
+            let writes = diff_local_storage(&before_local_storage, local_storage);
+            self.fetch_cache.retain(|_, resp| resp.status != 0);
+            return writes;
+        }
+        Vec::new()
+    }
+
+    fn ingest_image_subresource(&mut self, completed: &CompletedSubresource) {
+        let key = completed
+            .headers
+            .iter()
+            .find_map(|(name, value)| {
+                let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
+                    || name.eq_ignore_ascii_case("content-location")
+                    || name.eq_ignore_ascii_case("location");
+                let trimmed = value.trim();
+                (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .unwrap_or_else(|| format!("stream:{}", completed.stream_id));
+        let _ = self.image_cache.insert_or_decode(key, &completed.body);
+    }
+
+    fn ingest_stylesheet_subresource(&mut self, completed: &CompletedSubresource) {
+        let Ok(css) = std::str::from_utf8(&completed.body) else {
+            return;
+        };
+        if css.trim().is_empty() {
+            return;
+        }
+        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
+            return;
+        };
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        append_external_stylesheet(&mut frame.dom, css);
+        let interaction = frame.interaction_state();
+        frame.styles = compute_styles_with_state(
+            &frame.dom,
+            &MediaEnv::default(),
+            &frame.cosmetic_selectors,
+            &interaction,
+        );
+        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
+    }
+
+    fn ingest_script_subresource(
+        &mut self,
+        completed: &CompletedSubresource,
+    ) -> Vec<(String, Option<String>)> {
+        let Ok(source) = std::str::from_utf8(&completed.body) else {
+            return Vec::new();
+        };
+        if source.trim().is_empty() {
+            return Vec::new();
+        }
+        let max_hints = self.max_subresource_hints();
+        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
+            return Vec::new();
+        };
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return Vec::new();
+        };
+        let url_opt = completed.headers.iter().find_map(|(name, value)| {
+            let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
+                || name.eq_ignore_ascii_case("content-location")
+                || name.eq_ignore_ascii_case("location");
+            let trimmed = value.trim();
+            (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        let allow_origin = completed.headers.iter().find_map(|(name, value)| {
+            name.eq_ignore_ascii_case("access-control-allow-origin")
+                .then(|| value.trim().to_owned())
+        });
+        let (is_module_url, is_tracked) = if let Some(ref raw_url) = url_opt {
+            let resolved = resolve_url_against_base(&frame.url, raw_url);
+            let is_mod = is_module_script_url(&frame.dom, &frame.url, raw_url)
+                || is_module_script_url(&frame.dom, &frame.url, &resolved)
+                || (frame.pending_script_urls.contains(&resolved)
+                    && !is_tracked_script_url(frame, raw_url));
+            frame.module_sources.insert(
+                resolved.clone(),
+                ModuleFetchResponse {
+                    source: source.to_owned(),
+                    allow_origin: allow_origin.clone(),
+                },
+            );
+            frame.module_sources.insert(
+                raw_url.clone(),
+                ModuleFetchResponse {
+                    source: source.to_owned(),
+                    allow_origin,
+                },
+            );
+            frame
+                .script_sources
+                .insert(resolved.clone(), source.to_owned());
+            frame
+                .script_sources
+                .insert(raw_url.clone(), source.to_owned());
+            let tracked = is_tracked_script_url(frame, raw_url)
+                || frame.pending_script_urls.contains(&resolved);
+            frame.pending_script_urls.remove(&resolved);
+            frame.pending_script_urls.remove(raw_url);
+            let mut iframe_tracked = false;
+            for pending in frame.pending_iframes.values_mut() {
+                if pending.pending_script_urls.remove(&resolved)
+                    || pending.pending_script_urls.remove(raw_url)
+                {
+                    iframe_tracked = true;
+                }
+            }
+            if is_mod {
+                queue_module_static_imports(frame, &resolved, source, max_hints);
+            }
+            (is_mod, tracked || iframe_tracked)
+        } else {
+            (false, false)
+        };
+        if is_tracked || is_module_url {
+            let mut writes = self.try_finalize_pending_scripts(frame_id);
+            writes.extend(self.try_finalize_pending_iframes(frame_id));
+            return writes;
+        }
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let before_local_storage = local_storage.clone();
+        if let Err(err) = apply_script_to_frame(frame, source, &self.fetch_cache, local_storage) {
+            frame.last_script_error = Some(err.to_string());
+        }
+        diff_local_storage(&before_local_storage, local_storage)
+    }
+
+    fn ingest_document_subresource(
+        &mut self,
+        completed: &CompletedSubresource,
+    ) -> Vec<(String, Option<String>)> {
+        let Ok(html) = std::str::from_utf8(&completed.body) else {
+            return Vec::new();
+        };
+        let max_hints = self.max_subresource_hints();
+        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
+            return Vec::new();
+        };
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return Vec::new();
+        };
+        let Some(raw_url) = completed.headers.iter().find_map(|(name, value)| {
+            let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
+                || name.eq_ignore_ascii_case("content-location")
+                || name.eq_ignore_ascii_case("location");
+            let trimmed = value.trim();
+            (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
+        }) else {
+            return Vec::new();
+        };
+        let resolved_url = resolve_url_against_base(&frame.url, &raw_url);
+        let matching_slots: Vec<(u32, u32)> = frame
+            .dom
+            .iter_slots()
+            .filter_map(|slot| {
+                if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")) {
+                    return None;
+                }
+                let src = slot.attr("src")?.trim();
+                if src.is_empty() || src.eq_ignore_ascii_case("about:blank") {
+                    return None;
+                }
+                let slot_resolved = resolve_url_against_base(&frame.url, src);
+                (slot_resolved == resolved_url || src == raw_url)
+                    .then_some((slot.slot_index, slot.generation))
+            })
+            .collect();
+
+        for (iframe_slot, generation) in matching_slots {
+            if frame
+                .child_frames
+                .get(&iframe_slot)
+                .is_some_and(|c| c.generation == generation && c.loaded && c.url == resolved_url)
+            {
+                continue;
+            }
+            let child_dom = parse_html_chunked(html);
+            let manifest = collect_ordered_scripts(&child_dom, &resolved_url);
+            frame.child_frames.insert(
+                iframe_slot,
+                ChildFrameDoc {
+                    dom: child_dom,
+                    url: resolved_url.clone(),
+                    generation,
+                    loaded: false,
+                    write_buf: String::new(),
+                },
+            );
+            let mut missing_scripts = std::collections::HashSet::new();
+            for script_url in manifest.external_urls {
+                if frame.script_sources.contains_key(&script_url) {
+                    continue;
+                }
+                missing_scripts.insert(script_url.clone());
+                if frame.seen_subresource_urls.insert(script_url.clone())
+                    && frame.pending_tick_subresources.len() < max_hints
+                {
+                    frame
+                        .pending_tick_subresources
+                        .push(WireSubresourceHint::get(
+                            WireSubresourceKind::Script,
+                            script_url,
+                        ));
+                }
+            }
+            frame.pending_iframes.insert(
+                iframe_slot,
+                PendingIframeLoad {
+                    generation,
+                    resolved_url: resolved_url.clone(),
+                    pending_script_urls: missing_scripts,
+                    pending_script_order: manifest.entries,
+                },
+            );
+        }
+        self.try_finalize_pending_iframes(frame_id)
+    }
+
+    fn try_finalize_pending_iframes(&mut self, frame_id: u64) -> Vec<(String, Option<String>)> {
+        let limits = self.active_js_limits();
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return Vec::new();
+        };
+        let ready_slots: Vec<u32> = frame
+            .pending_iframes
+            .iter()
+            .filter_map(|(&slot, p)| p.pending_script_urls.is_empty().then_some(slot))
+            .collect();
+        if ready_slots.is_empty() {
+            return Vec::new();
+        }
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let before_storage = local_storage.clone();
+        let fetch_cache = self.fetch_cache.clone();
+
+        for iframe_slot in ready_slots {
+            let Some(pending) = frame.pending_iframes.remove(&iframe_slot) else {
+                continue;
+            };
+            let mut classic_scripts = collect_iframe_scripts(frame, pending.pending_script_order);
+            if let Some(child) = frame.child_frames.get_mut(&iframe_slot) {
+                child.loaded = true;
+                child.url = pending.resolved_url;
+            }
+            let epoch = frame.document_epoch;
+            let url = frame.url.clone();
+            let raf_mode = frame.js_raf_mode;
+            let farbling_seed = frame.js_farbling_seed;
+            let module_sources = frame.module_sources.clone();
+            let turn_state = TurnState {
+                dom: std::mem::take(&mut frame.dom),
+                local_storage: std::mem::take(local_storage),
+                session_storage: std::mem::take(&mut frame.session_storage),
+                child_frames: std::mem::take(&mut frame.child_frames),
+            };
+            let actor = frame
+                .js_actor
+                .get_or_insert_with(|| JsRealmActor::new(epoch));
+            if classic_scripts.len() > 1 {
+                let combined = classic_scripts.join("\n;\n");
+                classic_scripts = vec![combined];
+            }
+            let (returned, outcome, err) = actor.run_child_iframe(
+                turn_state,
+                iframe_slot,
+                pending.generation,
+                classic_scripts,
+                limits,
+                Some(url),
+                fetch_cache.clone(),
+                module_sources,
+                raf_mode,
+                farbling_seed,
+            );
+            frame.dom = returned.dom;
+            *local_storage = returned.local_storage;
+            frame.session_storage = returned.session_storage;
+            frame.child_frames = returned.child_frames;
+            if let Some(error) = err {
+                frame.last_script_error = Some(error.to_string());
+            }
+            apply_turn_side_effects(frame, &outcome);
+        }
+        diff_local_storage(&before_storage, local_storage)
+    }
+}
+
+fn collect_iframe_scripts(
+    frame: &super::frame_state::FrameState,
+    entries: Vec<PendingScriptEntry>,
+) -> Vec<String> {
+    let mut scripts = Vec::new();
+    for entry in entries {
+        match entry {
+            PendingScriptEntry::InlineClassic(src) | PendingScriptEntry::InlineModule(src) => {
+                scripts.push(src);
+            }
+            PendingScriptEntry::ExternalClassic {
+                raw_url,
+                resolved_url,
+            }
+            | PendingScriptEntry::ExternalDefer {
+                raw_url,
+                resolved_url,
+            } => {
+                if let Some(src) = frame
+                    .script_sources
+                    .get(&resolved_url)
+                    .or_else(|| frame.script_sources.get(&raw_url))
+                {
+                    scripts.push(src.clone());
+                }
+            }
+            PendingScriptEntry::ExternalModule {
+                raw_url,
+                resolved_url,
+            } => {
+                if let Some(src) = frame
+                    .module_sources
+                    .get(&resolved_url)
+                    .or_else(|| frame.module_sources.get(&raw_url))
+                    .map(|m| m.source.clone())
+                {
+                    scripts.push(src);
+                }
+            }
+            PendingScriptEntry::ImportMap(_) => {}
+        }
+    }
+    scripts
+}
+
+#[cfg(test)]
+mod tests {
+    use axp_browser_ipc::{RendererToHost, WireSubresourceKind};
+
+    use crate::engine::CoreRenderer;
+    use crate::subresource::CompletedSubresource;
+
+    fn make_completed(
+        stream_id: u64,
+        frame_id: u64,
+        kind: &str,
+        url: &str,
+        content_type: &str,
+        body: &str,
+    ) -> CompletedSubresource {
+        CompletedSubresource {
+            stream_id,
+            status: 200,
+            headers: vec![
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                ("x-axp-kind".to_owned(), kind.to_owned()),
+                ("x-axp-url".to_owned(), url.to_owned()),
+                ("content-type".to_owned(), content_type.to_owned()),
+            ],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn static_iframe_fetches_child_html_and_relative_script_and_fires_onload() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="status">init</div>
+            <iframe id="sub" src="/sub/child.html"></iframe>
+            <script>
+              window.onChildReady = function(msg) {
+                var el = document.getElementById("sub").contentDocument.getElementById("child-out");
+                document.getElementById("status").textContent = msg + ":" + el.textContent;
+              };
+              window.loaded = false;
+              document.getElementById("sub").onload = function() {
+                window.loaded = true;
+                var cur = document.getElementById("status").textContent;
+                document.getElementById("status").textContent = cur + ":loaded";
+              };
+            </script>
+        </body></html>"#;
+
+        let nav = renderer
+            .open_url(
+                1,
+                "http://127.0.0.1:8080/index.html",
+                Some(html),
+                Vec::new(),
+            )
+            .expect("open parent");
+        let (frame_id, subresources) = match nav {
+            RendererToHost::Navigated {
+                frame_id,
+                subresources,
+                ..
+            } => (frame_id, subresources),
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        assert!(subresources.iter().any(|h| {
+            h.kind == WireSubresourceKind::Document && h.raw_url == "/sub/child.html"
+        }));
+
+        let child_html = r#"<!doctype html><html><body>
+            <div id="child-out">before</div>
+            <script src="child.js"></script>
+        </body></html>"#;
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            1,
+            frame_id,
+            "document",
+            "/sub/child.html",
+            "text/html",
+            child_html,
+        ));
+
+        let tick = renderer.tick_frame(frame_id, 0).expect("tick after html");
+        let pending = match tick {
+            RendererToHost::TickFrameResult {
+                pending_subresources,
+                ..
+            } => pending_subresources,
+            other => panic!("expected TickFrameResult, got {other:?}"),
+        };
+        assert!(
+            pending.iter().any(|h| {
+                h.kind == WireSubresourceKind::Script
+                    && h.raw_url == "http://127.0.0.1:8080/sub/child.js"
+            }),
+            "expected resolved child script URL, got {pending:?}"
+        );
+
+        let child_js = r#"
+            document.getElementById("child-out").textContent = "after";
+            window.parent.onChildReady("ok");
+        "#;
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            2,
+            frame_id,
+            "script",
+            "http://127.0.0.1:8080/sub/child.js",
+            "application/javascript",
+            child_js,
+        ));
+
+        let q = renderer
+            .query_selector_text(frame_id, "#status")
+            .expect("query status");
+        match q {
+            RendererToHost::QuerySelectorTextResult { found, text } => {
+                assert!(found);
+                assert_eq!(text.as_deref(), Some("ok:after:loaded"));
+            }
+            other => panic!("unexpected query result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dynamic_iframe_discovers_document_and_ticks_child_raf() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="container"></div>
+            <div id="status">waiting</div>
+            <script>
+              window.onChildTick = function(val) {
+                document.getElementById("status").textContent = "raf:" + val;
+              };
+              var f = document.createElement("iframe");
+              f.id = "dyn";
+              f.src = "/sub/child.html";
+              document.getElementById("container").appendChild(f);
+            </script>
+        </body></html>"#;
+
+        let nav = renderer
+            .open_url(
+                1,
+                "http://127.0.0.1:8080/index.html",
+                Some(html),
+                Vec::new(),
+            )
+            .expect("open parent");
+        let (frame_id, subresources) = match nav {
+            RendererToHost::Navigated {
+                frame_id,
+                subresources,
+                ..
+            } => (frame_id, subresources),
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        assert!(subresources.iter().any(|h| {
+            h.kind == WireSubresourceKind::Document && h.raw_url == "/sub/child.html"
+        }));
+
+        let child_html = r#"<!doctype html><html><body>
+            <div id="c">0</div>
+            <script>
+              requestAnimationFrame(function() {
+                document.getElementById("c").textContent = "1";
+                window.parent.onChildTick(document.getElementById("c").textContent);
+              });
+            </script>
+        </body></html>"#;
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            1,
+            frame_id,
+            "document",
+            "/sub/child.html",
+            "text/html",
+            child_html,
+        ));
+
+        let _ = renderer.tick_frame(frame_id, 16).expect("tick child raf");
+        let q = renderer
+            .query_selector_text(frame_id, "#status")
+            .expect("query status");
+        match q {
+            RendererToHost::QuerySelectorTextResult { found, text } => {
+                assert!(found);
+                assert_eq!(text.as_deref(), Some("raf:1"));
+            }
+            other => panic!("unexpected query result: {other:?}"),
+        }
+    }
+}

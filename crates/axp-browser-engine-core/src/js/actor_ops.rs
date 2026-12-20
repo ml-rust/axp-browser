@@ -1,0 +1,417 @@
+//! Dispatch helpers for [`super::actor`] worker thread commands.
+
+use std::collections::HashMap;
+
+use crate::error::CoreEngineError;
+use crate::js::backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode};
+use crate::js::dom_bridge::FetchCacheKey;
+use crate::js::modules::ModuleFetchResponse;
+use crate::js::realm::FrameJsRealm;
+
+use super::actor::{RealmCommand, TurnReply, TurnState, empty_turn_state, panic_payload_message};
+
+pub(super) fn run_guarded_turn(
+    realm: &mut FrameJsRealm,
+    epoch: u64,
+    state: TurnState,
+    f: impl FnOnce(
+        &mut FrameJsRealm,
+        &mut TurnState,
+    ) -> (JsRunOutcome, Option<String>, Option<CoreEngineError>),
+) -> TurnReply {
+    let mut state_slot = Some(state);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(state) = state_slot.as_mut() {
+            realm.pending_child_frames = Some(std::mem::take(&mut state.child_frames));
+            let res = f(realm, state);
+            if let Some(cf) = realm.pending_child_frames.take() {
+                state.child_frames = cf;
+            }
+            res
+        } else {
+            (JsRunOutcome::default(), None, None)
+        }
+    }));
+    let (panicked, (outcome, eval_value, error)) = match result {
+        Ok(triple) => (false, triple),
+        Err(payload) => {
+            let msg = panic_payload_message(payload);
+            (
+                true,
+                (
+                    JsRunOutcome::default(),
+                    None,
+                    Some(CoreEngineError::Script(format!(
+                        "JS realm actor panicked: {msg}"
+                    ))),
+                ),
+            )
+        }
+    };
+    if panicked {
+        *realm = FrameJsRealm::new(epoch);
+    }
+    TurnReply {
+        state: state_slot.unwrap_or_else(empty_turn_state),
+        outcome,
+        eval_value,
+        pending_timers: 0,
+        pending_raf: 0,
+        clicked: false,
+        error,
+    }
+}
+
+pub(super) fn apply_turn_config(
+    realm: &mut FrameJsRealm,
+    raf_mode: RafMode,
+    module_sources: HashMap<String, ModuleFetchResponse>,
+    farbling_seed: Option<FarblingSeed>,
+) {
+    realm.set_raf_mode(raf_mode);
+    if !module_sources.is_empty() {
+        realm.set_module_sources(module_sources);
+    }
+    if let Some(seed) = farbling_seed {
+        realm.set_farbling_seed(seed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_eval_document_scripts(
+    realm: &mut FrameJsRealm,
+    epoch: u64,
+    state: TurnState,
+    limits: JsLimits,
+    base_url: Option<String>,
+    max_timer_delay_ms: Option<u64>,
+    fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
+    module_sources: HashMap<String, ModuleFetchResponse>,
+    raf_mode: RafMode,
+    farbling_seed: Option<FarblingSeed>,
+) -> TurnReply {
+    run_guarded_turn(realm, epoch, state, |realm, state| {
+        apply_turn_config(realm, raf_mode, module_sources, farbling_seed);
+        let (outcome, err) = realm.eval_document_scripts_partial(
+            &mut state.dom,
+            limits,
+            base_url.as_deref(),
+            max_timer_delay_ms,
+            Some((&mut state.local_storage, &mut state.session_storage)),
+            &fetch_cache,
+        );
+        (outcome, None, err)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_eval_script(
+    realm: &mut FrameJsRealm,
+    epoch: u64,
+    state: TurnState,
+    script: String,
+    limits: JsLimits,
+    base_url: Option<String>,
+    fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
+    module_sources: HashMap<String, ModuleFetchResponse>,
+    raf_mode: RafMode,
+    farbling_seed: Option<FarblingSeed>,
+) -> TurnReply {
+    run_guarded_turn(realm, epoch, state, |realm, state| {
+        apply_turn_config(realm, raf_mode, module_sources, farbling_seed);
+        let (outcome, result) = realm.eval_script_with_value(
+            &mut state.dom,
+            &script,
+            limits,
+            base_url.as_deref(),
+            Some((&mut state.local_storage, &mut state.session_storage)),
+            &fetch_cache,
+        );
+        match result {
+            Ok(value) => (outcome, Some(value), None),
+            Err(err) => (outcome, None, Some(err)),
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dispatch_dom_event(
+    realm: &mut FrameJsRealm,
+    epoch: u64,
+    state: TurnState,
+    target_slot: u32,
+    target_gen: u32,
+    event_type: String,
+    bubbles: bool,
+    cancelable: bool,
+    key: Option<String>,
+    limits: JsLimits,
+    base_url: Option<String>,
+    fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
+    raf_mode: RafMode,
+    farbling_seed: Option<FarblingSeed>,
+) -> TurnReply {
+    run_guarded_turn(realm, epoch, state, |realm, state| {
+        apply_turn_config(realm, raf_mode, HashMap::new(), farbling_seed);
+        match realm.dispatch_dom_event(
+            &mut state.dom,
+            target_slot,
+            target_gen,
+            &event_type,
+            bubbles,
+            cancelable,
+            key.as_deref(),
+            limits,
+            base_url.as_deref(),
+            Some((&mut state.local_storage, &mut state.session_storage)),
+            &fetch_cache,
+        ) {
+            Ok(outcome) => (outcome, None, None),
+            Err(err) => (JsRunOutcome::default(), None, Some(err)),
+        }
+    })
+}
+
+fn run_reset_epoch(realm: &mut FrameJsRealm, epoch: &mut u64, new_epoch: u64) -> TurnReply {
+    *epoch = new_epoch;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        realm.reset_for_epoch(new_epoch);
+    }));
+    if res.is_err() {
+        *realm = FrameJsRealm::new(new_epoch);
+    }
+    TurnReply {
+        state: empty_turn_state(),
+        outcome: JsRunOutcome::default(),
+        eval_value: None,
+        pending_timers: 0,
+        pending_raf: 0,
+        clicked: false,
+        error: None,
+    }
+}
+
+pub(super) fn execute_command_on_realm(
+    realm: &mut FrameJsRealm,
+    epoch: &mut u64,
+    cmd: RealmCommand,
+) -> TurnReply {
+    match cmd {
+        RealmCommand::EvalDocumentScripts {
+            state,
+            limits,
+            base_url,
+            max_timer_delay_ms,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => run_eval_document_scripts(
+            realm,
+            *epoch,
+            state,
+            limits,
+            base_url,
+            max_timer_delay_ms,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        ),
+        RealmCommand::EvalScript {
+            state,
+            script,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => run_eval_script(
+            realm,
+            *epoch,
+            state,
+            script,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        ),
+        RealmCommand::DispatchDomEvent {
+            state,
+            target_slot,
+            target_gen,
+            event_type,
+            bubbles,
+            cancelable,
+            key,
+            limits,
+            base_url,
+            fetch_cache,
+            raf_mode,
+            farbling_seed,
+        } => run_dispatch_dom_event(
+            realm,
+            *epoch,
+            state,
+            target_slot,
+            target_gen,
+            event_type,
+            bubbles,
+            cancelable,
+            key,
+            limits,
+            base_url,
+            fetch_cache,
+            raf_mode,
+            farbling_seed,
+        ),
+        other => execute_bench_command(realm, epoch, other),
+    }
+}
+
+fn execute_bench_command(
+    realm: &mut FrameJsRealm,
+    epoch: &mut u64,
+    cmd: RealmCommand,
+) -> TurnReply {
+    match cmd {
+        RealmCommand::EvalModuleGraph {
+            state,
+            entry_url,
+            source,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => run_guarded_turn(realm, *epoch, state, |r, s| {
+            apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            let st = Some((&mut s.local_storage, &mut s.session_storage));
+            let (out, err) = r.eval_module_graph(
+                &mut s.dom,
+                &entry_url,
+                &source,
+                limits,
+                base_url.as_deref(),
+                st,
+                &fetch_cache,
+            );
+            (out, None, err)
+        }),
+        RealmCommand::DispatchLifecycle {
+            state,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => run_guarded_turn(realm, *epoch, state, |r, s| {
+            apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            let st = Some((&mut s.local_storage, &mut s.session_storage));
+            let (out, err) =
+                r.dispatch_lifecycle(&mut s.dom, limits, base_url.as_deref(), st, &fetch_cache);
+            (out, None, err)
+        }),
+        RealmCommand::RunChildIframe {
+            state,
+            iframe_slot,
+            generation,
+            classic_scripts,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => run_guarded_turn(realm, *epoch, state, |r, s| {
+            apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            let st = Some((&mut s.local_storage, &mut s.session_storage));
+            let (out, err) = r.run_child_iframe(
+                &mut s.dom,
+                iframe_slot,
+                generation,
+                &classic_scripts,
+                limits,
+                base_url.as_deref(),
+                st,
+                &fetch_cache,
+            );
+            (out, None, err)
+        }),
+        other => execute_tick_or_click_command(realm, epoch, other),
+    }
+}
+
+fn execute_tick_or_click_command(
+    realm: &mut FrameJsRealm,
+    epoch: &mut u64,
+    cmd: RealmCommand,
+) -> TurnReply {
+    match cmd {
+        RealmCommand::TickFrame {
+            state,
+            advance_ms,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => {
+            let (mut timers, mut raf) = (0u32, 0u32);
+            let mut reply = run_guarded_turn(realm, *epoch, state, |r, s| {
+                apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+                let st = Some((&mut s.local_storage, &mut s.session_storage));
+                let (tick, err) = r.tick_frame(
+                    &mut s.dom,
+                    advance_ms,
+                    limits,
+                    base_url.as_deref(),
+                    st,
+                    &fetch_cache,
+                );
+                timers = tick.pending_timers;
+                raf = tick.pending_raf;
+                (tick.outcome, None, err)
+            });
+            reply.pending_timers = timers;
+            reply.pending_raf = raf;
+            reply
+        }
+        RealmCommand::ClickSelector {
+            state,
+            selector,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => {
+            let mut clicked = false;
+            let mut reply = run_guarded_turn(realm, *epoch, state, |r, s| {
+                apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+                let st = Some((&mut s.local_storage, &mut s.session_storage));
+                let (out, did_click, err) = r.click_selector(
+                    &mut s.dom,
+                    &selector,
+                    limits,
+                    base_url.as_deref(),
+                    st,
+                    &fetch_cache,
+                );
+                clicked = did_click;
+                (out, None, err)
+            });
+            reply.clicked = clicked;
+            reply
+        }
+        RealmCommand::ResetEpoch { new_epoch } => run_reset_epoch(realm, epoch, new_epoch),
+        _ => run_reset_epoch(realm, epoch, *epoch),
+    }
+}

@@ -1,13 +1,13 @@
 //! `SocketPairAdapter` multiplexing `EngineAdapter` calls over framed Unix IPC.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use axp_browser_ipc::{
     FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError,
-    MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_HINTS, RendererToHost,
-    WireNodeRef, WireObservation, WireRequest, WireResponse,
+    MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost, WireNodeRef,
+    WireObservation, WireRequest, WireResponse,
 };
 use axp_browser_net::{CookieJar, NetworkClient, PartitionedStorage};
 use tokio::sync::{Mutex, oneshot};
@@ -16,7 +16,7 @@ use super::net_bridge::{
     OriginTuple, build_default_network_client, build_default_network_client_with_jar,
     build_loopback_network_client, build_loopback_network_client_with_jar,
     build_subresource_headers, check_same_origin_post, execute_host_post, fetch_document_html,
-    fetch_page_subresources, format_origin, parse_origin, require_network_client, should_fetch_url,
+    fetch_page_subresources_with_limit, parse_origin, require_network_client, should_fetch_url,
 };
 use super::wire_codec::{
     check_subresource_ack, dispatch_command, expect_navigated, map_ipc, unexpected_or_error,
@@ -63,6 +63,7 @@ struct FrameMeta {
     tab_id: u64,
     origin_id: u64,
     document_epoch: u64,
+    url: String,
     origin: Option<OriginTuple>,
 }
 
@@ -73,21 +74,22 @@ pub(super) struct AdapterState {
     pub(super) cache: ObservationCache,
 }
 
-const LOCAL_STORAGE_KEY: &str = "__axp_local_storage_v1";
+pub(super) const LOCAL_STORAGE_KEY: &str = "__axp_local_storage_v1";
 
 /// Host-side `EngineAdapter` backed by a connected `FramedTransport` `socketpair`.
 pub struct SocketPairAdapter {
     next_request_id: AtomicU64,
-    next_stream_id: AtomicU64,
-    subresource_errors: AtomicU64,
-    storage_errors: AtomicU64,
+    pub(super) next_stream_id: AtomicU64,
+    pub(super) subresource_errors: AtomicU64,
+    pub(super) storage_errors: AtomicU64,
+    pub(super) bench_mode: AtomicBool,
     writer: Arc<Mutex<FramedWriter>>,
     pending: Arc<Mutex<PendingState>>,
     pub(super) state: Arc<Mutex<AdapterState>>,
-    net_client: Result<NetworkClient, String>,
-    fetch_https: bool,
-    profile_id: String,
-    web_storage: Option<Arc<PartitionedStorage>>,
+    pub(super) net_client: Result<NetworkClient, String>,
+    pub(super) fetch_https: bool,
+    pub(super) profile_id: String,
+    pub(super) web_storage: Option<Arc<PartitionedStorage>>,
 }
 
 impl SocketPairAdapter {
@@ -162,6 +164,7 @@ impl SocketPairAdapter {
             next_stream_id: AtomicU64::new(1),
             subresource_errors: AtomicU64::new(0),
             storage_errors: AtomicU64::new(0),
+            bench_mode: AtomicBool::new(false),
             writer: Arc::new(Mutex::new(writer)),
             pending,
             state: Arc::new(Mutex::new(AdapterState::default())),
@@ -227,6 +230,7 @@ impl SocketPairAdapter {
                 tab_id,
                 origin_id,
                 document_epoch,
+                url: String::new(),
                 origin: None,
             },
         );
@@ -267,7 +271,16 @@ impl SocketPairAdapter {
         Ok(())
     }
 
-    async fn push_subresource_with_headers(
+    pub(super) async fn frame_url(&self, frame_id: u64) -> Option<String> {
+        self.state
+            .lock()
+            .await
+            .frames
+            .get(&frame_id)
+            .map(|m| m.url.clone())
+    }
+
+    pub(super) async fn push_subresource_with_headers(
         &self,
         stream_id: u64,
         status: u16,
@@ -377,6 +390,7 @@ impl SocketPairAdapter {
                 tab_id: nav.tab_id,
                 origin_id: nav.origin_id,
                 document_epoch: nav.document_epoch,
+                url: nav.url.clone(),
                 origin: parse_origin(&nav.url),
             },
         );
@@ -415,70 +429,6 @@ impl SocketPairAdapter {
         check_same_origin_post(frame_id, origin, url)
     }
 
-    fn storage_target(&self, url: &str) -> Option<(&PartitionedStorage, String)> {
-        Some((
-            self.web_storage.as_deref()?,
-            format_origin(&parse_origin(url)?),
-        ))
-    }
-
-    fn read_storage(
-        &self,
-        s: &PartitionedStorage,
-        origin: &str,
-    ) -> Result<BTreeMap<String, String>, ()> {
-        let bytes = match s.get(&self.profile_id, origin, LOCAL_STORAGE_KEY) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return Ok(BTreeMap::new()),
-            Err(_) => {
-                self.storage_errors.fetch_add(1, Ordering::Relaxed);
-                return Err(());
-            }
-        };
-        serde_json::from_slice(&bytes).map_err(|_| {
-            self.storage_errors.fetch_add(1, Ordering::Relaxed);
-        })
-    }
-
-    fn load_local_storage_seed(&self, url: &str) -> Vec<(String, String)> {
-        let Some((storage, origin)) = self.storage_target(url) else {
-            return Vec::new();
-        };
-        self.read_storage(storage, &origin)
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
-    }
-
-    fn persist_local_storage_writes(&self, url: &str, writes: Vec<(String, Option<String>)>) {
-        if writes.is_empty() {
-            return;
-        }
-        let Some((storage, origin)) = self.storage_target(url) else {
-            return;
-        };
-        let Ok(mut entries) = self.read_storage(storage, &origin) else {
-            return;
-        };
-        for (key, value) in writes.into_iter().take(MAX_LOCAL_STORAGE_WRITES) {
-            if let Some(val) = value {
-                entries.insert(key, val);
-            } else {
-                entries.remove(&key);
-            }
-        }
-        let profile = &self.profile_id;
-        let ok = if entries.is_empty() {
-            storage.remove(profile, &origin, LOCAL_STORAGE_KEY).is_ok()
-        } else {
-            serde_json::to_vec(&entries)
-                .is_ok_and(|b| storage.set(profile, &origin, LOCAL_STORAGE_KEY, &b).is_ok())
-        };
-        if !ok {
-            self.storage_errors.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     async fn finish_navigation(&self, reply: RendererToHost) -> Result<NavigatedState, HostError> {
         let navigated = expect_navigated(reply)?;
         let nav = navigated.state;
@@ -488,14 +438,16 @@ impl SocketPairAdapter {
         if subresources.is_empty() {
             return Ok(nav);
         }
-        subresources.truncate(MAX_SUBRESOURCE_HINTS);
+        subresources.truncate(self.max_subresource_hints());
         if let Ok(client) = &self.net_client {
-            let (fetched, fetch_failures) = fetch_page_subresources(
+            let max_bytes = self.max_subresource_bytes();
+            let (fetched, fetch_failures) = fetch_page_subresources_with_limit(
                 client,
                 &nav.url,
                 subresources,
                 self.fetch_https,
                 &self.profile_id,
+                max_bytes,
             )
             .await;
             self.subresource_errors

@@ -4,28 +4,27 @@ use std::collections::HashMap;
 
 use axp_browser_ipc::{RendererToHost, WireCredentialsMode, WireObservation};
 
-use crate::css::{MediaEnv, StyleMap, compute_styles_with_state};
+use crate::css::StyleMap;
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
 #[cfg(target_os = "linux")]
 use crate::fonts::canonical_generic_orlo_family;
 use crate::fonts::resolve_bundled_orlo_font;
 use crate::images::DecodedImageCache;
-use crate::js::{JsFetchResponse, JsRunOutcome, ModuleFetchResponse, RafMode};
-use crate::layout::{LayoutTree, compute_layout};
+use crate::js::{JsFetchResponse, JsRunOutcome, RafMode};
+use crate::layout::LayoutTree;
 use crate::project::{
     collect_sensitive_wire_rects, find_wire_refs_with_layout, project_snapshot_with_layout,
 };
 use crate::raster::{PaintContext, render_rgba_with_font_resolver};
-use crate::subresource::{CompletedSubresource, SubresourceBuffer};
+use crate::subresource::SubresourceBuffer;
 
+use super::bench::collect_ordered_scripts;
 use super::frame_state::{
-    FrameState, ImeTraceEvent, SubresourceKind, append_external_stylesheet,
-    append_pending_fetch_hints, apply_script_to_frame, build_document_state, classify_subresource,
-    collect_pending_fetch_keys, diff_local_storage, discover_subresource_hints,
-    is_module_script_url, merge_local_storage_seed, normalized_origin,
-    parse_fetch_subresource_meta, primary_document_font_style, record_ime_cancel,
-    replay_document_scripts, target_frame_id,
+    FrameState, ImeTraceEvent, append_pending_fetch_hints, apply_script_to_frame,
+    build_document_state, collect_pending_fetch_keys, diff_local_storage,
+    discover_subresource_hints, merge_local_storage_seed, normalized_origin,
+    primary_document_font_style, record_ime_cancel, seed_seen_subresources,
 };
 use super::navigation::{NavigationCommit, commit_navigation_frame, resolve_navigation_html};
 
@@ -34,7 +33,7 @@ pub struct CoreRenderer {
     pub(super) frames: HashMap<u64, FrameState>,
     next_frame_id: u64,
     next_origin_id: u64,
-    last_active_frame_id: Option<u64>,
+    pub(super) last_active_frame_id: Option<u64>,
     pub(super) live_control_generation: u64,
     pub(super) subresources: SubresourceBuffer,
     font_bytes: Option<Vec<u8>>,
@@ -43,6 +42,7 @@ pub struct CoreRenderer {
     pub(super) image_cache: DecodedImageCache,
     pub(super) fetch_cache: HashMap<(String, String, String, String), JsFetchResponse>,
     pub(super) local_storage_by_origin: HashMap<String, HashMap<String, String>>,
+    pub(super) bench_mode: bool,
 }
 
 impl Default for CoreRenderer {
@@ -68,6 +68,7 @@ impl CoreRenderer {
             image_cache: DecodedImageCache::default(),
             fetch_cache: HashMap::new(),
             local_storage_by_origin: HashMap::new(),
+            bench_mode: false,
         }
     }
 
@@ -274,28 +275,15 @@ impl CoreRenderer {
         html: Option<&str>,
         local_storage_seed: Vec<(String, String)>,
     ) -> Result<RendererToHost, CoreEngineError> {
-        let raw_html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
-            url: url.to_owned(),
-            reason: "renderer requires pre-fetched HTML from host".to_owned(),
-        })?;
-        let html = resolve_navigation_html(url, raw_html)?;
-        let html = html.as_ref();
-        self.subresources.clear();
-        self.image_cache.evict_all();
-        self.fetch_cache.clear();
-        let origin = normalized_origin(url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-        merge_local_storage_seed(local_storage, local_storage_seed);
-        let before_local_storage = local_storage.clone();
         let mut session_storage = HashMap::new();
-        let built = build_document_state(url, html, 1, local_storage, &mut session_storage);
-        let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
-        let mut subresources = discover_subresource_hints(&built.dom);
-        append_pending_fetch_hints(&mut subresources, &built.pending_fetches);
-        let pending_fetch_urls = collect_pending_fetch_keys(&subresources);
-        let initial_html = (!pending_fetch_urls.is_empty()).then(|| html.to_owned());
-        let replay_local_storage = (!pending_fetch_urls.is_empty()).then_some(before_local_storage);
-        let replay_session_storage = (!pending_fetch_urls.is_empty()).then(HashMap::new);
+        let prep = self.prepare_navigation(
+            url,
+            html,
+            1,
+            local_storage_seed,
+            &mut session_storage,
+            HashMap::new(),
+        )?;
         self.next_frame_id = self.next_frame_id.saturating_add(1);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let frame_id = self.next_frame_id;
@@ -308,10 +296,10 @@ impl CoreRenderer {
             url: url.to_owned(),
             mutation_seq: 1,
             cursor: 1,
-            dom: built.dom,
-            styles: built.styles,
-            layout: built.layout,
-            viewport: built.viewport,
+            dom: prep.built.dom,
+            styles: prep.built.styles,
+            layout: prep.built.layout,
+            viewport: prep.built.viewport,
             ime_events: Vec::new(),
             ime_seq: 0,
             ime_cancelled: false,
@@ -319,23 +307,32 @@ impl CoreRenderer {
             hovered_slot: None,
             pointer_down_slot: None,
             video_frames: HashMap::new(),
-            canvas_frames: built.canvas_frames,
-            last_script_error: built.last_script_error,
-            console_logs: built.console_logs,
-            layout_us: built.layout_us,
+            canvas_frames: prep.built.canvas_frames,
+            last_script_error: prep.built.last_script_error,
+            console_logs: prep.built.console_logs,
+            layout_us: prep.built.layout_us,
             paint_us: 0,
-            script_us: built.script_us,
+            script_us: prep.built.script_us,
             last_frame_bytes: 0,
-            pending_fetch_urls,
+            pending_fetch_urls: prep.pending_fetch_urls,
             module_sources: HashMap::new(),
-            initial_html,
-            replay_local_storage,
-            replay_session_storage,
+            pending_script_urls: prep.manifest.external_urls,
+            pending_script_order: prep.pending_script_order,
+            script_sources: HashMap::new(),
+            import_map: prep.manifest.import_map,
+            lifecycle_dispatched: !prep.manifest.has_external,
+            seen_subresource_urls: prep.seen_subresource_urls,
+            pending_tick_subresources: Vec::new(),
+            child_frames: HashMap::new(),
+            pending_iframes: HashMap::new(),
+            initial_html: prep.initial_html,
+            replay_local_storage: prep.replay_local_storage,
+            replay_session_storage: prep.replay_session_storage,
             session_storage,
             js_raf_mode: RafMode::default(),
             js_farbling_seed: None,
             js_epoch: 1,
-            js_actor: built.js_actor,
+            js_actor: prep.built.js_actor,
             cosmetic_selectors: Vec::new(),
         };
         self.frames.insert(frame_id, frame);
@@ -346,8 +343,8 @@ impl CoreRenderer {
             origin_id,
             document_epoch: 1,
             url: url.to_owned(),
-            subresources,
-            local_storage_writes,
+            subresources: prep.subresources,
+            local_storage_writes: prep.local_storage_writes,
         })
     }
 
@@ -359,24 +356,17 @@ impl CoreRenderer {
         html: Option<&str>,
         local_storage_seed: Vec<(String, String)>,
     ) -> Result<RendererToHost, CoreEngineError> {
-        let old_origin = normalized_origin(
-            &self
+        let (old_origin, next_epoch) = {
+            let f = self
                 .frames
                 .get(&frame_id)
-                .ok_or(CoreEngineError::UnknownFrame(frame_id))?
-                .url,
-        );
-        let raw_html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
-            url: url.to_owned(),
-            reason: "renderer requires pre-fetched HTML from host".to_owned(),
-        })?;
-        let html = resolve_navigation_html(url, raw_html)?;
-        let html = html.as_ref();
-        self.subresources.clear();
-        self.image_cache.evict_all();
-        self.fetch_cache.clear();
-        let new_origin = normalized_origin(url);
-        let same_origin = old_origin != "null" && old_origin == new_origin;
+                .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+            (
+                normalized_origin(&f.url),
+                f.document_epoch.saturating_add(1),
+            )
+        };
+        let same_origin = old_origin != "null" && old_origin == normalized_origin(url);
         let mut session_storage = if same_origin {
             self.frames
                 .get_mut(&frame_id)
@@ -386,23 +376,14 @@ impl CoreRenderer {
             HashMap::new()
         };
         let before_session_storage = session_storage.clone();
-        let local_storage = self.local_storage_by_origin.entry(new_origin).or_default();
-        merge_local_storage_seed(local_storage, local_storage_seed);
-        let before_local_storage = local_storage.clone();
-        let next_epoch = self
-            .frames
-            .get(&frame_id)
-            .map_or(1, |f| f.document_epoch.saturating_add(1));
-        let built =
-            build_document_state(url, html, next_epoch, local_storage, &mut session_storage);
-        let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
-        let mut subresources = discover_subresource_hints(&built.dom);
-        append_pending_fetch_hints(&mut subresources, &built.pending_fetches);
-        let pending_fetch_urls = collect_pending_fetch_keys(&subresources);
-        let initial_html = (!pending_fetch_urls.is_empty()).then(|| html.to_owned());
-        let replay_local_storage = (!pending_fetch_urls.is_empty()).then_some(before_local_storage);
-        let replay_session_storage =
-            (!pending_fetch_urls.is_empty()).then_some(before_session_storage);
+        let prep = self.prepare_navigation(
+            url,
+            html,
+            next_epoch,
+            local_storage_seed,
+            &mut session_storage,
+            before_session_storage,
+        )?;
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let origin_id = self.next_origin_id;
         let frame = self
@@ -415,11 +396,16 @@ impl CoreRenderer {
                 tab_id,
                 origin_id,
                 url,
-                built,
-                pending_fetch_urls,
-                initial_html,
-                replay_local_storage,
-                replay_session_storage,
+                built: prep.built,
+                pending_fetch_urls: prep.pending_fetch_urls,
+                pending_script_urls: prep.manifest.external_urls,
+                pending_script_order: prep.pending_script_order,
+                import_map: prep.manifest.import_map,
+                lifecycle_dispatched: !prep.manifest.has_external,
+                seen_subresource_urls: prep.seen_subresource_urls,
+                initial_html: prep.initial_html,
+                replay_local_storage: prep.replay_local_storage,
+                replay_session_storage: prep.replay_session_storage,
                 session_storage,
             },
         );
@@ -431,8 +417,71 @@ impl CoreRenderer {
             origin_id,
             document_epoch: doc_epoch,
             url: frame_url,
+            subresources: prep.subresources,
+            local_storage_writes: prep.local_storage_writes,
+        })
+    }
+
+    fn prepare_navigation(
+        &mut self,
+        url: &str,
+        html: Option<&str>,
+        epoch: u64,
+        local_storage_seed: Vec<(String, String)>,
+        session_storage: &mut HashMap<String, String>,
+        before_session_storage: HashMap<String, String>,
+    ) -> Result<PreparedNavigation, CoreEngineError> {
+        let raw_html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
+            url: url.to_owned(),
+            reason: "renderer requires pre-fetched HTML from host".to_owned(),
+        })?;
+        let html = resolve_navigation_html(url, raw_html)?;
+        let html = html.as_ref();
+        self.subresources.clear();
+        self.image_cache.evict_all();
+        self.fetch_cache.clear();
+        let limits = self.active_js_limits();
+        let max_hints = self.max_subresource_hints();
+        let local_storage = self
+            .local_storage_by_origin
+            .entry(normalized_origin(url))
+            .or_default();
+        merge_local_storage_seed(local_storage, local_storage_seed);
+        let before_local_storage = local_storage.clone();
+        let parsed_dom = crate::dom::parse_html_chunked(html);
+        let manifest = collect_ordered_scripts(&parsed_dom, url);
+        let defer_scripts = self.bench_mode && manifest.has_external;
+        let built = build_document_state(
+            url,
+            html,
+            epoch,
+            limits,
+            defer_scripts,
+            local_storage,
+            session_storage,
+        );
+        let pending_script_order = filter_pending_script_order(manifest.entries, defer_scripts);
+        let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
+        let mut subresources = discover_subresource_hints(&built.dom, max_hints);
+        append_pending_fetch_hints(&mut subresources, &built.pending_fetches, max_hints);
+        let seen_subresource_urls = seed_seen_subresources(url, &subresources);
+        let pending_fetch_urls = collect_pending_fetch_keys(&subresources);
+        let has_pending = !pending_fetch_urls.is_empty();
+        Ok(PreparedNavigation {
+            built,
+            manifest: PreparedScriptManifest {
+                external_urls: manifest.external_urls,
+                import_map: manifest.import_map,
+                has_external: manifest.has_external,
+            },
+            pending_script_order,
             subresources,
             local_storage_writes,
+            seen_subresource_urls,
+            pending_fetch_urls,
+            initial_html: has_pending.then(|| html.to_owned()),
+            replay_local_storage: has_pending.then_some(before_local_storage),
+            replay_session_storage: has_pending.then_some(before_session_storage),
         })
     }
 
@@ -584,171 +633,45 @@ impl CoreRenderer {
         }
         reply
     }
+}
 
-    fn ingest_completed_subresource(
-        &mut self,
-        completed: CompletedSubresource,
-    ) -> Vec<(String, Option<String>)> {
-        let kind = classify_subresource(&completed.headers);
-        if matches!(kind, Some(SubresourceKind::Fetch)) {
-            return self.ingest_fetch_subresource(&completed);
-        }
-        if !(200..300).contains(&completed.status) {
-            return Vec::new();
-        }
-        match kind {
-            Some(SubresourceKind::Image) => {
-                self.ingest_image_subresource(&completed);
-                Vec::new()
-            }
-            Some(SubresourceKind::Stylesheet) => {
-                self.ingest_stylesheet_subresource(&completed);
-                Vec::new()
-            }
-            Some(SubresourceKind::Script) => self.ingest_script_subresource(&completed),
-            Some(SubresourceKind::Fetch) | None => Vec::new(),
-        }
-    }
+struct PreparedScriptManifest {
+    external_urls: std::collections::HashSet<String>,
+    import_map: crate::js::ImportMap,
+    has_external: bool,
+}
 
-    fn ingest_fetch_subresource(
-        &mut self,
-        completed: &CompletedSubresource,
-    ) -> Vec<(String, Option<String>)> {
-        let Some(meta) = parse_fetch_subresource_meta(&completed.headers) else {
-            return Vec::new();
-        };
-        let body_bytes = completed.body.clone();
-        let response_headers: Vec<(String, String)> = completed
-            .headers
-            .iter()
-            .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("x-axp-"))
-            .cloned()
-            .collect();
-        self.fetch_cache.insert(
-            (
-                meta.method.clone(),
-                meta.url.clone(),
-                meta.body_hash.clone(),
-                meta.credentials.clone(),
-            ),
-            JsFetchResponse {
-                status: completed.status,
-                url: meta.url.clone(),
-                headers: response_headers,
-                body_bytes,
-                timed_out: meta.timed_out,
-            },
-        );
-        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
-            return Vec::new();
-        };
-        let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return Vec::new();
-        };
-        frame
-            .pending_fetch_urls
-            .remove(&(meta.method, meta.url, meta.body_hash, meta.credentials));
-        if frame.pending_fetch_urls.is_empty()
-            && let Some(html) = frame.initial_html.take()
-        {
-            let origin = normalized_origin(&frame.url);
-            let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-            let before_local_storage = local_storage.clone();
-            replay_document_scripts(frame, &html, &self.fetch_cache, local_storage);
-            let writes = diff_local_storage(&before_local_storage, local_storage);
-            self.fetch_cache.retain(|_, resp| resp.status != 0);
-            return writes;
-        }
-        Vec::new()
-    }
+struct PreparedNavigation {
+    built: super::frame_state::BuiltDocumentState,
+    manifest: PreparedScriptManifest,
+    pending_script_order: Vec<super::bench::PendingScriptEntry>,
+    subresources: Vec<axp_browser_ipc::WireSubresourceHint>,
+    local_storage_writes: Vec<(String, Option<String>)>,
+    seen_subresource_urls: std::collections::HashSet<String>,
+    pending_fetch_urls: std::collections::HashSet<(String, String, String, String)>,
+    initial_html: Option<String>,
+    replay_local_storage: Option<HashMap<String, String>>,
+    replay_session_storage: Option<HashMap<String, String>>,
+}
 
-    fn ingest_image_subresource(&mut self, completed: &CompletedSubresource) {
-        let key = completed
-            .headers
-            .iter()
-            .find_map(|(name, value)| {
-                let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
-                    || name.eq_ignore_ascii_case("content-location")
-                    || name.eq_ignore_ascii_case("location");
-                let trimmed = value.trim();
-                (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
-            })
-            .unwrap_or_else(|| format!("stream:{}", completed.stream_id));
-        let _ = self.image_cache.insert_or_decode(key, &completed.body);
+fn filter_pending_script_order(
+    entries: Vec<super::bench::PendingScriptEntry>,
+    defer_scripts: bool,
+) -> Vec<super::bench::PendingScriptEntry> {
+    if defer_scripts {
+        return entries;
     }
-
-    fn ingest_stylesheet_subresource(&mut self, completed: &CompletedSubresource) {
-        let Ok(css) = std::str::from_utf8(&completed.body) else {
-            return;
-        };
-        if css.trim().is_empty() {
-            return;
-        }
-        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
-            return;
-        };
-        let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return;
-        };
-        append_external_stylesheet(&mut frame.dom, css);
-        let interaction = frame.interaction_state();
-        frame.styles = compute_styles_with_state(
-            &frame.dom,
-            &MediaEnv::default(),
-            &frame.cosmetic_selectors,
-            &interaction,
-        );
-        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
-        frame.cursor = frame.cursor.saturating_add(1);
-    }
-
-    fn ingest_script_subresource(
-        &mut self,
-        completed: &CompletedSubresource,
-    ) -> Vec<(String, Option<String>)> {
-        let Ok(source) = std::str::from_utf8(&completed.body) else {
-            return Vec::new();
-        };
-        if source.trim().is_empty() {
-            return Vec::new();
-        }
-        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
-            return Vec::new();
-        };
-        let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return Vec::new();
-        };
-        let mut is_module_url = false;
-        if let Some(url) = completed.headers.iter().find_map(|(name, value)| {
-            let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
-                || name.eq_ignore_ascii_case("content-location")
-                || name.eq_ignore_ascii_case("location");
-            let trimmed = value.trim();
-            (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
-        }) {
-            is_module_url = is_module_script_url(&frame.dom, &frame.url, &url);
-            let allow_origin = completed.headers.iter().find_map(|(name, value)| {
-                name.eq_ignore_ascii_case("access-control-allow-origin")
-                    .then(|| value.trim().to_owned())
-            });
-            frame.module_sources.insert(
-                url,
-                ModuleFetchResponse {
-                    source: source.to_owned(),
-                    allow_origin,
-                },
-            );
-        }
-        if is_module_url {
-            return Vec::new();
-        }
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-        let before_local_storage = local_storage.clone();
-        let _ = apply_script_to_frame(frame, source, &self.fetch_cache, local_storage);
-        diff_local_storage(&before_local_storage, local_storage)
-    }
+    entries
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                super::bench::PendingScriptEntry::ExternalClassic { .. }
+                    | super::bench::PendingScriptEntry::ExternalDefer { .. }
+                    | super::bench::PendingScriptEntry::ExternalModule { .. }
+            )
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]

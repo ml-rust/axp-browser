@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axp_browser_ipc::{WireCredentialsMode, fnv1a_64_hex};
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
@@ -11,16 +12,36 @@ use boa_engine::{
     Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
     NativeFunction, Trace, js_string,
 };
-use boa_gc::GcRefCell;
 use url::Url;
 
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, SlabDom};
 use crate::js::backend::{JsFetchResponse, JsLimits};
 use crate::js::crypto::install_crypto_api;
+use crate::js::dom_constructors::{
+    LifecycleListenerStore, document_add_event_listener, document_remove_event_listener,
+    install_dom_constructors, window_add_event_listener, window_dispatch_event,
+    window_remove_event_listener,
+};
+pub(crate) use crate::js::dom_constructors::{dispatch_lifecycle_event, dispatch_window_event};
+use crate::js::dom_extras::{
+    document_create_element_ns, document_get_document_element, install_console_extras,
+    install_window_extras,
+};
 use crate::js::element::{ElementHandle, make_element_object, set_text_content};
-use crate::js::events::ListenerStore;
-use crate::js::observer::install_mutation_observer;
+use crate::js::events::{ListenerStore, document_create_event, install_event_constructors};
+use crate::js::iframe::{
+    ChildFrameDoc, ChildWindowStore, DocumentHandle, read_doc_id, with_doc_dom,
+};
+use crate::js::location::{
+    document_get_base_uri, document_get_default_view, document_get_ready_state,
+    install_post_message_queue, window_post_message,
+};
+use crate::js::media_mse::install_blob_api;
+use crate::js::observer::{
+    document_create_document_fragment, document_create_range, document_create_tree_walker,
+    document_element_from_point, install_mutation_observer, install_resize_observer,
+};
 use crate::js::web_apis::{
     document_query_selector_all, find_all_matching, find_first_matching, install_window_web_apis,
     make_dom_exception_error,
@@ -71,6 +92,10 @@ pub(crate) struct DomBridgeState {
     pub(crate) pending_fetches: Vec<JsPendingFetch>,
     pub(crate) local_storage: HashMap<String, String>,
     pub(crate) session_storage: HashMap<String, String>,
+    pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
+    pub(crate) active_doc: Option<u32>,
+    origin: Instant,
+    time_origin_ms: f64,
 }
 
 impl DomBridgeState {
@@ -82,6 +107,9 @@ impl DomBridgeState {
         local_storage: HashMap<String, String>,
         session_storage: HashMap<String, String>,
     ) -> Self {
+        let time_origin_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
         Self {
             dom,
             limits,
@@ -100,7 +128,19 @@ impl DomBridgeState {
             pending_fetches: Vec::new(),
             local_storage,
             session_storage,
+            child_frames: HashMap::new(),
+            active_doc: None,
+            origin: Instant::now(),
+            time_origin_ms,
         }
+    }
+
+    pub(crate) fn elapsed_ms(&self) -> f64 {
+        self.origin.elapsed().as_secs_f64() * 1000.0
+    }
+
+    pub(crate) fn time_origin_ms(&self) -> f64 {
+        self.time_origin_ms
     }
 
     pub(crate) fn lookup_or_record_fetch(
@@ -166,25 +206,6 @@ impl BridgeData {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LifecycleTarget {
-    Document,
-    Window,
-}
-
-#[derive(Clone, Trace, Finalize)]
-struct LifecycleListenerEntry {
-    #[unsafe_ignore_trace]
-    target: LifecycleTarget,
-    event_type: String,
-    callback: JsObject,
-}
-
-#[derive(Default, Trace, Finalize, JsData)]
-struct LifecycleListenerStore {
-    entries: GcRefCell<Vec<LifecycleListenerEntry>>,
-}
-
 /// Register `console`, `document`, and `window` globals on `context`.
 pub(crate) fn install_dom_globals(
     context: &mut Context,
@@ -193,6 +214,7 @@ pub(crate) fn install_dom_globals(
     context.insert_data(BridgeData::new(state));
     context.insert_data(ListenerStore::default());
     context.insert_data(LifecycleListenerStore::default());
+    context.insert_data(ChildWindowStore::default());
 
     let console_obj = ObjectInitializer::new(context)
         .function(
@@ -201,34 +223,48 @@ pub(crate) fn install_dom_globals(
             0,
         )
         .build();
+    install_console_extras(context, &console_obj)?;
     context.register_global_property(js_string!("console"), console_obj, Attribute::all())?;
 
     let document_obj = build_document_object(context);
-    let window_obj = ObjectInitializer::new(context)
-        .function(
-            NativeFunction::from_fn_ptr(window_scroll_to),
-            js_string!("scrollTo"),
+    let window_obj = context.global_object();
+    for (name, len, f) in [
+        (
+            "scrollTo",
             2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(window_add_event_listener),
-            js_string!("addEventListener"),
-            2,
-        )
-        .property(
-            js_string!("document"),
-            document_obj.clone(),
-            Attribute::all(),
-        )
-        .build();
+            window_scroll_to as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+        ),
+        ("addEventListener", 2, window_add_event_listener),
+        ("removeEventListener", 2, window_remove_event_listener),
+        ("dispatchEvent", 1, window_dispatch_event),
+        ("postMessage", 2, window_post_message),
+    ] {
+        let func = make_accessor_fn(context, name, len, f);
+        window_obj.set(JsString::from(name), func, false, context)?;
+    }
+    window_obj.set(js_string!("screenX"), 0, false, context)?;
+    window_obj.set(js_string!("screenY"), 0, false, context)?;
+    window_obj.set(js_string!("document"), document_obj.clone(), false, context)?;
 
+    install_dom_constructors(context, &window_obj)?;
+    install_post_message_queue(context);
+    install_event_constructors(context, &window_obj)?;
     install_window_web_apis(context, &window_obj)?;
     install_web_std_apis(context, &window_obj)?;
+    install_blob_api(context, &window_obj)?;
     install_web_storage(context, &window_obj)?;
     install_crypto_api(context, &window_obj)?;
     install_mutation_observer(context, &window_obj)?;
+    install_resize_observer(context, &window_obj)?;
+    install_window_extras(context, &window_obj)?;
+    window_obj.set(js_string!("parent"), window_obj.clone(), false, context)?;
+    window_obj.set(js_string!("top"), window_obj.clone(), false, context)?;
+    window_obj.set(js_string!("self"), window_obj.clone(), false, context)?;
     context.register_global_property(js_string!("document"), document_obj, Attribute::all())?;
-    context.register_global_property(js_string!("window"), window_obj, Attribute::all())?;
+    context.register_global_property(js_string!("window"), window_obj.clone(), Attribute::all())?;
+    context.register_global_property(js_string!("parent"), window_obj.clone(), Attribute::all())?;
+    context.register_global_property(js_string!("top"), window_obj.clone(), Attribute::all())?;
+    context.register_global_property(js_string!("self"), window_obj, Attribute::all())?;
     Ok(())
 }
 
@@ -246,12 +282,64 @@ pub(crate) fn make_accessor_fn(
 }
 
 fn build_document_object(context: &mut Context) -> JsObject {
+    build_document_object_for(context, None)
+}
+
+/// Construct a JS `document` object bound to `doc_id` (`None` = main document, `Some(slot)` = iframe).
+pub(crate) fn build_document_object_for(context: &mut Context, doc_id: Option<u32>) -> JsObject {
     let body_getter = make_accessor_fn(context, "get body", 0, document_get_body);
+    let doc_el_getter = make_accessor_fn(
+        context,
+        "get documentElement",
+        0,
+        document_get_document_element,
+    );
     let title_getter = make_accessor_fn(context, "get title", 0, document_get_title);
     let title_setter = make_accessor_fn(context, "set title", 1, document_set_title);
+    let ready_getter = make_accessor_fn(context, "get readyState", 0, document_get_ready_state);
+    let base_uri_getter = make_accessor_fn(context, "get baseURI", 0, document_get_base_uri);
+    let view_getter = make_accessor_fn(context, "get defaultView", 0, document_get_default_view);
 
     let accessor_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    ObjectInitializer::new(context)
+    let mut builder = ObjectInitializer::with_native_data(DocumentHandle { doc_id }, context);
+    attach_document_methods(&mut builder);
+    builder
+        .accessor(js_string!("body"), Some(body_getter), None, accessor_attrs)
+        .accessor(
+            js_string!("documentElement"),
+            Some(doc_el_getter),
+            None,
+            accessor_attrs,
+        )
+        .accessor(
+            js_string!("title"),
+            Some(title_getter),
+            Some(title_setter),
+            accessor_attrs,
+        )
+        .accessor(
+            js_string!("readyState"),
+            Some(ready_getter),
+            None,
+            accessor_attrs,
+        )
+        .accessor(
+            js_string!("baseURI"),
+            Some(base_uri_getter),
+            None,
+            accessor_attrs,
+        )
+        .accessor(
+            js_string!("defaultView"),
+            Some(view_getter),
+            None,
+            accessor_attrs,
+        )
+        .build()
+}
+
+fn attach_document_methods(builder: &mut ObjectInitializer<'_>) {
+    builder
         .function(
             NativeFunction::from_fn_ptr(document_get_element_by_id),
             js_string!("getElementById"),
@@ -273,23 +361,50 @@ fn build_document_object(context: &mut Context) -> JsObject {
             1,
         )
         .function(
+            NativeFunction::from_fn_ptr(document_create_element_ns),
+            js_string!("createElementNS"),
+            2,
+        )
+        .function(
             NativeFunction::from_fn_ptr(document_create_text_node),
             js_string!("createTextNode"),
             1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_create_event),
+            js_string!("createEvent"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_create_document_fragment),
+            js_string!("createDocumentFragment"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_create_range),
+            js_string!("createRange"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_create_tree_walker),
+            js_string!("createTreeWalker"),
+            3,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_element_from_point),
+            js_string!("elementFromPoint"),
+            2,
         )
         .function(
             NativeFunction::from_fn_ptr(document_add_event_listener),
             js_string!("addEventListener"),
             2,
         )
-        .accessor(js_string!("body"), Some(body_getter), None, accessor_attrs)
-        .accessor(
-            js_string!("title"),
-            Some(title_getter),
-            Some(title_setter),
-            accessor_attrs,
-        )
-        .build()
+        .function(
+            NativeFunction::from_fn_ptr(document_remove_event_listener),
+            js_string!("removeEventListener"),
+            2,
+        );
 }
 
 /// Borrow [`DomBridgeState`] mutably for a short synchronous operation.
@@ -376,10 +491,11 @@ pub(crate) fn read_str_arg(
 
 fn alloc_dom_node(
     context: &mut Context,
+    doc_id: Option<u32>,
     kind: NodeKind,
     limit_msg: &'static str,
 ) -> JsResult<JsValue> {
-    let handle = with_bridge(context, |state| {
+    let handle = with_doc_dom(context, doc_id, |state| {
         if state.created_elements >= state.limits.max_created_elements {
             return None;
         }
@@ -387,20 +503,28 @@ fn alloc_dom_node(
         state.dom_mutated = true;
         let slot = state.dom.alloc_slot(kind, Vec::new());
         let generation = state.dom.get(slot).map_or(0, |node| node.generation);
-        Some(ElementHandle { slot, generation })
+        Some(ElementHandle {
+            slot,
+            generation,
+            doc_id,
+        })
     })?
     .ok_or_else(|| JsNativeError::range().with_message(limit_msg))?;
     Ok(make_element_object(handle, context).into())
 }
 
 fn document_get_element_by_id(
-    _this: &JsValue,
+    this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let doc_id = read_doc_id(this);
     let id = read_str_arg(args, 0, context)?;
-    let found = with_bridge(context, |state| {
-        find_first_matching(&state.dom, |slot| slot.attr("id") == Some(id.as_str()))
+    let found = with_doc_dom(context, doc_id, |state| {
+        find_first_matching(&state.dom, |slot| slot.attr("id") == Some(id.as_str())).map(|mut h| {
+            h.doc_id = doc_id;
+            h
+        })
     })?;
     Ok(found.map_or_else(JsValue::null, |handle| {
         make_element_object(handle, context).into()
@@ -408,16 +532,17 @@ fn document_get_element_by_id(
 }
 
 fn document_query_selector(
-    _this: &JsValue,
+    this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let doc_id = read_doc_id(this);
     let selector = read_str_arg(args, 0, context)?;
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
     let list = parse_selector_list_strict(&selector)
         .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
-    let found = with_bridge(context, |state| {
+    let found = with_doc_dom(context, doc_id, |state| {
         find_all_matching(
             &state.dom,
             |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
@@ -425,6 +550,10 @@ fn document_query_selector(
         )
         .into_iter()
         .next()
+        .map(|mut h| {
+            h.doc_id = doc_id;
+            h
+        })
     })?;
     Ok(found.map_or_else(JsValue::null, |handle| {
         make_element_object(handle, context).into()
@@ -432,43 +561,52 @@ fn document_query_selector(
 }
 
 fn document_create_element(
-    _this: &JsValue,
+    this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let doc_id = read_doc_id(this);
     let tag = read_str_arg(args, 0, context)?.to_ascii_lowercase();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&tag, max_bytes, "tag name")?;
     alloc_dom_node(
         context,
+        doc_id,
         NodeKind::Element { tag },
         "createElement limit exceeded",
     )
 }
 
 fn document_create_text_node(
-    _this: &JsValue,
+    this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let doc_id = read_doc_id(this);
     let text = read_str_arg(args, 0, context)?;
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&text, max_bytes, "text node")?;
     alloc_dom_node(
         context,
+        doc_id,
         NodeKind::Text(text),
         "createTextNode limit exceeded",
     )
 }
 
 fn document_get_body(
-    _this: &JsValue,
+    this: &JsValue,
     _args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let found = with_bridge(context, |state| {
+    let doc_id = read_doc_id(this);
+    let found = with_doc_dom(context, doc_id, |state| {
         find_first_matching(&state.dom, |slot| {
             slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("body"))
+        })
+        .map(|mut h| {
+            h.doc_id = doc_id;
+            h
         })
     })?;
     Ok(found.map_or_else(JsValue::null, |handle| {
@@ -477,11 +615,12 @@ fn document_get_body(
 }
 
 fn document_get_title(
-    _this: &JsValue,
+    this: &JsValue,
     _args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let title = with_bridge(context, |state| {
+    let doc_id = read_doc_id(this);
+    let title = with_doc_dom(context, doc_id, |state| {
         find_first_matching(&state.dom, |slot| {
             slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("title"))
         })
@@ -491,14 +630,15 @@ fn document_get_title(
 }
 
 fn document_set_title(
-    _this: &JsValue,
+    this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let doc_id = read_doc_id(this);
     let title = read_str_arg(args, 0, context)?;
     let max_string_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&title, max_string_bytes, "document.title")?;
-    with_bridge(context, |state| {
+    with_doc_dom(context, doc_id, |state| {
         if let Some(handle) = find_first_matching(&state.dom, |s| {
             s.tag().is_some_and(|t| t.eq_ignore_ascii_case("title"))
         }) && set_text_content(&mut state.dom, handle, title)
@@ -507,281 +647,4 @@ fn document_set_title(
         }
     })?;
     Ok(JsValue::undefined())
-}
-
-fn document_add_event_listener(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    add_lifecycle_listener(LifecycleTarget::Document, args, context)
-}
-
-fn window_add_event_listener(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    add_lifecycle_listener(LifecycleTarget::Window, args, context)
-}
-
-fn add_lifecycle_listener(
-    target: LifecycleTarget,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let event_type = read_str_arg(args, 0, context)?.to_ascii_lowercase();
-    let (max_string, max_total) = with_bridge(context, |state| {
-        (
-            state.limits.max_string_bytes,
-            state.limits.max_event_listeners,
-        )
-    })?;
-    check_string_limit(&event_type, max_string, "event type")?;
-    let callback = args
-        .get_or_undefined(1)
-        .as_object()
-        .filter(|obj| obj.is_callable())
-        .ok_or_else(|| {
-            JsNativeError::typ().with_message("addEventListener requires a callable listener")
-        })?;
-    let store = context
-        .get_data::<LifecycleListenerStore>()
-        .ok_or_else(|| {
-            JsNativeError::error().with_message("lifecycle listener store not initialized")
-        })?;
-    let mut entries = store.entries.try_borrow_mut().map_err(|_| {
-        JsNativeError::error().with_message("lifecycle listener store re-entrancy error")
-    })?;
-    if entries.len() >= max_total {
-        return Err(JsNativeError::range()
-            .with_message("maximum total event listeners exceeded")
-            .into());
-    }
-    entries.push(LifecycleListenerEntry {
-        target,
-        event_type,
-        callback,
-    });
-    Ok(JsValue::undefined())
-}
-
-/// Dispatch a lifecycle event (such as `DOMContentLoaded`) to `document` then `window` listeners.
-pub(crate) fn dispatch_lifecycle_event(context: &mut Context, event_name: &str) -> JsResult<()> {
-    dispatch_lifecycle_target(context, LifecycleTarget::Document, event_name)?;
-    dispatch_lifecycle_target(context, LifecycleTarget::Window, event_name)
-}
-
-/// Dispatch a custom event object to registered `window` listeners for `event_name`.
-pub(crate) fn dispatch_window_event(
-    context: &mut Context,
-    event_name: &str,
-    event_obj: JsValue,
-) -> JsResult<()> {
-    dispatch_to_target(
-        context,
-        LifecycleTarget::Window,
-        event_name,
-        Some(event_obj),
-    )
-}
-
-fn dispatch_lifecycle_target(
-    context: &mut Context,
-    target: LifecycleTarget,
-    event_name: &str,
-) -> JsResult<()> {
-    dispatch_to_target(context, target, event_name, None)
-}
-
-fn dispatch_to_target(
-    context: &mut Context,
-    target: LifecycleTarget,
-    event_name: &str,
-    custom_event: Option<JsValue>,
-) -> JsResult<()> {
-    let normalized = event_name.to_ascii_lowercase();
-    let listeners: Vec<JsObject> = {
-        let Some(store) = context.get_data::<LifecycleListenerStore>() else {
-            return Ok(());
-        };
-        let entries = store.entries.try_borrow().map_err(|_| {
-            JsNativeError::error().with_message("lifecycle listener store re-entrancy error")
-        })?;
-        entries
-            .iter()
-            .filter(|entry| entry.target == target && entry.event_type == normalized)
-            .map(|entry| entry.callback.clone())
-            .collect()
-    };
-    if listeners.is_empty() {
-        return Ok(());
-    }
-
-    let entered = with_bridge(context, |state| {
-        if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
-            return false;
-        }
-        state.event_dispatch_depth = state.event_dispatch_depth.saturating_add(1);
-        true
-    })?;
-    if !entered {
-        return Err(JsNativeError::range()
-            .with_message("event dispatch re-entrancy depth exceeded")
-            .into());
-    }
-
-    let global = context.global_object();
-    let prop_name = match target {
-        LifecycleTarget::Document => js_string!("document"),
-        LifecycleTarget::Window => js_string!("window"),
-    };
-    let target_obj = global.get(prop_name, context)?;
-    let event_obj = match custom_event {
-        Some(ev) => ev,
-        None => ObjectInitializer::new(context)
-            .property(
-                js_string!("type"),
-                JsString::from(event_name),
-                Attribute::READONLY | Attribute::ENUMERABLE,
-            )
-            .property(
-                js_string!("target"),
-                target_obj.clone(),
-                Attribute::READONLY | Attribute::ENUMERABLE,
-            )
-            .build()
-            .into(),
-    };
-
-    let mut call_result = Ok(());
-    for listener in listeners {
-        if let Err(err) = listener.call(&target_obj, std::slice::from_ref(&event_obj), context) {
-            call_result = Err(err);
-            break;
-        }
-    }
-    let _ = with_bridge(context, |state| {
-        state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
-    });
-    call_result
-}
-
-/// Decode a `data:` URL into a synthetic [`JsFetchResponse`] bounded by `max_bytes`.
-pub(crate) fn decode_data_url(raw_url: &str, max_bytes: usize) -> Option<JsFetchResponse> {
-    let rest = raw_url.get(5..)?;
-    let (meta, payload) = rest.split_once(',')?;
-    let mut is_base64 = false;
-    let mut mime_parts = Vec::new();
-    for part in meta.split(';') {
-        let trimmed = part.trim();
-        if trimmed.eq_ignore_ascii_case("base64") {
-            is_base64 = true;
-        } else if !trimmed.is_empty() {
-            mime_parts.push(trimmed);
-        }
-    }
-    let content_type = if mime_parts.is_empty() {
-        "text/plain;charset=US-ASCII".to_owned()
-    } else {
-        mime_parts.join(";")
-    };
-    let bytes = if is_base64 {
-        decode_base64(payload)?
-    } else {
-        percent_decode(payload)
-    };
-    if bytes.len() > max_bytes {
-        return None;
-    }
-    Some(JsFetchResponse {
-        status: 200,
-        url: raw_url.to_owned(),
-        headers: vec![("content-type".to_owned(), content_type)],
-        body_bytes: bytes,
-        timed_out: false,
-    })
-}
-
-pub(crate) fn parse_fetch_method(raw: &str) -> Result<String, &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err("invalid fetch method");
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    match upper.as_str() {
-        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH" => Ok(upper),
-        _ => Err("unsupported or forbidden fetch method"),
-    }
-}
-
-pub(crate) fn validate_fetch_header_name(name: &str) -> Result<(), &'static str> {
-    const SEPARATORS: &[u8] = b":()<>@,;\\\"/[]?={}";
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !SEPARATORS.contains(&b))
-    {
-        return Err("invalid fetch header name");
-    }
-    Ok(())
-}
-
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%'
-            && idx + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[idx + 1] as char).to_digit(16),
-                (bytes[idx + 2] as char).to_digit(16),
-            )
-        {
-            out.push(((hi as u8) << 4) | (lo as u8));
-            idx += 3;
-            continue;
-        }
-        out.push(bytes[idx]);
-        idx += 1;
-    }
-    out
-}
-
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !clean.len().is_multiple_of(4) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.as_chunks::<4>().0 {
-        let a = base64_val(chunk[0])?;
-        let b = base64_val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = base64_val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = base64_val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Some(out)
-}
-
-fn base64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
 }

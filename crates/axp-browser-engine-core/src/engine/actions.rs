@@ -8,7 +8,8 @@ use crate::error::CoreEngineError;
 use crate::layout::{HitTestOutcome, compute_layout};
 
 use super::frame_state::{
-    FrameState, dispatch_dom_event_to_frame, normalized_origin, record_ime_sequence,
+    FrameState, apply_script_to_frame, dispatch_dom_event_to_frame, normalized_origin,
+    record_ime_sequence,
 };
 use super::renderer::CoreRenderer;
 
@@ -184,6 +185,15 @@ impl CoreRenderer {
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         let origin = normalized_origin(&frame.url);
         let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let onclick_src = frame
+            .dom
+            .get_checked(slot_index, slot_gen)
+            .and_then(|node| node.attr("onclick"))
+            .map(str::to_owned)
+            .filter(|src| !src.trim().is_empty());
+        if let Some(src) = onclick_src {
+            let _ = apply_script_to_frame(frame, &src, &self.fetch_cache, local_storage);
+        }
         let default_prevented = dispatch_dom_event_to_frame(
             frame,
             slot_index,

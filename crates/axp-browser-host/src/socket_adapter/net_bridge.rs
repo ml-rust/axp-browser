@@ -20,7 +20,8 @@ pub(crate) use crate::socket_adapter::url_util::{
 
 pub(crate) const MAX_IPC_HTML_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
 const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
-const MAX_SUBRESOURCE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_SUBRESOURCE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_BENCH_SUBRESOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONCURRENT_SUBRESOURCES: usize = 4;
 const MAX_FETCH_RESPONSE_HEADERS: usize = 64;
 const MIN_FETCH_TIMEOUT_MS: u32 = 1;
@@ -432,6 +433,7 @@ async fn run_cors_preflight(
     resolved: &str,
     method_str: &str,
     hint: &WireSubresourceHint,
+    max_body_bytes: usize,
 ) -> Result<(), bool> {
     let acrh = preflight_request_headers(&hint.headers);
     if matches!(method_str, "GET" | "HEAD" | "POST") && acrh.is_empty() {
@@ -453,7 +455,7 @@ async fn run_cors_preflight(
         url: resolved.to_owned(),
         headers,
         body: None,
-        max_body_bytes: Some(MAX_SUBRESOURCE_BYTES),
+        max_body_bytes: Some(max_body_bytes),
         cookie_context: None,
         cors_request_origin: ctx.page_origin.clone(),
     };
@@ -470,6 +472,7 @@ async fn fetch_single_subresource(
     ctx: FetchCtx,
     hint: WireSubresourceHint,
     resolved: String,
+    max_body_bytes: usize,
 ) -> Option<FetchedSubresource> {
     let is_fetch = hint.kind == WireSubresourceKind::Fetch;
     let method_str = normalized_fetch_method(hint.method.as_deref());
@@ -494,7 +497,8 @@ async fn fetch_single_subresource(
     let timeout_ms = is_fetch.then_some(hint.timeout_ms).flatten();
     if is_fetch
         && is_cross_origin
-        && let Err(timed_out) = run_cors_preflight(&ctx, &resolved, &method_str, &hint).await
+        && let Err(timed_out) =
+            run_cors_preflight(&ctx, &resolved, &method_str, &hint, max_body_bytes).await
     {
         return fail(timed_out);
     }
@@ -521,7 +525,7 @@ async fn fetch_single_subresource(
         url: resolved.clone(),
         headers: req_headers,
         body: hint.body,
-        max_body_bytes: Some(MAX_SUBRESOURCE_BYTES),
+        max_body_bytes: Some(max_body_bytes),
         cookie_context,
         cors_request_origin: ctx.page_origin.clone(),
     };
@@ -557,12 +561,32 @@ async fn fetch_single_subresource(
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn fetch_page_subresources(
     client: &NetworkClient,
     base_url: &str,
     hints: Vec<WireSubresourceHint>,
     fetch_https: bool,
     profile_id: &str,
+) -> (Vec<FetchedSubresource>, u64) {
+    fetch_page_subresources_with_limit(
+        client,
+        base_url,
+        hints,
+        fetch_https,
+        profile_id,
+        MAX_SUBRESOURCE_BYTES,
+    )
+    .await
+}
+
+pub(crate) async fn fetch_page_subresources_with_limit(
+    client: &NetworkClient,
+    base_url: &str,
+    hints: Vec<WireSubresourceHint>,
+    fetch_https: bool,
+    profile_id: &str,
+    max_body_bytes: usize,
 ) -> (Vec<FetchedSubresource>, u64) {
     if hints.is_empty() {
         return (Vec::new(), 0);
@@ -604,7 +628,7 @@ pub(crate) async fn fetch_page_subresources(
             };
             (
                 idx,
-                fetch_single_subresource(ctx_clone, hint, resolved).await,
+                fetch_single_subresource(ctx_clone, hint, resolved, max_body_bytes).await,
             )
         });
     }
@@ -634,6 +658,7 @@ pub(crate) fn build_subresource_headers(
         WireSubresourceKind::Stylesheet => "stylesheet",
         WireSubresourceKind::Script => "script",
         WireSubresourceKind::Fetch => "fetch",
+        WireSubresourceKind::Document => "document",
     };
     let mut headers = vec![
         ("x-axp-url".to_owned(), item.raw_url.clone()),

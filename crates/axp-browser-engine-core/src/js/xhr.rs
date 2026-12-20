@@ -15,10 +15,8 @@ use boa_engine::{
 use boa_gc::GcRefCell;
 
 use crate::js::backend::JsFetchResponse;
-use crate::js::dom_bridge::{
-    check_string_limit, decode_data_url, make_accessor_fn, parse_fetch_method, read_str_arg,
-    validate_fetch_header_name, with_bridge,
-};
+use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, read_str_arg, with_bridge};
+use crate::js::fetch_api::{decode_data_url, parse_fetch_method, validate_fetch_header_name};
 use crate::js::web_apis::make_dom_exception_error;
 
 const MAX_XHR_HEADERS: usize = 64;
@@ -648,6 +646,17 @@ fn xhr_send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
     };
 
     let resolved = if url
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("blob:"))
+    {
+        crate::js::blob::lookup_blob(context, &url).map(|(bytes, mime)| JsFetchResponse {
+            status: 200,
+            url: url.clone(),
+            headers: vec![("content-type".to_owned(), mime)],
+            body_bytes: bytes,
+            timed_out: false,
+        })
+    } else if url
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
     {

@@ -12,8 +12,10 @@ use boa_gc::GcRefCell;
 
 use crate::error::CoreEngineError;
 use crate::js::backend::{RafMode, WatchdogTimer};
+use crate::js::dom_bridge::with_bridge;
 use crate::js::observer::drain_mutation_observers;
 
+use super::channel::{global_structured_clone, install_message_channel};
 use super::helpers::{make_fn, read_str_arg, register_ctor, register_fn};
 
 const MAX_ABORT_CONTROLLERS: usize = 256;
@@ -82,7 +84,6 @@ pub(super) fn install_abort_and_sched(
         0,
         abort_controller_ctor,
     )?;
-
     let signal_ctor: JsObject = FunctionObjectBuilder::new(
         context.realm(),
         NativeFunction::from_fn_ptr(abort_signal_illegal_ctor),
@@ -103,7 +104,6 @@ pub(super) fn install_abort_and_sched(
         context,
     )?;
     context.register_global_property(js_string!("AbortSignal"), signal_ctor, Attribute::all())?;
-
     register_fn(
         context,
         window_obj,
@@ -124,6 +124,14 @@ pub(super) fn install_abort_and_sched(
         "cancelAnimationFrame",
         1,
         global_cancel_animation_frame,
+    )?;
+    install_message_channel(context, window_obj)?;
+    register_fn(
+        context,
+        window_obj,
+        "structuredClone",
+        1,
+        global_structured_clone,
     )?;
     Ok(())
 }
@@ -156,17 +164,63 @@ pub(crate) fn drain_microtasks(
     Ok(())
 }
 
-/// Drain one bounded tick of `requestAnimationFrame` callbacks with timestamp `16.0` ms.
-///
-/// Callbacks queued inside a frame callback remain pending for the next tick.
+/// Drain `requestAnimationFrame` callbacks using the active `JsLimits::raf_mode`
+/// and monotonic realm elapsed timestamps in milliseconds.
 pub(crate) fn drain_animation_frames(
     context: &mut Context,
     watchdog: Option<&WatchdogTimer>,
 ) -> Result<(), CoreEngineError> {
-    drain_animation_frames_with_mode(context, RafMode::Efficient, watchdog)
+    let raf_mode = with_bridge(context, |state| state.limits.raf_mode).unwrap_or_default();
+    drain_animation_frames_with_mode(context, raf_mode, watchdog)
 }
 
-/// Drain `requestAnimationFrame` callbacks according to `raf_mode`.
+/// Return the number of currently queued `requestAnimationFrame` callbacks.
+pub(crate) fn pending_raf_count(context: &Context) -> u32 {
+    let Some(store) = context.get_data::<RafStore>() else {
+        return 0;
+    };
+    let Ok(entries) = store.entries.try_borrow() else {
+        return 0;
+    };
+    u32::try_from(entries.len()).unwrap_or(u32::MAX)
+}
+
+/// Fire exactly one wave of queued `requestAnimationFrame` callbacks with `timestamp_ms`.
+pub(crate) fn drain_one_raf_wave(
+    context: &mut Context,
+    timestamp_ms: f64,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    if let Some(wd) = watchdog {
+        wd.check()?;
+    }
+    let batch: Vec<JsObject> = {
+        let Some(store) = context.get_data::<RafStore>() else {
+            return Ok(());
+        };
+        let mut entries = store
+            .entries
+            .try_borrow_mut()
+            .map_err(|_| CoreEngineError::Script("rAF store re-entrancy error".to_owned()))?;
+        entries.drain(..).map(|e| e.callback.clone()).collect()
+    };
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let ts = JsValue::from(timestamp_ms);
+    for cb in batch {
+        if let Some(wd) = watchdog {
+            wd.check()?;
+        }
+        cb.call(&JsValue::undefined(), std::slice::from_ref(&ts), context)
+            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+        drain_microtasks(context, watchdog)?;
+    }
+    drain_mutation_observers(context, watchdog)?;
+    Ok(())
+}
+
+/// Drain `requestAnimationFrame` callbacks according to `raf_mode` with monotonic timestamps.
 pub(crate) fn drain_animation_frames_with_mode(
     context: &mut Context,
     raf_mode: RafMode,
@@ -177,7 +231,6 @@ pub(crate) fn drain_animation_frames_with_mode(
         RafMode::Efficient => 1,
         RafMode::Faithful => MAX_RAF_CALLBACKS,
     };
-    let ts = JsValue::from(RAF_TICK_MS);
     for _ in 0..max_batches {
         if let Some(wd) = watchdog {
             wd.check()?;
@@ -195,6 +248,8 @@ pub(crate) fn drain_animation_frames_with_mode(
         if batch.is_empty() {
             return Ok(());
         }
+        let ts_ms = with_bridge(context, |state| state.elapsed_ms()).unwrap_or(RAF_TICK_MS);
+        let ts = JsValue::from(ts_ms);
         for cb in batch {
             if let Some(wd) = watchdog {
                 wd.check()?;
@@ -255,10 +310,14 @@ fn default_abort_reason(ctx: &mut Context) -> JsValue {
 
 fn build_abort_signal_object(id: u64, ctx: &mut Context) -> JsObject {
     let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let aborted_g = make_fn(ctx, "get aborted", 0, signal_get_aborted);
-    let reason_g = make_fn(ctx, "get reason", 0, signal_get_reason);
-    let onabort_g = make_fn(ctx, "get onabort", 0, signal_get_onabort);
-    let onabort_s = make_fn(ctx, "set onabort", 1, signal_set_onabort);
+    let (aborted_g, reason_g) = (
+        make_fn(ctx, "get aborted", 0, signal_get_aborted),
+        make_fn(ctx, "get reason", 0, signal_get_reason),
+    );
+    let (onabort_g, onabort_s) = (
+        make_fn(ctx, "get onabort", 0, signal_get_onabort),
+        make_fn(ctx, "set onabort", 1, signal_set_onabort),
+    );
     ObjectInitializer::with_native_data(AbortHandle { id }, ctx)
         .accessor(js_string!("aborted"), Some(aborted_g), None, attrs)
         .accessor(js_string!("reason"), Some(reason_g), None, attrs)
@@ -387,7 +446,17 @@ fn controller_abort(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
         cbs.extend(entry.listeners.iter().cloned());
         cbs
     };
-    let signal_val: JsValue = build_abort_signal_object(id, ctx).into();
+    let signal_val: JsValue = match this.as_object() {
+        Some(ctrl) => {
+            let s = ctrl.get(js_string!("signal"), ctx)?;
+            if s.is_object() {
+                s
+            } else {
+                build_abort_signal_object(id, ctx).into()
+            }
+        }
+        None => build_abort_signal_object(id, ctx).into(),
+    };
     let event_val: JsValue = ObjectInitializer::new(ctx)
         .property(
             js_string!("type"),

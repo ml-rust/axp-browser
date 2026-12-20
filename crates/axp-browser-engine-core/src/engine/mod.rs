@@ -1,6 +1,7 @@
 //! `CoreRenderer` state machine and framed IPC `serve_loop`.
 
 mod actions;
+mod bench;
 mod cosmetic;
 mod devtools;
 mod ecmar_runner;
@@ -14,6 +15,7 @@ mod media_frames;
 mod navigation;
 mod renderer;
 mod repl;
+mod subresource_ingest;
 
 pub use find_in_page::FindInPageResult;
 pub use ime::ImeTraceEvent;

@@ -236,12 +236,32 @@ pub(crate) async fn dispatch_command<A: EngineAdapter>(
             .close(tab_id)
             .await
             .map(|()| RendererToHost::Closed { tab_id }),
-        HostToRenderer::SubresourceHeaders { .. } | HostToRenderer::SubresourceChunk { .. } => {
-            Err(HostError::UnexpectedReply("SubresourceStream"))
-        }
+        other => dispatch_bench_or_stream(other),
     };
 
     result.unwrap_or_else(host_error_to_wire)
+}
+
+fn dispatch_bench_or_stream(command: HostToRenderer) -> Result<RendererToHost, HostError> {
+    match command {
+        HostToRenderer::SetBenchMode { enabled } => Ok(RendererToHost::BenchModeAck { enabled }),
+        HostToRenderer::TickFrame { frame_id, .. } => Ok(RendererToHost::TickFrameResult {
+            frame_id,
+            pending_subresources: Vec::new(),
+            pending_timers: 0,
+            pending_raf: 0,
+            last_script_error: None,
+        }),
+        HostToRenderer::ClickSelector { .. } => Ok(RendererToHost::ClickSelectorResult {
+            clicked: false,
+            last_script_error: None,
+        }),
+        HostToRenderer::QuerySelectorText { .. } => Ok(RendererToHost::QuerySelectorTextResult {
+            found: false,
+            text: None,
+        }),
+        _ => Err(HostError::UnexpectedReply("SubresourceStream")),
+    }
 }
 
 async fn dispatch_act<A: EngineAdapter>(

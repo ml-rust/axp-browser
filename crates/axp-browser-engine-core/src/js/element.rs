@@ -4,16 +4,22 @@ use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
     Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
+    NativeFunction, Source, Trace, js_string,
 };
 
 use crate::css::{matches_selector_str, parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_extras::{attach_extra_element_apis, build_extra_element_accessors};
 use crate::js::events::{
     dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
     element_get_content_editable, element_is_content_editable, element_remove_event_listener,
     element_set_content_editable,
+};
+use crate::js::iframe::{
+    element_get_content_document, element_get_content_window, element_get_iframe_onload,
+    element_get_iframe_src, element_set_iframe_onload, element_set_iframe_src, is_iframe_tag,
+    with_doc_dom,
 };
 use crate::js::media_api::{attach_media_element_api, build_media_accessors, is_media_tag};
 use crate::js::observer::{
@@ -36,6 +42,8 @@ pub(crate) struct ElementHandle {
     pub(crate) slot: u32,
     #[unsafe_ignore_trace]
     pub(crate) generation: u32,
+    #[unsafe_ignore_trace]
+    pub(crate) doc_id: Option<u32>,
 }
 
 fn build_accessor_pair(
@@ -220,16 +228,20 @@ fn attach_element_accessors(builder: &mut ObjectInitializer<'_>, accessors: Elem
 
 /// Construct a JS element wrapper backed by unforgeable native [`ElementHandle`] data.
 pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) -> JsObject {
-    let is_media = with_bridge(context, |state| {
+    let tag_flags = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
             .and_then(|n| n.tag())
-            .is_some_and(is_media_tag)
+            .map(|t| (is_media_tag(t), is_iframe_tag(t)))
     })
-    .unwrap_or(false);
+    .unwrap_or(None)
+    .unwrap_or((false, false));
+    let (is_media, is_iframe) = tag_flags;
     let media_accessors = is_media.then(|| build_media_accessors(context));
+    let iframe_accessors = is_iframe.then(|| build_iframe_accessors(context));
     let accessors = build_element_accessors(context);
+    let extra_accessors = build_extra_element_accessors(context);
     let mut builder = ObjectInitializer::with_native_data(handle, context);
     builder
         .function(
@@ -276,7 +288,23 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
             NativeFunction::from_fn_ptr(element_set_disabled),
             js_string!("setDisabled"),
             1,
-        )
+        );
+    attach_dom_action_methods(&mut builder);
+    attach_event_methods(&mut builder);
+    attach_selector_methods(&mut builder);
+    attach_element_accessors(&mut builder, accessors);
+    attach_extra_element_apis(&mut builder, extra_accessors);
+    if let Some(iframe_acc) = iframe_accessors {
+        attach_iframe_accessors(&mut builder, iframe_acc);
+    }
+    if let Some(acc) = media_accessors {
+        attach_media_element_api(&mut builder, acc);
+    }
+    builder.build()
+}
+
+fn attach_dom_action_methods(builder: &mut ObjectInitializer<'_>) {
+    builder
         .function(
             NativeFunction::from_fn_ptr(element_remove),
             js_string!("remove"),
@@ -312,13 +340,57 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
             js_string!("getContext"),
             1,
         );
-    attach_event_methods(&mut builder);
-    attach_selector_methods(&mut builder);
-    attach_element_accessors(&mut builder, accessors);
-    if let Some(acc) = media_accessors {
-        attach_media_element_api(&mut builder, acc);
+}
+
+struct IframeAccessors {
+    cw: boa_engine::object::builtins::JsFunction,
+    cd: boa_engine::object::builtins::JsFunction,
+    onload_get: boa_engine::object::builtins::JsFunction,
+    onload_set: boa_engine::object::builtins::JsFunction,
+    src_get: boa_engine::object::builtins::JsFunction,
+    src_set: boa_engine::object::builtins::JsFunction,
+}
+
+fn build_iframe_accessors(context: &mut Context) -> IframeAccessors {
+    let (onload_get, onload_set) = build_accessor_pair(
+        context,
+        "onload",
+        element_get_iframe_onload,
+        element_set_iframe_onload,
+    );
+    let (src_get, src_set) = build_accessor_pair(
+        context,
+        "src",
+        element_get_iframe_src,
+        element_set_iframe_src,
+    );
+    IframeAccessors {
+        cw: build_getter(context, "contentWindow", element_get_content_window),
+        cd: build_getter(context, "contentDocument", element_get_content_document),
+        onload_get,
+        onload_set,
+        src_get,
+        src_set,
     }
-    builder.build()
+}
+
+fn attach_iframe_accessors(builder: &mut ObjectInitializer<'_>, acc: IframeAccessors) {
+    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
+    builder
+        .accessor(js_string!("contentWindow"), Some(acc.cw), None, attrs)
+        .accessor(js_string!("contentDocument"), Some(acc.cd), None, attrs)
+        .accessor(
+            js_string!("onload"),
+            Some(acc.onload_get),
+            Some(acc.onload_set),
+            attrs,
+        )
+        .accessor(
+            js_string!("src"),
+            Some(acc.src_get),
+            Some(acc.src_set),
+            attrs,
+        );
 }
 
 fn attach_event_methods(builder: &mut ObjectInitializer<'_>) {
@@ -363,7 +435,7 @@ pub(crate) fn read_handle_from_value(value: &JsValue) -> Option<ElementHandle> {
 pub(crate) fn require_live_handle(this: &JsValue, context: &Context) -> JsResult<ElementHandle> {
     let handle = read_handle_from_value(this)
         .ok_or_else(|| JsNativeError::typ().with_message("invalid DOM element handle"))?;
-    let is_live = with_bridge(context, |state| {
+    let is_live = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -428,7 +500,7 @@ fn element_get_attribute(
         .get_or_undefined(0)
         .to_string(context)?
         .to_std_string_escaped();
-    let value = with_bridge(context, |state| {
+    let value = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -455,7 +527,7 @@ fn element_set_attribute(
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "attribute name")?;
     check_string_limit(&value, max_bytes, "attribute value")?;
-    let changed = with_bridge(context, |state| {
+    let changed = with_doc_dom(context, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
@@ -473,7 +545,9 @@ fn element_set_attribute(
 
 fn element_get_text(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let text = with_bridge(context, |state| state.dom.text_content(handle.slot))?;
+    let text = with_doc_dom(context, handle.doc_id, |state| {
+        state.dom.text_content(handle.slot)
+    })?;
     Ok(JsString::from(text).into())
 }
 
@@ -485,7 +559,7 @@ fn element_set_text(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
         .to_std_string_escaped();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&text, max_bytes, "textContent")?;
-    with_bridge(context, |state| {
+    with_doc_dom(context, handle.doc_id, |state| {
         if set_text_content(&mut state.dom, handle, text) {
             state.dom_mutated = true;
         }
@@ -581,6 +655,7 @@ fn element_remove(this: &JsValue, _args: &[JsValue], context: &mut Context) -> J
                 Some(ElementHandle {
                     slot: parent_slot.slot_index,
                     generation: parent_slot.generation,
+                    doc_id: handle.doc_id,
                 })
             });
         if state.dom.remove_subtree(handle.slot) > 0 {
@@ -605,7 +680,10 @@ pub(crate) fn element_append_child(
     let child_val = args.get_or_undefined(0).clone();
     let child = read_handle_from_value(&child_val)
         .ok_or_else(|| JsNativeError::typ().with_message("appendChild requires a DOM element"))?;
-    let outcome = with_bridge(context, |state| {
+    let outcome = with_doc_dom(context, parent.doc_id, |state| {
+        if parent.doc_id != child.doc_id {
+            return Err("HierarchyRequestError: cross-document appendChild not supported");
+        }
         let Some(child_node) = state.dom.get_checked(child.slot, child.generation) else {
             return Err("appendChild target child is stale or removed");
         };
@@ -632,6 +710,17 @@ pub(crate) fn element_append_child(
 
 fn element_click(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
+    let onclick_src = with_bridge(context, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|node| node.attr("onclick"))
+            .map(str::to_owned)
+            .filter(|src| !src.trim().is_empty())
+    })?;
+    if let Some(src) = onclick_src {
+        let _ = context.eval(Source::from_bytes(src.as_str()))?;
+    }
     dispatch_event_on_handle(handle, "click", context)
 }
 
@@ -675,6 +764,7 @@ fn element_closest(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
                 return Some(ElementHandle {
                     slot: node.slot_index,
                     generation: node.generation,
+                    doc_id: handle.doc_id,
                 });
             }
             cur = node.parent;

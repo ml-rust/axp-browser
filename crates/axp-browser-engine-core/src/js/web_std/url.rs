@@ -325,6 +325,11 @@ fn build_search_params_object(
         js_string!("entries"),
         0,
     )
+    .function(
+        NativeFunction::from_fn_ptr(sp_entries),
+        boa_engine::JsSymbol::iterator(),
+        0,
+    )
     .function(NativeFunction::from_fn_ptr(sp_keys), js_string!("keys"), 0)
     .function(
         NativeFunction::from_fn_ptr(sp_values),
