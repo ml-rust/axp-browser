@@ -154,6 +154,21 @@ pub enum Command {
         #[arg(long)]
         dump_ppm: Option<PathBuf>,
     },
+    /// Launch the optional cross-OS desktop shell window (requires `--features desktop`).
+    Desktop {
+        /// Profile identifier to activate on startup.
+        #[arg(long, default_value = "default")]
+        profile: String,
+        /// Optional initial URL to open in the first tab.
+        #[arg(long)]
+        url: Option<String>,
+        /// Initial window width in logical CSS pixels.
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        /// Initial window height in logical CSS pixels.
+        #[arg(long, default_value_t = 720)]
+        height: u32,
+    },
     /// Print browser and AXP protocol version details.
     Version,
 }
@@ -258,7 +273,36 @@ where
             max_frames,
             dump_ppm,
         } => crate::attach::run_attach(session, socket, token, max_frames, dump_ppm),
+        Command::Desktop {
+            profile,
+            url,
+            width,
+            height,
+        } => run_desktop(profile, url, width, height),
     }
+}
+
+#[cfg(feature = "desktop")]
+fn run_desktop(profile: String, url: Option<String>, width: u32, height: u32) -> ExitCode {
+    let config = axp_browser_shell::ShellLaunchConfig {
+        profile,
+        initial_url: url,
+        width,
+        height,
+    };
+    match axp_browser_shell::run_desktop_shell(config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("desktop shell error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(feature = "desktop"))]
+fn run_desktop(_profile: String, _url: Option<String>, _width: u32, _height: u32) -> ExitCode {
+    eprintln!("desktop shell is disabled in this headless build; rebuild with --features desktop");
+    ExitCode::from(2)
 }
 
 #[cfg(test)]
@@ -488,6 +532,43 @@ mod tests {
                 token: "tok".to_owned(),
                 max_frames: 3,
                 dump_ppm: Some(PathBuf::from("/tmp/frame.ppm")),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_desktop_subcommand() -> Result<(), clap::Error> {
+        let default_desktop = Cli::try_parse_from(["axp-browser", "desktop"])?;
+        assert_eq!(
+            default_desktop.command,
+            Command::Desktop {
+                profile: "default".to_owned(),
+                url: None,
+                width: 1280,
+                height: 720,
+            }
+        );
+
+        let custom = Cli::try_parse_from([
+            "axp-browser",
+            "desktop",
+            "--profile",
+            "work",
+            "--url",
+            "https://example.com",
+            "--width",
+            "1440",
+            "--height",
+            "900",
+        ])?;
+        assert_eq!(
+            custom.command,
+            Command::Desktop {
+                profile: "work".to_owned(),
+                url: Some("https://example.com".to_owned()),
+                width: 1440,
+                height: 900,
             }
         );
         Ok(())

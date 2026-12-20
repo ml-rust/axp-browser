@@ -1,0 +1,27 @@
+[package]
+name = "axp-browser-shell"
+description = "Optional out-of-process cross-OS desktop shell (winit + wgpu + accesskit) for axp-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+axp-browser-present = { workspace = true }
+axp-browser-proto = { workspace = true }
+accesskit = { workspace = true }
+pollster = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }
+
+[lints]
+workspace = true
