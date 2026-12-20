@@ -3,7 +3,7 @@
 use boa_engine::builtins::promise::ResolvingFunctions;
 use boa_engine::object::builtins::{JsArray, JsPromise};
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
+use boa_engine::property::{Attribute, PropertyDescriptor};
 use boa_engine::{
     Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
     NativeFunction, Trace, js_string,
@@ -12,8 +12,9 @@ use boa_gc::GcRefCell;
 
 use std::collections::HashMap;
 
-use crate::js::dom_bridge::{check_string_limit, read_str_arg, with_bridge};
-use crate::js::iframe::{read_doc_id, record_child_listener};
+use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, read_str_arg, with_bridge};
+use crate::js::element::require_live_handle;
+use crate::js::iframe::{read_doc_id, record_child_listener, with_doc_dom};
 use crate::js::web_apis::make_dom_exception_error;
 
 const MAX_CUSTOM_ELEMENTS: usize = 512;
@@ -45,20 +46,145 @@ fn illegal_dom_ctor(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsV
         .into())
 }
 
+const DOM_CTORS: &[(&str, Option<&str>)] = &[
+    ("EventTarget", None),
+    ("Window", Some("EventTarget")),
+    ("Node", Some("EventTarget")),
+    ("Document", Some("Node")),
+    ("DocumentFragment", Some("Node")),
+    ("ShadowRoot", Some("Node")),
+    ("Text", Some("Node")),
+    ("Comment", Some("Node")),
+    ("Element", Some("Node")),
+    ("HTMLElement", Some("Element")),
+    ("SVGElement", Some("Element")),
+    ("HTMLInputElement", Some("HTMLElement")),
+    ("HTMLTextAreaElement", Some("HTMLElement")),
+    ("HTMLSelectElement", Some("HTMLElement")),
+    ("HTMLOptionElement", Some("HTMLElement")),
+    ("HTMLButtonElement", Some("HTMLElement")),
+    ("HTMLFormElement", Some("HTMLElement")),
+    ("HTMLAnchorElement", Some("HTMLElement")),
+    ("HTMLIFrameElement", Some("HTMLElement")),
+    ("HTMLCanvasElement", Some("HTMLElement")),
+    ("HTMLImageElement", Some("HTMLElement")),
+    ("HTMLScriptElement", Some("HTMLElement")),
+    ("HTMLStyleElement", Some("HTMLElement")),
+    ("HTMLDivElement", Some("HTMLElement")),
+    ("HTMLSpanElement", Some("HTMLElement")),
+    ("HTMLTemplateElement", Some("HTMLElement")),
+    ("HTMLTableElement", Some("HTMLElement")),
+    ("HTMLTableSectionElement", Some("HTMLElement")),
+    ("HTMLTableRowElement", Some("HTMLElement")),
+    ("HTMLTableCellElement", Some("HTMLElement")),
+    ("HTMLUListElement", Some("HTMLElement")),
+    ("HTMLLIElement", Some("HTMLElement")),
+    ("HTMLLabelElement", Some("HTMLElement")),
+    ("HTMLParagraphElement", Some("HTMLElement")),
+    ("HTMLHeadingElement", Some("HTMLElement")),
+    ("HTMLBodyElement", Some("HTMLElement")),
+    ("HTMLHtmlElement", Some("HTMLElement")),
+    ("HTMLHeadElement", Some("HTMLElement")),
+    ("HTMLLinkElement", Some("HTMLElement")),
+    ("NodeList", None),
+    ("HTMLCollection", None),
+    ("DOMTokenList", None),
+    ("CSSStyleDeclaration", None),
+    ("NamedNodeMap", None),
+];
+
+fn proto_get_value(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let value = with_doc_dom(context, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|node| node.value.as_deref().or_else(|| node.attr("value")))
+            .unwrap_or_default()
+            .to_owned()
+    })?;
+    Ok(JsString::from(value).into())
+}
+
+fn proto_set_value(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let value = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&value, max_bytes, "value")?;
+    with_doc_dom(context, handle.doc_id, |state| {
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_some()
+            && state.dom.set_value(handle.slot, value)
+        {
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn proto_get_checked(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let checked = with_doc_dom(context, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_some_and(|n| n.attr("checked").is_some())
+    })?;
+    Ok(JsValue::from(checked))
+}
+
+fn proto_set_checked(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let checked = args.get_or_undefined(0).to_boolean();
+    with_doc_dom(context, handle.doc_id, |state| {
+        if let Some(n) = state.dom.get_mut(handle.slot)
+            && n.generation == handle.generation
+        {
+            if checked {
+                n.set_attr("checked", String::new());
+            } else {
+                n.remove_attr("checked");
+            }
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn define_proto_accessor(
+    context: &mut Context,
+    proto: &JsObject,
+    name: &str,
+    getter: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+    setter: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+) -> JsResult<()> {
+    let get_fn = make_accessor_fn(context, &format!("get {name}"), 0, getter);
+    let set_fn = make_accessor_fn(context, &format!("set {name}"), 1, setter);
+    let desc = PropertyDescriptor::builder()
+        .get(get_fn)
+        .set(set_fn)
+        .enumerable(true)
+        .configurable(true)
+        .build();
+    proto.define_property_or_throw(JsString::from(name), desc, context)?;
+    Ok(())
+}
+
 pub(crate) fn install_dom_constructors(
     context: &mut Context,
     window_obj: &JsObject,
 ) -> JsResult<()> {
-    let mut node_proto: Option<JsObject> = None;
-    let mut element_proto: Option<JsObject> = None;
-    for name in [
-        "NodeList",
-        "HTMLCollection",
-        "Node",
-        "Element",
-        "HTMLElement",
-        "Document",
-    ] {
+    let mut protos: HashMap<&'static str, JsObject> = HashMap::with_capacity(DOM_CTORS.len());
+    for &(name, parent_name) in DOM_CTORS {
         let ctor: JsObject = FunctionObjectBuilder::new(
             context.realm(),
             NativeFunction::from_fn_ptr(illegal_dom_ctor),
@@ -82,9 +208,11 @@ pub(crate) fn install_dom_constructors(
                 created
             }
         };
+        if let Some(parent_proto) = parent_name.and_then(|p| protos.get(p).cloned()) {
+            proto.set_prototype(Some(parent_proto));
+        }
         match name {
             "Node" => {
-                node_proto = Some(proto);
                 for (k, v) in [
                     ("ELEMENT_NODE", 1),
                     ("TEXT_NODE", 3),
@@ -95,24 +223,22 @@ pub(crate) fn install_dom_constructors(
                     ctor.set(JsString::from(k), JsValue::from(v), false, context)?;
                 }
             }
-            "Element" => {
-                if let Some(np) = node_proto.clone() {
-                    proto.set_prototype(Some(np));
-                }
-                element_proto = Some(proto);
+            "HTMLInputElement" => {
+                define_proto_accessor(context, &proto, "value", proto_get_value, proto_set_value)?;
+                define_proto_accessor(
+                    context,
+                    &proto,
+                    "checked",
+                    proto_get_checked,
+                    proto_set_checked,
+                )?;
             }
-            "HTMLElement" => {
-                if let Some(ep) = element_proto.clone() {
-                    proto.set_prototype(Some(ep));
-                }
-            }
-            "Document" => {
-                if let Some(np) = node_proto.clone() {
-                    proto.set_prototype(Some(np));
-                }
+            "HTMLTextAreaElement" => {
+                define_proto_accessor(context, &proto, "value", proto_get_value, proto_set_value)?;
             }
             _ => {}
         }
+        protos.insert(name, proto);
         window_obj.set(JsString::from(name), ctor.clone(), false, context)?;
         context.register_global_property(JsString::from(name), ctor, Attribute::all())?;
     }
