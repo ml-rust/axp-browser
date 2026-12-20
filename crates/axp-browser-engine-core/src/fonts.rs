@@ -9,6 +9,8 @@ const ORLO_SANS_ITALIC: &[u8] = include_bytes!("../assets/fonts/orlo/OrloSans-It
 const ORLO_SANS_BOLD_ITALIC: &[u8] = include_bytes!("../assets/fonts/orlo/OrloSans-BoldItalic.ttf");
 const ORLO_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/orlo/OrloMono-Regular.ttf");
 const ORLO_MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/orlo/OrloMono-Bold.ttf");
+const ORLO_MONO_ITALIC: &[u8] = include_bytes!("../assets/fonts/orlo/OrloMono-Italic.ttf");
+const ORLO_MONO_BOLD_ITALIC: &[u8] = include_bytes!("../assets/fonts/orlo/OrloMono-BoldItalic.ttf");
 
 /// Static metadata and embedded TrueType bytes for one bundled font face.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,18 @@ pub const BUNDLED_ORLO_FONTS: &[BundledFontFace] = &[
         italic: false,
         bytes: ORLO_MONO_BOLD,
     },
+    BundledFontFace {
+        family: "Orlo Mono",
+        weight: 400,
+        italic: true,
+        bytes: ORLO_MONO_ITALIC,
+    },
+    BundledFontFace {
+        family: "Orlo Mono",
+        weight: 700,
+        italic: true,
+        bytes: ORLO_MONO_BOLD_ITALIC,
+    },
 ];
 
 /// Map a generic CSS font family keyword to its bundled Orlo family name.
@@ -95,11 +109,7 @@ pub fn resolve_bundled_orlo_font(family: Option<&str>, weight: u16, italic: bool
                 continue;
             }
             if is_orlo_mono_candidate(candidate) {
-                return if bold {
-                    ORLO_MONO_BOLD
-                } else {
-                    ORLO_MONO_REGULAR
-                };
+                return select_orlo_mono(bold, italic);
             }
             if is_orlo_sans_candidate(candidate) {
                 return select_orlo_sans(bold, italic);
@@ -163,13 +173,22 @@ fn select_orlo_sans(bold: bool, italic: bool) -> &'static [u8] {
     }
 }
 
+fn select_orlo_mono(bold: bool, italic: bool) -> &'static [u8] {
+    match (bold, italic) {
+        (true, true) => ORLO_MONO_BOLD_ITALIC,
+        (true, false) => ORLO_MONO_BOLD,
+        (false, true) => ORLO_MONO_ITALIC,
+        (false, false) => ORLO_MONO_REGULAR,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn bundled_orlo_fonts_embeds_all_six_valid_ttf_faces() {
-        assert_eq!(BUNDLED_ORLO_FONTS.len(), 6);
+    fn bundled_orlo_fonts_embeds_all_eight_valid_ttf_faces() {
+        assert_eq!(BUNDLED_ORLO_FONTS.len(), 8);
         for face in BUNDLED_ORLO_FONTS {
             assert!(!face.bytes.is_empty(), "empty bytes for {}", face.family);
             let magic = face.bytes.get(..4).expect("4-byte sfnt header");
@@ -181,6 +200,10 @@ mod tests {
         }
         assert_eq!(BUNDLED_ORLO_FONTS[0].family, "Orlo Sans");
         assert_eq!(BUNDLED_ORLO_FONTS[4].family, "Orlo Mono");
+        assert_eq!(BUNDLED_ORLO_FONTS[6].family, "Orlo Mono");
+        assert!(BUNDLED_ORLO_FONTS[6].italic);
+        assert_eq!(BUNDLED_ORLO_FONTS[7].weight, 700);
+        assert!(BUNDLED_ORLO_FONTS[7].italic);
     }
 
     #[test]
@@ -222,8 +245,12 @@ mod tests {
             ORLO_MONO_REGULAR
         );
         assert_eq!(
+            resolve_bundled_orlo_font(Some("monospace"), 400, true),
+            ORLO_MONO_ITALIC
+        );
+        assert_eq!(
             resolve_bundled_orlo_font(Some("ui-monospace"), 700, true),
-            ORLO_MONO_BOLD
+            ORLO_MONO_BOLD_ITALIC
         );
         assert_eq!(
             resolve_bundled_orlo_font(Some("Unknown, 'Courier', sans-serif"), 400, false),
@@ -233,13 +260,21 @@ mod tests {
             resolve_bundled_orlo_font(Some("\"Orlo Mono\""), 600, false),
             ORLO_MONO_BOLD
         );
+        assert_eq!(
+            resolve_bundled_orlo_font(Some("\"Orlo Mono\""), 400, true),
+            ORLO_MONO_ITALIC
+        );
+        assert_eq!(
+            resolve_bundled_orlo_font(Some("\"Orlo Mono\""), 600, true),
+            ORLO_MONO_BOLD_ITALIC
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn build_bundled_orlo_font_slab_packs_all_faces() {
         let slab = build_bundled_orlo_font_slab().expect("build bundled orlo slab");
-        assert_eq!(slab.entries().len(), 6);
+        assert_eq!(slab.entries().len(), 8);
         assert_eq!(
             slab.find_font("Orlo Sans", 400, false),
             Some(ORLO_SANS_REGULAR)
@@ -255,6 +290,14 @@ mod tests {
         assert_eq!(
             slab.find_font("Orlo Mono", 700, false),
             Some(ORLO_MONO_BOLD)
+        );
+        assert_eq!(
+            slab.find_font("Orlo Mono", 400, true),
+            Some(ORLO_MONO_ITALIC)
+        );
+        assert_eq!(
+            slab.find_font("Orlo Mono", 700, true),
+            Some(ORLO_MONO_BOLD_ITALIC)
         );
     }
 }

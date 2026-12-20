@@ -54,7 +54,7 @@ pub(crate) struct DomBridgeState {
     pub(crate) created_elements: usize,
     pub(crate) event_dispatch_depth: usize,
     pub(crate) submitted_forms: Vec<String>,
-    pub(crate) fetch_cache: HashMap<String, JsFetchResponse>,
+    pub(crate) fetch_cache: HashMap<(String, String), JsFetchResponse>,
     pub(crate) pending_fetches: Vec<JsPendingFetch>,
 }
 
@@ -63,7 +63,7 @@ impl DomBridgeState {
         dom: SlabDom,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<String, JsFetchResponse>,
+        fetch_cache: HashMap<(String, String), JsFetchResponse>,
     ) -> Self {
         Self {
             dom,
@@ -91,7 +91,11 @@ impl DomBridgeState {
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
     ) -> Option<JsFetchResponse> {
-        if let Some(resp) = self.fetch_cache.get(raw_url) {
+        let normalized_method = method.to_ascii_uppercase();
+        if let Some(resp) = self
+            .fetch_cache
+            .get(&(normalized_method.clone(), raw_url.to_owned()))
+        {
             return Some(resp.clone());
         }
         let resolved = self
@@ -101,7 +105,9 @@ impl DomBridgeState {
             .and_then(|base| base.join(raw_url).ok())
             .map(|u| u.to_string());
         if let Some(ref full_url) = resolved
-            && let Some(resp) = self.fetch_cache.get(full_url.as_str())
+            && let Some(resp) = self
+                .fetch_cache
+                .get(&(normalized_method.clone(), full_url.clone()))
         {
             return Some(resp.clone());
         }
@@ -110,11 +116,11 @@ impl DomBridgeState {
             && !self
                 .pending_fetches
                 .iter()
-                .any(|pf| pf.url == recorded && pf.method == method)
+                .any(|pf| pf.url == recorded && pf.method == normalized_method && pf.body == body)
         {
             self.pending_fetches.push(JsPendingFetch {
                 url: recorded,
-                method: method.to_owned(),
+                method: normalized_method,
                 headers,
                 body,
             });

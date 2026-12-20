@@ -39,7 +39,7 @@ pub(super) struct FrameState {
     pub(super) ime_seq: u64,
     pub(super) ime_cancelled: bool,
     pub(super) last_script_error: Option<String>,
-    pub(super) pending_fetch_urls: HashSet<String>,
+    pub(super) pending_fetch_urls: HashSet<(String, String)>,
     pub(super) initial_html: Option<String>,
 }
 

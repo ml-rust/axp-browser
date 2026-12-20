@@ -25,6 +25,7 @@ pub(crate) struct FetchedSubresource {
     pub(crate) status: u16,
     pub(crate) content_type: Option<String>,
     pub(crate) body: Vec<u8>,
+    pub(crate) method: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +259,37 @@ pub(crate) fn check_same_origin_post(
     Ok(src)
 }
 
+fn normalized_fetch_method(raw: Option<&str>) -> String {
+    match raw {
+        Some(m) if !m.trim().is_empty() => m.trim().to_ascii_uppercase(),
+        _ => "GET".to_owned(),
+    }
+}
+
+fn failed_fetch_subresource(raw_url: String, method: String) -> FetchedSubresource {
+    FetchedSubresource {
+        kind: WireSubresourceKind::Fetch,
+        raw_url,
+        status: 0,
+        content_type: None,
+        body: Vec::new(),
+        method: Some(method),
+    }
+}
+
+fn record_failed_fetch(
+    ordered: &mut [Option<FetchedSubresource>],
+    idx: usize,
+    hint: WireSubresourceHint,
+) {
+    if hint.kind == WireSubresourceKind::Fetch
+        && let Some(slot) = ordered.get_mut(idx)
+    {
+        let method = normalized_fetch_method(hint.method.as_deref());
+        *slot = Some(failed_fetch_subresource(hint.raw_url, method));
+    }
+}
+
 async fn fetch_single_subresource(
     client: NetworkClient,
     hint: WireSubresourceHint,
@@ -266,35 +298,40 @@ async fn fetch_single_subresource(
     cookie_origin: String,
     page_origin: Option<String>,
 ) -> Option<FetchedSubresource> {
-    let method = match hint.method.as_deref() {
-        Some(raw) => Method::from_bytes(raw.trim().to_ascii_uppercase().as_bytes()).ok()?,
-        None => Method::GET,
+    let is_fetch = hint.kind == WireSubresourceKind::Fetch;
+    let method_str = normalized_fetch_method(hint.method.as_deref());
+    let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
+        return is_fetch.then(|| failed_fetch_subresource(hint.raw_url, method_str));
     };
-    let (status, content_type, body) =
-        if method == Method::GET && hint.headers.is_empty() && hint.body.is_none() {
-            let mut request = NetworkRequest::get(&resolved);
-            request.max_body_bytes = Some(MAX_SUBRESOURCE_BYTES);
-            request.cookie_context = Some((active_profile.clone(), cookie_origin.clone()));
-            request.cors_request_origin = page_origin;
-            let key = SingleFlightKey::new(active_profile, cookie_origin, &resolved);
-            let resp = client.send_deduped_get(key, request).await.ok()?;
+    let result = if method == Method::GET && hint.headers.is_empty() && hint.body.is_none() {
+        let mut request = NetworkRequest::get(&resolved);
+        request.max_body_bytes = Some(MAX_SUBRESOURCE_BYTES);
+        request.cookie_context = Some((active_profile.clone(), cookie_origin.clone()));
+        request.cors_request_origin = page_origin;
+        let key = SingleFlightKey::new(active_profile, cookie_origin, &resolved);
+        client.send_deduped_get(key, request).await.map(|resp| {
             let content_type = response_content_type(&resp.headers).map(str::to_owned);
             (resp.status, content_type, resp.body.clone())
-        } else {
-            let request = NetworkRequest {
-                method,
-                url: resolved,
-                headers: hint.headers,
-                body: hint.body,
-                max_body_bytes: Some(MAX_SUBRESOURCE_BYTES),
-                cookie_context: Some((active_profile, cookie_origin)),
-                cors_request_origin: page_origin,
-            };
-            let resp = client.send(request).await.ok()?;
+        })
+    } else {
+        let request = NetworkRequest {
+            method,
+            url: resolved,
+            headers: hint.headers,
+            body: hint.body,
+            max_body_bytes: Some(MAX_SUBRESOURCE_BYTES),
+            cookie_context: Some((active_profile, cookie_origin)),
+            cors_request_origin: page_origin,
+        };
+        client.send(request).await.map(|resp| {
             let content_type = response_content_type(&resp.headers).map(str::to_owned);
             (resp.status, content_type, resp.body)
-        };
-    if hint.kind != WireSubresourceKind::Fetch && !(200..300).contains(&status) {
+        })
+    };
+    let Ok((status, content_type, body)) = result else {
+        return is_fetch.then(|| failed_fetch_subresource(hint.raw_url, method_str));
+    };
+    if !is_fetch && !(200..300).contains(&status) {
         return None;
     }
     Some(FetchedSubresource {
@@ -303,6 +340,7 @@ async fn fetch_single_subresource(
         status,
         content_type,
         body,
+        method: is_fetch.then_some(method_str),
     })
 }
 
@@ -324,6 +362,7 @@ pub(crate) async fn fetch_page_subresources(
     let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBRESOURCES));
     let mut join_set = tokio::task::JoinSet::new();
     let total = hints.len();
+    let mut ordered: Vec<Option<FetchedSubresource>> = (0..total).map(|_| None).collect();
     let mut failures = 0u64;
 
     for (idx, hint) in hints.into_iter().enumerate() {
@@ -332,6 +371,7 @@ pub(crate) async fn fetch_page_subresources(
         }
         let Some(resolved) = resolve_subresource_url(base_url, &hint.raw_url) else {
             failures = failures.saturating_add(1);
+            record_failed_fetch(&mut ordered, idx, hint);
             continue;
         };
         if !should_fetch_url(&resolved, fetch_https) {
@@ -359,10 +399,12 @@ pub(crate) async fn fetch_page_subresources(
         });
     }
 
-    let mut ordered: Vec<Option<FetchedSubresource>> = (0..total).map(|_| None).collect();
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok((idx, Some(item))) => {
+                if item.status == 0 {
+                    failures = failures.saturating_add(1);
+                }
                 if let Some(slot) = ordered.get_mut(idx) {
                     *slot = Some(item);
                 }
@@ -392,10 +434,15 @@ pub(crate) fn build_subresource_headers(
         WireSubresourceKind::Script => "script",
         WireSubresourceKind::Fetch => "fetch",
     };
-    let mut headers = Vec::with_capacity(4);
+    let mut headers = Vec::with_capacity(5);
     headers.push(("x-axp-url".to_owned(), item.raw_url.clone()));
     headers.push(("x-axp-kind".to_owned(), kind_str.to_owned()));
     headers.push(("x-axp-frame-id".to_owned(), frame_id.to_string()));
+    if let Some(method) = &item.method {
+        headers.push(("x-axp-method".to_owned(), method.clone()));
+    } else if item.kind == WireSubresourceKind::Fetch {
+        headers.push(("x-axp-method".to_owned(), "GET".to_owned()));
+    }
     if let Some(ct) = &item.content_type {
         headers.push(("content-type".to_owned(), ct.clone()));
     } else if item.kind == WireSubresourceKind::Image {
@@ -698,12 +745,39 @@ mod tests {
             status: 200,
             content_type: Some("application/json".to_owned()),
             body: br#"{"items":[]}"#.to_vec(),
+            method: Some("GET".to_owned()),
         };
         let headers = build_subresource_headers(&item, 42);
         assert!(headers.contains(&("x-axp-kind".to_owned(), "fetch".to_owned())));
         assert!(headers.contains(&("x-axp-url".to_owned(), "/api/items.json".to_owned())));
         assert!(headers.contains(&("x-axp-frame-id".to_owned(), "42".to_owned())));
+        assert!(headers.contains(&("x-axp-method".to_owned(), "GET".to_owned())));
         assert!(headers.contains(&("content-type".to_owned(), "application/json".to_owned())));
+    }
+
+    #[test]
+    fn build_subresource_headers_emits_post_method_for_fetch_hint() {
+        let post_item = FetchedSubresource {
+            kind: WireSubresourceKind::Fetch,
+            raw_url: "/api/submit".to_owned(),
+            status: 201,
+            content_type: Some("application/json".to_owned()),
+            body: br#"{"ok":true}"#.to_vec(),
+            method: Some("POST".to_owned()),
+        };
+        let post_headers = build_subresource_headers(&post_item, 7);
+        assert!(post_headers.contains(&("x-axp-method".to_owned(), "POST".to_owned())));
+
+        let img_item = FetchedSubresource {
+            kind: WireSubresourceKind::Image,
+            raw_url: "/logo.png".to_owned(),
+            status: 200,
+            content_type: None,
+            body: Vec::new(),
+            method: None,
+        };
+        let img_headers = build_subresource_headers(&img_item, 7);
+        assert!(!img_headers.iter().any(|(k, _)| k == "x-axp-method"));
     }
 
     #[test]
@@ -1071,6 +1145,7 @@ mod tests {
         assert_eq!(fetched[0].kind, WireSubresourceKind::Fetch);
         assert_eq!(fetched[0].raw_url, "/api/items");
         assert_eq!(fetched[0].status, 201);
+        assert_eq!(fetched[0].method.as_deref(), Some("POST"));
         assert_eq!(fetched[0].body, br#"{"created":true}"#);
 
         let raw_req = captured.lock().expect("lock captured").clone();
@@ -1128,7 +1203,51 @@ mod tests {
         assert_eq!(fetched[0].kind, WireSubresourceKind::Fetch);
         assert_eq!(fetched[0].raw_url, "/api/missing");
         assert_eq!(fetched[0].status, 404);
+        assert_eq!(fetched[0].method.as_deref(), Some("GET"));
         assert_eq!(fetched[0].content_type.as_deref(), Some("application/json"));
         assert_eq!(fetched[0].body, br#"{"error":"not found"}"#);
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_returns_status_zero_sentinel_on_fetch_transport_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let closed_addr = listener.local_addr().expect("listener addr");
+        drop(listener);
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let base_url = format!("http://{closed_addr}/index.html");
+        let hints = vec![
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Fetch,
+                raw_url: "/api/submit".to_owned(),
+                method: Some("post".to_owned()),
+                headers: Vec::new(),
+                body: Some(br#"{"a":1}"#.to_vec()),
+            },
+            WireSubresourceHint::get(WireSubresourceKind::Image, "/logo.png"),
+            WireSubresourceHint::get(WireSubresourceKind::Fetch, "javascript:void(0)"),
+        ];
+
+        let (fetched, failures) =
+            fetch_page_subresources(&client, &base_url, hints, false, "default").await;
+
+        assert_eq!(failures, 3);
+        assert_eq!(fetched.len(), 2);
+
+        assert_eq!(fetched[0].kind, WireSubresourceKind::Fetch);
+        assert_eq!(fetched[0].raw_url, "/api/submit");
+        assert_eq!(fetched[0].status, 0);
+        assert!(fetched[0].content_type.is_none());
+        assert!(fetched[0].body.is_empty());
+        assert_eq!(fetched[0].method.as_deref(), Some("POST"));
+
+        assert_eq!(fetched[1].kind, WireSubresourceKind::Fetch);
+        assert_eq!(fetched[1].raw_url, "javascript:void(0)");
+        assert_eq!(fetched[1].status, 0);
+        assert!(fetched[1].content_type.is_none());
+        assert!(fetched[1].body.is_empty());
+        assert_eq!(fetched[1].method.as_deref(), Some("GET"));
     }
 }

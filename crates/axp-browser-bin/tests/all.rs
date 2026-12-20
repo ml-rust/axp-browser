@@ -2223,7 +2223,7 @@ fn assert_bundled_orlo_html_renders_glyphs(
     tab_id: u64,
     url: &str,
     html: &str,
-) -> TestResult<u64> {
+) -> TestResult<(u64, Vec<u8>)> {
     use axp_browser_ipc::{HostToRenderer, RendererToHost};
 
     let RendererToHost::Navigated { frame_id, .. } =
@@ -2254,7 +2254,67 @@ fn assert_bundled_orlo_html_renders_glyphs(
         has_non_white_pixels(&rgba),
         "expected non-white rasterized Orlo glyph pixels for {url}"
     );
-    Ok(frame_id)
+    Ok((frame_id, rgba))
+}
+
+#[cfg(target_os = "linux")]
+fn assert_orlo_hello_world_pairwise_pixel_diffs(renderer: &mut CoreRenderer) -> TestResult {
+    let regular_html = "<!doctype html><html><body><div>Hello World</div></body></html>";
+    let (_, regular_rgba) = assert_bundled_orlo_html_renders_glyphs(
+        renderer,
+        4,
+        "https://example.test/orlo-hello-regular",
+        regular_html,
+    )?;
+
+    let bold_html =
+        "<!doctype html><html><body><div><strong>Hello World</strong></div></body></html>";
+    let (bold_frame, bold_rgba) = assert_bundled_orlo_html_renders_glyphs(
+        renderer,
+        5,
+        "https://example.test/orlo-hello-bold",
+        bold_html,
+    )?;
+    let bold_dom = renderer
+        .dom(bold_frame)
+        .ok_or("missing SlabDom for bold Hello World frame")?;
+    let bold_styles = renderer
+        .styles(bold_frame)
+        .ok_or("missing StyleMap for bold Hello World frame")?;
+    let strong_style = bold_styles
+        .iter()
+        .find_map(|(&slot_idx, style)| {
+            let node = bold_dom.get(slot_idx)?;
+            (node.tag() == Some("strong")).then_some(style)
+        })
+        .ok_or("missing <strong> style in bold Hello World frame")?;
+    assert_eq!(strong_style.font_weight, 700);
+    assert_eq!(
+        strong_style.font_family, None,
+        "expected <strong> to inherit family == None for SharedFontSlab bold lookup"
+    );
+
+    let mono_italic_html = "<!doctype html><html><body><div style=\"font-family: monospace; font-style: italic\">Hello World</div></body></html>";
+    let (_, mono_italic_rgba) = assert_bundled_orlo_html_renders_glyphs(
+        renderer,
+        6,
+        "https://example.test/orlo-hello-mono-italic",
+        mono_italic_html,
+    )?;
+
+    assert_ne!(
+        regular_rgba, bold_rgba,
+        "expected Orlo Sans 400 and <strong> (family == None, weight 700) to render distinct glyph pixels"
+    );
+    assert_ne!(
+        regular_rgba, mono_italic_rgba,
+        "expected Orlo Sans 400 and Orlo Mono Italic to render distinct glyph pixels"
+    );
+    assert_ne!(
+        bold_rgba, mono_italic_rgba,
+        "expected <strong> (Orlo Sans Bold) and Orlo Mono Italic to render distinct glyph pixels"
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -2266,7 +2326,7 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
 
     let sans_html = "<!doctype html><html><head><style>.bold-cls { font-weight: 700; font-family: \"NonExistentFont\", sans-serif; }</style></head><body><div class=\"bold-cls\">Hi</div></body></html>";
     assert!(!sans_html.contains("style="));
-    let sans_frame = assert_bundled_orlo_html_renders_glyphs(
+    let (sans_frame, _) = assert_bundled_orlo_html_renders_glyphs(
         &mut renderer,
         1,
         "https://example.test/orlo-sans",
@@ -2296,7 +2356,7 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
     );
 
     let mono_html = "<!doctype html><html><head><style>.mono-cls { font-family: monospace; }</style></head><body><div class=\"mono-cls\">Code</div></body></html>";
-    let mono_frame = assert_bundled_orlo_html_renders_glyphs(
+    let (mono_frame, _) = assert_bundled_orlo_html_renders_glyphs(
         &mut renderer,
         2,
         "https://example.test/orlo-mono",
@@ -2322,7 +2382,7 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
     );
 
     let strong_html = "<!doctype html><html><body><strong>Yo</strong></body></html>";
-    let strong_frame = assert_bundled_orlo_html_renders_glyphs(
+    let (strong_frame, _) = assert_bundled_orlo_html_renders_glyphs(
         &mut renderer,
         3,
         "https://example.test/orlo-strong",
@@ -2343,6 +2403,107 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
         Some(700),
         "expected <strong> UA font-weight 700 in computed StyleMap"
     );
+
+    assert_orlo_hello_world_pairwise_pixel_diffs(&mut renderer)
+}
+
+#[cfg(target_os = "linux")]
+async fn spawn_orlo_font_diff_server() -> TestResult<(String, ServerTaskGuard)> {
+    let regular_html = "<!doctype html><html><body><div>Hello World</div></body></html>";
+    let bold_html =
+        "<!doctype html><html><body><div><strong>Hello World</strong></div></body></html>";
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let regular_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{regular_html}",
+            regular_html.len()
+        );
+        let bold_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bold_html}",
+            bold_html.len()
+        );
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let raw_req = read_http_request(&mut stream).await;
+                    let req_line = std::str::from_utf8(&raw_req)
+                        .ok()
+                        .and_then(|s| s.lines().next())
+                        .unwrap_or("");
+                    let payload = if req_line.starts_with("GET /bold ") {
+                        bold_resp.as_bytes()
+                    } else {
+                        regular_resp.as_bytes()
+                    };
+                    let _ = stream.write_all(payload).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((
+        format!("http://{addr}"),
+        ServerTaskGuard::new(shutdown_tx, task),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_bundled_orlo_font_pixel_diff_e2e() -> TestResult {
+    use axp_browser_host::EngineAdapter;
+
+    let (base_url, server_guard) = spawn_orlo_font_diff_server().await?;
+    let (engine, nav_regular) = open_live_fetch_engine(&format!("{base_url}/regular")).await?;
+    let regular_pid = engine
+        .process_pid_for_frame(nav_regular.frame_id)
+        .await
+        .ok_or("missing child pid for regular Orlo frame")?;
+    assert_ne!(
+        regular_pid,
+        std::process::id(),
+        "regular Orlo frame must run out-of-process"
+    );
+
+    let nav_bold = engine.open_url(2, &format!("{base_url}/bold")).await?;
+    let bold_pid = engine
+        .process_pid_for_frame(nav_bold.frame_id)
+        .await
+        .ok_or("missing child pid for bold Orlo frame")?;
+    assert_ne!(
+        bold_pid,
+        std::process::id(),
+        "bold Orlo frame must run out-of-process"
+    );
+
+    let cap_regular = engine.capture(nav_regular.frame_id, 240, 120).await?;
+    let cap_bold = engine.capture(nav_bold.frame_id, 240, 120).await?;
+    assert_eq!(cap_regular.width, 240);
+    assert_eq!(cap_regular.height, 120);
+    assert_eq!(cap_regular.rgba.len(), 240 * 120 * 4);
+    assert_eq!(cap_bold.width, 240);
+    assert_eq!(cap_bold.height, 120);
+    assert_eq!(cap_bold.rgba.len(), 240 * 120 * 4);
+    assert!(
+        has_non_white_pixels(&cap_regular.rgba),
+        "expected non-white regular glyph pixels from renderer-child"
+    );
+    assert!(
+        has_non_white_pixels(&cap_bold.rgba),
+        "expected non-white bold glyph pixels from renderer-child"
+    );
+    assert_ne!(
+        cap_regular.rgba, cap_bold.rgba,
+        "expected regular and <strong> to render distinct glyph pixels via renderer-child IPC"
+    );
+
+    let _ = engine.close(1).await;
+    let _ = engine.close(2).await;
+    drop(engine);
+    server_guard.shutdown().await;
     Ok(())
 }
 
@@ -2650,6 +2811,122 @@ async fn multiprocess_live_js_fetch_post_and_404_over_ipc_e2e() -> TestResult {
             .iter()
             .any(|node| node.label.contains("status:404:ok:false")),
         "expected live IPC GET /api/missing DOM update \"status:404:ok:false\" in observed nodes: {:?}",
+        patch.nodes
+    );
+
+    let _ = engine.close(1).await;
+    drop(engine);
+    server_guard.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn build_same_url_get_post_response(raw_req: &[u8], html_resp: &str) -> Vec<u8> {
+    let req_text = String::from_utf8_lossy(raw_req);
+    let req_line = req_text.lines().next().unwrap_or("");
+    if req_line.starts_with("GET /api/item ") {
+        let body = r#"{"via":"GET-ITEM"}"#;
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+    }
+    if req_line.starts_with("POST /api/item ") {
+        let body = r#"{"via":"POST-ITEM"}"#;
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+    }
+    html_resp.as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+async fn spawn_same_url_get_post_and_net_err_server(
+    closed_port: u16,
+) -> TestResult<(String, ServerTaskGuard)> {
+    let html = format!(
+        r#"<!doctype html><html><body><div id="get-out">p</div><div id="post-out">p</div><div id="net-err">p</div><script>fetch('/api/item').then(function(r){{ return r.json(); }}).then(function(d){{ document.getElementById('get-out').textContent = d.via; }}); fetch('/api/item', {{ method: 'POST', body: 'x' }}).then(function(r){{ return r.json(); }}).then(function(d){{ document.getElementById('post-out').textContent = d.via; }}); fetch('http://127.0.0.1:{closed_port}/fail').catch(function(){{ document.getElementById('net-err').textContent = 'caught-net-err'; }});</script></body></html>"#
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let html_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let raw_req = read_http_request(&mut stream).await;
+                    let payload = build_same_url_get_post_response(&raw_req, &html_resp);
+                    let _ = stream.write_all(&payload).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((
+        format!("http://{addr}/"),
+        ServerTaskGuard::new(shutdown_tx, task),
+    ))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_live_js_fetch_same_url_get_post_and_network_error_e2e() -> TestResult {
+    use axp_browser_host::EngineAdapter;
+    use axp_browser_ipc::WireObservation;
+
+    let closed_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").await?;
+        probe.local_addr()?.port()
+    };
+    let (url, server_guard) = spawn_same_url_get_post_and_net_err_server(closed_port).await?;
+    let (engine, nav) = open_live_fetch_engine(&url).await?;
+    let child_pid = engine
+        .process_pid_for_frame(nav.frame_id)
+        .await
+        .ok_or("missing child pid for same-URL GET/POST and network-error fetch frame")?;
+    assert_ne!(
+        child_pid,
+        std::process::id(),
+        "same-URL GET/POST and network-error fetch renderer must run out-of-process"
+    );
+
+    let WireObservation::Patch(patch) = engine.observe(nav.frame_id, None, 64).await? else {
+        return Err(
+            "expected projection patch observation after same-URL GET/POST and network-error fetch"
+                .into(),
+        );
+    };
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("GET-ITEM")),
+        "expected GET /api/item DOM update \"GET-ITEM\" in observed nodes: {:?}",
+        patch.nodes
+    );
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("POST-ITEM")),
+        "expected POST /api/item DOM update \"POST-ITEM\" in observed nodes: {:?}",
+        patch.nodes
+    );
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("caught-net-err")),
+        "expected transport-error rejection \"caught-net-err\" in observed nodes: {:?}",
         patch.nodes
     );
 

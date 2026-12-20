@@ -38,7 +38,7 @@ pub struct CoreRenderer {
     #[cfg(target_os = "linux")]
     font_slab: Option<axp_browser_ipc::SharedFontSlab>,
     pub(super) image_cache: DecodedImageCache,
-    fetch_cache: HashMap<String, JsFetchResponse>,
+    fetch_cache: HashMap<(String, String), JsFetchResponse>,
 }
 
 impl Default for CoreRenderer {
@@ -66,7 +66,7 @@ impl CoreRenderer {
         }
     }
 
-    /// Register a pre-fetched HTTP response for in-page `fetch(url)` calls.
+    /// Register a pre-fetched HTTP `GET` response for in-page `fetch(url)` calls.
     pub fn register_fetch_response(
         &mut self,
         url: impl Into<String>,
@@ -74,9 +74,22 @@ impl CoreRenderer {
         headers: Vec<(String, String)>,
         body: impl Into<String>,
     ) {
+        self.register_fetch_response_for_method("GET", url, status, headers, body);
+    }
+
+    /// Register a pre-fetched HTTP response for in-page `fetch(url, { method })` calls.
+    pub fn register_fetch_response_for_method(
+        &mut self,
+        method: impl Into<String>,
+        url: impl Into<String>,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: impl Into<String>,
+    ) {
+        let method = method.into().to_ascii_uppercase();
         let url = url.into();
         self.fetch_cache.insert(
-            url.clone(),
+            (method, url.clone()),
             JsFetchResponse {
                 status,
                 url,
@@ -102,8 +115,9 @@ impl CoreRenderer {
     /// On Linux, splits comma-separated `family` candidates (mapping generic CSS keywords such as
     /// `sans-serif`/`system-ui`/`ui-sans-serif`/`serif` to `"Orlo Sans"` and
     /// `monospace`/`ui-monospace` to `"Orlo Mono"`) and returns the first match in the attached
-    /// `SharedFontSlab`, falling back to slot `0` of the slab, explicit `font_bytes`, or the
-    /// bundled Orlo font face matching `family`, `weight`, and `italic`.
+    /// `SharedFontSlab`. When `family` is `None`, queries `"Orlo Sans"` for `(weight, italic)` in
+    /// the slab before falling back to slot `0`, explicit `font_bytes`, or the bundled Orlo font
+    /// face matching `family`, `weight`, and `italic`.
     #[must_use]
     pub fn active_font_for_style(
         &self,
@@ -113,10 +127,18 @@ impl CoreRenderer {
     ) -> Option<&[u8]> {
         #[cfg(target_os = "linux")]
         if let Some(slab) = self.font_slab.as_ref() {
-            if let Some(family_list) = family
-                && let Some(bytes) = find_font_in_slab(slab, family_list, weight, italic)
-            {
-                return Some(bytes);
+            if let Some(family_list) = family {
+                if let Some(bytes) = find_font_in_slab(slab, family_list, weight, italic) {
+                    return Some(bytes);
+                }
+            } else {
+                let normalized_weight = if weight >= 600 { 700 } else { 400 };
+                if let Some(bytes) = slab
+                    .find_font("Orlo Sans", weight, italic)
+                    .or_else(|| slab.find_font("Orlo Sans", normalized_weight, italic))
+                {
+                    return Some(bytes);
+                }
             }
             if let Some(bytes) = slab.font_bytes(0) {
                 return Some(bytes);
@@ -231,10 +253,13 @@ impl CoreRenderer {
         let built = build_document_state(url, html);
         let mut subresources = discover_subresource_hints(&built.dom);
         append_pending_fetch_hints(&mut subresources, &built.pending_fetches);
-        let pending_fetch_urls: HashSet<String> = subresources
+        let pending_fetch_urls: HashSet<(String, String)> = subresources
             .iter()
             .filter(|hint| hint.kind == WireSubresourceKind::Fetch)
-            .map(|hint| hint.raw_url.clone())
+            .map(|hint| {
+                let method = hint.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+                (method, hint.raw_url.clone())
+            })
             .collect();
         let initial_html = (!pending_fetch_urls.is_empty()).then(|| html.to_owned());
         self.next_frame_id = self.next_frame_id.saturating_add(1);
@@ -292,10 +317,13 @@ impl CoreRenderer {
         let built = build_document_state(url, html);
         let mut subresources = discover_subresource_hints(&built.dom);
         append_pending_fetch_hints(&mut subresources, &built.pending_fetches);
-        let pending_fetch_urls: HashSet<String> = subresources
+        let pending_fetch_urls: HashSet<(String, String)> = subresources
             .iter()
             .filter(|hint| hint.kind == WireSubresourceKind::Fetch)
-            .map(|hint| hint.raw_url.clone())
+            .map(|hint| {
+                let method = hint.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+                (method, hint.raw_url.clone())
+            })
             .collect();
         let initial_html = (!pending_fetch_urls.is_empty()).then(|| html.to_owned());
         self.next_origin_id = self.next_origin_id.saturating_add(1);
@@ -475,8 +503,18 @@ impl CoreRenderer {
         }) else {
             return;
         };
+        let method = completed
+            .headers
+            .iter()
+            .find_map(|(name, value)| {
+                let trimmed = value.trim();
+                (name.eq_ignore_ascii_case("x-axp-method") && !trimmed.is_empty())
+                    .then(|| trimmed.to_ascii_uppercase())
+            })
+            .unwrap_or_else(|| "GET".to_owned());
         let body = String::from_utf8_lossy(&completed.body).into_owned();
-        self.register_fetch_response(
+        self.register_fetch_response_for_method(
+            method.clone(),
             url.clone(),
             completed.status,
             completed.headers.clone(),
@@ -488,7 +526,7 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return;
         };
-        frame.pending_fetch_urls.remove(&url);
+        frame.pending_fetch_urls.remove(&(method, url));
         if frame.pending_fetch_urls.is_empty()
             && let Some(html) = frame.initial_html.take()
         {
@@ -671,7 +709,7 @@ fn target_frame_id(headers: &[(String, String)], fallback: Option<u64>) -> Optio
 fn apply_script_to_frame(
     frame: &mut FrameState,
     source: &str,
-    fetch_cache: &HashMap<String, JsFetchResponse>,
+    fetch_cache: &HashMap<(String, String), JsFetchResponse>,
 ) -> Result<JsRunOutcome, CoreEngineError> {
     let (outcome, err) = eval_script_on_dom_with_fetch(
         &mut frame.dom,
@@ -1621,7 +1659,19 @@ mod tests {
         );
         assert_eq!(
             renderer.active_font_for_style(Some("ui-monospace"), 700, true),
-            Some(resolve_bundled_orlo_font(Some("Orlo Mono"), 700, false))
+            Some(resolve_bundled_orlo_font(Some("Orlo Mono"), 700, true))
+        );
+        assert_eq!(
+            renderer.active_font_for_style(None, 700, false),
+            Some(resolve_bundled_orlo_font(Some("Orlo Sans"), 700, false))
+        );
+        assert_ne!(
+            renderer.active_font_for_style(None, 700, false),
+            Some(resolve_bundled_orlo_font(Some("Orlo Sans"), 400, false))
+        );
+        assert_eq!(
+            renderer.active_font_for_style(None, 400, true),
+            Some(resolve_bundled_orlo_font(Some("Orlo Sans"), 400, true))
         );
     }
 
@@ -1756,5 +1806,183 @@ mod tests {
             "https://example.test/api/immediate"
         );
         assert_eq!(subresources[0].method.as_deref(), Some("POST"));
+    }
+
+    #[test]
+    fn fetch_cache_separates_get_and_post_for_same_url() {
+        use axp_browser_ipc::HostToRenderer;
+
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="get-out">init</div>
+            <div id="post-out">init</div>
+        </body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/app", Some(html))
+            .expect("open doc")
+        else {
+            panic!("expected Navigated");
+        };
+
+        renderer.register_fetch_response(
+            "https://example.test/api/resource",
+            200,
+            Vec::new(),
+            "get-body",
+        );
+        renderer.register_fetch_response_for_method(
+            "post",
+            "https://example.test/api/resource",
+            201,
+            Vec::new(),
+            "post-body",
+        );
+
+        let _ = renderer
+            .eval_script(
+                frame_id,
+                r#"
+                fetch('/api/resource')
+                    .then(function(r) { return r.text(); })
+                    .then(function(t) { document.getElementById('get-out').textContent = t; });
+                fetch('/api/resource', { method: 'POST', body: 'payload' })
+                    .then(function(r) { return r.text(); })
+                    .then(function(t) { document.getElementById('post-out').textContent = t; });
+                "#,
+            )
+            .expect("eval separated GET and POST");
+
+        let dom = renderer.dom(frame_id).expect("dom");
+        let get_slot = dom
+            .iter_slots()
+            .find(|slot| slot.attr("id") == Some("get-out"))
+            .expect("get-out slot")
+            .slot_index;
+        let post_slot = dom
+            .iter_slots()
+            .find(|slot| slot.attr("id") == Some("post-out"))
+            .expect("post-out slot")
+            .slot_index;
+        assert_eq!(dom.text_content(get_slot), "get-body");
+        assert_eq!(dom.text_content(post_slot), "post-body");
+
+        let sub_body = b"updated-post".to_vec();
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
+            stream_id: 51,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                ("x-axp-method".to_owned(), "POST".to_owned()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/api/resource".to_owned(),
+                ),
+            ],
+            total_len: Some(sub_body.len() as u64),
+        });
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
+            stream_id: 51,
+            seq: 0,
+            bytes: sub_body,
+            eof: true,
+        });
+
+        let _ = renderer
+            .eval_script(
+                frame_id,
+                r#"
+                fetch('/api/resource')
+                    .then(function(r) { return r.text(); })
+                    .then(function(t) { document.getElementById('get-out').textContent = t; });
+                fetch('/api/resource', { method: 'POST' })
+                    .then(function(r) { return r.text(); })
+                    .then(function(t) { document.getElementById('post-out').textContent = t; });
+                "#,
+            )
+            .expect("eval after POST subresource ingest");
+        assert_eq!(
+            renderer.dom(frame_id).expect("dom").text_content(get_slot),
+            "get-body"
+        );
+        assert_eq!(
+            renderer.dom(frame_id).expect("dom").text_content(post_slot),
+            "updated-post"
+        );
+    }
+
+    #[test]
+    fn ingest_status_zero_fetch_subresource_rejects_and_clears_pending() {
+        use axp_browser_ipc::HostToRenderer;
+
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="status">loading</div>
+            <script>
+                fetch('/api/offline', { method: 'POST', body: '{}' })
+                    .then(function() {
+                        document.getElementById('status').textContent = 'unexpected-ok';
+                    })
+                    .catch(function(e) {
+                        document.getElementById('status').textContent = e.name + ':' + e.message;
+                    });
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/page", Some(html))
+            .expect("open doc with offline fetch")
+        else {
+            panic!("expected Navigated");
+        };
+
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
+            stream_id: 61,
+            status: 0,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                ("x-axp-method".to_owned(), "POST".to_owned()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/api/offline".to_owned(),
+                ),
+            ],
+            total_len: Some(0),
+        });
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
+            stream_id: 61,
+            seq: 0,
+            bytes: Vec::new(),
+            eof: true,
+        });
+
+        let status_slot = renderer
+            .dom(frame_id)
+            .expect("dom after status 0 fetch ingest")
+            .iter_slots()
+            .find(|slot| slot.attr("id") == Some("status"))
+            .expect("status slot")
+            .slot_index;
+        assert_eq!(
+            renderer
+                .dom(frame_id)
+                .expect("dom after status 0 fetch ingest")
+                .text_content(status_slot),
+            "TypeError:fetch network error"
+        );
+        assert!(
+            renderer.frames[&frame_id].pending_fetch_urls.is_empty(),
+            "pending_fetch_urls must be cleared after status 0 settlement"
+        );
+        let RendererToHost::Watermark {
+            mutation_seq,
+            cursor,
+            ..
+        } = renderer
+            .watermark(frame_id)
+            .expect("watermark after status 0")
+        else {
+            panic!("expected Watermark");
+        };
+        assert_eq!(mutation_seq, 2);
+        assert_eq!(cursor, 2);
     }
 }

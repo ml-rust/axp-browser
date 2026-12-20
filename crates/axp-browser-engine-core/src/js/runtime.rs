@@ -135,7 +135,7 @@ pub fn execute_document_scripts(
 pub(crate) fn execute_document_scripts_with_partial(
     dom: &mut SlabDom,
     base_url: Option<&str>,
-    fetch_cache: Option<&HashMap<String, JsFetchResponse>>,
+    fetch_cache: Option<&HashMap<(String, String), JsFetchResponse>>,
     limits: JsLimits,
     max_timer_delay_ms: Option<u64>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
@@ -161,7 +161,7 @@ pub(crate) fn eval_script_on_dom_with_fetch(
     source: &str,
     base_url: Option<&str>,
     limits: JsLimits,
-    fetch_cache: &HashMap<String, JsFetchResponse>,
+    fetch_cache: &HashMap<(String, String), JsFetchResponse>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     run_scripts_with_partial(
         dom,
@@ -189,7 +189,7 @@ fn run_scripts_with_partial(
     base_url: Option<&str>,
     limits: JsLimits,
     dispatch_dom_content_loaded: bool,
-    fetch_cache: Option<&HashMap<String, JsFetchResponse>>,
+    fetch_cache: Option<&HashMap<(String, String), JsFetchResponse>>,
     max_timer_delay_ms: Option<u64>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     let owned_dom = std::mem::take(dom);
@@ -378,6 +378,11 @@ pub(crate) fn global_fetch(
         )
     })?;
     match cached {
+        Some(resp) if resp.status == 0 => Ok(JsPromise::reject(
+            JsNativeError::typ().with_message("fetch network error"),
+            context,
+        )
+        .into()),
         Some(mut resp) => {
             if method == "HEAD" {
                 resp.body.clear();
@@ -926,14 +931,25 @@ mod tests {
         </body></html>"#;
         let mut dom = parse_html_chunked(html);
         let mut cache = HashMap::new();
+        let submit_response = JsFetchResponse {
+            status: 201,
+            url: "https://example.test/api/submit".to_owned(),
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: r#"{"saved":true}"#.to_owned(),
+        };
         cache.insert(
-            "https://example.test/api/submit".to_owned(),
-            JsFetchResponse {
-                status: 201,
-                url: "https://example.test/api/submit".to_owned(),
-                headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-                body: r#"{"saved":true}"#.to_owned(),
-            },
+            (
+                "POST".to_owned(),
+                "https://example.test/api/submit".to_owned(),
+            ),
+            submit_response.clone(),
+        );
+        cache.insert(
+            (
+                "HEAD".to_owned(),
+                "https://example.test/api/submit".to_owned(),
+            ),
+            submit_response,
         );
         let script = r#"
             fetch('/api/submit', {
@@ -979,5 +995,98 @@ mod tests {
         assert_eq!(text_by_id(&dom, "head-out"), "len:0");
         assert_eq!(text_by_id(&dom, "bad-method"), "TypeError");
         assert_eq!(text_by_id(&dom, "control-method"), "TypeError");
+    }
+
+    #[test]
+    fn fetch_cache_separates_same_url_get_and_post_and_settles_status_zero() {
+        let html = r#"<!doctype html><html><body>
+            <div id="get-out">pending</div>
+            <div id="post-out">pending</div>
+            <div id="net-err">pending</div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let mut cache = HashMap::new();
+        cache.insert(
+            ("GET".to_owned(), "https://example.test/api/item".to_owned()),
+            JsFetchResponse {
+                status: 200,
+                url: "https://example.test/api/item".to_owned(),
+                headers: Vec::new(),
+                body: "from-get".to_owned(),
+            },
+        );
+        cache.insert(
+            (
+                "POST".to_owned(),
+                "https://example.test/api/item".to_owned(),
+            ),
+            JsFetchResponse {
+                status: 201,
+                url: "https://example.test/api/item".to_owned(),
+                headers: Vec::new(),
+                body: "from-post".to_owned(),
+            },
+        );
+        cache.insert(
+            ("GET".to_owned(), "https://example.test/api/down".to_owned()),
+            JsFetchResponse {
+                status: 0,
+                url: "https://example.test/api/down".to_owned(),
+                headers: Vec::new(),
+                body: String::new(),
+            },
+        );
+        let script = r#"
+            fetch('/api/item')
+                .then(function(r) { return r.text(); })
+                .then(function(t) { document.getElementById('get-out').textContent = t; });
+            fetch('/api/item', { method: 'POST', body: 'x' })
+                .then(function(r) { return r.text(); })
+                .then(function(t) { document.getElementById('post-out').textContent = t; });
+            fetch('/api/down')
+                .catch(function(e) {
+                    document.getElementById('net-err').textContent = e.name + ':' + e.message;
+                });
+        "#;
+        let (outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &cache,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert!(outcome.pending_fetches.is_empty());
+        assert_eq!(text_by_id(&dom, "get-out"), "from-get");
+        assert_eq!(text_by_id(&dom, "post-out"), "from-post");
+        assert_eq!(text_by_id(&dom, "net-err"), "TypeError:fetch network error");
+    }
+
+    #[test]
+    fn pending_fetches_deduplicate_by_url_method_and_body() {
+        let html = r#"<!doctype html><html><body></body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let script = r#"
+            fetch('/api/items', { method: 'POST', body: '{"a":1}' }).catch(function() {});
+            fetch('/api/items', { method: 'POST', body: '{"a":1}' }).catch(function() {});
+            fetch('/api/items', { method: 'POST', body: '{"a":2}' }).catch(function() {});
+        "#;
+        let (outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &HashMap::new(),
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(outcome.pending_fetches.len(), 2);
+        assert_eq!(
+            outcome.pending_fetches[0].body,
+            Some(br#"{"a":1}"#.to_vec())
+        );
+        assert_eq!(
+            outcome.pending_fetches[1].body,
+            Some(br#"{"a":2}"#.to_vec())
+        );
     }
 }
