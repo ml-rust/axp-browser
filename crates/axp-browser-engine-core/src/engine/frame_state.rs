@@ -6,9 +6,9 @@ use axp_browser_ipc::{
     MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_HINTS, WireCredentialsMode, WireSubresourceHint,
     WireSubresourceKind, fnv1a_64_hex,
 };
-use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub(super) use super::ime::ImeTraceEvent;
 use crate::css::{StyleMap, compute_styles};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
@@ -17,18 +17,6 @@ use crate::js::{
     ModuleFetchResponse, RafMode, TurnState, collect_script_items,
 };
 use crate::layout::{LayoutTree, Viewport, compute_layout};
-
-/// Canonical IME or input trace event recorded during `InputText`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImeTraceEvent {
-    /// Event type (`compositionstart`, `beforeinput`, `compositionupdate`, `input`, `compositionend`).
-    #[serde(rename = "type")]
-    pub event_type: String,
-    /// Event payload text.
-    pub data: String,
-    /// Monotonic sequence number within the frame.
-    pub seq: u64,
-}
 
 #[derive(Debug)]
 pub(super) struct FrameState {
@@ -49,6 +37,11 @@ pub(super) struct FrameState {
     pub(super) focused_slot: Option<(u32, u32)>,
     pub(super) pointer_down_slot: Option<(u32, u32)>,
     pub(super) last_script_error: Option<String>,
+    pub(super) console_logs: Vec<String>,
+    pub(super) layout_us: u32,
+    pub(super) paint_us: u32,
+    pub(super) script_us: u32,
+    pub(super) last_frame_bytes: u64,
     pub(super) pending_fetch_urls: HashSet<(String, String, String, String)>,
     pub(super) module_sources: HashMap<String, ModuleFetchResponse>,
     pub(super) initial_html: Option<String>,
@@ -129,6 +122,9 @@ pub(super) struct BuiltDocumentState {
     pub(super) styles: StyleMap,
     pub(super) layout: LayoutTree,
     pub(super) last_script_error: Option<String>,
+    pub(super) console_logs: Vec<String>,
+    pub(super) layout_us: u32,
+    pub(super) script_us: u32,
     pub(super) pending_fetches: Vec<JsPendingFetch>,
     pub(super) js_actor: Option<JsRealmActor>,
 }
@@ -143,6 +139,7 @@ pub(super) fn build_document_state(
     let mut dom = parse_html_chunked(html);
     let mut viewport = Viewport::default();
     let has_scripts = !collect_script_items(&dom).is_empty();
+    let script_start = std::time::Instant::now();
     let (outcome, last_script_error, js_actor) = if has_scripts {
         let mut actor = JsRealmActor::new(document_epoch);
         let turn_state = TurnState {
@@ -167,53 +164,34 @@ pub(super) fn build_document_state(
     } else {
         (JsRunOutcome::default(), None, None)
     };
+    let script_us = if has_scripts {
+        elapsed_us(script_start)
+    } else {
+        0
+    };
     if let Some((x, y)) = outcome.scroll_to {
         viewport.scroll_x = x.max(0.0);
         viewport.scroll_y = y.max(0.0);
     }
     let styles = compute_styles(&dom);
+    let layout_start = std::time::Instant::now();
     let layout = compute_layout(&dom, &styles, viewport);
+    let layout_us = elapsed_us(layout_start);
     BuiltDocumentState {
         dom,
         viewport,
         styles,
         layout,
         last_script_error,
+        console_logs: outcome.console_logs,
+        layout_us,
+        script_us,
         pending_fetches: outcome.pending_fetches,
         js_actor,
     }
 }
 
-pub(super) fn record_ime_sequence(frame: &mut FrameState, text: &str) {
-    frame.ime_cancelled = false;
-    let steps = [
-        ("compositionstart", ""),
-        ("beforeinput", text),
-        ("compositionupdate", text),
-        ("input", text),
-        ("compositionend", text),
-    ];
-    for (event_type, data) in steps {
-        frame.ime_seq = frame.ime_seq.saturating_add(1);
-        frame.ime_events.push(ImeTraceEvent {
-            event_type: event_type.to_owned(),
-            data: data.to_owned(),
-            seq: frame.ime_seq,
-        });
-    }
-}
-
-pub(super) fn record_ime_cancel(frame: &mut FrameState) {
-    frame.ime_cancelled = true;
-    for event_type in ["compositionstart", "compositionend"] {
-        frame.ime_seq = frame.ime_seq.saturating_add(1);
-        frame.ime_events.push(ImeTraceEvent {
-            event_type: event_type.to_owned(),
-            data: String::new(),
-            seq: frame.ime_seq,
-        });
-    }
-}
+pub(super) use super::ime::{record_ime_cancel, record_ime_sequence};
 
 pub(super) fn discover_subresource_hints(dom: &SlabDom) -> Vec<WireSubresourceHint> {
     let mut hints: Vec<WireSubresourceHint> = Vec::new();
@@ -773,7 +751,22 @@ pub(super) fn dispatch_dom_event_to_frame(
     }
 }
 
+fn elapsed_us(start: std::time::Instant) -> u32 {
+    u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX)
+}
+
+const MAX_CONSOLE_LOGS: usize = 256;
+
 fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOutcome) {
+    if !outcome.console_logs.is_empty() {
+        frame
+            .console_logs
+            .extend(outcome.console_logs.iter().cloned());
+        if frame.console_logs.len() > MAX_CONSOLE_LOGS {
+            let excess = frame.console_logs.len() - MAX_CONSOLE_LOGS;
+            frame.console_logs.drain(..excess);
+        }
+    }
     if let Some((x, y)) = outcome.scroll_to {
         frame.viewport.scroll_x = x.max(0.0);
         frame.viewport.scroll_y = y.max(0.0);

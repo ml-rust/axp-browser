@@ -535,6 +535,14 @@ impl EngineAdapter for MultiProcessEngine {
         renderer.send_input(route.child_frame_id, event).await
     }
 
+    async fn query_devtools(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_proto::DevToolsSnapshot, HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        renderer.query_devtools(route.child_frame_id).await
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         let (targets, idle_renderers) = {
             let mut state = self.state.lock().await;

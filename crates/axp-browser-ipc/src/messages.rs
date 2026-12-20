@@ -272,6 +272,11 @@ pub enum HostToRenderer {
         /// Maximum capture height in pixels.
         max_height: u32,
     },
+    /// Query live DevTools telemetry snapshot for a frame as JSON.
+    QueryDevTools {
+        /// Target frame identifier.
+        frame_id: u64,
+    },
     /// Close a tab and release its renderer state.
     Close {
         /// Host-assigned tab identifier.
@@ -531,6 +536,13 @@ pub enum RendererToHost {
         rgba: Vec<u8>,
         /// Layout-resolved sensitive pixel regions requiring redaction for agents.
         sensitive_rects: Vec<WireRect>,
+    },
+    /// Result of `QueryDevTools` serialized as JSON.
+    DevToolsSnapshot {
+        /// Frame identifier queried.
+        frame_id: u64,
+        /// Serialized `DevToolsSnapshot` JSON payload.
+        json: String,
     },
     /// Acknowledgement of `Close`.
     Closed {

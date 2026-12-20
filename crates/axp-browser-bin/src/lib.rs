@@ -6,6 +6,8 @@ mod bench_core;
 mod cli;
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "desktop")]
+mod desktop_transport;
 mod ext_cli;
 mod extract;
 mod media_cli;
@@ -22,6 +24,8 @@ pub use bench_core::{BenchFixture, BenchSummary, parse_fixture, run_bench_core};
 pub use cli::{Cli, Command, ExtractFormat, run, run_from};
 #[cfg(feature = "desktop")]
 pub use desktop::run_desktop;
+#[cfg(feature = "desktop")]
+pub use desktop_transport::{DesktopLaunchEndpoints, DesktopTransportConfig};
 pub use ext_cli::{ExtAction, ExtArgs, run_ext};
 pub use extract::{extract_async, format_observation, run_extract};
 pub use media_cli::{

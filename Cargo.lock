@@ -279,6 +279,7 @@ name = "axp-browser-engine-core"
 version = "0.1.0"
 dependencies = [
  "axp-browser-ipc",
+ "axp-browser-proto",
  "boa_engine",
  "boa_gc",
  "cssparser",

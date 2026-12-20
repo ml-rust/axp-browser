@@ -313,6 +313,15 @@ impl EngineAdapter for SupervisedRenderer {
         self.record_if_transport_error(call_gen, result).await
     }
 
+    async fn query_devtools(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_proto::DevToolsSnapshot, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter.query_devtools(frame_id).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         let (call_gen, adapter) = self.current_adapter().await?;
         let result = adapter.close(tab_id).await;

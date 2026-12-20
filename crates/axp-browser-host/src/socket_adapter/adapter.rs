@@ -711,6 +711,13 @@ impl EngineAdapter for SocketPairAdapter {
         self.send_input_rpc(frame_id, event).await
     }
 
+    async fn query_devtools(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_proto::DevToolsSnapshot, HostError> {
+        self.query_devtools_rpc(frame_id).await
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         let reply = match self.call(HostToRenderer::Close { tab_id }).await {
             Ok(reply) => reply,

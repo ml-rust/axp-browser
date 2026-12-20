@@ -5,6 +5,8 @@ use axp_browser_ipc::{HostToRenderer, IpcError, RendererToHost, WireSubresourceH
 use crate::adapter::{ActRequest, EngineAdapter, NavigatedState};
 use crate::error::HostError;
 
+pub(super) const MAX_DEVTOOLS_JSON_BYTES: usize = 200 * 1024;
+
 pub(crate) struct NavigatedReply {
     pub(crate) state: NavigatedState,
     pub(crate) subresources: Vec<WireSubresourceHint>,
@@ -129,6 +131,23 @@ async fn dispatch_wait_settled<A: EngineAdapter>(
         })
 }
 
+async fn dispatch_query_devtools<A: EngineAdapter>(
+    adapter: &A,
+    frame_id: u64,
+) -> Result<RendererToHost, HostError> {
+    adapter.query_devtools(frame_id).await.and_then(|snap| {
+        let json = serde_json::to_string(&snap)
+            .map_err(|err| HostError::Protocol(format!("encode devtools snapshot: {err}")))?;
+        if json.len() > MAX_DEVTOOLS_JSON_BYTES {
+            return Err(HostError::Protocol(format!(
+                "devtools snapshot exceeds {MAX_DEVTOOLS_JSON_BYTES} bytes: {}",
+                json.len()
+            )));
+        }
+        Ok(RendererToHost::DevToolsSnapshot { frame_id, json })
+    })
+}
+
 pub(crate) async fn dispatch_command<A: EngineAdapter>(
     adapter: &A,
     command: HostToRenderer,
@@ -219,6 +238,9 @@ pub(crate) async fn dispatch_command<A: EngineAdapter>(
                 rgba: frame.rgba,
                 sensitive_rects: frame.sensitive_rects,
             }),
+        HostToRenderer::QueryDevTools { frame_id } => {
+            dispatch_query_devtools(adapter, frame_id).await
+        }
         HostToRenderer::Close { tab_id } => adapter
             .close(tab_id)
             .await

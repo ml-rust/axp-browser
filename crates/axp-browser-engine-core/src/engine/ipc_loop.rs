@@ -140,6 +140,7 @@ impl CoreRenderer {
                 max_width,
                 max_height,
             } => self.capture(frame_id, max_width, max_height),
+            HostToRenderer::QueryDevTools { frame_id } => self.query_devtools_json(frame_id),
             HostToRenderer::Close { tab_id } => {
                 self.frames.retain(|_, frame| frame.tab_id != tab_id);
                 self.subresources.clear();

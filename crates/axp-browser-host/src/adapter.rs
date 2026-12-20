@@ -8,6 +8,7 @@ use axp_browser_ipc::{
     NO_PARENT_SLOT, WireActionOp, WireInputEvent, WireNodeEntry, WireNodeRef, WireObservation,
     WireProjectionPatch, WireRect,
 };
+use axp_browser_proto::DevToolsSnapshot;
 
 use crate::error::HostError;
 
@@ -208,6 +209,12 @@ pub trait EngineAdapter: Send + Sync {
         max_width: u32,
         max_height: u32,
     ) -> impl Future<Output = Result<CaptureResult, HostError>> + Send;
+
+    /// Query live DevTools telemetry snapshot for `frame_id`.
+    fn query_devtools(
+        &self,
+        frame_id: u64,
+    ) -> impl Future<Output = Result<DevToolsSnapshot, HostError>> + Send;
 
     /// Close `tab_id` and drop its associated frames.
     fn close(&self, tab_id: u64) -> impl Future<Output = Result<(), HostError>> + Send;
@@ -581,6 +588,20 @@ impl EngineAdapter for InProcessTestAdapter {
             height,
             rgba,
             sensitive_rects: Vec::new(),
+        })
+    }
+
+    async fn query_devtools(&self, frame_id: u64) -> Result<DevToolsSnapshot, HostError> {
+        let mut state = self.lock_state()?;
+        Self::take_injected_error(&mut state)?;
+        let frame = state
+            .frames
+            .get(&frame_id)
+            .ok_or(HostError::UnknownFrame(frame_id))?;
+        Ok(DevToolsSnapshot {
+            url: frame.url.clone(),
+            title: frame.url.clone(),
+            ..DevToolsSnapshot::default()
         })
     }
 

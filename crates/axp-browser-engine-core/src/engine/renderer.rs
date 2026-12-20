@@ -299,6 +299,11 @@ impl CoreRenderer {
             focused_slot: None,
             pointer_down_slot: None,
             last_script_error: built.last_script_error,
+            console_logs: built.console_logs,
+            layout_us: built.layout_us,
+            paint_us: 0,
+            script_us: built.script_us,
+            last_frame_bytes: 0,
             pending_fetch_urls,
             module_sources: HashMap::new(),
             initial_html,
@@ -397,6 +402,11 @@ impl CoreRenderer {
         frame.focused_slot = None;
         frame.pointer_down_slot = None;
         frame.last_script_error = built.last_script_error;
+        frame.console_logs = built.console_logs;
+        frame.layout_us = built.layout_us;
+        frame.paint_us = 0;
+        frame.script_us = built.script_us;
+        frame.last_frame_bytes = 0;
         frame.pending_fetch_urls = pending_fetch_urls;
         frame.module_sources.clear();
         frame.initial_html = initial_html;

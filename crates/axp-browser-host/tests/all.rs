@@ -1753,6 +1753,13 @@ impl EngineAdapter for SlowAdapter {
         Err(HostError::FaultInjected("unused".to_owned()))
     }
 
+    async fn query_devtools(
+        &self,
+        _frame_id: u64,
+    ) -> Result<axp_browser_proto::DevToolsSnapshot, HostError> {
+        Ok(axp_browser_proto::DevToolsSnapshot::default())
+    }
+
     async fn close(&self, _tab_id: u64) -> Result<(), HostError> {
         Ok(())
     }
@@ -2818,6 +2825,13 @@ impl EngineAdapter for CountingAdapter {
         event: axp_browser_ipc::WireInputEvent,
     ) -> Result<axp_browser_host::InputResult, HostError> {
         self.inner.send_input(frame_id, event).await
+    }
+
+    async fn query_devtools(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_proto::DevToolsSnapshot, HostError> {
+        self.inner.query_devtools(frame_id).await
     }
 
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
@@ -4081,6 +4095,13 @@ impl EngineAdapter for TakeoverTestAdapter {
         self.inner.send_input(frame_id, event).await
     }
 
+    async fn query_devtools(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_proto::DevToolsSnapshot, HostError> {
+        self.inner.query_devtools(frame_id).await
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         self.inner.close(tab_id).await
     }
@@ -5202,6 +5223,12 @@ impl EngineAdapter for EchoInputAdapter {
             mutation_seq: 42,
             cursor: 9,
         })
+    }
+    async fn query_devtools(
+        &self,
+        _frame_id: u64,
+    ) -> Result<axp_browser_proto::DevToolsSnapshot, HostError> {
+        Ok(axp_browser_proto::DevToolsSnapshot::default())
     }
     async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
         self.inner.push_control_generation(control_generation).await

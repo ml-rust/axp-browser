@@ -1,9 +1,10 @@
 //! Interactive user input RPC helpers for `SocketPairAdapter`.
 
 use axp_browser_ipc::{HostToRenderer, RendererToHost, WireInputEvent};
+use axp_browser_proto::DevToolsSnapshot;
 
 use super::adapter::SocketPairAdapter;
-use super::wire_codec::unexpected_or_error;
+use super::wire_codec::{MAX_DEVTOOLS_JSON_BYTES, unexpected_or_error};
 use crate::adapter::InputResult;
 use crate::error::HostError;
 
@@ -24,6 +25,28 @@ impl SocketPairAdapter {
                 cursor: outcome.cursor,
             }),
             other => Err(unexpected_or_error(other, "InputOutcome")),
+        }
+    }
+
+    pub(super) async fn query_devtools_rpc(
+        &self,
+        frame_id: u64,
+    ) -> Result<DevToolsSnapshot, HostError> {
+        match self
+            .call(HostToRenderer::QueryDevTools { frame_id })
+            .await?
+        {
+            RendererToHost::DevToolsSnapshot { json, .. } => {
+                if json.len() > MAX_DEVTOOLS_JSON_BYTES {
+                    return Err(HostError::Protocol(format!(
+                        "devtools snapshot exceeds {MAX_DEVTOOLS_JSON_BYTES} bytes: {}",
+                        json.len()
+                    )));
+                }
+                serde_json::from_str(&json)
+                    .map_err(|err| HostError::Protocol(format!("invalid devtools snapshot: {err}")))
+            }
+            other => Err(unexpected_or_error(other, "DevToolsSnapshot")),
         }
     }
 }

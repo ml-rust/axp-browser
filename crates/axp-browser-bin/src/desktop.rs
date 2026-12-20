@@ -1,45 +1,30 @@
 //! Live desktop shell launcher pairing an optional host sideband with `axp-browser-shell`.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
+use axp_browser_engine_core::CoreRenderer;
+use axp_browser_host::{ControlArbiter, EngineAdapter, SocketPairAdapter};
+use axp_browser_ipc::{FramedTransport, WireInputEvent};
+use axp_browser_present::{
+    DamageRect, SidebandFrameMeta, ViewerInputEvent, validate_canvas_budget,
+};
+use axp_browser_proto::{
+    ControlPrivilege, DevToolsPerfMetrics, DevToolsSnapshot, ShellControlCommand,
+};
 use axp_browser_shell::{ShellLaunchConfig, run_desktop_shell};
 
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::DirBuilderExt as _;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
-use std::thread::JoinHandle;
-#[cfg(target_os = "linux")]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-#[cfg(target_os = "linux")]
-use axp_browser_engine_core::CoreRenderer;
-#[cfg(target_os = "linux")]
-use axp_browser_host::{
-    ControlArbiter, EngineAdapter, ShellControlServer, SocketPairAdapter, mint_surface_token,
-};
-#[cfg(target_os = "linux")]
-use axp_browser_ipc::{FramedTransport, WireInputEvent};
-#[cfg(target_os = "linux")]
-use axp_browser_present::{
-    DamageRect, SidebandFrameMeta, SidebandServer, ViewerInputEvent, bind_validated_listener,
-    validate_canvas_budget,
-};
-#[cfg(target_os = "linux")]
-use axp_browser_proto::{
-    ControlPrivilege, DevToolsPerfMetrics, DevToolsSnapshot, ShellControlAuth, ShellControlCommand,
+use crate::desktop_transport::{
+    BoundControlServer, BoundSidebandListener, DesktopLaunchEndpoints, DesktopSidebandSession,
+    DesktopTransportConfig, bind_desktop_endpoints,
 };
 
-#[cfg(target_os = "linux")]
 const DESKTOP_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
-#[cfg(target_os = "linux")]
 const DESKTOP_TAB_ID: u64 = 1;
-#[cfg(target_os = "linux")]
 const HOST_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Run the `axp-browser desktop` command.
@@ -50,15 +35,20 @@ pub fn run_desktop(
     height: u32,
     allow_loopback: bool,
 ) -> ExitCode {
-    #[cfg(target_os = "linux")]
-    if let Some(target_url) = url.clone() {
-        return run_desktop_with_sideband(profile, target_url, width, height, allow_loopback);
+    if let Some(target_url) = url {
+        return run_desktop_with_transport(
+            profile,
+            target_url,
+            width,
+            height,
+            allow_loopback,
+            DesktopTransportConfig::platform_default(),
+        );
     }
 
-    let _ = allow_loopback;
     let config = ShellLaunchConfig {
         profile,
-        initial_url: url,
+        initial_url: None,
         width,
         height,
         sideband_socket: None,
@@ -77,86 +67,39 @@ pub fn run_desktop(
     }
 }
 
-#[cfg(target_os = "linux")]
 struct HostSessionGuard {
-    dir: PathBuf,
+    dir: Option<PathBuf>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for HostSessionGuard {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
-#[cfg(target_os = "linux")]
-struct SidebandCredentials {
-    dir: PathBuf,
-    socket_path: PathBuf,
-    control_socket_path: PathBuf,
-    surface_token: String,
-    control_token: String,
-}
-
-#[cfg(target_os = "linux")]
-fn prepare_sideband_credentials() -> Result<SidebandCredentials, String> {
-    let (dir, socket_path, control_socket_path) = create_private_sideband_dir()?;
-    let surface_token = match mint_surface_token() {
-        Ok(tok) => tok,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("failed to mint surface token: {err}"));
-        }
-    };
-    let control_token = match mint_surface_token() {
-        Ok(tok) => tok,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("failed to mint control token: {err}"));
-        }
-    };
-    Ok(SidebandCredentials {
-        dir,
-        socket_path,
-        control_socket_path,
-        surface_token,
-        control_token,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn run_desktop_with_sideband(
+fn run_desktop_with_transport(
     profile: String,
     target_url: String,
     width: u32,
     height: u32,
     allow_loopback: bool,
+    transport: DesktopTransportConfig,
 ) -> ExitCode {
     if let Err(err) = validate_canvas_budget(width, height) {
         eprintln!("axp-browser desktop: {err}");
         return ExitCode::from(2);
     }
 
-    let creds = match prepare_sideband_credentials() {
-        Ok(creds) => creds,
-        Err(err) => {
-            eprintln!("axp-browser desktop: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let shutdown = Arc::new(AtomicBool::new(false));
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    let host_socket = creds.socket_path.clone();
-    let host_control_socket = creds.control_socket_path.clone();
-    let host_token = creds.surface_token.clone();
-    let host_control_token = creds.control_token.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<DesktopLaunchEndpoints, String>>();
     let host_url = target_url.clone();
     let host_shutdown = Arc::clone(&shutdown);
 
@@ -164,10 +107,7 @@ fn run_desktop_with_sideband(
         .name("axp-desktop-host".to_owned())
         .spawn(move || {
             run_host_thread(
-                host_socket,
-                host_control_socket,
-                host_token,
-                host_control_token,
+                transport,
                 host_url,
                 width,
                 height,
@@ -178,41 +118,42 @@ fn run_desktop_with_sideband(
         }) {
         Ok(handle) => handle,
         Err(err) => {
-            let _ = std::fs::remove_dir_all(&creds.dir);
             eprintln!("axp-browser desktop: failed to spawn host thread: {err}");
             return ExitCode::FAILURE;
         }
     };
 
-    let _guard = HostSessionGuard {
-        dir: creds.dir,
-        shutdown,
-        thread: Some(thread),
-    };
-
-    match ready_rx.recv() {
-        Ok(Ok(())) => {}
+    let endpoints = match ready_rx.recv() {
+        Ok(Ok(ep)) => ep,
         Ok(Err(err)) => {
+            let _ = thread.join();
             eprintln!("axp-browser desktop: host startup failed: {err}");
             return ExitCode::FAILURE;
         }
         Err(_) => {
+            let _ = thread.join();
             eprintln!("axp-browser desktop: host thread exited before ready");
             return ExitCode::FAILURE;
         }
-    }
+    };
+
+    let _guard = HostSessionGuard {
+        dir: endpoints.temp_dir.clone(),
+        shutdown,
+        thread: Some(thread),
+    };
 
     let config = ShellLaunchConfig {
         profile,
         initial_url: Some(target_url),
         width,
         height,
-        sideband_socket: Some(creds.socket_path),
-        sideband_endpoint: None,
-        surface_token: Some(creds.surface_token),
-        control_socket: Some(creds.control_socket_path),
-        control_endpoint: None,
-        control_token: Some(creds.control_token),
+        sideband_socket: endpoints.sideband_socket,
+        sideband_endpoint: endpoints.sideband_endpoint,
+        surface_token: Some(endpoints.surface_token),
+        control_socket: endpoints.control_socket,
+        control_endpoint: endpoints.control_endpoint,
+        control_token: Some(endpoints.control_token),
     };
     match run_desktop_shell(config) {
         Ok(()) => ExitCode::SUCCESS,
@@ -223,49 +164,14 @@ fn run_desktop_with_sideband(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn create_private_sideband_dir() -> Result<(PathBuf, PathBuf, PathBuf), String> {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|err| format!("system clock error: {err}"))?
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("axp-desktop-{}-{nonce}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|err| format!("failed to create sideband dir {}: {err}", dir.display()))?;
-    let socket_path = dir.join("sideband.sock");
-    let control_socket_path = dir.join("control.sock");
-    Ok((dir, socket_path, control_socket_path))
-}
-
-#[cfg(target_os = "linux")]
-fn current_effective_uid() -> Result<u32, String> {
-    let status = std::fs::read_to_string("/proc/self/status")
-        .map_err(|err| format!("read /proc/self/status failed: {err}"))?;
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("Uid:"))
-        .and_then(|rest| rest.split_whitespace().nth(1))
-        .ok_or_else(|| "missing effective uid in /proc/self/status".to_owned())?
-        .parse::<u32>()
-        .map_err(|err| format!("invalid effective uid: {err}"))
-}
-
-#[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
 fn run_host_thread(
-    socket_path: PathBuf,
-    control_socket_path: PathBuf,
-    surface_token: String,
-    control_token: String,
+    transport: DesktopTransportConfig,
     target_url: String,
     width: u32,
     height: u32,
     allow_loopback: bool,
     shutdown: Arc<AtomicBool>,
-    ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
+    ready_tx: std::sync::mpsc::Sender<Result<DesktopLaunchEndpoints, String>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -280,10 +186,7 @@ fn run_host_thread(
     };
 
     if let Err(err) = runtime.block_on(host_session_loop(
-        socket_path,
-        control_socket_path,
-        surface_token,
-        control_token,
+        transport,
         target_url,
         width,
         height,
@@ -295,24 +198,8 @@ fn run_host_thread(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn bind_host_endpoints(
-    socket_path: &std::path::Path,
-    control_socket_path: &std::path::Path,
-    control_token: String,
-) -> Result<(u32, tokio::net::UnixListener, ShellControlServer), String> {
-    let expected_uid = current_effective_uid()?;
-    let listener = bind_validated_listener(socket_path).map_err(|err| err.to_string())?;
-    let control_auth =
-        ShellControlAuth::new(control_token.into_bytes()).map_err(|err| err.to_string())?;
-    let control_server = ShellControlServer::bind(control_socket_path, control_auth, expected_uid)
-        .map_err(|err| err.to_string())?;
-    Ok((expected_uid, listener, control_server))
-}
-
-#[cfg(target_os = "linux")]
 fn spawn_control_accept_task(
-    control_server: ShellControlServer,
+    control_server: BoundControlServer,
     ctrl_tx: tokio::sync::mpsc::Sender<ShellControlCommand>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -348,14 +235,12 @@ fn spawn_control_accept_task(
     })
 }
 
-#[cfg(target_os = "linux")]
 struct DesktopNavState {
     active_frame_id: u64,
     history: Vec<String>,
     history_index: usize,
 }
 
-#[cfg(target_os = "linux")]
 impl DesktopNavState {
     fn new(frame_id: u64, initial_url: String) -> Self {
         Self {
@@ -387,7 +272,6 @@ impl DesktopNavState {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn viewer_to_wire_input(event: ViewerInputEvent) -> Option<WireInputEvent> {
     match event {
         ViewerInputEvent::AckFrame { .. } => None,
@@ -404,9 +288,8 @@ fn viewer_to_wire_input(event: ViewerInputEvent) -> Option<WireInputEvent> {
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn navigate_and_push_frame(
-    server: &SidebandServer,
+    server: &mut DesktopSidebandSession,
     adapter: &SocketPairAdapter,
     nav_state: &mut DesktopNavState,
     url: &str,
@@ -436,9 +319,8 @@ async fn navigate_and_push_frame(
     Ok(true)
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_viewer_input(
-    server: &SidebandServer,
+    server: &mut DesktopSidebandSession,
     adapter: &SocketPairAdapter,
     nav_state: &mut DesktopNavState,
     event: ViewerInputEvent,
@@ -486,11 +368,10 @@ async fn handle_viewer_input(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_desktop_control(
     command: ShellControlCommand,
     arbiter: &mut ControlArbiter,
-    server: &SidebandServer,
+    server: &mut DesktopSidebandSession,
     adapter: &SocketPairAdapter,
     nav_state: &mut DesktopNavState,
     size: (u32, u32),
@@ -522,7 +403,6 @@ async fn handle_desktop_control(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn apply_control_command(
     arbiter: &mut ControlArbiter,
     command: ShellControlCommand,
@@ -538,28 +418,23 @@ fn apply_control_command(
     }
 }
 
-#[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
 async fn host_session_loop(
-    socket_path: PathBuf,
-    control_socket_path: PathBuf,
-    surface_token: String,
-    control_token: String,
+    transport: DesktopTransportConfig,
     target_url: String,
     width: u32,
     height: u32,
     allow_loopback: bool,
     shutdown: Arc<AtomicBool>,
-    ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
+    ready_tx: std::sync::mpsc::Sender<Result<DesktopLaunchEndpoints, String>>,
 ) -> Result<(), String> {
-    let (expected_uid, listener, control_server) =
-        match bind_host_endpoints(&socket_path, &control_socket_path, control_token) {
-            Ok(endpoints) => endpoints,
-            Err(err) => {
-                let _ = ready_tx.send(Err(err.clone()));
-                return Err(err);
-            }
-        };
+    let (listener, control_server, endpoints) = match bind_desktop_endpoints(transport).await {
+        Ok(bound) => bound,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+    };
+    let surface_token = endpoints.surface_token.clone();
 
     let (host_tx, renderer_tx) = match FramedTransport::pair() {
         Ok(pair) => pair,
@@ -602,13 +477,12 @@ async fn host_session_loop(
     let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(32);
     let ctrl_task = spawn_control_accept_task(control_server, ctrl_tx);
 
-    let _ = ready_tx.send(Ok(()));
+    let _ = ready_tx.send(Ok(endpoints));
 
     let res = stream_frames_to_viewer(
         listener,
         ctrl_rx,
         &surface_token,
-        expected_uid,
         &adapter,
         nav.frame_id,
         nav.url,
@@ -626,13 +500,62 @@ async fn host_session_loop(
     res
 }
 
-#[cfg(target_os = "linux")]
+async fn accept_viewer(
+    listener: BoundSidebandListener,
+    surface_token: &str,
+    shutdown: &AtomicBool,
+) -> Result<Option<DesktopSidebandSession>, String> {
+    match listener {
+        #[cfg(target_os = "linux")]
+        BoundSidebandListener::Unix {
+            listener,
+            expected_uid,
+        } => {
+            let stream = loop {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                match tokio::time::timeout(HOST_POLL_TIMEOUT, listener.accept()).await {
+                    Ok(Ok((s, _))) => break s,
+                    Ok(Err(err)) => return Err(format!("sideband accept failed: {err}")),
+                    Err(_) => continue,
+                }
+            };
+            let server = axp_browser_present::SidebandServer::authenticate_viewer(
+                stream,
+                surface_token,
+                expected_uid,
+            )
+            .await
+            .map_err(|err| format!("sideband viewer auth failed: {err}"))?;
+            Ok(Some(DesktopSidebandSession::Unix(server)))
+        }
+        BoundSidebandListener::Tcp(server) => {
+            let session = loop {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                match tokio::time::timeout(
+                    HOST_POLL_TIMEOUT,
+                    server.accept_authenticated(surface_token),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => break s,
+                    Ok(Err(err)) => return Err(format!("tcp sideband auth failed: {err}")),
+                    Err(_) => continue,
+                }
+            };
+            Ok(Some(DesktopSidebandSession::Tcp(session)))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_frames_to_viewer(
-    listener: tokio::net::UnixListener,
+    listener: BoundSidebandListener,
     mut ctrl_rx: tokio::sync::mpsc::Receiver<ShellControlCommand>,
     surface_token: &str,
-    expected_uid: u32,
     adapter: &SocketPairAdapter,
     frame_id: u64,
     initial_url: String,
@@ -640,27 +563,16 @@ async fn stream_frames_to_viewer(
     height: u32,
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
-    let stream = loop {
-        if shutdown.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        match tokio::time::timeout(HOST_POLL_TIMEOUT, listener.accept()).await {
-            Ok(Ok((s, _))) => break s,
-            Ok(Err(err)) => return Err(format!("sideband accept failed: {err}")),
-            Err(_) => continue,
-        }
+    let Some(mut server) = accept_viewer(listener, surface_token, shutdown).await? else {
+        return Ok(());
     };
-
-    let mut server = SidebandServer::authenticate_viewer(stream, surface_token, expected_uid)
-        .await
-        .map_err(|err| format!("sideband viewer auth failed: {err}"))?;
 
     let mut arbiter = ControlArbiter::default();
     let mut nav_state = DesktopNavState::new(frame_id, initial_url);
     let mut frame_seq = 1u64;
     let url = nav_state.current_url().unwrap_or_default();
     send_captured_frame(
-        &server,
+        &mut server,
         adapter,
         nav_state.active_frame_id,
         &url,
@@ -675,7 +587,7 @@ async fn stream_frames_to_viewer(
             input_res = tokio::time::timeout(HOST_POLL_TIMEOUT, server.recv_input()) => {
                 match input_res {
                     Ok(Ok(event)) => {
-                        handle_viewer_input(&server, adapter, &mut nav_state, event, (width, height), &mut frame_seq).await?;
+                        handle_viewer_input(&mut server, adapter, &mut nav_state, event, (width, height), &mut frame_seq).await?;
                     }
                     Ok(Err(_)) => return Ok(()),
                     Err(_) => {}
@@ -685,16 +597,15 @@ async fn stream_frames_to_viewer(
                 let Some(command) = ctrl_cmd else {
                     return Ok(());
                 };
-                handle_desktop_control(command, &mut arbiter, &server, adapter, &mut nav_state, (width, height), &mut frame_seq).await?;
+                handle_desktop_control(command, &mut arbiter, &mut server, adapter, &mut nav_state, (width, height), &mut frame_seq).await?;
             }
         }
     }
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn send_captured_frame(
-    server: &SidebandServer,
+    server: &mut DesktopSidebandSession,
     adapter: &SocketPairAdapter,
     frame_id: u64,
     url: &str,
@@ -708,18 +619,26 @@ async fn send_captured_frame(
         .await
         .map_err(|err| format!("frame capture failed: {err}"))?;
     let paint_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
-    let mut devtools = DevToolsSnapshot {
-        url: url.to_owned(),
-        title: url.to_owned(),
-        perf: DevToolsPerfMetrics {
-            dom_nodes: 0,
-            layout_us: 0,
-            paint_us,
-            script_us: 0,
-            frame_bytes: capture.rgba.len() as u64,
-        },
-        ..DevToolsSnapshot::default()
+    let mut devtools = match adapter.query_devtools(frame_id).await {
+        Ok(snap) => snap,
+        Err(err) => {
+            eprintln!("axp-browser desktop: query_devtools({frame_id}) failed: {err}");
+            DevToolsSnapshot {
+                url: url.to_owned(),
+                title: url.to_owned(),
+                perf: DevToolsPerfMetrics::default(),
+                ..DevToolsSnapshot::default()
+            }
+        }
     };
+    if devtools.url.is_empty() {
+        devtools.url = url.to_owned();
+    }
+    if devtools.title.is_empty() {
+        devtools.title = url.to_owned();
+    }
+    devtools.perf.paint_us = paint_us;
+    devtools.perf.frame_bytes = capture.rgba.len() as u64;
     devtools.push_axp_summary(format!(
         "frame={frame_id} seq={frame_seq} {}x{}",
         capture.width, capture.height
@@ -738,13 +657,9 @@ async fn send_captured_frame(
         byte_len: capture.rgba.len() as u64,
         devtools: Some(devtools.capped()),
     };
-    server
-        .send_frame(&meta, &capture.rgba)
-        .await
-        .map_err(|err| format!("sideband send_frame failed: {err}"))
+    server.send_frame(&meta, &capture.rgba).await
 }
 
-#[cfg(target_os = "linux")]
 async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {
     if tokio::time::timeout(Duration::from_secs(2), &mut *task)
         .await
@@ -756,12 +671,11 @@ async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {
 }
 
 #[cfg(test)]
-#[cfg(target_os = "linux")]
 mod tests {
     use super::*;
-    use axp_browser_host::send_shell_control_request;
-    use axp_browser_present::SidebandClient;
+    use axp_browser_present::TcpSidebandClient;
     use axp_browser_proto::ShellControlRequest;
+    use axp_browser_shell::send_control_request_endpoint;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     async fn spawn_fixture_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
@@ -778,9 +692,9 @@ mod tests {
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let html = if req.contains("GET /next ") {
-                    "<!doctype html><html><body style='background:#00ff00'><input type='text' style='width:200px;height:40px'><div style='height:1200px'>next</div></body></html>"
+                    "<!doctype html><html><head><title>Next Page</title></head><body style='background:#00ff00'><input type='text' style='width:200px;height:40px'><div style='height:1200px'>next</div></body></html>"
                 } else {
-                    "<!doctype html><html><body style='background:#ff0000'><a href='/next' style='display:block;width:200px;height:60px'>go</a></body></html>"
+                    "<!doctype html><html><head><title>Start Page</title></head><body style='background:#ff0000'><a href='/next' style='display:block;width:200px;height:60px'>go</a></body></html>"
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
@@ -792,8 +706,66 @@ mod tests {
         (addr, task)
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_tcp_transport_streams_live_devtools_and_control() {
+        let (addr, http_task) = spawn_fixture_server().await;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let host_shutdown = Arc::clone(&shutdown);
+        let start_url = format!("http://{addr}/start");
+
+        let host_thread = std::thread::spawn(move || {
+            run_host_thread(
+                DesktopTransportConfig::loopback_tcp(),
+                start_url,
+                320,
+                200,
+                true,
+                host_shutdown,
+                ready_tx,
+            );
+        });
+        let endpoints = ready_rx.recv().expect("ready recv").expect("host ready");
+        let sideband_addr = match endpoints.sideband_endpoint.expect("tcp sideband endpoint") {
+            axp_browser_shell::SidebandEndpoint::Tcp(addr) => addr,
+            other => panic!("expected tcp sideband endpoint, got {other:?}"),
+        };
+        let control_endpoint = endpoints.control_endpoint.expect("tcp control endpoint");
+
+        let mut client =
+            TcpSidebandClient::connect_authenticated(sideband_addr, &endpoints.surface_token)
+                .await
+                .expect("connect tcp sideband");
+        let (meta1, _rgba1) = client.recv_frame().await.expect("initial frame");
+        assert_eq!(meta1.frame_id, 1);
+        let dt1 = meta1.devtools.expect("live devtools snapshot");
+        assert_eq!(dt1.title, "Start Page");
+        assert!(dt1.perf.dom_nodes > 0);
+        assert!(!dt1.dom.is_empty());
+
+        let req = ShellControlRequest {
+            token: Some(endpoints.control_token.clone()),
+            command: ShellControlCommand::Navigate {
+                tab_id: DESKTOP_TAB_ID,
+                url: format!("http://{addr}/next"),
+            },
+        };
+        send_control_request_endpoint(&control_endpoint, &req).expect("control ok");
+        let (meta2, _rgba2) = client.recv_frame().await.expect("frame after navigate");
+        assert!(meta2.frame_id > meta1.frame_id);
+        let dt2 = meta2.devtools.expect("live devtools after nav");
+        assert_eq!(dt2.title, "Next Page");
+        assert!(dt2.perf.dom_nodes > 0);
+
+        shutdown.store(true, Ordering::Release);
+        drop(client);
+        let _ = host_thread.join();
+        http_task.abort();
+    }
+
+    #[cfg(target_os = "linux")]
     async fn exercise_history_commands(
-        client: &mut SidebandClient,
+        client: &mut axp_browser_present::SidebandClient,
         ctrl_path: &std::path::Path,
         ctrl_token: &str,
         start_url: String,
@@ -818,7 +790,7 @@ mod tests {
                 token: Some(ctrl_token.to_owned()),
                 command: cmd,
             };
-            let resp = send_shell_control_request(ctrl_path, &req)
+            let resp = axp_browser_host::send_shell_control_request(ctrl_path, &req)
                 .await
                 .expect("control ok");
             assert!(resp.ok);
@@ -828,26 +800,18 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn desktop_sideband_and_control_forward_input_and_history() {
         let (addr, http_task) = spawn_fixture_server().await;
-
-        let creds = prepare_sideband_credentials().expect("creds");
         let shutdown = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let host_shutdown = Arc::clone(&shutdown);
-        let socket_path = creds.socket_path.clone();
-        let ctrl_path = creds.control_socket_path.clone();
-        let surf_tok = creds.surface_token.clone();
-        let ctrl_tok = creds.control_token.clone();
         let start_url = format!("http://{addr}/start");
 
         let host_thread = std::thread::spawn(move || {
             run_host_thread(
-                socket_path,
-                ctrl_path,
-                surf_tok,
-                ctrl_tok,
+                DesktopTransportConfig::platform_default(),
                 start_url,
                 320,
                 200,
@@ -856,16 +820,25 @@ mod tests {
                 ready_tx,
             );
         });
-        ready_rx.recv().expect("ready recv").expect("host ready");
+        let endpoints = ready_rx.recv().expect("ready recv").expect("host ready");
+        let sideband_path = endpoints.sideband_socket.expect("unix sideband socket");
+        let ctrl_path = endpoints.control_socket.expect("unix control socket");
 
-        let stream = tokio::net::UnixStream::connect(&creds.socket_path)
+        let stream = tokio::net::UnixStream::connect(&sideband_path)
             .await
             .expect("connect sideband socket");
-        let mut client = SidebandClient::connect_authenticated(stream, &creds.surface_token)
-            .await
-            .expect("connect sideband");
+        let mut client = axp_browser_present::SidebandClient::connect_authenticated(
+            stream,
+            &endpoints.surface_token,
+        )
+        .await
+        .expect("connect sideband");
         let (meta1, _rgba1) = client.recv_frame().await.expect("initial frame");
         assert_eq!(meta1.frame_id, 1);
+        let dt1 = meta1.devtools.expect("live devtools snapshot");
+        assert_eq!(dt1.title, "Start Page");
+        assert!(dt1.perf.dom_nodes > 0);
+        assert!(!dt1.dom.is_empty());
 
         client
             .send_input(&ViewerInputEvent::PointerDown {
@@ -898,8 +871,8 @@ mod tests {
 
         exercise_history_commands(
             &mut client,
-            &creds.control_socket_path,
-            &creds.control_token,
+            &ctrl_path,
+            &endpoints.control_token,
             format!("http://{addr}/start"),
             meta4.frame_id,
         )
@@ -909,6 +882,8 @@ mod tests {
         drop(client);
         let _ = host_thread.join();
         http_task.abort();
-        let _ = std::fs::remove_dir_all(&creds.dir);
+        if let Some(dir) = endpoints.temp_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
