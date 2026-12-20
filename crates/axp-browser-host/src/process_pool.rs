@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use axp_browser_proto::EngineBackendKind;
+
 use crate::error::HostError;
 use crate::frame_tree::FrameTree;
 use crate::oopif::OpenerRegistry;
@@ -58,7 +60,7 @@ impl CoopCoepGroup {
     }
 }
 
-/// Authoritative process-isolation key `(profile_id, site_origin, coop_coep)`.
+/// Authoritative process-isolation key `(profile_id, site_origin, coop_coep, backend)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SiteInstanceKey {
     /// Browser profile identifier isolating cookies, storage, and processes.
@@ -67,6 +69,8 @@ pub struct SiteInstanceKey {
     pub site_origin: String,
     /// `COOP`/`COEP` browsing-context isolation group.
     pub coop_coep: CoopCoepGroup,
+    /// Engine backend hosting this site instance (`Core` by default).
+    pub backend: EngineBackendKind,
 }
 
 /// Normalize a serialized site origin by trimming whitespace, ASCII-lowercasing,
@@ -116,7 +120,15 @@ impl SiteInstanceKey {
             profile_id,
             site_origin,
             coop_coep,
+            backend: EngineBackendKind::Core,
         })
+    }
+
+    /// Return a copy of this key bound to the specified [`EngineBackendKind`].
+    #[must_use]
+    pub const fn with_backend(mut self, backend: EngineBackendKind) -> Self {
+        self.backend = backend;
+        self
     }
 }
 
@@ -150,8 +162,8 @@ pub struct ProcessSwapOutcome {
     pub document_epoch: u64,
 }
 
-/// Process pool enforcing strict per-`(profile_id, site_origin, coop_coep)` isolation
-/// and `COOP`/`COEP` process-swap semantics.
+/// Process pool enforcing strict per-`(profile_id, site_origin, coop_coep, backend)`
+/// isolation and `COOP`/`COEP` process-swap semantics.
 #[derive(Debug)]
 pub struct SiteProcessPool {
     max_slots: usize,
@@ -271,7 +283,7 @@ impl SiteProcessPool {
     }
 
     /// Bind or navigate `tab_id` to `target_key`, enforcing process-swap semantics on any
-    /// `(profile_id, site_origin, coop_coep)` mismatch.
+    /// `(profile_id, site_origin, coop_coep, backend)` mismatch.
     ///
     /// When a swap occurs from an existing slot:
     /// - Allocates or reuses a strictly distinct [`ProcessSlotId`] for `target_key`.

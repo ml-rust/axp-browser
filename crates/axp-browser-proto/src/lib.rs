@@ -2,6 +2,7 @@
 //! and action receipt contracts bound to AXP `1.0`.
 
 mod ai;
+mod backend;
 mod capabilities;
 mod error;
 mod ext;
@@ -12,6 +13,7 @@ mod privacy;
 mod shell_control;
 
 pub use ai::{AiCapabilityKind, AiMode, AiProviderKind};
+pub use backend::{CompatSwitchFencingOutcome, EngineBackendKind, MissingCapabilityEvent};
 pub use capabilities::{
     ALL_BROWSER_CAPABILITIES, ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_BATCH,
     BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND, BROWSER_OBSERVE, BROWSER_OPEN,

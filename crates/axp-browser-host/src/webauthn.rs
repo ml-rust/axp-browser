@@ -222,6 +222,7 @@ mod tests {
                 profile_id: "default".to_owned(),
                 site_origin: origin.to_owned(),
                 coop_coep: CoopCoepGroup::Default,
+                backend: axp_browser_proto::EngineBackendKind::Core,
             },
         );
         policy.bind_frame(slot, 10).expect("bind frame");

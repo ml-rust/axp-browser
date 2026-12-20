@@ -4669,6 +4669,7 @@ fn unit7_vault_and_webauthn_validation() -> TestResult {
             profile_id: "work".to_owned(),
             site_origin: "https://app.example.com".to_owned(),
             coop_coep: CoopCoepGroup::Default,
+            backend: axp_browser_proto::EngineBackendKind::Core,
         },
     );
     policy.bind_frame(slot, 42)?;
@@ -4920,5 +4921,129 @@ async fn shell_control_server_enforces_two_tier_auth_and_link_routing() -> TestR
     assert_eq!(routed_profile.as_deref(), Some("work"));
     assert_eq!(taken_over_tab, Some(7));
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn unit14_engine_backend_router_guardrails() -> TestResult {
+    use std::path::PathBuf;
+
+    use axp_browser_host::{BackendUsageMetrics, EngineBackendRouter, MAX_CAPABILITY_LOG_ENTRIES};
+    use axp_browser_proto::EngineBackendKind;
+
+    // 1. Default without Compat binary always routes to Core and rejects opt-in.
+    let mut core_only = EngineBackendRouter::new(None);
+    assert!(!core_only.is_compat_installed());
+    assert_eq!(
+        core_only.route("default", "https://example.test"),
+        EngineBackendKind::Core
+    );
+    assert_eq!(
+        core_only
+            .opt_in_compat("default", "https://example.test", true, false)
+            .expect_err("uninstalled compat must fail"),
+        HostError::UnsupportedCapability {
+            origin: "https://example.test".to_owned(),
+            capability: "compat_backend".to_owned(),
+        }
+    );
+
+    // 2. Installed Compat binary still requires explicit confirmation and flags fresh session.
+    let mut router = EngineBackendRouter::new(Some(PathBuf::from("/opt/axp/compat-sidecar")));
+    assert!(matches!(
+        router.opt_in_compat("work", "https://app.test", false, true),
+        Err(HostError::Unauthorized(_))
+    ));
+    let opt_in = router.opt_in_compat("work", "https://app.test", true, true)?;
+    assert_eq!(opt_in.backend, EngineBackendKind::Compat);
+    assert!(opt_in.requires_fresh_session);
+    assert_eq!(
+        router.route("work", "https://app.test"),
+        EngineBackendKind::Compat
+    );
+    assert_eq!(
+        router.route("work", "https://other.test"),
+        EngineBackendKind::Core
+    );
+    assert_eq!(
+        router.route("personal", "https://app.test"),
+        EngineBackendKind::Core
+    );
+
+    // 3. Separate navigation metrics and bounded local-only missing-capability log.
+    router.record_navigation(EngineBackendKind::Core);
+    router.record_navigation(EngineBackendKind::Compat);
+    router.record_navigation(EngineBackendKind::Core);
+    assert_eq!(
+        router.metrics(),
+        BackendUsageMetrics {
+            core_navigations: 2,
+            compat_navigations: 1,
+            compat_installed: true,
+        }
+    );
+    for idx in 0..=MAX_CAPABILITY_LOG_ENTRIES {
+        router.record_missing_capability("https://app.test", &format!("feature-{idx}"), idx as u64);
+    }
+    let caps = router.missing_capabilities();
+    assert_eq!(caps.len(), MAX_CAPABILITY_LOG_ENTRIES);
+    assert_eq!(caps[0].capability, "feature-1");
+    Ok(())
+}
+
+#[test]
+fn unit14_backend_switch_fencing_and_pool_isolation() -> TestResult {
+    use axp_browser_host::{
+        CoopCoepGroup, DispatchDecision, EngineBackendRouter, ReceiptLedger, SiteInstanceKey,
+        SiteProcessPool,
+    };
+    use axp_browser_proto::{ActionReceipt, ActionStatus, EngineBackendKind};
+
+    // 1. Core -> Compat switch fencing marks Dispatched receipts OutcomeUnknown and bumps epoch.
+    let ledger = ReceiptLedger::in_memory()?;
+    assert_eq!(
+        ledger.begin_dispatch("op-switch-1", 10)?,
+        DispatchDecision::Proceed
+    );
+    assert_eq!(
+        ledger.begin_dispatch("op-switch-2", 11)?,
+        DispatchDecision::Proceed
+    );
+    ledger.record_outcome(ActionReceipt {
+        op_id: "op-switch-2".to_owned(),
+        op_seq: 11,
+        status: ActionStatus::Verified,
+        reason: None,
+        document_epoch: 3,
+    })?;
+    let fenced = EngineBackendRouter::fence_backend_switch(
+        &ledger,
+        3,
+        &["op-switch-1".to_owned(), "op-switch-2".to_owned()],
+    )?;
+    assert_eq!(fenced.fenced_op_ids, vec!["op-switch-1".to_owned()]);
+    assert_eq!(fenced.new_document_epoch, 4);
+    assert!(fenced.reset_required);
+    assert_eq!(
+        ledger.get("op-switch-1")?.map(|r| r.status),
+        Some(ActionStatus::OutcomeUnknown)
+    );
+    assert_eq!(
+        ledger.get("op-switch-2")?.map(|r| r.status),
+        Some(ActionStatus::Verified)
+    );
+
+    // 2. SiteProcessPool isolates Core and Compat slots for identical (profile, origin, coop_coep).
+    let mut pool = SiteProcessPool::new();
+    let core_key = SiteInstanceKey::new("work", "https://app.test", CoopCoepGroup::Default)?;
+    assert_eq!(core_key.backend, EngineBackendKind::Core);
+    let compat_key = core_key.clone().with_backend(EngineBackendKind::Compat);
+    let core_slot = pool.allocate_or_reuse(core_key.clone())?;
+    let compat_slot = pool.allocate_or_reuse(compat_key.clone())?;
+    assert_ne!(core_slot, compat_slot);
+    assert_eq!(pool.slot_for_key(&core_key), Some(core_slot));
+    assert_eq!(pool.slot_for_key(&compat_key), Some(compat_slot));
+    assert_eq!(pool.slot_count(), 2);
+
     Ok(())
 }

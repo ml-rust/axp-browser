@@ -92,4 +92,13 @@ pub enum HostError {
     /// Caller failed authentication or peer credential checks.
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+
+    /// Requested capability or optional backend is unavailable for the target origin.
+    #[error("unsupported capability `{capability}` for origin `{origin}`")]
+    UnsupportedCapability {
+        /// Serialized origin for which the capability was requested.
+        origin: String,
+        /// Name of the missing or uninstalled capability.
+        capability: String,
+    },
 }

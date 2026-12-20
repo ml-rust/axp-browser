@@ -3,6 +3,7 @@
 
 mod activation;
 mod adapter;
+mod backend_router;
 mod batch;
 mod cache;
 mod control;
@@ -36,6 +37,9 @@ pub use activation::{TRANSIENT_ACTIVATION_WINDOW, UserActivationState};
 pub use adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, InProcessTestAdapter, NavigatedState,
     SettledState, WatermarkState,
+};
+pub use backend_router::{
+    BackendUsageMetrics, CompatOptInResult, EngineBackendRouter, MAX_CAPABILITY_LOG_ENTRIES,
 };
 pub use batch::{
     BatchResult, BatchStep, MAX_BATCH_STEPS, derive_step_op_id, execute_bounded_batch,
