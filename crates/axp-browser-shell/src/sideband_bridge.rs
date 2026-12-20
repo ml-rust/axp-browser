@@ -1,41 +1,43 @@
 //! Background Tokio bridge connecting the `winit` desktop shell to a host presentation sideband.
 
+use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
 use std::thread::JoinHandle;
-#[cfg(target_os = "linux")]
 use std::time::Duration;
 
-use axp_browser_present::{DamageRect, ViewerInputEvent};
+use axp_browser_present::{
+    DamageRect, TcpSidebandClient, TcpSidebandReader, TcpSidebandWriter, ViewerInputEvent,
+    validate_canvas_budget,
+};
 #[cfg(target_os = "linux")]
-use axp_browser_present::{SealedMemfdMap, SidebandClient, validate_canvas_budget};
+use axp_browser_present::{SealedMemfdMap, SidebandClient, SidebandReader, SidebandWriter};
+use axp_browser_proto::DevToolsSnapshot;
 #[cfg(target_os = "linux")]
 use tokio::net::UnixStream;
-#[cfg(target_os = "linux")]
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use winit::event_loop::EventLoopProxy;
 
 use crate::error::ShellError;
 
 /// Bounded capacity for outbound viewer input events queued for the sideband thread.
-#[cfg(target_os = "linux")]
 const INPUT_CHANNEL_CAPACITY: usize = 256;
 
-/// Poll timeout for waiting on the next incoming frame before draining outbound inputs.
-#[cfg(target_os = "linux")]
-const FRAME_POLL_TIMEOUT: Duration = Duration::from_millis(16);
-
 /// Timeout for initial sideband connect and authentication handshakes.
-#[cfg(target_os = "linux")]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout for sending outbound input events or frame acknowledgements.
-#[cfg(target_os = "linux")]
 const SEND_INPUT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Cross-OS endpoint describing how the shell connects to the host presentation sideband.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebandEndpoint {
+    /// Local Linux `AF_UNIX` + `memfd` presentation sideband socket path.
+    #[cfg(target_os = "linux")]
+    Unix(PathBuf),
+    /// Loopback TCP presentation sideband address usable on Linux, macOS, and Windows.
+    Tcp(SocketAddr),
+}
 
 /// Custom `winit` user event emitted by [`SidebandBridgeHandle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,8 @@ pub enum ShellUserEvent {
         damage: DamageRect,
         /// Copied RGBA8 pixel bytes.
         rgba: Vec<u8>,
+        /// Optional live DevTools snapshot associated with this frame.
+        devtools: Option<Box<DevToolsSnapshot>>,
     },
     /// The sideband connection closed or encountered an unrecoverable error.
     Disconnected(String),
@@ -57,51 +61,52 @@ pub enum ShellUserEvent {
 
 /// Handle to the background sideband client thread bridging frames and input events.
 pub struct SidebandBridgeHandle {
-    #[cfg(target_os = "linux")]
     input_tx: Option<mpsc::Sender<ViewerInputEvent>>,
-    #[cfg(target_os = "linux")]
-    shutdown: Arc<AtomicBool>,
-    #[cfg(target_os = "linux")]
+    shutdown_tx: watch::Sender<bool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl SidebandBridgeHandle {
-    /// Spawn a background single-threaded Tokio bridge connecting to `socket_path`
+    /// Spawn a background single-threaded Tokio bridge connecting to `endpoint`
     /// and forwarding decoded frames to `proxy`.
+    pub fn spawn_endpoint(
+        endpoint: SidebandEndpoint,
+        surface_token: String,
+        proxy: EventLoopProxy<ShellUserEvent>,
+    ) -> Result<Self, ShellError> {
+        let (input_tx, input_rx) = mpsc::channel(INPUT_CHANNEL_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutdown_tx_worker = shutdown_tx.clone();
+
+        let thread = std::thread::Builder::new()
+            .name("axp-sideband-bridge".to_owned())
+            .spawn(move || {
+                run_bridge_thread(
+                    endpoint,
+                    surface_token,
+                    input_rx,
+                    shutdown_tx_worker,
+                    shutdown_rx,
+                    proxy,
+                );
+            })
+            .map_err(|err| ShellError::Present(format!("spawn sideband bridge failed: {err}")))?;
+
+        Ok(Self {
+            input_tx: Some(input_tx),
+            shutdown_tx,
+            thread: Some(thread),
+        })
+    }
+
+    /// Spawn a Linux `AF_UNIX` sideband bridge for `socket_path`.
     #[cfg(target_os = "linux")]
     pub fn spawn(
         socket_path: PathBuf,
         surface_token: String,
         proxy: EventLoopProxy<ShellUserEvent>,
     ) -> Result<Self, ShellError> {
-        let (input_tx, input_rx) = mpsc::channel(INPUT_CHANNEL_CAPACITY);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_flag = Arc::clone(&shutdown);
-
-        let thread = std::thread::Builder::new()
-            .name("axp-sideband-bridge".to_owned())
-            .spawn(move || {
-                run_bridge_thread(socket_path, surface_token, input_rx, shutdown_flag, proxy);
-            })
-            .map_err(|err| ShellError::Present(format!("spawn sideband bridge failed: {err}")))?;
-
-        Ok(Self {
-            input_tx: Some(input_tx),
-            shutdown,
-            thread: Some(thread),
-        })
-    }
-
-    /// Stub returning an error on non-Linux targets where `memfd` sidebands are unavailable.
-    #[cfg(not(target_os = "linux"))]
-    pub fn spawn(
-        _socket_path: PathBuf,
-        _surface_token: String,
-        _proxy: EventLoopProxy<ShellUserEvent>,
-    ) -> Result<Self, ShellError> {
-        Err(ShellError::Present(
-            "sideband bridge requires Linux".to_owned(),
-        ))
+        Self::spawn_endpoint(SidebandEndpoint::Unix(socket_path), surface_token, proxy)
     }
 
     /// Queue a [`ViewerInputEvent`] without blocking the UI thread.
@@ -109,39 +114,115 @@ impl SidebandBridgeHandle {
     /// Returns `false` if the bounded channel is full or the bridge thread has stopped.
     #[must_use]
     pub fn send_input(&self, event: ViewerInputEvent) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            self.input_tx
-                .as_ref()
-                .is_some_and(|tx| tx.try_send(event).is_ok())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = event;
-            false
-        }
+        self.input_tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(event).is_ok())
     }
 }
 
 impl Drop for SidebandBridgeHandle {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            self.shutdown.store(true, Ordering::Release);
-            drop(self.input_tx.take());
-            if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
+        let _ = self.shutdown_tx.send(true);
+        drop(self.input_tx.take());
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+enum ConnectedClient {
+    #[cfg(target_os = "linux")]
+    Unix(SidebandClient),
+    Tcp(TcpSidebandClient),
+}
+
+enum ConnectedReader {
+    #[cfg(target_os = "linux")]
+    Unix(SidebandReader),
+    Tcp(TcpSidebandReader),
+}
+
+enum ConnectedWriter {
+    #[cfg(target_os = "linux")]
+    Unix(SidebandWriter),
+    Tcp(TcpSidebandWriter),
+}
+
+impl ConnectedClient {
+    fn into_split(self) -> (ConnectedReader, ConnectedWriter) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Unix(client) => {
+                let (reader, writer) = client.into_split();
+                (ConnectedReader::Unix(reader), ConnectedWriter::Unix(writer))
+            }
+            Self::Tcp(client) => {
+                let (reader, writer) = client.into_split();
+                (ConnectedReader::Tcp(reader), ConnectedWriter::Tcp(writer))
             }
         }
     }
 }
 
-#[cfg(target_os = "linux")]
+impl ConnectedWriter {
+    async fn send_input(&mut self, event: &ViewerInputEvent) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Unix(writer) => writer.send_input(event).await.map_err(|e| e.to_string()),
+            Self::Tcp(writer) => writer.send_input(event).await.map_err(|e| e.to_string()),
+        }
+    }
+}
+
+impl ConnectedReader {
+    async fn recv_frame(&mut self) -> Result<(u64, ShellUserEvent), String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Unix(reader) => {
+                let (meta, fd) = reader.recv_frame().await.map_err(|e| e.to_string())?;
+                let expected = validate_canvas_budget(meta.width, meta.height)
+                    .map_err(|err| format!("invalid frame dimensions: {err}"))?;
+                let expected_len = usize::try_from(expected)
+                    .map_err(|_| "frame byte length overflow".to_owned())?;
+                let mapped = SealedMemfdMap::from_fd(fd, expected_len)
+                    .map_err(|err| format!("memfd map failed: {err}"))?;
+                let rgba = mapped.as_slice().to_vec();
+                Ok((
+                    meta.frame_id,
+                    ShellUserEvent::Frame {
+                        width: meta.width,
+                        height: meta.height,
+                        damage: meta.damage,
+                        rgba,
+                        devtools: meta.devtools.map(Box::new),
+                    },
+                ))
+            }
+            Self::Tcp(reader) => {
+                let (meta, rgba) = reader.recv_frame().await.map_err(|e| e.to_string())?;
+                let _ = validate_canvas_budget(meta.width, meta.height)
+                    .map_err(|err| format!("invalid frame dimensions: {err}"))?;
+                Ok((
+                    meta.frame_id,
+                    ShellUserEvent::Frame {
+                        width: meta.width,
+                        height: meta.height,
+                        damage: meta.damage,
+                        rgba,
+                        devtools: meta.devtools.map(Box::new),
+                    },
+                ))
+            }
+        }
+    }
+}
+
 fn run_bridge_thread(
-    socket_path: PathBuf,
+    endpoint: SidebandEndpoint,
     surface_token: String,
     input_rx: mpsc::Receiver<ViewerInputEvent>,
-    shutdown: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     proxy: EventLoopProxy<ShellUserEvent>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -159,104 +240,147 @@ fn run_bridge_thread(
     };
 
     if let Err(reason) = runtime.block_on(bridge_loop(
-        socket_path,
+        endpoint,
         surface_token,
         input_rx,
-        shutdown,
+        shutdown_tx,
+        shutdown_rx,
         proxy.clone(),
     )) {
         let _ = proxy.send_event(ShellUserEvent::Disconnected(reason));
     }
 }
 
-#[cfg(target_os = "linux")]
+async fn connect_endpoint(
+    endpoint: SidebandEndpoint,
+    surface_token: &str,
+) -> Result<ConnectedClient, String> {
+    match endpoint {
+        #[cfg(target_os = "linux")]
+        SidebandEndpoint::Unix(socket_path) => {
+            let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&socket_path))
+                .await
+                .map_err(|_| "sideband connect timed out".to_owned())?
+                .map_err(|err| format!("sideband connect failed: {err}"))?;
+            let client = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                SidebandClient::connect_authenticated(stream, surface_token),
+            )
+            .await
+            .map_err(|_| "sideband auth timed out".to_owned())?
+            .map_err(|err| format!("sideband auth failed: {err}"))?;
+            Ok(ConnectedClient::Unix(client))
+        }
+        SidebandEndpoint::Tcp(addr) => {
+            let client = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                TcpSidebandClient::connect_authenticated(addr, surface_token),
+            )
+            .await
+            .map_err(|_| "tcp sideband connect timed out".to_owned())?
+            .map_err(|err| format!("tcp sideband connect failed: {err}"))?;
+            Ok(ConnectedClient::Tcp(client))
+        }
+    }
+}
+
 async fn bridge_loop(
-    socket_path: PathBuf,
+    endpoint: SidebandEndpoint,
     surface_token: String,
     mut input_rx: mpsc::Receiver<ViewerInputEvent>,
-    shutdown: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     proxy: EventLoopProxy<ShellUserEvent>,
 ) -> Result<(), String> {
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&socket_path))
-        .await
-        .map_err(|_| "sideband connect timed out".to_owned())?
-        .map_err(|err| format!("sideband connect failed: {err}"))?;
-    let mut client = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        SidebandClient::connect_authenticated(stream, &surface_token),
-    )
-    .await
-    .map_err(|_| "sideband auth timed out".to_owned())?
-    .map_err(|err| format!("sideband auth failed: {err}"))?;
-
-    if shutdown.load(Ordering::Acquire) {
+    let client = connect_endpoint(endpoint, &surface_token).await?;
+    if *shutdown_rx.borrow() {
         return Ok(());
     }
 
-    while !shutdown.load(Ordering::Acquire) {
-        while let Ok(ev) = input_rx.try_recv() {
-            if !send_input_bounded(&mut client, &ev, &shutdown, "send_input").await? {
+    let (mut reader, mut writer) = client.into_split();
+    let (ack_tx, mut ack_rx) = mpsc::channel::<ViewerInputEvent>(INPUT_CHANNEL_CAPACITY);
+    let mut reader_shutdown = shutdown_rx.clone();
+    let mut writer_shutdown = shutdown_rx;
+    let reader_shutdown_tx = shutdown_tx.clone();
+    let writer_shutdown_tx = shutdown_tx;
+
+    let reader_fut = async {
+        loop {
+            if *reader_shutdown.borrow() {
                 return Ok(());
             }
-        }
-
-        match tokio::time::timeout(FRAME_POLL_TIMEOUT, client.recv_frame()).await {
-            Ok(Ok((meta, fd))) => {
-                let expected = validate_canvas_budget(meta.width, meta.height)
-                    .map_err(|err| format!("invalid frame dimensions: {err}"))?;
-                let expected_len = usize::try_from(expected)
-                    .map_err(|_| "frame byte length overflow".to_owned())?;
-                let mapped = SealedMemfdMap::from_fd(fd, expected_len)
-                    .map_err(|err| format!("memfd map failed: {err}"))?;
-                let rgba = mapped.as_slice().to_vec();
-
-                if proxy
-                    .send_event(ShellUserEvent::Frame {
-                        width: meta.width,
-                        height: meta.height,
-                        damage: meta.damage,
-                        rgba,
-                    })
-                    .is_err()
-                {
-                    return Ok(());
+            let frame_res = tokio::select! {
+                biased;
+                _ = reader_shutdown.changed() => return Ok(()),
+                res = reader.recv_frame() => res,
+            };
+            match frame_res {
+                Ok((frame_id, event)) => {
+                    if proxy.send_event(event).is_err() {
+                        let _ = reader_shutdown_tx.send(true);
+                        return Ok(());
+                    }
+                    let ack = ViewerInputEvent::AckFrame { frame_id };
+                    if ack_tx.send(ack).await.is_err() {
+                        return Ok(());
+                    }
                 }
-
-                let ack = ViewerInputEvent::AckFrame {
-                    frame_id: meta.frame_id,
-                };
-                if !send_input_bounded(&mut client, &ack, &shutdown, "ack").await? {
-                    return Ok(());
+                Err(err) => {
+                    if *reader_shutdown.borrow() {
+                        return Ok(());
+                    }
+                    let _ = reader_shutdown_tx.send(true);
+                    return Err(format!("sideband recv_frame failed: {err}"));
                 }
-            }
-            Ok(Err(err)) => {
-                if shutdown.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                return Err(format!("sideband recv_frame failed: {err}"));
-            }
-            Err(_) => {
-                // Poll timeout elapsed; loop back to check shutdown and drain pending inputs.
             }
         }
-    }
+    };
 
-    Ok(())
+    let writer_fut = async {
+        loop {
+            if *writer_shutdown.borrow() {
+                return Ok(());
+            }
+            let (event, label) = tokio::select! {
+                biased;
+                _ = writer_shutdown.changed() => return Ok(()),
+                ack = ack_rx.recv() => match ack {
+                    Some(ev) => (ev, "ack"),
+                    None => return Ok(()),
+                },
+                input = input_rx.recv() => match input {
+                    Some(ev) => (ev, "send_input"),
+                    None => return Ok(()),
+                },
+            };
+            match send_input_bounded(&mut writer, &event, &writer_shutdown, label).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = writer_shutdown_tx.send(true);
+                    return Ok(());
+                }
+                Err(err) => {
+                    let _ = writer_shutdown_tx.send(true);
+                    return Err(err);
+                }
+            }
+        }
+    };
+
+    let (read_res, write_res) = tokio::join!(reader_fut, writer_fut);
+    read_res.and(write_res)
 }
 
-#[cfg(target_os = "linux")]
 async fn send_input_bounded(
-    client: &mut SidebandClient,
+    writer: &mut ConnectedWriter,
     event: &ViewerInputEvent,
-    shutdown: &AtomicBool,
+    shutdown_rx: &watch::Receiver<bool>,
     label: &str,
 ) -> Result<bool, String> {
-    match tokio::time::timeout(SEND_INPUT_TIMEOUT, client.send_input(event)).await {
+    match tokio::time::timeout(SEND_INPUT_TIMEOUT, writer.send_input(event)).await {
         Ok(Ok(())) => Ok(true),
-        Ok(Err(err)) if !shutdown.load(Ordering::Acquire) => {
-            Err(format!("sideband {label} failed: {err}"))
-        }
-        Err(_) if !shutdown.load(Ordering::Acquire) => Err(format!("sideband {label} timed out")),
+        Ok(Err(err)) if !*shutdown_rx.borrow() => Err(format!("sideband {label} failed: {err}")),
+        Err(_) if !*shutdown_rx.borrow() => Err(format!("sideband {label} timed out")),
         Ok(Err(_)) | Err(_) => Ok(false),
     }
 }

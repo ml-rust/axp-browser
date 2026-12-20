@@ -81,26 +81,79 @@ pub fn decode_control_response(frame: &[u8]) -> Result<ShellControlResponse, She
     axp_browser_proto::decode_control_response(frame).map_err(map_proto_error)
 }
 
-#[cfg(unix)]
-pub(crate) fn send_control_request_blocking(
-    socket_path: &std::path::Path,
+/// Cross-OS endpoint for reaching the host shell control server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlEndpoint {
+    /// Local Unix domain socket path on Unix targets.
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
+    /// Loopback TCP socket address usable on Linux, macOS, and Windows.
+    Tcp(std::net::SocketAddr),
+}
+
+/// Send a framed [`ShellControlRequest`] over `endpoint` with bounded I/O timeouts.
+pub fn send_control_request_endpoint(
+    endpoint: &ControlEndpoint,
     request: &ShellControlRequest,
 ) -> Result<(), String> {
-    use std::io::{Read as _, Write as _};
-    use std::os::unix::net::UnixStream;
+    match endpoint {
+        #[cfg(unix)]
+        ControlEndpoint::Unix(path) => send_control_request_blocking(path, request),
+        ControlEndpoint::Tcp(addr) => send_control_request_tcp(*addr, request),
+    }
+}
+
+/// Send a framed [`ShellControlRequest`] over a loopback TCP connection with a 250ms timeout.
+pub fn send_control_request_tcp(
+    addr: std::net::SocketAddr,
+    request: &ShellControlRequest,
+) -> Result<(), String> {
+    use std::net::TcpStream;
     use std::time::Duration;
 
     const CONTROL_IO_TIMEOUT: Duration = Duration::from_millis(250);
-    const FRAME_PREFIX_BYTES: usize = 4;
 
-    let encoded = encode_control_request(request).map_err(|err| err.to_string())?;
-    let mut stream = UnixStream::connect(socket_path).map_err(|err| err.to_string())?;
+    if !addr.ip().is_loopback() {
+        return Err("control tcp endpoint must be loopback".to_owned());
+    }
+    let stream =
+        TcpStream::connect_timeout(&addr, CONTROL_IO_TIMEOUT).map_err(|err| err.to_string())?;
     stream
         .set_read_timeout(Some(CONTROL_IO_TIMEOUT))
         .map_err(|err| err.to_string())?;
     stream
         .set_write_timeout(Some(CONTROL_IO_TIMEOUT))
         .map_err(|err| err.to_string())?;
+    exchange_control_stream(stream, request)
+}
+
+#[cfg(unix)]
+pub(crate) fn send_control_request_blocking(
+    socket_path: &std::path::Path,
+    request: &ShellControlRequest,
+) -> Result<(), String> {
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    const CONTROL_IO_TIMEOUT: Duration = Duration::from_millis(250);
+
+    let stream = UnixStream::connect(socket_path).map_err(|err| err.to_string())?;
+    stream
+        .set_read_timeout(Some(CONTROL_IO_TIMEOUT))
+        .map_err(|err| err.to_string())?;
+    stream
+        .set_write_timeout(Some(CONTROL_IO_TIMEOUT))
+        .map_err(|err| err.to_string())?;
+    exchange_control_stream(stream, request)
+}
+
+fn exchange_control_stream<S: std::io::Read + std::io::Write>(
+    mut stream: S,
+    request: &ShellControlRequest,
+) -> Result<(), String> {
+    const FRAME_PREFIX_BYTES: usize = 4;
+
+    let encoded = encode_control_request(request).map_err(|err| err.to_string())?;
     stream.write_all(&encoded).map_err(|err| err.to_string())?;
     stream.flush().map_err(|err| err.to_string())?;
 
@@ -124,6 +177,58 @@ pub(crate) fn send_control_request_blocking(
         return Err(format!("control request rejected: {detail}"));
     }
     Ok(())
+}
+
+pub(crate) struct ControlSender {
+    tx: Option<std::sync::mpsc::SyncSender<ShellControlCommand>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ControlSender {
+    pub(crate) fn spawn(endpoint: ControlEndpoint, control_token: String) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ShellControlCommand>(16);
+        let worker = match std::thread::Builder::new()
+            .name("axp-shell-control-tx".to_owned())
+            .spawn(move || {
+                while let Ok(command) = rx.recv() {
+                    let request = ShellControlRequest {
+                        token: Some(control_token.clone()),
+                        command,
+                    };
+                    if let Err(err) = send_control_request_endpoint(&endpoint, &request) {
+                        eprintln!("axp-browser shell control request failed: {err}");
+                    }
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                eprintln!("axp-browser shell control thread spawn failed: {err}");
+                return None;
+            }
+        };
+        Some(Self {
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn send(&self, command: ShellControlCommand) {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        if let Err(err) = tx.try_send(command) {
+            eprintln!("axp-browser shell control queue rejected command: {err}");
+        }
+    }
+}
+
+impl Drop for ControlSender {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 #[cfg(test)]

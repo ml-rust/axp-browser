@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use axp_browser_proto::DevToolsSnapshot;
 use serde::{Deserialize, Serialize};
 
 use crate::surface::DamageRect;
@@ -16,6 +17,8 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use axp_browser_ipc::{SealedMemfdMap, peer_uid, recv_with_fds, send_with_fds};
@@ -48,7 +51,7 @@ pub struct SidebandHello {
 }
 
 /// Frame metadata transmitted alongside a sealed `memfd` RGBA buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidebandFrameMeta {
     /// Monotonic frame sequence identifier.
     pub frame_id: u64,
@@ -62,6 +65,9 @@ pub struct SidebandFrameMeta {
     pub damage: DamageRect,
     /// Byte length of the RGBA buffer stored inside the attached `memfd`.
     pub byte_len: u64,
+    /// Optional bounded DevTools diagnostics snapshot for this frame.
+    #[serde(default)]
+    pub devtools: Option<DevToolsSnapshot>,
 }
 
 /// Bidirectional viewer-to-host input and frame-acknowledgement event.
@@ -199,7 +205,7 @@ pub fn create_frame_memfd(rgba: &[u8]) -> Result<OwnedFd, PresentError> {
 
 #[cfg(target_os = "linux")]
 struct SidebandChannel {
-    stream: UnixStream,
+    stream: Arc<UnixStream>,
     read_buf: Vec<u8>,
     pending_fds: VecDeque<OwnedFd>,
 }
@@ -208,38 +214,20 @@ struct SidebandChannel {
 impl SidebandChannel {
     fn new(stream: UnixStream) -> Self {
         Self {
-            stream,
+            stream: Arc::new(stream),
             read_buf: Vec::new(),
             pending_fds: VecDeque::new(),
         }
     }
 
+    fn split_writer(&self) -> SidebandWriter {
+        SidebandWriter {
+            stream: Arc::clone(&self.stream),
+        }
+    }
+
     async fn write_framed(&self, payload: &[u8], fds: &[RawFd]) -> Result<(), PresentError> {
-        if payload.is_empty() || payload.len() > MAX_SIDEBAND_MSG_BYTES {
-            return Err(PresentError::Io(format!(
-                "invalid sideband payload length: {}",
-                payload.len()
-            )));
-        }
-
-        let len_prefix = (payload.len() as u32).to_le_bytes();
-        let mut frame = Vec::with_capacity(FRAME_LEN_BYTES + payload.len());
-        frame.extend_from_slice(&len_prefix);
-        frame.extend_from_slice(payload);
-
-        let mut offset = 0usize;
-        let mut attach_fds = fds;
-        while offset < frame.len() {
-            let sent = send_with_fds(&self.stream, &frame[offset..], attach_fds)
-                .await
-                .map_err(|e| PresentError::Ipc(e.to_string()))?;
-            if sent == 0 {
-                return Err(PresentError::Io("sideband closed during write".to_string()));
-            }
-            offset += sent;
-            attach_fds = &[];
-        }
-        Ok(())
+        write_framed_unix(&self.stream, payload, fds).await
     }
 
     async fn read_into_buf(&mut self) -> Result<(), PresentError> {
@@ -405,6 +393,101 @@ pub struct SidebandClient {
     channel: SidebandChannel,
 }
 
+/// Read-half of a split [`SidebandClient`] for concurrent frame reception.
+#[cfg(target_os = "linux")]
+pub struct SidebandReader {
+    channel: SidebandChannel,
+}
+
+#[cfg(target_os = "linux")]
+impl SidebandReader {
+    /// Receive the next frame metadata and its attached sealed `memfd`.
+    pub async fn recv_frame(&mut self) -> Result<(SidebandFrameMeta, OwnedFd), PresentError> {
+        recv_frame_from_channel(&mut self.channel).await
+    }
+}
+
+/// Write-half of a split [`SidebandClient`] for concurrent input transmission.
+#[cfg(target_os = "linux")]
+pub struct SidebandWriter {
+    stream: Arc<UnixStream>,
+}
+
+#[cfg(target_os = "linux")]
+impl SidebandWriter {
+    /// Send an input event or frame acknowledgement back to the host.
+    pub async fn send_input(&self, event: &ViewerInputEvent) -> Result<(), PresentError> {
+        let payload = serde_json::to_vec(event)
+            .map_err(|e| PresentError::Io(format!("failed to encode viewer input: {e}")))?;
+        write_framed_unix(&self.stream, &payload, &[]).await
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn write_framed_unix(
+    stream: &UnixStream,
+    payload: &[u8],
+    fds: &[RawFd],
+) -> Result<(), PresentError> {
+    if payload.is_empty() || payload.len() > MAX_SIDEBAND_MSG_BYTES {
+        return Err(PresentError::Io(format!(
+            "invalid sideband payload length: {}",
+            payload.len()
+        )));
+    }
+
+    let len_prefix = (payload.len() as u32).to_le_bytes();
+    let mut frame = Vec::with_capacity(FRAME_LEN_BYTES + payload.len());
+    frame.extend_from_slice(&len_prefix);
+    frame.extend_from_slice(payload);
+
+    let mut offset = 0usize;
+    let mut attach_fds = fds;
+    while offset < frame.len() {
+        let sent = send_with_fds(stream, &frame[offset..], attach_fds)
+            .await
+            .map_err(|e| PresentError::Ipc(e.to_string()))?;
+        if sent == 0 {
+            return Err(PresentError::Io("sideband closed during write".to_string()));
+        }
+        offset += sent;
+        attach_fds = &[];
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn recv_frame_from_channel(
+    channel: &mut SidebandChannel,
+) -> Result<(SidebandFrameMeta, OwnedFd), PresentError> {
+    let (payload, mut fds) = channel.read_framed(1).await?;
+    let meta: SidebandFrameMeta = serde_json::from_slice(&payload)
+        .map_err(|e| PresentError::Io(format!("invalid frame meta: {e}")))?;
+    let expected_bytes = validate_canvas_budget(meta.width, meta.height)?;
+    if meta.byte_len != expected_bytes {
+        return Err(PresentError::InvalidBufferSize {
+            expected: expected_bytes as usize,
+            actual: meta.byte_len as usize,
+        });
+    }
+
+    let fd = fds
+        .pop()
+        .ok_or_else(|| PresentError::Ipc("missing frame memfd".to_string()))?;
+    let file = File::from(fd);
+    let actual_len = file
+        .metadata()
+        .map_err(|e| PresentError::Io(e.to_string()))?
+        .len();
+    if actual_len != meta.byte_len {
+        return Err(PresentError::InvalidBufferSize {
+            expected: meta.byte_len as usize,
+            actual: actual_len as usize,
+        });
+    }
+    Ok((meta, OwnedFd::from(file)))
+}
+
 #[cfg(target_os = "linux")]
 impl SidebandClient {
     /// Send the initial `SidebandHello` token greeting over `stream`.
@@ -422,34 +505,21 @@ impl SidebandClient {
         Ok(Self { channel })
     }
 
+    /// Split this client into independent read and write halves for cancel-safe concurrent I/O.
+    #[must_use]
+    pub fn into_split(self) -> (SidebandReader, SidebandWriter) {
+        let writer = self.channel.split_writer();
+        (
+            SidebandReader {
+                channel: self.channel,
+            },
+            writer,
+        )
+    }
+
     /// Receive the next frame metadata and its attached sealed `memfd`.
     pub async fn recv_frame(&mut self) -> Result<(SidebandFrameMeta, OwnedFd), PresentError> {
-        let (payload, mut fds) = self.channel.read_framed(1).await?;
-        let meta: SidebandFrameMeta = serde_json::from_slice(&payload)
-            .map_err(|e| PresentError::Io(format!("invalid frame meta: {e}")))?;
-        let expected_bytes = validate_canvas_budget(meta.width, meta.height)?;
-        if meta.byte_len != expected_bytes {
-            return Err(PresentError::InvalidBufferSize {
-                expected: expected_bytes as usize,
-                actual: meta.byte_len as usize,
-            });
-        }
-
-        let fd = fds
-            .pop()
-            .ok_or_else(|| PresentError::Ipc("missing frame memfd".to_string()))?;
-        let file = File::from(fd);
-        let actual_len = file
-            .metadata()
-            .map_err(|e| PresentError::Io(e.to_string()))?
-            .len();
-        if actual_len != meta.byte_len {
-            return Err(PresentError::InvalidBufferSize {
-                expected: meta.byte_len as usize,
-                actual: actual_len as usize,
-            });
-        }
-        Ok((meta, OwnedFd::from(file)))
+        recv_frame_from_channel(&mut self.channel).await
     }
 
     /// Send an input event or frame acknowledgement back to the host.
@@ -492,6 +562,7 @@ mod tests {
                 height: 1,
             },
             byte_len: rgba.len() as u64,
+            devtools: None,
         };
         server.send_frame(&meta, &rgba).await.expect("send frame");
         let (recv_meta, fd) = client.recv_frame().await.expect("recv frame");

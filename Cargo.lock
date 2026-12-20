@@ -389,6 +389,7 @@ name = "axp-browser-present"
 version = "0.1.0"
 dependencies = [
  "axp-browser-ipc",
+ "axp-browser-proto",
  "serde",
  "serde_json",
  "subtle",
@@ -438,9 +439,11 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "skrifa",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "vello_cpu",
  "wgpu",
  "winit",
 ]

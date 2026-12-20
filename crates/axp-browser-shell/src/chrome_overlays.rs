@@ -3,7 +3,8 @@
 use crate::chrome::{ChromeLayout, PixelRect};
 use crate::chrome_font::{GLYPH_H, draw_text_rgba};
 use crate::chrome_paint::{ChromePalette, blend_rect, fill_rect, stroke_rect_border};
-use crate::model::{DevToolsTab, ProfileMeta, ShellState};
+use crate::devtools::{DevToolsState, DevToolsTab};
+use crate::model::{ProfileMeta, ShellState};
 use crate::tokens::MAX_VISIBLE_PROFILE_ROWS;
 
 const PROFILE_SEARCH_H: u32 = 34;
@@ -211,20 +212,14 @@ pub(crate) fn draw_overlays(
         );
         draw_overlay_card(buf, cw, ch, card, &label, palette, palette.overlay_border);
     }
-    if state.devtools.open {
-        let h = 180u32.min(c.height / 2).max(28.min(c.height));
-        let dock = PixelRect {
-            x: c.x,
-            y: c.y.saturating_add(c.height).saturating_sub(h),
-            width: c.width,
-            height: h,
-        };
+    if let Some(dock) = layout.devtools_dock {
         draw_devtools_dock(
             buf,
             cw,
             ch,
             dock,
-            state.devtools.active_tab,
+            &layout.devtools_tab_rects,
+            &state.devtools,
             palette,
             accent,
         );
@@ -255,12 +250,14 @@ pub(crate) fn draw_overlays(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_devtools_dock(
     buf: &mut [u8],
     cw: u32,
     ch: u32,
     dock: PixelRect,
-    active_tab: DevToolsTab,
+    tab_rects: &[(DevToolsTab, PixelRect)],
+    devtools: &DevToolsState,
     palette: &ChromePalette,
     accent: [u8; 4],
 ) {
@@ -285,16 +282,9 @@ fn draw_devtools_dock(
     };
     fill_rect(buf, cw, ch, tab_sep, palette.divider);
 
-    let tab_w = 56u32;
-    let mut tx = dock.x.saturating_add(6);
-    let max_x = dock.x.saturating_add(dock.width);
     let ty = dock.y.saturating_add(tab_bar_h.saturating_sub(GLYPH_H) / 2);
-    for tab in DevToolsTab::ALL {
-        if tx >= max_x {
-            break;
-        }
-        let w = tab_w.min(max_x.saturating_sub(tx));
-        let is_active = tab == active_tab;
+    for (tab, rect) in tab_rects {
+        let is_active = *tab == devtools.active_tab;
         let color = if is_active {
             palette.text
         } else {
@@ -304,24 +294,80 @@ fn draw_devtools_dock(
             buf,
             cw,
             ch,
-            tx.saturating_add(6),
+            rect.x.saturating_add(6),
             ty,
-            w.saturating_sub(8),
+            rect.width.saturating_sub(8),
             1,
             color,
             tab.label(),
         );
         if is_active {
             let underline = PixelRect {
-                x: tx,
+                x: rect.x,
                 y: dock.y.saturating_add(tab_bar_h.saturating_sub(3)),
-                width: w,
+                width: rect.width,
                 height: 3.min(tab_bar_h),
             };
             fill_rect(buf, cw, ch, underline, accent);
         }
-        tx = tx.saturating_add(w).saturating_add(4);
     }
+
+    draw_devtools_rows(buf, cw, ch, dock, tab_bar_h, devtools, palette);
+}
+
+fn draw_devtools_rows(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    dock: PixelRect,
+    tab_bar_h: u32,
+    devtools: &DevToolsState,
+    palette: &ChromePalette,
+) {
+    let body_y = dock.y.saturating_add(tab_bar_h).saturating_add(4);
+    let footer_h = 22u32;
+    let footer_y = dock.y.saturating_add(dock.height).saturating_sub(footer_h);
+    if footer_y <= body_y {
+        return;
+    }
+    let body_h = footer_y.saturating_sub(body_y);
+    let row_h = 18u32;
+    let max_visible = usize::try_from((body_h / row_h).max(1)).unwrap_or(1);
+    let rows = devtools.visible_rows_for_active_tab();
+    let total = rows.len();
+    let start = devtools.scroll_offset.min(total.saturating_sub(1));
+    let text_x = dock.x.saturating_add(10);
+    let text_w = dock.width.saturating_sub(20);
+
+    let mut shown = 0usize;
+    for (idx, line) in rows.iter().skip(start).take(max_visible).enumerate() {
+        let ry = body_y.saturating_add((idx as u32).saturating_mul(row_h));
+        if ry.saturating_add(GLYPH_H) > footer_y {
+            break;
+        }
+        draw_text_rgba(buf, cw, ch, text_x, ry, text_w, 1, palette.text, line);
+        shown = shown.saturating_add(1);
+    }
+
+    let footer_label = if total == 0 {
+        "showing 0-0 of 0".to_owned()
+    } else {
+        let first = start.saturating_add(1);
+        let last = start.saturating_add(shown).min(total);
+        format!("showing {first}-{last} of {total}")
+    };
+    let fy = footer_y.saturating_add(footer_h.saturating_sub(GLYPH_H) / 2);
+    draw_text_rgba(
+        buf,
+        cw,
+        ch,
+        text_x,
+        fy,
+        text_w,
+        1,
+        palette.text_muted,
+        &footer_label,
+    );
 }
 
 fn draw_overlay_card(

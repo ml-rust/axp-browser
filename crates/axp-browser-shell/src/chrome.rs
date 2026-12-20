@@ -1,5 +1,6 @@
 //! Pure-Rust cross-OS browser chrome layout and hit-testing.
 
+use crate::devtools::DevToolsTab;
 use crate::model::{PaneRect, ShellState, SidebarMode, TabItem};
 use crate::tokens::{
     MAX_VISIBLE_PROFILE_ROWS, SIDEBAR_COMPACT_WIDTH, SIDEBAR_EXPANDED_WIDTH, TAB_STRIP_HEIGHT,
@@ -74,6 +75,10 @@ pub struct ChromeLayout {
     pub profile_switcher_rows: Vec<(String, PixelRect)>,
     /// Optional agent-takeover banner when the active tab has `agent_active == true`.
     pub takeover_banner: Option<PixelRect>,
+    /// Optional DevTools dock rectangle anchored to the bottom of `content`.
+    pub devtools_dock: Option<PixelRect>,
+    /// Clickable tab header rectangles inside `devtools_dock` as `(tab, rect)`.
+    pub devtools_tab_rects: Vec<(DevToolsTab, PixelRect)>,
     /// Content area reserved for web panes.
     pub content: PixelRect,
     /// Individual pane rectangles inside `content` as `(tab_id, rect)`.
@@ -95,6 +100,10 @@ pub enum ChromeHitTarget {
     ProfileSwitcherItem(String),
     /// Click landed on the agent-takeover banner.
     TakeoverBanner,
+    /// Click landed on a tab header inside the open DevTools dock.
+    DevToolsTab(DevToolsTab),
+    /// Click landed inside the open DevTools dock body.
+    DevToolsBody,
     /// Click landed inside a web pane, with pane-local coordinates.
     ContentPane {
         /// Identifier of the pane's tab.
@@ -183,6 +192,7 @@ pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> Chr
         width: col_w,
         height: rem_h,
     };
+    let (devtools_dock, devtools_tab_rects) = layout_devtools_dock(state, content);
     let panes = layout_content_panes(state, content);
 
     ChromeLayout {
@@ -198,9 +208,49 @@ pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> Chr
         profile_switcher_popover,
         profile_switcher_rows,
         takeover_banner,
+        devtools_dock,
+        devtools_tab_rects,
         content,
         panes,
     }
+}
+
+fn layout_devtools_dock(
+    state: &ShellState,
+    content: PixelRect,
+) -> (Option<PixelRect>, Vec<(DevToolsTab, PixelRect)>) {
+    if !state.devtools.open || content.width == 0 || content.height == 0 {
+        return (None, Vec::new());
+    }
+    let h = 180u32.min(content.height / 2).max(28.min(content.height));
+    let dock = PixelRect {
+        x: content.x,
+        y: content.y.saturating_add(content.height).saturating_sub(h),
+        width: content.width,
+        height: h,
+    };
+    let tab_bar_h = 30u32.min(dock.height);
+    let tab_w = 56u32;
+    let mut tx = dock.x.saturating_add(6);
+    let max_x = dock.x.saturating_add(dock.width);
+    let mut tabs = Vec::with_capacity(DevToolsTab::ALL.len());
+    for tab in DevToolsTab::ALL {
+        if tx >= max_x {
+            break;
+        }
+        let w = tab_w.min(max_x.saturating_sub(tx));
+        tabs.push((
+            tab,
+            PixelRect {
+                x: tx,
+                y: dock.y,
+                width: w,
+                height: tab_bar_h,
+            },
+        ));
+        tx = tx.saturating_add(w).saturating_add(4);
+    }
+    (Some(dock), tabs)
 }
 
 fn layout_toolbar_buttons(omnibox: PixelRect) -> (PixelRect, PixelRect) {
@@ -508,6 +558,16 @@ pub fn hit_test_chrome(layout: &ChromeLayout, x: f32, y: f32) -> ChromeHitTarget
         && banner.contains(x, y)
     {
         return ChromeHitTarget::TakeoverBanner;
+    }
+    for (tab, rect) in &layout.devtools_tab_rects {
+        if rect.contains(x, y) {
+            return ChromeHitTarget::DevToolsTab(*tab);
+        }
+    }
+    if let Some(dock) = layout.devtools_dock
+        && dock.contains(x, y)
+    {
+        return ChromeHitTarget::DevToolsBody;
     }
     for (tab_id, rect) in &layout.panes {
         if rect.contains(x, y) {

@@ -284,6 +284,7 @@ mod tests {
                 height,
             },
             byte_len: u64::from(width) * u64::from(height) * 4,
+            devtools: None,
         }
     }
 

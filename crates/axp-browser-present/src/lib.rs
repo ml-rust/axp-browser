@@ -10,6 +10,7 @@ mod masking;
 mod pool;
 mod remote;
 mod sideband;
+mod sideband_tcp;
 mod surface;
 
 pub use adaptive::{AdaptiveFpsConfig, AdaptiveFpsController, merge_damage_rects};
@@ -34,8 +35,11 @@ pub use remote::{
 pub use sideband::{SIDEBAND_AUTH_TIMEOUT, SidebandFrameMeta, SidebandHello, ViewerInputEvent};
 #[cfg(target_os = "linux")]
 pub use sideband::{
-    SidebandClient, SidebandServer, bind_validated_listener, create_frame_memfd,
-    validate_sideband_dir,
+    SidebandClient, SidebandReader, SidebandServer, SidebandWriter, bind_validated_listener,
+    create_frame_memfd, validate_sideband_dir,
+};
+pub use sideband_tcp::{
+    TcpSidebandClient, TcpSidebandReader, TcpSidebandServer, TcpSidebandSession, TcpSidebandWriter,
 };
 pub use surface::{
     DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, DamageRect, LatestFrameQueue,

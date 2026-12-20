@@ -31,7 +31,9 @@ use axp_browser_present::{
     validate_canvas_budget,
 };
 #[cfg(target_os = "linux")]
-use axp_browser_proto::{ControlPrivilege, ShellControlAuth, ShellControlCommand};
+use axp_browser_proto::{
+    ControlPrivilege, DevToolsPerfMetrics, DevToolsSnapshot, ShellControlAuth, ShellControlCommand,
+};
 
 #[cfg(target_os = "linux")]
 const DESKTOP_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
@@ -60,8 +62,10 @@ pub fn run_desktop(
         width,
         height,
         sideband_socket: None,
+        sideband_endpoint: None,
         surface_token: None,
         control_socket: None,
+        control_endpoint: None,
         control_token: None,
     };
     match run_desktop_shell(config) {
@@ -204,8 +208,10 @@ fn run_desktop_with_sideband(
         width,
         height,
         sideband_socket: Some(creds.socket_path),
+        sideband_endpoint: None,
         surface_token: Some(creds.surface_token),
         control_socket: Some(creds.control_socket_path),
+        control_endpoint: None,
         control_token: Some(creds.control_token),
     };
     match run_desktop_shell(config) {
@@ -425,7 +431,8 @@ async fn navigate_and_push_frame(
     }
     *frame_seq = frame_seq.saturating_add(1);
     let fid = nav_state.active_frame_id;
-    send_captured_frame(server, adapter, fid, size.0, size.1, *frame_seq).await?;
+    let url = nav_state.current_url().unwrap_or_default();
+    send_captured_frame(server, adapter, fid, &url, size.0, size.1, *frame_seq).await?;
     Ok(true)
 }
 
@@ -473,7 +480,8 @@ async fn handle_viewer_input(
     if outcome.applied {
         *frame_seq = frame_seq.saturating_add(1);
         let fid = nav_state.active_frame_id;
-        send_captured_frame(server, adapter, fid, size.0, size.1, *frame_seq).await?;
+        let url = nav_state.current_url().unwrap_or_default();
+        send_captured_frame(server, adapter, fid, &url, size.0, size.1, *frame_seq).await?;
     }
     Ok(())
 }
@@ -650,10 +658,12 @@ async fn stream_frames_to_viewer(
     let mut arbiter = ControlArbiter::default();
     let mut nav_state = DesktopNavState::new(frame_id, initial_url);
     let mut frame_seq = 1u64;
+    let url = nav_state.current_url().unwrap_or_default();
     send_captured_frame(
         &server,
         adapter,
         nav_state.active_frame_id,
+        &url,
         width,
         height,
         frame_seq,
@@ -687,14 +697,33 @@ async fn send_captured_frame(
     server: &SidebandServer,
     adapter: &SocketPairAdapter,
     frame_id: u64,
+    url: &str,
     width: u32,
     height: u32,
     frame_seq: u64,
 ) -> Result<(), String> {
+    let start = std::time::Instant::now();
     let capture = adapter
         .capture(frame_id, width, height)
         .await
         .map_err(|err| format!("frame capture failed: {err}"))?;
+    let paint_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
+    let mut devtools = DevToolsSnapshot {
+        url: url.to_owned(),
+        title: url.to_owned(),
+        perf: DevToolsPerfMetrics {
+            dom_nodes: 0,
+            layout_us: 0,
+            paint_us,
+            script_us: 0,
+            frame_bytes: capture.rgba.len() as u64,
+        },
+        ..DevToolsSnapshot::default()
+    };
+    devtools.push_axp_summary(format!(
+        "frame={frame_id} seq={frame_seq} {}x{}",
+        capture.width, capture.height
+    ));
     let meta = SidebandFrameMeta {
         frame_id: frame_seq,
         viewport_revision: frame_seq,
@@ -707,6 +736,7 @@ async fn send_captured_frame(
             height: capture.height,
         },
         byte_len: capture.rgba.len() as u64,
+        devtools: Some(devtools.capped()),
     };
     server
         .send_frame(&meta, &capture.rgba)

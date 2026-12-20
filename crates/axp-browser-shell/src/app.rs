@@ -4,8 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axp_browser_present::{DamageRect, ViewerInputEvent, ViewportTransform};
-#[cfg(unix)]
-use axp_browser_proto::{ShellControlCommand, ShellControlRequest};
+use axp_browser_proto::ShellControlCommand;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -15,13 +14,12 @@ use winit::window::{Window, WindowId};
 
 use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
 use crate::chrome_paint::render_browser_frame;
-#[cfg(unix)]
-use crate::control::send_control_request_blocking;
+use crate::control::{ControlEndpoint, ControlSender};
 use crate::error::ShellError;
 use crate::gpu::GpuCompositor;
 use crate::model::{ShellState, SplitAxis};
 use crate::omnibox::{OmniboxKeyOutcome, blur_omnibox_for_content_click, handle_omnibox_key};
-use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle};
+use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
 
 /// Startup configuration for launching the desktop shell window.
 #[derive(Clone, PartialEq, Eq)]
@@ -36,11 +34,15 @@ pub struct ShellLaunchConfig {
     pub height: u32,
     /// Optional host presentation sideband Unix socket path.
     pub sideband_socket: Option<PathBuf>,
-    /// Optional per-surface bearer token for authenticating with `sideband_socket`.
+    /// Optional cross-OS sideband endpoint (Unix on Linux or loopback TCP on all OSes).
+    pub sideband_endpoint: Option<SidebandEndpoint>,
+    /// Optional per-surface bearer token for authenticating with the sideband endpoint.
     pub surface_token: Option<String>,
     /// Optional host shell control Unix socket path (`control.sock`).
     pub control_socket: Option<PathBuf>,
-    /// Optional privileged bearer token for authenticating with `control_socket`.
+    /// Optional cross-OS control endpoint (Unix or loopback TCP on all OSes).
+    pub control_endpoint: Option<ControlEndpoint>,
+    /// Optional privileged bearer token for authenticating with the control endpoint.
     pub control_token: Option<String>,
 }
 
@@ -52,11 +54,13 @@ impl std::fmt::Debug for ShellLaunchConfig {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("sideband_socket", &self.sideband_socket)
+            .field("sideband_endpoint", &self.sideband_endpoint)
             .field(
                 "surface_token",
                 &self.surface_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("control_socket", &self.control_socket)
+            .field("control_endpoint", &self.control_endpoint)
             .field(
                 "control_token",
                 &self.control_token.as_ref().map(|_| "[REDACTED]"),
@@ -73,25 +77,11 @@ impl Default for ShellLaunchConfig {
             width: 1280,
             height: 720,
             sideband_socket: None,
+            sideband_endpoint: None,
             surface_token: None,
             control_socket: None,
+            control_endpoint: None,
             control_token: None,
-        }
-    }
-}
-
-#[cfg(unix)]
-struct ControlSender {
-    tx: Option<std::sync::mpsc::SyncSender<ShellControlCommand>>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(unix)]
-impl Drop for ControlSender {
-    fn drop(&mut self) {
-        self.tx.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
         }
     }
 }
@@ -105,7 +95,6 @@ pub struct ShellApp {
     compositor: Option<GpuCompositor>,
     event_loop_proxy: Option<EventLoopProxy<ShellUserEvent>>,
     sideband: Option<SidebandBridgeHandle>,
-    #[cfg(unix)]
     control_sender: Option<ControlSender>,
     modifiers: ModifiersState,
     transform: ViewportTransform,
@@ -136,7 +125,6 @@ impl ShellApp {
             compositor: None,
             event_loop_proxy: None,
             sideband: None,
-            #[cfg(unix)]
             control_sender: None,
             modifiers: ModifiersState::empty(),
             transform,
@@ -172,18 +160,52 @@ impl ShellApp {
         }
     }
 
+    fn resolved_sideband_endpoint(&self) -> Option<SidebandEndpoint> {
+        if let Some(ep) = &self.config.sideband_endpoint {
+            return Some(ep.clone());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.config
+                .sideband_socket
+                .clone()
+                .map(SidebandEndpoint::Unix)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn resolved_control_endpoint(&self) -> Option<ControlEndpoint> {
+        if let Some(ep) = &self.config.control_endpoint {
+            return Some(ep.clone());
+        }
+        #[cfg(unix)]
+        {
+            self.config
+                .control_socket
+                .clone()
+                .map(ControlEndpoint::Unix)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     fn spawn_sideband_if_configured(&mut self) {
         if self.sideband.is_some() {
             return;
         }
-        let (Some(socket), Some(token), Some(proxy)) = (
-            self.config.sideband_socket.clone(),
+        let (Some(endpoint), Some(token), Some(proxy)) = (
+            self.resolved_sideband_endpoint(),
             self.config.surface_token.clone(),
             self.event_loop_proxy.clone(),
         ) else {
             return;
         };
-        match SidebandBridgeHandle::spawn(socket, token, proxy) {
+        match SidebandBridgeHandle::spawn_endpoint(endpoint, token, proxy) {
             Ok(handle) => self.sideband = Some(handle),
             Err(err) => self.init_error = Some(err),
         }
@@ -445,7 +467,13 @@ impl ShellApp {
                     self.request_redraw_with_chrome();
                 }
             }
-            ChromeHitTarget::Tab(_)
+            ChromeHitTarget::DevToolsTab(tab) if is_left_press => {
+                self.state.devtools.set_active_tab(tab);
+                self.request_redraw_with_chrome();
+            }
+            ChromeHitTarget::DevToolsBody
+            | ChromeHitTarget::DevToolsTab(_)
+            | ChromeHitTarget::Tab(_)
             | ChromeHitTarget::Omnibox
             | ChromeHitTarget::LayoutToggle
             | ChromeHitTarget::ProfileButton
@@ -463,57 +491,20 @@ impl ShellApp {
         Some((tab.tab_id, tab.agent_active))
     }
 
-    #[cfg(unix)]
-    fn ensure_control_sender(
-        &mut self,
-    ) -> Option<&std::sync::mpsc::SyncSender<ShellControlCommand>> {
+    fn send_control_command(&mut self, command: ShellControlCommand) {
         if self.control_sender.is_none() {
-            let (Some(socket_path), Some(control_token)) = (
-                self.config.control_socket.clone(),
+            let (Some(endpoint), Some(token)) = (
+                self.resolved_control_endpoint(),
                 self.config.control_token.clone(),
             ) else {
-                return None;
+                return;
             };
-            let (tx, rx) = std::sync::mpsc::sync_channel::<ShellControlCommand>(16);
-            let worker = match std::thread::Builder::new()
-                .name("axp-shell-control-tx".to_owned())
-                .spawn(move || {
-                    while let Ok(command) = rx.recv() {
-                        let request = ShellControlRequest {
-                            token: Some(control_token.clone()),
-                            command,
-                        };
-                        if let Err(err) = send_control_request_blocking(&socket_path, &request) {
-                            eprintln!("axp-browser shell control request failed: {err}");
-                        }
-                    }
-                }) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    eprintln!("axp-browser shell control thread spawn failed: {err}");
-                    return None;
-                }
-            };
-            self.control_sender = Some(ControlSender {
-                tx: Some(tx),
-                worker: Some(worker),
-            });
+            self.control_sender = ControlSender::spawn(endpoint, token);
         }
-        self.control_sender.as_ref()?.tx.as_ref()
-    }
-
-    #[cfg(unix)]
-    fn send_control_command(&mut self, command: ShellControlCommand) {
-        let Some(tx) = self.ensure_control_sender() else {
-            return;
-        };
-        if let Err(err) = tx.try_send(command) {
-            eprintln!("axp-browser shell control queue rejected command: {err}");
+        if let Some(sender) = self.control_sender.as_ref() {
+            sender.send(command);
         }
     }
-
-    #[cfg(not(unix))]
-    fn send_control_command(&mut self, _command: ShellControlCommand) {}
 
     fn send_takeover_command(&mut self, tab_id: u64, agent_active: bool) {
         let command = if agent_active {
@@ -524,31 +515,47 @@ impl ShellApp {
         self.send_control_command(command);
     }
 
+    fn wheel_row_delta(delta: MouseScrollDelta) -> isize {
+        match delta {
+            MouseScrollDelta::LineDelta(_, ly) if ly < 0.0 => 1,
+            MouseScrollDelta::LineDelta(_, ly) if ly > 0.0 => -1,
+            MouseScrollDelta::PixelDelta(pos) if pos.y < 0.0 => 1,
+            MouseScrollDelta::PixelDelta(pos) if pos.y > 0.0 => -1,
+            _ => 0,
+        }
+    }
+
     fn handle_wheel(&mut self, delta: MouseScrollDelta) {
+        let (cx, cy) = self.transform.physical_to_css(
+            self.last_pointer_phys.0 as f32,
+            self.last_pointer_phys.1 as f32,
+        );
         if self.state.profile_switcher.open
             && let Some(popover) = self
                 .last_layout
                 .as_ref()
                 .and_then(|l| l.profile_switcher_popover)
+            && popover.contains(cx, cy)
         {
-            let (cx, cy) = self.transform.physical_to_css(
-                self.last_pointer_phys.0 as f32,
-                self.last_pointer_phys.1 as f32,
-            );
-            if popover.contains(cx, cy) {
-                let row_delta: isize = match delta {
-                    MouseScrollDelta::LineDelta(_, ly) if ly < 0.0 => 1,
-                    MouseScrollDelta::LineDelta(_, ly) if ly > 0.0 => -1,
-                    MouseScrollDelta::PixelDelta(pos) if pos.y < 0.0 => 1,
-                    MouseScrollDelta::PixelDelta(pos) if pos.y > 0.0 => -1,
-                    _ => 0,
-                };
-                if row_delta != 0 {
-                    self.state.scroll_profile_switcher(row_delta);
-                    self.request_redraw_with_chrome();
-                }
-                return;
+            let row_delta = Self::wheel_row_delta(delta);
+            if row_delta != 0 {
+                self.state.scroll_profile_switcher(row_delta);
+                self.request_redraw_with_chrome();
             }
+            return;
+        }
+        if self.state.devtools.open
+            && let Some(dock) = self.last_layout.as_ref().and_then(|l| l.devtools_dock)
+            && dock.contains(cx, cy)
+        {
+            let row_delta = Self::wheel_row_delta(delta);
+            if row_delta != 0 {
+                let body_h = dock.height.saturating_sub(56);
+                let visible = usize::try_from((body_h / 18).max(1)).unwrap_or(1);
+                self.state.devtools.scroll_rows(row_delta, visible);
+                self.request_redraw_with_chrome();
+            }
+            return;
         }
         let (dx, dy) = match delta {
             MouseScrollDelta::LineDelta(lx, ly) => (lx * 16.0, ly * 16.0),
@@ -645,8 +652,12 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 height,
                 damage: _,
                 rgba,
+                devtools,
             } => {
                 self.latest_web_frame = Some((width, height, rgba));
+                if let Some(snapshot) = devtools {
+                    self.state.devtools.apply_snapshot(*snapshot);
+                }
                 if let Err(err) = self.composite_and_upload() {
                     self.init_error = Some(err);
                     event_loop.exit();
@@ -671,10 +682,7 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.sideband = None;
-                #[cfg(unix)]
-                {
-                    self.control_sender = None;
-                }
+                self.control_sender = None;
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {

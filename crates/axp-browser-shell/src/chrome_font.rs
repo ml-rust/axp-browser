@@ -118,6 +118,8 @@ pub(crate) fn glyph_5x7(ch: char) -> [u8; 7] {
 }
 
 /// Draw `text` at `(start_x, start_y)` into an RGBA8 canvas, clipping horizontally at `start_x + max_width` and canvas bounds.
+///
+/// Renders via the embedded vector font (`OrloSans-Regular.ttf`) and falls back to the 5x7 bitmap font when unavailable.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_text_rgba(
     buf: &mut [u8],
@@ -130,6 +132,11 @@ pub(crate) fn draw_text_rgba(
     color: [u8; 4],
     text: &str,
 ) {
+    if crate::chrome_font_vector::draw_text_vector_rgba(
+        buf, canvas_w, canvas_h, start_x, start_y, max_width, scale, color, text,
+    ) {
+        return;
+    }
     let s = scale.max(1);
     let advance = GLYPH_ADVANCE.saturating_mul(s);
     let right_limit = start_x.saturating_add(max_width).min(canvas_w);

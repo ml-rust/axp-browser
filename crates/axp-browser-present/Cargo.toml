@@ -13,6 +13,7 @@ categories.workspace = true
 
 [dependencies]
 axp-browser-ipc = { workspace = true }
+axp-browser-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 subtle = { workspace = true }

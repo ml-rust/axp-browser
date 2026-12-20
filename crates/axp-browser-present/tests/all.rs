@@ -364,6 +364,7 @@ async fn sideband_auth_memfd_frame_and_ack_round_trip() -> Result<(), PresentErr
         height: 2,
         damage: rect(0, 0, 4, 2),
         byte_len: rgba.len() as u64,
+        devtools: None,
     };
 
     let client_task = tokio::spawn(async move {
@@ -458,6 +459,7 @@ async fn sideband_coalesced_frames_uid_mismatch_and_write_seal() -> Result<(), P
         height: 2,
         damage: rect(0, 0, 2, 2),
         byte_len: rgba1.len() as u64,
+        devtools: None,
     };
     let meta2 = SidebandFrameMeta {
         frame_id: 2,
@@ -466,6 +468,7 @@ async fn sideband_coalesced_frames_uid_mismatch_and_write_seal() -> Result<(), P
         height: 2,
         damage: rect(0, 0, 2, 2),
         byte_len: rgba2.len() as u64,
+        devtools: None,
     };
 
     let client_task = tokio::spawn(async move {
@@ -681,6 +684,7 @@ fn adaptive_pool_and_remote_pipeline_smoke() -> Result<(), PresentError> {
         height: 4,
         damage: emitted,
         byte_len: (4 * 4 * 4) as u64,
+        devtools: None,
     };
     let packet = build_redacted_frame_packet(
         meta,

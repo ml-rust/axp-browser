@@ -47,6 +47,7 @@ pub async fn publish_live_frame(
             height,
         },
         byte_len,
+        devtools: None,
     };
     server
         .send_frame(&meta, rgba)

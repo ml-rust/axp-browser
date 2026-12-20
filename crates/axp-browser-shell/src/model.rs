@@ -1,6 +1,7 @@
 //! Desktop shell state model (`Profile -> Workspace -> Tab`), split layouts,
 //! command palette, omnibox, find bar, glance modal, and DevTools state.
 
+use crate::devtools::DevToolsState;
 use crate::error::ShellError;
 use crate::palette::CommandPalette;
 use crate::tokens::{
@@ -331,66 +332,6 @@ pub struct FindBarState {
     pub active_match: usize,
     /// Total number of matches reported by the renderer.
     pub match_count: usize,
-}
-
-/// Active tab inside the developer tools panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DevToolsTab {
-    /// DOM tree inspector.
-    #[default]
-    Dom,
-    /// Computed CSS inspector.
-    Css,
-    /// Network request log.
-    Network,
-    /// JavaScript console output.
-    Console,
-    /// Script and asset sources debugger.
-    Sources,
-    /// Performance timeline profiler.
-    Performance,
-    /// Storage and cache inspector.
-    Storage,
-    /// AXP semantic projection inspector.
-    AxpSemantic,
-}
-
-impl DevToolsTab {
-    /// Ordered tabs displayed inside the DevTools dock tab strip.
-    pub const ALL: [Self; 8] = [
-        Self::Dom,
-        Self::Css,
-        Self::Network,
-        Self::Console,
-        Self::Sources,
-        Self::Performance,
-        Self::Storage,
-        Self::AxpSemantic,
-    ];
-
-    /// Short uppercase label for rendering in the DevTools tab strip.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Dom => "DOM",
-            Self::Css => "CSS",
-            Self::Network => "NET",
-            Self::Console => "CON",
-            Self::Sources => "SRC",
-            Self::Performance => "PERF",
-            Self::Storage => "STOR",
-            Self::AxpSemantic => "AXP",
-        }
-    }
-}
-
-/// Developer tools drawer state.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct DevToolsState {
-    /// Whether the DevTools drawer is visible.
-    pub open: bool,
-    /// Currently selected DevTools panel tab.
-    pub active_tab: DevToolsTab,
 }
 
 /// Profile container holding metadata and workspaces.

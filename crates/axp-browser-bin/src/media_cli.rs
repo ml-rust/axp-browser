@@ -362,6 +362,7 @@ pub async fn stream_async(
                     height: ch,
                 },
                 byte_len,
+                devtools: None,
             };
             let packet = build_redacted_frame_packet(meta, rgba.clone(), &sensitive_rects)
                 .map_err(|err| err.to_string())?;

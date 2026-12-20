@@ -4,6 +4,7 @@
 mod ai;
 mod backend;
 mod capabilities;
+mod devtools;
 mod error;
 mod ext;
 mod lifecycle;
@@ -19,6 +20,10 @@ pub use capabilities::{
     BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND, BROWSER_OBSERVE, BROWSER_OPEN,
     BROWSER_QUERY, BROWSER_TRANSFER, BROWSER_WAIT, ControlAction, ControlOwner,
     axp_protocol_version,
+};
+pub use devtools::{
+    DevToolsConsoleEntry, DevToolsDomNode, DevToolsNetworkEntry, DevToolsPerfMetrics,
+    DevToolsSnapshot, DevToolsSourceEntry, DevToolsStorageEntry, MAX_DEVTOOLS_ROWS,
 };
 pub use error::ProtoError;
 pub use ext::{ExtensionCapability, ExtensionId, ExtensionKind, ext_capability_name};
