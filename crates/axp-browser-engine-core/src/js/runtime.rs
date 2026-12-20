@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::{JsArray, JsPromise};
+use boa_engine::object::builtins::{AlignedVec, JsArray, JsArrayBuffer, JsPromise};
 use boa_engine::property::{Attribute, PropertyKey};
 use boa_engine::{
     Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
@@ -92,8 +92,12 @@ pub struct JsFetchResponse {
     pub url: String,
     /// Response headers as `(name, value)` pairs.
     pub headers: Vec<(String, String)>,
-    /// UTF-8 response body text.
+    /// UTF-8 lossy response body text.
     pub body: String,
+    /// Exact raw response body bytes without UTF-8 loss.
+    pub body_bytes: Vec<u8>,
+    /// Whether the underlying request timed out before completing.
+    pub timed_out: bool,
 }
 
 /// Summary returned after evaluating inline document scripts or ad-hoc JavaScript.
@@ -338,6 +342,8 @@ struct FetchHeadersData {
 struct FetchResponseData {
     #[unsafe_ignore_trace]
     body: String,
+    #[unsafe_ignore_trace]
+    body_bytes: Vec<u8>,
 }
 
 struct ParsedFetchInit {
@@ -345,6 +351,7 @@ struct ParsedFetchInit {
     headers: Vec<(String, String)>,
     body: Option<String>,
     aborted: bool,
+    with_credentials: bool,
 }
 
 /// Host-brokered `fetch(input, init?)` returning a settled `Promise<Response>`.
@@ -362,6 +369,7 @@ pub(crate) fn global_fetch(
         headers: request_headers,
         body: request_body,
         aborted,
+        with_credentials,
     } = match parse_fetch_init(args.get_or_undefined(1), max_bytes, context)? {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -382,6 +390,7 @@ pub(crate) fn global_fetch(
             Some(mut resp) => {
                 if method == "HEAD" {
                     resp.body.clear();
+                    resp.body_bytes.clear();
                 }
                 let obj = build_fetch_response_object(resp, context);
                 Ok(JsPromise::resolve(obj, context).into())
@@ -400,6 +409,8 @@ pub(crate) fn global_fetch(
             &method,
             request_headers,
             request_body.map(String::into_bytes),
+            with_credentials,
+            None,
         )
     })?;
     match cached {
@@ -411,6 +422,7 @@ pub(crate) fn global_fetch(
         Some(mut resp) => {
             if method == "HEAD" {
                 resp.body.clear();
+                resp.body_bytes.clear();
             }
             let obj = build_fetch_response_object(resp, context);
             Ok(JsPromise::resolve(obj, context).into())
@@ -434,6 +446,7 @@ fn parse_fetch_init(
             headers: Vec::new(),
             body: None,
             aborted: false,
+            with_credentials: false,
         }));
     }
     let Some(init_obj) = init_val.as_object() else {
@@ -449,6 +462,13 @@ fn parse_fetch_init(
         })
         .transpose()?
         .unwrap_or(false);
+
+    let credentials_val = init_obj.get(js_string!("credentials"), context)?;
+    let with_credentials = if credentials_val.is_undefined() || credentials_val.is_null() {
+        false
+    } else {
+        credentials_val.to_string(context)?.to_std_string_escaped() == "include"
+    };
 
     let method_val = init_obj.get(js_string!("method"), context)?;
     let method = if method_val.is_undefined() || method_val.is_null() {
@@ -482,6 +502,7 @@ fn parse_fetch_init(
         headers,
         body,
         aborted,
+        with_credentials,
     }))
 }
 
@@ -634,26 +655,37 @@ fn build_fetch_response_object(resp: JsFetchResponse, context: &mut Context) -> 
     .build();
     let ok = (200..300).contains(&resp.status);
     let attrs = Attribute::READONLY | Attribute::ENUMERABLE;
-    ObjectInitializer::with_native_data(FetchResponseData { body: resp.body }, context)
-        .property(js_string!("ok"), JsValue::from(ok), attrs)
-        .property(
-            js_string!("status"),
-            JsValue::from(i32::from(resp.status)),
-            attrs,
-        )
-        .property(js_string!("url"), JsString::from(resp.url), attrs)
-        .property(js_string!("headers"), headers_obj, attrs)
-        .function(
-            NativeFunction::from_fn_ptr(fetch_response_text),
-            js_string!("text"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(fetch_response_json),
-            js_string!("json"),
-            0,
-        )
-        .build()
+    ObjectInitializer::with_native_data(
+        FetchResponseData {
+            body: resp.body,
+            body_bytes: resp.body_bytes,
+        },
+        context,
+    )
+    .property(js_string!("ok"), JsValue::from(ok), attrs)
+    .property(
+        js_string!("status"),
+        JsValue::from(i32::from(resp.status)),
+        attrs,
+    )
+    .property(js_string!("url"), JsString::from(resp.url), attrs)
+    .property(js_string!("headers"), headers_obj, attrs)
+    .function(
+        NativeFunction::from_fn_ptr(fetch_response_text),
+        js_string!("text"),
+        0,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(fetch_response_json),
+        js_string!("json"),
+        0,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(fetch_response_array_buffer),
+        js_string!("arrayBuffer"),
+        0,
+    )
+    .build()
 }
 
 fn with_fetch_headers<R>(
@@ -732,6 +764,24 @@ fn fetch_response_json(
         )
         .into()),
     }
+}
+
+fn fetch_response_array_buffer(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid Response receiver"))?;
+    let bytes = obj
+        .downcast_ref::<FetchResponseData>()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid Response receiver"))?
+        .body_bytes
+        .clone();
+    let block = AlignedVec::from_iter(0, bytes.iter().copied());
+    let buf = JsArrayBuffer::from_byte_block(block, context)?;
+    Ok(JsPromise::resolve(JsValue::from(buf), context).into())
 }
 
 #[cfg(test)]
@@ -831,6 +881,8 @@ mod tests {
                 method: "GET".to_owned(),
                 headers: Vec::new(),
                 body: None,
+                with_credentials: false,
+                timeout_ms: None,
             }]
         );
         assert_eq!(text_by_id(&dom, "err"), "fetch target not prefetched");
@@ -868,6 +920,8 @@ mod tests {
                     ("X-Token".to_owned(), "abc".to_owned()),
                 ],
                 body: Some(br#"{"name":"widget"}"#.to_vec()),
+                with_credentials: false,
+                timeout_ms: None,
             }]
         );
         assert_eq!(text_by_id(&dom, "err"), "fetch target not prefetched");
@@ -888,6 +942,8 @@ mod tests {
             url: "https://example.test/api/submit".to_owned(),
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: r#"{"saved":true}"#.to_owned(),
+            body_bytes: br#"{"saved":true}"#.to_vec(),
+            timed_out: false,
         };
         cache.insert(
             (
@@ -972,6 +1028,8 @@ mod tests {
                 url: "https://example.test/api/item".to_owned(),
                 headers: Vec::new(),
                 body: "from-get".to_owned(),
+                body_bytes: b"from-get".to_vec(),
+                timed_out: false,
             },
         );
         cache.insert(
@@ -985,6 +1043,8 @@ mod tests {
                 url: "https://example.test/api/item".to_owned(),
                 headers: Vec::new(),
                 body: "from-post".to_owned(),
+                body_bytes: b"from-post".to_vec(),
+                timed_out: false,
             },
         );
         cache.insert(
@@ -998,6 +1058,8 @@ mod tests {
                 url: "https://example.test/api/down".to_owned(),
                 headers: Vec::new(),
                 body: String::new(),
+                body_bytes: Vec::new(),
+                timed_out: false,
             },
         );
         let script = r#"
@@ -1103,6 +1165,8 @@ mod tests {
                 url: "https://example.test/api/echo".to_owned(),
                 headers: Vec::new(),
                 body: "echo:alpha".to_owned(),
+                body_bytes: b"echo:alpha".to_vec(),
+                timed_out: false,
             },
         );
         cache.insert(
@@ -1116,6 +1180,8 @@ mod tests {
                 url: "https://example.test/api/echo".to_owned(),
                 headers: Vec::new(),
                 body: "echo:beta".to_owned(),
+                body_bytes: b"echo:beta".to_vec(),
+                timed_out: false,
             },
         );
         let script = r#"
@@ -1156,6 +1222,8 @@ mod tests {
                 url: "https://example.test/api/submit".to_owned(),
                 headers: Vec::new(),
                 body: "empty-body-response".to_owned(),
+                body_bytes: b"empty-body-response".to_vec(),
+                timed_out: false,
             },
         );
         let script = r#"
@@ -1181,6 +1249,8 @@ mod tests {
                 method: "POST".to_owned(),
                 headers: Vec::new(),
                 body: Some(b"non-empty".to_vec()),
+                with_credentials: false,
+                timeout_ms: None,
             }]
         );
     }
@@ -1296,6 +1366,8 @@ mod tests {
                 url: "https://example.test/api/info".to_owned(),
                 headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
                 body: r#"{"ok":true}"#.to_owned(),
+                body_bytes: br#"{"ok":true}"#.to_vec(),
+                timed_out: false,
             },
         );
         cache.insert(
@@ -1309,6 +1381,8 @@ mod tests {
                 url: "https://example.test/api/echo".to_owned(),
                 headers: vec![("X-Reply".to_owned(), "yes".to_owned())],
                 body: "echo:hello".to_owned(),
+                body_bytes: b"echo:hello".to_vec(),
+                timed_out: false,
             },
         );
         let script = r#"
@@ -1379,6 +1453,8 @@ mod tests {
                 url: "https://example.test/api/down".to_owned(),
                 headers: Vec::new(),
                 body: String::new(),
+                body_bytes: Vec::new(),
+                timed_out: false,
             },
         );
         let script = r#"
@@ -1415,6 +1491,68 @@ mod tests {
                 method: "POST".to_owned(),
                 headers: vec![("X-Test".to_owned(), "ok".to_owned())],
                 body: Some(b"payload".to_vec()),
+                with_credentials: false,
+                timeout_ms: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn fetch_array_buffer_preserves_non_utf8_bytes_and_credentials_include() {
+        let html = r#"<!doctype html><html><body>
+            <div id="bin">pending</div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let raw = vec![0xFFu8, 0x00, 0xFE, 0x01];
+        let mut cache = HashMap::new();
+        cache.insert(
+            (
+                "GET".to_owned(),
+                "https://example.test/api/raw".to_owned(),
+                String::new(),
+            ),
+            JsFetchResponse {
+                status: 200,
+                url: "https://example.test/api/raw".to_owned(),
+                headers: vec![(
+                    "content-type".to_owned(),
+                    "application/octet-stream".to_owned(),
+                )],
+                body: String::from_utf8_lossy(&raw).into_owned(),
+                body_bytes: raw,
+                timed_out: false,
+            },
+        );
+        let script = r#"
+            fetch('/api/raw')
+                .then(function(r) { return r.arrayBuffer(); })
+                .then(function(buf) {
+                    var bytes = new Uint8Array(buf);
+                    document.getElementById('bin').textContent =
+                        String(buf instanceof ArrayBuffer) + ':' +
+                        Array.from(bytes).join(',');
+                });
+            fetch('/api/auth', { credentials: 'include' }).catch(function() {});
+        "#;
+        let (outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &cache,
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(text_by_id(&dom, "bin"), "true:255,0,254,1");
+        assert_eq!(
+            outcome.pending_fetches,
+            vec![JsPendingFetch {
+                url: "https://example.test/api/auth".to_owned(),
+                method: "GET".to_owned(),
+                headers: Vec::new(),
+                body: None,
+                with_credentials: true,
+                timeout_ms: None,
             }]
         );
     }

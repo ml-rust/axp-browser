@@ -225,6 +225,8 @@ pub(super) fn append_pending_fetch_hints(
             method: Some(pf.method.clone()),
             headers: pf.headers.clone(),
             body: pf.body.clone(),
+            with_credentials: pf.with_credentials,
+            timeout_ms: pf.timeout_ms,
         });
     }
 }

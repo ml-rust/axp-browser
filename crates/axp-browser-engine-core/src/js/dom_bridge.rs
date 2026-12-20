@@ -38,6 +38,10 @@ pub struct JsPendingFetch {
     pub headers: Vec<(String, String)>,
     /// Optional raw request body bytes.
     pub body: Option<Vec<u8>>,
+    /// Whether to include credentials (cookies) on cross-origin requests.
+    pub with_credentials: bool,
+    /// Optional request timeout in milliseconds.
+    pub timeout_ms: Option<u32>,
 }
 
 /// Mutable DOM and side-effect state shared across JS host callbacks.
@@ -98,6 +102,8 @@ impl DomBridgeState {
         method: &str,
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
+        with_credentials: bool,
+        timeout_ms: Option<u32>,
     ) -> Option<JsFetchResponse> {
         let normalized_method = method.to_ascii_uppercase();
         let body_hash = body.as_deref().map_or_else(String::new, fnv1a_64_hex);
@@ -128,6 +134,8 @@ impl DomBridgeState {
                 method: normalized_method,
                 headers,
                 body,
+                with_credentials,
+                timeout_ms,
             });
         }
         None
@@ -686,6 +694,8 @@ pub(crate) fn decode_data_url(raw_url: &str, max_bytes: usize) -> Option<JsFetch
         url: raw_url.to_owned(),
         headers: vec![("content-type".to_owned(), content_type)],
         body,
+        body_bytes: bytes,
+        timed_out: false,
     })
 }
 

@@ -1,6 +1,7 @@
 //! Host network bridge routing HTTP/HTTPS navigation and POST requests through `NetworkClient`.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axp_browser_ipc::{MAX_FRAME_BYTES, WireSubresourceHint, WireSubresourceKind};
 use axp_browser_net::{
@@ -16,6 +17,8 @@ const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_SUBRESOURCE_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_SUBRESOURCES: usize = 4;
 const MAX_FETCH_RESPONSE_HEADERS: usize = 64;
+const MIN_FETCH_TIMEOUT_MS: u32 = 1;
+const MAX_FETCH_TIMEOUT_MS: u32 = 30_000;
 const CORS_SAFELISTED_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
     "content-language",
@@ -35,6 +38,7 @@ pub(crate) struct FetchedSubresource {
     pub(crate) body: Vec<u8>,
     pub(crate) method: Option<String>,
     pub(crate) body_hash: Option<String>,
+    pub(crate) timed_out: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,14 +284,17 @@ fn is_forbidden_fetch_header(lower: &str) -> bool {
     lower.starts_with("x-axp-") || lower == "set-cookie" || lower == "set-cookie2"
 }
 
-fn parse_exposed_headers(headers: &[(String, String)]) -> (bool, Vec<String>) {
+fn parse_exposed_headers(
+    headers: &[(String, String)],
+    with_credentials: bool,
+) -> (bool, Vec<String>) {
     let (mut allow_all, mut exposed) = (false, Vec::new());
     for (name, value) in headers {
         if !name.eq_ignore_ascii_case("access-control-expose-headers") {
             continue;
         }
         for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            if token == "*" {
+            if token == "*" && !with_credentials {
                 allow_all = true;
             } else {
                 exposed.push(token.to_ascii_lowercase());
@@ -297,12 +304,20 @@ fn parse_exposed_headers(headers: &[(String, String)]) -> (bool, Vec<String>) {
     (allow_all, exposed)
 }
 
+fn has_allow_credentials_true(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("access-control-allow-credentials")
+            && value.trim().eq_ignore_ascii_case("true")
+    })
+}
+
 pub(crate) fn sanitize_fetch_response_headers(
     headers: &[(String, String)],
     is_cross_origin: bool,
+    with_credentials: bool,
 ) -> Vec<(String, String)> {
     let (allow_all, exposed) = if is_cross_origin {
-        parse_exposed_headers(headers)
+        parse_exposed_headers(headers, with_credentials)
     } else {
         (false, Vec::new())
     };
@@ -337,6 +352,7 @@ fn failed_fetch_subresource(
     raw_url: String,
     method: String,
     body_hash: Option<String>,
+    timed_out: bool,
 ) -> FetchedSubresource {
     FetchedSubresource {
         kind: WireSubresourceKind::Fetch,
@@ -347,6 +363,7 @@ fn failed_fetch_subresource(
         body: Vec::new(),
         method: Some(method),
         body_hash,
+        timed_out,
     }
 }
 
@@ -364,7 +381,56 @@ fn record_failed_fetch(
             hint.raw_url.clone(),
             method,
             body_hash,
+            false,
         ));
+    }
+}
+
+type RawSubresourceResponse = (u16, Option<String>, Vec<(String, String)>, Vec<u8>);
+
+enum SubresourceSendOutcome {
+    Response(RawSubresourceResponse),
+    TimedOut,
+    Failed,
+}
+
+async fn send_subresource_request(
+    ctx: &FetchCtx,
+    request: NetworkRequest,
+    resolved: &str,
+    use_dedup: bool,
+    timeout_ms: Option<u32>,
+) -> SubresourceSendOutcome {
+    let fut = async {
+        if use_dedup {
+            let key =
+                SingleFlightKey::new(ctx.profile.clone(), ctx.cookie_origin.clone(), resolved);
+            ctx.client.send_deduped_get(key, request).await.map(|resp| {
+                let ct = response_content_type(&resp.headers).map(str::to_owned);
+                (resp.status, ct, resp.headers.clone(), resp.body.clone())
+            })
+        } else {
+            ctx.client.send(request).await.map(|resp| {
+                let ct = response_content_type(&resp.headers).map(str::to_owned);
+                (resp.status, ct, resp.headers, resp.body)
+            })
+        }
+    };
+    let result = match timeout_ms {
+        Some(ms) => {
+            let dur = Duration::from_millis(u64::from(
+                ms.clamp(MIN_FETCH_TIMEOUT_MS, MAX_FETCH_TIMEOUT_MS),
+            ));
+            match tokio::time::timeout(dur, fut).await {
+                Ok(res) => res,
+                Err(_) => return SubresourceSendOutcome::TimedOut,
+            }
+        }
+        None => fut.await,
+    };
+    match result {
+        Ok(resp) => SubresourceSendOutcome::Response(resp),
+        Err(_) => SubresourceSendOutcome::Failed,
     }
 }
 
@@ -377,34 +443,50 @@ async fn fetch_single_subresource(
     let method_str = normalized_fetch_method(hint.method.as_deref());
     let body_hash = fetch_body_hash(hint.kind, hint.body.as_deref());
     let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
-        return is_fetch.then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash));
+        return is_fetch
+            .then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash, false));
     };
     let is_cross_origin = parse_origin(&resolved).map(|o| format_origin(&o)) != ctx.page_origin;
-    let use_dedup = method == Method::GET && hint.headers.is_empty() && hint.body.is_none();
+    let cookie_context = if is_fetch && is_cross_origin && !hint.with_credentials {
+        None
+    } else {
+        Some((ctx.profile.clone(), ctx.cookie_origin.clone()))
+    };
+    let use_dedup = method == Method::GET
+        && hint.headers.is_empty()
+        && hint.body.is_none()
+        && !(is_fetch && is_cross_origin);
+    let timeout_ms = is_fetch.then_some(hint.timeout_ms).flatten();
     let request = NetworkRequest {
         method,
         url: resolved.clone(),
         headers: hint.headers,
         body: hint.body,
         max_body_bytes: Some(MAX_SUBRESOURCE_BYTES),
-        cookie_context: Some((ctx.profile.clone(), ctx.cookie_origin.clone())),
-        cors_request_origin: ctx.page_origin,
+        cookie_context,
+        cors_request_origin: ctx.page_origin.clone(),
     };
-    let result = if use_dedup {
-        let key = SingleFlightKey::new(ctx.profile, ctx.cookie_origin, &resolved);
-        ctx.client.send_deduped_get(key, request).await.map(|resp| {
-            let ct = response_content_type(&resp.headers).map(str::to_owned);
-            (resp.status, ct, resp.headers.clone(), resp.body.clone())
-        })
-    } else {
-        ctx.client.send(request).await.map(|resp| {
-            let ct = response_content_type(&resp.headers).map(str::to_owned);
-            (resp.status, ct, resp.headers, resp.body)
-        })
-    };
-    let Ok((status, content_type, headers, body)) = result else {
-        return is_fetch.then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash));
-    };
+    let (status, content_type, headers, body) =
+        match send_subresource_request(&ctx, request, &resolved, use_dedup, timeout_ms).await {
+            SubresourceSendOutcome::Response(resp) => resp,
+            SubresourceSendOutcome::TimedOut => {
+                return is_fetch
+                    .then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash, true));
+            }
+            SubresourceSendOutcome::Failed => {
+                return is_fetch
+                    .then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash, false));
+            }
+        };
+    if is_fetch && is_cross_origin && hint.with_credentials && !has_allow_credentials_true(&headers)
+    {
+        return Some(failed_fetch_subresource(
+            hint.raw_url,
+            method_str,
+            body_hash,
+            false,
+        ));
+    }
     if !is_fetch && !(200..300).contains(&status) {
         return None;
     }
@@ -414,13 +496,14 @@ async fn fetch_single_subresource(
         status,
         content_type,
         headers: if is_fetch {
-            sanitize_fetch_response_headers(&headers, is_cross_origin)
+            sanitize_fetch_response_headers(&headers, is_cross_origin, hint.with_credentials)
         } else {
             Vec::new()
         },
         body,
         method: is_fetch.then_some(method_str),
         body_hash,
+        timed_out: false,
     })
 }
 
@@ -521,6 +604,9 @@ pub(crate) fn build_subresource_headers(
     }
     if let Some(hash) = &item.body_hash {
         headers.push(("x-axp-body-hash".to_owned(), hash.clone()));
+    }
+    if item.timed_out {
+        headers.push(("x-axp-timeout".to_owned(), "1".to_owned()));
     }
     if let Some(ct) = &item.content_type {
         headers.push(("content-type".to_owned(), ct.clone()));
@@ -652,6 +738,7 @@ mod tests {
             body: br#"{"items":[]}"#.to_vec(),
             method: Some("GET".to_owned()),
             body_hash: None,
+            timed_out: false,
         };
         let headers = build_subresource_headers(&item, 42);
         assert!(headers.contains(&("x-axp-kind".to_owned(), "fetch".to_owned())));
@@ -674,6 +761,7 @@ mod tests {
             body: br#"{"ok":true}"#.to_vec(),
             method: Some("POST".to_owned()),
             body_hash: None,
+            timed_out: false,
         };
         let post_headers = build_subresource_headers(&post_item, 7);
         assert!(post_headers.contains(&("x-axp-method".to_owned(), "POST".to_owned())));
@@ -687,6 +775,7 @@ mod tests {
             body: Vec::new(),
             method: None,
             body_hash: None,
+            timed_out: false,
         };
         let img_headers = build_subresource_headers(&img_item, 7);
         assert!(!img_headers.iter().any(|(k, _)| k == "x-axp-method"));
@@ -707,6 +796,7 @@ mod tests {
             body: br#"{"ok":true}"#.to_vec(),
             method: Some("POST".to_owned()),
             body_hash: expected_hash,
+            timed_out: false,
         };
         let post_headers = build_subresource_headers(&post_item, 3);
         assert!(
@@ -722,6 +812,7 @@ mod tests {
             body: Vec::new(),
             method: Some("POST".to_owned()),
             body_hash: fnv1a_64_hex(b""),
+            timed_out: false,
         };
         let empty_headers = build_subresource_headers(&empty_post_item, 3);
         assert!(!empty_headers.iter().any(|(k, _)| k == "x-axp-body-hash"));
@@ -735,6 +826,7 @@ mod tests {
             body: Vec::new(),
             method: Some("GET".to_owned()),
             body_hash: None,
+            timed_out: false,
         };
         let get_headers = build_subresource_headers(&get_item, 3);
         assert!(!get_headers.iter().any(|(k, _)| k == "x-axp-body-hash"));
@@ -1094,6 +1186,8 @@ mod tests {
                 ("content-type".to_owned(), "application/json".to_owned()),
             ],
             body: Some(payload),
+            with_credentials: false,
+            timeout_ms: None,
         }];
 
         let (fetched, failures) =
@@ -1186,6 +1280,8 @@ mod tests {
                 method: Some("post".to_owned()),
                 headers: Vec::new(),
                 body: Some(br#"{"a":1}"#.to_vec()),
+                with_credentials: false,
+                timeout_ms: None,
             },
             WireSubresourceHint::get(WireSubresourceKind::Image, "/logo.png"),
             WireSubresourceHint::get(WireSubresourceKind::Fetch, "javascript:void(0)"),
@@ -1225,6 +1321,8 @@ mod tests {
                 method: Some("post".to_owned()),
                 headers: Vec::new(),
                 body: Some(b"a".to_vec()),
+                with_credentials: false,
+                timeout_ms: None,
             },
             WireSubresourceHint::get(WireSubresourceKind::Fetch, "https://example.com/get"),
             WireSubresourceHint::get(WireSubresourceKind::Image, "https://example.com/img.png"),
@@ -1312,7 +1410,7 @@ mod tests {
             ("X-Axp-Url".to_owned(), "spoofed".to_owned()),
         ];
 
-        let cross = sanitize_fetch_response_headers(&raw, true);
+        let cross = sanitize_fetch_response_headers(&raw, true, false);
         assert!(cross.contains(&("content-type".to_owned(), "application/json".to_owned())));
         assert!(cross.contains(&("cache-control".to_owned(), "no-cache".to_owned())));
         assert!(cross.contains(&("x-public-hdr".to_owned(), "visible".to_owned())));
@@ -1321,7 +1419,7 @@ mod tests {
         assert!(!cross.iter().any(|(k, _)| k == "set-cookie2"));
         assert!(!cross.iter().any(|(k, _)| k.starts_with("x-axp-")));
 
-        let same = sanitize_fetch_response_headers(&raw, false);
+        let same = sanitize_fetch_response_headers(&raw, false, false);
         assert!(same.contains(&("x-public-hdr".to_owned(), "visible".to_owned())));
         assert!(same.contains(&("x-secret-hdr".to_owned(), "hidden".to_owned())));
         assert!(!same.iter().any(|(k, _)| k == "content-type"));
@@ -1335,10 +1433,155 @@ mod tests {
             ("Set-Cookie".to_owned(), "sid=1".to_owned()),
             ("X-Axp-Kind".to_owned(), "spoof".to_owned()),
         ];
-        let wildcard = sanitize_fetch_response_headers(&wildcard_raw, true);
+        let wildcard = sanitize_fetch_response_headers(&wildcard_raw, true, false);
         assert!(wildcard.contains(&("x-secret-hdr".to_owned(), "allowed-by-star".to_owned())));
         assert!(!wildcard.iter().any(|(k, _)| k == "set-cookie"));
         assert!(!wildcard.iter().any(|(k, _)| k.starts_with("x-axp-")));
+    }
+
+    #[test]
+    fn sanitize_fetch_response_headers_credentialed_wildcard_is_literal() {
+        let raw = vec![
+            ("Cache-Control".to_owned(), "no-store".to_owned()),
+            ("X-Secret-Hdr".to_owned(), "hidden-when-cred".to_owned()),
+            ("X-Public-Hdr".to_owned(), "named".to_owned()),
+            (
+                "Access-Control-Expose-Headers".to_owned(),
+                "*, X-Public-Hdr".to_owned(),
+            ),
+            ("Set-Cookie".to_owned(), "sid=1".to_owned()),
+        ];
+
+        let uncred = sanitize_fetch_response_headers(&raw, true, false);
+        assert!(uncred.contains(&("x-secret-hdr".to_owned(), "hidden-when-cred".to_owned())));
+        assert!(uncred.contains(&("x-public-hdr".to_owned(), "named".to_owned())));
+        assert!(!uncred.iter().any(|(k, _)| k == "set-cookie"));
+
+        let cred = sanitize_fetch_response_headers(&raw, true, true);
+        assert!(cred.contains(&("cache-control".to_owned(), "no-store".to_owned())));
+        assert!(cred.contains(&("x-public-hdr".to_owned(), "named".to_owned())));
+        assert!(!cred.iter().any(|(k, _)| k == "x-secret-hdr"));
+        assert!(!cred.iter().any(|(k, _)| k == "set-cookie"));
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_credentialed_cross_origin_requires_allow_credentials() {
+        let missing_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind missing-acac listener");
+        let missing_addr = missing_listener.local_addr().expect("missing addr");
+        let ok_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ok-acac listener");
+        let ok_addr = ok_listener.local_addr().expect("ok addr");
+
+        let base_origin = "http://127.0.0.1:1".to_owned();
+        let base_origin_missing = base_origin.clone();
+        let missing_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = missing_listener.accept().await {
+                let _ = read_full_http_request(&mut stream).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: {base_origin_missing}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let base_origin_ok = base_origin.clone();
+        let ok_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = ok_listener.accept().await {
+                let _ = read_full_http_request(&mut stream).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: {base_origin_ok}\r\nAccess-Control-Allow-Credentials: TRUE\r\nAccess-Control-Expose-Headers: *\r\nX-Secret-Hdr: hidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let base_url = format!("{base_origin}/index.html");
+        let hints = vec![
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Fetch,
+                raw_url: format!("http://{missing_addr}/no-acac"),
+                method: Some("GET".to_owned()),
+                headers: Vec::new(),
+                body: None,
+                with_credentials: true,
+                timeout_ms: None,
+            },
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Fetch,
+                raw_url: format!("http://{ok_addr}/with-acac"),
+                method: Some("GET".to_owned()),
+                headers: Vec::new(),
+                body: None,
+                with_credentials: true,
+                timeout_ms: None,
+            },
+        ];
+
+        let (fetched, failures) =
+            fetch_page_subresources(&client, &base_url, hints, false, "default").await;
+        missing_srv.abort();
+        ok_srv.abort();
+
+        assert_eq!(failures, 1);
+        assert_eq!(fetched.len(), 2);
+
+        assert_eq!(fetched[0].status, 0);
+        assert!(!fetched[0].timed_out);
+        assert!(fetched[0].body.is_empty());
+
+        assert_eq!(fetched[1].status, 200);
+        assert!(!fetched[1].timed_out);
+        let ok_hdrs = build_subresource_headers(&fetched[1], 1);
+        assert!(!ok_hdrs.iter().any(|(k, _)| k == "x-secret-hdr"));
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_enforces_fetch_timeout_ms() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind delayed listener");
+        let addr = listener.local_addr().expect("delayed addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_full_http_request(&mut stream).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let base_url = format!("http://{addr}/index.html");
+        let hints = vec![WireSubresourceHint {
+            kind: WireSubresourceKind::Fetch,
+            raw_url: "/slow".to_owned(),
+            method: Some("GET".to_owned()),
+            headers: Vec::new(),
+            body: None,
+            with_credentials: false,
+            timeout_ms: Some(25),
+        }];
+
+        let (fetched, failures) =
+            fetch_page_subresources(&client, &base_url, hints, false, "default").await;
+        server.abort();
+
+        assert_eq!(failures, 1);
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].kind, WireSubresourceKind::Fetch);
+        assert_eq!(fetched[0].raw_url, "/slow");
+        assert_eq!(fetched[0].status, 0);
+        assert!(fetched[0].timed_out);
+        assert!(fetched[0].body.is_empty());
+
+        let hdrs = build_subresource_headers(&fetched[0], 9);
+        assert!(hdrs.contains(&("x-axp-timeout".to_owned(), "1".to_owned())));
     }
 
     #[tokio::test]

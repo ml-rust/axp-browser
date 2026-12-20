@@ -1,6 +1,6 @@
 //! Host-brokered `XMLHttpRequest` bindings for `boa_engine`.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -32,6 +32,7 @@ struct XhrInner {
     with_credentials: bool,
     request_headers: Vec<(String, String)>,
     response_headers: Vec<(String, String)>,
+    response_text: String,
     ready_state: u8,
 }
 
@@ -91,6 +92,8 @@ pub(crate) fn install_xml_http_request(
 fn xhr_ctor(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let attrs = Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
     let accessor_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
+    let response_text_getter =
+        make_accessor_fn(context, "get responseText", 0, xhr_get_response_text);
     let response_type_getter =
         make_accessor_fn(context, "get responseType", 0, xhr_get_response_type);
     let response_type_setter =
@@ -106,12 +109,18 @@ fn xhr_ctor(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResu
         .property(js_string!("status"), JsValue::from(0), attrs)
         .property(js_string!("statusText"), js_string!(""), attrs)
         .property(js_string!("responseURL"), js_string!(""), attrs)
-        .property(js_string!("responseText"), js_string!(""), attrs)
         .property(js_string!("response"), js_string!(""), attrs)
         .property(js_string!("onload"), JsValue::null(), attrs)
         .property(js_string!("onerror"), JsValue::null(), attrs)
         .property(js_string!("onabort"), JsValue::null(), attrs)
+        .property(js_string!("ontimeout"), JsValue::null(), attrs)
         .property(js_string!("onreadystatechange"), JsValue::null(), attrs)
+        .accessor(
+            js_string!("responseText"),
+            Some(response_text_getter),
+            None,
+            accessor_attrs,
+        )
         .accessor(
             js_string!("responseType"),
             Some(response_type_getter),
@@ -187,15 +196,46 @@ fn require_xhr_object(this: &JsValue) -> JsResult<(JsObject, Rc<RefCell<XhrInner
     Ok((obj, inner))
 }
 
+fn borrow_xhr(inner_rc: &RefCell<XhrInner>) -> JsResult<Ref<'_, XhrInner>> {
+    inner_rc.try_borrow().map_err(|_| {
+        JsNativeError::error()
+            .with_message("XMLHttpRequest re-entrancy error")
+            .into()
+    })
+}
+
+fn borrow_xhr_mut(inner_rc: &RefCell<XhrInner>) -> JsResult<RefMut<'_, XhrInner>> {
+    inner_rc.try_borrow_mut().map_err(|_| {
+        JsNativeError::error()
+            .with_message("XMLHttpRequest re-entrancy error")
+            .into()
+    })
+}
+
+fn xhr_get_response_text(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (_this_obj, inner_rc) = require_xhr_object(this)?;
+    let inner = borrow_xhr(&inner_rc)?;
+    if !matches!(inner.response_type.as_str(), "" | "text") {
+        return Err(make_dom_exception_error(
+            context,
+            "responseText is only available when responseType is '' or 'text'",
+            "InvalidStateError",
+        ));
+    }
+    Ok(JsString::from(inner.response_text.as_str()).into())
+}
+
 fn xhr_get_response_type(
     this: &JsValue,
     _args: &[JsValue],
     _context: &mut Context,
 ) -> JsResult<JsValue> {
     let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    let inner = inner_rc
-        .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+    let inner = borrow_xhr(&inner_rc)?;
     Ok(JsString::from(inner.response_type.as_str()).into())
 }
 
@@ -207,29 +247,20 @@ fn xhr_set_response_type(
     let (_this_obj, inner_rc) = require_xhr_object(this)?;
     let raw = read_str_arg(args, 0, context)?;
     if matches!(raw.as_str(), "" | "text" | "json" | "arraybuffer") {
-        let mut inner = inner_rc
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
-        inner.response_type = raw;
+        borrow_xhr_mut(&inner_rc)?.response_type = raw;
     }
     Ok(JsValue::undefined())
 }
 
 fn xhr_get_timeout(this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
     let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    let inner = inner_rc
-        .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
-    Ok(JsValue::from(inner.timeout))
+    Ok(JsValue::from(borrow_xhr(&inner_rc)?.timeout))
 }
 
 fn xhr_set_timeout(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let (_this_obj, inner_rc) = require_xhr_object(this)?;
     let ms = args.get_or_undefined(0).to_u32(context)?;
-    let mut inner = inner_rc
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
-    inner.timeout = ms;
+    borrow_xhr_mut(&inner_rc)?.timeout = ms;
     Ok(JsValue::undefined())
 }
 
@@ -239,10 +270,7 @@ fn xhr_get_with_credentials(
     _context: &mut Context,
 ) -> JsResult<JsValue> {
     let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    let inner = inner_rc
-        .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
-    Ok(JsValue::from(inner.with_credentials))
+    Ok(JsValue::from(borrow_xhr(&inner_rc)?.with_credentials))
 }
 
 fn xhr_set_with_credentials(
@@ -252,10 +280,7 @@ fn xhr_set_with_credentials(
 ) -> JsResult<JsValue> {
     let (_this_obj, inner_rc) = require_xhr_object(this)?;
     let flag = args.get_or_undefined(0).to_boolean();
-    let mut inner = inner_rc
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
-    inner.with_credentials = flag;
+    borrow_xhr_mut(&inner_rc)?.with_credentials = flag;
     Ok(JsValue::undefined())
 }
 
@@ -268,9 +293,7 @@ fn xhr_override_mime_type(
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     let mime = read_str_arg(args, 0, context)?;
     check_string_limit(&mime, max_bytes, "XMLHttpRequest MIME type")?;
-    let mut inner = inner_rc
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+    let mut inner = borrow_xhr_mut(&inner_rc)?;
     if inner.ready_state >= 3 {
         return Err(make_dom_exception_error(
             context,
@@ -411,7 +434,6 @@ fn reset_xhr_response_props(
     this_obj.set(js_string!("status"), JsValue::from(0), false, context)?;
     this_obj.set(js_string!("statusText"), js_string!(""), false, context)?;
     this_obj.set(js_string!("responseURL"), js_string!(""), false, context)?;
-    this_obj.set(js_string!("responseText"), js_string!(""), false, context)?;
     this_obj.set(
         js_string!("response"),
         empty_response_for_type(response_type),
@@ -431,13 +453,12 @@ fn xhr_open(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
     let method =
         parse_fetch_method(&raw_method).map_err(|msg| JsNativeError::syntax().with_message(msg))?;
     let response_type = {
-        let mut inner = inner_rc
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+        let mut inner = borrow_xhr_mut(&inner_rc)?;
         inner.method = method;
         inner.url = url;
         inner.request_headers.clear();
         inner.response_headers.clear();
+        inner.response_text.clear();
         inner.ready_state = 1;
         inner.response_type.clone()
     };
@@ -458,9 +479,7 @@ fn xhr_set_request_header(
     check_string_limit(&name, max_bytes, "XMLHttpRequest header name")?;
     check_string_limit(&value, max_bytes, "XMLHttpRequest header value")?;
     validate_fetch_header_name(&name).map_err(|msg| JsNativeError::syntax().with_message(msg))?;
-    let mut inner = inner_rc
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+    let mut inner = borrow_xhr_mut(&inner_rc)?;
     if inner.ready_state != 1 {
         return Err(make_dom_exception_error(
             context,
@@ -477,13 +496,12 @@ fn xhr_set_request_header(
 fn xhr_abort(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let (this_obj, inner_rc) = require_xhr_object(this)?;
     let response_type = {
-        let mut inner = inner_rc
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+        let mut inner = borrow_xhr_mut(&inner_rc)?;
         inner.method.clear();
         inner.url.clear();
         inner.request_headers.clear();
         inner.response_headers.clear();
+        inner.response_text.clear();
         inner.ready_state = 0;
         inner.response_type.clone()
     };
@@ -513,12 +531,7 @@ fn set_xhr_ready_state(
     state: u8,
     context: &mut Context,
 ) -> JsResult<()> {
-    {
-        let mut inner = inner_rc
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
-        inner.ready_state = state;
-    }
+    borrow_xhr_mut(inner_rc)?.ready_state = state;
     this_obj.set(
         js_string!("readyState"),
         JsValue::from(i32::from(state)),
@@ -529,15 +542,13 @@ fn set_xhr_ready_state(
 }
 
 fn current_xhr_ready_state(inner_rc: &Rc<RefCell<XhrInner>>) -> JsResult<u8> {
-    let inner = inner_rc
-        .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
-    Ok(inner.ready_state)
+    Ok(borrow_xhr(inner_rc)?.ready_state)
 }
 
 fn compute_xhr_response_value(
     response_type: &str,
     body: &str,
+    body_bytes: &[u8],
     context: &mut Context,
 ) -> JsResult<JsValue> {
     match response_type {
@@ -546,7 +557,7 @@ fn compute_xhr_response_value(
             Err(_) => Ok(JsValue::null()),
         },
         "arraybuffer" => {
-            let block = AlignedVec::from_iter(0, body.as_bytes().iter().copied());
+            let block = AlignedVec::from_iter(0, body_bytes.iter().copied());
             let buf = JsArrayBuffer::from_byte_block(block, context)?;
             Ok(buf.into())
         }
@@ -563,11 +574,10 @@ fn complete_xhr_success(
 ) -> JsResult<()> {
     if method == "HEAD" {
         resp.body.clear();
+        resp.body_bytes.clear();
     }
     let response_type = {
-        let mut inner = inner_rc
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+        let mut inner = borrow_xhr_mut(inner_rc)?;
         inner.response_headers = resp.headers;
         inner.ready_state = 2;
         inner.response_type.clone()
@@ -602,13 +612,9 @@ fn complete_xhr_success(
         return Ok(());
     }
 
-    let response_val = compute_xhr_response_value(&response_type, &resp.body, context)?;
-    this_obj.set(
-        js_string!("responseText"),
-        JsString::from(resp.body),
-        false,
-        context,
-    )?;
+    let response_val =
+        compute_xhr_response_value(&response_type, &resp.body, &resp.body_bytes, context)?;
+    borrow_xhr_mut(inner_rc)?.response_text = resp.body;
     this_obj.set(js_string!("response"), response_val, false, context)?;
     set_xhr_ready_state(this_obj, inner_rc, 4, context)?;
     dispatch_xhr_event(this_obj, "onreadystatechange", "readystatechange", context)?;
@@ -618,16 +624,17 @@ fn complete_xhr_success(
     dispatch_xhr_event(this_obj, "onload", "load", context)
 }
 
-fn complete_xhr_error(
+fn complete_xhr_failure(
     this_obj: &JsObject,
     inner_rc: &Rc<RefCell<XhrInner>>,
+    prop_name: &str,
+    event_type: &str,
     context: &mut Context,
 ) -> JsResult<()> {
     let response_type = {
-        let mut inner = inner_rc
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+        let mut inner = borrow_xhr_mut(inner_rc)?;
         inner.response_headers.clear();
+        inner.response_text.clear();
         inner.ready_state = 4;
         inner.response_type.clone()
     };
@@ -636,17 +643,15 @@ fn complete_xhr_error(
     if current_xhr_ready_state(inner_rc)? == 0 {
         return Ok(());
     }
-    dispatch_xhr_event(this_obj, "onerror", "error", context)
+    dispatch_xhr_event(this_obj, prop_name, event_type, context)
 }
 
 fn xhr_send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let (this_obj, inner_rc) = require_xhr_object(this)?;
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     let body = parse_xhr_send_body(args, max_bytes, context)?;
-    let (method, url, request_headers) = {
-        let inner = inner_rc
-            .try_borrow()
-            .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+    let (method, url, request_headers, with_credentials, timeout_ms) = {
+        let inner = borrow_xhr(&inner_rc)?;
         if inner.ready_state != 1 {
             return Err(make_dom_exception_error(
                 context,
@@ -658,6 +663,8 @@ fn xhr_send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
             inner.method.clone(),
             inner.url.clone(),
             inner.request_headers.clone(),
+            inner.with_credentials,
+            (inner.timeout > 0).then_some(inner.timeout),
         )
     };
 
@@ -668,16 +675,26 @@ fn xhr_send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
         decode_data_url(&url, max_bytes)
     } else {
         with_bridge(context, |state| {
-            state.lookup_or_record_fetch(&url, &method, request_headers, body)
+            state.lookup_or_record_fetch(
+                &url,
+                &method,
+                request_headers,
+                body,
+                with_credentials,
+                timeout_ms,
+            )
         })?
     };
 
     match resolved {
+        Some(resp) if resp.timed_out => {
+            complete_xhr_failure(&this_obj, &inner_rc, "ontimeout", "timeout", context)?;
+        }
         Some(resp) if resp.status != 0 => {
             complete_xhr_success(&this_obj, &inner_rc, resp, &method, context)?;
         }
         _ => {
-            complete_xhr_error(&this_obj, &inner_rc, context)?;
+            complete_xhr_failure(&this_obj, &inner_rc, "onerror", "error", context)?;
         }
     }
     Ok(JsValue::undefined())
@@ -690,9 +707,7 @@ fn xhr_get_response_header(
 ) -> JsResult<JsValue> {
     let (_this_obj, inner_rc) = require_xhr_object(this)?;
     let name = read_str_arg(args, 0, context)?;
-    let inner = inner_rc
-        .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+    let inner = borrow_xhr(&inner_rc)?;
     if inner.ready_state < 2 {
         return Ok(JsValue::null());
     }
@@ -720,10 +735,8 @@ fn xhr_get_all_response_headers(
     _context: &mut Context,
 ) -> JsResult<JsValue> {
     let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    let inner = inner_rc
-        .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
-    if inner.ready_state < 2 || inner.response_headers.is_empty() {
+    let inner = borrow_xhr(&inner_rc)?;
+    if inner.ready_state < 2 {
         return Ok(js_string!("").into());
     }
     let mut grouped: BTreeMap<String, Vec<&str>> = BTreeMap::new();
@@ -732,6 +745,12 @@ fn xhr_get_all_response_headers(
             .entry(k.to_ascii_lowercase())
             .or_default()
             .push(v.trim());
+    }
+    if let Some(ref mime) = inner.override_mime {
+        grouped.insert("content-type".to_owned(), vec![mime.trim()]);
+    }
+    if grouped.is_empty() {
+        return Ok(js_string!("").into());
     }
     let mut out = String::new();
     for (k, vals) in grouped {
@@ -781,7 +800,7 @@ mod tests {
     use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
-    use crate::js::{JsFetchResponse, JsLimits, eval_script_on_dom_with_fetch};
+    use crate::js::{JsFetchResponse, JsLimits, JsPendingFetch, eval_script_on_dom_with_fetch};
 
     fn text_by_id(dom: &crate::dom::SlabDom, id: &str) -> String {
         let slot = dom
@@ -790,6 +809,29 @@ mod tests {
             .expect("element with id")
             .slot_index;
         dom.text_content(slot)
+    }
+
+    fn insert_get_response(
+        cache: &mut HashMap<(String, String, String), JsFetchResponse>,
+        url: &str,
+        status: u16,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) {
+        cache.insert(
+            ("GET".to_owned(), url.to_owned(), String::new()),
+            JsFetchResponse {
+                status,
+                url: url.to_owned(),
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                body: body.to_owned(),
+                body_bytes: body.as_bytes().to_vec(),
+                timed_out: false,
+            },
+        );
     }
 
     #[test]
@@ -802,47 +844,26 @@ mod tests {
         </body></html>"#;
         let mut dom = parse_html_chunked(html);
         let mut cache = HashMap::new();
-        cache.insert(
-            (
-                "GET".to_owned(),
-                "https://example.test/api/data".to_owned(),
-                String::new(),
-            ),
-            JsFetchResponse {
-                status: 200,
-                url: "https://example.test/api/data".to_owned(),
-                headers: vec![
-                    ("X-Custom".to_owned(), "w15".to_owned()),
-                    ("Content-Type".to_owned(), "application/json".to_owned()),
-                ],
-                body: r#"{"code":"JSON-OK","n":7}"#.to_owned(),
-            },
+        insert_get_response(
+            &mut cache,
+            "https://example.test/api/data",
+            200,
+            &[("X-Custom", "w15"), ("Content-Type", "application/json")],
+            r#"{"code":"JSON-OK","n":7}"#,
         );
-        cache.insert(
-            (
-                "GET".to_owned(),
-                "https://example.test/api/bad".to_owned(),
-                String::new(),
-            ),
-            JsFetchResponse {
-                status: 201,
-                url: "https://example.test/api/bad".to_owned(),
-                headers: Vec::new(),
-                body: "not-json".to_owned(),
-            },
+        insert_get_response(
+            &mut cache,
+            "https://example.test/api/bad",
+            201,
+            &[],
+            "not-json",
         );
-        cache.insert(
-            (
-                "GET".to_owned(),
-                "https://example.test/api/missing".to_owned(),
-                String::new(),
-            ),
-            JsFetchResponse {
-                status: 404,
-                url: "https://example.test/api/missing".to_owned(),
-                headers: Vec::new(),
-                body: "gone".to_owned(),
-            },
+        insert_get_response(
+            &mut cache,
+            "https://example.test/api/missing",
+            404,
+            &[],
+            "gone",
         );
 
         let script = r#"
@@ -945,6 +966,8 @@ mod tests {
                 url: "https://example.test/final-bin".to_owned(),
                 headers: Vec::new(),
                 body: "hello".to_owned(),
+                body_bytes: b"hello".to_vec(),
+                timed_out: false,
             },
         );
 
@@ -1017,6 +1040,8 @@ mod tests {
                     ("cache-control".to_owned(), "no-store".to_owned()),
                 ],
                 body: "ok".to_owned(),
+                body_bytes: b"ok".to_vec(),
+                timed_out: false,
             },
         );
 
@@ -1029,7 +1054,7 @@ mod tests {
                 var all = x.getAllResponseHeaders();
                 var expected =
                     'cache-control: no-cache, no-store\r\n' +
-                    'content-type: application/octet-stream\r\n' +
+                    'content-type: text/plain; charset=utf-8\r\n' +
                     'x-tag: first, second\r\n';
                 document.getElementById('hdrs').textContent =
                     x.getResponseHeader('X-Tag') + '|' + String(all === expected);
@@ -1060,6 +1085,124 @@ mod tests {
         assert_eq!(
             text_by_id(&dom, "mime"),
             "null|text/plain; charset=utf-8|text/plain; charset=utf-8|InvalidStateError"
+        );
+    }
+
+    #[test]
+    fn xhr_binary_arraybuffer_lossless_and_response_text_throws_invalid_state() {
+        let html = r#"<!doctype html><html><body>
+            <div id="bytes">init</div>
+            <div id="err">init</div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let raw = vec![0xFFu8, 0x00, 0xFE, 0x01];
+        let mut cache = HashMap::new();
+        cache.insert(
+            (
+                "GET".to_owned(),
+                "https://example.test/raw.bin".to_owned(),
+                String::new(),
+            ),
+            JsFetchResponse {
+                status: 200,
+                url: "https://example.test/raw.bin".to_owned(),
+                headers: vec![(
+                    "content-type".to_owned(),
+                    "application/octet-stream".to_owned(),
+                )],
+                body: String::from_utf8_lossy(&raw).into_owned(),
+                body_bytes: raw,
+                timed_out: false,
+            },
+        );
+        let script = r#"
+            var x = new XMLHttpRequest();
+            x.responseType = 'arraybuffer';
+            x.open('GET', '/raw.bin');
+            x.addEventListener('load', function() {
+                var arr = new Uint8Array(x.response);
+                document.getElementById('bytes').textContent = Array.from(arr).join(',');
+                try {
+                    void x.responseText;
+                    document.getElementById('err').textContent = 'no-throw';
+                } catch (e) {
+                    document.getElementById('err').textContent =
+                        String(e instanceof DOMException) + ':' + e.name;
+                }
+            });
+            x.send();
+        "#;
+        let (_outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &cache,
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(text_by_id(&dom, "bytes"), "255,0,254,1");
+        assert_eq!(text_by_id(&dom, "err"), "true:InvalidStateError");
+    }
+
+    #[test]
+    fn xhr_timeout_dispatches_ontimeout_and_pending_forwards_credentials_and_timeout() {
+        let html = r#"<!doctype html><html><body>
+            <div id="log">init</div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let mut cache = HashMap::new();
+        cache.insert(
+            (
+                "GET".to_owned(),
+                "https://example.test/slow".to_owned(),
+                String::new(),
+            ),
+            JsFetchResponse {
+                status: 0,
+                url: "https://example.test/slow".to_owned(),
+                headers: Vec::new(),
+                body: String::new(),
+                body_bytes: Vec::new(),
+                timed_out: true,
+            },
+        );
+        let script = r#"
+            var events = [];
+            var x = new XMLHttpRequest();
+            x.open('GET', '/slow');
+            x.ontimeout = function(e) { events.push('prop:' + e.type + ':' + x.readyState); };
+            x.addEventListener('timeout', function(e) { events.push('listener:' + e.type); });
+            x.onerror = function() { events.push('error'); };
+            x.send();
+            document.getElementById('log').textContent = events.join('|');
+
+            var pending = new XMLHttpRequest();
+            pending.withCredentials = true;
+            pending.timeout = 1500;
+            pending.open('GET', '/uncached');
+            pending.send();
+        "#;
+        let (outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &cache,
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(text_by_id(&dom, "log"), "prop:timeout:4|listener:timeout");
+        assert_eq!(
+            outcome.pending_fetches,
+            vec![JsPendingFetch {
+                url: "https://example.test/uncached".to_owned(),
+                method: "GET".to_owned(),
+                headers: Vec::new(),
+                body: None,
+                with_credentials: true,
+                timeout_ms: Some(1500),
+            }]
         );
     }
 }

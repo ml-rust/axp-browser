@@ -72,6 +72,10 @@ pub struct WireSubresourceHint {
     pub headers: Vec<(String, String)>,
     /// Optional request body bytes for `Fetch` hints.
     pub body: Option<Vec<u8>>,
+    /// Whether cross-origin credentials (cookies) are requested for `Fetch` hints.
+    pub with_credentials: bool,
+    /// Optional request timeout in milliseconds for `Fetch` hints.
+    pub timeout_ms: Option<u32>,
 }
 
 impl WireSubresourceHint {
@@ -84,6 +88,8 @@ impl WireSubresourceHint {
             method: None,
             headers: Vec::new(),
             body: None,
+            with_credentials: false,
+            timeout_ms: None,
         }
     }
 }
@@ -822,6 +828,8 @@ mod tests {
                         ("x-csrf-token".to_owned(), "tok-123".to_owned()),
                     ],
                     body: Some(br#"{"item":"widget","qty":2}"#.to_vec()),
+                    with_credentials: false,
+                    timeout_ms: None,
                 }],
                 local_storage_writes: Vec::new(),
             },
@@ -832,6 +840,37 @@ mod tests {
             .expect("encode navigated with post fetch subresource");
         let decoded = WireResponse::decode_checked(&encoded)
             .expect("decode navigated with post fetch subresource");
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn navigated_with_fetch_credentials_and_timeout_round_trips() {
+        let response = WireResponse {
+            request_id: 105,
+            reply: RendererToHost::Navigated {
+                tab_id: 1,
+                frame_id: 2,
+                origin_id: 3,
+                document_epoch: 8,
+                url: "https://example.test/app".to_owned(),
+                subresources: vec![WireSubresourceHint {
+                    kind: WireSubresourceKind::Fetch,
+                    raw_url: "https://api.example.test/session".to_owned(),
+                    method: Some("GET".to_owned()),
+                    headers: vec![("accept".to_owned(), "application/json".to_owned())],
+                    body: None,
+                    with_credentials: true,
+                    timeout_ms: Some(150),
+                }],
+                local_storage_writes: Vec::new(),
+            },
+        };
+
+        let encoded = response
+            .encode_checked()
+            .expect("encode navigated with fetch credentials and timeout");
+        let decoded = WireResponse::decode_checked(&encoded)
+            .expect("decode navigated with fetch credentials and timeout");
         assert_eq!(decoded, response);
     }
 

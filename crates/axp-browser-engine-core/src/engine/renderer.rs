@@ -90,32 +90,19 @@ impl CoreRenderer {
         headers: Vec<(String, String)>,
         body: impl Into<String>,
     ) {
-        self.register_fetch_response_with_hash(
-            method.into().to_ascii_uppercase(),
-            url.into(),
-            String::new(),
-            status,
-            headers,
-            body.into(),
-        );
-    }
-
-    fn register_fetch_response_with_hash(
-        &mut self,
-        method: String,
-        url: String,
-        body_hash: String,
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: String,
-    ) {
+        let method = method.into().to_ascii_uppercase();
+        let url = url.into();
+        let body = body.into();
+        let body_bytes = body.as_bytes().to_vec();
         self.fetch_cache.insert(
-            (method, url.clone(), body_hash),
+            (method, url.clone(), String::new()),
             JsFetchResponse {
                 status,
                 url,
                 headers,
                 body,
+                body_bytes,
+                timed_out: false,
             },
         );
     }
@@ -588,20 +575,28 @@ impl CoreRenderer {
                     .then(|| trimmed.to_owned())
             })
             .unwrap_or_default();
-        let body = String::from_utf8_lossy(&completed.body).into_owned();
+        let timed_out = completed
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("x-axp-timeout") && value.trim() == "1");
+        let body_bytes = completed.body.clone();
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
         let response_headers: Vec<(String, String)> = completed
             .headers
             .iter()
             .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("x-axp-"))
             .cloned()
             .collect();
-        self.register_fetch_response_with_hash(
-            method.clone(),
-            url.clone(),
-            body_hash.clone(),
-            completed.status,
-            response_headers,
-            body,
+        self.fetch_cache.insert(
+            (method.clone(), url.clone(), body_hash.clone()),
+            JsFetchResponse {
+                status: completed.status,
+                url: url.clone(),
+                headers: response_headers,
+                body,
+                body_bytes,
+                timed_out,
+            },
         );
         let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
             return Vec::new();
@@ -1581,6 +1576,8 @@ mod tests {
                 method: "GET".to_owned(),
                 headers: Vec::new(),
                 body: None,
+                with_credentials: false,
+                timeout_ms: None,
             }]
         );
     }
@@ -1620,6 +1617,8 @@ mod tests {
                 method: Some("GET".to_owned()),
                 headers: Vec::new(),
                 body: None,
+                with_credentials: false,
+                timeout_ms: None,
             }]
         );
         let status_slot = renderer
@@ -1785,6 +1784,8 @@ mod tests {
                     ("X-Trace".to_owned(), "42".to_owned()),
                 ],
                 body: Some(br#"{"ok":true}"#.to_vec()),
+                with_credentials: false,
+                timeout_ms: None,
             }]
         );
     }
@@ -2425,5 +2426,128 @@ mod tests {
             renderer.dom(frame_id).expect("dom").text_content(tok_slot),
             "tok:TOK-W15"
         );
+    }
+
+    fn deliver_fetch_subresource(
+        renderer: &mut CoreRenderer,
+        stream_id: u64,
+        status: u16,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        bytes: Vec<u8>,
+    ) {
+        use axp_browser_ipc::HostToRenderer;
+
+        let mut headers = vec![
+            ("x-axp-kind".to_owned(), "fetch".to_owned()),
+            ("x-axp-url".to_owned(), url.to_owned()),
+        ];
+        headers.extend(
+            extra_headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        );
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
+            stream_id,
+            status,
+            headers,
+            total_len: Some(bytes.len() as u64),
+        });
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
+            stream_id,
+            seq: 0,
+            bytes,
+            eof: true,
+        });
+    }
+
+    #[test]
+    fn ingest_fetch_subresource_preserves_binary_bytes_and_timeout_header() {
+        use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="bin">init</div>
+            <div id="to">init</div>
+            <script>
+                fetch('/api/bin', { credentials: 'include' })
+                    .then(function(r) { return r.arrayBuffer(); })
+                    .then(function(buf) {
+                        document.getElementById('bin').textContent =
+                            Array.from(new Uint8Array(buf)).join(',');
+                    })
+                    .catch(function() {});
+                var x = new XMLHttpRequest();
+                x.timeout = 250;
+                x.withCredentials = true;
+                x.open('GET', '/api/slow');
+                x.ontimeout = function() {
+                    document.getElementById('to').textContent = 'timed-out:' + x.readyState;
+                };
+                x.send();
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            frame_id,
+            subresources,
+            ..
+        } = renderer
+            .open_url(1, "https://example.test/page", Some(html), Vec::new())
+            .expect("open doc")
+        else {
+            panic!("expected Navigated");
+        };
+        assert_eq!(
+            subresources,
+            vec![
+                WireSubresourceHint {
+                    kind: WireSubresourceKind::Fetch,
+                    raw_url: "https://example.test/api/bin".to_owned(),
+                    method: Some("GET".to_owned()),
+                    headers: Vec::new(),
+                    body: None,
+                    with_credentials: true,
+                    timeout_ms: None,
+                },
+                WireSubresourceHint {
+                    kind: WireSubresourceKind::Fetch,
+                    raw_url: "https://example.test/api/slow".to_owned(),
+                    method: Some("GET".to_owned()),
+                    headers: Vec::new(),
+                    body: None,
+                    with_credentials: true,
+                    timeout_ms: Some(250),
+                },
+            ]
+        );
+
+        deliver_fetch_subresource(
+            &mut renderer,
+            91,
+            200,
+            "https://example.test/api/bin",
+            &[],
+            vec![0xFFu8, 0x00, 0xFE, 0x01],
+        );
+        deliver_fetch_subresource(
+            &mut renderer,
+            92,
+            0,
+            "https://example.test/api/slow",
+            &[("x-axp-timeout", "1")],
+            Vec::new(),
+        );
+
+        let dom = renderer.dom(frame_id).expect("dom");
+        let text_of = |id: &str| {
+            let slot = dom
+                .iter_slots()
+                .find(|s| s.attr("id") == Some(id))
+                .expect("slot")
+                .slot_index;
+            dom.text_content(slot)
+        };
+        assert_eq!(text_of("bin"), "255,0,254,1");
+        assert_eq!(text_of("to"), "timed-out:4");
     }
 }
