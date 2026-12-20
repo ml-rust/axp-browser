@@ -372,11 +372,9 @@ fn eval_written_doc_scripts(
             (k.clone(), prev)
         })
         .collect();
-    for code in scripts {
-        if let Err(err) = context.eval(Source::from_bytes(code.as_str())) {
-            report_child_script_error(context, doc_id, generation, err);
-            break;
-        }
+    let combined = format!("{{\n{}\n}}", scripts.join("\n;\n"));
+    if let Err(err) = context.eval(Source::from_bytes(combined.as_str())) {
+        report_child_script_error(context, doc_id, generation, err);
     }
     for (k, prev) in saved {
         if let Some(p) = prev {
