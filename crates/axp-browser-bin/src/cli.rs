@@ -56,6 +56,9 @@ pub enum Command {
         /// Profile identifier for storage and site isolation.
         #[arg(long, default_value = "default")]
         profile: String,
+        /// Enforce fail-closed agent capability grants (use `--enforce-agent-grants=false` for local dev).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        enforce_agent_grants: bool,
     },
     /// Run the core renderer benchmark runner against a loopback portal fixture.
     BenchCore {
@@ -317,6 +320,7 @@ fn dispatch_command(command: Command) -> ExitCode {
             allow_loopback,
             data_dir,
             profile,
+            enforce_agent_grants,
         } => crate::serve::run_serve(
             socket,
             multiprocess,
@@ -325,6 +329,7 @@ fn dispatch_command(command: Command) -> ExitCode {
             allow_loopback,
             data_dir,
             profile,
+            enforce_agent_grants,
         ),
         Command::Viewer {
             sideband,
@@ -465,6 +470,7 @@ mod tests {
                 allow_loopback: false,
                 data_dir: None,
                 profile: "default".to_owned(),
+                enforce_agent_grants: true,
             }
         );
         let serve_mp = Cli::try_parse_from([
@@ -480,6 +486,7 @@ mod tests {
             "/tmp/axp-data",
             "--profile",
             "work",
+            "--enforce-agent-grants=false",
         ])?;
         assert_eq!(
             serve_mp.command,
@@ -491,6 +498,7 @@ mod tests {
                 allow_loopback: true,
                 data_dir: Some(PathBuf::from("/tmp/axp-data")),
                 profile: "work".to_owned(),
+                enforce_agent_grants: false,
             }
         );
         let bench = Cli::try_parse_from([

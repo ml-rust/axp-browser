@@ -599,3 +599,88 @@ fn sync_engine_checkpoint_restore_with_remote_backend() -> Result<(), Box<dyn st
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn sync_scheduler_converges_two_engines_and_shuts_down_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_sync::{SyncScheduler, SyncSchedulerConfig};
+
+    let sync_dir = unique_temp_dir("scheduler");
+    let master = MasterSyncKey::generate()?;
+    let engine_a = Arc::new(Mutex::new(SyncEngine::new(
+        SyncMode::Enabled,
+        &master,
+        "default",
+        "laptop",
+        LocalDirBackend::new(&sync_dir)?,
+    )?));
+    let engine_b = Arc::new(Mutex::new(SyncEngine::new(
+        SyncMode::Enabled,
+        &master,
+        "default",
+        "desktop",
+        LocalDirBackend::new(&sync_dir)?,
+    )?));
+
+    engine_a
+        .lock()
+        .map_err(|_| "engine_a lock poisoned")?
+        .add_bookmark("https://scheduled.example", 10)?;
+    engine_b
+        .lock()
+        .map_err(|_| "engine_b lock poisoned")?
+        .set_setting("sync_mode", "background", 11)?;
+
+    let cfg = SyncSchedulerConfig::new("default")
+        .with_interval(Duration::from_millis(20))
+        .with_backoff(Duration::from_millis(10), Duration::from_millis(50));
+    let sched_a = SyncScheduler::new(cfg.clone(), Arc::clone(&engine_a))?;
+    let sched_b = SyncScheduler::new(cfg, Arc::clone(&engine_b))?;
+
+    let (tx_a, rx_a) = tokio::sync::watch::channel(false);
+    let (tx_b, rx_b) = tokio::sync::watch::channel(false);
+    let task_a = sched_a.spawn(rx_a);
+    let task_b = sched_b.spawn(rx_b);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let a_has = engine_a
+            .lock()
+            .map_err(|_| "engine_a lock poisoned")?
+            .state()
+            .settings
+            .get("sync_mode")
+            .is_some();
+        let b_has = engine_b
+            .lock()
+            .map_err(|_| "engine_b lock poisoned")?
+            .state()
+            .bookmarks
+            .contains(&"https://scheduled.example".to_owned());
+        if a_has && b_has {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "scheduler did not converge within deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let _ = tx_a.send(true);
+    let _ = tx_b.send(true);
+    let report_a = tokio::time::timeout(Duration::from_secs(2), task_a).await??;
+    let report_b = tokio::time::timeout(Duration::from_secs(2), task_b).await??;
+
+    assert!(report_a.cycle_count >= 1);
+    assert!(report_b.cycle_count >= 1);
+    assert!(report_a.pushed_deltas >= 1);
+    assert!(report_b.pushed_deltas >= 1);
+    assert!(report_a.pulled_deltas >= 1);
+    assert!(report_b.pulled_deltas >= 1);
+    assert!(report_a.last_error.is_none());
+    assert!(report_b.last_error.is_none());
+
+    let _ = fs::remove_dir_all(&sync_dir);
+    Ok(())
+}

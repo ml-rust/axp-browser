@@ -3,6 +3,7 @@
 mod actions;
 mod managers;
 mod render;
+mod sync_settings;
 mod welcome;
 mod widgets;
 
@@ -12,3 +13,6 @@ pub use actions::{
 };
 pub(crate) use actions::{open_or_focus_settings, toggle_theme_mode};
 pub(crate) use render::render_internal_page;
+pub use sync_settings::{
+    SYNC_SETTINGS_URL, SettingsSection, SyncBackendOption, SyncSettingsUiState,
+};

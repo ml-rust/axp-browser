@@ -7,6 +7,7 @@ mod backend_router;
 mod batch;
 mod cache;
 mod cli_bridge;
+mod compat_sidecar;
 mod control;
 mod cosmetic;
 mod error;
@@ -57,6 +58,7 @@ pub use cli_bridge::{
     ai_frame_content, ai_status, ai_summarize, ext_check_url, ext_install_mv3, ext_list,
     ext_uninstall, sync_init, sync_pull, sync_push, sync_status,
 };
+pub use compat_sidecar::{CompatSidecarAdapter, CompatSidecarConfig};
 pub use control::{
     ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, InFlightGuard, InFlightOp, TabInFlightTracker,
     TakeoverPhase, host_protocol_version,

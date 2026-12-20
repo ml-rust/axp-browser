@@ -58,6 +58,10 @@ pub enum HostError {
     #[error("unknown tab id: {0}")]
     UnknownTab(u64),
 
+    /// Caller supplied invalid input to a host subsystem or optional adapter.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
     /// Caller supplied invalid parameters to a browser capability.
     #[error("invalid params: {0}")]
     InvalidParams(String),

@@ -323,6 +323,7 @@ async fn spawn_multiprocess_daemon() -> TestResult<(DaemonGuard, PathBuf)> {
         .arg(&socket_path)
         .arg("--multiprocess")
         .arg("--allow-loopback")
+        .arg("--enforce-agent-grants=false")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1985,6 +1986,7 @@ async fn spawn_cli_serve_daemon(
         cmd.arg("--sandbox");
     }
     cmd.arg("--allow-loopback")
+        .arg("--enforce-agent-grants=false")
         .arg("--data-dir")
         .arg(data_dir)
         .arg("--profile")

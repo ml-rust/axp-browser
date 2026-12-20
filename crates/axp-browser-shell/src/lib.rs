@@ -2,6 +2,7 @@
 //! for `axp-browser`.
 
 mod a11y;
+mod ai_drawer;
 mod app;
 mod app_input;
 mod bookmarks;
@@ -22,6 +23,7 @@ mod gpu_video;
 mod interaction;
 mod internal_pages;
 mod model;
+mod model_profile_switcher;
 mod omnibox;
 mod palette;
 mod rendr_bridge;
@@ -30,6 +32,7 @@ mod sideband_bridge;
 mod tokens;
 
 pub use a11y::{build_chrome_a11y_tree, pane_node_id, tab_node_id};
+pub use ai_drawer::{AiDrawerState, AiMessage, AiRole, ai_drawer_rect};
 pub use app::{ShellApp, ShellLaunchConfig, run_desktop_shell};
 pub use bookmarks::{
     BookmarkEntry, BookmarkImportFormat, BookmarkImportReport, BookmarkImporter, MAX_IMPORT_BYTES,
@@ -58,8 +61,8 @@ pub use gpu_video::{
 };
 pub use interaction::UiInteractionState;
 pub use internal_pages::{
-    InternalHitTarget, apply_internal_action, handle_internal_key, hit_test_internal_page,
-    is_internal_url,
+    InternalHitTarget, SYNC_SETTINGS_URL, SettingsSection, SyncBackendOption, SyncSettingsUiState,
+    apply_internal_action, handle_internal_key, hit_test_internal_page, is_internal_url,
 };
 pub use model::{
     FindBarState, GlanceModal, OmniboxState, PaneRect, ProfileContainer, ProfileMeta, ShellState,

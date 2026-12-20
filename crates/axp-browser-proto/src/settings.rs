@@ -334,6 +334,8 @@ pub enum SettingsCategory {
     Profiles,
     /// Agent capability and AXP integration settings.
     AgentAxp,
+    /// Account-free end-to-end encrypted profile sync settings.
+    Sync,
 }
 
 impl SettingsCategory {
@@ -345,6 +347,7 @@ impl SettingsCategory {
         Self::PrivacySecurity,
         Self::Profiles,
         Self::AgentAxp,
+        Self::Sync,
     ];
 
     /// Return the human-readable display label for this category.
@@ -357,6 +360,7 @@ impl SettingsCategory {
             Self::PrivacySecurity => "Privacy & Security",
             Self::Profiles => "Profiles",
             Self::AgentAxp => "Agent & AXP",
+            Self::Sync => "Sync",
         }
     }
 }

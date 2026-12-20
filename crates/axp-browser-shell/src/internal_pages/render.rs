@@ -13,6 +13,7 @@ use crate::model::ShellState;
 
 use super::actions::InternalHitTarget;
 use super::managers::build_manager_scene;
+use super::sync_settings::{SYNC_SETTINGS_URL, build_sync_panel};
 use super::welcome::build_welcome_scene;
 use super::widgets::{
     PageScene, build_accent_swatches, build_layout_cards, build_search_grid, build_toggle_row,
@@ -49,7 +50,7 @@ pub(crate) fn render_internal_page(
             palette,
             accent,
         );
-    } else if url == SETTINGS_URL {
+    } else if url == SETTINGS_URL || url == SYNC_SETTINGS_URL {
         build_settings_scene(
             Some(&mut painter),
             &mut scene,
@@ -93,7 +94,22 @@ pub(super) fn build_settings_scene(
         width: rail_w,
         height: rect.height,
     };
-    build_settings_nav_rail(painter.as_deref_mut(), scene, state, rail, palette, accent);
+    let active_cat = if state
+        .active_tab()
+        .is_some_and(|t| t.url == SYNC_SETTINGS_URL)
+    {
+        SettingsCategory::Sync
+    } else {
+        state.active_settings_category
+    };
+    build_settings_nav_rail(
+        painter.as_deref_mut(),
+        scene,
+        active_cat,
+        rail,
+        palette,
+        accent,
+    );
 
     let main_x = rect.x.saturating_add(rail_w).saturating_add(28);
     let main_w = rect
@@ -102,17 +118,10 @@ pub(super) fn build_settings_scene(
         .saturating_sub(56)
         .min(640);
     let main_y = rect.y.saturating_add(24);
-    scene.text(
-        main_x,
-        main_y,
-        main_w,
-        2,
-        palette.text,
-        state.active_settings_category.label(),
-    );
+    scene.text(main_x, main_y, main_w, 2, palette.text, active_cat.label());
     let body_y = main_y.saturating_add(32);
 
-    match state.active_settings_category {
+    match active_cat {
         SettingsCategory::Appearance => {
             build_appearance_panel(
                 painter, scene, state, main_x, body_y, main_w, palette, accent,
@@ -141,13 +150,18 @@ pub(super) fn build_settings_scene(
         SettingsCategory::AgentAxp => {
             build_agent_panel(painter, scene, state, main_x, body_y, main_w, palette);
         }
+        SettingsCategory::Sync => {
+            build_sync_panel(
+                painter, scene, state, main_x, body_y, main_w, palette, accent,
+            );
+        }
     }
 }
 
 fn build_settings_nav_rail(
     mut painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
-    state: &ShellState,
+    active_cat: SettingsCategory,
     rail: PixelRect,
     palette: &ChromePalette,
     accent: [u8; 4],
@@ -180,7 +194,7 @@ fn build_settings_nav_rail(
             width: rail.width.saturating_sub(16),
             height: 34,
         };
-        let selected = state.active_settings_category == cat;
+        let selected = active_cat == cat;
         if let Some(p) = painter.as_deref_mut()
             && selected
         {

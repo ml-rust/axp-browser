@@ -2,6 +2,7 @@
 
 use axp_browser_present::validate_canvas_budget;
 
+use crate::ai_drawer::draw_ai_drawer;
 use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout};
 use crate::chrome_font::{GLYPH_H, draw_text_rgba};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
@@ -238,6 +239,15 @@ fn paint_content_and_overlays(
 
     draw_overlays(buf, width, height, ctx);
     draw_profile_switcher_popover(buf, width, height, ctx);
+    draw_ai_drawer(
+        buf,
+        width,
+        height,
+        &ctx.state.ai_drawer,
+        layout.content,
+        palette,
+        ctx.accent,
+    );
 }
 
 fn paint_chrome_containers(

@@ -599,3 +599,77 @@ fn rendr_shell_compositor_tracks_damage_and_skips_static_frames() {
     let idle_again = comp.composite_frame().expect("idle again");
     assert_eq!(idle_again.dirty_tiles, 0);
 }
+
+#[test]
+fn ai_drawer_opt_in_guard_and_vector_render_light_dark() {
+    let mut state = ShellState::new("default", Some("https://example.com"));
+    assert!(!state.ai_drawer.enabled);
+    assert!(!state.ai_drawer.open);
+    assert!(state.ai_drawer.prompt_injection_framed);
+
+    state.ai_drawer.push_input("Summarize this page");
+    assert!(
+        state.ai_drawer.submit_prompt().is_none(),
+        "disabled AI drawer must reject prompt submission"
+    );
+    assert!(state.ai_drawer.messages.is_empty());
+
+    state.ai_drawer.set_enabled(true);
+    state.ai_drawer.toggle();
+    assert!(state.ai_drawer.open);
+    let submitted = state.ai_drawer.submit_prompt();
+    assert_eq!(submitted.as_deref(), Some("Summarize this page"));
+    state.ai_drawer.push_assistant_reply("Summary ready.");
+    assert_eq!(state.ai_drawer.messages.len(), 2);
+
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        state.theme_mode = theme;
+        state.ai_drawer.open = false;
+        let (_, closed_rgba) = render_browser_frame(&state, 960, 640, None).expect("closed frame");
+        state.ai_drawer.open = true;
+        let (_, open_rgba) = render_browser_frame(&state, 960, 640, None).expect("open frame");
+        assert_ne!(
+            closed_rgba, open_rgba,
+            "AI drawer must visually render in {theme:?} theme"
+        );
+    }
+}
+
+#[test]
+fn settings_sync_panel_renders_light_and_dark_and_handles_actions() {
+    use axp_browser_shell::{
+        InternalHitTarget, SYNC_SETTINGS_URL, SettingsSection, SyncBackendOption,
+        apply_internal_action, is_internal_url,
+    };
+
+    assert!(is_internal_url(SYNC_SETTINGS_URL));
+    assert_eq!(
+        SettingsSection::from_url(SYNC_SETTINGS_URL),
+        Some(SettingsSection::Sync)
+    );
+
+    let mut state = ShellState::new("default", Some(SYNC_SETTINGS_URL));
+    assert!(!state.sync_ui.enabled);
+    assert!(apply_internal_action(
+        &mut state,
+        InternalHitTarget::SelectSyncBackend(SyncBackendOption::WebDav)
+    ));
+    assert_eq!(state.sync_ui.backend, SyncBackendOption::WebDav);
+
+    assert!(apply_internal_action(
+        &mut state,
+        InternalHitTarget::ToggleSyncEnabled
+    ));
+    assert!(state.sync_ui.enabled);
+    assert!(apply_internal_action(
+        &mut state,
+        InternalHitTarget::SyncNow
+    ));
+    assert_eq!(state.sync_ui.sync_now_count, 1);
+
+    state.theme_mode = ThemeMode::Light;
+    let (_, light_rgba) = render_browser_frame(&state, 1024, 680, None).expect("sync light frame");
+    state.theme_mode = ThemeMode::Dark;
+    let (_, dark_rgba) = render_browser_frame(&state, 1024, 680, None).expect("sync dark frame");
+    assert_ne!(light_rgba, dark_rgba);
+}

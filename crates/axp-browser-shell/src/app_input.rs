@@ -24,6 +24,10 @@ pub(crate) fn apply_primary_shortcut(
         return false;
     };
     let handled = match ch.to_ascii_lowercase().as_str() {
+        "a" if modifiers.shift_key() => {
+            state.ai_drawer.toggle();
+            true
+        }
         "k" => {
             state.toggle_command_palette();
             true

@@ -14,6 +14,7 @@ use crate::tokens::derive_tint_rgb;
 
 use super::managers::build_manager_scene;
 use super::render::build_settings_scene;
+use super::sync_settings::{SYNC_SETTINGS_URL, SyncBackendOption};
 use super::welcome::build_welcome_scene;
 use super::widgets::{PageScene, dummy_palette};
 
@@ -104,6 +105,12 @@ pub enum InternalHitTarget {
     RemoveCustomRule(usize),
     /// Toggle whether an installed extension is enabled.
     ToggleExtensionEnabled(usize),
+    /// Toggle opt-in E2E encrypted sync on `browsr://settings#sync`.
+    ToggleSyncEnabled,
+    /// Select the sync backend on `browsr://settings#sync`.
+    SelectSyncBackend(SyncBackendOption),
+    /// Trigger a manual sync cycle on `browsr://settings#sync`.
+    SyncNow,
 }
 
 /// Return `true` when `url` is a built-in `browsr://` screen rendered by the shell.
@@ -113,6 +120,7 @@ pub fn is_internal_url(url: &str) -> bool {
         url,
         WELCOME_URL
             | SETTINGS_URL
+            | SYNC_SETTINGS_URL
             | BOOKMARKS_URL
             | HISTORY_URL
             | DOWNLOADS_URL
@@ -146,7 +154,7 @@ pub fn hit_test_internal_page(
     let mut scene = PageScene::new();
     if url == WELCOME_URL {
         build_welcome_scene(None, &mut scene, state, content_rect, &palette, accent);
-    } else if url == SETTINGS_URL {
+    } else if url == SETTINGS_URL || url == SYNC_SETTINGS_URL {
         build_settings_scene(None, &mut scene, state, content_rect, &palette, accent);
     } else {
         build_manager_scene(url, None, &mut scene, state, content_rect, &palette, accent);
@@ -194,6 +202,13 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
         }
         InternalHitTarget::SelectSettingsCategory(cat) => {
             state.active_settings_category = cat;
+            if cat != SettingsCategory::Sync
+                && state
+                    .active_tab()
+                    .is_some_and(|t| t.url == SYNC_SETTINGS_URL)
+            {
+                navigate_active_tab(state, SETTINGS_URL, "Settings");
+            }
             persist = false;
         }
         InternalHitTarget::SelectTheme(theme) => state.settings.theme = theme,
@@ -237,12 +252,43 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
                 return blurred;
             }
         }
+        InternalHitTarget::ToggleSyncEnabled
+        | InternalHitTarget::SelectSyncBackend(_)
+        | InternalHitTarget::SyncNow => {
+            apply_sync_action(state, target);
+            persist = false;
+        }
     }
     state.sync_from_settings();
     if persist && let Some(dir) = state.data_dir.as_deref() {
         let _ = save_settings(dir, &state.settings);
     }
     true
+}
+
+fn apply_sync_action(state: &mut ShellState, target: InternalHitTarget) {
+    match target {
+        InternalHitTarget::ToggleSyncEnabled => {
+            state.sync_ui.enabled = !state.sync_ui.enabled;
+            state.sync_ui.status_text = if state.sync_ui.enabled {
+                "Ready to sync".to_owned()
+            } else {
+                "Disabled (local only)".to_owned()
+            };
+        }
+        InternalHitTarget::SelectSyncBackend(backend) => {
+            state.sync_ui.backend = backend;
+        }
+        InternalHitTarget::SyncNow => {
+            if state.sync_ui.enabled {
+                state.sync_ui.sync_now_count = state.sync_ui.sync_now_count.saturating_add(1);
+                state.sync_ui.status_text = format!("Synced #{}", state.sync_ui.sync_now_count);
+            } else {
+                state.sync_ui.status_text = "Enable opt-in sync first".to_owned();
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Handle keyboard input when the custom Adblock rule editor on `browsr://settings` is focused.

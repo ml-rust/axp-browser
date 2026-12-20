@@ -143,6 +143,8 @@ pub struct BrowserServerOptions {
     pub profile_registry: Option<Arc<ProfileRegistry>>,
     /// Optional renderer [`SandboxReport`] surfaced under `browser://tabs/{tab_id}/metrics`.
     pub sandbox_report: Option<SandboxReport>,
+    /// Enforce fail-closed [`crate::AgentGrantBroker`] checks on agent provider handlers.
+    pub enforce_agent_grants: bool,
 }
 
 impl Default for BrowserServerOptions {
@@ -153,6 +155,18 @@ impl Default for BrowserServerOptions {
             default_profile_id: "default".to_owned(),
             profile_registry: None,
             sandbox_report: None,
+            enforce_agent_grants: false,
+        }
+    }
+}
+
+impl BrowserServerOptions {
+    /// Construct production server options with fail-closed agent grant enforcement enabled.
+    #[must_use]
+    pub fn production() -> Self {
+        Self {
+            enforce_agent_grants: true,
+            ..Self::default()
         }
     }
 }
@@ -165,6 +179,7 @@ impl std::fmt::Debug for BrowserServerOptions {
             .field("default_profile_id", &self.default_profile_id)
             .field("has_profile_registry", &self.profile_registry.is_some())
             .field("has_sandbox_report", &self.sandbox_report.is_some())
+            .field("enforce_agent_grants", &self.enforce_agent_grants)
             .finish()
     }
 }
@@ -244,6 +259,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         let transfer_broker = TransferBroker::new(transfer_dir, TransferLimits::default())
             .map_err(|err| HostError::Storage(err.to_string()))?;
         let subsystems = Arc::new(HostSubsystems::new(&options.default_profile_id)?);
+        subsystems.set_enforce_agent_grants(options.enforce_agent_grants);
         Ok(Self {
             adapter,
             receipts,

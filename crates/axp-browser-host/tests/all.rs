@@ -2646,6 +2646,7 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
         default_profile_id: "work-1".to_owned(),
         profile_registry: None,
         sandbox_report: None,
+        enforce_agent_grants: false,
     };
     let (_runtime, state) = build_browser_runtime_with_options(adapter, options)?;
     assert_eq!(state.default_profile_id(), "work-1");
@@ -3817,6 +3818,7 @@ async fn browser_open_ephemeral_isolates_receipts_and_transfers_from_default() -
         default_profile_id: "default".to_owned(),
         profile_registry: Some(Arc::clone(&registry)),
         sandbox_report: None,
+        enforce_agent_grants: false,
     };
     let (srv, _state) = spawn_test_unix_server_with_options(options).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
@@ -5341,4 +5343,80 @@ async fn live_ai_bridge_rejects_empty_opt_in_endpoint_and_model() {
             .await
             .is_err()
     );
+}
+
+#[test]
+fn compat_sidecar_rejects_missing_binary_enforces_opt_in_and_fences_receipts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, CompatSidecarAdapter, CompatSidecarConfig,
+        DispatchDecision, HostError, InProcessTestAdapter, ReceiptLedger,
+    };
+    use axp_browser_proto::{ActionStatus, EngineBackendKind};
+
+    let missing_path =
+        std::env::temp_dir().join(format!("axp-missing-compat-sidecar-{}", std::process::id()));
+    let _ = std::fs::remove_file(&missing_path);
+    let err = CompatSidecarAdapter::new(CompatSidecarConfig::new(&missing_path))
+        .expect_err("missing sidecar binary must fail");
+    assert!(
+        matches!(err, HostError::InvalidInput(ref msg) if msg.starts_with("compat sidecar binary not installed:")),
+        "unexpected error: {err}"
+    );
+
+    let fake_bin =
+        std::env::temp_dir().join(format!("axp-fake-compat-sidecar-{}", std::process::id()));
+    std::fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&fake_bin)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms)?;
+    }
+    let mut adapter = CompatSidecarAdapter::new(CompatSidecarConfig::new(&fake_bin))?;
+
+    let unconfirmed = adapter.opt_in_origin("work", "https://app.test", false, true);
+    assert!(matches!(unconfirmed, Err(HostError::Unauthorized(_))));
+    assert_eq!(
+        adapter.route("work", "https://app.test"),
+        EngineBackendKind::Core
+    );
+
+    let ledger = ReceiptLedger::in_memory()?;
+    assert_eq!(
+        ledger.begin_dispatch("op-compat-1", 1)?,
+        DispatchDecision::Proceed
+    );
+    let (opt_in, fencing) = adapter.switch_to_compat(
+        "work",
+        "https://app.test",
+        true,
+        true,
+        &ledger,
+        3,
+        &["op-compat-1".to_owned()],
+    )?;
+    assert_eq!(opt_in.backend, EngineBackendKind::Compat);
+    assert!(opt_in.requires_fresh_session);
+    assert_eq!(fencing.fenced_op_ids, vec!["op-compat-1".to_owned()]);
+    assert_eq!(fencing.new_document_epoch, 4);
+    assert!(fencing.reset_required);
+    assert_eq!(
+        adapter.route("work", "https://app.test"),
+        EngineBackendKind::Compat
+    );
+    let rec = ledger
+        .get("op-compat-1")?
+        .ok_or("missing fenced receipt op-compat-1")?;
+    assert_eq!(rec.status, ActionStatus::OutcomeUnknown);
+
+    let prod_state = BrowserServerState::with_options(
+        std::sync::Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions::production(),
+    )?;
+    assert!(prod_state.subsystems().enforce_agent_grants());
+
+    let _ = std::fs::remove_file(&fake_bin);
+    Ok(())
 }

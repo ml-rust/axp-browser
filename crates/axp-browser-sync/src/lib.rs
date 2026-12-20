@@ -8,6 +8,7 @@ mod error;
 mod http_backend;
 mod http_client;
 mod lan_pair_backend;
+mod scheduler;
 mod webdav_backend;
 
 pub use backend::{InMemorySyncBackend, LocalDirBackend, SyncBackend};
@@ -24,4 +25,5 @@ pub use lan_pair_backend::{
     LAN_PAIR_HKDF_SALT, LanPairBackend, LanPairEnvelope, LanPairServer, PAIRING_CODE_LEN,
     PairingCode,
 };
+pub use scheduler::{SyncCycleReport, SyncScheduler, SyncSchedulerConfig};
 pub use webdav_backend::WebDavBackend;

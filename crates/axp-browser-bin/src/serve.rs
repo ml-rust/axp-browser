@@ -21,6 +21,7 @@ const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const MULTIPROCESS_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Run the native AXP v1.0 Unix-socket browser host until interrupted.
+#[allow(clippy::too_many_arguments)]
 pub fn run_serve(
     socket: Option<PathBuf>,
     multiprocess: bool,
@@ -29,6 +30,7 @@ pub fn run_serve(
     allow_loopback: bool,
     data_dir: Option<PathBuf>,
     profile: String,
+    enforce_agent_grants: bool,
 ) -> ExitCode {
     if sandbox && !multiprocess {
         eprintln!(
@@ -70,6 +72,7 @@ pub fn run_serve(
         allow_loopback,
         data_dir,
         profile,
+        enforce_agent_grants,
     )) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -99,6 +102,7 @@ pub fn resolve_socket_path(socket: Option<PathBuf>) -> PathBuf {
 fn open_profile_storage(
     data_dir: Option<&Path>,
     profile: &str,
+    enforce_agent_grants: bool,
 ) -> Result<(Option<ProfileStorageLayout>, BrowserServerOptions), String> {
     validate_profile_id(profile).map_err(|err| err.to_string())?;
     let Some(dir) = data_dir else {
@@ -110,6 +114,7 @@ fn open_profile_storage(
                 default_profile_id: profile.to_owned(),
                 profile_registry: None,
                 sandbox_report: None,
+                enforce_agent_grants,
             },
         ));
     };
@@ -138,6 +143,7 @@ fn open_profile_storage(
         default_profile_id: profile.to_owned(),
         profile_registry: None,
         sandbox_report: None,
+        enforce_agent_grants,
     };
     Ok((Some(layout), options))
 }
@@ -158,6 +164,7 @@ fn open_cookie_jar(
     Ok(Some(Arc::new(std::sync::Mutex::new(jar))))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_until_ctrl_c(
     socket_path: PathBuf,
     multiprocess: bool,
@@ -166,6 +173,7 @@ async fn serve_until_ctrl_c(
     allow_loopback: bool,
     data_dir: Option<PathBuf>,
     profile: String,
+    enforce_agent_grants: bool,
 ) -> Result<(), String> {
     if multiprocess {
         serve_multiprocess(
@@ -175,10 +183,18 @@ async fn serve_until_ctrl_c(
             allow_loopback,
             data_dir,
             profile,
+            enforce_agent_grants,
         )
         .await
     } else {
-        serve_in_process(socket_path, allow_loopback, data_dir, profile).await
+        serve_in_process(
+            socket_path,
+            allow_loopback,
+            data_dir,
+            profile,
+            enforce_agent_grants,
+        )
+        .await
     }
 }
 
@@ -187,8 +203,10 @@ async fn serve_in_process(
     allow_loopback: bool,
     data_dir: Option<PathBuf>,
     profile: String,
+    enforce_agent_grants: bool,
 ) -> Result<(), String> {
-    let (layout, server_options) = open_profile_storage(data_dir.as_deref(), &profile)?;
+    let (layout, server_options) =
+        open_profile_storage(data_dir.as_deref(), &profile, enforce_agent_grants)?;
     let cookie_jar = open_cookie_jar(layout.as_ref(), &profile)?;
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
@@ -240,6 +258,7 @@ async fn serve_in_process(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn serve_multiprocess(
     socket_path: PathBuf,
     sandbox: bool,
@@ -247,6 +266,7 @@ async fn serve_multiprocess(
     allow_loopback: bool,
     data_dir: Option<PathBuf>,
     profile: String,
+    enforce_agent_grants: bool,
 ) -> Result<(), String> {
     use axp_browser_host::{
         ChildRendererConfig, MultiProcessEngine, ProfileContext, ProfileKind, ProfileRegistry,
@@ -262,7 +282,8 @@ async fn serve_multiprocess(
         open_timeout: MULTIPROCESS_OPEN_TIMEOUT,
         allow_loopback,
     };
-    let (layout, mut server_options) = open_profile_storage(data_dir.as_deref(), &profile)?;
+    let (layout, mut server_options) =
+        open_profile_storage(data_dir.as_deref(), &profile, enforce_agent_grants)?;
     let registry = match (data_dir.as_deref(), layout.as_ref()) {
         (Some(dir), Some(profile_layout)) => {
             let jar = CookieJar::open_persistent(&profile_layout.cookies_path, &profile).map_err(
@@ -330,6 +351,7 @@ async fn serve_multiprocess(
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 async fn serve_multiprocess(
     _socket_path: PathBuf,
     _sandbox: bool,
@@ -337,6 +359,7 @@ async fn serve_multiprocess(
     _allow_loopback: bool,
     _data_dir: Option<PathBuf>,
     _profile: String,
+    _enforce_agent_grants: bool,
 ) -> Result<(), String> {
     Err("--multiprocess is only supported on Unix platforms".to_owned())
 }
@@ -366,6 +389,7 @@ mod tests {
             false,
             None,
             "default".to_owned(),
+            true,
         );
         assert_eq!(code, ExitCode::from(2));
     }
