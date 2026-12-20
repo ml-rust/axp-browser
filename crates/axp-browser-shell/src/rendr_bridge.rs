@@ -30,6 +30,7 @@ pub struct RendrShellCompositor {
     height: u32,
     last_dirty_tiles: usize,
     last_scene_hash: Option<u64>,
+    last_frame_key: Option<(u64, u64)>,
 }
 
 impl RendrShellCompositor {
@@ -92,7 +93,34 @@ impl RendrShellCompositor {
             height,
             last_dirty_tiles: 0,
             last_scene_hash: None,
+            last_frame_key: None,
         })
+    }
+
+    /// Update layers when layout, theme tokens, or web-pane generation changes and composite.
+    ///
+    /// Checks `(meta_hash, web_pane_generation)` before hashing any web-pane pixel bytes.
+    pub fn sync_frame_with_generation(
+        &mut self,
+        layout: &ChromeLayout,
+        tokens: &ThemeTokens,
+        web_pane: Option<(u32, u32, &[u8])>,
+        web_pane_generation: u64,
+    ) -> Result<CompositeStats, ShellError> {
+        let width = layout.window_w.clamp(1, MAX_SURFACE_DIM);
+        let height = layout.window_h.clamp(1, MAX_SURFACE_DIM);
+        if width != self.width || height != self.height {
+            *self = Self::new(layout, tokens)?;
+        }
+        let meta_hash = compute_scene_meta_hash(layout, tokens, web_pane);
+        let key = (meta_hash, web_pane_generation);
+        if self.last_frame_key == Some(key) {
+            return self.composite_frame();
+        }
+        let stats = self.apply_scene_and_composite(layout, tokens, web_pane)?;
+        self.last_frame_key = Some(key);
+        self.last_scene_hash = None;
+        Ok(stats)
     }
 
     /// Update layers when layout, theme tokens, or web-pane bytes change and composite dirty tiles.
@@ -113,6 +141,20 @@ impl RendrShellCompositor {
         if self.last_scene_hash == Some(hash) {
             return self.composite_frame();
         }
+        let stats = self.apply_scene_and_composite(layout, tokens, web_pane)?;
+        self.last_scene_hash = Some(hash);
+        self.last_frame_key = None;
+        Ok(stats)
+    }
+
+    fn apply_scene_and_composite(
+        &mut self,
+        layout: &ChromeLayout,
+        tokens: &ThemeTokens,
+        web_pane: Option<(u32, u32, &[u8])>,
+    ) -> Result<CompositeStats, ShellError> {
+        let width = layout.window_w.clamp(1, MAX_SURFACE_DIM);
+        let height = layout.window_h.clamp(1, MAX_SURFACE_DIM);
         let root_rect = RectF::new(0.0, 0.0, width as f32, height as f32);
         let toolbar_rect = pixel_to_rect_f(layout.omnibox);
         let pane_rect = pixel_to_rect_f(layout.content);
@@ -153,9 +195,7 @@ impl RendrShellCompositor {
                 .map_err(|err| ShellError::Surface(err.to_string()))?;
             self.damage.mark_rect(pane_rect);
         }
-        let stats = self.composite_frame()?;
-        self.last_scene_hash = Some(hash);
-        Ok(stats)
+        self.composite_frame()
     }
 
     /// Return the dirty tile count produced by the most recent composite call.
@@ -231,7 +271,7 @@ impl RendrShellCompositor {
     }
 }
 
-fn compute_scene_hash(
+fn compute_scene_meta_hash(
     layout: &ChromeLayout,
     tokens: &ThemeTokens,
     web_pane: Option<(u32, u32, &[u8])>,
@@ -262,9 +302,23 @@ fn compute_scene_hash(
             mix(&pw.to_le_bytes());
             mix(&ph.to_le_bytes());
             mix(&(rgba.len() as u64).to_le_bytes());
-            mix(rgba);
         }
         None => mix(&[0]),
+    }
+    h
+}
+
+fn compute_scene_hash(
+    layout: &ChromeLayout,
+    tokens: &ThemeTokens,
+    web_pane: Option<(u32, u32, &[u8])>,
+) -> u64 {
+    let mut h = compute_scene_meta_hash(layout, tokens, web_pane);
+    if let Some((_, _, rgba)) = web_pane {
+        for &b in rgba {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
     }
     h
 }

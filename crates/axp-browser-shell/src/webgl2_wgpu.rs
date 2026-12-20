@@ -1,5 +1,7 @@
 //! Hardware `wgpu` WebGL2 WGSL shader pipeline for NDC vertex+color triangles.
 
+use std::sync::Mutex;
+
 use crate::error::ShellError;
 
 /// WGSL shader executing NDC 2D vertex positions with interpolated RGBA colors.
@@ -58,10 +60,52 @@ impl WebGl2Vertex {
     }
 }
 
+struct VertexScratch {
+    buffer: Option<(wgpu::Buffer, usize)>,
+    bytes: Vec<u8>,
+}
+
+impl VertexScratch {
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[WebGl2Vertex],
+    ) -> Result<usize, ShellError> {
+        if vertices.is_empty() {
+            return Ok(0);
+        }
+        let required = vertices
+            .len()
+            .checked_mul(24)
+            .ok_or_else(|| ShellError::Present("WebGL2 vertex buffer overflow".to_owned()))?;
+        self.bytes.clear();
+        self.bytes.reserve(required);
+        for v in vertices {
+            self.bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let needs_alloc = !matches!(self.buffer, Some((_, cap)) if cap >= required);
+        if needs_alloc {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("axp-shell-webgl2-vertices"),
+                size: required as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.buffer = Some((buffer, required));
+        }
+        if let Some((ref buf, _)) = self.buffer {
+            queue.write_buffer(buf, 0, &self.bytes);
+        }
+        Ok(required)
+    }
+}
+
 /// Hardware `wgpu` render pipeline executing WebGL2 NDC vertex+color triangles onto a texture.
 pub struct WebGl2WgpuPipeline {
     pipeline: wgpu::RenderPipeline,
     format: wgpu::TextureFormat,
+    scratch: Mutex<VertexScratch>,
 }
 
 impl WebGl2WgpuPipeline {
@@ -121,7 +165,14 @@ impl WebGl2WgpuPipeline {
             multiview_mask: None,
             cache: None,
         });
-        Self { pipeline, format }
+        Self {
+            pipeline,
+            format,
+            scratch: Mutex::new(VertexScratch {
+                buffer: None,
+                bytes: Vec::new(),
+            }),
+        }
     }
 
     /// Return the target [`wgpu::TextureFormat`] configured for this pipeline.
@@ -176,22 +227,11 @@ impl WebGl2WgpuPipeline {
             ));
         }
 
-        let vertex_buffer = if vertices.is_empty() {
-            None
-        } else {
-            let mut bytes = Vec::with_capacity(vertices.len() * 24);
-            for v in vertices {
-                bytes.extend_from_slice(&v.to_le_bytes());
-            }
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("axp-shell-webgl2-vertices"),
-                size: bytes.len() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&buffer, 0, &bytes);
-            Some(buffer)
-        };
+        let mut scratch = self
+            .scratch
+            .lock()
+            .map_err(|_| ShellError::Present("WebGL2 vertex scratch mutex poisoned".to_owned()))?;
+        let byte_len = scratch.upload(device, queue, vertices)?;
 
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -219,14 +259,17 @@ impl WebGl2WgpuPipeline {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            if let Some(ref buf) = vertex_buffer {
+            if byte_len > 0
+                && let Some((ref buf, _)) = scratch.buffer
+            {
                 let count = u32::try_from(vertices.len())
                     .map_err(|_| ShellError::Present("WebGL2 vertex count overflow".to_owned()))?;
                 pass.set_pipeline(&self.pipeline);
-                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.set_vertex_buffer(0, buf.slice(0..byte_len as u64));
                 pass.draw(0..count, 0..1);
             }
         }
+        drop(scratch);
         queue.submit(Some(encoder.finish()));
         Ok(())
     }

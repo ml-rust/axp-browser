@@ -4,7 +4,8 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 
 use crate::text_shaping::{
-    ScriptKind, ShapedRun, detect_base_direction, needs_shaping, shape_paragraph,
+    ScriptKind, ShapedRun, detect_base_direction, estimate_char_advance, needs_shaping,
+    shape_paragraph,
 };
 
 /// Fallback horizontal advance multiplier when a glyph metric is unavailable.
@@ -141,10 +142,7 @@ fn char_advance_for_wrap(font: Option<&FontRef<'_>>, ch: char, font_px: f32) -> 
     if needs_shaping(s) {
         let missing = font.is_none_or(|f| f.charmap().map(ch).is_none_or(|g| g.to_u32() == 0));
         if missing {
-            return shape_paragraph(s, detect_base_direction(s), font_px)
-                .iter()
-                .map(|r| r.advance_px)
-                .sum();
+            return estimate_char_advance(ch, font_px);
         }
     }
     char_advance(font, ch, font_px)

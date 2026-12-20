@@ -24,7 +24,9 @@ use crate::chrome_icons::build_browsr_window_icon;
 use crate::chrome_paint::render_browser_frame_with_interaction;
 use crate::control::{ControlEndpoint, ControlSender};
 use crate::error::ShellError;
-use crate::file_dialog::{FileDialogBackend, OsFileDialogBackend};
+use crate::file_dialog::{
+    FileDialogBackend, OsFileDialogBackend, build_fallback_page_html, write_saved_page_atomic,
+};
 use crate::gpu::GpuCompositor;
 use crate::interaction::UiInteractionState;
 use crate::internal_pages::{apply_internal_action, hit_test_internal_page, is_internal_url};
@@ -77,6 +79,8 @@ pub struct ShellApp {
     transform: ViewportTransform,
     last_pointer_phys: (f64, f64),
     latest_web_frame: Option<(u32, u32, Vec<u8>)>,
+    web_pane_generation: u64,
+    last_uploaded_generation: Option<u64>,
     last_layout: Option<ChromeLayout>,
     chrome_dirty: bool,
     last_upload_skipped: bool,
@@ -116,6 +120,8 @@ impl ShellApp {
             transform,
             last_pointer_phys: (0.0, 0.0),
             latest_web_frame: None,
+            web_pane_generation: 0,
+            last_uploaded_generation: None,
             last_layout: None,
             chrome_dirty: true,
             last_upload_skipped: false,
@@ -142,10 +148,20 @@ impl ShellApp {
         self.window_manager.create_window(&profile, None)
     }
 
-    /// Present the save-page file picker using the configured [`FileDialogBackend`].
+    /// Present the save-page file picker and atomically persist the active page snapshot.
     pub fn trigger_save_page_dialog(&mut self) -> Result<Option<PathBuf>, ShellError> {
         let req = save_page_dialog_request();
-        self.file_dialog.pick(&req)
+        let Some(path) = self.file_dialog.pick(&req)? else {
+            return Ok(None);
+        };
+        let (title, url) = self
+            .state
+            .active_tab()
+            .map(|tab| (tab.title.as_str(), tab.url.as_str()))
+            .unwrap_or(("Saved Page", "about:blank"));
+        let html = build_fallback_page_html(title, url);
+        write_saved_page_atomic(&path, html.as_bytes())?;
+        Ok(Some(path))
     }
 
     /// Return `true` when the most recent `composite_and_upload` skipped `upload_damage`.
@@ -154,8 +170,15 @@ impl ShellApp {
         self.last_upload_skipped
     }
 
-    /// Run a frame composite check, skipping `upload_damage` when nothing is dirty.
+    /// Run a frame composite check, skipping rasterization and upload when nothing is dirty.
     pub fn composite_and_upload(&mut self) -> Result<(), ShellError> {
+        let can_skip = !self.chrome_dirty
+            && self.last_layout.is_some()
+            && self.last_uploaded_generation == Some(self.web_pane_generation);
+        if can_skip {
+            self.last_upload_skipped = true;
+            return Ok(());
+        }
         let width = self.transform.width.max(1);
         let height = self.transform.height.max(1);
         self.state.context_menu.viewport = Some((width, height));
@@ -177,13 +200,9 @@ impl ShellApp {
                 .rendr_compositor
                 .insert(RendrShellCompositor::new(&layout, &tokens)?),
         };
-        let stats = rc.sync_frame(&layout, &tokens, web_pane)?;
-        let can_skip = stats.dirty_tiles == 0 && !self.chrome_dirty && self.last_layout.is_some();
+        let _stats =
+            rc.sync_frame_with_generation(&layout, &tokens, web_pane, self.web_pane_generation)?;
         self.last_layout = Some(layout);
-        if can_skip {
-            self.last_upload_skipped = true;
-            return Ok(());
-        }
         if let Some(comp) = self.compositor.as_mut() {
             comp.upload_damage(
                 width,
@@ -198,6 +217,7 @@ impl ShellApp {
             )?;
         }
         self.chrome_dirty = false;
+        self.last_uploaded_generation = Some(self.web_pane_generation);
         self.last_upload_skipped = false;
         Ok(())
     }
@@ -287,6 +307,7 @@ impl ShellApp {
             self.transform.height = phys_height;
         }
         self.transform.viewport_revision = self.transform.viewport_revision.saturating_add(1);
+        self.web_pane_generation = self.web_pane_generation.wrapping_add(1);
         self.state.context_menu.viewport = Some((self.transform.width, self.transform.height));
     }
 
@@ -617,6 +638,7 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 devtools,
             } => {
                 self.latest_web_frame = Some((width, height, rgba));
+                self.web_pane_generation = self.web_pane_generation.wrapping_add(1);
                 self.chrome_dirty = true;
                 if let Some(snapshot) = devtools {
                     self.state.devtools.apply_snapshot(*snapshot);

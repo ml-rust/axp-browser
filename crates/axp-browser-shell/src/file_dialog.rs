@@ -274,3 +274,112 @@ fn parse_stdout_path(success: bool, stdout: &[u8]) -> Result<Option<PathBuf>, Sh
         Ok(Some(PathBuf::from(trimmed)))
     }
 }
+
+/// Maximum size permitted when persisting a saved page snapshot (16 MiB).
+const MAX_SAVED_PAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Build a minimal HTML fallback document for the active tab when no raw HTML is cached.
+#[must_use]
+pub(crate) fn build_fallback_page_html(title: &str, url: &str) -> String {
+    let esc_title = escape_html(title);
+    let esc_url = escape_html(url);
+    format!(
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>{esc_title}</title></head>\n<body><h1>{esc_title}</h1><p><a href=\"{esc_url}\">{esc_url}</a></p></body></html>\n"
+    )
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Atomically persist `bytes` to `path`, enforcing size bounds and rejecting symlink targets.
+pub(crate) fn write_saved_page_atomic(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<(), ShellError> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if bytes.len() > MAX_SAVED_PAGE_BYTES {
+        return Err(ShellError::InvalidState(format!(
+            "saved page ({} bytes) exceeds maximum ({MAX_SAVED_PAGE_BYTES} bytes)",
+            bytes.len()
+        )));
+    }
+    if path.as_os_str().is_empty() || path.to_string_lossy().contains('\0') {
+        return Err(ShellError::InvalidState(
+            "save-page destination path is invalid".to_owned(),
+        ));
+    }
+    reject_symlink_target(path)?;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let pid = std::process::id();
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".axp-save-{pid}-{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(ShellError::InvalidState(format!(
+                    "failed to create temp file for save-page: {err}"
+                )));
+            }
+        }
+    };
+
+    let write_res = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all());
+    drop(tmp_file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ShellError::InvalidState(format!(
+            "failed to write save-page temp file: {err}"
+        )));
+    }
+    if let Err(err) = reject_symlink_target(path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ShellError::InvalidState(format!(
+            "failed to commit saved page to destination: {err}"
+        )));
+    }
+    Ok(())
+}
+
+fn reject_symlink_target(path: &std::path::Path) -> Result<(), ShellError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ShellError::InvalidState(
+            "refusing to save page through a symlink target".to_owned(),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ShellError::InvalidState(format!(
+            "failed to inspect save-page destination: {err}"
+        ))),
+    }
+}

@@ -93,6 +93,11 @@ const ARABIC_FORMS: &[(char, char, char, char, char)] = &[
     ('\u{06A9}', '\u{FB8E}', '\u{FB8F}', '\u{FB90}', '\u{FB91}'), // keheh
     ('\u{06AF}', '\u{FB92}', '\u{FB93}', '\u{FB94}', '\u{FB95}'), // gaf
     ('\u{06CC}', '\u{FBFC}', '\u{FBFD}', '\u{FBFE}', '\u{FBFF}'), // farsi yeh
+    // Additional Jawi letters (no assigned Presentation Forms-B codepoints;
+    // base codepoints keep joining rules accurate while remaining font-mappable).
+    ('\u{06A0}', '\u{06A0}', '\u{06A0}', '\u{06A0}', '\u{06A0}'), // nga (dual-joining)
+    ('\u{06BD}', '\u{06BD}', '\u{06BD}', '\u{06BD}', '\u{06BD}'), // nya (dual-joining)
+    ('\u{06CF}', '\u{06CF}', '\u{06CF}', '\0', '\0'),             // va (right-joining)
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,6 +368,45 @@ fn is_arabic_mark(ch: char) -> bool {
     matches!(ch, '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{06D6}'..='\u{06ED}')
 }
 
+/// Return `true` when `ch` is a combining mark or variation/joiner codepoint.
+#[must_use]
+pub(crate) fn is_combining_mark(ch: char) -> bool {
+    is_arabic_mark(ch)
+        || matches!(
+            ch,
+            '\u{0300}'..='\u{036F}'
+                | '\u{0591}'..='\u{05BD}'
+                | '\u{05BF}'
+                | '\u{05C1}'..='\u{05C2}'
+                | '\u{05C4}'..='\u{05C5}'
+                | '\u{05C7}'
+                | '\u{0900}'..='\u{0903}'
+                | '\u{093A}'..='\u{094F}'
+                | '\u{0951}'..='\u{0957}'
+                | '\u{0962}'..='\u{0963}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{200D}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE0E}'..='\u{FE0F}'
+                | '\u{FE20}'..='\u{FE2F}'
+        )
+}
+
+/// Convert Arabic Presentation Forms-B characters back to their base codepoints.
+#[must_use]
+pub(crate) fn unshape_arabic_to_base(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let base = ARABIC_FORMS
+            .iter()
+            .find(|&&(_, iso, fin, ini, med)| ch == iso || ch == fin || ch == ini || ch == med)
+            .map_or(ch, |&(base, ..)| base);
+        out.push(base);
+    }
+    out
+}
+
 fn shape_arabic_chars(chars: &[char]) -> String {
     let n = chars.len();
     let mut prev_non_mark = vec![None; n];
@@ -408,45 +452,52 @@ fn shape_arabic_chars(chars: &[char]) -> String {
     out
 }
 
+/// Estimate the horizontal advance of a single character without allocating.
+#[must_use]
+pub(crate) fn estimate_char_advance(ch: char, font_size: f32) -> f32 {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return 0.0;
+    }
+    if matches!(
+        ch,
+        '\u{200D}'
+            | '\u{FE0E}'
+            | '\u{FE0F}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{093E}'..='\u{094F}'
+    ) {
+        return 0.0;
+    }
+    let ratio = match classify_char(ch) {
+        ScriptKind::Cjk => 1.0,
+        ScriptKind::Emoji => 1.1,
+        ScriptKind::Arabic | ScriptKind::Hebrew | ScriptKind::Devanagari => 0.58,
+        ScriptKind::Latin => 0.56,
+        ScriptKind::Common => {
+            if ch.is_whitespace() {
+                0.28
+            } else if ch.is_ascii_digit() {
+                0.56
+            } else {
+                0.35
+            }
+        }
+    };
+    font_size * ratio
+}
+
 fn estimate_run_advance(text: &str, script: ScriptKind, font_size: f32) -> f32 {
     if font_size <= 0.0 {
         return 0.0;
     }
     let mut advance = 0.0f32;
     for ch in text.chars() {
-        if matches!(
-            ch,
-            '\u{200D}'
-                | '\u{FE0E}'
-                | '\u{FE0F}'
-                | '\u{064B}'..='\u{065F}'
-                | '\u{0670}'
-                | '\u{093E}'..='\u{094F}'
-        ) {
-            continue;
+        if script == ScriptKind::Emoji && classify_char(ch) == ScriptKind::Latin {
+            advance += font_size * 1.1;
+        } else {
+            advance += estimate_char_advance(ch, font_size);
         }
-        let ratio = match classify_char(ch) {
-            ScriptKind::Cjk => 1.0,
-            ScriptKind::Emoji => 1.1,
-            ScriptKind::Arabic | ScriptKind::Hebrew | ScriptKind::Devanagari => 0.58,
-            ScriptKind::Latin => {
-                if script == ScriptKind::Emoji {
-                    1.1
-                } else {
-                    0.56
-                }
-            }
-            ScriptKind::Common => {
-                if ch.is_whitespace() {
-                    0.28
-                } else if ch.is_ascii_digit() {
-                    0.56
-                } else {
-                    0.35
-                }
-            }
-        };
-        advance += font_size * ratio;
     }
     advance
 }
