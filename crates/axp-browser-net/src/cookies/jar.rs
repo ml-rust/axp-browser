@@ -4,16 +4,19 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axp_browser_proto::ThirdPartyCookiePolicy;
 use url::Url;
 
 use crate::error::NetError;
 use crate::storage::PartitionedStorage;
 
 use super::codec::{
-    COOKIE_MANIFEST_TOP_SITE, COOKIE_STORAGE_KEY, decode_cookie_bucket, encode_cookie_bucket,
-    escape_field, read_cookie_manifest,
+    COOKIE_LAST_VISITED_KEY, COOKIE_MANIFEST_TOP_SITE, COOKIE_STORAGE_KEY, decode_cookie_bucket,
+    encode_cookie_bucket, encode_last_visited, escape_field, read_cookie_manifest,
+    read_last_visited,
 };
 use super::parse::{Cookie, MAX_COOKIE_BYTES, PUBLIC_SUFFIXES, SameSite, schemeful_site};
+use super::policy::CookieRetentionConfig;
 
 /// Maximum permitted cookies stored for a single `(profile_id, top_site, origin)` key.
 pub const MAX_COOKIES_PER_ORIGIN: usize = 180;
@@ -54,6 +57,9 @@ fn normalize_partition_component(raw: &str) -> String {
 pub struct CookieJar {
     buckets: HashMap<PartitionKey, Vec<Cookie>>,
     backing: Option<(String, PartitionedStorage)>,
+    third_party_policy: ThirdPartyCookiePolicy,
+    retention: Option<CookieRetentionConfig>,
+    last_visited: HashMap<String, u64>,
 }
 
 impl std::fmt::Debug for CookieJar {
@@ -61,17 +67,49 @@ impl std::fmt::Debug for CookieJar {
         f.debug_struct("CookieJar")
             .field("buckets", &self.buckets)
             .field("persistent", &self.backing.is_some())
+            .field("third_party_policy", &self.third_party_policy)
+            .field("retention", &self.retention)
             .finish()
     }
 }
 
 impl CookieJar {
     /// Create an empty partitioned cookie jar.
+    ///
+    /// Defaults `third_party_policy` to [`ThirdPartyCookiePolicy::Allow`] so
+    /// existing partitioned-origin tests and callers opt in explicitly via
+    /// [`CookieJar::with_third_party_policy`].
     #[must_use]
     pub fn new() -> Self {
         Self {
             buckets: HashMap::new(),
             backing: None,
+            third_party_policy: ThirdPartyCookiePolicy::Allow,
+            retention: None,
+            last_visited: HashMap::new(),
+        }
+    }
+
+    /// Configure the [`ThirdPartyCookiePolicy`] enforced on cross-site reads and writes.
+    #[must_use]
+    pub const fn with_third_party_policy(mut self, policy: ThirdPartyCookiePolicy) -> Self {
+        self.third_party_policy = policy;
+        self
+    }
+
+    /// Configure optional cookie lifetime caps enforced on writes.
+    #[must_use]
+    pub const fn with_retention_config(mut self, retention: CookieRetentionConfig) -> Self {
+        self.retention = Some(retention);
+        self
+    }
+
+    /// Record a visit timestamp (Unix epoch seconds) for `origin`.
+    pub fn mark_origin_visited(&mut self, origin: &str, now_epoch_secs: u64) {
+        self.last_visited
+            .insert(normalize_partition_component(origin), now_epoch_secs);
+        if let Some((attached_profile, _)) = &self.backing {
+            let _ = self.flush_if_attached(attached_profile);
         }
     }
 
@@ -136,6 +174,21 @@ impl CookieJar {
                 bytes.as_bytes(),
             )?;
         }
+        if self.last_visited.is_empty() {
+            storage.remove(
+                COOKIE_MANIFEST_TOP_SITE,
+                profile_id,
+                COOKIE_LAST_VISITED_KEY,
+            )?;
+        } else {
+            let lv_bytes = encode_last_visited(&self.last_visited);
+            storage.set(
+                COOKIE_MANIFEST_TOP_SITE,
+                profile_id,
+                COOKIE_LAST_VISITED_KEY,
+                lv_bytes.as_bytes(),
+            )?;
+        }
         Ok(())
     }
 
@@ -146,7 +199,9 @@ impl CookieJar {
     ) -> Result<Self, NetError> {
         validate_no_control("profile_id", profile_id)?;
         let now = now_unix();
+        let now_u64 = u64::try_from(now).unwrap_or(0);
         let mut jar = Self::new();
+        jar.last_visited = read_last_visited(storage, profile_id)?;
         for (top, origin) in read_cookie_manifest(storage, profile_id)? {
             let Some(raw) = storage.get(&top, &origin, COOKIE_STORAGE_KEY)? else {
                 continue;
@@ -156,8 +211,11 @@ impl CookieJar {
                 .filter(|c| !is_expired(c, now))
                 .collect();
             if !live.is_empty() {
-                jar.buckets
-                    .insert(PartitionKey::new(profile_id, &top, &origin), live);
+                let key = PartitionKey::new(profile_id, &top, &origin);
+                jar.last_visited
+                    .entry(key.origin.clone())
+                    .or_insert(now_u64);
+                jar.buckets.insert(key, live);
             }
         }
         Ok(jar)
@@ -185,6 +243,10 @@ impl CookieJar {
         validate_no_control("origin", origin)?;
         validate_cookie_fields(&cookie)?;
         validate_cookie_origin(origin, &cookie)?;
+        let is_cross_site = schemeful_site(top_site) != schemeful_site(origin);
+        if is_cross_site && !third_party_allows(self.third_party_policy, &cookie) {
+            return Err(invalid_cookie("blocked by third-party cookie policy"));
+        }
 
         let key = PartitionKey::new(profile_id, top_site, origin);
         let now = now_unix();
@@ -198,6 +260,9 @@ impl CookieJar {
             self.remove_matching_cookie(&key, &cookie);
             return self.flush_if_attached(profile_id);
         }
+        apply_retention_cap(&mut cookie, self.retention, now);
+        self.last_visited
+            .insert(key.origin.clone(), u64::try_from(now).unwrap_or(0));
 
         let bucket = self.buckets.entry(key).or_default();
         let new_domain = normalized_opt_domain(cookie.domain.as_deref());
@@ -277,6 +342,7 @@ impl CookieJar {
             .filter(|c| {
                 (!c.secure || is_https)
                     && path_matches(&c.path, path)
+                    && (!is_cross_site || third_party_allows(self.third_party_policy, c))
                     && same_site_allows(
                         c.same_site,
                         is_cross_site,
@@ -313,12 +379,72 @@ impl CookieJar {
         removed
     }
 
-    /// Remove all cookies stored for `(profile_id, top_site, origin)`.
-    pub fn clear_origin(&mut self, profile_id: &str, top_site: &str, origin: &str) {
-        let key = PartitionKey::new(profile_id, top_site, origin);
-        if self.buckets.remove(&key).is_some() {
-            let _ = self.flush_if_attached(profile_id);
+    /// Remove all cookies stored for `(profile_id, origin)` across all `top_site` partitions.
+    ///
+    /// Returns the total number of removed cookies.
+    pub fn clear_origin(&mut self, profile_id: &str, origin: &str) -> Result<usize, NetError> {
+        validate_no_control("profile_id", profile_id)?;
+        validate_no_control("origin", origin)?;
+        let norm_origin = normalize_partition_component(origin);
+        let mut removed = 0usize;
+        self.buckets.retain(|key, items| {
+            if key.profile_id == profile_id && key.origin == norm_origin {
+                removed = removed.saturating_add(items.len());
+                false
+            } else {
+                true
+            }
+        });
+        if removed > 0 {
+            self.flush_if_attached(profile_id)?;
         }
+        Ok(removed)
+    }
+
+    /// Purge cookies for origins that have not been visited within `auto_expire_days`,
+    /// skipping origins matching `allowlist`.
+    ///
+    /// Returns the total number of removed cookies.
+    pub fn purge_idle_origins(
+        &mut self,
+        now_epoch_secs: u64,
+        auto_expire_days: u64,
+        allowlist: &[&str],
+    ) -> Result<usize, NetError> {
+        let max_idle_secs = auto_expire_days.saturating_mul(86_400);
+        let mut removed = 0usize;
+        let mut touched_profiles = Vec::new();
+        let last_visited = &self.last_visited;
+
+        self.buckets.retain(|key, items| {
+            if origin_in_allowlist(&key.origin, allowlist) {
+                return true;
+            }
+            let visited = last_visited
+                .get(&key.origin)
+                .copied()
+                .unwrap_or(now_epoch_secs);
+            if now_epoch_secs.saturating_sub(visited) > max_idle_secs {
+                removed = removed.saturating_add(items.len());
+                if !touched_profiles.contains(&key.profile_id) {
+                    touched_profiles.push(key.profile_id.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if removed > 0 {
+            let active_origins: std::collections::HashSet<&str> =
+                self.buckets.keys().map(|k| k.origin.as_str()).collect();
+            self.last_visited
+                .retain(|origin, _| active_origins.contains(origin.as_str()));
+        }
+
+        for profile_id in touched_profiles {
+            self.flush_if_attached(&profile_id)?;
+        }
+        Ok(removed)
     }
 }
 
@@ -451,6 +577,44 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+const fn third_party_allows(policy: ThirdPartyCookiePolicy, cookie: &Cookie) -> bool {
+    match policy {
+        ThirdPartyCookiePolicy::BlockAll => false,
+        ThirdPartyCookiePolicy::PartitionedOnly => cookie.partitioned && cookie.secure,
+        ThirdPartyCookiePolicy::Allow => true,
+    }
+}
+
+fn apply_retention_cap(cookie: &mut Cookie, retention: Option<CookieRetentionConfig>, now: i64) {
+    let Some(cfg) = retention else {
+        return;
+    };
+    let raw_cap = if cookie.http_only {
+        cfg.first_party_max_age_secs
+    } else {
+        cfg.js_max_age_secs
+    };
+    let cap_secs = i64::try_from(raw_cap).unwrap_or(i64::MAX);
+    let cap_expires = now.saturating_add(cap_secs);
+    if cookie.expires_at_unix.is_some_and(|ts| ts > cap_expires) {
+        cookie.expires_at_unix = Some(cap_expires);
+    }
+    if cookie.max_age_secs.is_some_and(|secs| secs > cap_secs) {
+        cookie.max_age_secs = Some(cap_secs);
+    }
+}
+
+fn origin_in_allowlist(origin: &str, allowlist: &[&str]) -> bool {
+    let origin_host = Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_else(|| origin.to_ascii_lowercase());
+    allowlist.iter().any(|entry| {
+        let norm = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+        origin == norm || origin_host == norm || origin_host.ends_with(&format!(".{norm}"))
+    })
+}
+
 const fn same_site_allows(
     same_site: SameSite,
     is_cross_site: bool,
@@ -488,6 +652,7 @@ mod tests {
                 same_site: SameSite::Lax,
                 max_age_secs: None,
                 expires_at_unix: None,
+                partitioned: false,
             })
         );
 
@@ -1035,6 +1200,191 @@ mod tests {
             .as_deref(),
             Some("lax=2")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn third_party_policy_enforces_block_all_and_partitioned_only() -> Result<(), NetError> {
+        let mut block_jar =
+            CookieJar::new().with_third_party_policy(ThirdPartyCookiePolicy::BlockAll);
+        let partitioned = Cookie::parse_set_cookie("p=1; Secure; SameSite=None; Partitioned");
+        let Some(partitioned) = partitioned else {
+            return Err(invalid_cookie("failed to parse partitioned cookie"));
+        };
+        assert!(partitioned.partitioned);
+        assert!(
+            block_jar
+                .set_cookie(
+                    "p1",
+                    "https://top.example",
+                    "https://third.example",
+                    partitioned.clone()
+                )
+                .is_err()
+        );
+
+        let mut part_jar =
+            CookieJar::new().with_third_party_policy(ThirdPartyCookiePolicy::PartitionedOnly);
+        let unpartitioned = Cookie::parse_set_cookie("u=1; Secure; SameSite=None");
+        let Some(unpartitioned) = unpartitioned else {
+            return Err(invalid_cookie("failed to parse unpartitioned cookie"));
+        };
+        assert!(
+            part_jar
+                .set_cookie(
+                    "p1",
+                    "https://top.example",
+                    "https://third.example",
+                    unpartitioned
+                )
+                .is_err()
+        );
+        part_jar.set_cookie(
+            "p1",
+            "https://top.example",
+            "https://third.example",
+            partitioned,
+        )?;
+        assert_eq!(
+            part_jar
+                .cookie_header(
+                    "p1",
+                    "https://top.example",
+                    "https://third.example",
+                    "/",
+                    true
+                )
+                .as_deref(),
+            Some("p=1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retention_cap_idle_purge_and_clear_origin() -> Result<(), NetError> {
+        let cfg = CookieRetentionConfig {
+            js_max_age_secs: 60,
+            first_party_max_age_secs: 120,
+        };
+        let mut jar = CookieJar::new().with_retention_config(cfg);
+        let mut js_cookie = Cookie::new("js_sid", "abc");
+        js_cookie.max_age_secs = Some(99_999);
+        jar.set_cookie(
+            "p1",
+            "https://keep.example",
+            "https://keep.example",
+            js_cookie,
+        )?;
+        let mut http_only_cookie = Cookie::new("ho_sid", "xyz");
+        http_only_cookie.http_only = true;
+        http_only_cookie.max_age_secs = Some(99_999);
+        jar.set_cookie(
+            "p1",
+            "https://keep.example",
+            "https://keep.example",
+            http_only_cookie,
+        )?;
+        let stored = jar.cookies_for("p1", "https://keep.example", "https://keep.example");
+        assert_eq!(stored.len(), 2);
+        let js_stored = stored.iter().find(|c| c.name == "js_sid");
+        let ho_stored = stored.iter().find(|c| c.name == "ho_sid");
+        assert!(js_stored.is_some_and(|c| c.max_age_secs == Some(60)));
+        assert!(ho_stored.is_some_and(|c| c.max_age_secs == Some(120)));
+
+        jar.set_cookie(
+            "p1",
+            "https://stale.example",
+            "https://stale.example",
+            Cookie::new("old", "1"),
+        )?;
+        jar.mark_origin_visited("https://stale.example", 1_000);
+        jar.mark_origin_visited("https://keep.example", 1_000);
+
+        let purged = jar.purge_idle_origins(1_000 + 30 * 86_400 + 1, 30, &["keep.example"])?;
+        assert_eq!(purged, 1);
+        assert!(
+            jar.cookies_for("p1", "https://stale.example", "https://stale.example")
+                .is_empty()
+        );
+        assert_eq!(
+            jar.cookies_for("p1", "https://keep.example", "https://keep.example")
+                .len(),
+            2
+        );
+
+        let cleared = jar.clear_origin("p1", "https://keep.example")?;
+        assert_eq!(cleared, 2);
+        assert!(
+            jar.cookies_for("p1", "https://keep.example", "https://keep.example")
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_last_visited_survives_reopen_and_protects_recent_origins() -> Result<(), NetError>
+    {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("axp-cookie-lv-{}-{nonce}", std::process::id()));
+        let path = dir.join("storage.redb");
+        let now = u64::try_from(now_unix()).unwrap_or(0);
+
+        {
+            let mut jar = CookieJar::open_persistent(&path, "p1")?;
+            jar.set_cookie(
+                "p1",
+                "https://recent.example",
+                "https://recent.example",
+                Cookie::new("r", "1"),
+            )?;
+            jar.set_cookie(
+                "p1",
+                "https://old.example",
+                "https://old.example",
+                Cookie::new("o", "1"),
+            )?;
+            jar.mark_origin_visited("https://recent.example", now);
+            jar.mark_origin_visited("https://old.example", now.saturating_sub(40 * 86_400));
+        }
+
+        {
+            let mut reopened = CookieJar::open_persistent(&path, "p1")?;
+            let purged = reopened.purge_idle_origins(now, 30, &[])?;
+            assert_eq!(purged, 1);
+            assert_eq!(
+                reopened
+                    .cookies_for("p1", "https://recent.example", "https://recent.example")
+                    .len(),
+                1
+            );
+            assert!(
+                reopened
+                    .cookies_for("p1", "https://old.example", "https://old.example")
+                    .is_empty()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn codec_decodes_legacy_9_field_row_and_round_trips_partitioned() -> Result<(), NetError> {
+        let legacy = b"a\t1\t\t/\t1\t0\tN\t\t";
+        let decoded = decode_cookie_bucket(legacy)?;
+        assert_eq!(decoded.len(), 1);
+        assert!(!decoded[0].partitioned);
+
+        let mut partitioned = Cookie::new("p", "2");
+        partitioned.secure = true;
+        partitioned.partitioned = true;
+        let encoded = encode_cookie_bucket(&[&partitioned]);
+        let round_tripped = decode_cookie_bucket(encoded.as_bytes())?;
+        assert_eq!(round_tripped.len(), 1);
+        assert!(round_tripped[0].partitioned);
         Ok(())
     }
 }

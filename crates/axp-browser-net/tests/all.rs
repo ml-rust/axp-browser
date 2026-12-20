@@ -10,12 +10,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::net::IpAddr;
 
 use axp_browser_net::{
-    Cookie, CookieJar, CorsRequest, CorsResponseHeaders, IpFilterPolicy, MAX_COOKIE_BYTES,
-    MAX_COOKIES_PER_ORIGIN, MAX_TRANSFER_ID_BYTES, NetError, NetworkClient, NetworkClientConfig,
-    NetworkRequest, PartitionedStorage, SingleFlight, SingleFlightKey, StorageQuotas,
-    TransferBroker, TransferLimits, check_ip_allowed, evaluate_cors, is_public_suffix,
-    resolve_and_filter_host, sanitize_filename, sanitize_redirect_headers, sha256_hex,
-    validate_transfer_id,
+    Cookie, CookieJar, CorsRequest, CorsResponseHeaders, FilterEngine, HstsStore, IpFilterPolicy,
+    MAX_COOKIE_BYTES, MAX_COOKIES_PER_ORIGIN, MAX_TRANSFER_ID_BYTES, NetError, NetworkClient,
+    NetworkClientConfig, NetworkRequest, PartitionedStorage, SingleFlight, SingleFlightKey,
+    StorageQuotas, TransferBroker, TransferLimits, check_ip_allowed, evaluate_cors,
+    is_public_suffix, parse_clear_site_data, resolve_and_filter_host, sanitize_filename,
+    sanitize_redirect_headers, sha256_hex, validate_transfer_id,
 };
 use http::Method;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1274,6 +1274,155 @@ async fn network_client_stores_set_cookie_and_respects_cors_denial()
     let second = heads[1].to_ascii_lowercase();
     assert!(second.contains("cookie: sid=live123"));
     assert!(!second.contains("leaked=nope"));
+
+    srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_client_blocks_filter_rule_before_tcp_dial()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = Arc::clone(&accepted);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    let engine = Arc::new(FilterEngine::from_easylist("/blocked-tracker.js"));
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        ..NetworkClientConfig::default()
+    })?
+    .with_filter_engine(engine);
+
+    let err = client
+        .get(&format!("http://{addr}/blocked-tracker.js"))
+        .await;
+    assert!(matches!(err, Err(NetError::BlockedByFilter { .. })));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+
+    srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_client_strips_tracking_params_on_initial_and_redirect_hops()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let seen = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let head = read_http_request_head(&mut stream)
+                .await
+                .unwrap_or_default();
+            let first_line = head.lines().next().unwrap_or_default().to_owned();
+            seen_srv.lock().await.push(first_line.clone());
+            let resp = if first_line.starts_with("GET /start?") {
+                format!(
+                    "HTTP/1.1 302 Found\r\nlocation: http://{addr}/final?utm_campaign=hop&fbclid=xyz&keep=2\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                )
+            } else {
+                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_owned()
+            };
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        ..NetworkClientConfig::default()
+    })?;
+
+    let resp = client
+        .get(&format!(
+            "http://{addr}/start?utm_source=test&gclid=123&a=1"
+        ))
+        .await?;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.final_url, format!("http://{addr}/final?keep=2"));
+
+    let requests = seen.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].starts_with("GET /start?a=1 "));
+    assert!(requests[1].starts_with("GET /final?keep=2 "));
+
+    srv.abort();
+    Ok(())
+}
+
+#[test]
+fn hsts_store_upgrades_http_to_https_before_dial() -> Result<(), Box<dyn std::error::Error>> {
+    let mut store = HstsStore::in_memory();
+    store.record_header("secure.example", "max-age=86400; includeSubDomains")?;
+    let mut target = url::Url::parse("http://sub.secure.example:80/login?next=/home")?;
+    assert!(store.upgrade_if_required(&mut target));
+    assert_eq!(
+        target.as_str(),
+        "https://sub.secure.example/login?next=/home"
+    );
+
+    let mut loopback = url::Url::parse("http://127.0.0.1:8080/health")?;
+    assert!(!store.upgrade_if_required(&mut loopback));
+    assert_eq!(loopback.scheme(), "http");
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_client_ignores_clear_site_data_on_plain_http_and_clear_origin_works()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = read_http_request_head(&mut stream).await;
+            let resp = "HTTP/1.1 200 OK\r\nclear-site-data: \"cookies\", \"storage\"\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let origin = format!("http://{addr}");
+    let jar = Arc::new(Mutex::new(CookieJar::new()));
+    {
+        let mut guard = jar
+            .lock()
+            .map_err(|_| "cookie jar mutex poisoned".to_owned())?;
+        guard.set_cookie("p1", &origin, &origin, Cookie::new("sid", "keepme"))?;
+    }
+
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        ..NetworkClientConfig::default()
+    })?
+    .with_cookie_jar(Arc::clone(&jar));
+
+    let mut req = NetworkRequest::get(format!("{origin}/logout"));
+    req.cookie_context = Some(("p1".to_owned(), origin.clone()));
+    let resp = client.send(req).await?;
+    assert_eq!(resp.status, 200);
+    // Plain HTTP must ignore Clear-Site-Data.
+    assert!(resp.clear_site_data.is_none());
+
+    {
+        let mut guard = jar
+            .lock()
+            .map_err(|_| "cookie jar mutex poisoned".to_owned())?;
+        assert_eq!(guard.cookies_for("p1", &origin, &origin).len(), 1);
+        let parsed = parse_clear_site_data(r#""cookies""#);
+        assert!(parsed.cookies);
+        let cleared = guard.clear_origin("p1", &origin)?;
+        assert_eq!(cleared, 1);
+        assert!(guard.cookies_for("p1", &origin, &origin).is_empty());
+    }
 
     srv.abort();
     Ok(())

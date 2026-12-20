@@ -46,6 +46,8 @@ pub struct Cookie {
     pub max_age_secs: Option<i64>,
     /// Optional absolute expiration timestamp as Unix epoch seconds.
     pub expires_at_unix: Option<i64>,
+    /// Whether the `Partitioned` (CHIPS) attribute is set.
+    pub partitioned: bool,
 }
 
 impl Cookie {
@@ -62,6 +64,7 @@ impl Cookie {
             same_site: SameSite::Lax,
             max_age_secs: None,
             expires_at_unix: None,
+            partitioned: false,
         }
     }
 
@@ -138,6 +141,8 @@ fn apply_cookie_attribute(cookie: &mut Cookie, attr: &str) -> bool {
         cookie.secure = true;
     } else if attr.eq_ignore_ascii_case("httponly") {
         cookie.http_only = true;
+    } else if attr.eq_ignore_ascii_case("partitioned") {
+        cookie.partitioned = true;
     } else if attr.eq_ignore_ascii_case("samesite") {
         return false;
     }
@@ -221,7 +226,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 }
 
 /// Derive the schemeful site (`<scheme>://<eTLD+1>`) for `SameSite` comparison.
-pub(super) fn schemeful_site(raw: &str) -> String {
+pub(crate) fn schemeful_site(raw: &str) -> String {
     let Ok(url) = Url::parse(raw) else {
         return raw.to_ascii_lowercase();
     };

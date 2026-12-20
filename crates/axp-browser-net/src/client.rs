@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use axp_browser_proto::{ShieldMode, TlsCertSummary};
 use bytes::{Bytes, BytesMut};
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Request, header};
@@ -19,12 +20,18 @@ use tokio_rustls::TlsConnector;
 use url::{Host, Url};
 
 use crate::broker::sanitize_redirect_headers;
-use crate::cookies::{Cookie, CookieJar};
-use crate::cors::{CorsRequest, CorsResponseHeaders, evaluate_cors};
+use crate::client_privacy::{
+    apply_cors_set_cookie_policy, apply_post_response_privacy, apply_pre_resolve_privacy,
+    apply_redirect_method_rewrite, find_header_value, is_hsts_host,
+};
+use crate::cookies::{ClearSiteDataDirective, Cookie, CookieJar};
 use crate::error::NetError;
+use crate::filter::FilterEngine;
+use crate::hsts::HstsStore;
 use crate::loopback::MAX_HTTP_BODY_BYTES;
 use crate::singleflight::{SingleFlight, SingleFlightKey};
 use crate::ssrf::{IpFilterPolicy, resolve_and_filter_host};
+use crate::tls_info::extract_tls_summary;
 
 /// Default generic `User-Agent` header sent by [`NetworkClient`].
 pub const DEFAULT_USER_AGENT: &str = "axp-browser/0.1";
@@ -32,15 +39,6 @@ pub const DEFAULT_USER_AGENT: &str = "axp-browser/0.1";
 const DEFAULT_MAX_REDIRECTS: usize = 10;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-const BODY_HEADERS: &[&str] = &[
-    "content-length",
-    "content-type",
-    "content-encoding",
-    "content-language",
-    "content-location",
-    "transfer-encoding",
-];
 
 /// Configuration for [`NetworkClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +118,10 @@ pub struct NetworkResponse {
     pub body: Vec<u8>,
     /// Number of redirect hops followed to reach `final_url`.
     pub redirects_followed: usize,
+    /// Extracted leaf TLS certificate and session summary for HTTPS responses.
+    pub tls_summary: Option<TlsCertSummary>,
+    /// Parsed `Clear-Site-Data` directive returned on an HTTPS response.
+    pub clear_site_data: Option<ClearSiteDataDirective>,
 }
 
 /// Open-web HTTP/1.1 + HTTP/2 + TLS client with pinned single-resolution SSRF dialing.
@@ -128,6 +130,9 @@ pub struct NetworkClient {
     config: NetworkClientConfig,
     tls_config: Arc<rustls::ClientConfig>,
     cookie_jar: Option<Arc<Mutex<CookieJar>>>,
+    shield_mode: ShieldMode,
+    filter_engine: Option<Arc<FilterEngine>>,
+    hsts_store: Option<Arc<Mutex<HstsStore>>>,
     singleflight: Arc<SingleFlight<NetworkResponse>>,
 }
 
@@ -157,6 +162,9 @@ impl NetworkClient {
             config,
             tls_config: Arc::new(tls_config),
             cookie_jar: None,
+            shield_mode: ShieldMode::Standard,
+            filter_engine: None,
+            hsts_store: None,
             singleflight: Arc::new(SingleFlight::new()),
         })
     }
@@ -165,6 +173,27 @@ impl NetworkClient {
     #[must_use]
     pub fn with_cookie_jar(mut self, jar: Arc<Mutex<CookieJar>>) -> Self {
         self.cookie_jar = Some(jar);
+        self
+    }
+
+    /// Configure the [`ShieldMode`] used for tracking-parameter stripping and filter checks.
+    #[must_use]
+    pub const fn with_shield_mode(mut self, mode: ShieldMode) -> Self {
+        self.shield_mode = mode;
+        self
+    }
+
+    /// Attach a pre-resolve [`FilterEngine`] checked before DNS resolution on every hop.
+    #[must_use]
+    pub fn with_filter_engine(mut self, engine: Arc<FilterEngine>) -> Self {
+        self.filter_engine = Some(engine);
+        self
+    }
+
+    /// Attach an [`HstsStore`] for HTTP-to-HTTPS upgrades and `Strict-Transport-Security` learning.
+    #[must_use]
+    pub fn with_hsts_store(mut self, store: Arc<Mutex<HstsStore>>) -> Self {
+        self.hsts_store = Some(store);
         self
     }
 
@@ -216,11 +245,19 @@ impl NetworkClient {
         request: NetworkRequest,
         max_body_bytes: usize,
     ) -> Result<NetworkResponse, NetError> {
-        let mut target = parse_target_url(&request.url)?;
+        let cookie_context = request.cookie_context;
+        let top_site = cookie_context.as_ref().map(|(_, s)| s.as_str());
+        let initial_url = apply_pre_resolve_privacy(
+            &request.url,
+            top_site,
+            self.shield_mode,
+            self.filter_engine.as_deref(),
+            self.hsts_store.as_ref(),
+        )?;
+        let mut target = parse_target_url(&initial_url)?;
         let mut method = request.method;
         let mut headers = request.headers;
         let mut body = request.body;
-        let cookie_context = request.cookie_context;
         let cors_request_origin = request.cors_request_origin;
         let mut redirects_followed = 0usize;
 
@@ -233,7 +270,7 @@ impl NetworkClient {
                 &headers,
                 is_top_level_safe_navigation,
             );
-            let (status, mut resp_headers, resp_body) = self
+            let (status, mut resp_headers, resp_body, tls_summary) = self
                 .execute_hop(
                     &target,
                     &method,
@@ -243,9 +280,20 @@ impl NetworkClient {
                 )
                 .await?;
 
+            let clear_site_data = apply_post_response_privacy(
+                target.is_tls,
+                &target.host,
+                &target.origin,
+                &resp_headers,
+                cookie_context.as_ref(),
+                self.cookie_jar.as_ref(),
+                self.hsts_store.as_ref(),
+            );
+
             let cors_strip_set_cookie = apply_cors_set_cookie_policy(
                 cors_request_origin.as_deref(),
-                &target,
+                target.url.scheme(),
+                &target.host_header,
                 &method,
                 &hop_headers,
                 cookie_context.is_some(),
@@ -267,6 +315,8 @@ impl NetworkClient {
                     headers: resp_headers,
                     body: resp_body,
                     redirects_followed,
+                    tls_summary,
+                    clear_site_data,
                 });
             };
 
@@ -277,20 +327,48 @@ impl NetworkClient {
                 )));
             }
 
-            let next_url = target
-                .url
-                .join(&location)
-                .map_err(|err| NetError::InvalidUrl {
-                    url: location,
-                    reason: err.to_string(),
-                })?;
-            let next_target = parse_target_url(next_url.as_str())?;
-            sanitize_redirect_headers(&target.origin, &next_target.origin, &mut headers);
-            apply_redirect_method_rewrite(status, &mut method, &mut body, &mut headers);
-
-            target = next_target;
+            target = self.prepare_next_hop(
+                &target,
+                &location,
+                status,
+                top_site,
+                &mut method,
+                &mut body,
+                &mut headers,
+            )?;
             redirects_followed = redirects_followed.saturating_add(1);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_next_hop(
+        &self,
+        current: &TargetUrl,
+        location: &str,
+        status: u16,
+        top_site: Option<&str>,
+        method: &mut Method,
+        body: &mut Option<Vec<u8>>,
+        headers: &mut Vec<(String, String)>,
+    ) -> Result<TargetUrl, NetError> {
+        let joined_url = current
+            .url
+            .join(location)
+            .map_err(|err| NetError::InvalidUrl {
+                url: location.to_owned(),
+                reason: err.to_string(),
+            })?;
+        let checked_next_url = apply_pre_resolve_privacy(
+            joined_url.as_str(),
+            top_site,
+            self.shield_mode,
+            self.filter_engine.as_deref(),
+            self.hsts_store.as_ref(),
+        )?;
+        let next_target = parse_target_url(&checked_next_url)?;
+        sanitize_redirect_headers(&current.origin, &next_target.origin, headers);
+        apply_redirect_method_rewrite(status, method, body, headers);
+        Ok(next_target)
     }
 
     async fn execute_hop(
@@ -300,7 +378,7 @@ impl NetworkClient {
         headers: &[(String, String)],
         body: Option<&[u8]>,
         max_body_bytes: usize,
-    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetError> {
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
         let checked_addrs =
             resolve_and_filter_host(&target.host, target.port, self.config.ip_policy).await?;
         let tcp = connect_checked_tcp(&checked_addrs, self.config.connect_timeout).await?;
@@ -318,22 +396,37 @@ impl NetworkClient {
             )
             .await
             .map_err(|_| NetError::Http("TLS handshake timed out".to_owned()))?
-            .map_err(|err| NetError::Http(format!("TLS handshake failed: {err}")))?;
+            .map_err(|err| {
+                let message = format!("TLS handshake failed: {err}");
+                if is_hsts_host(self.hsts_store.as_ref(), &target.host) {
+                    NetError::HstsTlsError {
+                        host: target.host.clone(),
+                        message,
+                    }
+                } else {
+                    NetError::Http(message)
+                }
+            })?;
 
-            if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+            let tls_summary = extract_tls_summary(tls_stream.get_ref().1);
+            let (status, resp_headers, resp_body) = if tls_stream.get_ref().1.alpn_protocol()
+                == Some(b"h2")
+            {
                 let req =
                     build_request(target, method, headers, body, &self.config.user_agent, true)?;
-                return send_http2(tls_stream, req, max_body_bytes).await;
-            }
-            let req = build_request(
-                target,
-                method,
-                headers,
-                body,
-                &self.config.user_agent,
-                false,
-            )?;
-            return send_http1(tls_stream, req, max_body_bytes).await;
+                send_http2(tls_stream, req, max_body_bytes).await?
+            } else {
+                let req = build_request(
+                    target,
+                    method,
+                    headers,
+                    body,
+                    &self.config.user_agent,
+                    false,
+                )?;
+                send_http1(tls_stream, req, max_body_bytes).await?
+            };
+            return Ok((status, resp_headers, resp_body, tls_summary));
         }
 
         let req = build_request(
@@ -344,7 +437,8 @@ impl NetworkClient {
             &self.config.user_agent,
             false,
         )?;
-        send_http1(tcp, req, max_body_bytes).await
+        let (status, resp_headers, resp_body) = send_http1(tcp, req, max_body_bytes).await?;
+        Ok((status, resp_headers, resp_body, None))
     }
 
     fn headers_with_jar_cookies(
@@ -632,90 +726,6 @@ async fn read_bounded_body(
 
 const fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
-}
-
-fn find_header_value<'a>(headers: &'a [(String, String)], target_name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(target_name))
-        .map(|(_, value)| value.as_str())
-}
-
-fn apply_cors_set_cookie_policy(
-    cors_request_origin: Option<&str>,
-    target: &TargetUrl,
-    method: &Method,
-    request_headers: &[(String, String)],
-    has_cookie_context: bool,
-    resp_headers: &mut Vec<(String, String)>,
-) -> bool {
-    let Some(req_origin) = cors_request_origin else {
-        return false;
-    };
-    let credentials_include = has_cookie_context
-        || request_headers.iter().any(|(name, _)| {
-            name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("authorization")
-        });
-    let cors_req = CorsRequest {
-        request_origin: req_origin.to_owned(),
-        target_origin: format!("{}://{}", target.url.scheme(), target.host_header),
-        method: method.as_str().to_owned(),
-        credentials_include,
-        request_headers: request_headers.iter().map(|(k, _)| k.clone()).collect(),
-        is_preflight: false,
-    };
-    let cors_resp = parse_cors_response_headers(resp_headers);
-    let decision = evaluate_cors(&cors_req, &cors_resp);
-    if decision.strip_set_cookie {
-        resp_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"));
-    }
-    decision.strip_set_cookie
-}
-
-fn parse_cors_response_headers(headers: &[(String, String)]) -> CorsResponseHeaders {
-    let allow_origin =
-        find_header_value(headers, "access-control-allow-origin").map(ToOwned::to_owned);
-    let allow_credentials = find_header_value(headers, "access-control-allow-credentials")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
-    CorsResponseHeaders {
-        allow_origin,
-        allow_credentials,
-        allow_methods: split_header_list(headers, "access-control-allow-methods"),
-        allow_headers: split_header_list(headers, "access-control-allow-headers"),
-        vary: split_header_list(headers, "vary"),
-    }
-}
-
-fn split_header_list(headers: &[(String, String)], target_name: &str) -> Vec<String> {
-    headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case(target_name))
-        .flat_map(|(_, value)| value.split(','))
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
-fn apply_redirect_method_rewrite(
-    status: u16,
-    method: &mut Method,
-    body: &mut Option<Vec<u8>>,
-    headers: &mut Vec<(String, String)>,
-) {
-    let should_drop_body = match status {
-        303 => *method != Method::GET && *method != Method::HEAD,
-        301 | 302 => *method == Method::POST,
-        _ => false,
-    };
-    if should_drop_body {
-        *method = Method::GET;
-        *body = None;
-        headers.retain(|(name, _)| {
-            let lower = name.to_ascii_lowercase();
-            !BODY_HEADERS.contains(&lower.as_str())
-        });
-    }
 }
 
 #[cfg(test)]

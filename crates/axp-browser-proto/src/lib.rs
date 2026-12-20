@@ -4,6 +4,7 @@
 mod capabilities;
 mod error;
 mod opaque_ref;
+mod privacy;
 
 pub use capabilities::{
     ALL_BROWSER_CAPABILITIES, ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_BATCH,
@@ -13,3 +14,4 @@ pub use capabilities::{
 };
 pub use error::ProtoError;
 pub use opaque_ref::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
+pub use privacy::{ShieldMode, ThirdPartyCookiePolicy, TlsCertSummary};

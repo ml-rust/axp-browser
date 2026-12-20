@@ -200,6 +200,7 @@ dependencies = [
 name = "axp-browser-net"
 version = "0.1.0"
 dependencies = [
+ "axp-browser-proto",
  "bytes",
  "http",
  "http-body-util",

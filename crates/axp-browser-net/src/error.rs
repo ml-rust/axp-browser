@@ -143,4 +143,22 @@ pub enum NetError {
         /// UID reported on the existing directory.
         actual_uid: u32,
     },
+
+    /// Request URL matched a content-blocking filter rule before DNS or TCP dial.
+    #[error("request to `{url}` blocked by filter rule `{rule}`")]
+    BlockedByFilter {
+        /// Target URL that was blocked.
+        url: String,
+        /// Filter rule that triggered the block.
+        rule: String,
+    },
+
+    /// Strict TLS error for a host covered by HSTS preload or dynamic policy.
+    #[error("HSTS TLS error for `{host}`: {message}")]
+    HstsTlsError {
+        /// Target hostname covered by HSTS.
+        host: String,
+        /// Underlying TLS error message.
+        message: String,
+    },
 }
