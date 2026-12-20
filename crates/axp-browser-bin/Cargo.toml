@@ -28,9 +28,13 @@ axp-browser-present = { workspace = true }
 axp-browser-proto = { workspace = true }
 axp-browser-sandbox = { workspace = true }
 clap = { workspace = true }
+image = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+
+[features]
+default = []
 
 [lints]
 workspace = true

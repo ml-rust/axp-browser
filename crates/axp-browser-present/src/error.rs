@@ -61,6 +61,18 @@ pub enum PresentError {
     #[error("sideband ipc error: {0}")]
     Ipc(String),
 
+    /// Frame transmission rejected because mandatory pre-encode redaction was not applied.
+    #[error("mandatory pre-encode redaction required before transmitting frame")]
+    RedactionRequired,
+
+    /// Frame buffer pool has no available capacity for another in-flight buffer.
+    #[error("frame buffer pool exhausted")]
+    PoolExhausted,
+
+    /// Remote stream transport has been closed and rejects further operations.
+    #[error("remote stream transport is closed")]
+    RemoteClosed,
+
     /// Underlying I/O or codec error on the sideband.
     #[error("sideband io error: {0}")]
     Io(String),

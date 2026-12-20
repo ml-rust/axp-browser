@@ -4,7 +4,18 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+/// Output format for semantic content extraction (`axp-browser extract`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExtractFormat {
+    /// Human- and LLM-readable Markdown.
+    Markdown,
+    /// Structured JSON observation nodes.
+    Json,
+    /// Plain line-oriented text.
+    Text,
+}
 
 /// Standalone AXP-native browser CLI.
 #[derive(Debug, Parser)]
@@ -85,6 +96,64 @@ pub enum Command {
         #[arg(long, default_value_t = 1)]
         max_frames: u32,
     },
+    /// Extract semantic page content without triggering visual paint or capture.
+    Extract {
+        /// Target HTTP/HTTPS URL to extract.
+        url: String,
+        /// Output serialization format.
+        #[arg(long, value_enum, default_value_t = ExtractFormat::Markdown)]
+        format: ExtractFormat,
+        /// Optional output file path (writes to stdout when omitted).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Allow fetches to loopback `http://` targets for local fixtures or tests.
+        #[arg(long)]
+        allow_loopback: bool,
+        /// Maximum number of semantic nodes to observe.
+        #[arg(long, default_value_t = 512)]
+        max_nodes: u32,
+    },
+    /// Capture a redacted headless screenshot of a URL to `.png` or `.ppm`.
+    Screenshot {
+        /// Target HTTP/HTTPS URL to capture.
+        url: String,
+        /// Capture full-page extent (mutually exclusive with `--selector`).
+        #[arg(long, conflicts_with = "selector")]
+        full_page: bool,
+        /// Crop capture to a CSS selector (mutually exclusive with `--full-page`).
+        #[arg(long, conflicts_with = "full_page")]
+        selector: Option<String>,
+        /// Capture width in physical pixels.
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        /// Capture height in physical pixels.
+        #[arg(long, default_value_t = 720)]
+        height: u32,
+        /// Destination image path (`.png` or `.ppm`).
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Allow fetches to loopback `http://` targets for local fixtures or tests.
+        #[arg(long)]
+        allow_loopback: bool,
+    },
+    /// Attach to a live presentation sideband session by identifier.
+    Attach {
+        /// Session identifier (`[a-zA-Z0-9_-]{1,64}`).
+        #[arg(long)]
+        session: String,
+        /// Explicit Unix domain socket path overriding the default session path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Per-surface authentication token verified alongside `SO_PEERCRED`.
+        #[arg(long)]
+        token: String,
+        /// Number of frames to receive and acknowledge (`1..=100`).
+        #[arg(long, default_value_t = 1)]
+        max_frames: u32,
+        /// Optional output path to write the last received frame as binary `P6` PPM.
+        #[arg(long)]
+        dump_ppm: Option<PathBuf>,
+    },
     /// Print browser and AXP protocol version details.
     Version,
 }
@@ -158,6 +227,37 @@ where
             dump_ppm,
             max_frames,
         } => crate::viewer::run_viewer(sideband, token, dump_ppm, max_frames),
+        Command::Extract {
+            url,
+            format,
+            output,
+            allow_loopback,
+            max_nodes,
+        } => crate::extract::run_extract(url, format, output, allow_loopback, max_nodes),
+        Command::Screenshot {
+            url,
+            full_page,
+            selector,
+            width,
+            height,
+            output,
+            allow_loopback,
+        } => crate::screenshot::run_screenshot(
+            url,
+            full_page,
+            selector,
+            width,
+            height,
+            output,
+            allow_loopback,
+        ),
+        Command::Attach {
+            session,
+            socket,
+            token,
+            max_frames,
+            dump_ppm,
+        } => crate::attach::run_attach(session, socket, token, max_frames, dump_ppm),
     }
 }
 
@@ -295,6 +395,99 @@ mod tests {
                 sandbox: true,
                 allow_degraded_sandbox: true,
                 parent_pid: Some(4242),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_extract_screenshot_and_attach_subcommands() -> Result<(), clap::Error> {
+        let extract = Cli::try_parse_from([
+            "axp-browser",
+            "extract",
+            "http://127.0.0.1:8080/page",
+            "--format",
+            "json",
+            "-o",
+            "/tmp/out.json",
+            "--allow-loopback",
+            "--max-nodes",
+            "128",
+        ])?;
+        assert_eq!(
+            extract.command,
+            Command::Extract {
+                url: "http://127.0.0.1:8080/page".to_owned(),
+                format: ExtractFormat::Json,
+                output: Some(PathBuf::from("/tmp/out.json")),
+                allow_loopback: true,
+                max_nodes: 128,
+            }
+        );
+
+        let shot = Cli::try_parse_from([
+            "axp-browser",
+            "screenshot",
+            "http://127.0.0.1:8080/page",
+            "--full-page",
+            "--width",
+            "800",
+            "--height",
+            "600",
+            "-o",
+            "/tmp/shot.png",
+            "--allow-loopback",
+        ])?;
+        assert_eq!(
+            shot.command,
+            Command::Screenshot {
+                url: "http://127.0.0.1:8080/page".to_owned(),
+                full_page: true,
+                selector: None,
+                width: 800,
+                height: 600,
+                output: PathBuf::from("/tmp/shot.png"),
+                allow_loopback: true,
+            }
+        );
+
+        // --full-page and --selector are mutually exclusive.
+        assert!(
+            Cli::try_parse_from([
+                "axp-browser",
+                "screenshot",
+                "http://127.0.0.1:8080/page",
+                "--full-page",
+                "--selector",
+                "#main",
+                "-o",
+                "/tmp/shot.png",
+            ])
+            .is_err()
+        );
+
+        let attach = Cli::try_parse_from([
+            "axp-browser",
+            "attach",
+            "--session",
+            "sess_01-a",
+            "--socket",
+            "/tmp/sess.sock",
+            "--token",
+            "tok",
+            "--max-frames",
+            "3",
+            "--dump-ppm",
+            "/tmp/frame.ppm",
+        ])?;
+        assert_eq!(
+            attach.command,
+            Command::Attach {
+                session: "sess_01-a".to_owned(),
+                socket: Some(PathBuf::from("/tmp/sess.sock")),
+                token: "tok".to_owned(),
+                max_frames: 3,
+                dump_ppm: Some(PathBuf::from("/tmp/frame.ppm")),
             }
         );
         Ok(())

@@ -4600,3 +4600,254 @@ async fn navigate_in_profile_rejects_mismatched_profile_id() -> TestResult {
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     Ok(())
 }
+
+async fn spawn_unit9a_http_server(
+    html: &'static str,
+) -> TestResult<(String, oneshot::Sender<()>, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut sock, _)) = accepted else { break };
+                    let body = html;
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        }
+    });
+    Ok((format!("http://{addr}/"), shutdown_tx, task))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extract_formats_markdown_json_text_and_masks_password() -> TestResult {
+    use axp_browser_bin::{ExtractFormat, extract_async, format_observation};
+    use axp_browser_ipc::{NO_PARENT_SLOT, WireNodeEntry, WireObservation, WireProjectionPatch};
+
+    let html = r#"<!doctype html>
+<html><body>
+  <h1>Status Report</h1>
+  <p>System nominal</p>
+  <label>Password <input type="password" value="hunter2"></label>
+</body></html>"#;
+    let (url, shutdown_tx, server_task) = spawn_unit9a_http_server(html).await?;
+
+    let md = extract_async(&url, ExtractFormat::Markdown, true, 512).await?;
+    assert!(md.starts_with(&format!("# {url}\n")), "unexpected md: {md}");
+    assert!(!md.contains("hunter2"), "password leaked in markdown: {md}");
+
+    let js = extract_async(&url, ExtractFormat::Json, true, 512).await?;
+    let parsed: Value = serde_json::from_str(&js)?;
+    assert_eq!(parsed["url"], url);
+    assert!(parsed["nodes"].is_array());
+    assert!(!js.contains("hunter2"), "password leaked in json: {js}");
+
+    let txt = extract_async(&url, ExtractFormat::Text, true, 512).await?;
+    assert!(!txt.contains("hunter2"), "password leaked in text: {txt}");
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+
+    // Directly check format_observation redacts password node values across all formats.
+    let obs = WireObservation::Patch(WireProjectionPatch {
+        frame_id: 1,
+        origin_id: 1,
+        document_epoch: 1,
+        cursor: 1,
+        mutation_seq: 1,
+        is_snapshot: true,
+        nodes: vec![WireNodeEntry {
+            slot_index: 0,
+            slot_generation: 1,
+            parent_slot: NO_PARENT_SLOT,
+            role: "password".to_owned(),
+            label: "Account password".to_owned(),
+            value: Some("super-secret".to_owned()),
+            bounds: [0.0, 0.0, 100.0, 24.0],
+        }],
+        removed_slots: Vec::new(),
+        geometry_scroll_deltas: Vec::new(),
+    });
+    for fmt in [
+        ExtractFormat::Markdown,
+        ExtractFormat::Json,
+        ExtractFormat::Text,
+    ] {
+        let out = format_observation("http://example.invalid/", &obs, fmt)?;
+        assert!(
+            out.contains("[REDACTED]"),
+            "missing redaction for {fmt:?}: {out}"
+        );
+        assert!(
+            !out.contains("super-secret"),
+            "secret leaked for {fmt:?}: {out}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn screenshot_cli_rejects_selector_and_bad_extension() {
+    let dir = std::env::temp_dir().join(format!("axp-shot-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sel_out = dir.join("sel.png");
+    let sel_code = run_from([
+        "axp-browser",
+        "screenshot",
+        "http://127.0.0.1:1/",
+        "--selector",
+        "#main",
+        "-o",
+        sel_out.to_str().unwrap_or("sel.png"),
+    ]);
+    assert_eq!(sel_code, ExitCode::from(2));
+
+    let bad_out = dir.join("shot.bmp");
+    let bad_code = run_from([
+        "axp-browser",
+        "screenshot",
+        "http://127.0.0.1:1/",
+        "-o",
+        bad_out.to_str().unwrap_or("shot.bmp"),
+    ]);
+    assert_eq!(bad_code, ExitCode::from(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn screenshot_writes_valid_png_and_ppm() -> TestResult {
+    use axp_browser_bin::{ScreenshotFormat, screenshot_async};
+
+    let (url, shutdown_tx, server_task) = spawn_unit9a_http_server(PORTAL_HTML).await?;
+    let dir = std::env::temp_dir().join(format!("axp-shot-ok-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let png_path = dir.join("page.png");
+    let png_sum = screenshot_async(&url, 160, 120, &png_path, ScreenshotFormat::Png, true).await?;
+    assert_eq!(png_sum.format, "png");
+    let png_bytes = std::fs::read(&png_path)?;
+    assert!(
+        png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "missing PNG magic bytes"
+    );
+
+    let ppm_path = dir.join("page.ppm");
+    let ppm_sum = screenshot_async(&url, 160, 120, &ppm_path, ScreenshotFormat::Ppm, true).await?;
+    assert_eq!(ppm_sum.format, "ppm");
+    let ppm_bytes = std::fs::read(&ppm_path)?;
+    assert!(ppm_bytes.starts_with(b"P6\n"), "missing PPM P6 header");
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn attach_cli_validates_session_and_attaches_to_live_sideband() -> TestResult {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let bad_session = run_from([
+        "axp-browser",
+        "attach",
+        "--session",
+        "../escape",
+        "--token",
+        "tok",
+    ]);
+    assert_eq!(bad_session, ExitCode::from(2));
+
+    let dir = std::env::temp_dir().join(format!("axp-attach-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let sock_path = dir.join("sess-1.sock");
+    let ppm_path = dir.join("attached.ppm");
+
+    let token = "attach-token-9a";
+    let server_sock = sock_path.clone();
+    let server_thread = std::thread::spawn(move || -> Result<(), String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async move {
+            let listener = axp_browser_present::bind_validated_listener(&server_sock)
+                .map_err(|e| e.to_string())?;
+            let uid = std::fs::metadata(&server_sock)
+                .map_err(|e| e.to_string())?
+                .uid();
+            let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let mut server = SidebandServer::authenticate_viewer(stream, token, uid)
+                .await
+                .map_err(|e| e.to_string())?;
+            let rgba = vec![0x40u8; 2 * 2 * 4];
+            let meta = SidebandFrameMeta {
+                frame_id: 7,
+                viewport_revision: 1,
+                width: 2,
+                height: 2,
+                damage: DamageRect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+                byte_len: rgba.len() as u64,
+            };
+            server
+                .send_frame(&meta, &rgba)
+                .await
+                .map_err(|e| e.to_string())?;
+            let ack = server.recv_input().await.map_err(|e| e.to_string())?;
+            if ack != (ViewerInputEvent::AckFrame { frame_id: 7 }) {
+                return Err(format!("unexpected ack: {ack:?}"));
+            }
+            Ok(())
+        })
+    });
+
+    // Give the listener a brief moment to bind.
+    for _ in 0..50 {
+        if sock_path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let code = run_from([
+        "axp-browser",
+        "attach",
+        "--session",
+        "sess-1",
+        "--socket",
+        sock_path.to_str().unwrap_or(""),
+        "--token",
+        token,
+        "--max-frames",
+        "1",
+        "--dump-ppm",
+        ppm_path.to_str().unwrap_or(""),
+    ]);
+    assert_eq!(code, ExitCode::SUCCESS);
+    let server_res = server_thread.join().map_err(|_| "server thread panicked")?;
+    assert_eq!(server_res, Ok(()));
+    let ppm = std::fs::read(&ppm_path)?;
+    assert!(ppm.starts_with(b"P6\n2 2\n255\n"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

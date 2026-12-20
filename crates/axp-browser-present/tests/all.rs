@@ -623,3 +623,83 @@ async fn bind_validated_listener_checks_parent_dir_before_binding() -> Result<()
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
 }
+
+#[test]
+fn adaptive_pool_and_remote_pipeline_smoke() -> Result<(), PresentError> {
+    use std::time::{Duration, Instant};
+
+    use axp_browser_present::{
+        AdaptiveFpsConfig, AdaptiveFpsController, FrameBufferPool, LoopbackStreamTransport,
+        ModalitySet, RemoteStreamTransport, SidebandFrameMeta, StreamNegotiation, blit_damage_rgba,
+        build_redacted_frame_packet, merge_damage_rects,
+    };
+
+    let t0 = Instant::now();
+    let mut fps = AdaptiveFpsController::new(AdaptiveFpsConfig {
+        max_fps: 30,
+        idle_after: Duration::from_millis(200),
+    });
+    assert_eq!(fps.effective_fps(t0), 0);
+
+    let merged = merge_damage_rects(&[rect(0, 0, 0, 0), rect(1, 1, 2, 2), rect(2, 2, 2, 2)]);
+    let damage = merged.ok_or(PresentError::Io("expected merged damage".to_owned()))?;
+    fps.record_damage(damage, t0);
+    assert_eq!(fps.effective_fps(t0), 30);
+    let emitted = fps
+        .poll_frame_due(t0)
+        .ok_or(PresentError::Io("expected frame due".to_owned()))?;
+    assert_eq!(emitted, damage);
+    assert_eq!(fps.effective_fps(t0 + Duration::from_millis(250)), 0);
+
+    let mut pool = FrameBufferPool::new(4, 4, 2)?;
+    let mut dst = pool.acquire()?;
+    let src = vec![0xCCu8; 4 * 4 * 4];
+    let copied = blit_damage_rgba(4, 4, &mut dst, &src, emitted)?;
+    assert_eq!(copied, 9);
+
+    let transport = LoopbackStreamTransport::new(2);
+    let req = StreamNegotiation {
+        session_id: "unit-9a".to_owned(),
+        modalities: ModalitySet {
+            semantic: true,
+            image: true,
+            video: false,
+            audio: false,
+            events: true,
+        },
+        max_fps: 30,
+        adaptive_fps: true,
+        audio_codec: None,
+        video_codec: None,
+    };
+    assert_eq!(transport.negotiate(&req)?, req);
+
+    let meta = SidebandFrameMeta {
+        frame_id: 1,
+        viewport_revision: 1,
+        width: 4,
+        height: 4,
+        damage: emitted,
+        byte_len: (4 * 4 * 4) as u64,
+    };
+    let packet = build_redacted_frame_packet(
+        meta,
+        dst.clone(),
+        &[SensitiveRect {
+            rect: rect(1, 1, 1, 1),
+            reason: SensitiveReason::PasswordInput,
+        }],
+    )?;
+    assert!(packet.is_redacted());
+    transport.send_redacted_frame(packet)?;
+    let received = transport
+        .pop_frame()?
+        .ok_or(PresentError::Io("expected queued frame".to_owned()))?;
+    assert_eq!(&received.rgba()[20..24], &[0x18, 0x18, 0x18, 0xFF]);
+
+    pool.release(dst);
+    assert_eq!(pool.in_flight(), 0);
+    assert_eq!(pool.free_count(), 1);
+    transport.close()?;
+    Ok(())
+}

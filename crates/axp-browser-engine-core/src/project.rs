@@ -261,12 +261,17 @@ pub fn find_nodes(dom: &SlabDom, query: &FindQuery) -> FindPage {
 
         if matched_total >= query.cursor {
             if page.len() < limit {
+                let value = if is_sensitive_semantic_slot(slot) {
+                    slot.value.as_ref().map(|_| "[REDACTED]".to_owned())
+                } else {
+                    slot.value.clone()
+                };
                 page.push(NodeSlotRef {
                     slot_index: slot.slot_index,
                     slot_generation: slot.generation,
                     role: role.to_owned(),
                     label,
-                    value: slot.value.clone(),
+                    value,
                 });
             } else {
                 has_more = true;
@@ -525,7 +530,17 @@ fn semantic_role(slot: &NodeSlot) -> &'static str {
         NodeKind::Comment(_) => "comment",
         NodeKind::Element { tag } => match tag.as_str() {
             "button" => "button",
-            "input" | "textarea" => "textbox",
+            t if t.eq_ignore_ascii_case("input") => {
+                if slot
+                    .attr("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+                {
+                    "password"
+                } else {
+                    "textbox"
+                }
+            }
+            "textarea" => "textbox",
             "a" => "link",
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "heading",
             "table" => "table",
@@ -536,6 +551,27 @@ fn semantic_role(slot: &NodeSlot) -> &'static str {
             _ => "generic",
         },
     }
+}
+
+fn is_sensitive_semantic_slot(slot: &NodeSlot) -> bool {
+    if slot.attr("data-axp-sensitive").is_some() {
+        return true;
+    }
+    if let Some(ac) = slot.attr("autocomplete")
+        && ac.split_ascii_whitespace().any(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "current-password" | "new-password" | "one-time-code"
+            ) || lower.starts_with("cc-")
+        })
+    {
+        return true;
+    }
+    slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("input"))
+        && slot
+            .attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("password"))
 }
 
 fn build_label_for_map(dom: &SlabDom) -> HashMap<&str, String> {
@@ -633,13 +669,18 @@ fn build_wire_entry(
         parent_slot
     };
     let y = (ordinal as f32) * 20.0;
+    let value = if is_sensitive_semantic_slot(slot) {
+        slot.value.as_ref().map(|_| "[REDACTED]".to_owned())
+    } else {
+        slot.value.clone()
+    };
     WireNodeEntry {
         slot_index: slot.slot_index,
         slot_generation: slot.generation,
         parent_slot: parent_ok,
         role: semantic_role(slot).to_owned(),
         label: accessible_label(dom, slot, label_map),
-        value: slot.value.clone(),
+        value,
         bounds: [0.0, y, 800.0, 20.0],
     }
 }

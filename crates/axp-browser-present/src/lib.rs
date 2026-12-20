@@ -2,13 +2,17 @@
 //! DPR capture barriers, damage merging, and bounded latest-frame backpressure
 //! queue shared by local viewers and remote compositors.
 
+mod adaptive;
 mod capture;
 mod error;
 mod hit_test;
 mod masking;
+mod pool;
+mod remote;
 mod sideband;
 mod surface;
 
+pub use adaptive::{AdaptiveFpsConfig, AdaptiveFpsController, merge_damage_rects};
 pub use axp_browser_ipc::SharedSurfaceTransport;
 #[cfg(target_os = "linux")]
 pub use axp_browser_ipc::{MemfdSurfaceTransport, SealedMemfdMap};
@@ -21,6 +25,11 @@ pub use hit_test::{HitTestResult, StackingContextItem, StackingLayer, hit_test_p
 pub use masking::{
     SensitiveReason, SensitiveRect, classify_sensitive_field, mask_rgba_for_agent,
     mask_semantic_value,
+};
+pub use pool::{FrameBufferPool, blit_damage_rgba};
+pub use remote::{
+    LoopbackStreamTransport, ModalitySet, RedactedFramePacket, RemoteStreamTransport,
+    StreamNegotiation, build_redacted_frame_packet,
 };
 pub use sideband::{SIDEBAND_AUTH_TIMEOUT, SidebandFrameMeta, SidebandHello, ViewerInputEvent};
 #[cfg(target_os = "linux")]

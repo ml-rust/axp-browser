@@ -125,6 +125,7 @@ dependencies = [
  "axp-browser-proto",
  "axp-browser-sandbox",
  "clap",
+ "image",
  "serde",
  "serde_json",
  "tokio",
