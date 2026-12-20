@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="52.5 31 360 360" role="img" aria-label="Browsr">
+  <title>Browsr · Flow</title>
+  <defs>
+  <radialGradient id="bowl" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(276 276) rotate(7) scale(170 121)">
+    <stop stop-color="#02acb6"/><stop offset=".38" stop-color="#027c92"/><stop offset=".73" stop-color="#03536e"/><stop offset="1" stop-color="#00354b"/>
+  </radialGradient>
+  <linearGradient id="depth" gradientUnits="userSpaceOnUse" x1="268" y1="194" x2="262" y2="303">
+    <stop stop-color="#002d2a" stop-opacity=".87"/><stop offset=".39" stop-color="#003f3b" stop-opacity=".36"/><stop offset=".85" stop-color="#003f3b" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="turn" gradientUnits="userSpaceOnUse" x1="178" y1="186" x2="331" y2="163">
+    <stop stop-color="#004e49"/><stop offset=".15" stop-color="#009868"/><stop offset=".33" stop-color="#08dba1"/><stop offset=".60" stop-color="#22f2b8"/><stop offset="1" stop-color="#52fbbd"/>
+  </linearGradient>
+  <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="309" y1="166" x2="303" y2="263">
+    <stop stop-color="#00efb7" stop-opacity="0"/><stop offset=".53" stop-color="#00d9a0" stop-opacity=".63"/><stop offset="1" stop-color="#008971"/>
+  </linearGradient>
+  <linearGradient id="stem" gradientUnits="userSpaceOnUse" x1="180" y1="45" x2="110" y2="274">
+    <stop stop-color="#57fac9"/><stop offset=".23" stop-color="#21f2bd"/><stop offset=".58" stop-color="#0adfbd"/><stop offset="1" stop-color="#00bba9"/>
+  </linearGradient>
+  <radialGradient id="light" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(191 208) rotate(26) scale(78 142)">
+    <stop stop-color="#1dfdc0" stop-opacity=".87"/><stop offset="1" stop-color="#1dfdc0" stop-opacity="0"/>
+  </radialGradient>
+</defs>
+  
+  <g id="browsr">
+    <path fill-rule="evenodd" fill="url(#bowl)" d="M105 279L110 168L198 162C260 162 359 185 360 254C360 325 306 378 230 378C160 378 105 343 105 279ZM181 218C198 208 216 204 233 204C263 204 282 226 282 257C282 287 260 310 230 310C201 310 181 289 181 260Z"/>
+    <path fill-rule="evenodd" fill="url(#depth)" d="M105 279L110 168L198 162C260 162 359 185 360 254C360 325 306 378 230 378C160 378 105 343 105 279ZM181 218C198 208 216 204 233 204C263 204 282 226 282 257C282 287 260 310 230 310C201 310 181 289 181 260Z"/>
+    <path fill-rule="evenodd" fill="url(#turn)" d="M180.5 218.3V146C208 134 228 131 242 131C309 131 360 182 360 254V260C353 222 312 198 267 198C234 198 202 206 180.5 218.3Z"/>
+    <path fill-rule="evenodd" fill="url(#edge)" d="M180.5 218.3V146C208 134 228 131 242 131C309 131 360 182 360 254V260C353 222 312 198 267 198C234 198 202 206 180.5 218.3Z"/>
+    <path fill-rule="evenodd" fill="url(#stem)" d="M105 279L106 99C106 68 131 44 162 44C185 44 202 60 202 84V135C202 196 113 235 107 299Q105 291 105 279Z"/>
+    <path fill-rule="evenodd" fill="url(#light)" d="M105 279L106 99C106 68 131 44 162 44C185 44 202 60 202 84V135C202 196 113 235 107 299Q105 291 105 279Z"/>
+  </g>
+</svg>

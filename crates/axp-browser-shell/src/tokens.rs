@@ -20,6 +20,88 @@ pub const PHONE_TOOLBAR_HEIGHT: u32 = 126;
 /// Maximum profile rows rendered simultaneously inside the top-bar switcher popover.
 pub const MAX_VISIBLE_PROFILE_ROWS: usize = 8;
 
+/// Rounded corner radius for active and hovered tab cards in logical pixels.
+pub const TAB_RADIUS_PX: f32 = 11.0;
+
+/// Rounded corner radius for the top-bar omnibox input pill in logical pixels.
+pub const OMNIBOX_RADIUS_PX: f32 = 12.0;
+
+/// Rounded corner radius for the content canvas frame in logical pixels.
+pub const CANVAS_RADIUS_PX: f32 = 14.0;
+
+/// Rounded corner radius for floating popovers and modal panels in logical pixels.
+pub const POPOVER_RADIUS_PX: f32 = 23.0;
+
+/// Rounded corner radius for profile cards and switcher rows in logical pixels.
+pub const PROFILE_CARD_RADIUS_PX: f32 = 14.0;
+
+/// Rounded corner radius for takeover banner cards and pills in logical pixels.
+pub const BANNER_RADIUS_PX: f32 = 12.0;
+
+/// Duration of press feedback transitions in milliseconds.
+pub const MOTION_PRESS_MS: f32 = 80.0;
+
+/// Duration of menu, popover, and omnibox focus transitions in milliseconds.
+pub const MOTION_MENU_MS: f32 = 150.0;
+
+/// Duration of profile switch transitions in milliseconds.
+pub const MOTION_PROFILE_MS: f32 = 180.0;
+
+/// Duration of sidebar and sheet slide transitions in milliseconds.
+pub const MOTION_SHEET_MS: f32 = 240.0;
+
+/// Evaluate the standard Browsr cubic-bezier `(0.2, 0.8, 0.2, 1.0)` easing curve.
+///
+/// Inputs outside `[0.0, 1.0]` are clamped. Non-finite inputs return `0.0`.
+#[must_use]
+pub fn ease_standard(t: f32) -> f32 {
+    if !t.is_finite() || t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    // Control points: P0=(0, 0), P1=(0.2, 0.8), P2=(0.2, 1.0), P3=(1, 1).
+    let (x1, y1, x2, y2) = (0.2_f32, 0.8_f32, 0.2_f32, 1.0_f32);
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut u = t;
+    for _ in 0..10 {
+        let x = cubic_bezier_component(u, x1, x2);
+        let dx = cubic_bezier_derivative(u, x1, x2);
+        let err = x - t;
+        if err.abs() < 1e-5 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        if dx.abs() > 1e-5 {
+            let next = u - err / dx;
+            u = if next > lo && next < hi {
+                next
+            } else {
+                0.5 * (lo + hi)
+            };
+        } else {
+            u = 0.5 * (lo + hi);
+        }
+    }
+    cubic_bezier_component(u, y1, y2).clamp(0.0, 1.0)
+}
+
+fn cubic_bezier_component(u: f32, p1: f32, p2: f32) -> f32 {
+    let inv = 1.0 - u;
+    3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+}
+
+fn cubic_bezier_derivative(u: f32, p1: f32, p2: f32) -> f32 {
+    let inv = 1.0 - u;
+    3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
+}
+
 /// Semantic RGBA8 color roles from the Browsr `Tokens.json` palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeTokens {

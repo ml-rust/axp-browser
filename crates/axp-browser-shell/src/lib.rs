@@ -3,15 +3,20 @@
 
 mod a11y;
 mod app;
+mod app_input;
 mod chrome;
 mod chrome_font;
 mod chrome_font_vector;
+mod chrome_icons;
 mod chrome_overlays;
 mod chrome_paint;
+mod chrome_vector;
 mod control;
 mod devtools;
 mod error;
 mod gpu;
+mod interaction;
+mod internal_pages;
 mod model;
 mod omnibox;
 mod palette;
@@ -23,7 +28,7 @@ pub use app::{ShellApp, ShellLaunchConfig, run_desktop_shell};
 pub use chrome::{
     ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout, hit_test_chrome,
 };
-pub use chrome_paint::render_browser_frame;
+pub use chrome_paint::{render_browser_frame, render_browser_frame_with_interaction};
 pub use control::{
     ControlEndpoint, ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth,
     ShellControlCommand, ShellControlRequest, ShellControlResponse, decode_control_frame,
@@ -36,6 +41,11 @@ pub use gpu::{
     COPY_BYTES_PER_ROW_ALIGNMENT, GpuCompositor, PackedDamageUpload, align_bytes_per_row,
     clamp_damage_rect, pack_damage_subrect,
 };
+pub use interaction::UiInteractionState;
+pub use internal_pages::{
+    InternalHitTarget, apply_internal_action, handle_internal_key, hit_test_internal_page,
+    is_internal_url,
+};
 pub use model::{
     FindBarState, GlanceModal, OmniboxState, PaneRect, ProfileContainer, ProfileMeta, ShellState,
     SidebarMode, SplitAxis, SplitNode, TabItem, ThemeMode, Workspace,
@@ -43,8 +53,9 @@ pub use model::{
 pub use palette::{CommandPalette, PaletteEntry};
 pub use sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
 pub use tokens::{
-    DARK_TOKENS, LIGHT_TOKENS, MAX_VISIBLE_PROFILE_ROWS, PHONE_TOOLBAR_HEIGHT,
-    ProfileSwitcherState, SIDEBAR_COMPACT_WIDTH, SIDEBAR_EXPANDED_WIDTH, TAB_STRIP_HEIGHT,
-    TOOLBAR_HEIGHT, ThemeTokens, derive_initials, derive_tint_rgb, profile_preset,
-    tokens_for_theme,
+    BANNER_RADIUS_PX, CANVAS_RADIUS_PX, DARK_TOKENS, LIGHT_TOKENS, MAX_VISIBLE_PROFILE_ROWS,
+    MOTION_MENU_MS, MOTION_PRESS_MS, MOTION_PROFILE_MS, MOTION_SHEET_MS, OMNIBOX_RADIUS_PX,
+    PHONE_TOOLBAR_HEIGHT, POPOVER_RADIUS_PX, PROFILE_CARD_RADIUS_PX, ProfileSwitcherState,
+    SIDEBAR_COMPACT_WIDTH, SIDEBAR_EXPANDED_WIDTH, TAB_RADIUS_PX, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT,
+    ThemeTokens, derive_initials, derive_tint_rgb, ease_standard, profile_preset, tokens_for_theme,
 };

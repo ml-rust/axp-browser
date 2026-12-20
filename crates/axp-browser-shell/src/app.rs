@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axp_browser_present::{DamageRect, ViewerInputEvent, ViewportTransform};
 use axp_browser_proto::ShellControlCommand;
@@ -9,15 +10,25 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
+use crate::app_input::{
+    apply_internal_editor_key, apply_primary_shortcut, apply_profile_switcher_key,
+    translate_page_key,
+};
 use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
-use crate::chrome_paint::render_browser_frame;
+use crate::chrome_icons::build_browsr_window_icon;
+use crate::chrome_paint::render_browser_frame_with_interaction;
 use crate::control::{ControlEndpoint, ControlSender};
 use crate::error::ShellError;
 use crate::gpu::GpuCompositor;
-use crate::model::{ShellState, SplitAxis};
+use crate::interaction::UiInteractionState;
+use crate::internal_pages::{
+    apply_internal_action, hit_test_internal_page, is_internal_url, open_or_focus_settings,
+    toggle_theme_mode,
+};
+use crate::model::ShellState;
 use crate::omnibox::{OmniboxKeyOutcome, blur_omnibox_for_content_click, handle_omnibox_key};
 use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
 
@@ -101,6 +112,7 @@ pub struct ShellApp {
     last_pointer_phys: (f64, f64),
     latest_web_frame: Option<(u32, u32, Vec<u8>)>,
     last_layout: Option<ChromeLayout>,
+    interaction: UiInteractionState,
     pending_inputs: Vec<ViewerInputEvent>,
     init_error: Option<ShellError>,
 }
@@ -110,6 +122,7 @@ impl ShellApp {
     #[must_use]
     pub fn new(config: ShellLaunchConfig) -> Self {
         let state = ShellState::new(&config.profile, config.initial_url.as_deref());
+        let interaction = UiInteractionState::settled_for(&state);
         let transform = ViewportTransform {
             viewport_revision: 1,
             scale: 1.0,
@@ -131,6 +144,7 @@ impl ShellApp {
             last_pointer_phys: (0.0, 0.0),
             latest_web_frame: None,
             last_layout: None,
+            interaction,
             pending_inputs: Vec::new(),
             init_error: None,
         }
@@ -237,52 +251,8 @@ impl ShellApp {
         }
     }
 
-    fn handle_shortcut(&mut self, event: &KeyEvent) -> bool {
-        if event.state != ElementState::Pressed || event.repeat || self.modifiers.alt_key() {
-            return false;
-        }
-        let primary = self.modifiers.control_key() || self.modifiers.super_key();
-        if !primary {
-            return false;
-        }
-        let Key::Character(ref ch) = event.logical_key else {
-            return false;
-        };
-        match ch.to_ascii_lowercase().as_str() {
-            "k" => {
-                self.state.toggle_command_palette();
-                true
-            }
-            "t" => {
-                self.state.open_tab("New Tab", "about:blank");
-                true
-            }
-            "w" => {
-                if let Some(tid) = self.state.active_workspace().and_then(|w| w.active_tab_id) {
-                    self.state.close_tab(tid);
-                }
-                true
-            }
-            "f" => {
-                self.state.toggle_find_bar();
-                true
-            }
-            "l" => {
-                self.state.omnibox.focused = true;
-                true
-            }
-            "\\" => {
-                let _ = self
-                    .state
-                    .split_active_tab(SplitAxis::Horizontal, "about:blank");
-                true
-            }
-            _ => false,
-        }
-    }
-
     fn handle_key_event(&mut self, event: &KeyEvent) {
-        if self.handle_shortcut(event) {
+        if apply_primary_shortcut(&mut self.state, self.modifiers, event) {
             self.request_redraw_with_chrome();
             return;
         }
@@ -290,7 +260,15 @@ impl ShellApp {
             return;
         }
         if self.state.profile_switcher.open {
-            self.handle_profile_switcher_key(event);
+            if apply_profile_switcher_key(&mut self.state, event) {
+                self.request_redraw_with_chrome();
+            }
+            return;
+        }
+        if self.state.custom_rule_editor_focused {
+            if apply_internal_editor_key(&mut self.state, event) {
+                self.request_redraw_with_chrome();
+            }
             return;
         }
         if self.state.omnibox.focused {
@@ -304,59 +282,7 @@ impl ShellApp {
             }
             return;
         }
-        let key_name = match &event.logical_key {
-            Key::Named(NamedKey::Enter) => "Enter".to_owned(),
-            Key::Named(NamedKey::Escape) => "Escape".to_owned(),
-            Key::Named(NamedKey::Backspace) => "Backspace".to_owned(),
-            Key::Named(NamedKey::Tab) => "Tab".to_owned(),
-            Key::Named(NamedKey::ArrowUp) => "ArrowUp".to_owned(),
-            Key::Named(NamedKey::ArrowDown) => "ArrowDown".to_owned(),
-            Key::Named(NamedKey::ArrowLeft) => "ArrowLeft".to_owned(),
-            Key::Named(NamedKey::ArrowRight) => "ArrowRight".to_owned(),
-            Key::Character(s) => s.to_string(),
-            _ => return,
-        };
-        self.pending_inputs
-            .push(ViewerInputEvent::KeyDown { key: key_name });
-        if let Some(text) = &event.text {
-            let s: String = text.chars().filter(|ch| !ch.is_control()).collect();
-            if !s.is_empty() {
-                self.pending_inputs
-                    .push(ViewerInputEvent::TextInput { text: s });
-            }
-        }
-    }
-
-    fn handle_profile_switcher_key(&mut self, event: &KeyEvent) {
-        match &event.logical_key {
-            Key::Named(NamedKey::Escape) => {
-                self.state.toggle_profile_switcher();
-                self.request_redraw_with_chrome();
-            }
-            Key::Named(NamedKey::Backspace) => {
-                let mut query = self.state.profile_switcher.query.clone();
-                if query.pop().is_some() {
-                    self.state.set_profile_switcher_query(query);
-                    self.request_redraw_with_chrome();
-                }
-            }
-            _ => {
-                let text = event.text.as_deref().or(match &event.logical_key {
-                    Key::Character(s) => Some(s.as_str()),
-                    _ => None,
-                });
-                let Some(text) = text else {
-                    return;
-                };
-                let printable: String = text.chars().filter(|c| !c.is_control()).collect();
-                if !printable.is_empty() {
-                    let mut query = self.state.profile_switcher.query.clone();
-                    query.push_str(&printable);
-                    self.state.set_profile_switcher_query(query);
-                    self.request_redraw_with_chrome();
-                }
-            }
-        }
+        translate_page_key(event, &mut self.pending_inputs);
     }
 
     fn composite_and_upload(&mut self) -> Result<(), ShellError> {
@@ -366,7 +292,13 @@ impl ShellApp {
             .latest_web_frame
             .as_ref()
             .map(|(pw, ph, rgba)| (*pw, *ph, rgba.as_slice()));
-        let (layout, rgba) = render_browser_frame(&self.state, width, height, web_pane)?;
+        let (layout, rgba) = render_browser_frame_with_interaction(
+            &self.state,
+            &self.interaction,
+            width,
+            height,
+            web_pane,
+        )?;
         self.last_layout = Some(layout);
         if let Some(comp) = self.compositor.as_mut() {
             comp.upload_damage(
@@ -385,6 +317,7 @@ impl ShellApp {
     }
 
     fn request_redraw_with_chrome(&mut self) {
+        self.interaction.sync_from_state(&self.state);
         if let Err(err) = self.composite_and_upload() {
             self.init_error = Some(err);
         }
@@ -416,6 +349,7 @@ impl ShellApp {
         }
         match hit {
             ChromeHitTarget::Tab(tab_id) if is_left_press => {
+                self.state.custom_rule_editor_focused = false;
                 let profile_id = self.state.active_profile_id.clone();
                 if let Some(ws_id) = self.state.active_workspace().map(|ws| ws.id.clone()) {
                     let _ = self.state.switch_to(&profile_id, &ws_id, Some(tab_id));
@@ -423,7 +357,20 @@ impl ShellApp {
                 self.request_redraw_with_chrome();
             }
             ChromeHitTarget::Omnibox if is_left_press => {
+                self.state.custom_rule_editor_focused = false;
                 self.state.omnibox.focused = true;
+                self.request_redraw_with_chrome();
+            }
+            ChromeHitTarget::ThemeToggle if is_left_press => {
+                toggle_theme_mode(&mut self.state);
+                self.request_redraw_with_chrome();
+            }
+            ChromeHitTarget::SettingsButton if is_left_press => {
+                open_or_focus_settings(&mut self.state);
+                self.request_redraw_with_chrome();
+            }
+            ChromeHitTarget::NewTabButton if is_left_press => {
+                self.state.open_tab("New Tab", "about:blank");
                 self.request_redraw_with_chrome();
             }
             ChromeHitTarget::LayoutToggle if is_left_press => {
@@ -436,30 +383,14 @@ impl ShellApp {
             }
             ChromeHitTarget::ProfileSwitcherItem(profile_id) if is_left_press => {
                 if self.state.select_profile(&profile_id) {
+                    self.state.custom_rule_editor_focused = false;
                     self.request_redraw_with_chrome();
                 }
             }
             ChromeHitTarget::ContentPane {
                 local_x, local_y, ..
             } => {
-                if is_left_press && blur_omnibox_for_content_click(&mut self.state) {
-                    self.request_redraw_with_chrome();
-                }
-                let x = Self::css_coord_u32(local_x);
-                let y = Self::css_coord_u32(local_y);
-                let btn = match button {
-                    MouseButton::Left => 0,
-                    MouseButton::Middle => 1,
-                    MouseButton::Right => 2,
-                    MouseButton::Back => 3,
-                    MouseButton::Forward => 4,
-                    MouseButton::Other(n) => u8::try_from(n).unwrap_or(5),
-                };
-                let ev = match state {
-                    ElementState::Pressed => ViewerInputEvent::PointerDown { x, y, button: btn },
-                    ElementState::Released => ViewerInputEvent::PointerUp { x, y, button: btn },
-                };
-                self.pending_inputs.push(ev);
+                self.handle_content_pane_button(state, button, local_x, local_y);
             }
             ChromeHitTarget::TakeoverBanner if is_left_press => {
                 if let Some((tab_id, new_agent_active)) = self.toggle_active_tab_agent() {
@@ -471,16 +402,61 @@ impl ShellApp {
                 self.state.devtools.set_active_tab(tab);
                 self.request_redraw_with_chrome();
             }
-            ChromeHitTarget::DevToolsBody
-            | ChromeHitTarget::DevToolsTab(_)
-            | ChromeHitTarget::Tab(_)
-            | ChromeHitTarget::Omnibox
-            | ChromeHitTarget::LayoutToggle
-            | ChromeHitTarget::ProfileButton
-            | ChromeHitTarget::ProfileSwitcherItem(_)
-            | ChromeHitTarget::TakeoverBanner
-            | ChromeHitTarget::ChromeBackground => {}
+            _ => {}
         }
+    }
+
+    fn handle_content_pane_button(
+        &mut self,
+        state: ElementState,
+        button: MouseButton,
+        local_x: f32,
+        local_y: f32,
+    ) {
+        let is_left_press = state == ElementState::Pressed && button == MouseButton::Left;
+        let on_internal = self
+            .state
+            .active_tab()
+            .is_some_and(|t| is_internal_url(&t.url));
+        if is_left_press {
+            let mut redraw = blur_omnibox_for_content_click(&mut self.state);
+            if on_internal && let Some(content) = self.last_layout.as_ref().map(|l| l.content) {
+                let (cx, cy) = self.transform.physical_to_css(
+                    self.last_pointer_phys.0 as f32,
+                    self.last_pointer_phys.1 as f32,
+                );
+                if let Some(target) = hit_test_internal_page(&self.state, content, cx, cy) {
+                    redraw |= apply_internal_action(&mut self.state, target);
+                } else if self.state.custom_rule_editor_focused {
+                    self.state.custom_rule_editor_focused = false;
+                    redraw = true;
+                }
+            } else if self.state.custom_rule_editor_focused {
+                self.state.custom_rule_editor_focused = false;
+                redraw = true;
+            }
+            if redraw {
+                self.request_redraw_with_chrome();
+            }
+        }
+        if on_internal {
+            return;
+        }
+        let x = Self::css_coord_u32(local_x);
+        let y = Self::css_coord_u32(local_y);
+        let btn = match button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            MouseButton::Back => 3,
+            MouseButton::Forward => 4,
+            MouseButton::Other(n) => u8::try_from(n).unwrap_or(5),
+        };
+        let ev = match state {
+            ElementState::Pressed => ViewerInputEvent::PointerDown { x, y, button: btn },
+            ElementState::Released => ViewerInputEvent::PointerUp { x, y, button: btn },
+        };
+        self.pending_inputs.push(ev);
     }
 
     fn toggle_active_tab_agent(&mut self) -> Option<(u64, bool)> {
@@ -606,7 +582,8 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("AXP Browser")
+            .with_title("Browsr")
+            .with_window_icon(build_browsr_window_icon())
             .with_inner_size(LogicalSize::new(
                 f64::from(self.config.width),
                 f64::from(self.config.height),
@@ -696,18 +673,29 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_pointer_phys = (position.x, position.y);
+                let hit = self.hit_test_pointer(position.x, position.y);
+                if self.interaction.update_hover(hit.as_ref()) {
+                    self.request_redraw_with_chrome();
+                }
                 if let Some(ChromeHitTarget::ContentPane {
                     local_x, local_y, ..
-                }) = self.hit_test_pointer(position.x, position.y)
+                }) = hit
                 {
-                    let x = Self::css_coord_u32(local_x);
-                    let y = Self::css_coord_u32(local_y);
-                    self.pending_inputs
-                        .push(ViewerInputEvent::PointerMove { x, y });
+                    self.pending_inputs.push(ViewerInputEvent::PointerMove {
+                        x: Self::css_coord_u32(local_x),
+                        y: Self::css_coord_u32(local_y),
+                    });
                     self.flush_inputs_to_sideband();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                let hit = self.hit_test_pointer(self.last_pointer_phys.0, self.last_pointer_phys.1);
+                if self
+                    .interaction
+                    .update_press(hit.as_ref(), state == ElementState::Pressed)
+                {
+                    self.request_redraw_with_chrome();
+                }
                 self.handle_pointer_button(state, button);
                 self.flush_inputs_to_sideband();
             }
@@ -727,7 +715,8 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if self.last_layout.is_none()
+                let animating = self.interaction.step(Instant::now());
+                if (self.last_layout.is_none() || animating)
                     && let Err(err) = self.composite_and_upload()
                 {
                     self.init_error = Some(err);
@@ -742,6 +731,19 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.interaction.is_animating() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(16),
+            ));
+            if let Some(win) = &self.window {
+                win.request_redraw();
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }

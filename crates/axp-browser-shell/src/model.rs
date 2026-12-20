@@ -1,6 +1,10 @@
 //! Desktop shell state model (`Profile -> Workspace -> Tab`), split layouts,
 //! command palette, omnibox, find bar, glance modal, and DevTools state.
 
+use std::path::PathBuf;
+
+use axp_browser_proto::{BrowserSettings, SettingsCategory, WELCOME_URL};
+
 use crate::devtools::DevToolsState;
 use crate::error::ShellError;
 use crate::palette::CommandPalette;
@@ -368,6 +372,16 @@ pub struct ShellState {
     pub glance: Option<GlanceModal>,
     /// Top-bar profile switcher popover state.
     pub profile_switcher: ProfileSwitcherState,
+    /// Persisted browser preferences.
+    pub settings: BrowserSettings,
+    /// Optional data directory for persisting `settings.json`.
+    pub data_dir: Option<PathBuf>,
+    /// Selected category on `browsr://settings`.
+    pub active_settings_category: SettingsCategory,
+    /// Draft text in the custom Adblock rule editor on `browsr://settings`.
+    pub custom_rule_input: String,
+    /// Whether the custom Adblock rule editor currently holds keyboard focus.
+    pub custom_rule_editor_focused: bool,
     next_tab_id: u64,
 }
 
@@ -375,7 +389,27 @@ impl ShellState {
     /// Create a new [`ShellState`] with a default profile, main workspace, and initial tab.
     #[must_use]
     pub fn new(profile_id: &str, initial_url: Option<&str>) -> Self {
-        let start_url = initial_url.unwrap_or("about:blank").to_owned();
+        let settings = BrowserSettings {
+            onboarding_completed: true,
+            ..BrowserSettings::default()
+        };
+        Self::with_settings_inner(profile_id, initial_url, settings, None, false)
+    }
+
+    pub(crate) fn with_settings_inner(
+        profile_id: &str,
+        initial_url: Option<&str>,
+        settings: BrowserSettings,
+        data_dir: Option<PathBuf>,
+        open_welcome_if_needed: bool,
+    ) -> Self {
+        let start_url = match initial_url {
+            Some(url) => url.to_owned(),
+            None if open_welcome_if_needed && !settings.onboarding_completed => {
+                WELCOME_URL.to_owned()
+            }
+            None => "about:blank".to_owned(),
+        };
         let initial_tab = TabItem {
             tab_id: 1,
             title: start_url.clone(),
@@ -391,7 +425,7 @@ impl ShellState {
             active_tab_id: Some(1),
             split_layout: Some(SplitNode::Leaf { tab_id: 1 }),
         };
-        let accent_rgb = [0x08, 0x69, 0x5f];
+        let accent_rgb = settings.accent_rgb;
         let profile = ProfileContainer {
             meta: ProfileMeta {
                 id: profile_id.to_owned(),
@@ -404,7 +438,7 @@ impl ShellState {
             workspaces: vec![workspace],
             active_workspace_id: "main".to_owned(),
         };
-        Self {
+        let mut state = Self {
             profiles: vec![profile],
             active_profile_id: profile_id.to_owned(),
             sidebar_mode: SidebarMode::default(),
@@ -418,8 +452,15 @@ impl ShellState {
             command_palette: CommandPalette::default(),
             glance: None,
             profile_switcher: ProfileSwitcherState::default(),
+            settings,
+            data_dir,
+            active_settings_category: SettingsCategory::Appearance,
+            custom_rule_input: String::new(),
+            custom_rule_editor_focused: false,
             next_tab_id: 2,
-        }
+        };
+        state.sync_from_settings();
+        state
     }
 
     /// Return a shared reference to the currently active profile.

@@ -14,6 +14,8 @@ const TAB_PILL_GAP: u32 = 4;
 const TOOLBAR_BTN_GAP: u32 = 8;
 const TOOLBAR_BTN_PAD_X: u32 = 10;
 const LAYOUT_TOGGLE_W: u32 = 64;
+const ICON_BTN_W: u32 = 30;
+const BRAND_HEADER_H: u32 = 44;
 const PROFILE_BUTTON_W: u32 = 148;
 const PROFILE_POPOVER_W: u32 = 240;
 const PROFILE_SEARCH_H: u32 = 34;
@@ -65,6 +67,12 @@ pub struct ChromeLayout {
     pub tab_rects: Vec<(u64, PixelRect)>,
     /// Top toolbar region containing the omnibox, layout toggle, and profile button.
     pub omnibox: PixelRect,
+    /// Icon button in the top toolbar that toggles light/dark theme.
+    pub theme_button: PixelRect,
+    /// Icon button in the top toolbar that opens `browsr://settings`.
+    pub settings_button: PixelRect,
+    /// Button in the sidebar header or top tab strip that opens a new tab.
+    pub new_tab_button: PixelRect,
     /// Button in the top toolbar that toggles between top tabs and sidebar layouts.
     pub layout_toggle_button: PixelRect,
     /// Single top-bar profile selector pill.
@@ -92,6 +100,12 @@ pub enum ChromeHitTarget {
     Tab(u64),
     /// Click landed inside the omnibox toolbar.
     Omnibox,
+    /// Click landed on the theme toggle icon button in the top toolbar.
+    ThemeToggle,
+    /// Click landed on the settings gear button in the top toolbar.
+    SettingsButton,
+    /// Click landed on the new-tab (`+`) button.
+    NewTabButton,
     /// Click landed on the tab-layout toggle button in the top toolbar.
     LayoutToggle,
     /// Click landed on the top-bar profile selector pill.
@@ -121,6 +135,7 @@ struct SidebarLayout {
     sidebar: Option<PixelRect>,
     top_tab_strip: Option<PixelRect>,
     tab_rects: Vec<(u64, PixelRect)>,
+    new_tab_button: PixelRect,
     col_x: u32,
     col_y: u32,
     col_w: u32,
@@ -150,6 +165,7 @@ pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> Chr
         sidebar,
         top_tab_strip,
         tab_rects,
+        new_tab_button,
         col_x,
         col_y,
         col_w,
@@ -163,7 +179,8 @@ pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> Chr
         width: col_w,
         height: omnibox_h,
     };
-    let (layout_toggle_button, profile_button) = layout_toolbar_buttons(omnibox);
+    let (theme_button, settings_button, layout_toggle_button, profile_button) =
+        layout_toolbar_buttons(omnibox);
     let (profile_switcher_popover, profile_switcher_rows) =
         layout_profile_switcher(state, profile_button, width, height);
 
@@ -203,6 +220,9 @@ pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> Chr
         top_tab_strip,
         tab_rects,
         omnibox,
+        theme_button,
+        settings_button,
+        new_tab_button,
         layout_toggle_button,
         profile_button,
         profile_switcher_popover,
@@ -253,7 +273,7 @@ fn layout_devtools_dock(
     (Some(dock), tabs)
 }
 
-fn layout_toolbar_buttons(omnibox: PixelRect) -> (PixelRect, PixelRect) {
+fn layout_toolbar_buttons(omnibox: PixelRect) -> (PixelRect, PixelRect, PixelRect, PixelRect) {
     let pad_y = 12u32.min(omnibox.height / 4);
     let btn_h = omnibox.height.saturating_sub(pad_y.saturating_mul(2));
     let btn_y = omnibox.y.saturating_add(pad_y);
@@ -283,7 +303,41 @@ fn layout_toolbar_buttons(omnibox: PixelRect) -> (PixelRect, PixelRect) {
         height: btn_h,
     };
 
-    (layout_toggle_button, profile_button)
+    let icon_gap = 6u32;
+    let settings_right = toggle_x.saturating_sub(icon_gap);
+    let settings_w = if omnibox.width >= 360 {
+        ICON_BTN_W.min(settings_right.saturating_sub(omnibox.x))
+    } else {
+        0
+    };
+    let settings_x = settings_right.saturating_sub(settings_w);
+    let settings_button = PixelRect {
+        x: settings_x,
+        y: btn_y,
+        width: settings_w,
+        height: btn_h,
+    };
+
+    let theme_right = settings_x.saturating_sub(icon_gap);
+    let theme_w = if omnibox.width >= 400 {
+        ICON_BTN_W.min(theme_right.saturating_sub(omnibox.x))
+    } else {
+        0
+    };
+    let theme_x = theme_right.saturating_sub(theme_w);
+    let theme_button = PixelRect {
+        x: theme_x,
+        y: btn_y,
+        width: theme_w,
+        height: btn_h,
+    };
+
+    (
+        theme_button,
+        settings_button,
+        layout_toggle_button,
+        profile_button,
+    )
 }
 
 fn layout_profile_switcher(
@@ -362,10 +416,17 @@ fn layout_sidebar_and_tabs(
     width: u32,
     height: u32,
 ) -> SidebarLayout {
+    let empty_btn = PixelRect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
     let avail_w = width.saturating_sub(rail_w);
     match mode {
         SidebarMode::VerticalExpanded | SidebarMode::VerticalCompact => {
-            let target = if mode == SidebarMode::VerticalExpanded {
+            let expanded = mode == SidebarMode::VerticalExpanded;
+            let target = if expanded {
                 SIDEBAR_EXPANDED_WIDTH
             } else {
                 SIDEBAR_COMPACT_WIDTH
@@ -377,11 +438,23 @@ fn layout_sidebar_and_tabs(
                 width: sb_w,
                 height,
             };
-            let tab_rects = layout_vertical_tab_pills(sidebar, tabs);
+            let top_offset = if expanded { BRAND_HEADER_H } else { 8 };
+            let tab_rects = layout_vertical_tab_pills(sidebar, tabs, top_offset);
+            let new_tab_button = if expanded && sb_w >= 80 && height >= BRAND_HEADER_H {
+                PixelRect {
+                    x: sidebar.x.saturating_add(sidebar.width).saturating_sub(36),
+                    y: sidebar.y.saturating_add(8),
+                    width: 28,
+                    height: 28,
+                }
+            } else {
+                empty_btn
+            };
             SidebarLayout {
                 sidebar: Some(sidebar),
                 top_tab_strip: None,
                 tab_rects,
+                new_tab_button,
                 col_x: rail_w.saturating_add(sb_w),
                 col_y: 0,
                 col_w: avail_w.saturating_sub(sb_w),
@@ -397,10 +470,21 @@ fn layout_sidebar_and_tabs(
                 height: strip_h,
             };
             let tab_rects = layout_horizontal_tab_pills(strip, tabs);
+            let new_tab_button = if width >= 120 && strip_h >= 24 {
+                PixelRect {
+                    x: strip.x.saturating_add(strip.width).saturating_sub(34),
+                    y: strip.y.saturating_add(strip_h.saturating_sub(26) / 2),
+                    width: 26,
+                    height: 26,
+                }
+            } else {
+                empty_btn
+            };
             SidebarLayout {
                 sidebar: None,
                 top_tab_strip: Some(strip),
                 tab_rects,
+                new_tab_button,
                 col_x: 0,
                 col_y: strip_h,
                 col_w: width,
@@ -411,6 +495,7 @@ fn layout_sidebar_and_tabs(
             sidebar: None,
             top_tab_strip: None,
             tab_rects: Vec::new(),
+            new_tab_button: empty_btn,
             col_x: rail_w,
             col_y: 0,
             col_w: avail_w,
@@ -419,10 +504,14 @@ fn layout_sidebar_and_tabs(
     }
 }
 
-fn layout_vertical_tab_pills(sidebar: PixelRect, tabs: &[&TabItem]) -> Vec<(u64, PixelRect)> {
+fn layout_vertical_tab_pills(
+    sidebar: PixelRect,
+    tabs: &[&TabItem],
+    top_offset: u32,
+) -> Vec<(u64, PixelRect)> {
     let pad = 6u32.min(sidebar.width / 4);
     let pill_w = sidebar.width.saturating_sub(pad.saturating_mul(2));
-    let mut y = sidebar.y.saturating_add(8);
+    let mut y = sidebar.y.saturating_add(top_offset);
     let max_y = sidebar.y.saturating_add(sidebar.height);
     let mut out = Vec::with_capacity(tabs.len());
     for tab in tabs {
@@ -454,6 +543,7 @@ fn layout_horizontal_tab_pills(strip: PixelRect, tabs: &[&TabItem]) -> Vec<(u64,
     let usable_w = strip
         .width
         .saturating_sub(pad.saturating_mul(2))
+        .saturating_sub(if strip.width >= 120 { 36 } else { 0 })
         .saturating_sub(gaps);
     let pill_w = (usable_w / count).clamp(1, 200).min(usable_w.max(1));
     let pill_h = strip.height.saturating_sub(pad.saturating_mul(2)).max(1);
@@ -539,6 +629,15 @@ pub fn hit_test_chrome(layout: &ChromeLayout, x: f32, y: f32) -> ChromeHitTarget
         && popover.contains(x, y)
     {
         return ChromeHitTarget::ChromeBackground;
+    }
+    if layout.new_tab_button.contains(x, y) {
+        return ChromeHitTarget::NewTabButton;
+    }
+    if layout.theme_button.contains(x, y) {
+        return ChromeHitTarget::ThemeToggle;
+    }
+    if layout.settings_button.contains(x, y) {
+        return ChromeHitTarget::SettingsButton;
     }
     if layout.layout_toggle_button.contains(x, y) {
         return ChromeHitTarget::LayoutToggle;
@@ -726,7 +825,7 @@ mod tests {
             [204, 134, 24, 255]
         );
         assert_eq!(
-            sample_pixel(&rgba, 640, layout.content.x + 4, layout.content.y + 4),
+            sample_pixel(&rgba, 640, layout.content.x + 16, layout.content.y + 16),
             [200, 40, 220, 255]
         );
 

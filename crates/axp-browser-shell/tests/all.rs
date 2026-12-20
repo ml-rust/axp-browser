@@ -307,3 +307,80 @@ fn render_browser_frame_matches_exact_light_and_dark_design_tokens_and_devtools(
     assert!(DevToolsTab::ALL.contains(&DevToolsTab::Performance));
     assert!(DevToolsTab::ALL.contains(&DevToolsTab::Storage));
 }
+
+fn write_ppm(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
+    let mut out = Vec::with_capacity((w * h * 3) as usize + 32);
+    out.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+    for px in rgba.as_chunks::<4>().0 {
+        out.extend_from_slice(&px[..3]);
+    }
+    assert!(std::fs::write(path, out).is_ok(), "write ppm");
+}
+
+#[test]
+#[ignore = "exports visual proof screenshots when AXP_GUI_PROOF_DIR is set"]
+fn export_gui_proof_ppms() {
+    use axp_browser_proto::{BrowserSettings, SETTINGS_URL, SettingsCategory, WELCOME_URL};
+
+    let out_dir =
+        std::path::PathBuf::from(std::env::var("AXP_GUI_PROOF_DIR").expect("AXP_GUI_PROOF_DIR"));
+    std::fs::create_dir_all(&out_dir).expect("mkdir");
+    let (w, h) = (1280, 800);
+
+    // 1. Welcome Light (Sidebar)
+    let mut welcome = ShellState::with_settings("default", None, BrowserSettings::default(), None);
+    welcome.theme_mode = ThemeMode::Light;
+    welcome.sidebar_mode = SidebarMode::VerticalExpanded;
+    assert_eq!(welcome.active_tab().expect("tab").url, WELCOME_URL);
+    let (_, rgba) = render_browser_frame(&welcome, w, h, None).expect("welcome");
+    write_ppm(&out_dir.join("01-welcome-light.ppm"), w, h, &rgba);
+
+    // 2. Settings Appearance Light (Sidebar)
+    let mut settings_light = ShellState::new("default", Some(SETTINGS_URL));
+    settings_light.theme_mode = ThemeMode::Light;
+    settings_light.sidebar_mode = SidebarMode::VerticalExpanded;
+    settings_light.active_settings_category = SettingsCategory::Appearance;
+    let (_, rgba) = render_browser_frame(&settings_light, w, h, None).expect("settings light");
+    write_ppm(
+        &out_dir.join("02-settings-appearance-light.ppm"),
+        w,
+        h,
+        &rgba,
+    );
+
+    // 3. Settings Content Blocking Dark (Tabs on Top)
+    let mut settings_dark = ShellState::new("default", Some(SETTINGS_URL));
+    let settings_tab_id = settings_dark.active_tab().expect("settings tab").tab_id;
+    let _ = settings_dark.open_tab("Docs", "https://docs.browsr.dev");
+    let _ = settings_dark.open_tab("GitHub", "https://github.com/ml-rust/axp-browser");
+    let _ = settings_dark.switch_to("default", "main", Some(settings_tab_id));
+    settings_dark.theme_mode = ThemeMode::Dark;
+    settings_dark.sidebar_mode = SidebarMode::TopTabStrip;
+    settings_dark.active_settings_category = SettingsCategory::ContentBlocking;
+    let (_, rgba) = render_browser_frame(&settings_dark, w, h, None).expect("settings dark");
+    write_ppm(&out_dir.join("03-settings-blocking-dark.ppm"), w, h, &rgba);
+
+    // 4. Profile Switcher Popover Light (10 profiles)
+    let mut popover = ShellState::new("default", Some(WELCOME_URL));
+    popover.theme_mode = ThemeMode::Light;
+    popover.sidebar_mode = SidebarMode::VerticalExpanded;
+    for i in 1..=9 {
+        let id = format!("profile-{i}");
+        let name = format!("Workspace {i}");
+        let initials = format!("W{i}");
+        let ws = Workspace {
+            id: id.clone(),
+            name: name.clone(),
+            tabs: Vec::new(),
+            active_tab_id: None,
+            split_layout: None,
+        };
+        popover.add_profile(
+            ProfileMeta::preset(&id, &name, &initials, [54, 86, 198], [218, 226, 252], false),
+            ws,
+        );
+    }
+    popover.profile_switcher.open = true;
+    let (_, rgba) = render_browser_frame(&popover, w, h, None).expect("popover");
+    write_ppm(&out_dir.join("04-profile-popover-light.ppm"), w, h, &rgba);
+}
