@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, TableDefinition, backends::InMemoryBackend};
 
 use crate::error::NetError;
 
@@ -64,21 +64,20 @@ impl PartitionedStorage {
             })?;
         }
         let db = Database::create(path).map_err(map_db_err)?;
-        let write_txn = db.begin_write().map_err(map_txn_err)?;
-        {
-            let _ = write_txn.open_table(KV_TABLE).map_err(map_table_err)?;
-            let _ = write_txn
-                .open_table(ORIGIN_BYTES_TABLE)
-                .map_err(map_table_err)?;
-            let _ = write_txn
-                .open_table(TOP_SITE_BYTES_TABLE)
-                .map_err(map_table_err)?;
-            let _ = write_txn
-                .open_table(PROFILE_META_TABLE)
-                .map_err(map_table_err)?;
-        }
-        write_txn.commit().map_err(map_commit_err)?;
-        Ok(Self { db, quotas })
+        init_tables(db, quotas)
+    }
+
+    /// Create an in-memory partitioned store with default quotas.
+    pub fn in_memory() -> Result<Self, NetError> {
+        Self::in_memory_with_quotas(StorageQuotas::default())
+    }
+
+    /// Create an in-memory partitioned store with custom quotas.
+    pub fn in_memory_with_quotas(quotas: StorageQuotas) -> Result<Self, NetError> {
+        let db = Database::builder()
+            .create_with_backend(InMemoryBackend::new())
+            .map_err(map_db_err)?;
+        init_tables(db, quotas)
     }
 
     /// Return the active quota configuration.
@@ -272,6 +271,24 @@ impl PartitionedStorage {
             .map_or(0, |guard| guard.value());
         Ok(total)
     }
+}
+
+fn init_tables(db: Database, quotas: StorageQuotas) -> Result<PartitionedStorage, NetError> {
+    let write_txn = db.begin_write().map_err(map_txn_err)?;
+    {
+        let _ = write_txn.open_table(KV_TABLE).map_err(map_table_err)?;
+        let _ = write_txn
+            .open_table(ORIGIN_BYTES_TABLE)
+            .map_err(map_table_err)?;
+        let _ = write_txn
+            .open_table(TOP_SITE_BYTES_TABLE)
+            .map_err(map_table_err)?;
+        let _ = write_txn
+            .open_table(PROFILE_META_TABLE)
+            .map_err(map_table_err)?;
+    }
+    write_txn.commit().map_err(map_commit_err)?;
+    Ok(PartitionedStorage { db, quotas })
 }
 
 fn entry_size_bytes(key: &str, value_len: usize) -> Result<u64, NetError> {
