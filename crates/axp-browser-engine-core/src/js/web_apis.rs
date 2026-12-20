@@ -18,12 +18,12 @@ use crate::js::backend::WatchdogTimer;
 use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, with_bridge};
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::fetch_api::global_fetch;
+use crate::js::history::install_history_api;
 use crate::js::observer::{drain_mutation_observers, record_attribute_mutation};
 use crate::js::xhr::install_xml_http_request;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
-const MAX_HISTORY_URL_BYTES: usize = 2_048;
 const MAX_TIMER_DELAY_MS: u64 = 3_600_000;
 
 /// One pending timer registered via `setTimeout`.
@@ -48,19 +48,7 @@ pub(crate) fn install_window_web_apis(
     window_obj: &JsObject,
 ) -> JsResult<()> {
     context.insert_data(TimerStore::default());
-
-    let history_obj = ObjectInitializer::new(context)
-        .function(
-            NativeFunction::from_fn_ptr(history_push_state),
-            js_string!("pushState"),
-            3,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(history_replace_state),
-            js_string!("replaceState"),
-            3,
-        )
-        .build();
+    install_history_api(context, window_obj)?;
 
     let pathname_getter = make_accessor_fn(context, "get pathname", 0, location_get_pathname);
     let location_obj = ObjectInitializer::new(context)
@@ -77,7 +65,6 @@ pub(crate) fn install_window_web_apis(
     let fetch_fn = make_accessor_fn(context, "fetch", 2, global_fetch);
 
     for (name, val) in [
-        (js_string!("history"), JsValue::from(history_obj)),
         (js_string!("location"), JsValue::from(location_obj)),
         (js_string!("setTimeout"), JsValue::from(set_timeout_fn)),
         (js_string!("clearTimeout"), JsValue::from(clear_timeout_fn)),
@@ -436,129 +423,6 @@ fn class_list_contains(
             .is_some_and(|classes| classes.split_ascii_whitespace().any(|tok| tok == token))
     })?;
     Ok(JsValue::from(contains))
-}
-
-fn is_same_origin(a: &Url, b: &Url) -> bool {
-    matches!(a.scheme(), "http" | "https")
-        && a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
-}
-
-fn resolve_same_origin_url(raw_url: &str, base_url: Option<&str>) -> JsResult<String> {
-    check_string_limit(raw_url, MAX_HISTORY_URL_BYTES, "history URL")?;
-    let trimmed = raw_url.trim_matches(|ch: char| ch.is_ascii_control() || ch == ' ');
-    if trimmed.starts_with("//")
-        || trimmed.starts_with("\\\\")
-        || trimmed.starts_with("/\\")
-        || trimmed.starts_with("\\/")
-    {
-        return Err(JsNativeError::error()
-            .with_message("SecurityError: protocol-relative history URL rejected")
-            .into());
-    }
-    if let Ok(parsed) = Url::parse(trimmed) {
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(JsNativeError::error()
-                .with_message("SecurityError: unsupported scheme in history URL")
-                .into());
-        }
-        let Some(base_parsed) = base_url.and_then(|b| Url::parse(b).ok()) else {
-            return Err(JsNativeError::error()
-                .with_message("SecurityError: cross-origin absolute history URL rejected")
-                .into());
-        };
-        if !is_same_origin(&parsed, &base_parsed) {
-            return Err(JsNativeError::error()
-                .with_message("SecurityError: cross-origin absolute history URL rejected")
-                .into());
-        }
-        let resolved = parsed.to_string();
-        check_string_limit(&resolved, MAX_HISTORY_URL_BYTES, "history URL")?;
-        return Ok(resolved);
-    }
-    if trimmed.contains("://") {
-        return Err(JsNativeError::error()
-            .with_message("SecurityError: invalid absolute history URL rejected")
-            .into());
-    }
-    if let Some(base_parsed) = base_url.and_then(|b| Url::parse(b).ok()) {
-        let joined = base_parsed.join(trimmed).map_err(|_| {
-            JsNativeError::error().with_message("SecurityError: invalid relative history URL")
-        })?;
-        if !is_same_origin(&joined, &base_parsed) {
-            return Err(JsNativeError::error()
-                .with_message("SecurityError: cross-origin history URL rejected")
-                .into());
-        }
-        let resolved = joined.to_string();
-        check_string_limit(&resolved, MAX_HISTORY_URL_BYTES, "history URL")?;
-        return Ok(resolved);
-    }
-    if trimmed.contains(':') || trimmed.contains('\\') {
-        return Err(JsNativeError::error()
-            .with_message("SecurityError: unsupported history URL syntax rejected")
-            .into());
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn update_history_url(args: &[JsValue], context: &mut Context, replace: bool) -> JsResult<JsValue> {
-    let Some(url_arg) = args.get(2) else {
-        return Ok(JsValue::undefined());
-    };
-    if url_arg.is_undefined() || url_arg.is_null() {
-        return Ok(JsValue::undefined());
-    }
-    let raw_url = url_arg.to_string(context)?.to_std_string_escaped();
-    let (base_url, current_url) = with_bridge(context, |state| {
-        (state.base_url.clone(), state.last_url.clone())
-    })?;
-    let resolved = if raw_url.is_empty() {
-        current_url.unwrap_or_else(|| "/".to_owned())
-    } else {
-        resolve_same_origin_url(&raw_url, base_url.as_deref())?
-    };
-
-    let pushed = with_bridge(context, |state| {
-        if replace {
-            if let Some(last) = state.history_entries.last_mut() {
-                *last = resolved.clone();
-            } else if state.history_entries.len() < state.limits.max_history_entries {
-                state.history_entries.push(resolved.clone());
-            } else {
-                return false;
-            }
-        } else if state.history_entries.len() < state.limits.max_history_entries {
-            state.history_entries.push(resolved.clone());
-        } else {
-            return false;
-        }
-        state.last_url = Some(resolved);
-        true
-    })?;
-    if !pushed {
-        return Err(JsNativeError::range()
-            .with_message("history entry limit exceeded")
-            .into());
-    }
-    Ok(JsValue::undefined())
-}
-
-fn history_push_state(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    update_history_url(args, context, false)
-}
-
-fn history_replace_state(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    update_history_url(args, context, true)
 }
 
 fn location_get_pathname(

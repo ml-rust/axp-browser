@@ -5,16 +5,13 @@ use std::collections::HashMap;
 use axp_browser_ipc::{RendererToHost, WireCredentialsMode, WireObservation};
 
 use crate::css::{StyleMap, compute_styles};
-use crate::dom::{SlabDom, parse_html_chunked};
+use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
 #[cfg(target_os = "linux")]
 use crate::fonts::canonical_generic_orlo_family;
 use crate::fonts::resolve_bundled_orlo_font;
 use crate::images::DecodedImageCache;
-use crate::js::{
-    JsFetchResponse, JsLimits, JsRunOutcome, ModuleFetchResponse, RafMode,
-    execute_document_scripts_with_modules_partial,
-};
+use crate::js::{JsFetchResponse, JsRunOutcome, ModuleFetchResponse, RafMode};
 use crate::layout::{LayoutTree, compute_layout};
 use crate::project::{
     collect_sensitive_wire_rects, find_wire_refs_with_layout, project_snapshot_with_layout,
@@ -27,7 +24,8 @@ use super::frame_state::{
     append_pending_fetch_hints, apply_script_to_frame, build_document_state, classify_subresource,
     collect_pending_fetch_keys, diff_local_storage, discover_subresource_hints,
     is_module_script_url, merge_local_storage_seed, normalized_origin,
-    parse_fetch_subresource_meta, primary_document_font_style, record_ime_cancel, target_frame_id,
+    parse_fetch_subresource_meta, primary_document_font_style, record_ime_cancel,
+    replay_document_scripts, target_frame_id,
 };
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
@@ -271,7 +269,7 @@ impl CoreRenderer {
         merge_local_storage_seed(local_storage, local_storage_seed);
         let before_local_storage = local_storage.clone();
         let mut session_storage = HashMap::new();
-        let built = build_document_state(url, html, local_storage, &mut session_storage);
+        let built = build_document_state(url, html, 1, local_storage, &mut session_storage);
         let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
         let mut subresources = discover_subresource_hints(&built.dom);
         append_pending_fetch_hints(&mut subresources, &built.pending_fetches);
@@ -310,6 +308,7 @@ impl CoreRenderer {
             js_raf_mode: RafMode::default(),
             js_farbling_seed: None,
             js_epoch: 1,
+            js_actor: built.js_actor,
         };
         self.frames.insert(frame_id, frame);
         self.last_active_frame_id = Some(frame_id);
@@ -360,7 +359,12 @@ impl CoreRenderer {
         let local_storage = self.local_storage_by_origin.entry(new_origin).or_default();
         merge_local_storage_seed(local_storage, local_storage_seed);
         let before_local_storage = local_storage.clone();
-        let built = build_document_state(url, html, local_storage, &mut session_storage);
+        let next_epoch = self
+            .frames
+            .get(&frame_id)
+            .map_or(1, |f| f.document_epoch.saturating_add(1));
+        let built =
+            build_document_state(url, html, next_epoch, local_storage, &mut session_storage);
         let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
         let mut subresources = discover_subresource_hints(&built.dom);
         append_pending_fetch_hints(&mut subresources, &built.pending_fetches);
@@ -379,6 +383,7 @@ impl CoreRenderer {
         frame.origin_id = origin_id;
         frame.document_epoch = frame.document_epoch.saturating_add(1);
         frame.reset_js_realm();
+        frame.js_actor = built.js_actor;
         frame.url = url.to_owned();
         frame.mutation_seq = 1;
         frame.cursor = frame.cursor.saturating_add(1);
@@ -623,36 +628,11 @@ impl CoreRenderer {
         if frame.pending_fetch_urls.is_empty()
             && let Some(html) = frame.initial_html.take()
         {
-            let mut dom = parse_html_chunked(&html);
             let origin = normalized_origin(&frame.url);
             let local_storage = self.local_storage_by_origin.entry(origin).or_default();
             let before_local_storage = local_storage.clone();
-            if let Some(saved_local) = frame.replay_local_storage.take() {
-                *local_storage = saved_local;
-            }
-            if let Some(saved_session) = frame.replay_session_storage.take() {
-                frame.session_storage = saved_session;
-            }
-            let (outcome, err) = execute_document_scripts_with_modules_partial(
-                &mut dom,
-                Some(frame.url.as_str()),
-                Some(&self.fetch_cache),
-                Some(&frame.module_sources),
-                JsLimits::default(),
-                Some(0),
-                Some((local_storage, &mut frame.session_storage)),
-            );
+            replay_document_scripts(frame, &html, &self.fetch_cache, local_storage);
             let writes = diff_local_storage(&before_local_storage, local_storage);
-            if let Some((x, y)) = outcome.scroll_to {
-                frame.viewport.scroll_x = x.max(0.0);
-                frame.viewport.scroll_y = y.max(0.0);
-            }
-            frame.last_script_error = err.map(|e| e.to_string());
-            frame.dom = dom;
-            frame.styles = compute_styles(&frame.dom);
-            frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-            frame.mutation_seq = frame.mutation_seq.saturating_add(1);
-            frame.cursor = frame.cursor.saturating_add(1);
             self.fetch_cache.retain(|_, resp| resp.status != 0);
             return writes;
         }

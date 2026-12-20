@@ -1611,8 +1611,23 @@ async fn canvas2d_typed_array_total_budget_and_taint_origin_rules() -> TestResul
         ]
     );
 
+    let budget_nav = renderer
+        .handle_command(HostToRenderer::OpenUrl {
+            tab_id: 2,
+            url: "https://app.example/budget".to_owned(),
+            html: Some(html.to_owned()),
+            local_storage_seed: Vec::new(),
+        })
+        .await;
+    let RendererToHost::Navigated {
+        frame_id: budget_frame_id,
+        ..
+    } = budget_nav
+    else {
+        return Err("expected Navigated".into());
+    };
     let budget_outcome = renderer.eval_script(
-        frame_id,
+        budget_frame_id,
         r#"
         document.getElementById('b1').getContext('2d');
         document.getElementById('b2').getContext('2d');

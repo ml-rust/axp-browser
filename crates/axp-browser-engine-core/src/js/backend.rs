@@ -134,6 +134,8 @@ pub struct JsRunOutcome {
     pub submitted_forms: Vec<String>,
     /// Requests emitted via `fetch(...)` that were not present in the prefetched response cache.
     pub pending_fetches: Vec<JsPendingFetch>,
+    /// Whether a dispatched DOM event called `preventDefault()`.
+    pub default_prevented: bool,
 }
 
 /// Scheduling mode for draining `requestAnimationFrame` callbacks.

@@ -1,14 +1,15 @@
 //! Consolidated E2E tests for `CoreEngine` web parity (Unit 20).
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::rc::Rc;
 
 use axp_browser_engine_core::{
-    JsLimits, MapModuleFetcher, PaintContext, SlabDom, Viewport, compute_layout, compute_styles,
-    execute_document_scripts, execute_document_scripts_with_modules, parse_html_chunked,
-    render_rgba_with_resources, resolve_bundled_orlo_font,
+    CoreRenderer, JsLimits, MapModuleFetcher, PaintContext, SlabDom, Viewport, compute_layout,
+    compute_styles, execute_document_scripts, execute_document_scripts_with_modules,
+    parse_html_chunked, render_rgba_with_resources, resolve_bundled_orlo_font,
 };
+use axp_browser_ipc::{HostToRenderer, RendererToHost, WireInputEvent, WireInputOutcome};
 
 fn text_by_id(dom: &SlabDom, id: &str) -> String {
     let slot = dom
@@ -359,5 +360,358 @@ fn layout_and_paint_skrifa_wrapped_text() {
     assert!(
         lower_ink > 0,
         "expected ink pixels on wrapped subsequent lines"
+    );
+}
+
+fn open_renderer_frame(renderer: &mut CoreRenderer, url: &str, html: &str) -> u64 {
+    match renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 1,
+        url: url.to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    }) {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+fn navigate_renderer_frame(renderer: &mut CoreRenderer, frame_id: u64, url: &str, html: &str) {
+    match renderer.handle_command_sync(HostToRenderer::Navigate {
+        tab_id: 1,
+        frame_id,
+        url: url.to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    }) {
+        RendererToHost::Navigated { .. } => {}
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+fn center_of_id(renderer: &CoreRenderer, frame_id: u64, id: &str) -> (u32, u32) {
+    let dom = renderer.dom(frame_id).expect("dom");
+    let layout = renderer.layout(frame_id).expect("layout");
+    let slot = slot_by_id(dom, id);
+    let bounds = layout.bounds(slot).expect("layout bounds");
+    (
+        (bounds[0] + bounds[2] * 0.5).round() as u32,
+        (bounds[1] + bounds[3] * 0.5).round() as u32,
+    )
+}
+
+fn send_ev(renderer: &mut CoreRenderer, frame_id: u64, ev: WireInputEvent) -> WireInputOutcome {
+    match renderer.handle_input_event(frame_id, ev).expect("input") {
+        RendererToHost::InputOutcome(outcome) => outcome,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+#[test]
+fn hot_realm_persists_click_listeners_and_closure_state_across_turns() {
+    let html = r#"<!doctype html><html><body>
+        <button id="btn" style="display:block;width:120px;height:40px">Inc</button>
+        <div id="out">0</div>
+        <script>
+            let count = 0;
+            document.getElementById('btn').addEventListener('click', () => {
+                count += 1;
+                document.getElementById('out').textContent = String(count);
+            });
+        </script>
+    </body></html>"#;
+    let mut renderer = CoreRenderer::new();
+    let fid = open_renderer_frame(&mut renderer, "https://app.example.test/counter", html);
+    let (x, y) = center_of_id(&renderer, fid, "btn");
+
+    for expected in ["1", "2", "3"] {
+        send_ev(
+            &mut renderer,
+            fid,
+            WireInputEvent::PointerDown { x, y, button: 0 },
+        );
+        let up = send_ev(
+            &mut renderer,
+            fid,
+            WireInputEvent::PointerUp { x, y, button: 0 },
+        );
+        assert!(up.applied);
+        assert_eq!(text_by_id(renderer.dom(fid).expect("dom"), "out"), expected);
+    }
+}
+
+#[test]
+fn hot_realm_dispatches_input_and_keydown_events_with_key_and_prevent_default() {
+    let html = r#"<!doctype html><html><body>
+        <input id="field" type="text" style="display:block;width:180px;height:36px">
+        <a id="link" href="/blocked" style="display:block;width:120px;height:36px">Stay</a>
+        <div id="log"></div>
+        <script>
+            const log = [];
+            const field = document.getElementById('field');
+            field.addEventListener('input', () => {
+                log.push('in:' + field.value);
+                document.getElementById('log').textContent = log.join('|');
+            });
+            field.addEventListener('keydown', (e) => {
+                log.push('key:' + e.key);
+                if (e.key === 'Backspace') {
+                    e.preventDefault();
+                }
+                document.getElementById('log').textContent = log.join('|');
+            });
+            document.getElementById('link').addEventListener('click', (e) => {
+                e.preventDefault();
+                log.push('link-prevented');
+                document.getElementById('log').textContent = log.join('|');
+            });
+        </script>
+    </body></html>"#;
+    let mut renderer = CoreRenderer::new();
+    let fid = open_renderer_frame(&mut renderer, "https://app.example.test/form", html);
+
+    let (fx, fy) = center_of_id(&renderer, fid, "field");
+    send_ev(
+        &mut renderer,
+        fid,
+        WireInputEvent::PointerDown {
+            x: fx,
+            y: fy,
+            button: 0,
+        },
+    );
+    send_ev(
+        &mut renderer,
+        fid,
+        WireInputEvent::PointerUp {
+            x: fx,
+            y: fy,
+            button: 0,
+        },
+    );
+    send_ev(
+        &mut renderer,
+        fid,
+        WireInputEvent::TextInput {
+            text: "ab".to_owned(),
+        },
+    );
+    send_ev(
+        &mut renderer,
+        fid,
+        WireInputEvent::KeyDown {
+            key: "Backspace".to_owned(),
+        },
+    );
+
+    let field_val = renderer
+        .dom(fid)
+        .expect("dom")
+        .get(slot_by_id(renderer.dom(fid).expect("dom"), "field"))
+        .and_then(|s| s.value.clone());
+    assert_eq!(field_val.as_deref(), Some("ab"));
+
+    let (lx, ly) = center_of_id(&renderer, fid, "link");
+    send_ev(
+        &mut renderer,
+        fid,
+        WireInputEvent::PointerDown {
+            x: lx,
+            y: ly,
+            button: 0,
+        },
+    );
+    let link_up = send_ev(
+        &mut renderer,
+        fid,
+        WireInputEvent::PointerUp {
+            x: lx,
+            y: ly,
+            button: 0,
+        },
+    );
+    assert!(link_up.navigate_url.is_none());
+    assert_eq!(
+        text_by_id(renderer.dom(fid).expect("dom"), "log"),
+        "in:ab|key:Backspace|link-prevented"
+    );
+}
+
+#[test]
+fn hot_realm_epoch_reset_isolates_globals_and_listeners() {
+    let page1 = r#"<!doctype html><html><body>
+        <button id="btn" style="display:block;width:100px;height:40px">Go</button>
+        <div id="out">0</div>
+        <script>
+            globalThis.secret = 'from-epoch-1';
+            document.getElementById('btn').addEventListener('click', () => {
+                document.getElementById('out').textContent = 'old-listener';
+            });
+        </script>
+    </body></html>"#;
+    let page2 = r#"<!doctype html><html><body>
+        <button id="btn" style="display:block;width:100px;height:40px">Go</button>
+        <div id="out">fresh</div>
+        <script>
+            document.getElementById('out').textContent = typeof globalThis.secret;
+        </script>
+    </body></html>"#;
+
+    let mut renderer = CoreRenderer::new();
+    let fid = open_renderer_frame(&mut renderer, "https://app.example.test/p1", page1);
+    navigate_renderer_frame(&mut renderer, fid, "https://app.example.test/p2", page2);
+    assert_eq!(
+        text_by_id(renderer.dom(fid).expect("dom"), "out"),
+        "undefined"
+    );
+
+    let (x, y) = center_of_id(&renderer, fid, "btn");
+    send_ev(
+        &mut renderer,
+        fid,
+        WireInputEvent::PointerDown { x, y, button: 0 },
+    );
+    send_ev(
+        &mut renderer,
+        fid,
+        WireInputEvent::PointerUp { x, y, button: 0 },
+    );
+    assert_eq!(
+        text_by_id(renderer.dom(fid).expect("dom"), "out"),
+        "undefined"
+    );
+}
+
+#[test]
+fn history_push_replace_back_forward_fires_popstate() {
+    let html = r#"<!doctype html><html><body>
+        <div id="out">init</div>
+        <script>
+            const log = [];
+            window.addEventListener('popstate', (e) => {
+                log.push(location.pathname + ':' + JSON.stringify(e.state));
+            });
+            history.pushState({ step: 1 }, '', '/one');
+            history.pushState({ step: 2 }, '', '/two');
+            history.replaceState({ step: 22 }, '', '/two-edited');
+            const mid = history.length + ':' + location.pathname + ':' + history.state.step;
+            history.back();
+            history.forward();
+            document.getElementById('out').textContent = mid + '|' + log.join(',');
+        </script>
+    </body></html>"#;
+    let mut renderer = CoreRenderer::new();
+    let fid = open_renderer_frame(&mut renderer, "https://app.example.test/start", html);
+    assert_eq!(
+        text_by_id(renderer.dom(fid).expect("dom"), "out"),
+        r#"3:/two-edited:22|/one:{"step":1},/two-edited:{"step":22}"#
+    );
+}
+
+#[test]
+fn url_search_params_entries_keys_values_iterators() {
+    let html = r#"<!doctype html><html><body>
+        <div id="out">init</div>
+        <script>
+            const p = new URLSearchParams('a=1&b=2&a=3');
+            const entries = [];
+            for (const pair of p.entries()) {
+                entries.push(pair[0] + '=' + pair[1]);
+            }
+            const keys = Array.from(p.keys()).join(',');
+            const values = Array.from(p.values()).join(',');
+            document.getElementById('out').textContent = entries.join('&') + '|' + keys + '|' + values;
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    execute_document_scripts(&mut dom, JsLimits::default()).expect("execute scripts");
+    assert_eq!(text_by_id(&dom, "out"), "a=1&b=2&a=3|a,b,a|1,2,3");
+}
+
+#[test]
+fn indexed_db_open_put_get_get_all_delete_clear_roundtrip() {
+    let html = r#"<!doctype html><html><body>
+        <div id="out">pending</div>
+        <script>
+            const req = indexedDB.open('appdb', 1);
+            req.onupgradeneeded = (e) => {
+                e.target.result.createObjectStore('items', { keyPath: 'id' });
+            };
+            req.onsuccess = (e) => {
+                const db = e.target.result;
+                const tx = db.transaction('items', 'readwrite');
+                const store = tx.objectStore('items');
+                store.put({ id: 'a', v: 10 });
+                store.put({ id: 'b', v: 20 });
+                const g = store.get('a');
+                g.onsuccess = () => {
+                    const gotA = g.result.v;
+                    const all = store.getAll();
+                    all.onsuccess = () => {
+                        const countBefore = all.result.length;
+                        const del = store.delete('a');
+                        del.onsuccess = () => {
+                            const clr = store.clear();
+                            clr.onsuccess = () => {
+                                const empty = store.getAll();
+                                empty.onsuccess = () => {
+                                    document.getElementById('out').textContent =
+                                        gotA + ':' + countBefore + ':' + empty.result.length;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    execute_document_scripts(&mut dom, JsLimits::default()).expect("execute scripts");
+    assert_eq!(text_by_id(&dom, "out"), "10:2:0");
+}
+
+#[test]
+fn event_source_and_web_socket_constructor_surface() {
+    let html = r#"<!doctype html><html><body>
+        <div id="out">init</div>
+        <script>
+            const es = new EventSource('https://app.example.test/events');
+            const esStateBefore = es.readyState;
+            es.close();
+            const esStateAfter = es.readyState;
+
+            const ws = new WebSocket('wss://app.example.test/ws');
+            let sendErr = '';
+            try { ws.send('hi'); } catch (e) { sendErr = e.name; }
+            const wsBefore = ws.readyState;
+            ws.close();
+
+            let badEs = '';
+            try { new EventSource('ftp://app.example.test/x'); } catch (e) { badEs = e.name; }
+            let badWs = '';
+            try { new WebSocket('https://app.example.test/x'); } catch (e) { badWs = e.name; }
+
+            document.getElementById('out').textContent = [
+                EventSource.CONNECTING,
+                EventSource.OPEN,
+                EventSource.CLOSED,
+                esStateBefore,
+                esStateAfter,
+                WebSocket.CONNECTING,
+                WebSocket.OPEN,
+                WebSocket.CLOSING,
+                WebSocket.CLOSED,
+                wsBefore,
+                ws.readyState,
+                sendErr,
+                badEs,
+                badWs
+            ].join(',');
+        </script>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    execute_document_scripts(&mut dom, JsLimits::default()).expect("execute scripts");
+    assert_eq!(
+        text_by_id(&dom, "out"),
+        "0,1,2,0,2,0,1,2,3,0,3,InvalidStateError,SyntaxError,SyntaxError"
     );
 }

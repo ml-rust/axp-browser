@@ -313,6 +313,17 @@ fn build_search_params_object(
         js_string!("forEach"),
         1,
     )
+    .function(
+        NativeFunction::from_fn_ptr(sp_entries),
+        js_string!("entries"),
+        0,
+    )
+    .function(NativeFunction::from_fn_ptr(sp_keys), js_string!("keys"), 0)
+    .function(
+        NativeFunction::from_fn_ptr(sp_values),
+        js_string!("values"),
+        0,
+    )
     .accessor(
         js_string!("size"),
         Some(size_getter),
@@ -491,4 +502,91 @@ fn sp_for_each(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
         )?;
     }
     Ok(JsValue::undefined())
+}
+
+#[derive(Clone, Copy)]
+enum SpIterKind {
+    Entries,
+    Keys,
+    Values,
+}
+
+#[derive(Trace, Finalize, JsData)]
+struct SpIterState {
+    #[unsafe_ignore_trace]
+    items: Vec<(String, String)>,
+    #[unsafe_ignore_trace]
+    index: std::cell::Cell<usize>,
+    #[unsafe_ignore_trace]
+    kind: SpIterKind,
+}
+
+fn build_sp_iterator(this: &JsValue, kind: SpIterKind, ctx: &mut Context) -> JsResult<JsValue> {
+    let snapshot = with_sp(this, false, |entries| Ok(entries.clone()))?;
+    let state = SpIterState {
+        items: snapshot,
+        index: std::cell::Cell::new(0),
+        kind,
+    };
+    let iter_symbol = boa_engine::JsSymbol::iterator();
+    let obj = ObjectInitializer::with_native_data(state, ctx)
+        .function(
+            NativeFunction::from_fn_ptr(sp_iter_next),
+            js_string!("next"),
+            0,
+        )
+        .function(NativeFunction::from_fn_ptr(sp_iter_self), iter_symbol, 0)
+        .build();
+    Ok(obj.into())
+}
+
+fn sp_iter_self(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(this.clone())
+}
+
+fn sp_iter_next(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid iterator receiver"))?;
+    let state = obj
+        .downcast_ref::<SpIterState>()
+        .ok_or_else(|| JsNativeError::typ().with_message("invalid iterator receiver"))?;
+    let idx = state.index.get();
+    let result_attrs = Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
+    if idx >= state.items.len() {
+        let done_obj = ObjectInitializer::new(ctx)
+            .property(js_string!("value"), JsValue::undefined(), result_attrs)
+            .property(js_string!("done"), true, result_attrs)
+            .build();
+        return Ok(done_obj.into());
+    }
+    state.index.set(idx + 1);
+    let (ref k, ref v) = state.items[idx];
+    let val: JsValue = match state.kind {
+        SpIterKind::Entries => {
+            let pair = JsArray::new(ctx);
+            pair.push(JsString::from(k.as_str()), ctx)?;
+            pair.push(JsString::from(v.as_str()), ctx)?;
+            pair.into()
+        }
+        SpIterKind::Keys => JsString::from(k.as_str()).into(),
+        SpIterKind::Values => JsString::from(v.as_str()).into(),
+    };
+    let next_obj = ObjectInitializer::new(ctx)
+        .property(js_string!("value"), val, result_attrs)
+        .property(js_string!("done"), false, result_attrs)
+        .build();
+    Ok(next_obj.into())
+}
+
+fn sp_entries(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    build_sp_iterator(this, SpIterKind::Entries, ctx)
+}
+
+fn sp_keys(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    build_sp_iterator(this, SpIterKind::Keys, ctx)
+}
+
+fn sp_values(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    build_sp_iterator(this, SpIterKind::Values, ctx)
 }

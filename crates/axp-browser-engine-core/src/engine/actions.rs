@@ -7,7 +7,9 @@ use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::layout::{HitTestOutcome, compute_layout};
 
-use super::frame_state::{FrameState, record_ime_sequence};
+use super::frame_state::{
+    FrameState, dispatch_dom_event_to_frame, normalized_origin, record_ime_sequence,
+};
 use super::renderer::CoreRenderer;
 
 impl CoreRenderer {
@@ -121,8 +123,33 @@ impl CoreRenderer {
             ));
         }
 
+        let slot_gen = slot.generation;
         frame.dom.set_value(slot_index, text.clone());
         record_ime_sequence(frame, &text);
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let _ = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "input",
+            true,
+            false,
+            None,
+            &self.fetch_cache,
+            local_storage,
+        );
+        let _ = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "change",
+            true,
+            false,
+            None,
+            &self.fetch_cache,
+            local_storage,
+        );
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
         Ok(RendererToHost::ActionOutcome {
@@ -138,22 +165,39 @@ impl CoreRenderer {
         slot_index: u32,
         frame_url: &str,
     ) -> Result<RendererToHost, CoreEngineError> {
-        let pending_post = {
+        let (pending_post, slot_gen) = {
             let frame = self
                 .frames
                 .get(&frame_id)
                 .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
             check_activation_hit_test(frame, slot_index)?;
-            build_activation_post(frame, slot_index, frame_url)?
+            let slot_gen = frame.dom.get(slot_index).map_or(0, |slot| slot.generation);
+            (
+                build_activation_post(frame, slot_index, frame_url)?,
+                slot_gen,
+            )
         };
 
         let frame = self
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let default_prevented = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "click",
+            true,
+            true,
+            None,
+            &self.fetch_cache,
+            local_storage,
+        );
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
-        if let Some((target_url, payload)) = pending_post {
+        if !default_prevented && let Some((target_url, payload)) = pending_post {
             let payload_json = serde_json::to_string(&payload)
                 .map_err(|e| CoreEngineError::Json(e.to_string()))?;
             return Ok(RendererToHost::HttpPostRequest {

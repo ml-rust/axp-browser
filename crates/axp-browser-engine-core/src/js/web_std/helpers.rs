@@ -9,6 +9,8 @@ use boa_engine::{
 };
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::indexed_db::install_indexed_db;
+use crate::js::realtime::install_realtime_apis;
 
 use super::abort_sched::install_abort_and_sched;
 use super::canvas::install_canvas_store;
@@ -23,6 +25,8 @@ pub(crate) fn install_web_std_apis(context: &mut Context, window_obj: &JsObject)
     install_url_apis(context, window_obj)?;
     install_collections(context, window_obj)?;
     install_abort_and_sched(context, window_obj)?;
+    install_indexed_db(context, window_obj)?;
+    install_realtime_apis(context, window_obj)?;
     Ok(())
 }
 

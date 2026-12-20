@@ -250,6 +250,7 @@ fn build_event_object(
     event_type: &str,
     bubbles: bool,
     cancelable: bool,
+    key: Option<&str>,
     target_obj: &JsValue,
     context: &mut Context,
 ) -> JsObject {
@@ -272,40 +273,43 @@ fn build_event_object(
         event_phase: Cell::new(EVENT_PHASE_NONE),
         current_target: GcRefCell::new(JsValue::null()),
     };
-    ObjectInitializer::with_native_data(state, context)
-        .property(js_string!("type"), JsString::from(event_type), attrs)
+    let mut init = ObjectInitializer::with_native_data(state, context);
+    init.property(js_string!("type"), JsString::from(event_type), attrs)
         .property(js_string!("bubbles"), JsValue::from(bubbles), attrs)
         .property(js_string!("cancelable"), JsValue::from(cancelable), attrs)
-        .property(js_string!("target"), target_obj.clone(), attrs)
-        .accessor(
-            js_string!("defaultPrevented"),
-            Some(default_prevented_get),
-            None,
-            acc_attrs,
-        )
-        .accessor(js_string!("eventPhase"), Some(phase_get), None, acc_attrs)
-        .accessor(
-            js_string!("currentTarget"),
-            Some(current_target_get),
-            None,
-            acc_attrs,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(event_stop_propagation),
-            js_string!("stopPropagation"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(event_stop_immediate_propagation),
-            js_string!("stopImmediatePropagation"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(event_prevent_default),
-            js_string!("preventDefault"),
-            0,
-        )
-        .build()
+        .property(js_string!("target"), target_obj.clone(), attrs);
+    if let Some(key_name) = key {
+        init.property(js_string!("key"), JsString::from(key_name), attrs);
+    }
+    init.accessor(
+        js_string!("defaultPrevented"),
+        Some(default_prevented_get),
+        None,
+        acc_attrs,
+    )
+    .accessor(js_string!("eventPhase"), Some(phase_get), None, acc_attrs)
+    .accessor(
+        js_string!("currentTarget"),
+        Some(current_target_get),
+        None,
+        acc_attrs,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(event_stop_propagation),
+        js_string!("stopPropagation"),
+        0,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(event_stop_immediate_propagation),
+        js_string!("stopImmediatePropagation"),
+        0,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(event_prevent_default),
+        js_string!("preventDefault"),
+        0,
+    )
+    .build()
 }
 
 fn collect_ancestors_root_to_parent(
@@ -415,14 +419,17 @@ fn invoke_node_listeners(
     Ok(())
 }
 
-/// Dispatch an event on `handle` with full W3C 3-phase propagation (capture -> target -> bubble).
-pub(crate) fn dispatch_event_with_options(
+/// Dispatch an event on `handle` with full W3C 3-phase propagation and optional `event.key`.
+///
+/// Returns `Ok(true)` if any listener called `preventDefault()` on a cancelable event.
+pub(crate) fn dispatch_event_with_key(
     handle: ElementHandle,
     event_type: &str,
     bubbles: bool,
     cancelable: bool,
+    key: Option<&str>,
     context: &mut Context,
-) -> JsResult<JsValue> {
+) -> JsResult<bool> {
     let entered = with_bridge(context, |state| {
         if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
             return false;
@@ -436,11 +443,24 @@ pub(crate) fn dispatch_event_with_options(
             .into());
     }
 
-    let result = dispatch_three_phase(handle, event_type, bubbles, cancelable, context);
+    let result = dispatch_three_phase(handle, event_type, bubbles, cancelable, key, context);
     let _ = with_bridge(context, |state| {
         state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
     });
     result
+}
+
+/// Dispatch an event on `handle` with full W3C 3-phase propagation (capture -> target -> bubble).
+pub(crate) fn dispatch_event_with_options(
+    handle: ElementHandle,
+    event_type: &str,
+    bubbles: bool,
+    cancelable: bool,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let default_prevented =
+        dispatch_event_with_key(handle, event_type, bubbles, cancelable, None, context)?;
+    Ok(JsValue::from(!default_prevented))
 }
 
 fn dispatch_three_phase(
@@ -448,13 +468,14 @@ fn dispatch_three_phase(
     event_type: &str,
     bubbles: bool,
     cancelable: bool,
+    key: Option<&str>,
     context: &mut Context,
-) -> JsResult<JsValue> {
+) -> JsResult<bool> {
     let ancestors = collect_ancestors_root_to_parent(handle.clone(), context)?;
     let target_obj: JsValue = make_element_object(handle.clone(), context).into();
-    let event_obj = build_event_object(event_type, bubbles, cancelable, &target_obj, context);
+    let event_obj = build_event_object(event_type, bubbles, cancelable, key, &target_obj, context);
 
-    let result: JsResult<JsValue> = (|| {
+    let result: JsResult<bool> = (|| {
         // 1. Capture phase (root -> parent).
         for anc in &ancestors {
             invoke_node_listeners(
@@ -466,7 +487,7 @@ fn dispatch_three_phase(
                 context,
             )?;
             if event_flags(&event_obj).0 {
-                return Ok(JsValue::from(!event_flags(&event_obj).2));
+                return Ok(event_flags(&event_obj).2);
             }
         }
 
@@ -497,8 +518,7 @@ fn dispatch_three_phase(
             }
         }
 
-        let default_prevented = event_flags(&event_obj).2;
-        Ok(JsValue::from(!default_prevented))
+        Ok(event_flags(&event_obj).2)
     })();
 
     set_event_cursor(&event_obj, EVENT_PHASE_NONE, JsValue::null());

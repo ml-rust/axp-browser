@@ -13,8 +13,8 @@ use crate::css::{StyleMap, compute_styles};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
 use crate::js::{
-    FarblingSeed, FrameJsRealm, JsFetchResponse, JsLimits, JsPendingFetch, JsRunOutcome,
-    ModuleFetchResponse, RafMode, execute_document_scripts_with_modules_partial,
+    FarblingSeed, JsFetchResponse, JsLimits, JsPendingFetch, JsRealmActor, JsRunOutcome,
+    ModuleFetchResponse, RafMode, TurnState, collect_script_items,
 };
 use crate::layout::{LayoutTree, Viewport, compute_layout};
 
@@ -58,11 +58,15 @@ pub(super) struct FrameState {
     pub(super) js_raf_mode: RafMode,
     pub(super) js_farbling_seed: Option<FarblingSeed>,
     pub(super) js_epoch: u64,
+    pub(super) js_actor: Option<JsRealmActor>,
 }
 
 impl FrameState {
     pub(super) fn reset_js_realm(&mut self) {
         self.js_epoch = self.document_epoch;
+        if let Some(actor) = self.js_actor.as_mut() {
+            actor.reset_epoch(self.document_epoch);
+        }
     }
 }
 
@@ -126,30 +130,47 @@ pub(super) struct BuiltDocumentState {
     pub(super) layout: LayoutTree,
     pub(super) last_script_error: Option<String>,
     pub(super) pending_fetches: Vec<JsPendingFetch>,
+    pub(super) js_actor: Option<JsRealmActor>,
 }
 
 pub(super) fn build_document_state(
     url: &str,
     html: &str,
+    document_epoch: u64,
     local_storage: &mut HashMap<String, String>,
     session_storage: &mut HashMap<String, String>,
 ) -> BuiltDocumentState {
     let mut dom = parse_html_chunked(html);
     let mut viewport = Viewport::default();
-    let (outcome, err) = execute_document_scripts_with_modules_partial(
-        &mut dom,
-        Some(url),
-        None,
-        None,
-        JsLimits::default(),
-        Some(0),
-        Some((local_storage, session_storage)),
-    );
+    let has_scripts = !collect_script_items(&dom).is_empty();
+    let (outcome, last_script_error, js_actor) = if has_scripts {
+        let mut actor = JsRealmActor::new(document_epoch);
+        let turn_state = TurnState {
+            dom: std::mem::take(&mut dom),
+            local_storage: std::mem::take(local_storage),
+            session_storage: std::mem::take(session_storage),
+        };
+        let (returned, outcome, err) = actor.eval_document_scripts(
+            turn_state,
+            JsLimits::default(),
+            Some(url.to_owned()),
+            Some(0),
+            HashMap::new(),
+            HashMap::new(),
+            RafMode::default(),
+            None,
+        );
+        dom = returned.dom;
+        *local_storage = returned.local_storage;
+        *session_storage = returned.session_storage;
+        (outcome, err.map(|e| e.to_string()), Some(actor))
+    } else {
+        (JsRunOutcome::default(), None, None)
+    };
     if let Some((x, y)) = outcome.scroll_to {
         viewport.scroll_x = x.max(0.0);
         viewport.scroll_y = y.max(0.0);
     }
-    let last_script_error = err.map(|e| e.to_string());
     let styles = compute_styles(&dom);
     let layout = compute_layout(&dom, &styles, viewport);
     BuiltDocumentState {
@@ -159,6 +180,7 @@ pub(super) fn build_document_state(
         layout,
         last_script_error,
         pending_fetches: outcome.pending_fetches,
+        js_actor,
     }
 }
 
@@ -605,35 +627,153 @@ pub(super) fn target_frame_id(headers: &[(String, String)], fallback: Option<u64
         .or(fallback)
 }
 
-// Builds a per-turn realm so `CoreRenderer` stays `Send` (`FrameState` keeps `Send` config, not `!Send` `boa_engine::Context`).
+pub(super) fn replay_document_scripts(
+    frame: &mut FrameState,
+    html: &str,
+    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    local_storage: &mut HashMap<String, String>,
+) {
+    let mut dom = parse_html_chunked(html);
+    if let Some(saved_local) = frame.replay_local_storage.take() {
+        *local_storage = saved_local;
+    }
+    if let Some(saved_session) = frame.replay_session_storage.take() {
+        frame.session_storage = saved_session;
+    }
+    let (outcome, err, next_actor) = if !collect_script_items(&dom).is_empty() {
+        let mut actor = JsRealmActor::new(frame.document_epoch);
+        let turn_state = TurnState {
+            dom,
+            local_storage: std::mem::take(local_storage),
+            session_storage: std::mem::take(&mut frame.session_storage),
+        };
+        let (returned, outcome, err) = actor.eval_document_scripts(
+            turn_state,
+            JsLimits::default(),
+            Some(frame.url.clone()),
+            Some(0),
+            fetch_cache.clone(),
+            frame.module_sources.clone(),
+            frame.js_raf_mode,
+            frame.js_farbling_seed,
+        );
+        dom = returned.dom;
+        *local_storage = returned.local_storage;
+        frame.session_storage = returned.session_storage;
+        (outcome, err, Some(actor))
+    } else {
+        (JsRunOutcome::default(), None, None)
+    };
+    frame.js_actor = next_actor;
+    if let Some((x, y)) = outcome.scroll_to {
+        frame.viewport.scroll_x = x.max(0.0);
+        frame.viewport.scroll_y = y.max(0.0);
+    }
+    frame.last_script_error = err.map(|e| e.to_string());
+    frame.dom = dom;
+    frame.styles = compute_styles(&frame.dom);
+    frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+    frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+    frame.cursor = frame.cursor.saturating_add(1);
+}
+
 pub(super) fn apply_script_to_frame(
     frame: &mut FrameState,
     source: &str,
     fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
     local_storage: &mut HashMap<String, String>,
 ) -> Result<JsRunOutcome, CoreEngineError> {
-    let mut realm = FrameJsRealm::new(frame.document_epoch);
-    realm.set_raf_mode(frame.js_raf_mode);
-    if !frame.module_sources.is_empty() {
-        realm.set_module_sources(frame.module_sources.clone());
-    }
-    if let Some(seed) = frame.js_farbling_seed {
-        realm.set_farbling_seed(seed);
-    }
-    let outcome = match realm.eval_script(
-        &mut frame.dom,
-        source,
+    let epoch = frame.document_epoch;
+    let url = frame.url.clone();
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let module_sources = frame.module_sources.clone();
+    let turn_state = TurnState {
+        dom: std::mem::take(&mut frame.dom),
+        local_storage: std::mem::take(local_storage),
+        session_storage: std::mem::take(&mut frame.session_storage),
+    };
+    let actor = frame
+        .js_actor
+        .get_or_insert_with(|| JsRealmActor::new(epoch));
+    let (returned, result) = actor.eval_script(
+        turn_state,
+        source.to_owned(),
         JsLimits::default(),
-        Some(frame.url.as_str()),
-        Some((local_storage, &mut frame.session_storage)),
-        fetch_cache,
-    ) {
+        Some(url),
+        fetch_cache.clone(),
+        module_sources,
+        raf_mode,
+        farbling_seed,
+    );
+    frame.dom = returned.dom;
+    *local_storage = returned.local_storage;
+    frame.session_storage = returned.session_storage;
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => {
             frame.last_script_error = Some(error.to_string());
             return Err(error);
         }
     };
+    apply_turn_side_effects(frame, &outcome);
+    Ok(outcome)
+}
+
+/// Dispatch a DOM event to `frame.js_actor` and return whether `preventDefault()` was called.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_dom_event_to_frame(
+    frame: &mut FrameState,
+    target_slot: u32,
+    target_gen: u32,
+    event_type: &str,
+    bubbles: bool,
+    cancelable: bool,
+    key: Option<&str>,
+    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    local_storage: &mut HashMap<String, String>,
+) -> bool {
+    let Some(actor) = frame.js_actor.as_mut() else {
+        return false;
+    };
+    let url = frame.url.clone();
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let turn_state = TurnState {
+        dom: std::mem::take(&mut frame.dom),
+        local_storage: std::mem::take(local_storage),
+        session_storage: std::mem::take(&mut frame.session_storage),
+    };
+    let (returned, result) = actor.dispatch_dom_event(
+        turn_state,
+        target_slot,
+        target_gen,
+        event_type.to_owned(),
+        bubbles,
+        cancelable,
+        key.map(str::to_owned),
+        JsLimits::default(),
+        Some(url),
+        fetch_cache.clone(),
+        raf_mode,
+        farbling_seed,
+    );
+    frame.dom = returned.dom;
+    *local_storage = returned.local_storage;
+    frame.session_storage = returned.session_storage;
+    match result {
+        Ok(outcome) => {
+            apply_turn_side_effects(frame, &outcome);
+            outcome.default_prevented
+        }
+        Err(error) => {
+            frame.last_script_error = Some(error.to_string());
+            false
+        }
+    }
+}
+
+fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOutcome) {
     if let Some((x, y)) = outcome.scroll_to {
         frame.viewport.scroll_x = x.max(0.0);
         frame.viewport.scroll_y = y.max(0.0);
@@ -644,5 +784,4 @@ pub(super) fn apply_script_to_frame(
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
     }
-    Ok(outcome)
 }

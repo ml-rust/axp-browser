@@ -13,10 +13,16 @@ use crate::js::backend::{
     FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogTimer,
     configure_context_limits,
 };
-use crate::js::dom_bridge::{DomBridgeState, FetchCacheKey, install_dom_globals};
+use crate::js::dom_bridge::{
+    DomBridgeState, FetchCacheKey, dispatch_lifecycle_event, install_dom_globals,
+};
+use crate::js::element::ElementHandle;
+use crate::js::events::dispatch_event_with_key;
 use crate::js::modules::{ImportMapModuleLoader, ModuleFetchResponse};
 use crate::js::observer::drain_mutation_observers;
-use crate::js::runtime::drain_all_microtasks_watched;
+use crate::js::runtime::{
+    collect_script_items, drain_all_microtasks_watched, execute_script_items,
+};
 use crate::js::web_apis::drain_timers;
 use crate::js::web_std::drain_animation_frames_with_mode;
 
@@ -29,6 +35,7 @@ pub struct FrameJsRealm {
     document_epoch: u64,
     context: Option<Context>,
     bridge_state: Option<Rc<RefCell<DomBridgeState>>>,
+    module_loader: Option<Rc<ImportMapModuleLoader>>,
     module_sources: HashMap<String, ModuleFetchResponse>,
     raf_mode: RafMode,
     /// Deterministic `(profile_id, eTLD+1)` noise seed ready for canvas/audio/font farbling consumers.
@@ -54,6 +61,7 @@ impl FrameJsRealm {
             document_epoch,
             context: None,
             bridge_state: None,
+            module_loader: None,
             module_sources: HashMap::new(),
             raf_mode: RafMode::default(),
             farbling_seed: None,
@@ -103,8 +111,156 @@ impl FrameJsRealm {
     pub fn reset_for_epoch(&mut self, new_epoch: u64) {
         self.context = None;
         self.bridge_state = None;
+        self.module_loader = None;
         self.module_sources.clear();
         self.document_epoch = new_epoch;
+    }
+
+    /// Execute all inline and pre-fetched module scripts inside `dom` and keep the realm alive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_document_scripts(
+        &mut self,
+        dom: &mut SlabDom,
+        limits: JsLimits,
+        base_url: Option<&str>,
+        max_timer_delay_ms: Option<u64>,
+        storage: Option<StoragePair<'_>>,
+        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+    ) -> Result<JsRunOutcome, CoreEngineError> {
+        let (outcome, err) = self.eval_document_scripts_partial(
+            dom,
+            limits,
+            base_url,
+            max_timer_delay_ms,
+            storage,
+            fetch_cache,
+        );
+        match err {
+            Some(error) => Err(error),
+            None => Ok(outcome),
+        }
+    }
+
+    /// Execute document scripts in this persistent realm, returning partial side effects on error.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_document_scripts_partial(
+        &mut self,
+        dom: &mut SlabDom,
+        limits: JsLimits,
+        base_url: Option<&str>,
+        max_timer_delay_ms: Option<u64>,
+        mut storage: Option<StoragePair<'_>>,
+        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+    ) -> (JsRunOutcome, Option<CoreEngineError>) {
+        let items = collect_script_items(dom);
+        if items.is_empty() {
+            return (JsRunOutcome::default(), None);
+        }
+        let watchdog = WatchdogTimer::new(limits);
+        if let Err(err) = watchdog.check() {
+            return (JsRunOutcome::default(), Some(err));
+        }
+
+        let init_res = if self.context.is_none() {
+            self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
+        } else {
+            self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)
+        };
+        if let Err(err) = init_res {
+            return (JsRunOutcome::default(), Some(err));
+        }
+
+        let (Some(shared), Some(context), Some(loader)) = (
+            self.bridge_state.as_ref(),
+            self.context.as_mut(),
+            self.module_loader.as_ref(),
+        ) else {
+            self.restore_dom_and_storage(dom, &mut storage);
+            return (
+                JsRunOutcome::default(),
+                Some(CoreEngineError::Script(
+                    "JS realm context failed to initialize".to_owned(),
+                )),
+            );
+        };
+
+        let mut scripts_executed = 0usize;
+        let turn_res = execute_script_items(
+            &items,
+            loader,
+            base_url,
+            shared,
+            context,
+            &watchdog,
+            &mut scripts_executed,
+        )
+        .and_then(|()| {
+            watchdog.check()?;
+            dispatch_lifecycle_event(context, "DOMContentLoaded")
+                .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+            drain_queues(
+                shared,
+                context,
+                self.raf_mode,
+                max_timer_delay_ms,
+                &watchdog,
+            )
+        });
+
+        match self.take_turn_outcome(dom, &mut storage, scripts_executed, false) {
+            Ok(outcome) => (outcome, turn_res.err()),
+            Err(err) => (JsRunOutcome::default(), Some(turn_res.err().unwrap_or(err))),
+        }
+    }
+
+    /// Dispatch a DOM event on `(target_slot, target_gen)` inside this persistent realm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_dom_event(
+        &mut self,
+        dom: &mut SlabDom,
+        target_slot: u32,
+        target_gen: u32,
+        event_type: &str,
+        bubbles: bool,
+        cancelable: bool,
+        key: Option<&str>,
+        limits: JsLimits,
+        base_url: Option<&str>,
+        mut storage: Option<StoragePair<'_>>,
+        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+    ) -> Result<JsRunOutcome, CoreEngineError> {
+        if self.context.is_none() {
+            return Ok(JsRunOutcome::default());
+        }
+        let watchdog = WatchdogTimer::new(limits);
+        watchdog.check()?;
+
+        self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)?;
+
+        let (Some(shared), Some(context)) = (self.bridge_state.as_ref(), self.context.as_mut())
+        else {
+            self.restore_dom_and_storage(dom, &mut storage);
+            return Err(CoreEngineError::Script(
+                "JS realm context failed to initialize".to_owned(),
+            ));
+        };
+
+        let handle = ElementHandle {
+            slot: target_slot,
+            generation: target_gen,
+        };
+        let turn_res =
+            dispatch_event_with_key(handle, event_type, bubbles, cancelable, key, context)
+                .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
+                .and_then(|prevented| {
+                    drain_queues(shared, context, self.raf_mode, None, &watchdog)?;
+                    Ok(prevented)
+                });
+
+        let default_prevented = turn_res.as_ref().copied().unwrap_or(false);
+        let outcome = self.take_turn_outcome(dom, &mut storage, 0, default_prevented)?;
+        turn_res?;
+        Ok(outcome)
     }
 
     /// Evaluate `script` against `dom` inside this persistent realm.
@@ -138,7 +294,8 @@ impl FrameJsRealm {
         };
 
         let turn_res = run_turn_with_watchdog(shared, context, script, self.raf_mode, &watchdog);
-        let outcome = self.take_turn_outcome(dom, &mut storage, usize::from(turn_res.is_ok()))?;
+        let outcome =
+            self.take_turn_outcome(dom, &mut storage, usize::from(turn_res.is_ok()), false)?;
         turn_res?;
         Ok(outcome)
     }
@@ -170,7 +327,7 @@ impl FrameJsRealm {
             );
         }
         let loader = Rc::new(loader);
-        let mut context = match Context::builder().module_loader(loader).build() {
+        let mut context = match Context::builder().module_loader(Rc::clone(&loader)).build() {
             Ok(ctx) => ctx,
             Err(js_err) => {
                 restore_from_bridge(&shared, dom, storage);
@@ -185,6 +342,7 @@ impl FrameJsRealm {
         }
         self.context = Some(context);
         self.bridge_state = Some(shared);
+        self.module_loader = Some(loader);
         Ok(())
     }
 
@@ -238,6 +396,7 @@ impl FrameJsRealm {
         dom: &mut SlabDom,
         storage: &mut Option<StoragePair<'_>>,
         scripts_executed: usize,
+        default_prevented: bool,
     ) -> Result<JsRunOutcome, CoreEngineError> {
         let Some(shared) = self.bridge_state.as_ref() else {
             return Err(CoreEngineError::Script(
@@ -261,6 +420,7 @@ impl FrameJsRealm {
             history_entries: std::mem::take(&mut guard.history_entries),
             submitted_forms: std::mem::take(&mut guard.submitted_forms),
             pending_fetches: std::mem::take(&mut guard.pending_fetches),
+            default_prevented,
         })
     }
 }
@@ -288,6 +448,29 @@ fn restore_from_bridge(
     }
 }
 
+fn drain_queues(
+    state: &Rc<RefCell<DomBridgeState>>,
+    context: &mut Context,
+    raf_mode: RafMode,
+    max_timer_delay_ms: Option<u64>,
+    watchdog: &WatchdogTimer,
+) -> Result<(), CoreEngineError> {
+    drain_all_microtasks_watched(state, context, Some(watchdog))?;
+    watchdog.check()?;
+    drain_mutation_observers(context, Some(watchdog))?;
+    drain_all_microtasks_watched(state, context, Some(watchdog))?;
+    watchdog.check()?;
+    drain_animation_frames_with_mode(context, raf_mode, Some(watchdog))?;
+    drain_all_microtasks_watched(state, context, Some(watchdog))?;
+    watchdog.check()?;
+    drain_timers(context, max_timer_delay_ms, Some(watchdog))?;
+    drain_all_microtasks_watched(state, context, Some(watchdog))?;
+    watchdog.check()?;
+    drain_mutation_observers(context, Some(watchdog))?;
+    drain_all_microtasks_watched(state, context, Some(watchdog))?;
+    Ok(())
+}
+
 fn run_turn_with_watchdog(
     state: &Rc<RefCell<DomBridgeState>>,
     context: &mut Context,
@@ -299,20 +482,7 @@ fn run_turn_with_watchdog(
     context
         .eval(Source::from_bytes(script))
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    drain_all_microtasks_watched(state, context, Some(watchdog))?;
-    watchdog.check()?;
-    drain_mutation_observers(context, Some(watchdog))?;
-    drain_all_microtasks_watched(state, context, Some(watchdog))?;
-    watchdog.check()?;
-    drain_animation_frames_with_mode(context, raf_mode, Some(watchdog))?;
-    drain_all_microtasks_watched(state, context, Some(watchdog))?;
-    watchdog.check()?;
-    drain_timers(context, None, Some(watchdog))?;
-    drain_all_microtasks_watched(state, context, Some(watchdog))?;
-    watchdog.check()?;
-    drain_mutation_observers(context, Some(watchdog))?;
-    drain_all_microtasks_watched(state, context, Some(watchdog))?;
-    Ok(())
+    drain_queues(state, context, raf_mode, None, watchdog)
 }
 
 #[cfg(test)]

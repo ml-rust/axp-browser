@@ -9,7 +9,8 @@ use crate::error::CoreEngineError;
 use crate::layout::{HitTestOutcome, compute_layout};
 
 use super::frame_state::{
-    FrameState, apply_script_to_frame, normalized_origin, record_ime_sequence,
+    FrameState, apply_script_to_frame, dispatch_dom_event_to_frame, normalized_origin,
+    record_ime_sequence,
 };
 use super::renderer::CoreRenderer;
 
@@ -145,12 +146,33 @@ fn handle_pointer_up(
         applied = true;
     }
 
+    let up_gen = frame
+        .dom
+        .get(up_slot)
+        .map_or(down_gen, |slot| slot.generation);
+
     if let Some(onclick_src) = find_attr_ancestor(&frame.dom, up_slot, "onclick") {
         let _ = apply_script_to_frame(frame, &onclick_src, fetch_cache, local_storage);
         applied = true;
     }
 
-    if let Some(anchor_idx) = frame.dom.ancestor_with_tag(up_slot, "a")
+    let click_prevented = dispatch_dom_event_to_frame(
+        frame,
+        up_slot,
+        up_gen,
+        "click",
+        true,
+        true,
+        None,
+        fetch_cache,
+        local_storage,
+    );
+    if frame.js_actor.is_some() {
+        applied = true;
+    }
+
+    if !click_prevented
+        && let Some(anchor_idx) = frame.dom.ancestor_with_tag(up_slot, "a")
         && let Some(href) = frame.dom.attr(anchor_idx, "href")
         && let Some(resolved) = resolve_navigation_url(&frame.url, href)
     {
@@ -254,6 +276,18 @@ fn handle_text_input(
         let _ = apply_script_to_frame(frame, &script, fetch_cache, local_storage);
     }
 
+    let _ = dispatch_dom_event_to_frame(
+        frame,
+        slot_index,
+        slot_gen,
+        "input",
+        true,
+        false,
+        None,
+        fetch_cache,
+        local_storage,
+    );
+
     WireInputOutcome {
         applied: true,
         navigate_url: None,
@@ -271,6 +305,27 @@ fn handle_key_down(
     >,
     local_storage: &mut std::collections::HashMap<String, String>,
 ) -> WireInputOutcome {
+    if let Some((slot_index, slot_gen)) = frame.focused_slot {
+        let prevented = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "keydown",
+            true,
+            true,
+            Some(key),
+            fetch_cache,
+            local_storage,
+        );
+        if prevented {
+            return WireInputOutcome {
+                applied: true,
+                navigate_url: None,
+                mutation_seq: frame.mutation_seq,
+                cursor: frame.cursor,
+            };
+        }
+    }
     match key {
         "Backspace" => handle_backspace(frame, fetch_cache, local_storage),
         "Enter" => handle_enter(frame, fetch_cache, local_storage),
@@ -329,6 +384,19 @@ fn handle_backspace(
     if changed && let Some(script) = oninput {
         let _ = apply_script_to_frame(frame, &script, fetch_cache, local_storage);
     }
+    if changed {
+        let _ = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "input",
+            true,
+            false,
+            None,
+            fetch_cache,
+            local_storage,
+        );
+    }
 
     WireInputOutcome {
         applied: changed,
@@ -382,6 +450,17 @@ fn handle_enter(
             if !is_input {
                 return unchanged_outcome(frame);
             }
+            let _ = dispatch_dom_event_to_frame(
+                frame,
+                slot_index,
+                slot_gen,
+                "change",
+                true,
+                false,
+                None,
+                fetch_cache,
+                local_storage,
+            );
             let navigate_url = resolve_get_form_action(frame, slot_index);
             WireInputOutcome {
                 applied: navigate_url.is_some(),

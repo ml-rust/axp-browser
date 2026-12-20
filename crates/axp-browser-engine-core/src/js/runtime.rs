@@ -185,7 +185,7 @@ fn build_module_context(
     Ok((context, loader))
 }
 
-fn execute_script_items(
+pub(crate) fn execute_script_items(
     items: &[ScriptItem],
     loader: &Rc<ImportMapModuleLoader>,
     base_url: Option<&str>,
@@ -350,6 +350,7 @@ fn extract_script_outcome(
                 history_entries: std::mem::take(&mut guard.history_entries),
                 submitted_forms: std::mem::take(&mut guard.submitted_forms),
                 pending_fetches: std::mem::take(&mut guard.pending_fetches),
+                default_prevented: false,
             };
             let err = eval_res.err().or_else(|| watchdog.check().err());
             (outcome, err)
@@ -366,7 +367,7 @@ fn extract_script_outcome(
     }
 }
 
-fn collect_script_items(dom: &SlabDom) -> Vec<ScriptItem> {
+pub(crate) fn collect_script_items(dom: &SlabDom) -> Vec<ScriptItem> {
     let mut scripts = Vec::new();
     let mut stack = vec![dom.document_slot()];
     let mut visited = 0usize;

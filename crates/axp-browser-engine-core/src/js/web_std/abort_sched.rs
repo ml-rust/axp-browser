@@ -534,17 +534,9 @@ fn signal_throw_if_aborted(
     Ok(JsValue::undefined())
 }
 
-fn global_queue_microtask(
-    _this: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let cb = args
-        .get_or_undefined(0)
-        .as_object()
-        .filter(|o| o.is_callable())
-        .ok_or_else(|| JsNativeError::typ().with_message("queueMicrotask requires a callable"))?;
-    let store = ctx
+/// Queue a callback onto the realm's microtask store.
+pub(crate) fn enqueue_microtask(context: &Context, cb: JsObject) -> JsResult<()> {
+    let store = context
         .get_data::<MicrotaskStore>()
         .ok_or_else(|| JsNativeError::error().with_message("microtask store not initialized"))?;
     let mut entries = store
@@ -557,6 +549,20 @@ fn global_queue_microtask(
             .into());
     }
     entries.push(cb);
+    Ok(())
+}
+
+fn global_queue_microtask(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let cb = args
+        .get_or_undefined(0)
+        .as_object()
+        .filter(|o| o.is_callable())
+        .ok_or_else(|| JsNativeError::typ().with_message("queueMicrotask requires a callable"))?;
+    enqueue_microtask(ctx, cb)?;
     Ok(JsValue::undefined())
 }
 
