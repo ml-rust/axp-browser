@@ -99,7 +99,9 @@ fn register_observe<A: EngineAdapter + 'static>(
             "tab_id": { "type": "integer", "minimum": 1 },
             "consistency": { "type": "string", "enum": ["cached", "consistent", "settled"] },
             "since_cursor": { "type": "integer", "minimum": 0 },
-            "max_nodes": { "type": "integer", "minimum": 1, "maximum": 4096 }
+            "max_nodes": { "type": "integer", "minimum": 1, "maximum": 4096 },
+            "quiet_window_ms": { "type": "integer", "minimum": 0, "maximum": 1000 },
+            "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": 10000 }
         },
         "required": ["tab_id"],
         "additionalProperties": false
@@ -107,11 +109,11 @@ fn register_observe<A: EngineAdapter + 'static>(
     builder.capability(
         BROWSER_OBSERVE,
         "Observe bounded semantic nodes for an open browser tab.",
-        "browser.observe(tab_id: integer, consistency?: string, max_nodes?: integer): object",
+        "browser.observe(tab_id: integer, consistency?: string, max_nodes?: integer, quiet_window_ms?: integer, max_wait_ms?: integer): object",
         schema,
-        move |params, _ctx| {
+        move |params, ctx| {
             let state = Arc::clone(&state);
-            Box::pin(async move { handle_observe(&state, params).await })
+            Box::pin(async move { handle_observe(&state, params, ctx).await })
         },
     )
 }

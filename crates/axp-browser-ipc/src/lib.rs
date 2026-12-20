@@ -9,6 +9,7 @@ mod frame;
 mod inherit;
 mod limits;
 mod messages;
+mod patch_limits;
 #[cfg(unix)]
 mod scm_rights;
 #[cfg(unix)]
@@ -39,10 +40,11 @@ pub use messages::{
     MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_CREDITS,
     MAX_SUBRESOURCE_HINTS, NO_PARENT_SLOT, RendererToHost, WireActionOp, WireCredentialsMode,
     WireGeometryScrollDelta, WireNodeEntry, WireNodeRef, WireObservation, WireProjectionPatch,
-    WireRequest, WireResponse, WireSubresourceHint, WireSubresourceKind, check_patch_limits,
-    decode_checked_patch, decode_checked_request, decode_checked_response, encode_checked_patch,
-    encode_checked_request, encode_checked_response, fnv1a_64_hex,
+    WireRequest, WireResponse, WireSubresourceHint, WireSubresourceKind, decode_checked_patch,
+    decode_checked_request, decode_checked_response, encode_checked_patch, encode_checked_request,
+    encode_checked_response, fnv1a_64_hex,
 };
+pub use patch_limits::check_patch_limits;
 #[cfg(unix)]
 pub use scm_rights::{peer_uid, recv_with_fds, send_with_fds};
 #[cfg(unix)]

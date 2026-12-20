@@ -1,13 +1,12 @@
 //! `rkyv` + `bytecheck` wire command, patch, and reply types shared between
 //! `axp-browser-host` and sandboxed renderers.
 
-use std::collections::{HashMap, HashSet};
-
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 
 use crate::error::IpcError;
-use crate::limits::{MAX_FRAME_BYTES, MAX_NODES_PER_PATCH, MAX_TREE_DEPTH};
+use crate::limits::{MAX_FRAME_BYTES, MAX_NODES_PER_PATCH};
+use crate::patch_limits::check_patch_limits;
 
 /// Sentinel `parent_slot` indicating a root semantic node with no parent.
 pub const NO_PARENT_SLOT: u32 = u32::MAX;
@@ -206,6 +205,15 @@ pub enum HostToRenderer {
     Watermark {
         /// Target frame identifier.
         frame_id: u64,
+    },
+    /// Query whether a frame has settled within a quiet window and wait budget.
+    WaitSettled {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Quiet window in milliseconds with no pending activity.
+        quiet_window_ms: u64,
+        /// Maximum wait budget in milliseconds.
+        max_wait_ms: u64,
     },
     /// Request an incremental projection patch or full snapshot for a frame.
     Observe {
@@ -442,6 +450,19 @@ pub enum RendererToHost {
         /// Current projection cursor.
         cursor: u64,
     },
+    /// Result of `WaitSettled`.
+    Settled {
+        /// Frame identifier.
+        frame_id: u64,
+        /// Current document epoch.
+        document_epoch: u64,
+        /// Current mutation sequence.
+        mutation_seq: u64,
+        /// Current projection cursor.
+        cursor: u64,
+        /// `true` when the frame has no pending fetches or in-flight work.
+        settled: bool,
+    },
     /// Result of `Observe`.
     Observation(WireObservation),
     /// Result of `Find`.
@@ -526,78 +547,6 @@ pub enum RendererToHost {
         /// Human-readable error message.
         message: String,
     },
-}
-
-/// Check `MAX_NODES_PER_PATCH` and `MAX_TREE_DEPTH` constraints on a patch.
-pub fn check_patch_limits(patch: &WireProjectionPatch) -> Result<(), IpcError> {
-    if patch.nodes.len() > MAX_NODES_PER_PATCH {
-        return Err(IpcError::PatchTooLarge {
-            limit: MAX_NODES_PER_PATCH,
-            actual: patch.nodes.len(),
-        });
-    }
-    let parent_map: HashMap<u32, u32> = patch
-        .nodes
-        .iter()
-        .map(|node| (node.slot_index, node.parent_slot))
-        .collect();
-    let mut depths: HashMap<u32, usize> = HashMap::with_capacity(parent_map.len());
-    for node in &patch.nodes {
-        let depth = measure_patch_depth(node.slot_index, &parent_map, &mut depths)?;
-        if depth > MAX_TREE_DEPTH {
-            return Err(IpcError::TreeTooDeep {
-                limit: MAX_TREE_DEPTH,
-                actual: depth,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn measure_patch_depth(
-    start_slot: u32,
-    parent_map: &HashMap<u32, u32>,
-    depths: &mut HashMap<u32, usize>,
-) -> Result<usize, IpcError> {
-    if let Some(&cached) = depths.get(&start_slot) {
-        return Ok(cached);
-    }
-    let mut chain: Vec<u32> = Vec::new();
-    let mut seen: HashSet<u32> = HashSet::new();
-    let mut current = start_slot;
-    let mut base_depth: usize = 0;
-
-    loop {
-        if let Some(&cached) = depths.get(&current) {
-            base_depth = cached;
-            break;
-        }
-        let Some(&parent) = parent_map.get(&current) else {
-            break;
-        };
-        if !seen.insert(current) {
-            // Stop without looping; host validity checking rejects cyclic links.
-            break;
-        }
-        chain.push(current);
-        if chain.len() > MAX_TREE_DEPTH {
-            return Err(IpcError::TreeTooDeep {
-                limit: MAX_TREE_DEPTH,
-                actual: chain.len(),
-            });
-        }
-        if parent == NO_PARENT_SLOT {
-            break;
-        }
-        current = parent;
-    }
-
-    let mut depth = base_depth;
-    for slot in chain.into_iter().rev() {
-        depth = depth.saturating_add(1);
-        depths.insert(slot, depth);
-    }
-    Ok(depth)
 }
 
 fn ensure_frame_size(len: usize) -> Result<(), IpcError> {

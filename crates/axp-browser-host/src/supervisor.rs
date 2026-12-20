@@ -7,7 +7,8 @@ use axp_browser_net::{CookieJar, PartitionedStorage};
 use tokio::sync::Mutex;
 
 use crate::adapter::{
-    ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
+    ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, SettledState,
+    WatermarkState,
 };
 use crate::error::HostError;
 use crate::socket_adapter::SocketPairAdapter;
@@ -241,6 +242,19 @@ impl EngineAdapter for SupervisedRenderer {
     async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
         let (call_gen, adapter) = self.current_adapter().await?;
         let result = adapter.watermark(frame_id).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        quiet_window_ms: u64,
+        max_wait_ms: u64,
+    ) -> Result<SettledState, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter
+            .wait_settled(frame_id, quiet_window_ms, max_wait_ms)
+            .await;
         self.record_if_transport_error(call_gen, result).await
     }
 

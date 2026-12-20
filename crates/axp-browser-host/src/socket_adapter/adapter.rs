@@ -22,9 +22,10 @@ use super::wire_codec::{
     check_subresource_ack, dispatch_command, expect_navigated, map_ipc, unexpected_or_error,
 };
 use crate::adapter::{
-    ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
+    ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, SettledState,
+    WatermarkState,
 };
-use crate::cache::{ObservationCache, ObserveConsistency};
+use crate::cache::ObservationCache;
 use crate::error::HostError;
 use crate::validity::NodeValidityTable;
 
@@ -66,10 +67,10 @@ struct FrameMeta {
 }
 
 #[derive(Debug, Default)]
-struct AdapterState {
+pub(super) struct AdapterState {
     frames: HashMap<u64, FrameMeta>,
     validity: NodeValidityTable,
-    cache: ObservationCache,
+    pub(super) cache: ObservationCache,
 }
 
 const LOCAL_STORAGE_KEY: &str = "__axp_local_storage_v1";
@@ -82,7 +83,7 @@ pub struct SocketPairAdapter {
     storage_errors: AtomicU64,
     writer: Arc<Mutex<FramedWriter>>,
     pending: Arc<Mutex<PendingState>>,
-    state: Arc<Mutex<AdapterState>>,
+    pub(super) state: Arc<Mutex<AdapterState>>,
     net_client: Result<NetworkClient, String>,
     fetch_https: bool,
     profile_id: String,
@@ -231,49 +232,6 @@ impl SocketPairAdapter {
         );
     }
 
-    /// Observe `frame_id` honoring `ObserveConsistency` against the local cache.
-    pub async fn observe_with_consistency(
-        &self,
-        frame_id: u64,
-        consistency: ObserveConsistency,
-        max_nodes: u32,
-    ) -> Result<WireObservation, HostError> {
-        match consistency {
-            ObserveConsistency::Cached => {
-                if let Some(cached) = self.state.lock().await.cache.get(frame_id) {
-                    return Ok(WireObservation::Patch(cached.patch.clone()));
-                }
-                self.observe(frame_id, None, max_nodes).await
-            }
-            ObserveConsistency::Consistent | ObserveConsistency::Settled => {
-                let (confirm_timeout, last_known_rev) = {
-                    let state = self.state.lock().await;
-                    let rev = state
-                        .cache
-                        .get(frame_id)
-                        .map_or(0, |entry| entry.mutation_seq);
-                    (state.cache.confirm_timeout(), rev)
-                };
-                let wm = tokio::time::timeout(confirm_timeout, self.watermark(frame_id))
-                    .await
-                    .map_err(|_| HostError::RendererUnresponsive { last_known_rev })??;
-                let mut state = self.state.lock().await;
-                if let Some(c) =
-                    state
-                        .cache
-                        .get_if_fresh(frame_id, wm.document_epoch, wm.mutation_seq)
-                {
-                    return Ok(WireObservation::Patch(c.patch.clone()));
-                }
-                state.cache.invalidate_frame(frame_id);
-                drop(state);
-                tokio::time::timeout(confirm_timeout, self.observe(frame_id, None, max_nodes))
-                    .await
-                    .map_err(|_| HostError::RendererUnresponsive { last_known_rev })?
-            }
-        }
-    }
-
     /// Return the number of live entries stored in the host `NodeValidityTable` for `frame_id`.
     pub async fn validity_len(&self, frame_id: u64) -> usize {
         self.state.lock().await.validity.frame_len(frame_id)
@@ -367,7 +325,7 @@ impl SocketPairAdapter {
         fetch_document_html(client, url, self.fetch_https, &self.profile_id).await
     }
 
-    async fn call(&self, command: HostToRenderer) -> Result<RendererToHost, HostError> {
+    pub(super) async fn call(&self, command: HostToRenderer) -> Result<RendererToHost, HostError> {
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -429,6 +387,7 @@ impl SocketPairAdapter {
         &self,
         frame_id: u64,
         observation: WireObservation,
+        max_nodes: u32,
     ) -> Result<WireObservation, HostError> {
         if let WireObservation::Patch(ref patch) = observation {
             let mut state = self.state.lock().await;
@@ -441,7 +400,11 @@ impl SocketPairAdapter {
             state
                 .validity
                 .apply_and_check_patch(frame_id, origin_id, document_epoch, patch)?;
-            state.cache.insert(tab_id, patch.clone());
+            if patch.is_snapshot {
+                state
+                    .cache
+                    .insert_with_max_nodes(tab_id, patch.clone(), max_nodes);
+            }
         }
         Ok(observation)
     }
@@ -607,6 +570,16 @@ impl EngineAdapter for SocketPairAdapter {
         }
     }
 
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        quiet_window_ms: u64,
+        max_wait_ms: u64,
+    ) -> Result<SettledState, HostError> {
+        self.wait_settled_rpc(frame_id, quiet_window_ms, max_wait_ms)
+            .await
+    }
+
     async fn observe(
         &self,
         frame_id: u64,
@@ -622,7 +595,8 @@ impl EngineAdapter for SocketPairAdapter {
             .await?;
         match reply {
             RendererToHost::Observation(obs) => {
-                self.validate_and_cache_observation(frame_id, obs).await
+                self.validate_and_cache_observation(frame_id, obs, max_nodes)
+                    .await
             }
             other => Err(unexpected_or_error(other, "Observation")),
         }

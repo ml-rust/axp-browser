@@ -8,7 +8,10 @@ use axp_core::{Error as AxpError, InProcessOutput, InvocationContext};
 use serde_json::{Value, json};
 
 use crate::adapter::{ActRequest, EngineAdapter};
-use crate::cache::ObserveConsistency;
+use crate::cache::{
+    DEFAULT_CONFIRM_REVISION_TIMEOUT, DEFAULT_SETTLE_MAX_WAIT_MS, DEFAULT_SETTLE_QUIET_WINDOW_MS,
+    MAX_SETTLE_MAX_WAIT_MS, MAX_SETTLE_QUIET_WINDOW_MS, ObserveConsistency,
+};
 use crate::control::ControlArbiter;
 use crate::error::HostError;
 use crate::receipts::{DispatchDecision, OutcomeWrite};
@@ -23,6 +26,7 @@ const DEFAULT_FIND_LIMIT: u32 = 32;
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5_000;
 const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const SETTLE_POLL_BACKOFF: Duration = Duration::from_millis(15);
 
 pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
@@ -79,6 +83,7 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
 pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
+    ctx: InvocationContext,
 ) -> Result<InProcessOutput, AxpError> {
     let tab_id = require_u64(params, "tab_id")?;
     let consistency = parse_consistency(params)?;
@@ -86,32 +91,225 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
     let max_nodes = optional_u32(params, "max_nodes")?
         .unwrap_or(DEFAULT_MAX_NODES)
         .min(MAX_NODES_PER_PATCH as u32);
+    let quiet_window_ms = optional_u64(params, "quiet_window_ms")?
+        .unwrap_or(DEFAULT_SETTLE_QUIET_WINDOW_MS)
+        .min(MAX_SETTLE_QUIET_WINDOW_MS);
+    let max_wait_ms = optional_u64(params, "max_wait_ms")?
+        .unwrap_or(DEFAULT_SETTLE_MAX_WAIT_MS)
+        .min(MAX_SETTLE_MAX_WAIT_MS);
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
 
-    let effective_since = match consistency {
-        ObserveConsistency::Cached => {
-            since_cursor.or_else(|| (tab.cursor > 0).then_some(tab.cursor))
-        }
-        ObserveConsistency::Consistent | ObserveConsistency::Settled => since_cursor,
+    let settled_flag = if consistency == ObserveConsistency::Settled {
+        Some(
+            wait_until_settled(state, tab.root_frame_id, quiet_window_ms, max_wait_ms, &ctx)
+                .await?,
+        )
+    } else {
+        None
     };
-    let observation = state
+
+    let observation = if since_cursor.is_some() {
+        let obs = state
+            .adapter()
+            .observe(tab.root_frame_id, since_cursor, max_nodes)
+            .await
+            .map_err(map_host_err)?;
+        cache_if_patch(state, tab_id, max_nodes, &obs);
+        obs
+    } else {
+        match consistency {
+            ObserveConsistency::Cached => {
+                fetch_cached_observation(state, tab_id, tab.root_frame_id, max_nodes).await?
+            }
+            ObserveConsistency::Consistent | ObserveConsistency::Settled => {
+                fetch_consistent_observation(state, tab_id, tab.root_frame_id, max_nodes).await?
+            }
+        }
+    };
+
+    format_observe_output(state, &tab, observation, settled_flag).await
+}
+
+fn cache_if_patch<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab_id: u64,
+    max_nodes: u32,
+    obs: &WireObservation,
+) {
+    if let WireObservation::Patch(patch) = obs
+        && patch.is_snapshot
+        && let Ok(mut cache) = state.observation_cache().lock()
+    {
+        cache.insert_with_max_nodes(tab_id, patch.clone(), max_nodes);
+    }
+}
+
+fn invalidate_frame_cache<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    frame_id: u64,
+) {
+    if let Ok(mut cache) = state.observation_cache().lock() {
+        cache.invalidate_frame(frame_id);
+    }
+}
+
+async fn fetch_cached_observation<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab_id: u64,
+    frame_id: u64,
+    max_nodes: u32,
+) -> Result<WireObservation, AxpError> {
+    let hit = state
+        .observation_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.lookup(frame_id))
+        .filter(|cached| cached.max_nodes == max_nodes);
+    if let Some(cached) = hit {
+        return Ok(WireObservation::Patch(cached.patch));
+    }
+    let obs = state
         .adapter()
-        .observe(tab.root_frame_id, effective_since, max_nodes)
+        .observe(frame_id, None, max_nodes)
         .await
         .map_err(map_host_err)?;
+    cache_if_patch(state, tab_id, max_nodes, &obs);
+    Ok(obs)
+}
 
-    match observation {
+async fn fetch_consistent_observation<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab_id: u64,
+    frame_id: u64,
+    max_nodes: u32,
+) -> Result<WireObservation, AxpError> {
+    let last_known_rev = state
+        .observation_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(frame_id).map(|entry| entry.mutation_seq))
+        .unwrap_or(0);
+    let wm = tokio::time::timeout(
+        DEFAULT_CONFIRM_REVISION_TIMEOUT,
+        state.adapter().watermark(frame_id),
+    )
+    .await
+    .map_err(|_| map_host_err(HostError::RendererUnresponsive { last_known_rev }))?
+    .map_err(map_host_err)?;
+
+    let hit = state.observation_cache().lock().ok().and_then(|mut cache| {
+        if let Some(cached) = cache
+            .lookup_if_fresh(frame_id, wm.document_epoch, wm.mutation_seq)
+            .filter(|entry| entry.max_nodes == max_nodes)
+        {
+            Some(cached)
+        } else {
+            cache.invalidate_frame(frame_id);
+            None
+        }
+    });
+    if let Some(cached) = hit {
+        return Ok(WireObservation::Patch(cached.patch));
+    }
+
+    let obs = tokio::time::timeout(
+        DEFAULT_CONFIRM_REVISION_TIMEOUT,
+        state.adapter().observe(frame_id, None, max_nodes),
+    )
+    .await
+    .map_err(|_| map_host_err(HostError::RendererUnresponsive { last_known_rev }))?
+    .map_err(map_host_err)?;
+    cache_if_patch(state, tab_id, max_nodes, &obs);
+    Ok(obs)
+}
+
+async fn wait_until_settled<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    frame_id: u64,
+    quiet_window_ms: u64,
+    max_wait_ms: u64,
+    ctx: &InvocationContext,
+) -> Result<bool, AxpError> {
+    let quiet_window = Duration::from_millis(quiet_window_ms);
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+    let mut last_sig: Option<(u64, u64, u64)> = None;
+    let mut quiet_since: Option<Instant> = None;
+
+    loop {
+        if ctx.cancel_token.is_cancelled() {
+            return Err(AxpError::JobCancelled);
+        }
+        let remaining_ms = u64::try_from(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let settled = tokio::select! {
+            biased;
+            () = ctx.cancel_token.cancelled() => return Err(AxpError::JobCancelled),
+            res = state.adapter().wait_settled(frame_id, quiet_window_ms, remaining_ms) => {
+                res.map_err(map_host_err)?
+            }
+        };
+
+        let sleep_cap = if settled.settled {
+            if quiet_window.is_zero() {
+                return Ok(true);
+            }
+            let sig = (settled.document_epoch, settled.mutation_seq, settled.cursor);
+            let since = match (last_sig == Some(sig), quiet_since) {
+                (true, Some(s)) => s,
+                _ => {
+                    last_sig = Some(sig);
+                    Instant::now()
+                }
+            };
+            quiet_since = Some(since);
+            let elapsed = since.elapsed();
+            if elapsed >= quiet_window {
+                return Ok(true);
+            }
+            quiet_window
+                .saturating_sub(elapsed)
+                .min(SETTLE_POLL_BACKOFF)
+        } else {
+            last_sig = None;
+            quiet_since = None;
+            SETTLE_POLL_BACKOFF
+        };
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        tokio::select! {
+            biased;
+            () = ctx.cancel_token.cancelled() => return Err(AxpError::JobCancelled),
+            () = tokio::time::sleep(remaining.min(sleep_cap)) => {}
+        }
+    }
+}
+
+async fn format_observe_output<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    observation: WireObservation,
+    settled_flag: Option<bool>,
+) -> Result<InProcessOutput, AxpError> {
+    let tab_id = tab.tab_id;
+    let mut payload = match observation {
         WireObservation::ResetRequired {
             frame_id,
             document_epoch,
-        } => InProcessOutput::json(&json!({
+        } => json!({
             "tab_id": tab_id,
             "frame_id": frame_id,
             "document_epoch": document_epoch,
             "reset_required": true,
             "unchanged": false,
             "nodes": [],
-        })),
+        }),
         WireObservation::Unchanged {
             frame_id,
             cursor,
@@ -120,7 +318,7 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
             state
                 .update_tab_watermark(tab_id, tab.document_epoch, mutation_seq, Some(cursor))
                 .await;
-            InProcessOutput::json(&json!({
+            json!({
                 "tab_id": tab_id,
                 "frame_id": frame_id,
                 "document_epoch": tab.document_epoch,
@@ -128,7 +326,7 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
                 "cursor": cursor,
                 "unchanged": true,
                 "nodes": [],
-            }))
+            })
         }
         WireObservation::Patch(patch) => {
             state
@@ -159,7 +357,7 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
                     "bounds": node.bounds,
                 }));
             }
-            InProcessOutput::json(&json!({
+            json!({
                 "tab_id": tab_id,
                 "frame_id": patch.frame_id,
                 "document_epoch": patch.document_epoch,
@@ -167,9 +365,13 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
                 "cursor": patch.cursor,
                 "unchanged": false,
                 "nodes": nodes,
-            }))
+            })
         }
+    };
+    if let (Some(settled), Some(obj)) = (settled_flag, payload.as_object_mut()) {
+        obj.insert("settled".to_owned(), Value::Bool(settled));
     }
+    InProcessOutput::json(&payload)
 }
 
 pub(crate) async fn handle_find<A: EngineAdapter + 'static>(
@@ -263,6 +465,9 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
     }
 
     let outcome = state.adapter().act(request).await.map_err(map_host_err)?;
+    if outcome.applied || outcome.mutation_seq != tab.mutation_seq {
+        invalidate_frame_cache(state, tab.root_frame_id);
+    }
     state
         .update_tab_watermark(tab.tab_id, tab.document_epoch, outcome.mutation_seq, None)
         .await;
@@ -298,6 +503,9 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
 
     match state.adapter().act(request).await {
         Ok(outcome) => {
+            if outcome.applied || outcome.mutation_seq != tab.mutation_seq {
+                invalidate_frame_cache(state, tab.root_frame_id);
+            }
             state
                 .update_tab_watermark(tab.tab_id, tab.document_epoch, outcome.mutation_seq, None)
                 .await;

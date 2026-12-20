@@ -515,7 +515,14 @@ async fn unix_socket_axp_v1_observe_find_act_and_wait() -> TestResult {
     )
     .await?;
     assert_eq!(obs_cached["status"], "exited");
-    assert_eq!(obs_cached["result"]["unchanged"], true);
+    assert_eq!(obs_cached["result"]["unchanged"], false);
+    assert_eq!(
+        obs_cached["result"]["nodes"]
+            .as_array()
+            .ok_or("missing cached nodes")?
+            .len(),
+        2
+    );
 
     assert_find_act_and_wait(&srv.socket_path, &sid, &token, tab_id).await?;
     shutdown_test_unix_server(srv).await
@@ -1647,88 +1654,107 @@ async fn bounded_batch_rejects_over_limit_and_irreversible_multi_step() -> TestR
     Ok(())
 }
 
+struct SlowAdapter {
+    delay: std::time::Duration,
+}
+
+impl EngineAdapter for SlowAdapter {
+    async fn open_url(
+        &self,
+        _tab_id: u64,
+        _url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        Err(HostError::FaultInjected("unused".to_owned()))
+    }
+
+    async fn navigate(
+        &self,
+        _tab_id: u64,
+        _frame_id: u64,
+        _url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        Err(HostError::FaultInjected("unused".to_owned()))
+    }
+
+    async fn watermark(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_host::WatermarkState, HostError> {
+        tokio::time::sleep(self.delay).await;
+        Ok(axp_browser_host::WatermarkState {
+            frame_id,
+            document_epoch: 1,
+            mutation_seq: 8,
+            cursor: 8,
+        })
+    }
+
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        _quiet_window_ms: u64,
+        _max_wait_ms: u64,
+    ) -> Result<axp_browser_host::SettledState, HostError> {
+        tokio::time::sleep(self.delay).await;
+        Ok(axp_browser_host::SettledState {
+            frame_id,
+            document_epoch: 1,
+            mutation_seq: 8,
+            cursor: 8,
+            settled: true,
+        })
+    }
+
+    async fn observe(
+        &self,
+        frame_id: u64,
+        _since_cursor: Option<u64>,
+        _max_nodes: u32,
+    ) -> Result<WireObservation, HostError> {
+        tokio::time::sleep(self.delay).await;
+        Ok(WireObservation::Unchanged {
+            frame_id,
+            cursor: 8,
+            mutation_seq: 8,
+        })
+    }
+
+    async fn find(
+        &self,
+        _frame_id: u64,
+        _query: &str,
+        _limit: u32,
+    ) -> Result<Vec<axp_browser_ipc::WireNodeRef>, HostError> {
+        Ok(Vec::new())
+    }
+
+    async fn act(&self, _request: ActRequest) -> Result<axp_browser_host::ActionResult, HostError> {
+        Err(HostError::FaultInjected("unused".to_owned()))
+    }
+
+    async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
+        Ok(control_generation)
+    }
+
+    async fn capture(
+        &self,
+        _frame_id: u64,
+        _max_width: u32,
+        _max_height: u32,
+    ) -> Result<axp_browser_host::CaptureResult, HostError> {
+        Err(HostError::FaultInjected("unused".to_owned()))
+    }
+
+    async fn close(&self, _tab_id: u64) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn consistent_observe_returns_renderer_unresponsive_on_timeout() -> TestResult {
     use std::time::Duration;
 
-    use axp_browser_host::{
-        ActionResult, CaptureResult, DEFAULT_CONFIRM_REVISION_TIMEOUT, NavigatedState,
-        ObservationCache, WatermarkState,
-    };
-    use axp_browser_ipc::WireNodeRef;
-
-    struct SlowAdapter {
-        delay: Duration,
-    }
-
-    impl EngineAdapter for SlowAdapter {
-        async fn open_url(&self, _tab_id: u64, _url: &str) -> Result<NavigatedState, HostError> {
-            Err(HostError::FaultInjected("unused".to_owned()))
-        }
-
-        async fn navigate(
-            &self,
-            _tab_id: u64,
-            _frame_id: u64,
-            _url: &str,
-        ) -> Result<NavigatedState, HostError> {
-            Err(HostError::FaultInjected("unused".to_owned()))
-        }
-
-        async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
-            tokio::time::sleep(self.delay).await;
-            Ok(WatermarkState {
-                frame_id,
-                document_epoch: 1,
-                mutation_seq: 8,
-                cursor: 8,
-            })
-        }
-
-        async fn observe(
-            &self,
-            frame_id: u64,
-            _since_cursor: Option<u64>,
-            _max_nodes: u32,
-        ) -> Result<WireObservation, HostError> {
-            tokio::time::sleep(self.delay).await;
-            Ok(WireObservation::Unchanged {
-                frame_id,
-                cursor: 8,
-                mutation_seq: 8,
-            })
-        }
-
-        async fn find(
-            &self,
-            _frame_id: u64,
-            _query: &str,
-            _limit: u32,
-        ) -> Result<Vec<WireNodeRef>, HostError> {
-            Ok(Vec::new())
-        }
-
-        async fn act(&self, _request: ActRequest) -> Result<ActionResult, HostError> {
-            Err(HostError::FaultInjected("unused".to_owned()))
-        }
-
-        async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
-            Ok(control_generation)
-        }
-
-        async fn capture(
-            &self,
-            _frame_id: u64,
-            _max_width: u32,
-            _max_height: u32,
-        ) -> Result<CaptureResult, HostError> {
-            Err(HostError::FaultInjected("unused".to_owned()))
-        }
-
-        async fn close(&self, _tab_id: u64) -> Result<(), HostError> {
-            Ok(())
-        }
-    }
+    use axp_browser_host::{DEFAULT_CONFIRM_REVISION_TIMEOUT, ObservationCache};
 
     assert_eq!(DEFAULT_CONFIRM_REVISION_TIMEOUT, Duration::from_millis(50));
 
@@ -2614,5 +2640,773 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn socketpair_wait_settled_round_trips() -> Result<(), HostError> {
+    use axp_browser_host::SettledState;
+
+    let (host_tx, mut renderer_tx) = FramedTransport::pair().expect("socketpair");
+    let renderer = InProcessTestAdapter::new();
+
+    let server = tokio::spawn(async move {
+        renderer_tx
+            .handshake_renderer("axpb-settle")
+            .await
+            .expect("renderer handshake");
+        serve_renderer_loop(renderer_tx, renderer).await
+    });
+
+    let host = SocketPairAdapter::connect_loopback(host_tx, "axpb-settle").await?;
+    let nav = host.open_url(1, "https://settle.test").await?;
+    let settled = host.wait_settled(nav.frame_id, 100, 500).await?;
+    assert_eq!(
+        settled,
+        SettledState {
+            frame_id: nav.frame_id,
+            document_epoch: nav.document_epoch,
+            mutation_seq: 1,
+            cursor: 1,
+            settled: true,
+        }
+    );
+
+    drop(host);
+    server.await.expect("server join")?;
+    Ok(())
+}
+
+struct CountingAdapter {
+    inner: InProcessTestAdapter,
+    watermark_calls: std::sync::atomic::AtomicUsize,
+    observe_calls: std::sync::atomic::AtomicUsize,
+    wait_settled_calls: std::sync::atomic::AtomicUsize,
+    is_settled: std::sync::atomic::AtomicBool,
+    emit_delta_on_since_cursor: std::sync::atomic::AtomicBool,
+}
+
+impl CountingAdapter {
+    fn new() -> Self {
+        Self {
+            inner: InProcessTestAdapter::new(),
+            watermark_calls: std::sync::atomic::AtomicUsize::new(0),
+            observe_calls: std::sync::atomic::AtomicUsize::new(0),
+            wait_settled_calls: std::sync::atomic::AtomicUsize::new(0),
+            is_settled: std::sync::atomic::AtomicBool::new(true),
+            emit_delta_on_since_cursor: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn reset_counts(&self) {
+        use std::sync::atomic::Ordering;
+        self.watermark_calls.store(0, Ordering::SeqCst);
+        self.observe_calls.store(0, Ordering::SeqCst);
+        self.wait_settled_calls.store(0, Ordering::SeqCst);
+    }
+}
+
+impl EngineAdapter for CountingAdapter {
+    async fn open_url(
+        &self,
+        tab_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        self.inner.open_url(tab_id, url).await
+    }
+
+    async fn navigate(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        self.inner.navigate(tab_id, frame_id, url).await
+    }
+
+    async fn watermark(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_host::WatermarkState, HostError> {
+        self.watermark_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.watermark(frame_id).await
+    }
+
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        _quiet_window_ms: u64,
+        _max_wait_ms: u64,
+    ) -> Result<axp_browser_host::SettledState, HostError> {
+        use std::sync::atomic::Ordering;
+        self.wait_settled_calls.fetch_add(1, Ordering::SeqCst);
+        let wm = self.inner.watermark(frame_id).await?;
+        Ok(axp_browser_host::SettledState {
+            frame_id: wm.frame_id,
+            document_epoch: wm.document_epoch,
+            mutation_seq: wm.mutation_seq,
+            cursor: wm.cursor,
+            settled: self.is_settled.load(Ordering::SeqCst),
+        })
+    }
+
+    async fn observe(
+        &self,
+        frame_id: u64,
+        since_cursor: Option<u64>,
+        max_nodes: u32,
+    ) -> Result<WireObservation, HostError> {
+        use std::sync::atomic::Ordering;
+        self.observe_calls.fetch_add(1, Ordering::SeqCst);
+        let obs = self
+            .inner
+            .observe(frame_id, since_cursor, max_nodes)
+            .await?;
+        if since_cursor.is_some()
+            && self.emit_delta_on_since_cursor.load(Ordering::SeqCst)
+            && let WireObservation::Patch(mut patch) = obs
+        {
+            patch.is_snapshot = false;
+            if let Some(last) = patch.nodes.pop() {
+                patch.nodes = vec![last];
+            }
+            return Ok(WireObservation::Patch(patch));
+        }
+        Ok(obs)
+    }
+
+    async fn find(
+        &self,
+        frame_id: u64,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<axp_browser_ipc::WireNodeRef>, HostError> {
+        self.inner.find(frame_id, query, limit).await
+    }
+
+    async fn act(&self, request: ActRequest) -> Result<axp_browser_host::ActionResult, HostError> {
+        self.inner.act(request).await
+    }
+
+    async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
+        self.inner.push_control_generation(control_generation).await
+    }
+
+    async fn capture(
+        &self,
+        frame_id: u64,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<axp_browser_host::CaptureResult, HostError> {
+        self.inner.capture(frame_id, max_width, max_height).await
+    }
+
+    async fn close(&self, tab_id: u64) -> Result<(), HostError> {
+        self.inner.close(tab_id).await
+    }
+}
+
+struct CountingUnixServer {
+    dir: std::path::PathBuf,
+    socket_path: std::path::PathBuf,
+    adapter: std::sync::Arc<CountingAdapter>,
+    shutdown_tx: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+async fn spawn_counting_unix_server(prefix: &str) -> TestResult<CountingUnixServer> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{build_browser_app_state, serve_browser_unix_with_shutdown};
+    use tokio::sync::oneshot;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("axp.sock");
+    let adapter = Arc::new(CountingAdapter::new());
+    let app_state = build_browser_app_state(Arc::clone(&adapter))?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_path = socket_path.clone();
+    let task = tokio::spawn(async move {
+        serve_browser_unix_with_shutdown(&server_path, app_state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    for _ in 0..50 {
+        if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {
+            return Ok(CountingUnixServer {
+                dir,
+                socket_path,
+                adapter,
+                shutdown_tx,
+                task,
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Err("unix socket never became ready".into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handle_observe_differential_cached_and_consistent() -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    use serde_json::json;
+
+    let srv = spawn_counting_unix_server("axp-observe-diff").await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://observe.test" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+
+    srv.adapter.reset_counts();
+    let cached_miss = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "cached" }),
+    )
+    .await?;
+    assert_eq!(cached_miss["status"], "exited");
+    assert!(cached_miss["result"].get("settled").is_none());
+    assert_eq!(srv.adapter.observe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.adapter.watermark_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(srv.adapter.wait_settled_calls.load(Ordering::SeqCst), 0);
+
+    srv.adapter.reset_counts();
+    let cached_hit = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "cached" }),
+    )
+    .await?;
+    assert_eq!(cached_hit["status"], "exited");
+    assert!(cached_hit["result"].get("settled").is_none());
+    assert_eq!(srv.adapter.observe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(srv.adapter.watermark_calls.load(Ordering::SeqCst), 0);
+
+    srv.adapter.reset_counts();
+    let consistent_hit = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "consistent" }),
+    )
+    .await?;
+    assert_eq!(consistent_hit["status"], "exited");
+    assert!(consistent_hit["result"].get("settled").is_none());
+    assert_eq!(srv.adapter.watermark_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.adapter.observe_calls.load(Ordering::SeqCst), 0);
+
+    srv.adapter.inner.script_mutation(
+        frame_id,
+        vec![WireNodeEntry {
+            slot_index: 1,
+            slot_generation: 1,
+            parent_slot: 0,
+            role: "button".to_string(),
+            label: "Save".to_string(),
+            value: None,
+            bounds: [0.0, 0.0, 80.0, 30.0],
+        }],
+        &[],
+    )?;
+    srv.adapter.reset_counts();
+    let consistent_miss = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "consistent" }),
+    )
+    .await?;
+    assert_eq!(consistent_miss["status"], "exited");
+    assert!(consistent_miss["result"].get("settled").is_none());
+    assert_eq!(srv.adapter.watermark_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.adapter.observe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        consistent_miss["result"]["nodes"]
+            .as_array()
+            .ok_or("missing nodes")?
+            .len(),
+        2
+    );
+
+    let _ = srv.shutdown_tx.send(());
+    srv.task.await??;
+    let _ = std::fs::remove_dir_all(&srv.dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handle_observe_max_nodes_mismatch_misses_cache() -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    use serde_json::json;
+
+    let srv = spawn_counting_unix_server("axp-observe-maxnodes").await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://maxnodes.test" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+
+    srv.adapter.reset_counts();
+    let initial = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "cached", "max_nodes": 1 }),
+    )
+    .await?;
+    assert_eq!(initial["status"], "exited");
+    assert_eq!(srv.adapter.observe_calls.load(Ordering::SeqCst), 1);
+
+    srv.adapter.reset_counts();
+    let hit = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "cached", "max_nodes": 1 }),
+    )
+    .await?;
+    assert_eq!(hit["status"], "exited");
+    assert_eq!(srv.adapter.observe_calls.load(Ordering::SeqCst), 0);
+
+    srv.adapter.reset_counts();
+    let cached_miss = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "cached", "max_nodes": 64 }),
+    )
+    .await?;
+    assert_eq!(cached_miss["status"], "exited");
+    assert_eq!(srv.adapter.observe_calls.load(Ordering::SeqCst), 1);
+
+    srv.adapter.reset_counts();
+    let consistent_miss = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "consistent", "max_nodes": 1 }),
+    )
+    .await?;
+    assert_eq!(consistent_miss["status"], "exited");
+    assert_eq!(srv.adapter.watermark_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.adapter.observe_calls.load(Ordering::SeqCst), 1);
+
+    let _ = srv.shutdown_tx.send(());
+    srv.task.await??;
+    let _ = std::fs::remove_dir_all(&srv.dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handle_observe_cached_after_act_returns_fresh_state() -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    use serde_json::json;
+
+    let srv = spawn_counting_unix_server("axp-observe-act-inv").await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://act-inv.test" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+
+    srv.adapter.inner.script_mutation(
+        frame_id,
+        vec![WireNodeEntry {
+            slot_index: 1,
+            slot_generation: 1,
+            parent_slot: 0,
+            role: "button".to_string(),
+            label: "Run".to_string(),
+            value: None,
+            bounds: [0.0, 0.0, 80.0, 30.0],
+        }],
+        &[],
+    )?;
+
+    let first = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "consistent" }),
+    )
+    .await?;
+    let pre_seq = first["result"]["mutation_seq"]
+        .as_u64()
+        .ok_or("missing pre mutation_seq")?;
+
+    let found = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.find",
+        json!({ "tab_id": tab_id, "query": "Run", "limit": 5 }),
+    )
+    .await?;
+    let opaque_ref = found["result"]["matches"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let acted = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({ "opaque_ref": opaque_ref, "action": "activate" }),
+    )
+    .await?;
+    assert_eq!(acted["status"], "exited");
+    assert_eq!(acted["result"]["applied"], true);
+    let post_seq = acted["result"]["mutation_seq"]
+        .as_u64()
+        .ok_or("missing post mutation_seq")?;
+    assert!(post_seq > pre_seq);
+
+    srv.adapter.reset_counts();
+    let after_act = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "cached" }),
+    )
+    .await?;
+    assert_eq!(after_act["status"], "exited");
+    assert_eq!(srv.adapter.observe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(after_act["result"]["mutation_seq"], post_seq);
+
+    let _ = srv.shutdown_tx.send(());
+    srv.task.await??;
+    let _ = std::fs::remove_dir_all(&srv.dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handle_observe_delta_does_not_overwrite_cached_snapshot() -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    use serde_json::json;
+
+    let srv = spawn_counting_unix_server("axp-observe-delta").await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://delta.test" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+    let mk_btn = |slot, label: &str, y| WireNodeEntry {
+        slot_index: slot,
+        slot_generation: 1,
+        parent_slot: 0,
+        role: "button".to_string(),
+        label: label.to_string(),
+        value: None,
+        bounds: [0.0, y, 80.0, 30.0],
+    };
+
+    srv.adapter
+        .inner
+        .script_mutation(frame_id, vec![mk_btn(1, "First", 0.0)], &[])?;
+    let snap = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "consistent" }),
+    )
+    .await?;
+    let cursor = snap["result"]["cursor"].as_u64().ok_or("missing cursor")?;
+    assert_eq!(
+        snap["result"]["nodes"]
+            .as_array()
+            .ok_or("missing nodes")?
+            .len(),
+        2
+    );
+
+    srv.adapter
+        .emit_delta_on_since_cursor
+        .store(true, Ordering::SeqCst);
+    srv.adapter
+        .inner
+        .script_mutation(frame_id, vec![mk_btn(2, "Delta", 40.0)], &[])?;
+    let delta = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "since_cursor": cursor }),
+    )
+    .await?;
+    assert_eq!(delta["status"], "exited");
+    assert_eq!(
+        delta["result"]["nodes"]
+            .as_array()
+            .ok_or("missing delta nodes")?
+            .len(),
+        1
+    );
+
+    srv.adapter.reset_counts();
+    let cached = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "cached" }),
+    )
+    .await?;
+    assert_eq!(cached["status"], "exited");
+    assert_eq!(srv.adapter.observe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(cached["result"]["cursor"], cursor);
+    assert_eq!(
+        cached["result"]["nodes"]
+            .as_array()
+            .ok_or("missing cached nodes")?
+            .len(),
+        2
+    );
+
+    let _ = srv.shutdown_tx.send(());
+    srv.task.await??;
+    let _ = std::fs::remove_dir_all(&srv.dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handle_observe_settled_enforces_quiet_window_across_mutation() -> TestResult {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    let srv = spawn_counting_unix_server("axp-observe-quiet").await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://quiet.test" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+
+    srv.adapter.is_settled.store(true, Ordering::SeqCst);
+    srv.adapter.reset_counts();
+
+    let adapter_mut = std::sync::Arc::clone(&srv.adapter);
+    let mutator = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        adapter_mut.inner.script_mutation(
+            frame_id,
+            vec![WireNodeEntry {
+                slot_index: 1,
+                slot_generation: 1,
+                parent_slot: 0,
+                role: "button".to_string(),
+                label: "Late".to_string(),
+                value: None,
+                bounds: [0.0, 0.0, 80.0, 30.0],
+            }],
+            &[],
+        )
+    });
+
+    let started = Instant::now();
+    let res = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "settled", "quiet_window_ms": 80, "max_wait_ms": 600 }),
+    )
+    .await?;
+    let elapsed = started.elapsed();
+    mutator.await??;
+
+    assert_eq!(res["status"], "exited");
+    assert_eq!(res["result"]["settled"], true);
+    assert!(
+        elapsed >= Duration::from_millis(95),
+        "expected quiet window reset across mutation; elapsed={elapsed:?}"
+    );
+    assert!(srv.adapter.wait_settled_calls.load(Ordering::SeqCst) >= 3);
+    assert_eq!(
+        res["result"]["nodes"]
+            .as_array()
+            .ok_or("missing nodes")?
+            .len(),
+        2
+    );
+
+    let _ = srv.shutdown_tx.send(());
+    srv.task.await??;
+    let _ = std::fs::remove_dir_all(&srv.dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handle_observe_settled_status_timeout_and_cancel() -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    use serde_json::json;
+
+    let srv = spawn_counting_unix_server("axp-observe-settle").await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://settle-observe.test" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+
+    srv.adapter.is_settled.store(true, Ordering::SeqCst);
+    srv.adapter.reset_counts();
+    let settled_ok = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "settled", "quiet_window_ms": 20, "max_wait_ms": 200 }),
+    )
+    .await?;
+    assert_eq!(settled_ok["status"], "exited");
+    assert_eq!(settled_ok["result"]["settled"], true);
+    assert!(srv.adapter.wait_settled_calls.load(Ordering::SeqCst) >= 2);
+
+    srv.adapter.is_settled.store(false, Ordering::SeqCst);
+    srv.adapter.reset_counts();
+    let settled_timeout = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id, "consistency": "settled", "quiet_window_ms": 10, "max_wait_ms": 40 }),
+    )
+    .await?;
+    assert_eq!(settled_timeout["status"], "exited");
+    assert_eq!(settled_timeout["result"]["settled"], false);
+    assert!(srv.adapter.wait_settled_calls.load(Ordering::SeqCst) >= 1);
+
+    let start = unix_rpc(
+        &srv.socket_path,
+        "job.start",
+        json!({
+            "session_id": sid,
+            "cap_token": token,
+            "kind": "capability",
+            "name": "browser.observe",
+            "params": {
+                "tab_id": tab_id,
+                "consistency": "settled",
+                "quiet_window_ms": 10,
+                "max_wait_ms": 5000
+            },
+        }),
+    )
+    .await?;
+    let jid = start["result"]["job_id"]
+        .as_str()
+        .ok_or("missing job_id")?
+        .to_owned();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let cancel = unix_rpc(
+        &srv.socket_path,
+        "job.cancel",
+        json!({ "session_id": sid, "cap_token": token, "job_id": jid }),
+    )
+    .await?;
+    assert!(cancel.get("error").is_none(), "job.cancel error: {cancel}");
+    let mut final_status = String::new();
+    for _ in 0..100 {
+        let status = unix_rpc(
+            &srv.socket_path,
+            "job.status",
+            json!({ "session_id": sid, "cap_token": token, "job_id": jid }),
+        )
+        .await?;
+        let disc = status["result"]["status"]["status"].as_str().unwrap_or("");
+        if matches!(disc, "exited" | "killed" | "failed") {
+            final_status = disc.to_owned();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(final_status, "killed");
+
+    let _ = srv.shutdown_tx.send(());
+    srv.task.await??;
+    let _ = std::fs::remove_dir_all(&srv.dir);
     Ok(())
 }

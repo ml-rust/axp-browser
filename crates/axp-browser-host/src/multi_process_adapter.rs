@@ -8,7 +8,8 @@ use axp_browser_net::{CookieJar, PartitionedStorage};
 use tokio::sync::Mutex;
 
 use crate::adapter::{
-    ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
+    ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, SettledState,
+    WatermarkState,
 };
 use crate::error::HostError;
 use crate::process_pool::{CoopCoepGroup, ProcessSlotId, SiteInstanceKey, SiteProcessPool};
@@ -297,6 +298,20 @@ impl EngineAdapter for MultiProcessEngine {
         let mut wm = renderer.watermark(route.child_frame_id).await?;
         wm.frame_id = frame_id;
         Ok(wm)
+    }
+
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        quiet_window_ms: u64,
+        max_wait_ms: u64,
+    ) -> Result<SettledState, HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        let mut settled = renderer
+            .wait_settled(route.child_frame_id, quiet_window_ms, max_wait_ms)
+            .await?;
+        settled.frame_id = frame_id;
+        Ok(settled)
     }
 
     async fn observe(

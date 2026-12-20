@@ -14,6 +14,7 @@ use zeroize::Zeroize;
 
 use crate::activation::UserActivationState;
 use crate::adapter::EngineAdapter;
+use crate::cache::ObservationCache;
 use crate::control::ControlArbiter;
 use crate::error::HostError;
 use crate::frame_tree::{FrameEntry, FrameTree, RectF32};
@@ -145,6 +146,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     transfer_broker: Mutex<TransferBroker>,
     upload_root: PathBuf,
     activation: StdMutex<UserActivationState>,
+    observation_cache: StdMutex<ObservationCache>,
     frame_tree: StdMutex<FrameTree>,
     openers: StdMutex<OpenerRegistry>,
     process_pool: StdMutex<SiteProcessPool>,
@@ -214,6 +216,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             transfer_broker: Mutex::new(transfer_broker),
             upload_root,
             activation: StdMutex::new(UserActivationState::new()),
+            observation_cache: StdMutex::new(ObservationCache::new()),
             frame_tree: StdMutex::new(FrameTree::default()),
             openers: StdMutex::new(OpenerRegistry::new()),
             process_pool: StdMutex::new(SiteProcessPool::new()),
@@ -263,6 +266,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn activation(&self) -> &StdMutex<UserActivationState> {
         &self.activation
+    }
+
+    /// Borrow the host-owned [`ObservationCache`].
+    #[must_use]
+    pub fn observation_cache(&self) -> &StdMutex<ObservationCache> {
+        &self.observation_cache
     }
 
     /// Borrow the host-owned [`SiteProcessPool`].
@@ -547,6 +556,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         if let Some(root_frame_id) = removed_root_frame {
             if let Ok(mut activation) = self.activation.lock() {
                 activation.remove_frame(root_frame_id);
+            }
+            if let Ok(mut cache) = self.observation_cache.lock() {
+                cache.invalidate_frame(root_frame_id);
             }
             self.detach_tab_site_isolation(tab_id, root_frame_id);
             let revision = self.next_rev();

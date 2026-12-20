@@ -92,6 +92,11 @@ impl CoreRenderer {
                 local_storage_seed,
             } => self.navigate(tab_id, frame_id, &url, html.as_deref(), local_storage_seed),
             HostToRenderer::Watermark { frame_id } => self.watermark(frame_id),
+            HostToRenderer::WaitSettled {
+                frame_id,
+                quiet_window_ms,
+                max_wait_ms,
+            } => self.wait_settled(frame_id, quiet_window_ms, max_wait_ms),
             HostToRenderer::Observe {
                 frame_id,
                 since_cursor,

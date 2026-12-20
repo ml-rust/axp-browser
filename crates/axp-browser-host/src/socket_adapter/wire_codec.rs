@@ -96,6 +96,39 @@ pub(crate) fn check_subresource_ack(
     }
 }
 
+async fn dispatch_watermark<A: EngineAdapter>(
+    adapter: &A,
+    frame_id: u64,
+) -> Result<RendererToHost, HostError> {
+    adapter
+        .watermark(frame_id)
+        .await
+        .map(|wm| RendererToHost::Watermark {
+            frame_id: wm.frame_id,
+            document_epoch: wm.document_epoch,
+            mutation_seq: wm.mutation_seq,
+            cursor: wm.cursor,
+        })
+}
+
+async fn dispatch_wait_settled<A: EngineAdapter>(
+    adapter: &A,
+    frame_id: u64,
+    quiet_window_ms: u64,
+    max_wait_ms: u64,
+) -> Result<RendererToHost, HostError> {
+    adapter
+        .wait_settled(frame_id, quiet_window_ms, max_wait_ms)
+        .await
+        .map(|state| RendererToHost::Settled {
+            frame_id: state.frame_id,
+            document_epoch: state.document_epoch,
+            mutation_seq: state.mutation_seq,
+            cursor: state.cursor,
+            settled: state.settled,
+        })
+}
+
 pub(crate) async fn dispatch_command<A: EngineAdapter>(
     adapter: &A,
     command: HostToRenderer,
@@ -113,17 +146,12 @@ pub(crate) async fn dispatch_command<A: EngineAdapter>(
             .navigate(tab_id, frame_id, &url)
             .await
             .map(nav_to_wire),
-        HostToRenderer::Watermark { frame_id } => {
-            adapter
-                .watermark(frame_id)
-                .await
-                .map(|wm| RendererToHost::Watermark {
-                    frame_id: wm.frame_id,
-                    document_epoch: wm.document_epoch,
-                    mutation_seq: wm.mutation_seq,
-                    cursor: wm.cursor,
-                })
-        }
+        HostToRenderer::Watermark { frame_id } => dispatch_watermark(adapter, frame_id).await,
+        HostToRenderer::WaitSettled {
+            frame_id,
+            quiet_window_ms,
+            max_wait_ms,
+        } => dispatch_wait_settled(adapter, frame_id, quiet_window_ms, max_wait_ms).await,
         HostToRenderer::Observe {
             frame_id: f,
             since_cursor: s,

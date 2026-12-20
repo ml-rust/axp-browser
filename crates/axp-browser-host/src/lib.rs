@@ -27,13 +27,15 @@ mod viewer;
 pub use activation::{TRANSIENT_ACTIVATION_WINDOW, UserActivationState};
 pub use adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, InProcessTestAdapter, NavigatedState,
-    WatermarkState,
+    SettledState, WatermarkState,
 };
 pub use batch::{
     BatchResult, BatchStep, MAX_BATCH_STEPS, derive_step_op_id, execute_bounded_batch,
 };
 pub use cache::{
-    CachedObservation, DEFAULT_CONFIRM_REVISION_TIMEOUT, ObservationCache, ObserveConsistency,
+    CachedObservation, DEFAULT_CONFIRM_REVISION_TIMEOUT, DEFAULT_SETTLE_MAX_WAIT_MS,
+    DEFAULT_SETTLE_QUIET_WINDOW_MS, MAX_SETTLE_MAX_WAIT_MS, MAX_SETTLE_QUIET_WINDOW_MS,
+    ObservationCache, ObserveConsistency,
 };
 pub use control::{ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, host_protocol_version};
 pub use error::HostError;

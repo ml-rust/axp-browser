@@ -411,6 +411,25 @@ impl CoreRenderer {
         })
     }
 
+    pub(super) fn wait_settled(
+        &self,
+        frame_id: u64,
+        _quiet_window_ms: u64,
+        _max_wait_ms: u64,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        let frame = self
+            .frames
+            .get(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        Ok(RendererToHost::Settled {
+            frame_id: frame.frame_id,
+            document_epoch: frame.document_epoch,
+            mutation_seq: frame.mutation_seq,
+            cursor: frame.cursor,
+            settled: frame.pending_fetch_urls.is_empty(),
+        })
+    }
+
     pub(super) fn observe(
         &self,
         frame_id: u64,

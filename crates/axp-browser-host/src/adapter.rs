@@ -38,6 +38,21 @@ pub struct WatermarkState {
     pub cursor: u64,
 }
 
+/// Renderer quiescence status returned by `wait_settled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettledState {
+    /// Target frame identifier.
+    pub frame_id: u64,
+    /// Current document epoch in the renderer.
+    pub document_epoch: u64,
+    /// Current mutation sequence counter.
+    pub mutation_seq: u64,
+    /// Current projection patch cursor.
+    pub cursor: u64,
+    /// `true` when the frame has no pending fetches or in-flight work.
+    pub settled: bool,
+}
+
 /// Fenced action dispatch parameters sent to an `EngineAdapter`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActRequest {
@@ -101,6 +116,14 @@ pub trait EngineAdapter: Send + Sync {
         &self,
         frame_id: u64,
     ) -> impl Future<Output = Result<WatermarkState, HostError>> + Send;
+
+    /// Check whether `frame_id` has settled within `quiet_window_ms` and `max_wait_ms`.
+    fn wait_settled(
+        &self,
+        frame_id: u64,
+        quiet_window_ms: u64,
+        max_wait_ms: u64,
+    ) -> impl Future<Output = Result<SettledState, HostError>> + Send;
 
     /// Request an incremental projection patch or full snapshot for `frame_id`.
     fn observe(
@@ -335,6 +358,27 @@ impl EngineAdapter for InProcessTestAdapter {
             document_epoch: frame.document_epoch,
             mutation_seq: frame.mutation_seq,
             cursor: frame.cursor,
+        })
+    }
+
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        _quiet_window_ms: u64,
+        _max_wait_ms: u64,
+    ) -> Result<SettledState, HostError> {
+        let mut state = self.lock_state()?;
+        Self::take_injected_error(&mut state)?;
+        let frame = state
+            .frames
+            .get(&frame_id)
+            .ok_or(HostError::UnknownFrame(frame_id))?;
+        Ok(SettledState {
+            frame_id: frame.frame_id,
+            document_epoch: frame.document_epoch,
+            mutation_seq: frame.mutation_seq,
+            cursor: frame.cursor,
+            settled: true,
         })
     }
 

@@ -2,6 +2,7 @@
 
 mod adapter;
 mod net_bridge;
+mod observe;
 mod url_util;
 mod wire_codec;
 
