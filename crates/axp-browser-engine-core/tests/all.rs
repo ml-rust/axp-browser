@@ -2784,3 +2784,240 @@ endstream endobj\n\
     assert_eq!(found.match_count, 1);
     assert!(!found.highlight_rects.is_empty());
 }
+
+#[test]
+fn speedometer_todo_workload_parity_boa_and_ecmar() {
+    let html = "<!doctype html><html><body>\
+        <ul id=\"todos\"></ul>\
+        <p id=\"summary\">0</p>\
+        </body></html>";
+
+    let ecmar_script = r#"
+        var total = 100;
+        var active = 0;
+        var completed = 0;
+        var i = 0;
+        while (i < total) {
+            var id = "todo-" + i;
+            document.appendChild("todos", "li", id, "Todo item " + i);
+            var item = document.getElementById(id);
+            item.setAttribute("data-done", "false");
+            if (i % 2 === 0) {
+                item.setAttribute("data-done", "true");
+                item.setText("Todo item " + i + " [done]");
+                completed = completed + 1;
+            } else {
+                active = active + 1;
+            }
+            i = i + 1;
+        }
+        var summaryText = active + " active / " + completed + " completed";
+        document.getElementById("summary").setText(summaryText);
+        document.getElementById("summary").getText();
+    "#;
+
+    let boa_script = r#"
+        var total = 100;
+        var active = 0;
+        var completed = 0;
+        var todos = document.getElementById("todos");
+        for (var i = 0; i < total; i++) {
+            var item = document.createElement("li");
+            item.setAttribute("id", "todo-" + i);
+            item.setAttribute("data-done", "false");
+            item.setText("Todo item " + i);
+            todos.appendChild(item);
+            if (i % 2 === 0) {
+                item.setAttribute("data-done", "true");
+                item.setText("Todo item " + i + " [done]");
+                completed = completed + 1;
+            } else {
+                active = active + 1;
+            }
+        }
+        var summaryText = active + " active / " + completed + " completed";
+        var summary = document.getElementById("summary");
+        summary.setText(summaryText);
+        summaryText;
+    "#;
+
+    let mut ecmar_renderer = CoreRenderer::new();
+    let ecmar_frame = match ecmar_renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 1,
+        url: "https://example.test/todomvc-ecmar".to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    }) {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => panic!("unexpected ecmar open reply: {other:?}"),
+    };
+    let ecmar_outcome = ecmar_renderer
+        .eval_dom_with_ecmar(ecmar_frame, ecmar_script, 16 * 1024 * 1024, 5_000_000)
+        .expect("ecmar todo workload failed");
+    assert!(ecmar_outcome.dom_mutations > 0);
+    assert_eq!(ecmar_outcome.value, "50 active / 50 completed");
+    assert!(
+        ecmar_outcome.stats.tier1_compilations > 0 || ecmar_outcome.stats.ic_hits > 0,
+        "expected Tier-1 compilation or IC hits, got {:?}",
+        ecmar_outcome.stats
+    );
+    let ecmar_find = ecmar_renderer
+        .find_in_page(ecmar_frame, "Todo item 42", 0)
+        .expect("ecmar find_in_page failed");
+    assert_eq!(ecmar_find.match_count, 1);
+
+    let mut boa_renderer = CoreRenderer::new();
+    let boa_frame = match boa_renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 2,
+        url: "https://example.test/todomvc-boa".to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    }) {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => panic!("unexpected boa open reply: {other:?}"),
+    };
+    let boa_outcome = boa_renderer
+        .eval_console_expression(boa_frame, boa_script)
+        .expect("boa todo workload failed");
+    assert!(!boa_outcome.is_error, "boa error: {}", boa_outcome.value);
+    assert_eq!(boa_outcome.value, ecmar_outcome.value);
+    let boa_find = boa_renderer
+        .find_in_page(boa_frame, "Todo item 42", 0)
+        .expect("boa find_in_page failed");
+    assert_eq!(boa_find.match_count, 1);
+}
+
+#[test]
+fn wpt_conformance_css_bidi_canvas_webgl2_eme_smoke() {
+    use axp_browser_engine_core::{TextDirection, shape_paragraph};
+
+    // 1. CSS calc() / clamp() + :hover interaction state.
+    let html = r#"<!doctype html><html><head><style>
+        body { margin: 0; }
+        #box {
+            width: calc(100px + 20px * 2);
+            font-size: clamp(12px, 2vw, 18px);
+            position: absolute;
+            left: 100px;
+            top: 10px;
+            height: 40px;
+            background: rgb(10, 20, 30);
+        }
+        #box:hover {
+            background: rgb(0, 200, 0);
+        }
+    </style></head><body>
+        <button id="box">calc</button>
+        <canvas id="c" width="64" height="64"></canvas>
+        <div id="eme">pending</div>
+    </body></html>"#;
+
+    let mut renderer = CoreRenderer::new();
+    let frame_id = match renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 1,
+        url: "https://example.test/wpt-smoke".to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    }) {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => panic!("unexpected open reply: {other:?}"),
+    };
+
+    let box_slot = renderer
+        .dom(frame_id)
+        .expect("dom")
+        .iter_slots()
+        .find(|s| s.attr("id") == Some("box"))
+        .expect("box slot")
+        .slot_index;
+    let box_rect = renderer
+        .layout(frame_id)
+        .expect("layout")
+        .get(box_slot)
+        .expect("box layout")
+        .bounds;
+    assert!(
+        (box_rect.width - 140.0).abs() < 0.5,
+        "width={}",
+        box_rect.width
+    );
+    let font_size = renderer
+        .styles(frame_id)
+        .expect("styles")
+        .get(&box_slot)
+        .expect("box style")
+        .font_size;
+    assert!(
+        (12.0..=18.0).contains(&font_size),
+        "expected clamp font-size in [12, 18], got {font_size}"
+    );
+
+    let _ = renderer
+        .handle_input_event(
+            frame_id,
+            axp_browser_ipc::WireInputEvent::PointerMove {
+                x: (box_rect.x + 20.0) as u32,
+                y: (box_rect.y + 15.0) as u32,
+            },
+        )
+        .expect("pointer move");
+    let hover_bg = renderer
+        .styles(frame_id)
+        .expect("styles")
+        .get(&box_slot)
+        .and_then(|s| s.background);
+    assert_eq!(
+        hover_bg,
+        Some(Color {
+            r: 0,
+            g: 200,
+            b: 0,
+            a: 255,
+        })
+    );
+
+    // 2. BiDi RTL text shaping.
+    let runs = shape_paragraph("مرحبا hello", TextDirection::Ltr, 16.0);
+    assert!(
+        runs.iter().any(|r| r.direction == TextDirection::Rtl),
+        "expected at least one RTL run in {runs:?}"
+    );
+
+    // 3. Canvas 2D / WebGL2 mutual exclusion + EME ClearKey.
+    assert!(assert_canvas_webgl2_and_eme(&mut renderer, frame_id).is_ok());
+}
+
+fn assert_canvas_webgl2_and_eme(
+    renderer: &mut CoreRenderer,
+    frame_id: u64,
+) -> Result<(), CoreEngineError> {
+    let js_res = renderer.eval_console_expression(
+        frame_id,
+        r#"
+                var canvas = document.getElementById('c');
+                var c2d = canvas.getContext('2d');
+                var gl2 = canvas.getContext('webgl2');
+                var exclusive = (c2d !== null) && (gl2 === null);
+                var emeOk = false;
+                navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{ initDataTypes: ['cenc'] }])
+                    .then(function(access) { return access.createMediaKeys(); })
+                    .then(function(keys) {
+                        var session = keys.createSession();
+                        return session.generateRequest('cenc', new Uint8Array([1, 2, 3, 4]));
+                    })
+                    .then(function() {
+                        emeOk = true;
+                        document.getElementById('eme').setText('ok');
+                    });
+                exclusive ? 'canvas-exclusive-ok' : 'canvas-exclusive-fail';
+            "#,
+    )?;
+    assert!(!js_res.is_error, "js error: {}", js_res.value);
+    assert_eq!(js_res.value, "canvas-exclusive-ok");
+    let eme_find = renderer.find_in_page(frame_id, "ok", 0)?;
+    assert!(
+        eme_find.match_count >= 1,
+        "expected EME ClearKey promise chain to settle and write 'ok'"
+    );
+    Ok(())
+}

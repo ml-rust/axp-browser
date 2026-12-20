@@ -3,6 +3,7 @@
 mod actions;
 mod cosmetic;
 mod devtools;
+mod ecmar_runner;
 mod find_in_page;
 mod frame_font;
 mod frame_state;
