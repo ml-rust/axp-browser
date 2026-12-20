@@ -11,7 +11,12 @@ mod limits;
 mod messages;
 mod patch_limits;
 #[cfg(unix)]
+mod poll;
+#[cfg(unix)]
 mod scm_rights;
+#[cfg(target_os = "linux")]
+mod sealed_memfd;
+mod surface_transport;
 #[cfg(unix)]
 mod sync_transport;
 mod transport;
@@ -46,7 +51,14 @@ pub use messages::{
 };
 pub use patch_limits::check_patch_limits;
 #[cfg(unix)]
+pub use poll::{PollFlags, PollTarget, poll_fds};
+#[cfg(unix)]
 pub use scm_rights::{peer_uid, recv_with_fds, send_with_fds};
+#[cfg(target_os = "linux")]
+pub use sealed_memfd::SealedMemfdMap;
+#[cfg(target_os = "linux")]
+pub use surface_transport::MemfdSurfaceTransport;
+pub use surface_transport::SharedSurfaceTransport;
 #[cfg(unix)]
 pub use sync_transport::SyncFramedTransport;
 pub use transport::{FramedReader, FramedTransport, FramedWriter};

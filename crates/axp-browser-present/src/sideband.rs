@@ -11,8 +11,6 @@ use std::collections::VecDeque;
 #[cfg(target_os = "linux")]
 use std::fs::File;
 #[cfg(target_os = "linux")]
-use std::io::{Seek, SeekFrom, Write};
-#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
@@ -20,9 +18,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
-use axp_browser_ipc::{peer_uid, recv_with_fds, send_with_fds};
-#[cfg(target_os = "linux")]
-use memfd::{FileSeal, MemfdOptions};
+use axp_browser_ipc::{SealedMemfdMap, peer_uid, recv_with_fds, send_with_fds};
 #[cfg(target_os = "linux")]
 use subtle::ConstantTimeEq;
 #[cfg(target_os = "linux")]
@@ -198,27 +194,7 @@ pub fn bind_validated_listener(path: &Path) -> Result<tokio::net::UnixListener, 
 /// apply `SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_SEAL`.
 #[cfg(target_os = "linux")]
 pub fn create_frame_memfd(rgba: &[u8]) -> Result<OwnedFd, PresentError> {
-    let memfd = MemfdOptions::default()
-        .allow_sealing(true)
-        .create("axp-frame")
-        .map_err(|e| PresentError::Io(e.to_string()))?;
-
-    let mut file = memfd.as_file();
-    file.write_all(rgba)
-        .map_err(|e| PresentError::Io(e.to_string()))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| PresentError::Io(e.to_string()))?;
-
-    memfd
-        .add_seals(&[
-            FileSeal::SealShrink,
-            FileSeal::SealGrow,
-            FileSeal::SealWrite,
-            FileSeal::SealSeal,
-        ])
-        .map_err(|e| PresentError::Io(e.to_string()))?;
-
-    Ok(OwnedFd::from(memfd.into_file()))
+    SealedMemfdMap::create_sealed(c"axp-frame", rgba).map_err(|e| PresentError::Io(e.to_string()))
 }
 
 #[cfg(target_os = "linux")]
@@ -481,5 +457,54 @@ impl SidebandClient {
         let payload = serde_json::to_vec(event)
             .map_err(|e| PresentError::Io(format!("failed to encode viewer input: {e}")))?;
         self.channel.write_framed(&payload, &[]).await
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{MemfdSurfaceTransport, SealedMemfdMap, SharedSurfaceTransport};
+
+    #[tokio::test]
+    async fn sideband_frame_maps_via_reexported_sealed_memfd() {
+        let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
+        let uid = peer_uid(&server_stream).expect("peer uid");
+        let token = "unit-5-sideband-token";
+
+        let server_task = tokio::spawn(async move {
+            SidebandServer::authenticate_viewer(server_stream, token, uid).await
+        });
+        let mut client = SidebandClient::connect_authenticated(client_stream, token)
+            .await
+            .expect("client auth");
+        let server = server_task.await.expect("join").expect("server auth");
+
+        let rgba = [0xAAu8, 0xBB, 0xCC, 0xFF, 0x11, 0x22, 0x33, 0xFF];
+        let meta = SidebandFrameMeta {
+            frame_id: 7,
+            viewport_revision: 3,
+            width: 2,
+            height: 1,
+            damage: DamageRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1,
+            },
+            byte_len: rgba.len() as u64,
+        };
+        server.send_frame(&meta, &rgba).await.expect("send frame");
+        let (recv_meta, fd) = client.recv_frame().await.expect("recv frame");
+        assert_eq!(recv_meta, meta);
+
+        let mapped = SealedMemfdMap::from_fd(fd, rgba.len()).expect("map sealed frame");
+        assert_eq!(mapped.as_slice(), &rgba);
+
+        let transport = MemfdSurfaceTransport;
+        let round_trip_fd = transport.create_sealed(&rgba).expect("create via trait");
+        let round_trip_map = transport
+            .map_read_only(round_trip_fd, rgba.len())
+            .expect("map via trait");
+        assert_eq!(round_trip_map.as_slice(), &rgba);
     }
 }

@@ -181,23 +181,18 @@ async fn receive_frames_platform(
 
 #[cfg(target_os = "linux")]
 fn read_memfd_bytes(fd: std::os::fd::OwnedFd, expected_len: u64) -> Result<Vec<u8>, String> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-
     let expected = usize::try_from(expected_len)
         .map_err(|_| format!("frame byte_len overflows usize: {expected_len}"))?;
-    let mut file = std::fs::File::from(fd);
-    file.seek(SeekFrom::Start(0))
-        .map_err(|err| format!("failed to rewind frame memfd: {err}"))?;
-    let mut rgba = Vec::with_capacity(expected);
-    file.read_to_end(&mut rgba)
-        .map_err(|err| format!("failed to read frame memfd: {err}"))?;
-    if rgba.len() != expected {
+    let mapped = axp_browser_present::SealedMemfdMap::from_fd(fd, expected)
+        .map_err(|err| format!("failed to map sealed frame memfd: {err}"))?;
+    let slice = mapped.as_slice();
+    if slice.len() != expected {
         return Err(format!(
             "memfd byte length mismatch: expected {expected}, got {}",
-            rgba.len()
+            slice.len()
         ));
     }
-    Ok(rgba)
+    Ok(slice.to_vec())
 }
 
 #[cfg(not(target_os = "linux"))]

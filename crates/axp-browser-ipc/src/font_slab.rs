@@ -4,10 +4,12 @@
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::ptr;
-use std::slice;
+use std::os::fd::{FromRawFd, OwnedFd};
+
+use crate::sealed_memfd::{
+    MappedRegion, apply_immutable_seals, checked_regular_file_len, create_sealable_memfd,
+    verify_immutable_seals,
+};
 
 /// Maximum total size of a shared font slab in bytes (64 MiB).
 pub const MAX_FONT_SLAB_BYTES: usize = 64 * 1024 * 1024;
@@ -18,8 +20,6 @@ pub const MAX_FONT_SLAB_ENTRIES: usize = 512;
 const SLAB_MAGIC: [u8; 8] = *b"AXPFONT1";
 const SLAB_HEADER_BYTES: usize = 12; // 8-byte magic + 4-byte LE entry count
 const ENTRY_FIXED_BYTES: usize = 2 + 2 + 1 + 8 + 8; // family_len + weight + italic + offset + len
-const REQUIRED_SEALS: libc::c_int =
-    libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
 
 /// Metadata record describing one font stored inside a [`SharedFontSlab`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +140,7 @@ impl SharedFontSlabBuilder {
         }
 
         let buf = encode_slab(&self.pending, self.header_bytes, total_bytes)?;
-        let raw_fd = create_sealable_memfd()?;
+        let raw_fd = create_sealable_memfd(c"axp-font-slab")?;
         // SAFETY: `raw_fd` was just returned by a successful `memfd_create` call and is
         // uniquely owned here.
         let mut file = unsafe { File::from_raw_fd(raw_fd) };
@@ -152,36 +152,6 @@ impl SharedFontSlabBuilder {
     }
 }
 
-struct MappedRegion {
-    ptr: *mut libc::c_void,
-    len: usize,
-}
-
-impl MappedRegion {
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: `ptr` was returned by a successful `mmap` of length `len` with `PROT_READ`
-        // backed by a sealed immutable `memfd`. It stays mapped for the lifetime of `self`.
-        unsafe { slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
-    }
-}
-
-impl Drop for MappedRegion {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.len` come from a successful `mmap` call in
-        // `SharedFontSlab::from_fd` and are unmapped exactly once here.
-        unsafe {
-            let _ = libc::munmap(self.ptr, self.len);
-        }
-    }
-}
-
-// SAFETY: `MappedRegion` is an immutable `PROT_READ | MAP_PRIVATE` mapping backed by a
-// sealed `memfd` (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL`). It has no
-// interior mutability and is safe to send or share across threads.
-unsafe impl Send for MappedRegion {}
-// SAFETY: See `Send` impl above; only shared read-only slices are exposed.
-unsafe impl Sync for MappedRegion {}
-
 /// Read-only memory-mapped view over a single sealed font slab `memfd`.
 pub struct SharedFontSlab {
     region: MappedRegion,
@@ -191,28 +161,10 @@ pub struct SharedFontSlab {
 impl SharedFontSlab {
     /// Validate seals and size on `fd`, map it read-only, and parse its binary font index.
     pub fn from_fd(fd: OwnedFd) -> io::Result<Self> {
-        verify_immutable_seals(&fd)?;
-        let total_len = checked_slab_len(&fd)?;
-
-        // SAFETY: `fd` is a valid sealed `memfd` of verified size `total_len > 0`.
-        let ptr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                total_len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-
-        let region = MappedRegion {
-            ptr,
-            len: total_len,
-        };
+        verify_immutable_seals(&fd, "font slab memfd is missing required immutable seals")?;
+        let total_len =
+            checked_regular_file_len(&fd, SLAB_HEADER_BYTES, MAX_FONT_SLAB_BYTES, "font slab")?;
+        let region = MappedRegion::map_read_only(&fd, total_len)?;
         let entries = parse_slab_index(region.as_slice())?;
         Ok(Self { region, entries })
     }
@@ -243,7 +195,7 @@ impl SharedFontSlab {
 
     /// Total mapped size of the slab in bytes.
     pub fn len_bytes(&self) -> usize {
-        self.region.len
+        self.region.len()
     }
 }
 
@@ -380,66 +332,6 @@ fn read_array<const N: usize>(data: &[u8], pos: &mut usize) -> io::Result<[u8; N
     let mut out = [0u8; N];
     out.copy_from_slice(slice);
     Ok(out)
-}
-
-fn create_sealable_memfd() -> io::Result<libc::c_int> {
-    // SAFETY: `c"axp-font-slab"` is a valid NUL-terminated static string literal.
-    let raw_fd = unsafe {
-        libc::memfd_create(
-            c"axp-font-slab".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(raw_fd)
-}
-
-fn apply_immutable_seals(fd: &OwnedFd) -> io::Result<()> {
-    // SAFETY: `fd` is a valid live `memfd` created with `MFD_ALLOW_SEALING`.
-    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, REQUIRED_SEALS) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn verify_immutable_seals(fd: &OwnedFd) -> io::Result<()> {
-    // SAFETY: `fd` is a live descriptor borrowed from `OwnedFd`.
-    let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
-    if seals < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if (seals & REQUIRED_SEALS) != REQUIRED_SEALS {
-        return Err(invalid_data(
-            "font slab memfd is missing required immutable seals",
-        ));
-    }
-    Ok(())
-}
-
-fn checked_slab_len(fd: &OwnedFd) -> io::Result<usize> {
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `fd` is a live descriptor and `stat` points to writable stack storage.
-    let rc = unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fstat` succeeded and initialized `stat`.
-    let stat = unsafe { stat.assume_init() };
-    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(invalid_data("font slab fd must be a regular file"));
-    }
-    if stat.st_size <= SLAB_HEADER_BYTES as libc::off_t {
-        return Err(invalid_data("font slab size must exceed header length"));
-    }
-    let len = usize::try_from(stat.st_size)
-        .map_err(|_| invalid_data("font slab size overflows usize"))?;
-    if len > MAX_FONT_SLAB_BYTES {
-        return Err(invalid_data("font slab exceeds MAX_FONT_SLAB_BYTES"));
-    }
-    Ok(len)
 }
 
 fn invalid_input(msg: &'static str) -> io::Error {

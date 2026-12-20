@@ -9,6 +9,9 @@ mod masking;
 mod sideband;
 mod surface;
 
+pub use axp_browser_ipc::SharedSurfaceTransport;
+#[cfg(target_os = "linux")]
+pub use axp_browser_ipc::{MemfdSurfaceTransport, SealedMemfdMap};
 pub use capture::{
     CaptureBarrier, CapturePhase, MAX_CANVAS_BYTES, MAX_CANVAS_DIM, ViewportTransform,
     validate_canvas_budget,
