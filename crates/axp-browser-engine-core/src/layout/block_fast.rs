@@ -7,9 +7,9 @@ use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 
 use super::taffy_bridge::{
     DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, ExtractCtx,
-    MAX_LAYOUT_DEPTH, build_child_ctx, finite_or, is_form_control, is_open_dialog_slot,
-    is_sensitive_slot, resolve_length_px, resolve_stacking, resolve_viewport_origin,
-    should_skip_slot,
+    MAX_LAYOUT_DEPTH, build_child_ctx, finite_or, intrinsic_media_size, is_form_control,
+    is_open_dialog_slot, is_sensitive_slot, resolve_length_px, resolve_stacking,
+    resolve_viewport_origin, should_skip_slot,
 };
 use super::tree::{HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
 
@@ -378,6 +378,8 @@ fn resolve_fast_width(
         Length::Auto => {
             if matches!(slot.kind, NodeKind::Document) {
                 viewport_w.max(1.0)
+            } else if let Some((w, _)) = intrinsic_media_size(slot) {
+                w
             } else if style.display == Display::Inline && is_form_control(slot) {
                 DEFAULT_CONTROL_WIDTH
             } else {
@@ -394,6 +396,9 @@ fn resolve_fast_height(slot: &NodeSlot, style: &ComputedStyle, container_h: f32)
         Length::Percent(pct) => Some(finite_or(container_h * pct / 100.0, 0.0).max(0.0)),
         Length::Auto => match &slot.kind {
             NodeKind::Text(t) if !t.trim().is_empty() => Some(DEFAULT_TEXT_HEIGHT),
+            NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
+                intrinsic_media_size(slot).map(|(_, h)| h)
+            }
             NodeKind::Element { .. } if is_form_control(slot) => Some(DEFAULT_CONTROL_HEIGHT),
             _ if style.border_width > 0.0 || style.background.is_some() => {
                 Some(DEFAULT_TEXT_HEIGHT)

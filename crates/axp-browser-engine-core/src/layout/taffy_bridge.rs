@@ -27,6 +27,10 @@ pub(super) const MAX_LAYOUT_DEPTH: usize = 256;
 pub(super) const DEFAULT_CONTROL_WIDTH: f32 = 120.0;
 pub(super) const DEFAULT_CONTROL_HEIGHT: f32 = 24.0;
 pub(super) const DEFAULT_TEXT_HEIGHT: f32 = 20.0;
+pub(super) const DEFAULT_VIDEO_WIDTH: f32 = 300.0;
+pub(super) const DEFAULT_VIDEO_HEIGHT: f32 = 150.0;
+pub(super) const DEFAULT_AUDIO_WIDTH: f32 = 300.0;
+pub(super) const DEFAULT_AUDIO_HEIGHT: f32 = 24.0;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ExtractCtx {
@@ -493,6 +497,8 @@ fn resolve_taffy_width(slot: &NodeSlot, style: &ComputedStyle, viewport: Viewpor
         Length::Auto => {
             if matches!(slot.kind, NodeKind::Document) {
                 Dimension::length(viewport.width.max(1.0))
+            } else if let Some((w, _)) = intrinsic_media_size(slot) {
+                Dimension::length(w)
             } else if style.display == Display::Inline && is_form_control(slot) {
                 Dimension::length(DEFAULT_CONTROL_WIDTH)
             } else {
@@ -508,6 +514,9 @@ fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle) -> Dimension {
         Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
         Length::Auto => match &slot.kind {
             NodeKind::Text(_) => Dimension::auto(),
+            NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
+                Dimension::length(intrinsic_media_size(slot).map_or(0.0, |(_, h)| h))
+            }
             NodeKind::Element { .. } if is_form_control(slot) => {
                 Dimension::length(DEFAULT_CONTROL_HEIGHT)
             }
@@ -670,6 +679,29 @@ pub(super) fn is_form_control(slot: &NodeSlot) -> bool {
     matches!(slot.tag(), Some("button" | "input" | "textarea" | "select"))
 }
 
+pub(super) fn intrinsic_media_size(slot: &NodeSlot) -> Option<(f32, f32)> {
+    let tag = slot.tag()?;
+    if tag.eq_ignore_ascii_case("video") {
+        let w = parse_media_dim(slot.attr("width"), DEFAULT_VIDEO_WIDTH);
+        let h = parse_media_dim(slot.attr("height"), DEFAULT_VIDEO_HEIGHT);
+        return Some((w, h));
+    }
+    if tag.eq_ignore_ascii_case("audio") {
+        return if slot.attr("controls").is_some() {
+            Some((DEFAULT_AUDIO_WIDTH, DEFAULT_AUDIO_HEIGHT))
+        } else {
+            Some((0.0, 0.0))
+        };
+    }
+    None
+}
+
+fn parse_media_dim(raw: Option<&str>, fallback: f32) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(fallback)
+}
+
 pub(super) fn is_sensitive_slot(slot: &NodeSlot) -> bool {
     if slot.attr("data-axp-sensitive").is_some() {
         return true;
@@ -685,4 +717,55 @@ pub(super) fn is_sensitive_slot(slot: &NodeSlot) -> bool {
         && slot
             .attr("type")
             .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::css::compute_styles;
+    use crate::dom::parse_html_chunked;
+
+    use super::*;
+
+    fn find_slot_by_id(dom: &SlabDom, id: &str) -> u32 {
+        (0..dom.len() as u32)
+            .find(|&idx| dom.get(idx).and_then(|s| s.attr("id")) == Some(id))
+            .expect("slot with id")
+    }
+
+    #[test]
+    fn intrinsic_video_and_audio_sizing_fast_and_taffy() {
+        for container_style in ["", "display: flex; flex-direction: column;"] {
+            let html = format!(
+                r#"<!doctype html><html><body><div style="{container_style}">
+                    <video id="v-default"></video>
+                    <video id="v-sized" width="640" height="360"></video>
+                    <audio id="a-hidden"></audio>
+                    <audio id="a-controls" controls></audio>
+                </div></body></html>"#
+            );
+            let dom = parse_html_chunked(&html);
+            let styles = compute_styles(&dom);
+            let layout = compute_layout(&dom, &styles, Viewport::default());
+
+            let vd = layout
+                .get(find_slot_by_id(&dom, "v-default"))
+                .expect("v-default box");
+            assert_eq!((vd.bounds.width, vd.bounds.height), (300.0, 150.0));
+
+            let vs = layout
+                .get(find_slot_by_id(&dom, "v-sized"))
+                .expect("v-sized box");
+            assert_eq!((vs.bounds.width, vs.bounds.height), (640.0, 360.0));
+
+            let ah = layout
+                .get(find_slot_by_id(&dom, "a-hidden"))
+                .expect("a-hidden box");
+            assert_eq!((ah.bounds.width, ah.bounds.height), (0.0, 0.0));
+
+            let ac = layout
+                .get(find_slot_by_id(&dom, "a-controls"))
+                .expect("a-controls box");
+            assert_eq!((ac.bounds.width, ac.bounds.height), (300.0, 24.0));
+        }
+    }
 }

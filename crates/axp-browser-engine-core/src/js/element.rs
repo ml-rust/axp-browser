@@ -15,6 +15,7 @@ use crate::js::events::{
     element_get_content_editable, element_is_content_editable, element_remove_event_listener,
     element_set_content_editable,
 };
+use crate::js::media_api::{attach_media_element_api, build_media_accessors, is_media_tag};
 use crate::js::observer::{
     element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
     element_get_tag_name, element_insert_before, element_set_id, element_submit,
@@ -219,6 +220,15 @@ fn attach_element_accessors(builder: &mut ObjectInitializer<'_>, accessors: Elem
 
 /// Construct a JS element wrapper backed by unforgeable native [`ElementHandle`] data.
 pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) -> JsObject {
+    let is_media = with_bridge(context, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.tag())
+            .is_some_and(is_media_tag)
+    })
+    .unwrap_or(false);
+    let media_accessors = is_media.then(|| build_media_accessors(context));
     let accessors = build_element_accessors(context);
     let mut builder = ObjectInitializer::with_native_data(handle, context);
     builder
@@ -305,6 +315,9 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
     attach_event_methods(&mut builder);
     attach_selector_methods(&mut builder);
     attach_element_accessors(&mut builder, accessors);
+    if let Some(acc) = media_accessors {
+        attach_media_element_api(&mut builder, acc);
+    }
     builder.build()
 }
 

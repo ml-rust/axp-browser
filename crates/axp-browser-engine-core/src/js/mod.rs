@@ -10,6 +10,8 @@ mod fetch_api;
 mod fetch_response;
 mod history;
 mod indexed_db;
+mod media_api;
+mod media_mse;
 mod modules;
 mod observer;
 mod realm;

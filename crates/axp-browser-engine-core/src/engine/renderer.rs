@@ -518,6 +518,7 @@ impl CoreRenderer {
                 doc_font_style.italic,
             ),
             images: Some(&self.image_cache),
+            video_frames: None,
         };
         let raster = render_rgba_with_font_resolver(
             &frame.dom,

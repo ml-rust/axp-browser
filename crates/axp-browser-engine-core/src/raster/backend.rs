@@ -1,11 +1,15 @@
 //! `vello_cpu` software paint backend with rounded boxes, images, glyphs, and redaction.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use skrifa::FontRef;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, BezPath, Rect as KRect, RoundedRect, Shape, Stroke};
 use vello_cpu::peniko::{Extend, ImageAlphaType, ImageQuality, ImageSampler};
 use vello_cpu::{
-    Image, ImageSource, Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit,
+    Image, ImageSource, PixelMetadata, Pixmap, RasterizerSettings, RenderContext, Resources,
+    TargetInit,
 };
 
 use crate::css::{Color, StyleMap};
@@ -23,12 +27,16 @@ pub const MAX_CAPTURE_DIM: u32 = 4_096;
 pub const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
 const REDACT_RGBA: [u8; 4] = [0x18, 0x18, 0x18, 0xFF];
+const VIDEO_POSTER_RGBA: [u8; 4] = [0x18, 0x1A, 0x20, 0xFF];
 const DEFAULT_TEXT_COLOR: Color = Color {
     r: 0,
     g: 0,
     b: 0,
     a: 255,
 };
+
+/// Decoded RGBA8 video frames keyed by DOM slot index `(width, height, rgba_bytes)`.
+pub type VideoFrameMap = HashMap<u32, (u32, u32, Vec<u8>)>;
 
 /// Optional external resources supplied to the software paint backend.
 #[derive(Default)]
@@ -37,6 +45,8 @@ pub struct PaintContext<'a> {
     pub font_bytes: Option<&'a [u8]>,
     /// Optional cache of decoded RGBA8 images keyed by `<img>` `src` attribute.
     pub images: Option<&'a DecodedImageCache>,
+    /// Optional decoded RGBA8 video frames keyed by DOM slot index.
+    pub video_frames: Option<&'a VideoFrameMap>,
 }
 
 /// Rendered RGBA8 frame produced by [`render_rgba_with_resources`].
@@ -78,6 +88,7 @@ where
         font: font.as_ref(),
         resolve_font: Some(&resolve_font),
         images: paint_ctx.images,
+        video_frames: paint_ctx.video_frames,
     };
     let rgba = render_scene(layout.boxes(), layout.viewport(), &resources, width, height)?;
     Ok(RasterFrame {
@@ -132,6 +143,7 @@ pub(crate) fn render_boxes_rgba(
         font: None,
         resolve_font: None,
         images: None,
+        video_frames: None,
     };
     match render_scene(boxes, viewport, &empty, width, height) {
         Ok(rgba) => (width, height, rgba),
@@ -147,6 +159,7 @@ struct SceneResources<'a, 'b, 'f> {
     font: Option<&'a FontRef<'b>>,
     resolve_font: Option<FontResolver<'a, 'f>>,
     images: Option<&'a DecodedImageCache>,
+    video_frames: Option<&'a VideoFrameMap>,
 }
 
 fn checked_target_dims(max_width: u32, max_height: u32) -> Result<(u32, u32), CoreEngineError> {
@@ -267,6 +280,13 @@ fn paint_single_box(
         draw_decoded_image(ctx, &decoded, rect, b.opacity);
     }
 
+    if let Some(dom) = resources.dom
+        && let Some(slot) = dom.get(b.slot_index)
+        && slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("video"))
+    {
+        paint_video_box(ctx, b.slot_index, rect, radius, b.opacity, resources);
+    }
+
     if b.border_width.is_finite()
         && b.border_width > 0.0
         && let Some(bc) = b.border_color
@@ -366,6 +386,99 @@ fn stroke_rect_or_rounded(ctx: &mut RenderContext, rect: KRect, radius: f64) {
     } else {
         ctx.stroke_rect(&rect);
     }
+}
+
+fn paint_video_box(
+    ctx: &mut RenderContext,
+    slot_index: u32,
+    rect: KRect,
+    radius: f64,
+    opacity: f32,
+    resources: &SceneResources<'_, '_, '_>,
+) {
+    if let Some(frames) = resources.video_frames
+        && let Some((fw, fh, rgba)) = frames.get(&slot_index)
+        && draw_raw_rgba_frame(ctx, *fw, *fh, rgba, rect, opacity)
+    {
+        return;
+    }
+    let poster = Color {
+        r: VIDEO_POSTER_RGBA[0],
+        g: VIDEO_POSTER_RGBA[1],
+        b: VIDEO_POSTER_RGBA[2],
+        a: VIDEO_POSTER_RGBA[3],
+    };
+    if let Some(paint) = color_with_opacity(poster, opacity) {
+        ctx.set_paint(paint);
+        fill_rect_or_rounded(ctx, rect, radius);
+    }
+    let cx = 0.5 * (rect.x0 + rect.x1);
+    let cy = 0.5 * (rect.y0 + rect.y1);
+    let tri = (rect.width().min(rect.height()) * 0.22).max(2.0);
+    let mut path = BezPath::new();
+    path.move_to((cx - tri * 0.5, cy - tri * 0.7));
+    path.line_to((cx - tri * 0.5, cy + tri * 0.7));
+    path.line_to((cx + tri * 0.7, cy));
+    path.close_path();
+    let icon_color = Color {
+        r: 0xF0,
+        g: 0xF2,
+        b: 0xF5,
+        a: 0xE6,
+    };
+    if let Some(paint) = color_with_opacity(icon_color, opacity) {
+        ctx.set_paint(paint);
+        ctx.fill_path(&path);
+    }
+}
+
+fn draw_raw_rgba_frame(
+    ctx: &mut RenderContext,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    dst: KRect,
+    opacity: f32,
+) -> bool {
+    if !opacity.is_finite() || width == 0 || height == 0 {
+        return false;
+    }
+    let alpha = opacity.clamp(0.0, 1.0);
+    if alpha <= 0.001 {
+        return true;
+    }
+    let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(width), u16::try_from(height)) else {
+        return false;
+    };
+    let expected = usize::from(w_u16)
+        .checked_mul(usize::from(h_u16))
+        .and_then(|n| n.checked_mul(4));
+    if expected != Some(rgba.len()) {
+        return false;
+    }
+    let pixmap = Arc::new(Pixmap::from_parts(
+        rgba.to_vec(),
+        w_u16,
+        h_u16,
+        PixelMetadata::new(ImageAlphaType::Alpha, true),
+    ));
+    let brush = Image {
+        image: ImageSource::Pixmap(pixmap),
+        sampler: ImageSampler {
+            x_extend: Extend::Pad,
+            y_extend: Extend::Pad,
+            quality: ImageQuality::Medium,
+            alpha,
+        },
+    };
+    let sx = dst.width() / f64::from(w_u16);
+    let sy = dst.height() / f64::from(h_u16);
+    let transform = Affine::scale_non_uniform(sx, sy).then_translate((dst.x0, dst.y0).into());
+    ctx.set_paint_transform(transform);
+    ctx.set_paint(brush);
+    ctx.fill_rect(&dst);
+    ctx.reset_paint_transform();
+    true
 }
 
 fn draw_decoded_image(ctx: &mut RenderContext, img: &DecodedImage, dst: KRect, opacity: f32) {
@@ -539,5 +652,50 @@ mod tests {
                 (Some("DejaVu Sans".to_owned()), 700, false),
             ]
         );
+    }
+
+    #[test]
+    fn video_box_composites_frame_and_falls_back_to_dark_poster() {
+        let html = r#"<!doctype html><html><body>
+            <video id="v-frame" width="100" height="80" style="position: absolute; left: 0px; top: 0px;"></video>
+            <video id="v-poster" width="100" height="80" style="position: absolute; left: 100px; top: 0px;"></video>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let vp = Viewport {
+            width: 200.0,
+            height: 80.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        let layout = compute_layout(&dom, &styles, vp);
+        let frame_slot = (0..dom.len() as u32)
+            .find(|&i| dom.get(i).and_then(|s| s.attr("id")) == Some("v-frame"))
+            .expect("v-frame slot");
+
+        let mut video_frames = HashMap::new();
+        let px_rgba = [0x10u8, 0xCC, 0x33, 0xFF].repeat(4);
+        video_frames.insert(frame_slot, (2u32, 2u32, px_rgba));
+
+        let ctx = PaintContext {
+            font_bytes: None,
+            images: None,
+            video_frames: Some(&video_frames),
+        };
+        let rendered = render_rgba_with_resources(&dom, &layout, &styles, &ctx, 200, 80)
+            .expect("render video boxes");
+        let pixel = |x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * rendered.width + x) * 4) as usize;
+            [
+                rendered.rgba[idx],
+                rendered.rgba[idx + 1],
+                rendered.rgba[idx + 2],
+                rendered.rgba[idx + 3],
+            ]
+        };
+
+        assert_eq!(pixel(20, 20), [0x10, 0xCC, 0x33, 0xFF]);
+        assert_eq!(pixel(110, 10), VIDEO_POSTER_RGBA);
+        assert_ne!(pixel(150, 40), VIDEO_POSTER_RGBA);
     }
 }

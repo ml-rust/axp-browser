@@ -13,6 +13,7 @@ use boa_engine::{
 use url::{Url, form_urlencoded};
 
 use crate::js::dom_bridge::check_string_limit;
+use crate::js::media_mse::{url_create_object_url, url_revoke_object_url};
 
 use super::helpers::{
     MAX_COLLECTION_ENTRIES, collect_pairs_from_object, make_fn, max_str_bytes, read_str_arg,
@@ -35,6 +36,12 @@ struct SearchParamsData {
 
 pub(super) fn install_url_apis(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
     register_ctor(context, window_obj, "URL", 1, url_ctor)?;
+    if let Some(url_ctor_obj) = window_obj.get(js_string!("URL"), context)?.as_object() {
+        let create_fn = make_fn(context, "createObjectURL", 1, url_create_object_url);
+        let revoke_fn = make_fn(context, "revokeObjectURL", 1, url_revoke_object_url);
+        url_ctor_obj.set(js_string!("createObjectURL"), create_fn, false, context)?;
+        url_ctor_obj.set(js_string!("revokeObjectURL"), revoke_fn, false, context)?;
+    }
     register_ctor(
         context,
         window_obj,
