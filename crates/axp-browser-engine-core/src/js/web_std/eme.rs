@@ -63,7 +63,33 @@ pub(crate) fn install_eme_apis(context: &mut Context, window_obj: &JsObject) -> 
             .as_object()
             .ok_or_else(|| JsNativeError::error().with_message("navigator is not an object"))?,
         _ => {
-            let obj = ObjectInitializer::new(context).build();
+            let obj = ObjectInitializer::new(context)
+                .property(
+                    js_string!("userAgent"),
+                    js_string!("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Browsr/1.0 Safari/537.36"),
+                    Attribute::READONLY | Attribute::ENUMERABLE,
+                )
+                .property(
+                    js_string!("platform"),
+                    js_string!("Linux x86_64"),
+                    Attribute::READONLY | Attribute::ENUMERABLE,
+                )
+                .property(
+                    js_string!("language"),
+                    js_string!("en-US"),
+                    Attribute::READONLY | Attribute::ENUMERABLE,
+                )
+                .property(
+                    js_string!("vendor"),
+                    js_string!("Browsr"),
+                    Attribute::READONLY | Attribute::ENUMERABLE,
+                )
+                .property(
+                    js_string!("hardwareConcurrency"),
+                    8,
+                    Attribute::READONLY | Attribute::ENUMERABLE,
+                )
+                .build();
             window_obj.set(js_string!("navigator"), obj.clone(), false, context)?;
             context.register_global_property(
                 js_string!("navigator"),
