@@ -174,6 +174,28 @@ pub(crate) fn child_doc_write(
     Ok(JsValue::undefined())
 }
 
+enum ChildScriptEntry {
+    Inline(String),
+    External(String),
+}
+
+fn resolve_child_script_src(context: &Context, src: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = src.trim();
+    let prefix = trimmed.get(..5)?;
+    if prefix.eq_ignore_ascii_case("blob:") {
+        let (bytes, _mime) = crate::js::blob::lookup_blob(context, trimmed)?;
+        if bytes.len() > max_bytes {
+            return None;
+        }
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    if prefix.eq_ignore_ascii_case("data:") {
+        let resp = crate::js::fetch_api::decode_data_url(trimmed, max_bytes)?;
+        return Some(String::from_utf8_lossy(&resp.body_bytes).into_owned());
+    }
+    None
+}
+
 pub(crate) fn child_doc_close(
     this: &JsValue,
     _args: &[JsValue],
@@ -183,21 +205,29 @@ pub(crate) fn child_doc_close(
         return Ok(JsValue::undefined());
     };
     let info = with_bridge(context, |state| {
+        let max_bytes = state.limits.max_string_bytes;
         let child = state.child_frames.get_mut(&doc_id)?;
         let html = std::mem::take(&mut child.write_buf);
         let parsed = parse_html_chunked(&html);
-        let scripts: Vec<String> = parsed
+        let scripts: Vec<ChildScriptEntry> = parsed
             .iter_slots()
             .filter(|s| {
                 s.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
-                    && s.attr("src").is_none()
                     && s.attr("type").is_none_or(|t| {
                         let l = t.trim().to_ascii_lowercase();
                         l.is_empty() || l.contains("javascript") || l == "module"
                     })
             })
-            .map(|s| parsed.text_content(s.slot_index))
-            .filter(|s| !s.trim().is_empty())
+            .filter_map(|s| match s.attr("src") {
+                Some(src) => {
+                    let trimmed = src.trim();
+                    (!trimmed.is_empty()).then(|| ChildScriptEntry::External(trimmed.to_owned()))
+                }
+                None => {
+                    let text = parsed.text_content(s.slot_index);
+                    (!text.trim().is_empty()).then_some(ChildScriptEntry::Inline(text))
+                }
+            })
             .collect();
         let generation = child.generation;
         if state.active_doc == Some(doc_id) {
@@ -206,11 +236,21 @@ pub(crate) fn child_doc_close(
             child.dom = parsed;
         }
         state.dom_mutated = true;
-        Some((generation, scripts))
+        Some((generation, max_bytes, scripts))
     })?;
-    if let Some((generation, scripts)) = info {
-        for src in scripts {
-            let _ = eval_child_script_in_context(context, doc_id, generation, &src);
+    if let Some((generation, max_bytes, scripts)) = info {
+        for entry in scripts {
+            let source = match entry {
+                ChildScriptEntry::Inline(code) => Some(code),
+                ChildScriptEntry::External(src) => {
+                    resolve_child_script_src(context, &src, max_bytes)
+                }
+            };
+            if let Some(code) = source
+                && !code.trim().is_empty()
+            {
+                let _ = eval_child_script_in_context(context, doc_id, generation, &code);
+            }
         }
     }
     Ok(JsValue::undefined())
