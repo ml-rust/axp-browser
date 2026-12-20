@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/ml-rust/axp-browser"
 readme = "README.md"
@@ -18,6 +18,15 @@ categories = ["web-programming", "development-tools", "api-bindings"]
 axp-core = { version = "0.11.0-beta.1", default-features = false }
 axp-proto = { version = "1.0.0-beta.1", default-features = false }
 axp-transport = { version = "0.11.0-beta.1", default-features = false }
+
+# ml-rust ecosystem (pinned git commits for upstream integration testing prior to crates.io release)
+containr = { git = "https://github.com/ml-rust/containr.git", rev = "2fd9b83", default-features = false, features = ["mp4", "mkv", "hls", "dash"] }
+vidr = { git = "https://github.com/ml-rust/vidr.git", rev = "80991bd", default-features = false, features = ["frame", "vaapi", "videotoolbox", "mediafoundation"] }
+voxr = { git = "https://github.com/ml-rust/voxr.git", rev = "4c069ab", default-features = false, features = ["realtime", "decode"] }
+sandboxr = { git = "https://github.com/ml-rust/sandboxr.git", rev = "efef8ca", default-features = false, features = ["all-os"] }
+rendr = { git = "https://github.com/ml-rust/rendr.git", rev = "f4fdcb4", default-features = false, features = ["wgpu"] }
+rtcr = { git = "https://github.com/ml-rust/rtcr.git", rev = "a816de7", default-features = false }
+ecmar = { git = "https://github.com/ml-rust/ecmar.git", rev = "7c24fe1", default-features = false }
 
 # External dependencies
 accesskit = "0.25.2"

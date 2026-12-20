@@ -12,6 +12,7 @@ mod remote;
 mod sideband;
 mod sideband_tcp;
 mod surface;
+mod webrtc_stream;
 
 pub use adaptive::{AdaptiveFpsConfig, AdaptiveFpsController, merge_damage_rects};
 pub use axp_browser_ipc::SharedSurfaceTransport;
@@ -44,4 +45,8 @@ pub use sideband_tcp::{
 pub use surface::{
     DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, DamageRect, LatestFrameQueue,
     MAX_IN_FLIGHT_FRAMES, PendingFrame, PresentationMode,
+};
+pub use webrtc_stream::{
+    DEFAULT_AUDIO_PAYLOAD_TYPE, DEFAULT_CONTROL_STREAM_ID, DEFAULT_VIDEO_PAYLOAD_TYPE,
+    WebRtcDatagram, WebRtcStreamConfig, WebRtcStreamTransport,
 };

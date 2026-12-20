@@ -18,7 +18,7 @@ mod serve;
 mod sync_cli;
 mod viewer;
 
-pub use ai_cli::{AiAction, AiArgs, run_ai};
+pub use ai_cli::{AiAction, AiArgs, AiProviderCli, run_ai};
 pub use attach::{resolve_attach_socket_path, run_attach, validate_session_id};
 pub use bench_core::{BenchFixture, BenchSummary, parse_fixture, run_bench_core};
 pub use cli::{Cli, Command, ExtractFormat, run, run_from};

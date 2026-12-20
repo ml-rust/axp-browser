@@ -40,6 +40,13 @@ impl HostSubsystems {
         })
     }
 
+    /// Construct production host subsystems with fail-closed agent grant enforcement enabled.
+    pub fn new_production(default_profile_id: &str) -> Result<Self, HostError> {
+        let subsystems = Self::new(default_profile_id)?;
+        subsystems.set_enforce_agent_grants(true);
+        Ok(subsystems)
+    }
+
     /// Enable or disable live [`AgentGrantBroker`] enforcement on provider handlers.
     pub fn set_enforce_agent_grants(&self, enabled: bool) {
         self.enforce_agent_grants.store(enabled, Ordering::Release);

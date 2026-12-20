@@ -1,7 +1,9 @@
 //! Isolated audio mixing, non-blocking media playback pipeline, Y4M video encoding, and pure-Rust PDF 1.4 export.
 
 mod audio;
+mod audio_video_bridge;
 mod clock;
+mod demux_bridge;
 mod demux_mp4;
 mod demux_wav;
 mod demux_y4m;
@@ -15,7 +17,13 @@ pub use audio::{
     MAX_SAMPLE_RATE, MAX_TRACK_GAIN, MIN_SAMPLE_RATE, TabAudioTrack, encode_wav_pcm16,
     mix_tab_audio_f32,
 };
+pub use audio_video_bridge::{
+    RealtimeAudioBridge, create_audio_ring, probe_vidr_hw_backends, tone_map_hdr_scalar,
+};
 pub use clock::{AudioMasterClock, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE};
+pub use demux_bridge::{
+    StreamingDemuxFormat, StreamingDemuxer, parse_dash_manifest, parse_hls_manifest,
+};
 pub use demux_mp4::{MAX_MP4_BOXES, MAX_MP4_DEPTH, Mp4BoxInspector, Mp4Inspection, Mp4TrackInfo};
 pub use demux_wav::{AudioChunk, MAX_WAV_CHUNK_FRAMES, WavDemuxer};
 pub use demux_y4m::{MAX_Y4M_DIMENSION, Y4mDemuxer};

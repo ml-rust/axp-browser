@@ -24,6 +24,7 @@ mod internal_pages;
 mod model;
 mod omnibox;
 mod palette;
+mod rendr_bridge;
 mod session_journal;
 mod sideband_bridge;
 mod tokens;
@@ -65,6 +66,7 @@ pub use model::{
     SidebarMode, SplitAxis, SplitNode, TabItem, ThemeMode, Workspace,
 };
 pub use palette::{CommandPalette, PaletteEntry};
+pub use rendr_bridge::{ROOT_LAYER_ID, RendrShellCompositor, TOOLBAR_LAYER_ID, WEB_PANE_LAYER_ID};
 pub use session_journal::{JournalSnapshot, JournalTab, JournalWorkspace, SessionJournal};
 pub use sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
 pub use tokens::{

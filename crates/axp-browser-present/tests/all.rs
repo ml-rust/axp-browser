@@ -707,3 +707,162 @@ fn adaptive_pool_and_remote_pipeline_smoke() -> Result<(), PresentError> {
     transport.close()?;
     Ok(())
 }
+
+fn make_webrtc_peer(
+    role: rtcr::IceRole,
+    ufrag: &str,
+    pwd: &str,
+    port: u16,
+    tie_breaker: u64,
+    keys: ([u8; 16], [u8; 14], [u8; 16], [u8; 14]),
+    tag_tsn_ssrc: (u32, u32, u32),
+) -> axp_browser_present::WebRtcStreamTransport {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    axp_browser_present::WebRtcStreamTransport::new(axp_browser_present::WebRtcStreamConfig {
+        role,
+        ice_ufrag: ufrag.to_owned(),
+        ice_pwd: pwd.to_owned(),
+        local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        tie_breaker,
+        sctp_port: 5000,
+        sctp_tag: tag_tsn_ssrc.0,
+        sctp_initial_tsn: tag_tsn_ssrc.1,
+        srtp_local_key: keys.0,
+        srtp_local_salt: keys.1,
+        srtp_remote_key: keys.2,
+        srtp_remote_salt: keys.3,
+        video_ssrc: tag_tsn_ssrc.2,
+    })
+}
+
+fn pump_webrtc_pair(
+    offerer: &axp_browser_present::WebRtcStreamTransport,
+    answerer: &axp_browser_present::WebRtcStreamTransport,
+    now: std::time::Instant,
+) -> Result<(), PresentError> {
+    for _ in 0..8 {
+        let mut moved = false;
+        for d in offerer.drain_outbound()? {
+            let incoming = axp_browser_present::WebRtcDatagram {
+                local: d.remote,
+                remote: d.local,
+                payload: d.payload,
+            };
+            answerer.handle_datagram(incoming, now)?;
+            moved = true;
+        }
+        for d in answerer.drain_outbound()? {
+            let incoming = axp_browser_present::WebRtcDatagram {
+                local: d.remote,
+                remote: d.local,
+                payload: d.payload,
+            };
+            offerer.handle_datagram(incoming, now)?;
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rtcr_webrtc_stream_sdp_srtp_and_datachannel_roundtrip() -> Result<(), PresentError> {
+    use std::time::Instant;
+
+    use axp_browser_present::{
+        ModalitySet, RemoteStreamTransport, SidebandFrameMeta, StreamNegotiation,
+        build_redacted_frame_packet,
+    };
+
+    let (key_ab, salt_ab, key_ba, salt_ba) =
+        ([0x11_u8; 16], [0x22_u8; 14], [0x33_u8; 16], [0x44_u8; 14]);
+    let offerer = make_webrtc_peer(
+        rtcr::IceRole::Controlling,
+        "ufragA",
+        "passwordA123456789012345",
+        40001,
+        1,
+        (key_ab, salt_ab, key_ba, salt_ba),
+        (0x1111_2222, 100, 1001),
+    );
+    let answerer = make_webrtc_peer(
+        rtcr::IceRole::Controlled,
+        "ufragB",
+        "passwordB123456789012345",
+        40002,
+        2,
+        (key_ba, salt_ba, key_ab, salt_ab),
+        (0x3333_4444, 200, 1002),
+    );
+
+    let offer_sdp = offerer.local_sdp()?;
+    let answer_sdp = answerer.local_sdp()?;
+    assert!(offer_sdp.contains("v=0"));
+    assert!(answer_sdp.contains("a=ice-ufrag:ufragB"));
+    offerer.set_remote_sdp(&answer_sdp)?;
+    answerer.set_remote_sdp(&offer_sdp)?;
+
+    let negotiated = offerer.negotiate(&StreamNegotiation {
+        session_id: "rtc-test".to_owned(),
+        modalities: ModalitySet {
+            video: true,
+            events: true,
+            ..ModalitySet::default()
+        },
+        max_fps: 30,
+        adaptive_fps: true,
+        audio_codec: None,
+        video_codec: Some("raw-rgba".to_owned()),
+    })?;
+    assert_eq!(negotiated.max_fps, 30);
+
+    let now = Instant::now();
+    offerer.start(now)?;
+    answerer.start(now)?;
+    offerer.handle_timeout(now + std::time::Duration::from_millis(1))?;
+    pump_webrtc_pair(&offerer, &answerer, now)?;
+
+    assert_eq!(offerer.session_state()?, rtcr::SessionState::Connected);
+    assert_eq!(answerer.session_state()?, rtcr::SessionState::Connected);
+
+    // SRTP encrypted RedactedFramePacket roundtrip.
+    let meta = SidebandFrameMeta {
+        frame_id: 1,
+        viewport_revision: 1,
+        width: 2,
+        height: 2,
+        byte_len: 16,
+        damage: DamageRect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        },
+        devtools: None,
+    };
+    let packet = build_redacted_frame_packet(meta, vec![0xAB_u8; 16], &[])?;
+    offerer.send_redacted_frame(packet)?;
+    pump_webrtc_pair(&offerer, &answerer, now)?;
+
+    let received = answerer
+        .pop_media_payload()?
+        .expect("answerer must receive decrypted media payload");
+    assert!(received.len() > 16);
+
+    // SCTP DataChannel control message roundtrip.
+    offerer.open_control_channel("control")?;
+    pump_webrtc_pair(&offerer, &answerer, now)?;
+    offerer.send_control_message("ping-control")?;
+    pump_webrtc_pair(&offerer, &answerer, now)?;
+    assert_eq!(
+        answerer.pop_control_message()?,
+        Some("ping-control".to_owned())
+    );
+
+    offerer.close()?;
+    answerer.close()?;
+    Ok(())
+}

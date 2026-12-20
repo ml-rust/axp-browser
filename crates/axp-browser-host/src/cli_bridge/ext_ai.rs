@@ -2,13 +2,17 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use axp_browser_ai::{UntrustedDocument, frame_untrusted_content};
+use axp_browser_ai::{
+    AiProviderConfig, AiRouter, HttpAiProvider, UntrustedDocument, cancel_pair, cross_tab_qa,
+    frame_untrusted_content, summarize_page,
+};
 use axp_browser_ext::{
     ContentScriptAction, DnrRule, ExtensionBroker, compile_dnr_rules, parse_mv3_manifest,
 };
 use axp_browser_net::{FilterDecision, FilterRequest, FilterResourceType};
-use axp_browser_proto::{AiMode, ExtensionId, ShieldMode};
+use axp_browser_proto::{AiMode, AiProviderKind, ExtensionId, ShieldMode};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -291,6 +295,126 @@ pub fn ai_frame_content(origin: &str, title: &str, text: &str) -> String {
         Ok(framed) => format!("{}\n\n{}", framed.system_instruction, framed.user_content),
         Err(err) => format!("failed to frame untrusted content: {err}"),
     }
+}
+
+/// Explicit opt-in configuration for live `axp-browser ai` completion requests.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AiLiveRequest {
+    /// Selected provider family (disabled unless explicitly provided).
+    pub provider: AiProviderKind,
+    /// Provider HTTP base URL (for example `http://127.0.0.1:11434`).
+    pub endpoint_url: String,
+    /// Model identifier sent to the provider.
+    pub model: String,
+    /// Optional API key (sourced from environment rather than CLI arguments).
+    pub api_key: Option<String>,
+    /// Maximum output tokens to request.
+    pub max_tokens: u32,
+}
+
+impl std::fmt::Debug for AiLiveRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = self.api_key.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("AiLiveRequest")
+            .field("provider", &self.provider)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("model", &self.model)
+            .field("api_key", &redacted)
+            .field("max_tokens", &self.max_tokens)
+            .finish()
+    }
+}
+
+/// Structured output returned by [`ai_summarize`] and [`ai_ask`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiCompletionReport {
+    /// Provider kind that executed the request.
+    pub provider: AiProviderKind,
+    /// Model identifier reported by the provider.
+    pub model: String,
+    /// Generated assistant response text.
+    pub text: String,
+}
+
+fn build_opt_in_router(req: &AiLiveRequest) -> Result<AiRouter, HostError> {
+    if req.endpoint_url.trim().is_empty() {
+        return Err(HostError::InvalidParams(
+            "AI endpoint URL must not be empty; AI is disabled by default".to_owned(),
+        ));
+    }
+    if req.model.trim().is_empty() {
+        return Err(HostError::InvalidParams(
+            "AI model must not be empty; AI is disabled by default".to_owned(),
+        ));
+    }
+    let mut cfg = AiProviderConfig::new(req.provider, req.endpoint_url.trim(), req.model.trim())
+        .with_max_tokens(req.max_tokens);
+    if let Some(key) = req.api_key.as_deref()
+        && !key.is_empty()
+    {
+        cfg = cfg.with_api_key(key);
+    }
+    let provider =
+        HttpAiProvider::new(cfg).map_err(|err| HostError::InvalidParams(err.to_string()))?;
+    let arc: Arc<dyn axp_browser_ai::AiProvider> = Arc::new(provider);
+    if req.provider.is_local() {
+        Ok(AiRouter::new(AiMode::Local, Some(arc), None))
+    } else {
+        Ok(AiRouter::new(AiMode::Byok, None, Some(arc)))
+    }
+}
+
+/// Summarize untrusted page text through `axp-browser-ai`'s [`AiRouter`].
+///
+/// Requires explicit provider, endpoint, and model opt-in.
+pub async fn ai_summarize(
+    req: &AiLiveRequest,
+    origin: &str,
+    title: &str,
+    text: &str,
+) -> Result<AiCompletionReport, HostError> {
+    let router = build_opt_in_router(req)?;
+    let doc = UntrustedDocument {
+        origin,
+        title,
+        text,
+    };
+    let (_handle, mut cancel) = cancel_pair();
+    let resp = summarize_page(&router, doc, req.max_tokens, &mut cancel)
+        .await
+        .map_err(|err| HostError::Server(format!("AI summarize failed: {err}")))?;
+    Ok(AiCompletionReport {
+        provider: resp.provider,
+        model: resp.model,
+        text: resp.text,
+    })
+}
+
+/// Answer a question over untrusted page text through `axp-browser-ai`'s [`AiRouter`].
+///
+/// Requires explicit provider, endpoint, and model opt-in.
+pub async fn ai_ask(
+    req: &AiLiveRequest,
+    question: &str,
+    origin: &str,
+    title: &str,
+    text: &str,
+) -> Result<AiCompletionReport, HostError> {
+    let router = build_opt_in_router(req)?;
+    let docs = [UntrustedDocument {
+        origin,
+        title,
+        text,
+    }];
+    let (_handle, mut cancel) = cancel_pair();
+    let resp = cross_tab_qa(&router, question, &docs, req.max_tokens, &mut cancel)
+        .await
+        .map_err(|err| HostError::Server(format!("AI ask failed: {err}")))?;
+    Ok(AiCompletionReport {
+        provider: resp.provider,
+        model: resp.model,
+        text: resp.text,
+    })
 }
 
 fn ext_registry_path(data_dir: &Path) -> PathBuf {

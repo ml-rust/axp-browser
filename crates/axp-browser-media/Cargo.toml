@@ -12,7 +12,10 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+containr = { workspace = true }
 thiserror = { workspace = true }
+vidr = { workspace = true }
+voxr = { workspace = true }
 
 [lints]
 workspace = true

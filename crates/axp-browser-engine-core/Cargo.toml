@@ -17,6 +17,7 @@ axp-browser-proto = { workspace = true }
 boa_engine = { workspace = true }
 boa_gc = { workspace = true }
 cssparser = { workspace = true }
+ecmar = { workspace = true }
 getrandom = { workspace = true }
 html5ever = { workspace = true }
 image = { workspace = true }

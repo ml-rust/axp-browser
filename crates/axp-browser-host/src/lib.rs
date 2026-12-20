@@ -52,9 +52,10 @@ pub use cache::{
     ObservationCache, ObserveConsistency,
 };
 pub use cli_bridge::{
-    AiStatusReport, ExtCliSummary, ExtMatchedScript, ExtUrlCheckReport, SyncBackendChoice,
-    SyncRunReport, SyncStatusReport, ai_frame_content, ai_status, ext_check_url, ext_install_mv3,
-    ext_list, ext_uninstall, sync_init, sync_pull, sync_push, sync_status,
+    AiCompletionReport, AiLiveRequest, AiStatusReport, ExtCliSummary, ExtMatchedScript,
+    ExtUrlCheckReport, SyncBackendChoice, SyncRunReport, SyncStatusReport, ai_ask,
+    ai_frame_content, ai_status, ai_summarize, ext_check_url, ext_install_mv3, ext_list,
+    ext_uninstall, sync_init, sync_pull, sync_push, sync_status,
 };
 pub use control::{
     ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, InFlightGuard, InFlightOp, TabInFlightTracker,

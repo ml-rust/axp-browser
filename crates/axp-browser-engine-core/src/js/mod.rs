@@ -4,6 +4,7 @@ mod actor;
 mod backend;
 mod crypto;
 mod dom_bridge;
+mod ecmar_backend;
 mod element;
 mod events;
 mod fetch_api;
@@ -27,6 +28,7 @@ mod xhr;
 pub(crate) use actor::{JsRealmActor, TurnState};
 pub use backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, WatchdogTimer};
 pub use dom_bridge::JsPendingFetch;
+pub use ecmar_backend::{EcmarEvalReport, JsEngineKind, eval_with_ecmar};
 pub use isolated_world::{IsolatedWorldOutcome, execute_isolated_content_scripts};
 pub use modules::{
     ImportMap, MAX_MODULES, MapModuleFetcher, ModuleFetchResponse, ModuleFetcher,

@@ -564,3 +564,38 @@ fn extensions_manager_renders_in_light_and_dark_themes_and_toggles() {
     ));
     assert!(!state.extensions[0].enabled);
 }
+
+#[test]
+fn rendr_shell_compositor_tracks_damage_and_skips_static_frames() {
+    use std::sync::Arc;
+
+    use axp_browser_shell::RendrShellCompositor;
+
+    let state = ShellState::new("default", Some("https://example.com"));
+    let layout = compute_chrome_layout(&state, 320, 240);
+    let mut comp = RendrShellCompositor::new(&layout, &LIGHT_TOKENS).expect("create compositor");
+
+    let initial = comp.composite_frame().expect("first composite");
+    assert!(initial.dirty_tiles > 0);
+    assert!(initial.layers_drawn > 0);
+    assert!(comp.pending_damage().is_empty());
+
+    // Static frame must produce zero dirty tiles and zero drawn layers.
+    let static_frame = comp.composite_frame().expect("static composite");
+    assert_eq!(static_frame.dirty_tiles, 0);
+    assert_eq!(static_frame.layers_drawn, 0);
+
+    // Updating the web pane invalidates only the pane region and recomposites cleanly.
+    let pane = layout.content;
+    let rgba: Arc<[u8]> = vec![0x66_u8; (pane.width * pane.height * 4) as usize].into();
+    comp.update_web_pane_rgba(pane, rgba)
+        .expect("update web pane");
+    assert!(!comp.pending_damage().is_empty());
+
+    let dirty = comp.composite_frame().expect("dirty composite");
+    assert!(dirty.dirty_tiles > 0);
+    assert!(dirty.layers_drawn > 0);
+
+    let idle_again = comp.composite_frame().expect("idle again");
+    assert_eq!(idle_again.dirty_tiles, 0);
+}

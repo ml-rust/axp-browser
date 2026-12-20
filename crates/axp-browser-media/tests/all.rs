@@ -93,3 +93,65 @@ fn runs_non_blocking_media_playback_pipeline_end_to_end() -> Result<(), MediaErr
     assert_eq!(inspection.box_count, 1);
     Ok(())
 }
+
+#[test]
+fn ml_rust_media_bridges_end_to_end() -> Result<(), MediaError> {
+    // containr: HLS and DASH manifest parsers + streaming fMP4/WebM PushDemuxers.
+    let hls = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    let playlist = axp_browser_media::parse_hls_manifest(hls)?;
+    assert!(matches!(playlist, containr::hls::Playlist::Media(_)));
+
+    let dash = r#"<MPD type="static" mediaPresentationDuration="PT10S"><Period id="1"><AdaptationSet contentType="video"><Representation id="v1" bandwidth="500000"><BaseURL>v1.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#;
+    let mpd = axp_browser_media::parse_dash_manifest(dash)?;
+    assert_eq!(mpd.periods.len(), 1);
+
+    let ftyp = [
+        0, 0, 0, 16, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0,
+    ];
+    let mut mp4_demux = axp_browser_media::StreamingDemuxer::new(
+        axp_browser_media::StreamingDemuxFormat::FragmentedMp4,
+        64 * 1024,
+    )?;
+    let _ = mp4_demux.push_bytes(&ftyp)?;
+    let _ = mp4_demux.finish()?;
+
+    let mut webm_demux = axp_browser_media::StreamingDemuxer::new(
+        axp_browser_media::StreamingDemuxFormat::WebM,
+        64 * 1024,
+    )?;
+    assert!(matches!(
+        webm_demux.push_bytes(&[0x1A, 0x45, 0xDF, 0xA3])?,
+        containr::PushStatus::NeedMoreData
+    ));
+    assert!(webm_demux.finish().is_err());
+
+    // vidr: cross-OS hardware decode probes + HDR tone-mapping helper.
+    let backends = axp_browser_media::probe_vidr_hw_backends();
+    assert!(
+        backends
+            .iter()
+            .any(|b| b.available && b.backend == vidr::HwDecodeBackend::Cpu)
+    );
+    let mapped = axp_browser_media::tone_map_hdr_scalar(
+        2.0,
+        vidr::ToneMapOperator::Reinhard,
+        vidr::HdrParams::default(),
+    );
+    assert!(mapped.is_finite() && mapped > 0.0 && mapped < 1.0);
+
+    // voxr::realtime: lock-free SPSC ring buffer + seqlock clock + zero-alloc mixer.
+    let (mut producer, consumer) = axp_browser_media::create_audio_ring(128)?;
+    let mut bridge = axp_browser_media::RealtimeAudioBridge::new(48_000, 1, 64, 4)?;
+    let _stream_id = bridge.add_stream(consumer, 0.5)?;
+    bridge.clock().set_playing(true);
+
+    let pushed = producer.push_slice(&[0.5_f32; 64]);
+    assert_eq!(pushed, 64);
+
+    let mut out = [0.0_f32; 64];
+    let mixed = bridge.mix_and_advance(&mut out);
+    assert_eq!(mixed, 64);
+    assert!((out[0] - 0.25).abs() < 1e-5);
+    assert_eq!(bridge.clock().samples_played(), 64);
+    Ok(())
+}

@@ -66,3 +66,30 @@ fn apply_options_with_expected_parent_pid() {
     let bound_opts = default_opts.with_expected_parent_pid(4242);
     assert_eq!(bound_opts.expected_parent_pid, Some(4242));
 }
+
+#[test]
+fn sandboxr_bridge_policy_and_cross_os_configs() {
+    let profile = SandboxProfile::default();
+    let policy = axp_browser_sandbox::build_sandboxr_policy(&profile);
+    assert!(!policy.allow_network);
+    assert!(!policy.allow_subprocesses);
+    assert!(!policy.allow_degraded);
+    assert_eq!(
+        policy.memory_limit_bytes,
+        Some(u64::from(profile.limits.max_heap_mib) * 1024 * 1024)
+    );
+
+    let report = axp_browser_sandbox::probe_cross_os_sandbox();
+    assert_eq!(report.os, std::env::consts::OS);
+
+    let sbpl = axp_browser_sandbox::generate_seatbelt_profile(&profile)
+        .expect("seatbelt profile generation must succeed");
+    assert!(sbpl.contains("(deny default)"));
+    assert!(!sbpl.contains("(allow network*)"));
+
+    let win = axp_browser_sandbox::build_windows_sandbox_config(&profile);
+    assert!(win.use_app_container);
+    assert!(win.restricted_token);
+    assert!(!win.allow_network_capability);
+    assert_eq!(win.active_process_limit, Some(1));
+}

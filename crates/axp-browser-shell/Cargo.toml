@@ -16,6 +16,7 @@ axp-browser-present = { workspace = true }
 axp-browser-proto = { workspace = true }
 accesskit = { workspace = true }
 pollster = { workspace = true }
+rendr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 skrifa = { workspace = true }

@@ -36,10 +36,10 @@ pub use images::{
     decode_image_rgba, probe_image_dimensions,
 };
 pub use js::{
-    FarblingSeed, FrameJsRealm, ImportMap, IsolatedWorldOutcome, JsLimits, JsPendingFetch,
-    JsRunOutcome, MAX_MODULES, MapModuleFetcher, ModuleFetchResponse, ModuleFetcher, RafMode,
-    WatchdogTimer, execute_document_scripts, execute_document_scripts_with_modules,
-    execute_isolated_content_scripts, same_origin_or_cors,
+    EcmarEvalReport, FarblingSeed, FrameJsRealm, ImportMap, IsolatedWorldOutcome, JsEngineKind,
+    JsLimits, JsPendingFetch, JsRunOutcome, MAX_MODULES, MapModuleFetcher, ModuleFetchResponse,
+    ModuleFetcher, RafMode, WatchdogTimer, eval_with_ecmar, execute_document_scripts,
+    execute_document_scripts_with_modules, execute_isolated_content_scripts, same_origin_or_cors,
 };
 pub use layout::{
     HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout,

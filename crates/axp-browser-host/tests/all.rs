@@ -5290,3 +5290,55 @@ async fn socket_pair_adapter_forwards_input_events_over_ipc() -> TestResult {
     let _ = renderer_task.await;
     Ok(())
 }
+
+#[test]
+fn production_host_subsystems_fail_closed_on_ungranted_agent_actions() -> Result<(), HostError> {
+    use axp_browser_host::HostSubsystems;
+
+    let dev = HostSubsystems::new("default")?;
+    assert!(!dev.enforce_agent_grants());
+    assert!(
+        dev.check_agent_capability(1, "default", "browser.act")
+            .is_ok()
+    );
+
+    let prod = HostSubsystems::new_production("default")?;
+    assert!(prod.enforce_agent_grants());
+    let err = prod
+        .check_agent_capability(1, "default", "browser.act")
+        .expect_err("ungranted agent action must fail closed in production mode");
+    assert!(matches!(err, HostError::Unauthorized(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_ai_bridge_rejects_empty_opt_in_endpoint_and_model() {
+    use axp_browser_host::{AiLiveRequest, ai_ask, ai_summarize};
+    use axp_browser_proto::AiProviderKind;
+
+    let empty_endpoint = AiLiveRequest {
+        provider: AiProviderKind::Ollama,
+        endpoint_url: "   ".to_owned(),
+        model: "llama3".to_owned(),
+        api_key: None,
+        max_tokens: 128,
+    };
+    assert!(
+        ai_summarize(&empty_endpoint, "https://example.com", "T", "body")
+            .await
+            .is_err()
+    );
+
+    let empty_model = AiLiveRequest {
+        provider: AiProviderKind::Ollama,
+        endpoint_url: "http://127.0.0.1:11434".to_owned(),
+        model: String::new(),
+        api_key: None,
+        max_tokens: 128,
+    };
+    assert!(
+        ai_ask(&empty_model, "what?", "https://example.com", "T", "body")
+            .await
+            .is_err()
+    );
+}

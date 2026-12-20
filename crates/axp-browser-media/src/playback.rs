@@ -9,6 +9,8 @@ use crate::video_frame::VideoPlaneFrame;
 
 /// Default maximum number of buffered video frames per playback session.
 pub const DEFAULT_MAX_VIDEO_QUEUE: usize = 30;
+/// Maximum allowed number of buffered video frames per playback session.
+pub const MAX_VIDEO_QUEUE: usize = 1_024;
 
 /// Hardware-accelerated video decode backend reported by capability probing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,19 +25,28 @@ pub enum HwDecodeCapability {
     SoftwareFallback,
 }
 
-/// Probe available hardware video decode backends without failing or using `unsafe`.
+/// Probe available hardware video decode backends via `vidr` without failing or using `unsafe`.
 #[must_use]
 pub fn probe_hw_decode_capabilities() -> Vec<HwDecodeCapability> {
     let mut caps = Vec::new();
-    #[cfg(target_os = "linux")]
-    if std::path::Path::new("/dev/dri/renderD128").exists() {
-        caps.push(HwDecodeCapability::VaApi);
+    for info in vidr::probe_hw_backends() {
+        if !info.available {
+            continue;
+        }
+        let mapped = match info.backend {
+            vidr::HwDecodeBackend::VaApi => HwDecodeCapability::VaApi,
+            vidr::HwDecodeBackend::VideoToolbox => HwDecodeCapability::VideoToolbox,
+            vidr::HwDecodeBackend::MediaFoundation => HwDecodeCapability::MediaFoundation,
+            vidr::HwDecodeBackend::Cpu => HwDecodeCapability::SoftwareFallback,
+            _ => continue,
+        };
+        if !caps.contains(&mapped) {
+            caps.push(mapped);
+        }
     }
-    #[cfg(target_os = "macos")]
-    caps.push(HwDecodeCapability::VideoToolbox);
-    #[cfg(target_os = "windows")]
-    caps.push(HwDecodeCapability::MediaFoundation);
-    caps.push(HwDecodeCapability::SoftwareFallback);
+    if !caps.contains(&HwDecodeCapability::SoftwareFallback) {
+        caps.push(HwDecodeCapability::SoftwareFallback);
+    }
     caps
 }
 
@@ -56,6 +67,11 @@ impl MediaPlaybackSession {
             return Err(MediaError::InvalidDuration {
                 detail: "max_video_queue must be >= 1".to_owned(),
             });
+        }
+        if max_video_queue > MAX_VIDEO_QUEUE {
+            return Err(MediaError::ResourceLimit(format!(
+                "max_video_queue {max_video_queue} exceeds maximum {MAX_VIDEO_QUEUE}"
+            )));
         }
         Ok(Self {
             clock: AudioMasterClock::new(),
