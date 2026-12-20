@@ -7,10 +7,13 @@ use std::time::Duration;
 
 use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{
-    SocketPairAdapter, build_browser_app_state, serve_browser_unix_with_shutdown,
+    BrowserServerOptions, ReceiptLedger, SocketPairAdapter, build_browser_app_state_with_options,
+    serve_browser_unix_with_shutdown, validate_profile_id,
 };
 use axp_browser_ipc::FramedTransport;
 use axp_browser_net::CookieJar;
+
+use crate::profile_storage::{ProfileStorageLayout, prepare_profile_storage};
 
 const SERVE_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
 const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -30,6 +33,10 @@ pub fn run_serve(
         eprintln!(
             "axp-browser serve: --sandbox requires --multiprocess (in-process mode cannot isolate the host)"
         );
+        return ExitCode::from(2);
+    }
+    if let Err(err) = validate_profile_id(&profile) {
+        eprintln!("axp-browser serve: {err}");
         return ExitCode::from(2);
     }
 
@@ -78,18 +85,59 @@ pub fn resolve_socket_path(socket: Option<PathBuf>) -> PathBuf {
     PathBuf::from(format!("/tmp/axp-browser-{uid}")).join("axp.sock")
 }
 
-fn open_cookie_jar(
+fn open_profile_storage(
     data_dir: Option<&Path>,
     profile: &str,
-) -> Result<Option<Arc<std::sync::Mutex<CookieJar>>>, String> {
+) -> Result<(Option<ProfileStorageLayout>, BrowserServerOptions), String> {
+    validate_profile_id(profile).map_err(|err| err.to_string())?;
     let Some(dir) = data_dir else {
+        return Ok((
+            None,
+            BrowserServerOptions {
+                receipts: None,
+                transfer_root: None,
+                default_profile_id: profile.to_owned(),
+            },
+        ));
+    };
+    let layout = prepare_profile_storage(dir, profile)?;
+    let ledger = ReceiptLedger::open(&layout.receipts_path).map_err(|err| {
+        format!(
+            "failed to open persistent receipt ledger at {}: {err}",
+            layout.receipts_path.display()
+        )
+    })?;
+    let recovered = ledger.recover_in_flight().map_err(|err| {
+        format!(
+            "failed to recover in-flight receipts at {}: {err}",
+            layout.receipts_path.display()
+        )
+    })?;
+    if !recovered.is_empty() {
+        eprintln!(
+            "recovered {} in-flight action receipt(s) as outcome_unknown",
+            recovered.len()
+        );
+    }
+    let options = BrowserServerOptions {
+        receipts: Some(Arc::new(ledger)),
+        transfer_root: Some(layout.transfers_dir.clone()),
+        default_profile_id: profile.to_owned(),
+    };
+    Ok((Some(layout), options))
+}
+
+fn open_cookie_jar(
+    layout: Option<&ProfileStorageLayout>,
+    profile: &str,
+) -> Result<Option<Arc<std::sync::Mutex<CookieJar>>>, String> {
+    let Some(layout) = layout else {
         return Ok(None);
     };
-    let storage_path = dir.join("storage.redb");
-    let jar = CookieJar::open_persistent(&storage_path, profile).map_err(|err| {
+    let jar = CookieJar::open_persistent(&layout.cookies_path, profile).map_err(|err| {
         format!(
             "failed to open persistent cookie store at {}: {err}",
-            storage_path.display()
+            layout.cookies_path.display()
         )
     })?;
     Ok(Some(Arc::new(std::sync::Mutex::new(jar))))
@@ -116,7 +164,8 @@ async fn serve_in_process(
     data_dir: Option<PathBuf>,
     profile: String,
 ) -> Result<(), String> {
-    let cookie_jar = open_cookie_jar(data_dir.as_deref(), &profile)?;
+    let (layout, server_options) = open_profile_storage(data_dir.as_deref(), &profile)?;
+    let cookie_jar = open_cookie_jar(layout.as_ref(), &profile)?;
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
     let mut renderer_task = tokio::spawn(async move {
@@ -141,7 +190,7 @@ async fn serve_in_process(
             return Err(err.to_string());
         }
     };
-    let app_state = match build_browser_app_state(Arc::new(adapter)) {
+    let app_state = match build_browser_app_state_with_options(Arc::new(adapter), server_options) {
         Ok(state) => state,
         Err(err) => {
             renderer_task.abort();
@@ -184,21 +233,23 @@ async fn serve_multiprocess(
         open_timeout: MULTIPROCESS_OPEN_TIMEOUT,
         allow_loopback,
     };
-    let engine = match data_dir.as_deref() {
-        Some(dir) => {
-            let storage_path = dir.join("storage.redb");
-            let persistent = MultiProcessEngine::open_persistent(config, profile, &storage_path)
-                .map_err(|err| {
-                    format!(
-                        "failed to open persistent storage at {}: {err}",
-                        storage_path.display()
-                    )
-                })?;
+    let (layout, server_options) = open_profile_storage(data_dir.as_deref(), &profile)?;
+    let engine = match layout.as_ref() {
+        Some(profile_layout) => {
+            let persistent =
+                MultiProcessEngine::open_persistent(config, profile, &profile_layout.cookies_path)
+                    .map_err(|err| {
+                        format!(
+                            "failed to open persistent storage at {}: {err}",
+                            profile_layout.cookies_path.display()
+                        )
+                    })?;
             Arc::new(persistent)
         }
         None => Arc::new(MultiProcessEngine::with_profile_id(config, profile)),
     };
-    let app_state = build_browser_app_state(Arc::clone(&engine)).map_err(|err| err.to_string())?;
+    let app_state = build_browser_app_state_with_options(Arc::clone(&engine), server_options)
+        .map_err(|err| err.to_string())?;
 
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;

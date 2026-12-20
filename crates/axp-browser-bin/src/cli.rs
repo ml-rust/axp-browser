@@ -36,7 +36,7 @@ pub enum Command {
         /// Allow host fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
-        /// Optional directory for persistent `storage.redb` cookie storage (defaults to in-memory).
+        /// Optional directory for per-profile persistent storage (`profiles/<profile>/cookies.redb`, `receipts.redb`, `transfers/`).
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Profile identifier for storage and site isolation.

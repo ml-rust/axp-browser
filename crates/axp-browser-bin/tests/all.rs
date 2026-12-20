@@ -4068,3 +4068,333 @@ fn decode_chunked_body(mut input: &str) -> String {
     }
     out
 }
+
+#[test]
+fn serve_rejects_invalid_profile_ids() {
+    let long_id = "a".repeat(65);
+    for bad_id in ["../escape", "UpperCase", "", "a/b", long_id.as_str()] {
+        let code = run_from([
+            "axp-browser",
+            "serve",
+            "--socket",
+            "/tmp/axp-invalid-profile.sock",
+            "--profile",
+            bad_id,
+        ]);
+        assert_eq!(
+            code,
+            ExitCode::from(2),
+            "expected exit code 2 for invalid profile id `{bad_id}`"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_data_dir_creates_profile_layout_and_recovers_in_flight_receipts() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    use axp_browser_host::{DispatchDecision, ReceiptLedger};
+    use axp_browser_proto::ActionStatus;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("axp-profile-layout-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("axp.sock");
+    let data_dir = dir.join("data");
+    let profile_dir = data_dir.join("profiles").join("work");
+    std::fs::create_dir_all(&profile_dir)?;
+
+    // Pre-seed an in-flight Dispatched receipt before launching `axp-browser serve`.
+    let receipts_path = profile_dir.join("receipts.redb");
+    {
+        let ledger = ReceiptLedger::open(&receipts_path)?;
+        assert_eq!(
+            ledger.begin_dispatch("op-restart-1", 42)?,
+            DispatchDecision::Proceed
+        );
+    }
+
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_axp-browser"))
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--profile")
+        .arg("work")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut guard = DaemonGuard {
+        child,
+        dir: dir.clone(),
+    };
+
+    let mut ready = false;
+    for _ in 0..200 {
+        if let Some(status) = guard.child.try_wait()? {
+            return Err(format!("serve daemon exited early with status {status}").into());
+        }
+        if UnixStream::connect(&socket_path).await.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if !ready {
+        return Err("serve socket never became ready".into());
+    }
+
+    // Stop daemon cleanly before reopening redb files from the test process.
+    let _ = guard.child.kill();
+    let _ = guard.child.wait();
+
+    assert!(profile_dir.join("cookies.redb").is_file());
+    assert!(receipts_path.is_file());
+    assert!(profile_dir.join("transfers").join("uploads").is_dir());
+
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for created_dir in [
+            data_dir.as_path(),
+            data_dir.join("profiles").as_path(),
+            profile_dir.as_path(),
+            profile_dir.join("transfers").as_path(),
+            profile_dir.join("transfers").join("uploads").as_path(),
+        ] {
+            let mode = std::fs::symlink_metadata(created_dir)?.permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "expected mode 0o700 on {}, got {mode:o}",
+                created_dir.display()
+            );
+        }
+    }
+
+    let reopened = ReceiptLedger::open(&receipts_path)?;
+    assert_eq!(
+        reopened.get("op-restart-1")?.map(|r| r.status),
+        Some(ActionStatus::OutcomeUnknown)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_profile_storage_refuses_symlinks() -> TestResult {
+    use std::os::unix::fs::{DirBuilderExt as _, symlink};
+
+    use axp_browser_bin::prepare_profile_storage;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "axp-profile-symlink-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+
+    let real_target = dir.join("real-target");
+    std::fs::create_dir(&real_target)?;
+    let link_dir = dir.join("data-link");
+    symlink(&real_target, &link_dir)?;
+    let err = prepare_profile_storage(&link_dir, "default")
+        .expect_err("expected symlink data_dir to be rejected");
+    assert!(err.contains("symlink"), "unexpected error: {err}");
+
+    let data_dir = dir.join("data");
+    std::fs::DirBuilder::new().mode(0o700).create(&data_dir)?;
+    let real_file = dir.join("real-legacy.redb");
+    std::fs::write(&real_file, b"legacy")?;
+    symlink(&real_file, data_dir.join("storage.redb"))?;
+    let err = prepare_profile_storage(&data_dir, "default")
+        .expect_err("expected symlink legacy storage.redb to be rejected");
+    assert!(err.contains("non-regular"), "unexpected error: {err}");
+
+    let data_dir_target = dir.join("data-target-link");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&data_dir_target)?;
+    let profile_dir = data_dir_target.join("profiles").join("default");
+    std::fs::create_dir_all(&profile_dir)?;
+    std::fs::write(data_dir_target.join("storage.redb"), b"legacy")?;
+    symlink(&real_file, profile_dir.join("cookies.redb"))?;
+    let err = prepare_profile_storage(&data_dir_target, "default")
+        .expect_err("expected symlink target cookies.redb to be rejected");
+    assert!(err.contains("non-regular"), "unexpected error: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_profile_storage_does_not_clobber_existing_cookies_redb() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    use axp_browser_bin::prepare_profile_storage;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "axp-profile-noclobber-{}-{nonce}",
+        std::process::id()
+    ));
+    let data_dir = dir.join("data");
+    let profile_dir = data_dir.join("profiles").join("default");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&profile_dir)?;
+
+    let legacy_path = data_dir.join("storage.redb");
+    let target_path = profile_dir.join("cookies.redb");
+    std::fs::write(&legacy_path, b"legacy-bytes")?;
+    std::fs::write(&target_path, b"existing-bytes")?;
+
+    let layout = prepare_profile_storage(&data_dir, "default")?;
+    assert_eq!(layout.cookies_path, target_path);
+    assert_eq!(std::fs::read(&target_path)?, b"existing-bytes");
+    assert_eq!(std::fs::read(&legacy_path)?, b"legacy-bytes");
+    assert!(!data_dir.join("storage.redb.bak").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_profile_storage_migrates_legacy_webstorage_redb() -> TestResult {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    use axp_browser_bin::prepare_profile_storage;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "axp-profile-webstorage-{}-{nonce}",
+        std::process::id()
+    ));
+    let data_dir = dir.join("data");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&data_dir)?;
+
+    let legacy_path = data_dir.join("webstorage.redb");
+    std::fs::write(&legacy_path, b"webstorage-payload")?;
+
+    let layout = prepare_profile_storage(&data_dir, "work")?;
+    assert_eq!(
+        std::fs::read(&layout.webstorage_path)?,
+        b"webstorage-payload"
+    );
+    let mode = std::fs::symlink_metadata(&layout.webstorage_path)?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "expected mode 0o600 on migrated webstorage.redb"
+    );
+    assert!(data_dir.join("webstorage.redb.bak").is_file());
+    assert!(!legacy_path.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_migrates_legacy_storage_redb_and_preserves_backup() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    use axp_browser_net::CookieJar;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("axp-legacy-migrate-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("axp.sock");
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir)?;
+
+    let legacy_path = data_dir.join("storage.redb");
+    {
+        use axp_browser_net::Cookie;
+
+        let mut jar = CookieJar::open_persistent(&legacy_path, "default")?;
+        let cookie = Cookie::parse_set_cookie("legacy_sess=migrated-ok; Path=/")
+            .ok_or("failed to parse test cookie")?;
+        jar.set_cookie(
+            "default",
+            "https://example.test",
+            "https://example.test",
+            cookie,
+        )?;
+    }
+
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_axp-browser"))
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--profile")
+        .arg("default")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut guard = DaemonGuard {
+        child,
+        dir: dir.clone(),
+    };
+
+    let mut ready = false;
+    for _ in 0..200 {
+        if let Some(status) = guard.child.try_wait()? {
+            return Err(format!("serve daemon exited early with status {status}").into());
+        }
+        if UnixStream::connect(&socket_path).await.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if !ready {
+        return Err("serve socket never became ready".into());
+    }
+
+    let _ = guard.child.kill();
+    let _ = guard.child.wait();
+
+    let migrated_path = data_dir
+        .join("profiles")
+        .join("default")
+        .join("cookies.redb");
+    assert!(migrated_path.is_file());
+    assert!(data_dir.join("storage.redb.bak").is_file());
+    assert!(!legacy_path.exists());
+
+    let migrated_jar = CookieJar::open_persistent(&migrated_path, "default")?;
+    let header = migrated_jar.cookie_header(
+        "default",
+        "https://example.test",
+        "https://example.test",
+        "/",
+        true,
+    );
+    assert_eq!(header.as_deref(), Some("legacy_sess=migrated-ok"));
+    Ok(())
+}
