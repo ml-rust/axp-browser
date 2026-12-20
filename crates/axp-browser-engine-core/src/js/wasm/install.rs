@@ -22,7 +22,7 @@ use super::instance::{build_wasm_func_object, instantiate_module, js_to_wasm_val
 const MAX_WASM_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_WASM_TABLES: usize = 32;
 const MAX_WASM_INSTANCES: usize = 128;
-pub(super) const WASM_FUEL_BUDGET: u64 = 500_000_000;
+pub(super) const WASM_FUEL_BUDGET: u64 = 20_000_000_000;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum HostArg {
