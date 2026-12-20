@@ -16,6 +16,15 @@ const RECEIPTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("actio
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("receipt_meta");
 const EVICTED_WATERMARK_KEY: &str = "evicted_watermark";
 
+/// Outcome of persisting a terminal receipt via [`ReceiptLedger::record_outcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutcomeWrite {
+    /// Receipt was persisted because no terminal outcome existed for `op_id`.
+    Applied,
+    /// Existing terminal receipt was preserved without overwriting `redb`.
+    AlreadyTerminal(ActionReceipt),
+}
+
 /// Decision returned by [`ReceiptLedger::begin_dispatch`] before calling a renderer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchDecision {
@@ -202,20 +211,47 @@ impl ReceiptLedger {
     }
 
     /// Persist a terminal receipt outcome (`Verified`, `Failed`, `Rejected`, or `OutcomeUnknown`).
-    pub fn record_outcome(&self, receipt: ActionReceipt) -> Result<(), HostError> {
+    ///
+    /// Existing non-`Dispatched` rows are write-once and are never overwritten.
+    pub fn record_outcome(&self, receipt: ActionReceipt) -> Result<OutcomeWrite, HostError> {
+        if receipt.status == ActionStatus::Dispatched {
+            return Err(HostError::InvalidParams(format!(
+                "record_outcome requires a terminal status for op_id `{}`",
+                receipt.op_id
+            )));
+        }
         let encoded = serde_json::to_vec(&receipt).map_err(storage_err)?;
         let write_txn = self.db.begin_write().map_err(storage_err)?;
-        {
+        let existing_terminal = {
             let mut receipts = write_txn.open_table(RECEIPTS_TABLE).map_err(storage_err)?;
-            receipts
-                .insert(receipt.op_id.as_str(), encoded.as_slice())
-                .map_err(storage_err)?;
+            let existing =
+                if let Some(raw) = receipts.get(receipt.op_id.as_str()).map_err(storage_err)? {
+                    let decoded: ActionReceipt =
+                        serde_json::from_slice(raw.value()).map_err(storage_err)?;
+                    (decoded.status != ActionStatus::Dispatched).then_some(decoded)
+                } else {
+                    None
+                };
+            if existing.is_none() {
+                receipts
+                    .insert(receipt.op_id.as_str(), encoded.as_slice())
+                    .map_err(storage_err)?;
+            }
+            existing
+        };
+
+        if let Some(existing) = existing_terminal {
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.insert(existing.clone());
+            }
+            return Ok(OutcomeWrite::AlreadyTerminal(existing));
         }
+
         write_txn.commit().map_err(storage_err)?;
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(receipt);
         }
-        Ok(())
+        Ok(OutcomeWrite::Applied)
     }
 
     /// Look up a receipt by `op_id`, checking the hot cache before `redb`.
@@ -232,7 +268,7 @@ impl ReceiptLedger {
         };
         let decoded: ActionReceipt = serde_json::from_slice(raw.value()).map_err(storage_err)?;
         if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(decoded.clone());
+            cache.insert_pending(decoded.clone());
         }
         Ok(Some(decoded))
     }

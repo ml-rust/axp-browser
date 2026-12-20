@@ -45,13 +45,14 @@ pub use process_pool::{
     BfCacheEntry, CoopCoepGroup, MAX_PROCESS_SLOTS, ProcessSlotId, ProcessSwapOutcome,
     SiteInstanceKey, SiteProcessPool,
 };
-pub use receipts::{DispatchDecision, HOT_RECEIPT_CAPACITY, ReceiptLedger};
+pub use receipts::{DispatchDecision, HOT_RECEIPT_CAPACITY, OutcomeWrite, ReceiptLedger};
 pub use security_policy::{ChildProcessSecurityPolicy, PostMessageRequest, StampedPostMessage};
 pub use server::{
-    BROWSER_CAPABILITIES, BrowserServerState, BrowserStateProvider, M1_BROWSER_CAPABILITIES,
-    TabRecord, TabSnapshot, build_browser_app_state, build_browser_provider, build_browser_runtime,
-    decode_hex_opaque_ref, encode_hex, mint_surface_token, serve_browser_unix,
-    serve_browser_unix_with_shutdown,
+    BROWSER_CAPABILITIES, BrowserServerOptions, BrowserServerState, BrowserStateProvider,
+    M1_BROWSER_CAPABILITIES, TabRecord, TabSnapshot, build_browser_app_state,
+    build_browser_app_state_with_options, build_browser_provider, build_browser_runtime,
+    build_browser_runtime_with_options, decode_hex_opaque_ref, encode_hex, mint_surface_token,
+    serve_browser_unix, serve_browser_unix_with_shutdown, validate_profile_id,
 };
 pub use socket_adapter::{SocketPairAdapter, serve_renderer_loop};
 #[cfg(unix)]

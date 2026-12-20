@@ -89,10 +89,59 @@ impl TabSnapshot {
     }
 }
 
+/// Validate a browser profile identifier (`[a-z0-9_-]{1,64}`).
+pub fn validate_profile_id(profile: &str) -> Result<(), HostError> {
+    if profile.is_empty() || profile.len() > 64 {
+        return Err(HostError::InvalidParams(format!(
+            "invalid profile id `{profile}`: must be 1..=64 bytes matching [a-z0-9_-]"
+        )));
+    }
+    if !profile
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(HostError::InvalidParams(format!(
+            "invalid profile id `{profile}`: must contain only ASCII lowercase letters, digits, '_', or '-'"
+        )));
+    }
+    Ok(())
+}
+
+/// Optional host wiring overrides for [`BrowserServerState::with_options`].
+pub struct BrowserServerOptions {
+    /// Optional durable action receipt ledger. Defaults to an in-memory ledger.
+    pub receipts: Option<Arc<ReceiptLedger>>,
+    /// Optional directory root for staged downloads and uploads. Defaults to a temp directory.
+    pub transfer_root: Option<PathBuf>,
+    /// Default profile identifier validated against `[a-z0-9_-]{1,64}`. Defaults to `"default"`.
+    pub default_profile_id: String,
+}
+
+impl Default for BrowserServerOptions {
+    fn default() -> Self {
+        Self {
+            receipts: None,
+            transfer_root: None,
+            default_profile_id: "default".to_owned(),
+        }
+    }
+}
+
+impl std::fmt::Debug for BrowserServerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserServerOptions")
+            .field("has_receipts", &self.receipts.is_some())
+            .field("transfer_root", &self.transfer_root)
+            .field("default_profile_id", &self.default_profile_id)
+            .finish()
+    }
+}
+
 /// Shared state owned by the in-process `browser.*` AXP provider and state provider.
 pub struct BrowserServerState<A: EngineAdapter + 'static> {
     adapter: Arc<A>,
     receipts: Arc<ReceiptLedger>,
+    default_profile_id: String,
     transfer_broker: Mutex<TransferBroker>,
     upload_root: PathBuf,
     activation: StdMutex<UserActivationState>,
@@ -116,8 +165,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     /// Uses fixed `session_id = 1` (single-session host scope) until per-AXP-session key
     /// isolation lands.
     pub fn new(adapter: Arc<A>) -> Result<Self, HostError> {
-        let receipts = Arc::new(ReceiptLedger::in_memory()?);
-        Self::with_receipt_ledger(adapter, receipts)
+        Self::with_options(adapter, BrowserServerOptions::default())
     }
 
     /// Create server state backed by `adapter` and a caller-supplied durable [`ReceiptLedger`].
@@ -125,6 +173,22 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         adapter: Arc<A>,
         receipts: Arc<ReceiptLedger>,
     ) -> Result<Self, HostError> {
+        Self::with_options(
+            adapter,
+            BrowserServerOptions {
+                receipts: Some(receipts),
+                ..BrowserServerOptions::default()
+            },
+        )
+    }
+
+    /// Create server state backed by `adapter` and explicit [`BrowserServerOptions`].
+    pub fn with_options(adapter: Arc<A>, options: BrowserServerOptions) -> Result<Self, HostError> {
+        validate_profile_id(&options.default_profile_id)?;
+        let receipts = match options.receipts {
+            Some(ledger) => ledger,
+            None => Arc::new(ReceiptLedger::in_memory()?),
+        };
         let mut key_bytes = [0u8; 32];
         if let Err(err) = getrandom::fill(&mut key_bytes) {
             key_bytes.zeroize();
@@ -132,7 +196,13 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         }
         let session_key = SessionKey::from_bytes(key_bytes);
         key_bytes.zeroize();
-        let transfer_dir = default_transfer_root()?;
+        let transfer_dir = match options.transfer_root {
+            Some(root) => {
+                create_dir_0700(&root)?;
+                root
+            }
+            None => default_transfer_root()?,
+        };
         let upload_root = transfer_dir.join("uploads");
         create_dir_0700(&upload_root)?;
         let transfer_broker = TransferBroker::new(transfer_dir, TransferLimits::default())
@@ -140,6 +210,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         Ok(Self {
             adapter,
             receipts,
+            default_profile_id: options.default_profile_id,
             transfer_broker: Mutex::new(transfer_broker),
             upload_root,
             activation: StdMutex::new(UserActivationState::new()),
@@ -155,6 +226,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             rev: AtomicU64::new(1),
             state_store: StdMutex::new(None),
         })
+    }
+
+    /// Return the validated default profile identifier bound to this server state.
+    #[must_use]
+    pub fn default_profile_id(&self) -> &str {
+        &self.default_profile_id
     }
 
     /// Borrow the durable action receipt ledger.
@@ -548,6 +625,36 @@ pub fn mint_surface_token() -> Result<String, HostError> {
 }
 
 fn create_dir_0700(path: &Path) -> Result<(), HostError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(HostError::Storage(format!(
+                    "refusing to use symlink directory at {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(HostError::Storage(format!(
+                    "expected directory at {}",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode != 0o700 {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|err| HostError::Storage(err.to_string()))?;
+                }
+            }
+            return Ok(());
+        }
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return Err(HostError::Storage(err.to_string()));
+        }
+        Err(_) => {}
+    }
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

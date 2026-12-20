@@ -2482,3 +2482,137 @@ async fn handle_act_rejects_tab_without_site_isolation_binding() -> TestResult {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn receipt_ledger_record_outcome_is_write_once_for_terminal_states() -> TestResult {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{DispatchDecision, OutcomeWrite, ReceiptLedger};
+    use axp_browser_proto::{ActionReceipt, ActionStatus};
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "axp-receipt-write-once-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let db_path = dir.join("receipts.redb");
+
+    {
+        let ledger = ReceiptLedger::open(&db_path)?;
+        assert_eq!(
+            ledger.begin_dispatch("op-late-1", 1)?,
+            DispatchDecision::Proceed
+        );
+        assert_eq!(
+            ledger.begin_dispatch("op-verified-1", 2)?,
+            DispatchDecision::Proceed
+        );
+        let first_write = ledger.record_outcome(ActionReceipt {
+            op_id: "op-verified-1".to_owned(),
+            op_seq: 2,
+            status: ActionStatus::Verified,
+            reason: Some("ok".to_owned()),
+            document_epoch: 1,
+        })?;
+        assert_eq!(first_write, OutcomeWrite::Applied);
+
+        // Attempting to overwrite Verified with Failed preserves Verified.
+        let overwrite = ledger.record_outcome(ActionReceipt {
+            op_id: "op-verified-1".to_owned(),
+            op_seq: 2,
+            status: ActionStatus::Failed,
+            reason: Some("late-error".to_owned()),
+            document_epoch: 1,
+        })?;
+        match overwrite {
+            OutcomeWrite::AlreadyTerminal(existing) => {
+                assert_eq!(existing.status, ActionStatus::Verified);
+                assert_eq!(existing.reason.as_deref(), Some("ok"));
+            }
+            OutcomeWrite::Applied => {
+                return Err("expected AlreadyTerminal for Verified receipt".into());
+            }
+        }
+    }
+
+    // Reopen, recover op-late-1 to OutcomeUnknown, and verify a late Verified cannot clobber it.
+    {
+        let ledger = ReceiptLedger::open(&db_path)?;
+        let recovered = ledger.recover_in_flight()?;
+        assert_eq!(recovered, vec!["op-late-1".to_owned()]);
+
+        let late_write = ledger.record_outcome(ActionReceipt {
+            op_id: "op-late-1".to_owned(),
+            op_seq: 1,
+            status: ActionStatus::Verified,
+            reason: Some("late-ack".to_owned()),
+            document_epoch: 1,
+        })?;
+        match late_write {
+            OutcomeWrite::AlreadyTerminal(existing) => {
+                assert_eq!(existing.status, ActionStatus::OutcomeUnknown);
+            }
+            OutcomeWrite::Applied => {
+                return Err("expected AlreadyTerminal after recover_in_flight".into());
+            }
+        }
+        assert_eq!(
+            ledger.get("op-late-1")?.map(|r| r.status),
+            Some(ActionStatus::OutcomeUnknown)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -> TestResult {
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{
+        BrowserServerOptions, DispatchDecision, ReceiptLedger, build_browser_runtime_with_options,
+        validate_profile_id,
+    };
+
+    assert!(validate_profile_id("work_1-profile").is_ok());
+    assert!(validate_profile_id("").is_err());
+    assert!(validate_profile_id("../escape").is_err());
+    assert!(validate_profile_id("UpperCase").is_err());
+    assert!(validate_profile_id(&"a".repeat(65)).is_err());
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "axp-server-opts-test-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let receipts_path = dir.join("receipts.redb");
+    let transfer_root = dir.join("transfers");
+
+    let ledger = Arc::new(ReceiptLedger::open(&receipts_path)?);
+    assert_eq!(
+        ledger.begin_dispatch("op-seeded", 7)?,
+        DispatchDecision::Proceed
+    );
+
+    let adapter = Arc::new(InProcessTestAdapter::new());
+    let options = BrowserServerOptions {
+        receipts: Some(Arc::clone(&ledger)),
+        transfer_root: Some(transfer_root.clone()),
+        default_profile_id: "work-1".to_owned(),
+    };
+    let (_runtime, state) = build_browser_runtime_with_options(adapter, options)?;
+    assert_eq!(state.default_profile_id(), "work-1");
+    assert_eq!(state.upload_root(), transfer_root.join("uploads"));
+    assert!(state.upload_root().is_dir());
+    assert_eq!(
+        state.receipts().get("op-seeded")?.map(|r| r.op_seq),
+        Some(7)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

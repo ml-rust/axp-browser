@@ -11,7 +11,7 @@ use crate::adapter::{ActRequest, EngineAdapter};
 use crate::cache::ObserveConsistency;
 use crate::control::ControlArbiter;
 use crate::error::HostError;
-use crate::receipts::DispatchDecision;
+use crate::receipts::{DispatchDecision, OutcomeWrite};
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u32, optional_u64, require_str,
     require_u64,
@@ -286,13 +286,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
         .map_err(map_host_err)?
     {
         DispatchDecision::Existing(receipt) => {
-            return InProcessOutput::json(&json!({
-                "applied": receipt.status == ActionStatus::Verified,
-                "mutation_seq": tab.mutation_seq,
-                "detail": receipt.reason,
-                "replayed": true,
-                "receipt": receipt,
-            }));
+            return format_replayed_receipt(tab.mutation_seq, receipt);
         }
         DispatchDecision::RejectedExpired { op_seq, watermark } => {
             return Err(invalid_params(format!(
@@ -319,17 +313,14 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
                 reason: outcome.detail.clone(),
                 document_epoch: tab.document_epoch,
             };
-            state
-                .receipts()
-                .record_outcome(receipt.clone())
-                .map_err(map_host_err)?;
-            InProcessOutput::json(&json!({
-                "applied": outcome.applied,
-                "mutation_seq": outcome.mutation_seq,
-                "detail": outcome.detail,
-                "replayed": false,
-                "receipt": receipt,
-            }))
+            record_and_format_receipt(
+                state,
+                tab.mutation_seq,
+                outcome.applied,
+                outcome.mutation_seq,
+                outcome.detail,
+                receipt,
+            )
         }
         Err(HostError::TransportClosed) => {
             let reason = HostError::TransportClosed.to_string();
@@ -340,17 +331,14 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
                 reason: Some(reason.clone()),
                 document_epoch: tab.document_epoch,
             };
-            state
-                .receipts()
-                .record_outcome(receipt.clone())
-                .map_err(map_host_err)?;
-            InProcessOutput::json(&json!({
-                "applied": false,
-                "mutation_seq": tab.mutation_seq,
-                "detail": reason,
-                "replayed": false,
-                "receipt": receipt,
-            }))
+            record_and_format_receipt(
+                state,
+                tab.mutation_seq,
+                false,
+                tab.mutation_seq,
+                Some(reason),
+                receipt,
+            )
         }
         Err(err) => {
             let receipt = ActionReceipt {
@@ -360,13 +348,57 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
                 reason: Some(err.to_string()),
                 document_epoch: tab.document_epoch,
             };
-            state
+            match state
                 .receipts()
                 .record_outcome(receipt)
-                .map_err(map_host_err)?;
-            Err(map_host_err(err))
+                .map_err(map_host_err)?
+            {
+                OutcomeWrite::Applied => Err(map_host_err(err)),
+                OutcomeWrite::AlreadyTerminal(existing) => {
+                    format_replayed_receipt(tab.mutation_seq, existing)
+                }
+            }
         }
     }
+}
+
+fn record_and_format_receipt<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    fallback_mutation_seq: u64,
+    applied: bool,
+    mutation_seq: u64,
+    detail: Option<String>,
+    receipt: ActionReceipt,
+) -> Result<InProcessOutput, AxpError> {
+    match state
+        .receipts()
+        .record_outcome(receipt.clone())
+        .map_err(map_host_err)?
+    {
+        OutcomeWrite::Applied => InProcessOutput::json(&json!({
+            "applied": applied,
+            "mutation_seq": mutation_seq,
+            "detail": detail,
+            "replayed": false,
+            "receipt": receipt,
+        })),
+        OutcomeWrite::AlreadyTerminal(existing) => {
+            format_replayed_receipt(fallback_mutation_seq, existing)
+        }
+    }
+}
+
+fn format_replayed_receipt(
+    mutation_seq: u64,
+    receipt: ActionReceipt,
+) -> Result<InProcessOutput, AxpError> {
+    InProcessOutput::json(&json!({
+        "applied": receipt.status == ActionStatus::Verified,
+        "mutation_seq": mutation_seq,
+        "detail": receipt.reason.clone(),
+        "replayed": true,
+        "receipt": receipt,
+    }))
 }
 
 pub(crate) async fn handle_wait<A: EngineAdapter + 'static>(

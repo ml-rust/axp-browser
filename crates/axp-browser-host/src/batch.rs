@@ -7,7 +7,7 @@ use axp_browser_proto::{ActionReceipt, ActionStatus};
 use crate::adapter::{ActRequest, EngineAdapter};
 use crate::control::ControlArbiter;
 use crate::error::HostError;
-use crate::receipts::{DispatchDecision, ReceiptLedger};
+use crate::receipts::{DispatchDecision, OutcomeWrite, ReceiptLedger};
 
 /// Maximum number of steps permitted in a single bounded action batch.
 pub const MAX_BATCH_STEPS: usize = 8;
@@ -159,8 +159,20 @@ async fn dispatch_fresh_step<E: EngineAdapter>(
         ),
     };
 
-    ledger.record_outcome(receipt.clone())?;
-    Ok((receipt, stop_reason))
+    let (final_receipt, final_stop_reason) = match ledger.record_outcome(receipt.clone())? {
+        OutcomeWrite::Applied => (receipt, stop_reason),
+        OutcomeWrite::AlreadyTerminal(existing) => {
+            let reason = match existing.status {
+                ActionStatus::Verified => None,
+                ActionStatus::OutcomeUnknown => Some(format!("step_{step_idx}_outcome_unknown")),
+                ActionStatus::Failed => Some(format!("step_{step_idx}_failed")),
+                ActionStatus::Rejected => Some(format!("step_{step_idx}_rejected")),
+                ActionStatus::Dispatched => Some(format!("step_{step_idx}_already_terminal")),
+            };
+            (existing, reason)
+        }
+    };
+    Ok((final_receipt, final_stop_reason))
 }
 
 /// Execute up to [`MAX_BATCH_STEPS`] actions sequentially with write-ahead `ReceiptLedger`

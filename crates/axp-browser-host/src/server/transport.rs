@@ -11,14 +11,22 @@ use axp_transport::{AppState, ServerPolicy};
 use crate::adapter::EngineAdapter;
 use crate::error::HostError;
 use crate::server::provider::{BROWSER_CAPABILITIES, build_browser_provider};
-use crate::server::state::BrowserServerState;
+use crate::server::state::{BrowserServerOptions, BrowserServerState};
 use crate::server::state_provider::BrowserStateProvider;
 
 /// Build an [`AxpRuntime`] populated with the in-process `browser.*` provider and state views.
 pub fn build_browser_runtime<A: EngineAdapter + 'static>(
     adapter: Arc<A>,
 ) -> Result<(AxpRuntime, Arc<BrowserServerState<A>>), HostError> {
-    let state = Arc::new(BrowserServerState::new(adapter)?);
+    build_browser_runtime_with_options(adapter, BrowserServerOptions::default())
+}
+
+/// Build an [`AxpRuntime`] using explicit [`BrowserServerOptions`].
+pub fn build_browser_runtime_with_options<A: EngineAdapter + 'static>(
+    adapter: Arc<A>,
+    options: BrowserServerOptions,
+) -> Result<(AxpRuntime, Arc<BrowserServerState<A>>), HostError> {
+    let state = Arc::new(BrowserServerState::with_options(adapter, options)?);
     let provider = Arc::new(build_browser_provider(Arc::clone(&state))?);
     let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
     state.set_state_store(runtime.state().clone());
@@ -36,7 +44,16 @@ pub fn build_browser_runtime<A: EngineAdapter + 'static>(
 pub fn build_browser_app_state<A: EngineAdapter + 'static>(
     adapter: Arc<A>,
 ) -> Result<AppState, HostError> {
-    let (runtime, _state) = build_browser_runtime(adapter)?;
+    build_browser_app_state_with_options(adapter, BrowserServerOptions::default())
+}
+
+/// Build an [`AppState`] configured with native AXP v1.0 policy and explicit
+/// [`BrowserServerOptions`].
+pub fn build_browser_app_state_with_options<A: EngineAdapter + 'static>(
+    adapter: Arc<A>,
+    options: BrowserServerOptions,
+) -> Result<AppState, HostError> {
+    let (runtime, _state) = build_browser_runtime_with_options(adapter, options)?;
     let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
         .iter()
         .map(|cap| axp_proto::Capability(format!("tool:{cap}")))

@@ -7,11 +7,11 @@ mod transport;
 
 pub use provider::{BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider};
 pub use state::{
-    BrowserServerState, TabRecord, TabSnapshot, decode_hex_opaque_ref, encode_hex,
-    mint_surface_token,
+    BrowserServerOptions, BrowserServerState, TabRecord, TabSnapshot, decode_hex_opaque_ref,
+    encode_hex, mint_surface_token, validate_profile_id,
 };
 pub use state_provider::BrowserStateProvider;
 pub use transport::{
-    build_browser_app_state, build_browser_runtime, serve_browser_unix,
-    serve_browser_unix_with_shutdown,
+    build_browser_app_state, build_browser_app_state_with_options, build_browser_runtime,
+    build_browser_runtime_with_options, serve_browser_unix, serve_browser_unix_with_shutdown,
 };
