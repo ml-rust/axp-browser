@@ -2408,38 +2408,41 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
 }
 
 #[cfg(target_os = "linux")]
+fn build_orlo_font_diff_response(raw_req: &[u8]) -> Vec<u8> {
+    let req_line = std::str::from_utf8(raw_req)
+        .ok()
+        .and_then(|s| s.lines().next())
+        .unwrap_or("");
+    let html = if req_line.starts_with("GET /bold ") {
+        "<!doctype html><html><body><strong>Hello World</strong></body></html>"
+    } else if req_line.starts_with("GET /mono-italic ") {
+        "<!doctype html><html><body><p style=\"font-family: monospace; font-style: italic\">Hello World</p></body></html>"
+    } else if req_line.starts_with("GET /mono-bold-italic ") {
+        "<!doctype html><html><body><p style=\"font-family: monospace; font-weight: 700; font-style: italic\">Hello World</p></body></html>"
+    } else {
+        "<!doctype html><html><body><p>Hello World</p></body></html>"
+    };
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    )
+    .into_bytes()
+}
+
+#[cfg(target_os = "linux")]
 async fn spawn_orlo_font_diff_server() -> TestResult<(String, ServerTaskGuard)> {
-    let regular_html = "<!doctype html><html><body><div>Hello World</div></body></html>";
-    let bold_html =
-        "<!doctype html><html><body><div><strong>Hello World</strong></div></body></html>";
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        let regular_resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{regular_html}",
-            regular_html.len()
-        );
-        let bold_resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bold_html}",
-            bold_html.len()
-        );
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 accepted = listener.accept() => {
                     let Ok((mut stream, _)) = accepted else { break; };
                     let raw_req = read_http_request(&mut stream).await;
-                    let req_line = std::str::from_utf8(&raw_req)
-                        .ok()
-                        .and_then(|s| s.lines().next())
-                        .unwrap_or("");
-                    let payload = if req_line.starts_with("GET /bold ") {
-                        bold_resp.as_bytes()
-                    } else {
-                        regular_resp.as_bytes()
-                    };
-                    let _ = stream.write_all(payload).await;
+                    let payload = build_orlo_font_diff_response(&raw_req);
+                    let _ = stream.write_all(&payload).await;
                     let _ = stream.shutdown().await;
                 }
             }
@@ -2452,56 +2455,85 @@ async fn spawn_orlo_font_diff_server() -> TestResult<(String, ServerTaskGuard)> 
 }
 
 #[cfg(target_os = "linux")]
+async fn capture_out_of_process_orlo_frame(
+    engine: &axp_browser_host::MultiProcessEngine,
+    frame_id: u64,
+    label: &str,
+) -> TestResult<Vec<u8>> {
+    use axp_browser_host::EngineAdapter;
+
+    let child_pid = engine
+        .process_pid_for_frame(frame_id)
+        .await
+        .ok_or_else(|| format!("missing child pid for {label} Orlo frame"))?;
+    assert_ne!(
+        child_pid,
+        std::process::id(),
+        "{label} Orlo frame must run out-of-process"
+    );
+    let cap = engine.capture(frame_id, 240, 120).await?;
+    assert_eq!(cap.width, 240);
+    assert_eq!(cap.height, 120);
+    assert_eq!(cap.rgba.len(), 240 * 120 * 4);
+    assert!(
+        has_non_white_pixels(&cap.rgba),
+        "expected non-white {label} glyph pixels from renderer-child"
+    );
+    Ok(cap.rgba)
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn multiprocess_bundled_orlo_font_pixel_diff_e2e() -> TestResult {
     use axp_browser_host::EngineAdapter;
 
     let (base_url, server_guard) = spawn_orlo_font_diff_server().await?;
     let (engine, nav_regular) = open_live_fetch_engine(&format!("{base_url}/regular")).await?;
-    let regular_pid = engine
-        .process_pid_for_frame(nav_regular.frame_id)
-        .await
-        .ok_or("missing child pid for regular Orlo frame")?;
-    assert_ne!(
-        regular_pid,
-        std::process::id(),
-        "regular Orlo frame must run out-of-process"
-    );
-
     let nav_bold = engine.open_url(2, &format!("{base_url}/bold")).await?;
-    let bold_pid = engine
-        .process_pid_for_frame(nav_bold.frame_id)
-        .await
-        .ok_or("missing child pid for bold Orlo frame")?;
-    assert_ne!(
-        bold_pid,
-        std::process::id(),
-        "bold Orlo frame must run out-of-process"
-    );
+    let nav_mono_italic = engine
+        .open_url(3, &format!("{base_url}/mono-italic"))
+        .await?;
+    let nav_mono_bold_italic = engine
+        .open_url(4, &format!("{base_url}/mono-bold-italic"))
+        .await?;
 
-    let cap_regular = engine.capture(nav_regular.frame_id, 240, 120).await?;
-    let cap_bold = engine.capture(nav_bold.frame_id, 240, 120).await?;
-    assert_eq!(cap_regular.width, 240);
-    assert_eq!(cap_regular.height, 120);
-    assert_eq!(cap_regular.rgba.len(), 240 * 120 * 4);
-    assert_eq!(cap_bold.width, 240);
-    assert_eq!(cap_bold.height, 120);
-    assert_eq!(cap_bold.rgba.len(), 240 * 120 * 4);
-    assert!(
-        has_non_white_pixels(&cap_regular.rgba),
-        "expected non-white regular glyph pixels from renderer-child"
-    );
-    assert!(
-        has_non_white_pixels(&cap_bold.rgba),
-        "expected non-white bold glyph pixels from renderer-child"
-    );
-    assert_ne!(
-        cap_regular.rgba, cap_bold.rgba,
-        "expected regular and <strong> to render distinct glyph pixels via renderer-child IPC"
-    );
+    let frames = [
+        (
+            "regular",
+            capture_out_of_process_orlo_frame(&engine, nav_regular.frame_id, "regular").await?,
+        ),
+        (
+            "bold",
+            capture_out_of_process_orlo_frame(&engine, nav_bold.frame_id, "bold").await?,
+        ),
+        (
+            "mono_italic",
+            capture_out_of_process_orlo_frame(&engine, nav_mono_italic.frame_id, "mono_italic")
+                .await?,
+        ),
+        (
+            "mono_bold_italic",
+            capture_out_of_process_orlo_frame(
+                &engine,
+                nav_mono_bold_italic.frame_id,
+                "mono_bold_italic",
+            )
+            .await?,
+        ),
+    ];
 
-    let _ = engine.close(1).await;
-    let _ = engine.close(2).await;
+    for (i, (lhs_name, lhs_rgba)) in frames.iter().enumerate() {
+        for (rhs_name, rhs_rgba) in &frames[(i + 1)..] {
+            assert_ne!(
+                lhs_rgba, rhs_rgba,
+                "expected {lhs_name} and {rhs_name} to render distinct glyph pixels via renderer-child IPC"
+            );
+        }
+    }
+
+    for tab_id in 1..=4 {
+        let _ = engine.close(tab_id).await;
+    }
     drop(engine);
     server_guard.shutdown().await;
     Ok(())
@@ -2928,6 +2960,108 @@ async fn multiprocess_live_js_fetch_same_url_get_post_and_network_error_e2e() ->
             .any(|node| node.label.contains("caught-net-err")),
         "expected transport-error rejection \"caught-net-err\" in observed nodes: {:?}",
         patch.nodes
+    );
+
+    let _ = engine.close(1).await;
+    drop(engine);
+    server_guard.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn build_distinct_post_abort_storage_response(raw_req: &[u8]) -> Vec<u8> {
+    let req_text = String::from_utf8_lossy(raw_req);
+    let (head, body) = req_text.split_once("\r\n\r\n").unwrap_or((&req_text, ""));
+    let req_line = head.lines().next().unwrap_or("");
+    if req_line.starts_with("POST /api/echo ") {
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+    }
+    let html = if req_line.starts_with("GET /page2 ") {
+        r#"<!doctype html><html><body><div id="st">p</div><script>document.getElementById('st').textContent = 'stored:' + localStorage.getItem('w13_key');</script></body></html>"#
+    } else {
+        r#"<!doctype html><html><body><div id="p1">p</div><div id="p2">p</div><div id="ab">p</div><script>fetch('/api/echo', { method: 'POST', body: 'alpha' }).then(function(r){ return r.text(); }).then(function(t){ document.getElementById('p1').textContent = 'echo:' + t; }); fetch('/api/echo', { method: 'POST', body: 'beta' }).then(function(r){ return r.text(); }).then(function(t){ document.getElementById('p2').textContent = 'echo:' + t; }); var ac = new AbortController(); ac.abort(); fetch('/api/never', { signal: ac.signal }).catch(function(e){ document.getElementById('ab').textContent = 'aborted:' + e.name; }); localStorage.setItem('w13_key', 'persisted-val');</script></body></html>"#
+    };
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    )
+    .into_bytes()
+}
+
+#[cfg(unix)]
+async fn spawn_distinct_post_abort_storage_server() -> TestResult<(String, ServerTaskGuard)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let raw_req = read_http_request(&mut stream).await;
+                    let payload = build_distinct_post_abort_storage_response(&raw_req);
+                    let _ = stream.write_all(&payload).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((
+        format!("http://{addr}"),
+        ServerTaskGuard::new(shutdown_tx, task),
+    ))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_live_js_fetch_distinct_post_bodies_abort_and_storage_e2e() -> TestResult {
+    use axp_browser_host::EngineAdapter;
+    use axp_browser_ipc::WireObservation;
+
+    let (base_url, server_guard) = spawn_distinct_post_abort_storage_server().await?;
+    let (engine, nav1) = open_live_fetch_engine(&format!("{base_url}/page1")).await?;
+    let child_pid = engine
+        .process_pid_for_frame(nav1.frame_id)
+        .await
+        .ok_or("missing child pid for distinct POST/abort/storage frame")?;
+    assert_ne!(
+        child_pid,
+        std::process::id(),
+        "distinct POST/abort/storage renderer must run out-of-process"
+    );
+
+    let WireObservation::Patch(patch1) = engine.observe(nav1.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation for /page1".into());
+    };
+    for expected in ["echo:alpha", "echo:beta", "aborted:AbortError"] {
+        assert!(
+            patch1
+                .nodes
+                .iter()
+                .any(|node| node.label.contains(expected)),
+            "expected {expected:?} in /page1 observed nodes: {:?}",
+            patch1.nodes
+        );
+    }
+
+    let nav2 = engine
+        .navigate(1, nav1.frame_id, &format!("{base_url}/page2"))
+        .await?;
+    let WireObservation::Patch(patch2) = engine.observe(nav2.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation for /page2".into());
+    };
+    assert!(
+        patch2
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("stored:persisted-val")),
+        "expected \"stored:persisted-val\" in /page2 observed nodes: {:?}",
+        patch2.nodes
     );
 
     let _ = engine.close(1).await;

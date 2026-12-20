@@ -1,9 +1,10 @@
 //! Per-frame document, layout, and IME trace state for [`super::CoreRenderer`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axp_browser_ipc::{MAX_SUBRESOURCE_HINTS, WireSubresourceHint, WireSubresourceKind};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::css::{StyleMap, compute_styles};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
@@ -39,8 +40,41 @@ pub(super) struct FrameState {
     pub(super) ime_seq: u64,
     pub(super) ime_cancelled: bool,
     pub(super) last_script_error: Option<String>,
-    pub(super) pending_fetch_urls: HashSet<(String, String)>,
+    pub(super) pending_fetch_urls: HashSet<(String, String, String)>,
     pub(super) initial_html: Option<String>,
+    pub(super) session_storage: HashMap<String, String>,
+}
+
+pub(super) fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub(super) fn normalized_origin(url: &str) -> String {
+    Url::parse(url)
+        .map(|parsed| parsed.origin().ascii_serialization())
+        .unwrap_or_else(|_| "null".to_owned())
+}
+
+pub(super) fn collect_pending_fetch_keys(
+    subresources: &[WireSubresourceHint],
+) -> HashSet<(String, String, String)> {
+    subresources
+        .iter()
+        .filter(|hint| hint.kind == WireSubresourceKind::Fetch)
+        .map(|hint| {
+            let method = hint.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+            let body_hash = hint.body.as_deref().map_or_else(String::new, fnv1a_64_hex);
+            (method, hint.raw_url.clone(), body_hash)
+        })
+        .collect()
 }
 
 pub(super) struct BuiltDocumentState {
@@ -52,7 +86,12 @@ pub(super) struct BuiltDocumentState {
     pub(super) pending_fetches: Vec<JsPendingFetch>,
 }
 
-pub(super) fn build_document_state(url: &str, html: &str) -> BuiltDocumentState {
+pub(super) fn build_document_state(
+    url: &str,
+    html: &str,
+    local_storage: &mut HashMap<String, String>,
+    session_storage: &mut HashMap<String, String>,
+) -> BuiltDocumentState {
     let mut dom = parse_html_chunked(html);
     let mut viewport = Viewport::default();
     let (outcome, err) = execute_document_scripts_with_partial(
@@ -61,6 +100,7 @@ pub(super) fn build_document_state(url: &str, html: &str) -> BuiltDocumentState 
         None,
         JsLimits::default(),
         Some(0),
+        Some((local_storage, session_storage)),
     );
     if let Some((x, y)) = outcome.scroll_to {
         viewport.scroll_x = x.max(0.0);
@@ -150,6 +190,7 @@ pub(super) fn append_pending_fetch_hints(
             hint.kind == WireSubresourceKind::Fetch
                 && hint.raw_url == trimmed
                 && hint.method.as_deref() == Some(pf.method.as_str())
+                && hint.body == pf.body
         }) {
             continue;
         }
@@ -375,4 +416,65 @@ fn strip_css_important(value: &str) -> &str {
         return before.trim_end();
     }
     trimmed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubresourceKind {
+    Image,
+    Stylesheet,
+    Script,
+    Fetch,
+}
+
+pub(super) fn classify_subresource(headers: &[(String, String)]) -> Option<SubresourceKind> {
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("x-axp-kind") {
+            continue;
+        }
+        let kind = value.trim();
+        if kind.eq_ignore_ascii_case("image") {
+            return Some(SubresourceKind::Image);
+        }
+        if kind.eq_ignore_ascii_case("stylesheet") {
+            return Some(SubresourceKind::Stylesheet);
+        }
+        if kind.eq_ignore_ascii_case("script") {
+            return Some(SubresourceKind::Script);
+        }
+        if kind.eq_ignore_ascii_case("fetch") {
+            return Some(SubresourceKind::Fetch);
+        }
+    }
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        let media = value
+            .split(';')
+            .next()
+            .unwrap_or(value)
+            .trim()
+            .to_ascii_lowercase();
+        if media.starts_with("image/") {
+            return Some(SubresourceKind::Image);
+        }
+        if media == "text/css" {
+            return Some(SubresourceKind::Stylesheet);
+        }
+        if media.contains("javascript") || media.contains("ecmascript") {
+            return Some(SubresourceKind::Script);
+        }
+    }
+    None
+}
+
+pub(super) fn target_frame_id(headers: &[(String, String)], fallback: Option<u64>) -> Option<u64> {
+    headers
+        .iter()
+        .find_map(|(name, value)| {
+            name.eq_ignore_ascii_case("x-axp-frame-id")
+                .then(|| value.trim().parse::<u64>().ok())
+                .flatten()
+        })
+        .or(fallback)
 }

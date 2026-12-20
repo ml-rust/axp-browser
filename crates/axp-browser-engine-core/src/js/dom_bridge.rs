@@ -21,9 +21,23 @@ use crate::js::web_apis::{
     document_query_selector_all, find_first_matching, install_window_web_apis, matches_selector,
 };
 use crate::js::web_std::install_web_std_apis;
+use crate::js::web_storage::install_web_storage;
 
 const MAX_SCROLL_COORD: f32 = 1_000_000.0;
 const MAX_PENDING_FETCHES: usize = 16;
+
+/// Compute the lowercase 16-hex-digit FNV-1a 64-bit hash of `bytes` (empty string for empty input).
+pub(crate) fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
 
 /// Pending in-page `fetch(url, init)` request awaiting host subresource fulfillment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +68,10 @@ pub(crate) struct DomBridgeState {
     pub(crate) created_elements: usize,
     pub(crate) event_dispatch_depth: usize,
     pub(crate) submitted_forms: Vec<String>,
-    pub(crate) fetch_cache: HashMap<(String, String), JsFetchResponse>,
+    pub(crate) fetch_cache: HashMap<(String, String, String), JsFetchResponse>,
     pub(crate) pending_fetches: Vec<JsPendingFetch>,
+    pub(crate) local_storage: HashMap<String, String>,
+    pub(crate) session_storage: HashMap<String, String>,
 }
 
 impl DomBridgeState {
@@ -63,7 +79,9 @@ impl DomBridgeState {
         dom: SlabDom,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<(String, String), JsFetchResponse>,
+        fetch_cache: HashMap<(String, String, String), JsFetchResponse>,
+        local_storage: HashMap<String, String>,
+        session_storage: HashMap<String, String>,
     ) -> Self {
         Self {
             dom,
@@ -81,6 +99,8 @@ impl DomBridgeState {
             submitted_forms: Vec::new(),
             fetch_cache,
             pending_fetches: Vec::new(),
+            local_storage,
+            session_storage,
         }
     }
 
@@ -92,24 +112,28 @@ impl DomBridgeState {
         body: Option<Vec<u8>>,
     ) -> Option<JsFetchResponse> {
         let normalized_method = method.to_ascii_uppercase();
-        if let Some(resp) = self
-            .fetch_cache
-            .get(&(normalized_method.clone(), raw_url.to_owned()))
-        {
-            return Some(resp.clone());
-        }
+        let body_hash = body.as_deref().map_or_else(String::new, fnv1a_64_hex);
         let resolved = self
             .base_url
             .as_deref()
             .and_then(|base| Url::parse(base).ok())
             .and_then(|base| base.join(raw_url).ok())
             .map(|u| u.to_string());
-        if let Some(ref full_url) = resolved
-            && let Some(resp) = self
-                .fetch_cache
-                .get(&(normalized_method.clone(), full_url.clone()))
-        {
-            return Some(resp.clone());
+        let hashes: &[&str] = if body_hash.is_empty() {
+            &[""]
+        } else {
+            &[body_hash.as_str(), ""]
+        };
+        for &hash in hashes {
+            for candidate in std::iter::once(raw_url).chain(resolved.as_deref()) {
+                if let Some(resp) = self.fetch_cache.get(&(
+                    normalized_method.clone(),
+                    candidate.to_owned(),
+                    hash.to_owned(),
+                )) {
+                    return Some(resp.clone());
+                }
+            }
         }
         let recorded = resolved.unwrap_or_else(|| raw_url.to_owned());
         if self.pending_fetches.len() < MAX_PENDING_FETCHES
@@ -214,37 +238,30 @@ pub(crate) fn install_dom_globals(
 
     install_window_web_apis(context, &window_obj)?;
     install_web_std_apis(context, &window_obj)?;
+    install_web_storage(context, &window_obj)?;
     install_mutation_observer(context, &window_obj)?;
     context.register_global_property(js_string!("document"), document_obj, Attribute::all())?;
     context.register_global_property(js_string!("window"), window_obj, Attribute::all())?;
     Ok(())
 }
 
+pub(crate) fn make_accessor_fn(
+    context: &mut Context,
+    name: &str,
+    length: usize,
+    func: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+) -> boa_engine::object::builtins::JsFunction {
+    FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(func))
+        .name(JsString::from(name))
+        .length(length)
+        .constructor(false)
+        .build()
+}
+
 fn build_document_object(context: &mut Context) -> JsObject {
-    let body_getter = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(document_get_body),
-    )
-    .name(js_string!("get body"))
-    .length(0)
-    .constructor(false)
-    .build();
-    let title_getter = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(document_get_title),
-    )
-    .name(js_string!("get title"))
-    .length(0)
-    .constructor(false)
-    .build();
-    let title_setter = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(document_set_title),
-    )
-    .name(js_string!("set title"))
-    .length(1)
-    .constructor(false)
-    .build();
+    let body_getter = make_accessor_fn(context, "get body", 0, document_get_body);
+    let title_getter = make_accessor_fn(context, "get title", 0, document_get_title);
+    let title_setter = make_accessor_fn(context, "set title", 1, document_set_title);
 
     let accessor_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
     ObjectInitializer::new(context)
@@ -359,15 +376,42 @@ fn window_scroll_to(_this: &JsValue, args: &[JsValue], context: &mut Context) ->
     Ok(JsValue::undefined())
 }
 
+pub(crate) fn read_str_arg(
+    args: &[JsValue],
+    idx: usize,
+    context: &mut Context,
+) -> JsResult<String> {
+    Ok(args
+        .get_or_undefined(idx)
+        .to_string(context)?
+        .to_std_string_escaped())
+}
+
+fn alloc_dom_node(
+    context: &mut Context,
+    kind: NodeKind,
+    limit_msg: &'static str,
+) -> JsResult<JsValue> {
+    let handle = with_bridge(context, |state| {
+        if state.created_elements >= state.limits.max_created_elements {
+            return None;
+        }
+        state.created_elements = state.created_elements.saturating_add(1);
+        state.dom_mutated = true;
+        let slot = state.dom.alloc_slot(kind, Vec::new());
+        let generation = state.dom.get(slot).map_or(0, |node| node.generation);
+        Some(ElementHandle { slot, generation })
+    })?
+    .ok_or_else(|| JsNativeError::range().with_message(limit_msg))?;
+    Ok(make_element_object(handle, context).into())
+}
+
 fn document_get_element_by_id(
     _this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let id = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+    let id = read_str_arg(args, 0, context)?;
     let found = with_bridge(context, |state| {
         find_first_matching(&state.dom, |slot| slot.attr("id") == Some(id.as_str()))
     })?;
@@ -381,10 +425,7 @@ fn document_query_selector(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let selector = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+    let selector = read_str_arg(args, 0, context)?;
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
     let found = with_bridge(context, |state| {
@@ -400,25 +441,14 @@ fn document_create_element(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let tag = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped()
-        .to_ascii_lowercase();
-    let max_string_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&tag, max_string_bytes, "tag name")?;
-    let handle = with_bridge(context, |state| {
-        if state.created_elements >= state.limits.max_created_elements {
-            return None;
-        }
-        state.created_elements = state.created_elements.saturating_add(1);
-        state.dom_mutated = true;
-        let slot = state.dom.alloc_slot(NodeKind::Element { tag }, Vec::new());
-        let generation = state.dom.get(slot).map_or(0, |node| node.generation);
-        Some(ElementHandle { slot, generation })
-    })?
-    .ok_or_else(|| JsNativeError::range().with_message("createElement limit exceeded"))?;
-    Ok(make_element_object(handle, context).into())
+    let tag = read_str_arg(args, 0, context)?.to_ascii_lowercase();
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&tag, max_bytes, "tag name")?;
+    alloc_dom_node(
+        context,
+        NodeKind::Element { tag },
+        "createElement limit exceeded",
+    )
 }
 
 fn document_create_text_node(
@@ -426,24 +456,14 @@ fn document_create_text_node(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let text = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let max_string_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&text, max_string_bytes, "text node")?;
-    let handle = with_bridge(context, |state| {
-        if state.created_elements >= state.limits.max_created_elements {
-            return None;
-        }
-        state.created_elements = state.created_elements.saturating_add(1);
-        state.dom_mutated = true;
-        let slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
-        let generation = state.dom.get(slot).map_or(0, |node| node.generation);
-        Some(ElementHandle { slot, generation })
-    })?
-    .ok_or_else(|| JsNativeError::range().with_message("createTextNode limit exceeded"))?;
-    Ok(make_element_object(handle, context).into())
+    let text = read_str_arg(args, 0, context)?;
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&text, max_bytes, "text node")?;
+    alloc_dom_node(
+        context,
+        NodeKind::Text(text),
+        "createTextNode limit exceeded",
+    )
 }
 
 fn document_get_body(
@@ -480,10 +500,7 @@ fn document_set_title(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let title = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+    let title = read_str_arg(args, 0, context)?;
     let max_string_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&title, max_string_bytes, "document.title")?;
     with_bridge(context, |state| {
@@ -518,11 +535,7 @@ fn add_lifecycle_listener(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let event_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped()
-        .to_ascii_lowercase();
+    let event_type = read_str_arg(args, 0, context)?.to_ascii_lowercase();
     let (max_string, max_total) = with_bridge(context, |state| {
         (
             state.limits.max_string_bytes,

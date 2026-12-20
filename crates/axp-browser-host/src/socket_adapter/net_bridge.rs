@@ -26,6 +26,7 @@ pub(crate) struct FetchedSubresource {
     pub(crate) content_type: Option<String>,
     pub(crate) body: Vec<u8>,
     pub(crate) method: Option<String>,
+    pub(crate) body_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,6 +260,25 @@ pub(crate) fn check_same_origin_post(
     Ok(src)
 }
 
+fn fnv1a_64_hex(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(format!("{hash:016x}"))
+}
+
+fn fetch_body_hash(kind: WireSubresourceKind, body: Option<&[u8]>) -> Option<String> {
+    if kind != WireSubresourceKind::Fetch {
+        return None;
+    }
+    body.and_then(fnv1a_64_hex)
+}
+
 fn normalized_fetch_method(raw: Option<&str>) -> String {
     match raw {
         Some(m) if !m.trim().is_empty() => m.trim().to_ascii_uppercase(),
@@ -266,7 +286,11 @@ fn normalized_fetch_method(raw: Option<&str>) -> String {
     }
 }
 
-fn failed_fetch_subresource(raw_url: String, method: String) -> FetchedSubresource {
+fn failed_fetch_subresource(
+    raw_url: String,
+    method: String,
+    body_hash: Option<String>,
+) -> FetchedSubresource {
     FetchedSubresource {
         kind: WireSubresourceKind::Fetch,
         raw_url,
@@ -274,19 +298,25 @@ fn failed_fetch_subresource(raw_url: String, method: String) -> FetchedSubresour
         content_type: None,
         body: Vec::new(),
         method: Some(method),
+        body_hash,
     }
 }
 
 fn record_failed_fetch(
     ordered: &mut [Option<FetchedSubresource>],
     idx: usize,
-    hint: WireSubresourceHint,
+    hint: &WireSubresourceHint,
 ) {
     if hint.kind == WireSubresourceKind::Fetch
         && let Some(slot) = ordered.get_mut(idx)
     {
         let method = normalized_fetch_method(hint.method.as_deref());
-        *slot = Some(failed_fetch_subresource(hint.raw_url, method));
+        let body_hash = fetch_body_hash(hint.kind, hint.body.as_deref());
+        *slot = Some(failed_fetch_subresource(
+            hint.raw_url.clone(),
+            method,
+            body_hash,
+        ));
     }
 }
 
@@ -300,8 +330,9 @@ async fn fetch_single_subresource(
 ) -> Option<FetchedSubresource> {
     let is_fetch = hint.kind == WireSubresourceKind::Fetch;
     let method_str = normalized_fetch_method(hint.method.as_deref());
+    let body_hash = fetch_body_hash(hint.kind, hint.body.as_deref());
     let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
-        return is_fetch.then(|| failed_fetch_subresource(hint.raw_url, method_str));
+        return is_fetch.then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash));
     };
     let result = if method == Method::GET && hint.headers.is_empty() && hint.body.is_none() {
         let mut request = NetworkRequest::get(&resolved);
@@ -329,7 +360,7 @@ async fn fetch_single_subresource(
         })
     };
     let Ok((status, content_type, body)) = result else {
-        return is_fetch.then(|| failed_fetch_subresource(hint.raw_url, method_str));
+        return is_fetch.then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash));
     };
     if !is_fetch && !(200..300).contains(&status) {
         return None;
@@ -341,6 +372,7 @@ async fn fetch_single_subresource(
         content_type,
         body,
         method: is_fetch.then_some(method_str),
+        body_hash,
     })
 }
 
@@ -371,12 +403,17 @@ pub(crate) async fn fetch_page_subresources(
         }
         let Some(resolved) = resolve_subresource_url(base_url, &hint.raw_url) else {
             failures = failures.saturating_add(1);
-            record_failed_fetch(&mut ordered, idx, hint);
+            record_failed_fetch(&mut ordered, idx, &hint);
             continue;
         };
         if !should_fetch_url(&resolved, fetch_https) {
+            if hint.kind == WireSubresourceKind::Fetch {
+                failures = failures.saturating_add(1);
+                record_failed_fetch(&mut ordered, idx, &hint);
+            }
             continue;
         }
+        record_failed_fetch(&mut ordered, idx, &hint);
         let permit_sem = Arc::clone(&semaphore);
         let client_clone = client.clone();
         let active_profile_clone = active_profile.clone();
@@ -434,7 +471,7 @@ pub(crate) fn build_subresource_headers(
         WireSubresourceKind::Script => "script",
         WireSubresourceKind::Fetch => "fetch",
     };
-    let mut headers = Vec::with_capacity(5);
+    let mut headers = Vec::with_capacity(6);
     headers.push(("x-axp-url".to_owned(), item.raw_url.clone()));
     headers.push(("x-axp-kind".to_owned(), kind_str.to_owned()));
     headers.push(("x-axp-frame-id".to_owned(), frame_id.to_string()));
@@ -442,6 +479,9 @@ pub(crate) fn build_subresource_headers(
         headers.push(("x-axp-method".to_owned(), method.clone()));
     } else if item.kind == WireSubresourceKind::Fetch {
         headers.push(("x-axp-method".to_owned(), "GET".to_owned()));
+    }
+    if let Some(hash) = &item.body_hash {
+        headers.push(("x-axp-body-hash".to_owned(), hash.clone()));
     }
     if let Some(ct) = &item.content_type {
         headers.push(("content-type".to_owned(), ct.clone()));
@@ -734,7 +774,8 @@ mod tests {
     use super::{
         FetchedSubresource, OriginTuple, build_loopback_network_client,
         build_loopback_network_client_with_jar, build_subresource_headers, execute_host_post,
-        fetch_document_html, fetch_page_subresources, parse_origin, resolve_subresource_url,
+        fetch_document_html, fetch_page_subresources, fnv1a_64_hex, parse_origin,
+        resolve_subresource_url,
     };
 
     #[test]
@@ -746,6 +787,7 @@ mod tests {
             content_type: Some("application/json".to_owned()),
             body: br#"{"items":[]}"#.to_vec(),
             method: Some("GET".to_owned()),
+            body_hash: None,
         };
         let headers = build_subresource_headers(&item, 42);
         assert!(headers.contains(&("x-axp-kind".to_owned(), "fetch".to_owned())));
@@ -753,6 +795,7 @@ mod tests {
         assert!(headers.contains(&("x-axp-frame-id".to_owned(), "42".to_owned())));
         assert!(headers.contains(&("x-axp-method".to_owned(), "GET".to_owned())));
         assert!(headers.contains(&("content-type".to_owned(), "application/json".to_owned())));
+        assert!(!headers.iter().any(|(k, _)| k == "x-axp-body-hash"));
     }
 
     #[test]
@@ -764,6 +807,7 @@ mod tests {
             content_type: Some("application/json".to_owned()),
             body: br#"{"ok":true}"#.to_vec(),
             method: Some("POST".to_owned()),
+            body_hash: None,
         };
         let post_headers = build_subresource_headers(&post_item, 7);
         assert!(post_headers.contains(&("x-axp-method".to_owned(), "POST".to_owned())));
@@ -775,9 +819,55 @@ mod tests {
             content_type: None,
             body: Vec::new(),
             method: None,
+            body_hash: None,
         };
         let img_headers = build_subresource_headers(&img_item, 7);
         assert!(!img_headers.iter().any(|(k, _)| k == "x-axp-method"));
+    }
+
+    #[test]
+    fn build_subresource_headers_emits_body_hash_only_for_non_empty_body() {
+        let expected_hash = fnv1a_64_hex(b"a");
+        assert_eq!(expected_hash.as_deref(), Some("af63dc4c8601ec8c"));
+        assert_eq!(fnv1a_64_hex(b""), None);
+
+        let post_item = FetchedSubresource {
+            kind: WireSubresourceKind::Fetch,
+            raw_url: "/api/submit".to_owned(),
+            status: 200,
+            content_type: Some("application/json".to_owned()),
+            body: br#"{"ok":true}"#.to_vec(),
+            method: Some("POST".to_owned()),
+            body_hash: expected_hash,
+        };
+        let post_headers = build_subresource_headers(&post_item, 3);
+        assert!(
+            post_headers.contains(&("x-axp-body-hash".to_owned(), "af63dc4c8601ec8c".to_owned(),))
+        );
+
+        let empty_post_item = FetchedSubresource {
+            kind: WireSubresourceKind::Fetch,
+            raw_url: "/api/submit".to_owned(),
+            status: 200,
+            content_type: None,
+            body: Vec::new(),
+            method: Some("POST".to_owned()),
+            body_hash: fnv1a_64_hex(b""),
+        };
+        let empty_headers = build_subresource_headers(&empty_post_item, 3);
+        assert!(!empty_headers.iter().any(|(k, _)| k == "x-axp-body-hash"));
+
+        let get_item = FetchedSubresource {
+            kind: WireSubresourceKind::Fetch,
+            raw_url: "/api/items".to_owned(),
+            status: 200,
+            content_type: None,
+            body: Vec::new(),
+            method: Some("GET".to_owned()),
+            body_hash: None,
+        };
+        let get_headers = build_subresource_headers(&get_item, 3);
+        assert!(!get_headers.iter().any(|(k, _)| k == "x-axp-body-hash"));
     }
 
     #[test]
@@ -1146,6 +1236,7 @@ mod tests {
         assert_eq!(fetched[0].raw_url, "/api/items");
         assert_eq!(fetched[0].status, 201);
         assert_eq!(fetched[0].method.as_deref(), Some("POST"));
+        assert_eq!(fetched[0].body_hash, fnv1a_64_hex(br#"{"name":"widget"}"#));
         assert_eq!(fetched[0].body, br#"{"created":true}"#);
 
         let raw_req = captured.lock().expect("lock captured").clone();
@@ -1242,6 +1333,7 @@ mod tests {
         assert!(fetched[0].content_type.is_none());
         assert!(fetched[0].body.is_empty());
         assert_eq!(fetched[0].method.as_deref(), Some("POST"));
+        assert_eq!(fetched[0].body_hash, fnv1a_64_hex(br#"{"a":1}"#));
 
         assert_eq!(fetched[1].kind, WireSubresourceKind::Fetch);
         assert_eq!(fetched[1].raw_url, "javascript:void(0)");
@@ -1249,5 +1341,45 @@ mod tests {
         assert!(fetched[1].content_type.is_none());
         assert!(fetched[1].body.is_empty());
         assert_eq!(fetched[1].method.as_deref(), Some("GET"));
+        assert!(fetched[1].body_hash.is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_emits_status_zero_sentinel_when_https_disallowed() {
+        let client = build_loopback_network_client().expect("loopback client");
+        let base_url = "http://127.0.0.1:1/index.html";
+        let hints = vec![
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Fetch,
+                raw_url: "https://example.com/api".to_owned(),
+                method: Some("post".to_owned()),
+                headers: Vec::new(),
+                body: Some(b"a".to_vec()),
+            },
+            WireSubresourceHint::get(WireSubresourceKind::Fetch, "https://example.com/get"),
+            WireSubresourceHint::get(WireSubresourceKind::Image, "https://example.com/img.png"),
+        ];
+
+        let (fetched, failures) =
+            fetch_page_subresources(&client, base_url, hints, false, "default").await;
+
+        assert_eq!(failures, 2);
+        assert_eq!(fetched.len(), 2);
+
+        assert_eq!(fetched[0].kind, WireSubresourceKind::Fetch);
+        assert_eq!(fetched[0].raw_url, "https://example.com/api");
+        assert_eq!(fetched[0].status, 0);
+        assert!(fetched[0].content_type.is_none());
+        assert!(fetched[0].body.is_empty());
+        assert_eq!(fetched[0].method.as_deref(), Some("POST"));
+        assert_eq!(fetched[0].body_hash.as_deref(), Some("af63dc4c8601ec8c"));
+
+        assert_eq!(fetched[1].kind, WireSubresourceKind::Fetch);
+        assert_eq!(fetched[1].raw_url, "https://example.com/get");
+        assert_eq!(fetched[1].status, 0);
+        assert!(fetched[1].content_type.is_none());
+        assert!(fetched[1].body.is_empty());
+        assert_eq!(fetched[1].method.as_deref(), Some("GET"));
+        assert!(fetched[1].body_hash.is_none());
     }
 }
