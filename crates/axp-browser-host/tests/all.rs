@@ -5564,3 +5564,57 @@ fn update_manifest_verifies_ed25519_signature_and_artifact_sha256()
 
     Ok(())
 }
+
+#[test]
+fn keyring_manager_fallback_round_trip_and_redacted_debug() -> Result<(), HostError> {
+    use axp_browser_host::{FallbackVaultKeyring, KeyringBackend, KeyringManager};
+    use zeroize::Zeroizing;
+
+    struct UnavailableOsKeyring;
+
+    impl KeyringBackend for UnavailableOsKeyring {
+        fn store_secret(
+            &self,
+            _service: &str,
+            _account: &str,
+            _secret: &[u8],
+        ) -> Result<(), HostError> {
+            Err(HostError::Storage("no keyring daemon".to_owned()))
+        }
+
+        fn load_secret(
+            &self,
+            _service: &str,
+            _account: &str,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+            Err(HostError::Storage("no keyring daemon".to_owned()))
+        }
+
+        fn delete_secret(&self, _service: &str, _account: &str) -> Result<bool, HostError> {
+            Err(HostError::Storage("no keyring daemon".to_owned()))
+        }
+    }
+
+    let key = Zeroizing::new([0x42u8; 32]);
+    let fallback = FallbackVaultKeyring::in_memory(key)?;
+    let manager = KeyringManager::with_backends(Box::new(UnavailableOsKeyring), fallback);
+    let secret = b"super-secret-sync-token-9f8e7d";
+
+    manager.store_secret("axp-browser-sync", "default", secret)?;
+    let dbg = format!("{manager:?}");
+    assert!(!dbg.contains("super-secret-sync-token-9f8e7d"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    let loaded = manager
+        .load_secret("axp-browser-sync", "default")?
+        .expect("secret must round-trip through encrypted fallback");
+    assert_eq!(loaded.as_slice(), secret);
+
+    assert!(manager.delete_secret("axp-browser-sync", "default")?);
+    assert!(
+        manager
+            .load_secret("axp-browser-sync", "default")?
+            .is_none()
+    );
+    Ok(())
+}

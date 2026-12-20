@@ -673,3 +673,183 @@ fn settings_sync_panel_renders_light_and_dark_and_handles_actions() {
     let (_, dark_rgba) = render_browser_frame(&state, 1024, 680, None).expect("sync dark frame");
     assert_ne!(light_rgba, dark_rgba);
 }
+
+#[test]
+fn window_manager_detach_and_cross_window_move_preserve_state() {
+    use axp_browser_shell::WindowManager;
+
+    let mut mgr = WindowManager::new();
+    let w1 = mgr.create_window("work", Some("https://first.example.test"));
+    let t2 = {
+        let win = mgr.window_mut(w1).expect("window 1");
+        let id = win.open_tab("Second Tab", "https://second.example.test/page");
+        win.scroll_offsets.insert(id, (12.5, 420.0));
+        id
+    };
+    assert_eq!(mgr.window_count(), 1);
+
+    let w2 = mgr
+        .detach_tab_to_new_window(w1, t2)
+        .expect("detach tab into new window");
+    assert_eq!(mgr.window_count(), 2);
+    assert_eq!(mgr.active_window_id(), Some(w2));
+
+    let w2_state = mgr.window(w2).expect("window 2");
+    assert_eq!(w2_state.active_profile_id, "work");
+    let w2_tab = w2_state.active_tab().expect("detached active tab");
+    assert_eq!(w2_tab.url, "https://second.example.test/page");
+    assert_eq!(w2_tab.title, "Second Tab");
+    assert_eq!(
+        w2_state.scroll_offsets.get(&w2_tab.tab_id),
+        Some(&(12.5, 420.0))
+    );
+
+    let detached_id = w2_tab.tab_id;
+    assert!(mgr.move_tab_to_window(w2, detached_id, w1));
+    assert_eq!(
+        mgr.window_count(),
+        1,
+        "emptied non-last window should close"
+    );
+    let w1_state = mgr.window(w1).expect("window 1 remains");
+    let moved = w1_state.active_tab().expect("moved tab active");
+    assert_eq!(moved.url, "https://second.example.test/page");
+    assert_eq!(
+        w1_state.scroll_offsets.get(&moved.tab_id),
+        Some(&(12.5, 420.0))
+    );
+}
+
+#[test]
+fn context_menu_open_hit_test_dispatch_and_light_dark_render() {
+    use axp_browser_shell::{ContextMenuAction, ContextMenuState};
+
+    let mut state = ShellState::new("default", Some("https://example.test"));
+    assert!(!state.devtools.open);
+    state
+        .context_menu
+        .open_at(140.0, 120.0, Some("https://link.example.test".to_owned()));
+    assert!(state.context_menu.open);
+
+    let inspect_idx = state
+        .context_menu
+        .items
+        .iter()
+        .position(|a| *a == ContextMenuAction::InspectElement)
+        .expect("inspect element item");
+    let row = state
+        .context_menu
+        .item_rect(inspect_idx)
+        .expect("inspect row rect");
+    let hit = state
+        .context_menu
+        .hit_test(row.x as f32 + 10.0, row.y as f32 + 10.0);
+    assert_eq!(hit, Some(ContextMenuAction::InspectElement));
+
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        state.theme_mode = theme;
+        state.context_menu.open = false;
+        let (_, without_menu) =
+            render_browser_frame(&state, 960, 640, None).expect("frame without menu");
+        state
+            .context_menu
+            .open_at(140.0, 120.0, Some("https://link.example.test".to_owned()));
+        let (_, with_menu) = render_browser_frame(&state, 960, 640, None).expect("frame with menu");
+        assert_ne!(
+            without_menu, with_menu,
+            "context menu must render visibly in {theme:?} theme"
+        );
+    }
+
+    let copy_url = ContextMenuState::apply_action(
+        &mut state,
+        ContextMenuAction::CopyLink("https://link.example.test".to_owned()),
+    );
+    assert_eq!(copy_url.as_deref(), Some("https://link.example.test"));
+    assert!(!state.context_menu.open);
+
+    state.context_menu.open_at(140.0, 120.0, None);
+    let _ = ContextMenuState::apply_action(&mut state, ContextMenuAction::InspectElement);
+    assert!(state.devtools.open);
+    assert!(!state.context_menu.open);
+}
+
+#[test]
+fn file_dialog_validation_and_mock_round_trip() {
+    use std::path::PathBuf;
+
+    use axp_browser_shell::{
+        FileDialogBackend, FileDialogFilter, FileDialogMode, FileDialogRequest,
+        MockFileDialogBackend,
+    };
+
+    let bad_req = FileDialogRequest {
+        mode: FileDialogMode::OpenFile,
+        title: "   ".to_owned(),
+        default_path: None,
+        filters: Vec::new(),
+    };
+    assert!(bad_req.validate().is_err());
+
+    let bad_ext = FileDialogRequest {
+        mode: FileDialogMode::SaveFile,
+        title: "Save".to_owned(),
+        default_path: None,
+        filters: vec![FileDialogFilter {
+            name: "Bad".to_owned(),
+            extensions: vec!["../html".to_owned()],
+        }],
+    };
+    assert!(bad_ext.validate().is_err());
+
+    let mock = MockFileDialogBackend::with_responses([
+        Some(PathBuf::from("/tmp/opened.html")),
+        Some(PathBuf::from("/tmp/saved.html")),
+        None,
+    ]);
+    let open_req = FileDialogRequest {
+        mode: FileDialogMode::OpenFile,
+        title: "Open Page".to_owned(),
+        default_path: None,
+        filters: vec![FileDialogFilter {
+            name: "HTML".to_owned(),
+            extensions: vec!["html".to_owned(), "htm".to_owned()],
+        }],
+    };
+    let save_req = FileDialogRequest {
+        mode: FileDialogMode::SaveFile,
+        title: "Save Page".to_owned(),
+        default_path: Some(PathBuf::from("page.html")),
+        filters: open_req.filters.clone(),
+    };
+    assert_eq!(
+        mock.pick(&open_req).expect("mock open"),
+        Some(PathBuf::from("/tmp/opened.html"))
+    );
+    assert_eq!(
+        mock.pick(&save_req).expect("mock save"),
+        Some(PathBuf::from("/tmp/saved.html"))
+    );
+    assert_eq!(mock.pick(&open_req).expect("mock cancel"), None);
+    assert_eq!(mock.recorded_requests().len(), 3);
+}
+
+#[test]
+fn rendr_shell_compositor_sync_skips_static_redraws() {
+    use axp_browser_shell::{RendrShellCompositor, tokens_for_theme};
+
+    let state = ShellState::new("default", Some("https://example.test"));
+    let layout = compute_chrome_layout(&state, 640, 480);
+    let tokens = tokens_for_theme(ThemeMode::Light);
+    let mut comp = RendrShellCompositor::new(&layout, &tokens).expect("create compositor");
+
+    let first = comp.sync_frame(&layout, &tokens, None).expect("first sync");
+    assert!(first.dirty_tiles > 0);
+    assert_eq!(comp.last_dirty_tiles(), first.dirty_tiles);
+
+    let second = comp
+        .sync_frame(&layout, &tokens, None)
+        .expect("static sync");
+    assert_eq!(second.dirty_tiles, 0);
+    assert_eq!(comp.last_dirty_tiles(), 0);
+}

@@ -18,6 +18,7 @@ mod link_router;
 #[cfg(unix)]
 mod multi_process_adapter;
 mod oopif;
+mod os_keyring;
 mod permissions;
 mod process_pool;
 mod profile_registry;
@@ -77,6 +78,7 @@ pub use link_router::{
 #[cfg(unix)]
 pub use multi_process_adapter::MultiProcessEngine;
 pub use oopif::{OpenerEdge, OpenerOp, OpenerRegistry};
+pub use os_keyring::{FallbackVaultKeyring, KeyringBackend, KeyringManager, OsKeyringBackend};
 pub use permissions::{AgentGrantBroker, SitePermissionBroker};
 pub use process_pool::{
     BfCacheEntry, CoopCoepGroup, MAX_PROCESS_SLOTS, ProcessSlotId, ProcessSwapOutcome,

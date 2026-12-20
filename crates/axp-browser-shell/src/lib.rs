@@ -14,10 +14,12 @@ mod chrome_icons;
 mod chrome_overlays;
 mod chrome_paint;
 mod chrome_vector;
+mod context_menu;
 mod control;
 mod daily_data;
 mod devtools;
 mod error;
+mod file_dialog;
 mod gpu;
 mod gpu_video;
 mod interaction;
@@ -30,6 +32,7 @@ mod rendr_bridge;
 mod session_journal;
 mod sideband_bridge;
 mod tokens;
+mod window_manager;
 
 pub use a11y::{build_chrome_a11y_tree, pane_node_id, tab_node_id};
 pub use ai_drawer::{AiDrawerState, AiMessage, AiRole, ai_drawer_rect};
@@ -42,6 +45,7 @@ pub use chrome::{
     ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout, hit_test_chrome,
 };
 pub use chrome_paint::{render_browser_frame, render_browser_frame_with_interaction};
+pub use context_menu::{ContextMenuAction, ContextMenuState, draw_context_menu};
 pub use control::{
     ControlEndpoint, ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth,
     ShellControlCommand, ShellControlRequest, ShellControlResponse, decode_control_frame,
@@ -51,6 +55,10 @@ pub use control::{
 pub use daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry};
 pub use devtools::{DevToolsState, DevToolsTab};
 pub use error::ShellError;
+pub use file_dialog::{
+    FileDialogBackend, FileDialogFilter, FileDialogMode, FileDialogRequest, MockFileDialogBackend,
+    OsFileDialogBackend,
+};
 pub use gpu::{
     COPY_BYTES_PER_ROW_ALIGNMENT, GpuCompositor, PackedDamageUpload, align_bytes_per_row,
     clamp_damage_rect, pack_damage_subrect,
@@ -79,3 +87,4 @@ pub use tokens::{
     SIDEBAR_COMPACT_WIDTH, SIDEBAR_EXPANDED_WIDTH, TAB_RADIUS_PX, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT,
     ThemeTokens, derive_initials, derive_tint_rgb, ease_standard, profile_preset, tokens_for_theme,
 };
+pub use window_manager::{ShellWindowId, WindowManager};

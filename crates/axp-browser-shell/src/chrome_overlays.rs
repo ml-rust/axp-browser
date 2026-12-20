@@ -344,6 +344,16 @@ pub(crate) fn draw_overlays(buf: &mut [u8], cw: u32, ch: u32, ctx: &OverlayPaint
             alpha,
         );
     }
+    if state.context_menu.open {
+        crate::context_menu::draw_context_menu(
+            buf,
+            cw,
+            ch,
+            &state.context_menu,
+            state.theme_mode,
+            accent,
+        );
+    }
 }
 
 fn draw_command_palette(

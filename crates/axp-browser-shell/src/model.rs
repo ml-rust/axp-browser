@@ -10,6 +10,7 @@ use crate::{
     ai_drawer::AiDrawerState,
     bookmarks::BookmarkEntry,
     chrome::PixelRect,
+    context_menu::ContextMenuState,
     daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry},
     devtools::DevToolsState,
     error::ShellError,
@@ -406,6 +407,8 @@ pub struct ShellState {
     pub ai_drawer: AiDrawerState,
     /// Encrypted sync UI state for `browsr://settings#sync`.
     pub sync_ui: SyncSettingsUiState,
+    /// Right-click context menu overlay state.
+    pub context_menu: ContextMenuState,
     next_tab_id: u64,
 }
 
@@ -489,6 +492,7 @@ impl ShellState {
             extensions: Vec::new(),
             ai_drawer: AiDrawerState::new(),
             sync_ui: SyncSettingsUiState::default(),
+            context_menu: ContextMenuState::default(),
             next_tab_id: 2,
         };
         state.sync_from_settings();

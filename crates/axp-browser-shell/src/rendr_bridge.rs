@@ -26,6 +26,10 @@ pub struct RendrShellCompositor {
     damage: DamageTracker,
     compositor: CpuCompositor,
     surface: SurfaceBuffer,
+    width: u32,
+    height: u32,
+    last_dirty_tiles: usize,
+    last_scene_hash: Option<u64>,
 }
 
 impl RendrShellCompositor {
@@ -84,7 +88,80 @@ impl RendrShellCompositor {
             damage,
             compositor,
             surface,
+            width,
+            height,
+            last_dirty_tiles: 0,
+            last_scene_hash: None,
         })
+    }
+
+    /// Update layers when layout, theme tokens, or web-pane bytes change and composite dirty tiles.
+    ///
+    /// Skips layer mutations and redraws when the scene is static (`dirty_tiles == 0`).
+    pub fn sync_frame(
+        &mut self,
+        layout: &ChromeLayout,
+        tokens: &ThemeTokens,
+        web_pane: Option<(u32, u32, &[u8])>,
+    ) -> Result<CompositeStats, ShellError> {
+        let width = layout.window_w.clamp(1, MAX_SURFACE_DIM);
+        let height = layout.window_h.clamp(1, MAX_SURFACE_DIM);
+        if width != self.width || height != self.height {
+            *self = Self::new(layout, tokens)?;
+        }
+        let hash = compute_scene_hash(layout, tokens, web_pane);
+        if self.last_scene_hash == Some(hash) {
+            return self.composite_frame();
+        }
+        let root_rect = RectF::new(0.0, 0.0, width as f32, height as f32);
+        let toolbar_rect = pixel_to_rect_f(layout.omnibox);
+        let pane_rect = pixel_to_rect_f(layout.content);
+        self.tree
+            .update_bounds(ROOT_LAYER_ID, root_rect)
+            .map_err(|err| ShellError::Surface(err.to_string()))?;
+        self.tree
+            .update_content(
+                ROOT_LAYER_ID,
+                LayerContent::SolidColor(ColorRgba::from_srgb_u8(tokens.shell)),
+            )
+            .map_err(|err| ShellError::Surface(err.to_string()))?;
+        self.tree
+            .update_bounds(TOOLBAR_LAYER_ID, toolbar_rect)
+            .map_err(|err| ShellError::Surface(err.to_string()))?;
+        self.tree
+            .update_content(
+                TOOLBAR_LAYER_ID,
+                LayerContent::SolidColor(ColorRgba::from_srgb_u8(tokens.panel)),
+            )
+            .map_err(|err| ShellError::Surface(err.to_string()))?;
+        self.tree
+            .update_bounds(WEB_PANE_LAYER_ID, pane_rect)
+            .map_err(|err| ShellError::Surface(err.to_string()))?;
+        self.damage.mark_rect(root_rect);
+        if let Some((pw, ph, rgba)) = web_pane {
+            let pane = PixelRect {
+                x: layout.content.x,
+                y: layout.content.y,
+                width: pw,
+                height: ph,
+            };
+            self.update_web_pane_rgba(pane, Arc::from(rgba))?;
+        } else {
+            let content = LayerContent::SolidColor(ColorRgba::from_srgb_u8(tokens.canvas));
+            self.tree
+                .update_content(WEB_PANE_LAYER_ID, content)
+                .map_err(|err| ShellError::Surface(err.to_string()))?;
+            self.damage.mark_rect(pane_rect);
+        }
+        let stats = self.composite_frame()?;
+        self.last_scene_hash = Some(hash);
+        Ok(stats)
+    }
+
+    /// Return the dirty tile count produced by the most recent composite call.
+    #[must_use]
+    pub fn last_dirty_tiles(&self) -> usize {
+        self.last_dirty_tiles
     }
 
     /// Replace the web pane layer with an RGBA8 image buffer and record its dirty bounds.
@@ -130,6 +207,7 @@ impl RendrShellCompositor {
             .compositor
             .composite(&mut self.tree, &mut self.surface)
             .map_err(|err| ShellError::Surface(err.to_string()))?;
+        self.last_dirty_tiles = stats.dirty_tiles;
         self.damage.clear();
         Ok(stats)
     }
@@ -151,6 +229,44 @@ impl RendrShellCompositor {
     pub fn surface(&self) -> &SurfaceBuffer {
         &self.surface
     }
+}
+
+fn compute_scene_hash(
+    layout: &ChromeLayout,
+    tokens: &ThemeTokens,
+    web_pane: Option<(u32, u32, &[u8])>,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&layout.window_w.to_le_bytes());
+    mix(&layout.window_h.to_le_bytes());
+    mix(&layout.omnibox.x.to_le_bytes());
+    mix(&layout.omnibox.y.to_le_bytes());
+    mix(&layout.omnibox.width.to_le_bytes());
+    mix(&layout.omnibox.height.to_le_bytes());
+    mix(&layout.content.x.to_le_bytes());
+    mix(&layout.content.y.to_le_bytes());
+    mix(&layout.content.width.to_le_bytes());
+    mix(&layout.content.height.to_le_bytes());
+    mix(&tokens.shell);
+    mix(&tokens.panel);
+    mix(&tokens.canvas);
+    match web_pane {
+        Some((pw, ph, rgba)) => {
+            mix(&[1]);
+            mix(&pw.to_le_bytes());
+            mix(&ph.to_le_bytes());
+            mix(&(rgba.len() as u64).to_le_bytes());
+            mix(rgba);
+        }
+        None => mix(&[0]),
+    }
+    h
 }
 
 fn pixel_to_rect_f(rect: PixelRect) -> RectF {

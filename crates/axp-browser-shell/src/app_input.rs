@@ -4,8 +4,49 @@ use axp_browser_present::ViewerInputEvent;
 use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
+use crate::app::ShellLaunchConfig;
 use crate::internal_pages::{handle_internal_key, open_or_focus_settings};
 use crate::model::{ShellState, SplitAxis};
+
+impl std::fmt::Debug for ShellLaunchConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellLaunchConfig")
+            .field("profile", &self.profile)
+            .field("initial_url", &self.initial_url)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("sideband_socket", &self.sideband_socket)
+            .field("sideband_endpoint", &self.sideband_endpoint)
+            .field(
+                "surface_token",
+                &self.surface_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("control_socket", &self.control_socket)
+            .field("control_endpoint", &self.control_endpoint)
+            .field(
+                "control_token",
+                &self.control_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl Default for ShellLaunchConfig {
+    fn default() -> Self {
+        Self {
+            profile: "default".to_owned(),
+            initial_url: None,
+            width: 1280,
+            height: 720,
+            sideband_socket: None,
+            sideband_endpoint: None,
+            surface_token: None,
+            control_socket: None,
+            control_endpoint: None,
+            control_token: None,
+        }
+    }
+}
 
 /// Apply a primary-modifier keyboard shortcut (`Ctrl`/`Cmd`), returning `true` when handled.
 pub(crate) fn apply_primary_shortcut(
@@ -64,6 +105,41 @@ pub(crate) fn apply_primary_shortcut(
         state.custom_rule_editor_focused = false;
     }
     handled
+}
+
+/// Handle a key event while the right-click context menu is open (Escape closes it).
+pub(crate) fn apply_context_menu_key(state: &mut ShellState, event: &KeyEvent) -> bool {
+    if state.context_menu.open && matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+        state.context_menu.close();
+        return true;
+    }
+    false
+}
+
+/// Handle a pointer button press for the right-click context menu.
+///
+/// Right-click opens the menu at `(x, y)`. Left-click dispatches the hit action
+/// (or closes the menu when clicking outside). Returns `true` when consumed.
+pub(crate) fn apply_context_menu_pointer(
+    state: &mut ShellState,
+    x: f32,
+    y: f32,
+    is_right_press: bool,
+    is_left_press: bool,
+) -> bool {
+    if is_right_press {
+        state.context_menu.open_at(x, y, None);
+        return true;
+    }
+    if is_left_press && state.context_menu.open {
+        if let Some(action) = state.context_menu.hit_test(x, y) {
+            let _ = crate::context_menu::ContextMenuState::apply_action(state, action);
+        } else {
+            state.context_menu.close();
+        }
+        return true;
+    }
+    false
 }
 
 /// Handle a key event while the top-bar profile switcher popover is open.

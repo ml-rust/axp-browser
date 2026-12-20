@@ -14,8 +14,9 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::app_input::{
-    apply_find_bar_key, apply_internal_editor_key, apply_primary_shortcut,
-    apply_profile_switcher_key, translate_page_key,
+    apply_context_menu_key, apply_context_menu_pointer, apply_find_bar_key,
+    apply_internal_editor_key, apply_primary_shortcut, apply_profile_switcher_key,
+    translate_page_key,
 };
 use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
 use crate::chrome_icons::build_browsr_window_icon;
@@ -30,7 +31,9 @@ use crate::internal_pages::{
 };
 use crate::model::ShellState;
 use crate::omnibox::{OmniboxKeyOutcome, blur_omnibox_for_content_click, handle_omnibox_key};
+use crate::rendr_bridge::RendrShellCompositor;
 use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
+use crate::tokens::tokens_for_theme;
 
 /// Startup configuration for launching the desktop shell window.
 #[derive(Clone, PartialEq, Eq)]
@@ -57,46 +60,6 @@ pub struct ShellLaunchConfig {
     pub control_token: Option<String>,
 }
 
-impl std::fmt::Debug for ShellLaunchConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ShellLaunchConfig")
-            .field("profile", &self.profile)
-            .field("initial_url", &self.initial_url)
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("sideband_socket", &self.sideband_socket)
-            .field("sideband_endpoint", &self.sideband_endpoint)
-            .field(
-                "surface_token",
-                &self.surface_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("control_socket", &self.control_socket)
-            .field("control_endpoint", &self.control_endpoint)
-            .field(
-                "control_token",
-                &self.control_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish()
-    }
-}
-
-impl Default for ShellLaunchConfig {
-    fn default() -> Self {
-        Self {
-            profile: "default".to_owned(),
-            initial_url: None,
-            width: 1280,
-            height: 720,
-            sideband_socket: None,
-            sideband_endpoint: None,
-            surface_token: None,
-            control_socket: None,
-            control_endpoint: None,
-            control_token: None,
-        }
-    }
-}
-
 /// Cross-OS `winit` `ApplicationHandler` owning shell state, window, and GPU compositor.
 pub struct ShellApp {
     config: ShellLaunchConfig,
@@ -104,6 +67,7 @@ pub struct ShellApp {
     pub state: ShellState,
     window: Option<Arc<Window>>,
     compositor: Option<GpuCompositor>,
+    rendr_compositor: Option<RendrShellCompositor>,
     event_loop_proxy: Option<EventLoopProxy<ShellUserEvent>>,
     sideband: Option<SidebandBridgeHandle>,
     control_sender: Option<ControlSender>,
@@ -136,6 +100,7 @@ impl ShellApp {
             state,
             window: None,
             compositor: None,
+            rendr_compositor: None,
             event_loop_proxy: None,
             sideband: None,
             control_sender: None,
@@ -235,6 +200,7 @@ impl ShellApp {
             self.transform.height = phys_height;
         }
         self.transform.viewport_revision = self.transform.viewport_revision.saturating_add(1);
+        self.state.context_menu.viewport = Some((self.transform.width, self.transform.height));
     }
 
     fn hit_test_pointer(&self, phys_x: f64, phys_y: f64) -> Option<ChromeHitTarget> {
@@ -257,6 +223,10 @@ impl ShellApp {
             return;
         }
         if event.state != ElementState::Pressed {
+            return;
+        }
+        if apply_context_menu_key(&mut self.state, event) {
+            self.request_redraw_with_chrome();
             return;
         }
         if self.state.profile_switcher.open {
@@ -294,6 +264,7 @@ impl ShellApp {
     fn composite_and_upload(&mut self) -> Result<(), ShellError> {
         let width = self.transform.width.max(1);
         let height = self.transform.height.max(1);
+        self.state.context_menu.viewport = Some((width, height));
         let web_pane = self
             .latest_web_frame
             .as_ref()
@@ -305,6 +276,14 @@ impl ShellApp {
             height,
             web_pane,
         )?;
+        let tokens = tokens_for_theme(self.state.theme_mode);
+        let rc = match self.rendr_compositor.as_mut() {
+            Some(existing) => existing,
+            None => self
+                .rendr_compositor
+                .insert(RendrShellCompositor::new(&layout, &tokens)?),
+        };
+        let _ = rc.sync_frame(&layout, &tokens, web_pane)?;
         self.last_layout = Some(layout);
         if let Some(comp) = self.compositor.as_mut() {
             comp.upload_damage(
@@ -338,6 +317,15 @@ impl ShellApp {
             return;
         };
         let is_left_press = state == ElementState::Pressed && button == MouseButton::Left;
+        let is_right_press = state == ElementState::Pressed && button == MouseButton::Right;
+        let (cx, cy) = self.transform.physical_to_css(
+            self.last_pointer_phys.0 as f32,
+            self.last_pointer_phys.1 as f32,
+        );
+        if apply_context_menu_pointer(&mut self.state, cx, cy, is_right_press, is_left_press) {
+            self.request_redraw_with_chrome();
+            return;
+        }
         if is_left_press
             && self.state.profile_switcher.open
             && matches!(
@@ -353,8 +341,21 @@ impl ShellApp {
             self.request_redraw_with_chrome();
             return;
         }
+        if let ChromeHitTarget::ContentPane {
+            local_x, local_y, ..
+        } = hit
+        {
+            self.handle_content_pane_button(state, button, local_x, local_y);
+            return;
+        }
+        if is_left_press {
+            self.dispatch_chrome_left_click(hit);
+        }
+    }
+
+    fn dispatch_chrome_left_click(&mut self, hit: ChromeHitTarget) {
         match hit {
-            ChromeHitTarget::Tab(tab_id) if is_left_press => {
+            ChromeHitTarget::Tab(tab_id) => {
                 self.state.custom_rule_editor_focused = false;
                 let profile_id = self.state.active_profile_id.clone();
                 if let Some(ws_id) = self.state.active_workspace().map(|ws| ws.id.clone()) {
@@ -362,57 +363,54 @@ impl ShellApp {
                 }
                 self.request_redraw_with_chrome();
             }
-            ChromeHitTarget::Omnibox if is_left_press => {
+            ChromeHitTarget::Omnibox => {
                 self.state.custom_rule_editor_focused = false;
                 self.state.omnibox.focused = true;
                 self.request_redraw_with_chrome();
             }
-            ChromeHitTarget::ThemeToggle if is_left_press => {
+            ChromeHitTarget::ThemeToggle => {
                 toggle_theme_mode(&mut self.state);
                 self.request_redraw_with_chrome();
             }
-            ChromeHitTarget::SettingsButton if is_left_press => {
+            ChromeHitTarget::SettingsButton => {
                 open_or_focus_settings(&mut self.state);
                 self.request_redraw_with_chrome();
             }
-            ChromeHitTarget::Home if is_left_press => {
+            ChromeHitTarget::Home => {
                 self.state.open_home();
                 self.request_redraw_with_chrome();
             }
-            ChromeHitTarget::NewTabButton if is_left_press => {
+            ChromeHitTarget::NewTabButton => {
                 self.state.open_tab("New Tab", "about:blank");
                 self.request_redraw_with_chrome();
             }
-            ChromeHitTarget::LayoutToggle if is_left_press => {
+            ChromeHitTarget::LayoutToggle => {
                 self.state.cycle_tab_layout();
                 self.request_redraw_with_chrome();
             }
-            ChromeHitTarget::ProfileButton if is_left_press => {
+            ChromeHitTarget::ProfileButton => {
                 self.state.toggle_profile_switcher();
                 self.request_redraw_with_chrome();
             }
-            ChromeHitTarget::ProfileSwitcherItem(profile_id) if is_left_press => {
+            ChromeHitTarget::ProfileSwitcherItem(profile_id) => {
                 if self.state.select_profile(&profile_id) {
                     self.state.custom_rule_editor_focused = false;
                     self.request_redraw_with_chrome();
                 }
             }
-            ChromeHitTarget::ContentPane {
-                local_x, local_y, ..
-            } => {
-                self.handle_content_pane_button(state, button, local_x, local_y);
-            }
-            ChromeHitTarget::TakeoverBanner if is_left_press => {
+            ChromeHitTarget::TakeoverBanner => {
                 if let Some((tab_id, new_agent_active)) = self.toggle_active_tab_agent() {
                     self.send_takeover_command(tab_id, new_agent_active);
                     self.request_redraw_with_chrome();
                 }
             }
-            ChromeHitTarget::DevToolsTab(tab) if is_left_press => {
+            ChromeHitTarget::DevToolsTab(tab) => {
                 self.state.devtools.set_active_tab(tab);
                 self.request_redraw_with_chrome();
             }
-            _ => {}
+            ChromeHitTarget::ContentPane { .. }
+            | ChromeHitTarget::ChromeBackground
+            | ChromeHitTarget::DevToolsBody => {}
         }
     }
 
