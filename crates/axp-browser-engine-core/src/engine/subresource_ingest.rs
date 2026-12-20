@@ -5,7 +5,10 @@ use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
 
 use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::parse_html_chunked;
-use crate::js::{ChildFrameDoc, JsFetchResponse, JsRealmActor, ModuleFetchResponse, TurnState};
+use crate::js::{
+    ChildFrameDoc, JsFetchResponse, JsRealmActor, ModuleFetchResponse, TurnState,
+    parse_static_module_imports,
+};
 use crate::layout::compute_layout;
 use crate::subresource::CompletedSubresource;
 
@@ -198,14 +201,8 @@ impl CoreRenderer {
                 || frame.pending_script_urls.contains(&resolved);
             frame.pending_script_urls.remove(&resolved);
             frame.pending_script_urls.remove(raw_url);
-            let mut iframe_tracked = false;
-            for pending in frame.pending_iframes.values_mut() {
-                if pending.pending_script_urls.remove(&resolved)
-                    || pending.pending_script_urls.remove(raw_url)
-                {
-                    iframe_tracked = true;
-                }
-            }
+            let iframe_tracked =
+                mark_iframe_script_completed(frame, &resolved, raw_url, source, max_hints);
             if is_mod {
                 queue_module_static_imports(frame, &resolved, source, max_hints);
             }
@@ -288,23 +285,8 @@ impl CoreRenderer {
                     write_buf: String::new(),
                 },
             );
-            let mut missing_scripts = std::collections::HashSet::new();
-            for script_url in manifest.external_urls {
-                if frame.script_sources.contains_key(&script_url) {
-                    continue;
-                }
-                missing_scripts.insert(script_url.clone());
-                if frame.seen_subresource_urls.insert(script_url.clone())
-                    && frame.pending_tick_subresources.len() < max_hints
-                {
-                    frame
-                        .pending_tick_subresources
-                        .push(WireSubresourceHint::get(
-                            WireSubresourceKind::Script,
-                            script_url,
-                        ));
-                }
-            }
+            let missing_scripts =
+                collect_iframe_missing_scripts(frame, &manifest.entries, &resolved_url, max_hints);
             frame.pending_iframes.insert(
                 iframe_slot,
                 PendingIframeLoad {
@@ -340,7 +322,9 @@ impl CoreRenderer {
             let Some(pending) = frame.pending_iframes.remove(&iframe_slot) else {
                 continue;
             };
-            let mut classic_scripts = collect_iframe_scripts(frame, pending.pending_script_order);
+            let iframe_url = pending.resolved_url.clone();
+            let (mut classic_scripts, module_entries) =
+                collect_iframe_scripts(frame, &iframe_url, pending.pending_script_order);
             if let Some(child) = frame.child_frames.get_mut(&iframe_slot) {
                 child.loaded = true;
                 child.url = pending.resolved_url;
@@ -368,6 +352,7 @@ impl CoreRenderer {
                 iframe_slot,
                 pending.generation,
                 classic_scripts,
+                module_entries,
                 limits,
                 Some(url),
                 fetch_cache.clone(),
@@ -388,15 +373,203 @@ impl CoreRenderer {
     }
 }
 
-fn collect_iframe_scripts(
-    frame: &super::frame_state::FrameState,
-    entries: Vec<PendingScriptEntry>,
-) -> Vec<String> {
-    let mut scripts = Vec::new();
+fn collect_iframe_missing_scripts(
+    frame: &mut super::frame_state::FrameState,
+    entries: &[PendingScriptEntry],
+    iframe_url: &str,
+    max_hints: usize,
+) -> std::collections::HashSet<String> {
+    let mut missing = std::collections::HashSet::new();
+    let mut new_hints = Vec::new();
+    let budget = max_hints.saturating_sub(frame.pending_tick_subresources.len());
     for entry in entries {
         match entry {
-            PendingScriptEntry::InlineClassic(src) | PendingScriptEntry::InlineModule(src) => {
-                scripts.push(src);
+            PendingScriptEntry::ExternalModule { resolved_url, .. } => {
+                if let Some(src) = frame
+                    .module_sources
+                    .get(resolved_url)
+                    .map(|m| m.source.clone())
+                {
+                    let rem = budget.saturating_sub(new_hints.len());
+                    queue_iframe_module_imports(
+                        &frame.import_map,
+                        &frame.module_sources,
+                        &mut frame.seen_subresource_urls,
+                        &mut missing,
+                        &mut new_hints,
+                        resolved_url,
+                        &src,
+                        rem,
+                    );
+                } else {
+                    push_missing_script(
+                        resolved_url,
+                        &mut missing,
+                        &mut frame.seen_subresource_urls,
+                        &mut new_hints,
+                        budget,
+                    );
+                }
+            }
+            PendingScriptEntry::ExternalClassic { resolved_url, .. }
+            | PendingScriptEntry::ExternalDefer { resolved_url, .. } => {
+                if !frame.script_sources.contains_key(resolved_url) {
+                    push_missing_script(
+                        resolved_url,
+                        &mut missing,
+                        &mut frame.seen_subresource_urls,
+                        &mut new_hints,
+                        budget,
+                    );
+                }
+            }
+            PendingScriptEntry::InlineModule(src) => {
+                let rem = budget.saturating_sub(new_hints.len());
+                queue_iframe_module_imports(
+                    &frame.import_map,
+                    &frame.module_sources,
+                    &mut frame.seen_subresource_urls,
+                    &mut missing,
+                    &mut new_hints,
+                    iframe_url,
+                    src,
+                    rem,
+                );
+            }
+            PendingScriptEntry::InlineClassic(_) | PendingScriptEntry::ImportMap(_) => {}
+        }
+    }
+    frame.pending_tick_subresources.extend(new_hints);
+    missing
+}
+
+fn push_missing_script(
+    url: &str,
+    missing: &mut std::collections::HashSet<String>,
+    seen: &mut std::collections::HashSet<String>,
+    new_hints: &mut Vec<WireSubresourceHint>,
+    budget: usize,
+) {
+    if new_hints.len() < budget && !missing.contains(url) && seen.insert(url.to_owned()) {
+        missing.insert(url.to_owned());
+        new_hints.push(WireSubresourceHint::get(
+            WireSubresourceKind::Script,
+            url.to_owned(),
+        ));
+    }
+}
+
+fn mark_iframe_script_completed(
+    frame: &mut crate::engine::frame_state::FrameState,
+    resolved: &str,
+    raw_url: &str,
+    source: &str,
+    max_hints: usize,
+) -> bool {
+    let mut iframe_tracked = false;
+    let mut queues: Vec<(u32, String)> = Vec::new();
+    for (&slot, pending) in &mut frame.pending_iframes {
+        if pending.pending_script_urls.remove(resolved)
+            || pending.pending_script_urls.remove(raw_url)
+        {
+            iframe_tracked = true;
+            if !is_classic_iframe_entry(&pending.pending_script_order, raw_url, resolved) {
+                queues.push((slot, resolved.to_owned()));
+            }
+        }
+    }
+    for (slot, mod_url) in queues {
+        let mut new_hints = Vec::new();
+        if let Some(pending) = frame.pending_iframes.get_mut(&slot) {
+            queue_iframe_module_imports(
+                &frame.import_map,
+                &frame.module_sources,
+                &mut frame.seen_subresource_urls,
+                &mut pending.pending_script_urls,
+                &mut new_hints,
+                &mod_url,
+                source,
+                max_hints.saturating_sub(frame.pending_tick_subresources.len()),
+            );
+        }
+        frame.pending_tick_subresources.extend(new_hints);
+    }
+    iframe_tracked
+}
+
+fn is_classic_iframe_entry(
+    entries: &[PendingScriptEntry],
+    raw_url: &str,
+    resolved_url: &str,
+) -> bool {
+    entries.iter().any(|entry| match entry {
+        PendingScriptEntry::ExternalClassic {
+            raw_url: r,
+            resolved_url: res,
+        }
+        | PendingScriptEntry::ExternalDefer {
+            raw_url: r,
+            resolved_url: res,
+        } => r == raw_url || res == resolved_url,
+        _ => false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_iframe_module_imports(
+    import_map: &crate::js::ImportMap,
+    module_sources: &std::collections::HashMap<String, ModuleFetchResponse>,
+    seen_urls: &mut std::collections::HashSet<String>,
+    pending_urls: &mut std::collections::HashSet<String>,
+    new_hints: &mut Vec<WireSubresourceHint>,
+    root_url: &str,
+    root_source: &str,
+    hint_budget: usize,
+) {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![(root_url.to_owned(), root_source.to_owned())];
+    while let Some((mod_url, src)) = stack.pop() {
+        if !visited.insert(mod_url.clone()) {
+            continue;
+        }
+        for spec in parse_static_module_imports(&src) {
+            let Some(resolved) = import_map.resolve(&spec, Some(&mod_url)) else {
+                continue;
+            };
+            if let Some(cached) = module_sources.get(&resolved) {
+                if !visited.contains(&resolved) {
+                    stack.push((resolved, cached.source.clone()));
+                }
+                continue;
+            }
+            if new_hints.len() < hint_budget
+                && !pending_urls.contains(&resolved)
+                && seen_urls.insert(resolved.clone())
+            {
+                pending_urls.insert(resolved.clone());
+                new_hints.push(WireSubresourceHint::get(
+                    WireSubresourceKind::Script,
+                    resolved,
+                ));
+            }
+        }
+    }
+}
+
+fn collect_iframe_scripts(
+    frame: &super::frame_state::FrameState,
+    iframe_url: &str,
+    entries: Vec<PendingScriptEntry>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut classic = Vec::new();
+    let mut modules = Vec::new();
+    for entry in entries {
+        match entry {
+            PendingScriptEntry::InlineClassic(src) => {
+                classic.push(src);
+            }
+            PendingScriptEntry::InlineModule(src) => {
+                modules.push((iframe_url.to_owned(), src));
             }
             PendingScriptEntry::ExternalClassic {
                 raw_url,
@@ -411,7 +584,7 @@ fn collect_iframe_scripts(
                     .get(&resolved_url)
                     .or_else(|| frame.script_sources.get(&raw_url))
                 {
-                    scripts.push(src.clone());
+                    classic.push(src.clone());
                 }
             }
             PendingScriptEntry::ExternalModule {
@@ -424,13 +597,13 @@ fn collect_iframe_scripts(
                     .or_else(|| frame.module_sources.get(&raw_url))
                     .map(|m| m.source.clone())
                 {
-                    scripts.push(src);
+                    modules.push((resolved_url, src));
                 }
             }
             PendingScriptEntry::ImportMap(_) => {}
         }
     }
-    scripts
+    (classic, modules)
 }
 
 #[cfg(test)]

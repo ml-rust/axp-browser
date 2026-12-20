@@ -13,6 +13,7 @@ use crate::js::backend::{JsFetchResponse, JsLimits, JsRunOutcome, StoragePair, W
 use crate::js::dom_bridge::{FetchCacheKey, dispatch_lifecycle_event, with_bridge};
 use crate::js::events::dispatch_event_with_key;
 use crate::js::iframe::{dispatch_iframe_lifecycle_and_load, eval_child_script_in_context};
+use crate::js::iframe_lifecycle::eval_child_module_in_context;
 use crate::js::modules::evaluate_module_source_with_loader;
 use crate::js::observer::drain_mutation_observers;
 use crate::js::realm::FrameJsRealm;
@@ -295,6 +296,7 @@ impl FrameJsRealm {
         iframe_slot: u32,
         generation: u32,
         classic_scripts: &[String],
+        module_entries: &[(String, String)],
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
@@ -322,12 +324,33 @@ impl FrameJsRealm {
                 )),
             );
         };
+        let loader = self.module_loader.as_ref();
+        if !module_entries.is_empty()
+            && let Some(ldr) = loader
+        {
+            ldr.register_sources_from_map(&self.module_sources);
+        }
         let mut scripts_executed = 0usize;
         let res = (|| -> Result<(), CoreEngineError> {
             for src in classic_scripts {
                 watchdog.check()?;
                 eval_child_script_in_context(context, iframe_slot, generation, src)
                     .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+                scripts_executed = scripts_executed.saturating_add(1);
+                drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
+            }
+            for (entry_url, src) in module_entries {
+                watchdog.check()?;
+                eval_child_module_in_context(
+                    context,
+                    iframe_slot,
+                    generation,
+                    entry_url,
+                    src,
+                    loader,
+                    shared,
+                    Some(&watchdog),
+                )?;
                 scripts_executed = scripts_executed.saturating_add(1);
                 drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
             }

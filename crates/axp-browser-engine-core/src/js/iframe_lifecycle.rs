@@ -1,6 +1,9 @@
 //! Same-origin `<iframe>` lifecycle: `document.open`/`write`/`close`, child script
 //! evaluation, lifecycle listener dispatch, and parent `onload` firing.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use boa_engine::object::ObjectInitializer;
 use boa_engine::property::Attribute;
 use boa_engine::{
@@ -8,13 +11,16 @@ use boa_engine::{
 };
 
 use crate::dom::parse_html_chunked;
-use crate::js::dom_bridge::with_bridge;
+use crate::error::CoreEngineError;
+use crate::js::backend::WatchdogTimer;
+use crate::js::dom_bridge::{DomBridgeState, with_bridge};
 use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::{
     ABOUT_BLANK_HTML, ChildListener, ChildWindowHandle, ChildWindowStore, ensure_child_frame_doc,
     get_or_create_child_document, get_or_create_child_window, read_doc_id, swap_active_doc,
 };
+use crate::js::modules::{ImportMapModuleLoader, evaluate_module_source_with_loader};
 
 fn require_child_window_key(this: &JsValue) -> JsResult<(u32, u32)> {
     this.as_object()
@@ -289,6 +295,73 @@ pub(crate) fn eval_child_script_in_context(
     }
     let _ = with_bridge(context, |state| {
         let _ = swap_active_doc(state, prev_doc);
+    });
+    result
+}
+
+/// Evaluate an ES module scoped to child iframe `(iframe_slot, generation)`.
+///
+/// Temporarily points `active_doc`, `globalThis.document`, `globalThis.location`,
+/// `globalThis.window`, and `globalThis.self` at the child iframe's browsing context
+/// and restores them unconditionally afterward.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_child_module_in_context(
+    context: &mut Context,
+    iframe_slot: u32,
+    generation: u32,
+    entry_url: &str,
+    source: &str,
+    loader: Option<&Rc<ImportMapModuleLoader>>,
+    shared: &Rc<RefCell<DomBridgeState>>,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    let child_win = get_or_create_child_window(context, iframe_slot, generation)
+        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    let child_doc = get_or_create_child_document(context, iframe_slot, generation)
+        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    let child_loc = child_win
+        .get(js_string!("location"), context)
+        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    let prev_doc_id = with_bridge(context, |state| {
+        ensure_child_frame_doc(state, iframe_slot, generation);
+        swap_active_doc(state, Some(iframe_slot))
+    })
+    .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    let global = context.global_object();
+    let doc_key = js_string!("document");
+    let loc_key = js_string!("location");
+    let win_key = js_string!("window");
+    let self_key = js_string!("self");
+    let prev_doc = global.get(doc_key.clone(), context).ok();
+    let prev_loc = global.get(loc_key.clone(), context).ok();
+    let prev_win = global.get(win_key.clone(), context).ok();
+    let prev_self = global.get(self_key.clone(), context).ok();
+    let _ = global.set(doc_key.clone(), child_doc, false, context);
+    let _ = global.set(loc_key.clone(), child_loc, false, context);
+    let _ = global.set(win_key.clone(), child_win.clone(), false, context);
+    let _ = global.set(self_key.clone(), child_win, false, context);
+    let result = evaluate_module_source_with_loader(
+        source,
+        Some(entry_url),
+        loader,
+        shared,
+        context,
+        watchdog,
+    );
+    if let Some(prev) = prev_doc {
+        let _ = global.set(doc_key, prev, false, context);
+    }
+    if let Some(prev) = prev_loc {
+        let _ = global.set(loc_key, prev, false, context);
+    }
+    if let Some(prev) = prev_win {
+        let _ = global.set(win_key, prev, false, context);
+    }
+    if let Some(prev) = prev_self {
+        let _ = global.set(self_key, prev, false, context);
+    }
+    let _ = with_bridge(context, |state| {
+        let _ = swap_active_doc(state, prev_doc_id);
     });
     result
 }
