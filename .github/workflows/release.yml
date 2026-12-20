@@ -1,0 +1,252 @@
+name: Release
+
+permissions:
+  contents: write
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel for update manifests
+        required: false
+        default: stable
+        type: choice
+        options:
+          - stable
+          - beta
+          - nightly
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-package:
+    name: Build & Package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive_ext: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+            archive_ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+            archive_ext: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel || 'stable' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          fi
+          CHANNEL="${INPUT_CHANNEL}"
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "published_at=${PUBLISHED_AT}" >> "$GITHUB_OUTPUT"
+
+      - name: Build headless release binary
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_EXT: ${{ matrix.ext }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${MATRIX_TARGET}" -p axp-browser-bin
+          mkdir -p dist/bin
+          cp "target/${MATRIX_TARGET}/release/axp-browser${MATRIX_EXT}" "dist/bin/axp-browser-headless${MATRIX_EXT}"
+
+      - name: Build desktop release binary
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_EXT: ${{ matrix.ext }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${MATRIX_TARGET}" -p axp-browser-bin --features desktop
+          cp "target/${MATRIX_TARGET}/release/axp-browser${MATRIX_EXT}" "dist/bin/axp-browser${MATRIX_EXT}"
+
+      - name: Package Linux artifact
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_DIR="dist/browsr-${VERSION}-${MATRIX_TARGET}"
+          mkdir -p "$PKG_DIR"
+          cp dist/bin/axp-browser "$PKG_DIR/axp-browser"
+          cp dist/bin/axp-browser-headless "$PKG_DIR/axp-browser-headless"
+          cp packaging/linux/browsr.desktop "$PKG_DIR/browsr.desktop"
+          ARTIFACT="browsr-${VERSION}-${MATRIX_TARGET}.tar.gz"
+          tar -C dist -czf "dist/$ARTIFACT" "$(basename "$PKG_DIR")"
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+        id: pkg_linux
+
+      - name: Package macOS artifact
+        if: matrix.os == 'macos-latest'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_DIR="dist/Browsr.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp dist/bin/axp-browser "$APP_DIR/Contents/MacOS/axp-browser"
+          cp dist/bin/axp-browser-headless "$APP_DIR/Contents/MacOS/axp-browser-headless"
+          cp packaging/macos/Info.plist "$APP_DIR/Contents/Info.plist"
+          ARTIFACT="browsr-${VERSION}-${MATRIX_TARGET}.tar.gz"
+          tar -C dist -czf "dist/$ARTIFACT" "Browsr.app"
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+        id: pkg_macos
+
+      - name: Package Windows artifact
+        if: matrix.os == 'windows-latest'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_NAME="browsr-${VERSION}-${MATRIX_TARGET}"
+          PKG_DIR="dist/${PKG_NAME}"
+          mkdir -p "$PKG_DIR"
+          cp dist/bin/axp-browser.exe "$PKG_DIR/axp-browser.exe"
+          cp dist/bin/axp-browser-headless.exe "$PKG_DIR/axp-browser-headless.exe"
+          cp packaging/windows/browsr.wxs "$PKG_DIR/browsr.wxs"
+          ARTIFACT="${PKG_NAME}.zip"
+          python3 -c "import shutil, sys; shutil.make_archive(sys.argv[1], 'zip', 'dist', sys.argv[2])" "dist/${PKG_NAME}" "${PKG_NAME}"
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+        id: pkg_windows
+
+      - name: Compute SHA-256 checksum and generate update manifest
+        env:
+          BROWSR_UPDATE_SIGNING_KEY: ${{ secrets.BROWSR_UPDATE_SIGNING_KEY }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          PLATFORM: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          PUBLISHED_AT: ${{ steps.meta.outputs.published_at }}
+          GITHUB_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARTIFACT="browsr-${VERSION}-${PLATFORM}.${ARCHIVE_EXT}"
+          ARTIFACT_PATH="dist/$ARTIFACT"
+          SHA256="$(python3 -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" "$ARTIFACT_PATH")"
+          printf "%s  %s\n" "$SHA256" "$ARTIFACT" > "dist/$ARTIFACT.sha256"
+
+          ARTIFACT_URL="https://github.com/${GITHUB_REPO}/releases/download/v${VERSION}/${ARTIFACT}"
+          export ARTIFACT_URL SHA256
+
+          if [[ "${REF_NAME}" == refs/tags/v* && -z "${BROWSR_UPDATE_SIGNING_KEY}" ]]; then
+            echo "error: BROWSR_UPDATE_SIGNING_KEY must be set for tagged releases (${REF_NAME})" >&2
+            exit 1
+          fi
+
+          if [[ -n "${BROWSR_UPDATE_SIGNING_KEY}" ]]; then
+            python3 -m pip install --quiet cryptography
+          fi
+
+          python3 - <<'PY'
+          import json, os, struct
+
+          version = os.environ["VERSION"]
+          channel = os.environ["CHANNEL"]
+          platform = os.environ["PLATFORM"]
+          artifact_url = os.environ["ARTIFACT_URL"]
+          sha256_hex = os.environ["SHA256"]
+          published_at = os.environ["PUBLISHED_AT"]
+
+          signature_hex = "0" * 128
+          key_hex = os.environ.get("BROWSR_UPDATE_SIGNING_KEY", "").strip()
+          if key_hex:
+              payload = bytearray(b"axp-browser-update-manifest-v1\x00")
+              for field in (version, channel, platform, artifact_url, sha256_hex, published_at):
+                  data = field.encode("utf-8")
+                  payload.extend(struct.pack(">Q", len(data)))
+                  payload.extend(data)
+              try:
+                  from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+                  seed = bytes.fromhex(key_hex)
+                  if len(seed) != 32:
+                      raise SystemExit("BROWSR_UPDATE_SIGNING_KEY must be a 32-byte hex seed")
+                  sig = Ed25519PrivateKey.from_private_bytes(seed).sign(bytes(payload))
+                  signature_hex = sig.hex()
+              except ImportError as exc:
+                  raise SystemExit(f"Ed25519 signing requested but cryptography package is unavailable: {exc}")
+
+          manifest = {
+              "version": version,
+              "channel": channel,
+              "platform": platform,
+              "artifact_url": artifact_url,
+              "sha256_hex": sha256_hex,
+              "published_at": published_at,
+              "signature_hex": signature_hex,
+          }
+          with open(f"dist/update-manifest-{platform}.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - name: Upload platform release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/browsr-${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.archive_ext }}
+            dist/browsr-${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.archive_ext }}.sha256
+            dist/update-manifest-${{ matrix.target }}.json
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-and-package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

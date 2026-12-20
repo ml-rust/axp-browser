@@ -27,8 +27,8 @@ pub use profile::{
     DEFAULT_MAX_OPEN_FDS, KERNEL_SETUP_ORDER, RendererLimits, SandboxProfile, SandboxStage,
 };
 pub use sandboxr_bridge::{
-    build_sandboxr_policy, build_windows_sandbox_config, generate_seatbelt_profile,
-    probe_cross_os_sandbox,
+    apply_cross_os_sandbox, build_sandboxr_policy, build_windows_sandbox_config,
+    generate_seatbelt_profile, probe_cross_os_sandbox,
 };
 #[cfg(target_os = "linux")]
 pub use seccomp::{build_renderer_seccomp_filter, install_seccomp_filter};

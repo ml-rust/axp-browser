@@ -92,4 +92,10 @@ fn sandboxr_bridge_policy_and_cross_os_configs() {
     assert!(win.restricted_token);
     assert!(!win.allow_network_capability);
     assert_eq!(win.active_process_limit, Some(1));
+
+    let insecure = SandboxProfile {
+        deny_unix_sockets: false,
+        ..SandboxProfile::default()
+    };
+    assert!(axp_browser_sandbox::apply_cross_os_sandbox(&insecure).is_err());
 }
