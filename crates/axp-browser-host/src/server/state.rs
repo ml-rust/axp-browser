@@ -14,7 +14,7 @@ use zeroize::Zeroize;
 use crate::activation::UserActivationState;
 use crate::adapter::EngineAdapter;
 use crate::cache::ObservationCache;
-use crate::control::ControlArbiter;
+use crate::control::{ControlArbiter, InFlightGuard, InFlightOp, TabInFlightTracker};
 use crate::error::HostError;
 use crate::frame_tree::{FrameEntry, FrameTree, RectF32};
 use crate::oopif::OpenerRegistry;
@@ -51,6 +51,8 @@ pub struct TabRecord {
     pub viewport_rev: u64,
     /// Per-tab human/agent control arbiter.
     pub arbiter: ControlArbiter,
+    /// Per-tab tracker for in-flight agent dispatches awaiting IPC completion.
+    pub in_flight: Arc<StdMutex<TabInFlightTracker>>,
     /// Ephemeral CSPRNG token bound to the currently attached visual surface, if any.
     pub surface_token: Option<String>,
 }
@@ -561,6 +563,29 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             .get(&tab_id)
             .cloned()
             .ok_or(HostError::UnknownTab(tab_id))
+    }
+
+    /// Check agent dispatch under the `tabs` lock and register `op` in `in_flight` before any IPC
+    /// `.await`.
+    pub async fn try_begin_agent_dispatch(
+        &self,
+        tab_id: u64,
+        expected_gen: Option<u64>,
+        mut op: InFlightOp,
+    ) -> Result<(TabRecord, u64, InFlightGuard), HostError> {
+        let tabs = self.tabs.lock().await;
+        let tab = tabs.get(&tab_id).ok_or(HostError::UnknownTab(tab_id))?;
+        tab.arbiter.check_agent_dispatch(expected_gen)?;
+        let control_gen = tab.arbiter.control_generation();
+        op.control_generation = control_gen;
+        op.document_epoch = tab.document_epoch;
+        let dispatch_id = tab
+            .in_flight
+            .lock()
+            .map_err(|_| HostError::Server("in_flight lock poisoned".to_owned()))?
+            .register(op);
+        let guard = InFlightGuard::new(Arc::clone(&tab.in_flight), dispatch_id);
+        Ok((tab.clone(), control_gen, guard))
     }
 
     /// Update the watermark fields (`mutation_seq`, `cursor`) of an existing tab.

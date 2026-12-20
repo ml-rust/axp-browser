@@ -494,12 +494,24 @@ impl EngineAdapter for MultiProcessEngine {
             }
             state.processes.values().cloned().collect()
         };
-        let mut acked = control_generation;
+        let mut min_acked: Option<u64> = None;
+        let mut first_err: Option<HostError> = None;
         for renderer in renderers {
-            let child_ack = renderer.push_control_generation(control_generation).await?;
-            acked = acked.max(child_ack);
+            match renderer.push_control_generation(control_generation).await {
+                Ok(child_ack) => {
+                    min_acked = Some(min_acked.map_or(child_ack, |cur| cur.min(child_ack)));
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
-        Ok(acked)
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(min_acked.unwrap_or(control_generation)),
+        }
     }
 
     async fn capture(

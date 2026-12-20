@@ -38,7 +38,10 @@ pub use cache::{
     DEFAULT_SETTLE_QUIET_WINDOW_MS, MAX_SETTLE_MAX_WAIT_MS, MAX_SETTLE_QUIET_WINDOW_MS,
     ObservationCache, ObserveConsistency,
 };
-pub use control::{ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, host_protocol_version};
+pub use control::{
+    ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, InFlightGuard, InFlightOp, TabInFlightTracker,
+    TakeoverPhase, host_protocol_version,
+};
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
 #[cfg(unix)]

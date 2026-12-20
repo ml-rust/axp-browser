@@ -1,5 +1,7 @@
 //! Crash-safe bounded action batch executor backed by `ReceiptLedger` and `ControlArbiter`.
 
+use std::future::Future;
+
 use axp_browser_ipc::WireActionOp;
 use axp_browser_net::sha256_hex;
 use axp_browser_proto::{ActionReceipt, ActionStatus};
@@ -191,22 +193,44 @@ pub async fn execute_bounded_batch<E: EngineAdapter>(
     expected_control_gen: u64,
     steps: &[BatchStep],
 ) -> Result<BatchResult, HostError> {
+    execute_bounded_batch_with_guard(
+        engine,
+        ledger,
+        batch_op_id,
+        base_op_seq,
+        expected_control_gen,
+        steps,
+        |_step_idx, _step_op_id, _step_op_seq| async move {
+            arbiter.check_agent_dispatch(Some(expected_control_gen))
+        },
+    )
+    .await
+}
+
+/// Execute a bounded action batch using a caller-supplied per-step dispatch guard.
+///
+/// The guard runs immediately before each step's receipt check and action dispatch. Returning
+/// `HumanControlActive` or `StaleControlGeneration` stops the batch early with
+/// `"control_generation_changed"`. The returned guard stays alive until the step's outcome is
+/// persisted.
+pub(crate) async fn execute_bounded_batch_with_guard<E, G, F, Fut>(
+    engine: &E,
+    ledger: &ReceiptLedger,
+    batch_op_id: &str,
+    base_op_seq: u64,
+    expected_control_gen: u64,
+    steps: &[BatchStep],
+    mut acquire_step_guard: F,
+) -> Result<BatchResult, HostError>
+where
+    E: EngineAdapter,
+    F: FnMut(usize, String, u64) -> Fut,
+    Fut: Future<Output = Result<G, HostError>>,
+{
     validate_batch(batch_op_id, base_op_seq, steps)?;
 
     let mut receipts = Vec::with_capacity(steps.len());
     for (step_idx, step) in steps.iter().enumerate() {
-        if arbiter
-            .check_agent_dispatch(Some(expected_control_gen))
-            .is_err()
-        {
-            return Ok(stop_batch(
-                batch_op_id,
-                expected_control_gen,
-                receipts,
-                "control_generation_changed".to_owned(),
-            ));
-        }
-
         let step_op_id = derive_step_op_id(batch_op_id, step_idx);
         let step_op_seq = base_op_seq.checked_add(step_idx as u64).ok_or_else(|| {
             HostError::InvalidParams(format!(
@@ -214,58 +238,37 @@ pub async fn execute_bounded_batch<E: EngineAdapter>(
             ))
         })?;
 
-        match ledger.begin_dispatch(&step_op_id, step_op_seq)? {
-            DispatchDecision::Existing(existing) => {
-                let status = existing.status;
-                receipts.push(existing);
-                if status != ActionStatus::Verified {
-                    return Ok(stop_batch(
-                        batch_op_id,
-                        expected_control_gen,
-                        receipts,
-                        format!("replayed_non_verified_step_{step_idx}"),
-                    ));
-                }
-            }
-            DispatchDecision::RejectedExpired { op_seq, watermark } => {
-                let rejected = ActionReceipt {
-                    op_id: step_op_id,
-                    op_seq,
-                    status: ActionStatus::Rejected,
-                    reason: Some(format!(
-                        "op_seq {op_seq} is at or below evicted watermark {watermark}"
-                    )),
-                    document_epoch: step.expected_doc_epoch,
-                };
-                receipts.push(rejected);
+        let step_guard = match acquire_step_guard(step_idx, step_op_id.clone(), step_op_seq).await {
+            Ok(guard) => guard,
+            Err(
+                HostError::HumanControlActive { .. } | HostError::StaleControlGeneration { .. },
+            ) => {
                 return Ok(stop_batch(
                     batch_op_id,
                     expected_control_gen,
                     receipts,
-                    format!("step_{step_idx}_expired"),
+                    "control_generation_changed".to_owned(),
                 ));
             }
-            DispatchDecision::Proceed => {
-                let (receipt, stop_reason) = dispatch_fresh_step(
-                    engine,
-                    ledger,
-                    step,
-                    step_op_id,
-                    step_op_seq,
-                    expected_control_gen,
-                    step_idx,
-                )
-                .await?;
-                receipts.push(receipt);
-                if let Some(reason) = stop_reason {
-                    return Ok(stop_batch(
-                        batch_op_id,
-                        expected_control_gen,
-                        receipts,
-                        reason,
-                    ));
-                }
-            }
+            Err(err) => return Err(err),
+        };
+
+        let ctx = GuardedStep {
+            step,
+            op_id: step_op_id,
+            op_seq: step_op_seq,
+            expected_control_gen,
+            step_idx,
+        };
+        let (receipt, stop_reason) = run_guarded_step(engine, ledger, ctx, step_guard).await?;
+        receipts.push(receipt);
+        if let Some(reason) = stop_reason {
+            return Ok(stop_batch(
+                batch_op_id,
+                expected_control_gen,
+                receipts,
+                reason,
+            ));
         }
     }
 
@@ -276,4 +279,55 @@ pub async fn execute_bounded_batch<E: EngineAdapter>(
         stopped_early: false,
         stop_reason: None,
     })
+}
+
+struct GuardedStep<'a> {
+    step: &'a BatchStep,
+    op_id: String,
+    op_seq: u64,
+    expected_control_gen: u64,
+    step_idx: usize,
+}
+
+async fn run_guarded_step<E: EngineAdapter, G>(
+    engine: &E,
+    ledger: &ReceiptLedger,
+    ctx: GuardedStep<'_>,
+    step_guard: G,
+) -> Result<(ActionReceipt, Option<String>), HostError> {
+    match ledger.begin_dispatch(&ctx.op_id, ctx.op_seq)? {
+        DispatchDecision::Existing(existing) => {
+            drop(step_guard);
+            let reason = (existing.status != ActionStatus::Verified)
+                .then(|| format!("replayed_non_verified_step_{}", ctx.step_idx));
+            Ok((existing, reason))
+        }
+        DispatchDecision::RejectedExpired { op_seq, watermark } => {
+            drop(step_guard);
+            let rejected = ActionReceipt {
+                op_id: ctx.op_id,
+                op_seq,
+                status: ActionStatus::Rejected,
+                reason: Some(format!(
+                    "op_seq {op_seq} is at or below evicted watermark {watermark}"
+                )),
+                document_epoch: ctx.step.expected_doc_epoch,
+            };
+            Ok((rejected, Some(format!("step_{}_expired", ctx.step_idx))))
+        }
+        DispatchDecision::Proceed => {
+            let outcome = dispatch_fresh_step(
+                engine,
+                ledger,
+                ctx.step,
+                ctx.op_id,
+                ctx.op_seq,
+                ctx.expected_control_gen,
+                ctx.step_idx,
+            )
+            .await;
+            drop(step_guard);
+            outcome
+        }
+    }
 }

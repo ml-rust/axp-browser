@@ -2,6 +2,7 @@
 //! and `browser.capture` (M3 bounded visual snapshot).
 
 use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use axp_browser_net::{NetError, sha256_hex, validate_transfer_id};
@@ -9,11 +10,15 @@ use axp_browser_present::{
     CaptureBarrier, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, MAX_CANVAS_DIM,
     validate_canvas_budget,
 };
+use axp_browser_proto::{ActionReceipt, ActionStatus, ControlOwner};
 use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
+use crate::control::{TabInFlightTracker, TakeoverPhase};
+use crate::error::HostError;
 use crate::profile_registry::validate_profile_id_or_ephemeral;
+use crate::receipts::OutcomeWrite;
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, map_net_err, optional_str, optional_u64, require_str, require_u64,
 };
@@ -70,90 +75,276 @@ async fn handle_request_control<A: EngineAdapter + 'static>(
     tab_id: u64,
 ) -> Result<InProcessOutput, AxpError> {
     let surface_token = mint_surface_token().map_err(map_host_err)?;
-    let (owner, new_gen, drain_ms) = state
+    let (new_gen, drain_ms, tracker, profile_id, document_epoch) = state
         .mutate_tab(tab_id, |tab| {
             let new_gen = tab.arbiter.request_human_control();
             tab.surface_token = Some(surface_token.clone());
             (
-                tab.arbiter.owner(),
                 new_gen,
                 tab.arbiter.takeover_drain_ms(),
+                Arc::clone(&tab.in_flight),
+                tab.profile_id.clone(),
+                tab.document_epoch,
             )
         })
         .await
         .map_err(map_host_err)?;
 
-    let renderer_synced = push_generation_bounded(state, new_gen, drain_ms).await;
-    InProcessOutput::json(&json!({
+    let (renderer_synced, renderer_warning, disclosed_unknowns, unresolved_untracked_ops) =
+        run_takeover_drain(
+            state,
+            new_gen,
+            drain_ms,
+            tracker,
+            &profile_id,
+            document_epoch,
+        )
+        .await?;
+    let owner = state
+        .mutate_tab(tab_id, |tab| {
+            if tab.arbiter.takeover_phase() == TakeoverPhase::TakeoverDraining
+                && tab.arbiter.control_generation() == new_gen
+            {
+                tab.arbiter.finish_takeover();
+            }
+            tab.arbiter.owner()
+        })
+        .await
+        .map_err(map_host_err)?;
+
+    let mut payload = json!({
         "tab_id": tab_id,
         "owner": owner,
         "control_generation": new_gen,
         "surface_token": surface_token,
         "renderer_synced": renderer_synced,
-    }))
+        "disclosed_unknowns": disclosed_unknowns,
+        "unresolved_untracked_ops": unresolved_untracked_ops,
+    });
+    if let (Some(warning), Some(obj)) = (renderer_warning, payload.as_object_mut()) {
+        obj.insert("renderer_warning".to_owned(), Value::String(warning));
+    }
+    InProcessOutput::json(&payload)
 }
 
 async fn handle_pause<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab_id: u64,
 ) -> Result<InProcessOutput, AxpError> {
-    let (owner, new_gen, drain_ms) = state
+    let (new_gen, drain_ms, tracker, profile_id, document_epoch) = state
         .mutate_tab(tab_id, |tab| {
             let new_gen = tab.arbiter.request_human_control();
             (
-                tab.arbiter.owner(),
                 new_gen,
                 tab.arbiter.takeover_drain_ms(),
+                Arc::clone(&tab.in_flight),
+                tab.profile_id.clone(),
+                tab.document_epoch,
             )
         })
         .await
         .map_err(map_host_err)?;
 
-    let renderer_synced = push_generation_bounded(state, new_gen, drain_ms).await;
-    InProcessOutput::json(&json!({
+    let (renderer_synced, renderer_warning, disclosed_unknowns, unresolved_untracked_ops) =
+        run_takeover_drain(
+            state,
+            new_gen,
+            drain_ms,
+            tracker,
+            &profile_id,
+            document_epoch,
+        )
+        .await?;
+    let owner = state
+        .mutate_tab(tab_id, |tab| {
+            if tab.arbiter.takeover_phase() == TakeoverPhase::TakeoverDraining
+                && tab.arbiter.control_generation() == new_gen
+            {
+                tab.arbiter.finish_takeover();
+            }
+            tab.arbiter.owner()
+        })
+        .await
+        .map_err(map_host_err)?;
+
+    let mut payload = json!({
         "tab_id": tab_id,
         "owner": owner,
         "control_generation": new_gen,
         "renderer_synced": renderer_synced,
-    }))
+        "disclosed_unknowns": disclosed_unknowns,
+        "unresolved_untracked_ops": unresolved_untracked_ops,
+    });
+    if let (Some(warning), Some(obj)) = (renderer_warning, payload.as_object_mut()) {
+        obj.insert("renderer_warning".to_owned(), Value::String(warning));
+    }
+    InProcessOutput::json(&payload)
 }
 
 async fn handle_resume<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab_id: u64,
 ) -> Result<InProcessOutput, AxpError> {
-    let (owner, new_gen, drain_ms) = state
+    let (keep_watching, next_gen, drain_ms) = state
         .mutate_tab(tab_id, |tab| {
+            if tab.arbiter.owner() != ControlOwner::Human
+                || tab.arbiter.takeover_phase() != TakeoverPhase::HumanLive
+            {
+                return Err(HostError::InvalidParams(format!(
+                    "tab {tab_id} cannot resume in phase {:?}",
+                    tab.arbiter.takeover_phase()
+                )));
+            }
+            tab.arbiter.begin_resume();
+            let next_gen = tab.arbiter.control_generation().saturating_add(1);
             let keep_watching = tab.surface_token.is_some();
-            let new_gen = tab.arbiter.release_human_control(keep_watching);
-            (
-                tab.arbiter.owner(),
-                new_gen,
-                tab.arbiter.takeover_drain_ms(),
-            )
+            Ok((keep_watching, next_gen, tab.arbiter.takeover_drain_ms()))
+        })
+        .await
+        .map_err(map_host_err)?
+        .map_err(map_host_err)?;
+
+    let (renderer_synced, renderer_warning) =
+        push_generation_bounded(state, next_gen, Duration::from_millis(drain_ms)).await;
+    let (owner, final_gen) = state
+        .mutate_tab(tab_id, |tab| {
+            let phase_matches = tab.arbiter.takeover_phase() == TakeoverPhase::AgentResuming
+                && tab.arbiter.control_generation().saturating_add(1) == next_gen;
+            if phase_matches {
+                if renderer_synced {
+                    tab.arbiter.release_human_control(keep_watching);
+                } else {
+                    tab.arbiter.finish_takeover();
+                }
+            }
+            (tab.arbiter.owner(), tab.arbiter.control_generation())
         })
         .await
         .map_err(map_host_err)?;
 
-    let renderer_synced = push_generation_bounded(state, new_gen, drain_ms).await;
-    InProcessOutput::json(&json!({
+    let mut payload = json!({
         "tab_id": tab_id,
         "owner": owner,
-        "control_generation": new_gen,
+        "control_generation": final_gen,
         "renderer_synced": renderer_synced,
-    }))
+    });
+    if let (Some(warning), Some(obj)) = (renderer_warning, payload.as_object_mut()) {
+        obj.insert("renderer_warning".to_owned(), Value::String(warning));
+    }
+    InProcessOutput::json(&payload)
+}
+
+async fn run_takeover_drain<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    new_gen: u64,
+    drain_ms: u64,
+    tracker: Arc<StdMutex<TabInFlightTracker>>,
+    profile_id: &str,
+    document_epoch: u64,
+) -> Result<(bool, Option<String>, Vec<ActionReceipt>, usize), AxpError> {
+    let deadline = Duration::from_millis(drain_ms);
+    let ((renderer_synced, renderer_warning), ()) = tokio::join!(
+        push_generation_bounded(state, new_gen, deadline),
+        wait_for_in_flight_drain(Arc::clone(&tracker), deadline),
+    );
+    let unresolved = tracker
+        .lock()
+        .map_or_else(|_| Vec::new(), |guard| guard.snapshot_unresolved());
+    let mut disclosed_unknowns = Vec::new();
+    let mut unresolved_untracked_ops = 0usize;
+    let mut ops_with_id = Vec::new();
+    for op in unresolved {
+        if let Some(op_id) = op.op_id {
+            ops_with_id.push((op_id, op.op_seq, op.document_epoch));
+        } else {
+            unresolved_untracked_ops = unresolved_untracked_ops.saturating_add(1);
+        }
+    }
+    if !ops_with_id.is_empty() {
+        let receipts = state
+            .receipts_for_profile(profile_id)
+            .map_err(map_host_err)?;
+        for (op_id, op_seq, op_epoch) in ops_with_id {
+            let unknown = ActionReceipt {
+                op_id,
+                op_seq,
+                status: ActionStatus::OutcomeUnknown,
+                reason: Some("takeover drain deadline exceeded".to_owned()),
+                document_epoch: if op_epoch > 0 {
+                    op_epoch
+                } else {
+                    document_epoch
+                },
+            };
+            match receipts
+                .record_outcome(unknown.clone())
+                .map_err(map_host_err)?
+            {
+                OutcomeWrite::Applied => disclosed_unknowns.push(unknown),
+                OutcomeWrite::AlreadyTerminal(existing)
+                    if existing.status == ActionStatus::OutcomeUnknown =>
+                {
+                    disclosed_unknowns.push(existing);
+                }
+                OutcomeWrite::AlreadyTerminal(_) => {}
+            }
+        }
+    }
+    Ok((
+        renderer_synced,
+        renderer_warning,
+        disclosed_unknowns,
+        unresolved_untracked_ops,
+    ))
+}
+
+async fn wait_for_in_flight_drain(tracker: Arc<StdMutex<TabInFlightTracker>>, deadline: Duration) {
+    let notify = match tracker.lock() {
+        Ok(guard) => {
+            if guard.is_empty() {
+                return;
+            }
+            guard.drain_notify()
+        }
+        Err(_) => return,
+    };
+    let _ = tokio::time::timeout(deadline, async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let empty = tracker.lock().is_ok_and(|guard| guard.is_empty());
+            if empty {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await;
 }
 
 async fn push_generation_bounded<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     new_gen: u64,
-    drain_ms: u64,
-) -> bool {
-    let deadline = Duration::from_millis(drain_ms);
-    matches!(
-        tokio::time::timeout(deadline, state.adapter().push_control_generation(new_gen)).await,
-        Ok(Ok(ack)) if ack >= new_gen
-    )
+    deadline: Duration,
+) -> (bool, Option<String>) {
+    match tokio::time::timeout(deadline, state.adapter().push_control_generation(new_gen)).await {
+        Ok(Ok(ack)) if ack >= new_gen => (true, None),
+        Ok(Ok(ack)) => (
+            false,
+            Some(format!(
+                "renderer acknowledged stale control_generation {ack} (expected >= {new_gen})"
+            )),
+        ),
+        Ok(Err(err)) => (false, Some(err.to_string())),
+        Err(_) => (
+            false,
+            Some(format!(
+                "push_control_generation({new_gen}) timed out after {}ms",
+                deadline.as_millis()
+            )),
+        ),
+    }
 }
 
 pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(

@@ -3868,3 +3868,707 @@ async fn browser_open_ephemeral_isolates_receipts_and_transfers_from_default() -
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[derive(Clone, Copy)]
+enum PushGenMode {
+    Normal,
+    Fail,
+    Hang,
+}
+
+#[derive(Clone)]
+struct TakeoverTestAdapter {
+    inner: InProcessTestAdapter,
+    push_mode: std::sync::Arc<std::sync::Mutex<PushGenMode>>,
+    block_release: std::sync::Arc<tokio::sync::Notify>,
+    block_counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    blocked_entered: std::sync::Arc<tokio::sync::Notify>,
+    blocked_target: usize,
+    applied_gens: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    post_takeover_stale_applied: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    live_control_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    block_after_apply: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TakeoverTestAdapter {
+    fn new(blocked_target: usize) -> Self {
+        Self {
+            inner: InProcessTestAdapter::new(),
+            push_mode: std::sync::Arc::new(std::sync::Mutex::new(PushGenMode::Normal)),
+            block_release: std::sync::Arc::new(tokio::sync::Notify::new()),
+            block_counter: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            blocked_entered: std::sync::Arc::new(tokio::sync::Notify::new()),
+            blocked_target,
+            applied_gens: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            post_takeover_stale_applied: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                0,
+            )),
+            live_control_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            block_after_apply: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn set_block_after_apply(&self, flag: bool) {
+        self.block_after_apply
+            .store(flag, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn set_push_mode(&self, mode: PushGenMode) {
+        if let Ok(mut guard) = self.push_mode.lock() {
+            *guard = mode;
+        }
+    }
+
+    fn release_blocked(&self) {
+        self.block_release.notify_waiters();
+    }
+
+    fn stale_applied_after_takeover(&self) -> usize {
+        self.post_takeover_stale_applied
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn blocked_count(&self) -> usize {
+        self.block_counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl EngineAdapter for TakeoverTestAdapter {
+    async fn open_url(
+        &self,
+        tab_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        self.inner.open_url(tab_id, url).await
+    }
+
+    async fn navigate(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        self.inner.navigate(tab_id, frame_id, url).await
+    }
+
+    async fn watermark(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_host::WatermarkState, HostError> {
+        self.inner.watermark(frame_id).await
+    }
+
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        quiet_window_ms: u64,
+        max_wait_ms: u64,
+    ) -> Result<axp_browser_host::SettledState, HostError> {
+        self.inner
+            .wait_settled(frame_id, quiet_window_ms, max_wait_ms)
+            .await
+    }
+
+    async fn observe(
+        &self,
+        frame_id: u64,
+        since_cursor: Option<u64>,
+        max_nodes: u32,
+    ) -> Result<WireObservation, HostError> {
+        self.inner.observe(frame_id, since_cursor, max_nodes).await
+    }
+
+    async fn find(
+        &self,
+        frame_id: u64,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<axp_browser_ipc::WireNodeRef>, HostError> {
+        self.inner.find(frame_id, query, limit).await
+    }
+
+    async fn act(&self, request: ActRequest) -> Result<axp_browser_host::ActionResult, HostError> {
+        let idx = self
+            .block_counter
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let should_block = idx < self.blocked_target;
+        let after_apply = self
+            .block_after_apply
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if should_block && !after_apply {
+            self.blocked_entered.notify_waiters();
+            self.block_release.notified().await;
+        }
+        let control_gen = request.control_generation;
+        let live_gen = self
+            .live_control_gen
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if control_gen != live_gen {
+            return Err(HostError::RendererError {
+                code: 1,
+                message: format!("stale control_generation {control_gen} (live {live_gen})"),
+            });
+        }
+        let res = self.inner.act(request).await;
+        if let Ok(ref ok) = res
+            && ok.applied
+        {
+            if let Ok(mut gens) = self.applied_gens.lock() {
+                gens.push(control_gen);
+            }
+            if control_gen < live_gen {
+                self.post_takeover_stale_applied
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        if should_block && after_apply {
+            self.blocked_entered.notify_waiters();
+            self.block_release.notified().await;
+        }
+        res
+    }
+
+    async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
+        let mode = self.push_mode.lock().map_or(PushGenMode::Normal, |g| *g);
+        match mode {
+            PushGenMode::Normal => {
+                self.live_control_gen
+                    .fetch_max(control_generation, std::sync::atomic::Ordering::SeqCst);
+                self.inner.push_control_generation(control_generation).await
+            }
+            PushGenMode::Fail => Err(HostError::TransportClosed),
+            PushGenMode::Hang => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                self.live_control_gen
+                    .fetch_max(control_generation, std::sync::atomic::Ordering::SeqCst);
+                self.inner.push_control_generation(control_generation).await
+            }
+        }
+    }
+
+    async fn capture(
+        &self,
+        frame_id: u64,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<axp_browser_host::CaptureResult, HostError> {
+        self.inner.capture(frame_id, max_width, max_height).await
+    }
+
+    async fn close(&self, tab_id: u64) -> Result<(), HostError> {
+        self.inner.close(tab_id).await
+    }
+}
+
+async fn spawn_custom_test_server(
+    adapter: std::sync::Arc<TakeoverTestAdapter>,
+) -> TestResult<(
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::sync::Arc<axp_browser_host::BrowserServerState<TakeoverTestAdapter>>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+)> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{
+        BROWSER_CAPABILITIES, build_browser_runtime, serve_browser_unix_with_shutdown,
+    };
+    use axp_proto::EnforcementTier;
+    use axp_transport::{AppState, ServerPolicy};
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("axp-takeover-test-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("axp.sock");
+
+    let (runtime, state) = build_browser_runtime(adapter)?;
+    let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
+        .iter()
+        .map(|cap| axp_proto::Capability(format!("tool:{cap}")))
+        .collect();
+    let policy = ServerPolicy::default()
+        .with_min_protocol_version(axp_proto::PROTOCOL_VERSION)
+        .with_allow_dev_none(true)
+        .with_allow_in_process_providers(true)
+        .with_default_workspace_empty()
+        .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_default_capabilities_wire(&default_caps)?;
+    let app_state = AppState::with_runtime(runtime).try_with_policy(policy)?;
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_path = socket_path.clone();
+    let task = tokio::spawn(async move {
+        serve_browser_unix_with_shutdown(&server_path, app_state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    for _ in 0..50 {
+        if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {
+            return Ok((dir, socket_path, state, shutdown_tx, task));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Err("unix socket never became ready".into())
+}
+
+fn spawn_storm_acts(
+    socket_path: &std::path::Path,
+    sid: &str,
+    token: &str,
+    opaque_ref: &str,
+    count: u64,
+) -> Vec<tokio::task::JoinHandle<Result<serde_json::Value, String>>> {
+    (1..=count)
+        .map(|seq| {
+            let sock = socket_path.to_path_buf();
+            let s = sid.to_owned();
+            let t = token.to_owned();
+            let r = opaque_ref.to_owned();
+            tokio::spawn(async move {
+                run_cap_job(
+                    &sock,
+                    &s,
+                    &t,
+                    "browser.act",
+                    serde_json::json!({
+                        "opaque_ref": r,
+                        "action": "focus",
+                        "op_id": format!("storm-op-{seq}"),
+                        "op_seq": seq
+                    }),
+                )
+                .await
+                .map_err(|err| err.to_string())
+            })
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_storm_fences_stale_ops_and_records_outcome_unknown() -> TestResult {
+    use std::sync::Arc;
+
+    use axp_browser_host::TakeoverPhase;
+    use axp_browser_proto::ActionStatus;
+    use serde_json::json;
+
+    let adapter = Arc::new(TakeoverTestAdapter::new(4));
+    let (dir, socket_path, state, shutdown_tx, task) =
+        spawn_custom_test_server(Arc::clone(&adapter)).await?;
+    let (sid, token) = open_v1_session(&socket_path).await?;
+    let opened = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/storm" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let found = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.find",
+        json!({ "tab_id": tab_id, "query": "example.test", "limit": 1 }),
+    )
+    .await?;
+    let opaque_ref = found["result"]["matches"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let handles = spawn_storm_acts(&socket_path, &sid, &token, &opaque_ref, 36);
+
+    for _ in 0..100 {
+        if adapter.blocked_count() >= 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        adapter.blocked_count() >= 4,
+        "expected blocked in-flight ops"
+    );
+
+    let ctrl = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "request_control" }),
+    )
+    .await?;
+    assert_eq!(ctrl["status"], "exited", "takeover failed: {ctrl}");
+    assert_eq!(ctrl["result"]["owner"], "human");
+    assert_eq!(ctrl["result"]["renderer_synced"], true);
+    let disclosed = ctrl["result"]["disclosed_unknowns"]
+        .as_array()
+        .ok_or("missing disclosed_unknowns")?;
+    assert!(
+        !disclosed.is_empty(),
+        "expected disclosed OutcomeUnknown ops"
+    );
+
+    let mut unknown_ids = Vec::new();
+    for entry in disclosed {
+        assert_eq!(entry["status"], "outcome_unknown");
+        let id = entry["op_id"].as_str().ok_or("missing unknown op_id")?;
+        unknown_ids.push(id.to_owned());
+        let stored = state.receipts().get(id)?.ok_or("missing ledger receipt")?;
+        assert_eq!(stored.status, ActionStatus::OutcomeUnknown);
+    }
+
+    let tab = state.get_tab(tab_id).await?;
+    assert_eq!(tab.arbiter.takeover_phase(), TakeoverPhase::HumanLive);
+    assert_eq!(adapter.stale_applied_after_takeover(), 0);
+
+    // Release delayed replies and confirm OutcomeUnknown is never overwritten.
+    adapter.release_blocked();
+    for handle in handles {
+        let _ = handle.await?;
+    }
+    for id in &unknown_ids {
+        let stored = state.receipts().get(id)?.ok_or("missing ledger receipt")?;
+        assert_eq!(stored.status, ActionStatus::OutcomeUnknown);
+    }
+
+    let post_act = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({ "opaque_ref": opaque_ref, "action": "focus", "op_id": "post-takeover", "op_seq": 99 }),
+    )
+    .await?;
+    assert_eq!(post_act["status"], "failed", "post-takeover act must fail");
+
+    let _ = shutdown_tx.send(());
+    task.await??;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_and_resume_stay_fail_closed_when_push_generation_fails() -> TestResult {
+    use std::sync::Arc;
+
+    use axp_browser_host::TakeoverPhase;
+    use serde_json::json;
+
+    let adapter = Arc::new(TakeoverTestAdapter::new(0));
+    let (dir, socket_path, state, shutdown_tx, task) =
+        spawn_custom_test_server(Arc::clone(&adapter)).await?;
+    let (sid, token) = open_v1_session(&socket_path).await?;
+    let opened = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/fail-closed" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let found = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.find",
+        json!({ "tab_id": tab_id, "query": "example.test", "limit": 1 }),
+    )
+    .await?;
+    let opaque_ref = found["result"]["matches"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    // Failing push_control_generation stays HumanLive with renderer_synced=false.
+    adapter.set_push_mode(PushGenMode::Fail);
+    let ctrl = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "request_control" }),
+    )
+    .await?;
+    assert_eq!(ctrl["status"], "exited");
+    assert_eq!(ctrl["result"]["owner"], "human");
+    assert_eq!(ctrl["result"]["renderer_synced"], false);
+    assert!(ctrl["result"]["renderer_warning"].is_string());
+    assert_eq!(
+        state.get_tab(tab_id).await?.arbiter.takeover_phase(),
+        TakeoverPhase::HumanLive
+    );
+
+    // Resume while push_control_generation fails must stay HumanLive.
+    let resume_fail = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "resume" }),
+    )
+    .await?;
+    assert_eq!(resume_fail["status"], "exited");
+    assert_eq!(resume_fail["result"]["owner"], "human");
+    assert_eq!(resume_fail["result"]["renderer_synced"], false);
+    assert!(resume_fail["result"]["renderer_warning"].is_string());
+    assert_eq!(
+        state.get_tab(tab_id).await?.arbiter.takeover_phase(),
+        TakeoverPhase::HumanLive
+    );
+
+    // Resume while push_control_generation hangs past 50ms must also stay HumanLive.
+    adapter.set_push_mode(PushGenMode::Hang);
+    let resume_hang = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "resume" }),
+    )
+    .await?;
+    assert_eq!(resume_hang["status"], "exited");
+    assert_eq!(resume_hang["result"]["owner"], "human");
+    assert_eq!(resume_hang["result"]["renderer_synced"], false);
+    assert!(resume_hang["result"]["renderer_warning"].is_string());
+    assert_eq!(
+        state.get_tab(tab_id).await?.arbiter.takeover_phase(),
+        TakeoverPhase::HumanLive
+    );
+
+    let blocked_act = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({ "opaque_ref": opaque_ref, "action": "focus" }),
+    )
+    .await?;
+    assert_eq!(blocked_act["status"], "failed");
+
+    let _ = shutdown_tx.send(());
+    task.await??;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_rejected_during_takeover_draining() -> TestResult {
+    use std::sync::Arc;
+
+    use axp_browser_host::TakeoverPhase;
+    use serde_json::json;
+
+    let adapter = Arc::new(TakeoverTestAdapter::new(1));
+    let (dir, socket_path, state, shutdown_tx, task) =
+        spawn_custom_test_server(Arc::clone(&adapter)).await?;
+    let (sid, token) = open_v1_session(&socket_path).await?;
+    let opened = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/draining-resume" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let found = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.find",
+        json!({ "tab_id": tab_id, "query": "example.test", "limit": 1 }),
+    )
+    .await?;
+    let opaque_ref = found["result"]["matches"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let act_sock = socket_path.clone();
+    let (act_sid, act_tok) = (sid.clone(), token.clone());
+    let act_task = tokio::spawn(async move {
+        run_cap_job(
+            &act_sock,
+            &act_sid,
+            &act_tok,
+            "browser.act",
+            json!({ "opaque_ref": opaque_ref, "action": "focus", "op_id": "drain-1", "op_seq": 1 }),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    });
+
+    for _ in 0..100 {
+        if adapter.blocked_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+
+    let ctrl_sock = socket_path.clone();
+    let (ctrl_sid, ctrl_tok) = (sid.clone(), token.clone());
+    let ctrl_task = tokio::spawn(async move {
+        run_cap_job(
+            &ctrl_sock,
+            &ctrl_sid,
+            &ctrl_tok,
+            "browser.control",
+            json!({ "tab_id": tab_id, "action": "request_control" }),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    });
+
+    let mut saw_draining = false;
+    for _ in 0..50 {
+        if state.get_tab(tab_id).await?.arbiter.takeover_phase() == TakeoverPhase::TakeoverDraining
+        {
+            saw_draining = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert!(saw_draining, "expected TakeoverDraining phase");
+
+    let resume = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "resume" }),
+    )
+    .await?;
+    assert_eq!(resume["status"], "failed", "resume during drain must fail");
+    assert_eq!(
+        state.get_tab(tab_id).await?.arbiter.owner(),
+        ControlOwner::Human
+    );
+
+    let _ = ctrl_task.await?;
+    adapter.release_blocked();
+    let _ = act_task.await?;
+    let _ = shutdown_tx.send(());
+    task.await??;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mid_batch_takeover_stops_remaining_steps_with_control_generation_changed() -> TestResult {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    let adapter = Arc::new(TakeoverTestAdapter::new(1));
+    adapter.set_block_after_apply(true);
+    let (dir, socket_path, state, shutdown_tx, task) =
+        spawn_custom_test_server(Arc::clone(&adapter)).await?;
+    let (sid, token) = open_v1_session(&socket_path).await?;
+    let opened = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/mid-batch" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let control_gen = opened["result"]["control_generation"]
+        .as_u64()
+        .ok_or("missing control_generation")?;
+    let found = run_cap_job(
+        &socket_path,
+        &sid,
+        &token,
+        "browser.find",
+        json!({ "tab_id": tab_id, "query": "example.test", "limit": 1 }),
+    )
+    .await?;
+    let opaque_ref = found["result"]["matches"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let batch_sock = socket_path.clone();
+    let (batch_sid, batch_tok) = (sid.clone(), token.clone());
+    let batch_task = tokio::spawn(async move {
+        run_cap_job(
+            &batch_sock,
+            &batch_sid,
+            &batch_tok,
+            "browser.batch",
+            json!({
+                "batch_op_id": "mid-takeover-batch",
+                "op_seq": 10,
+                "control_gen": control_gen,
+                "steps": [
+                    { "tab": tab_id, "ref": opaque_ref, "action": "focus" },
+                    { "tab": tab_id, "ref": opaque_ref, "action": "focus" }
+                ]
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    });
+
+    for _ in 0..100 {
+        if adapter.blocked_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert_eq!(adapter.blocked_count(), 1, "step 0 should be in flight");
+
+    let ctrl_sock = socket_path.clone();
+    let (ctrl_sid, ctrl_tok) = (sid.clone(), token.clone());
+    let ctrl_task = tokio::spawn(async move {
+        run_cap_job(
+            &ctrl_sock,
+            &ctrl_sid,
+            &ctrl_tok,
+            "browser.control",
+            json!({ "tab_id": tab_id, "action": "request_control" }),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    });
+    for _ in 0..50 {
+        if state.get_tab(tab_id).await?.arbiter.control_generation() > control_gen {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    adapter.release_blocked();
+
+    let ctrl = ctrl_task.await??;
+    assert_eq!(ctrl["status"], "exited", "takeover failed: {ctrl}");
+    assert_eq!(ctrl["result"]["owner"], "human");
+    let batch = batch_task.await??;
+    assert_eq!(batch["status"], "exited", "batch failed: {batch}");
+    assert_eq!(batch["result"]["stopped_early"], true);
+    assert_eq!(batch["result"]["stop_reason"], "control_generation_changed");
+    assert_eq!(adapter.blocked_count(), 1, "step 1 must not execute");
+
+    let _ = shutdown_tx.send(());
+    task.await??;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

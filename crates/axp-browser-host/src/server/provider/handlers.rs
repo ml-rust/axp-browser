@@ -1,5 +1,6 @@
 //! Core `M1` capability handlers (`open`, `observe`, `find`, `act`, `wait`, `close`).
 
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireActionOp, WireObservation};
@@ -12,7 +13,7 @@ use crate::cache::{
     DEFAULT_CONFIRM_REVISION_TIMEOUT, DEFAULT_SETTLE_MAX_WAIT_MS, DEFAULT_SETTLE_QUIET_WINDOW_MS,
     MAX_SETTLE_MAX_WAIT_MS, MAX_SETTLE_QUIET_WINDOW_MS, ObserveConsistency,
 };
-use crate::control::ControlArbiter;
+use crate::control::{ControlArbiter, InFlightGuard, InFlightOp, TabInFlightTracker};
 use crate::error::HostError;
 use crate::profile_registry::validate_profile_id_or_ephemeral;
 use crate::receipts::{DispatchDecision, OutcomeWrite};
@@ -77,6 +78,7 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
         cursor: 0,
         viewport_rev: 0,
         arbiter,
+        in_flight: Arc::new(StdMutex::new(TabInFlightTracker::new())),
         surface_token: None,
     };
     state.upsert_tab(record).await;
@@ -446,7 +448,19 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
         return Err(invalid_params("opaque_ref belongs to a different session"));
     }
 
-    let tab = state.get_tab(payload.tab_id).await.map_err(map_host_err)?;
+    let (tab, control_gen, guard) = state
+        .try_begin_agent_dispatch(
+            payload.tab_id,
+            expected_control_gen,
+            InFlightOp {
+                op_id: op_id.map(str::to_owned),
+                op_seq,
+                control_generation: 0,
+                document_epoch: 0,
+            },
+        )
+        .await
+        .map_err(map_host_err)?;
     if payload.frame_id != tab.root_frame_id
         || payload.origin_id != tab.origin_id
         || payload.document_epoch != tab.document_epoch
@@ -458,25 +472,23 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
     state
         .check_tab_frame_isolation(tab.tab_id, payload.frame_id)
         .map_err(map_host_err)?;
-    tab.arbiter
-        .check_agent_dispatch(expected_control_gen)
-        .map_err(map_host_err)?;
 
     let request = ActRequest {
         frame_id: payload.frame_id,
         origin_id: payload.origin_id,
         document_epoch: payload.document_epoch,
-        control_generation: tab.arbiter.control_generation(),
+        control_generation: control_gen,
         slot_index: payload.slot_index,
         slot_generation: payload.slot_generation,
         op,
     };
 
     if let Some(op_id) = op_id {
-        return execute_act_with_receipt(state, &tab, request, op_id, op_seq).await;
+        return execute_act_with_receipt(state, &tab, request, op_id, op_seq, guard).await;
     }
 
     let outcome = state.adapter().act(request).await.map_err(map_host_err)?;
+    guard.complete();
     if outcome.applied || outcome.mutation_seq != tab.mutation_seq {
         invalidate_frame_cache(state, tab.root_frame_id);
     }
@@ -496,6 +508,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
     request: ActRequest,
     op_id: &str,
     op_seq: u64,
+    guard: InFlightGuard,
 ) -> Result<InProcessOutput, AxpError> {
     let receipts = state
         .receipts_for_profile(&tab.profile_id)
@@ -505,9 +518,11 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
         .map_err(map_host_err)?
     {
         DispatchDecision::Existing(receipt) => {
+            guard.complete();
             return format_replayed_receipt(tab.mutation_seq, receipt);
         }
         DispatchDecision::RejectedExpired { op_seq, watermark } => {
+            guard.complete();
             return Err(invalid_params(format!(
                 "expired op_seq {op_seq} <= evicted watermark {watermark}"
             )));
@@ -515,7 +530,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
         DispatchDecision::Proceed => {}
     }
 
-    match state.adapter().act(request).await {
+    let result = match state.adapter().act(request).await {
         Ok(outcome) => {
             if outcome.applied || outcome.mutation_seq != tab.mutation_seq {
                 invalidate_frame_cache(state, tab.root_frame_id);
@@ -577,7 +592,9 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
                 }
             }
         }
-    }
+    };
+    guard.complete();
+    result
 }
 
 fn record_and_format_receipt(

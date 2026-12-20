@@ -1,12 +1,12 @@
-//! `browser.batch` AXP capability handler backed by [`crate::batch::execute_bounded_batch`].
+//! `browser.batch` AXP capability handler backed by [`crate::batch::execute_bounded_batch_with_guard`].
 
 use axp_browser_ipc::WireActionOp;
 use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
-use crate::batch::{BatchStep, MAX_BATCH_STEPS, execute_bounded_batch};
-use crate::control::ControlArbiter;
+use crate::batch::{BatchStep, MAX_BATCH_STEPS, execute_bounded_batch_with_guard};
+use crate::control::InFlightOp;
 use crate::server::provider::schemas::{invalid_params, map_host_err, require_str, require_u64};
 use crate::server::state::{BrowserServerState, decode_hex_opaque_ref};
 
@@ -33,11 +33,11 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
     }
 
     let mut steps = Vec::with_capacity(steps_raw.len());
-    let mut primary_arbiter: Option<ControlArbiter> = None;
+    let mut step_tabs = Vec::with_capacity(steps_raw.len());
     let mut batch_profile_id: Option<String> = None;
 
     for raw_step in steps_raw {
-        let (step, arbiter, profile_id) = resolve_batch_step(state, raw_step, control_gen).await?;
+        let (step, tab_id, profile_id) = resolve_batch_step(state, raw_step, control_gen).await?;
         if let Some(expected_profile) = batch_profile_id.as_deref() {
             if expected_profile != profile_id {
                 return Err(invalid_params(format!(
@@ -47,27 +47,40 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
         } else {
             batch_profile_id = Some(profile_id);
         }
-        if primary_arbiter.is_none() {
-            primary_arbiter = Some(arbiter);
-        }
+        step_tabs.push(tab_id);
         steps.push(step);
     }
 
-    let arbiter =
-        primary_arbiter.ok_or_else(|| invalid_params("batch must contain at least one step"))?;
     let profile_id = batch_profile_id.unwrap_or_else(|| state.default_profile_id().to_owned());
     let receipts = state
         .receipts_for_profile(&profile_id)
         .map_err(map_host_err)?;
 
-    let result = execute_bounded_batch(
+    let result = execute_bounded_batch_with_guard(
         state.adapter(),
         &receipts,
-        &arbiter,
         batch_op_id,
         base_op_seq,
         control_gen,
         &steps,
+        |step_idx, step_op_id, step_op_seq| {
+            let tab_id = step_tabs[step_idx];
+            async move {
+                let (_tab, _gen, guard) = state
+                    .try_begin_agent_dispatch(
+                        tab_id,
+                        Some(control_gen),
+                        InFlightOp {
+                            op_id: Some(step_op_id),
+                            op_seq: step_op_seq,
+                            control_generation: 0,
+                            document_epoch: 0,
+                        },
+                    )
+                    .await?;
+                Ok(guard)
+            }
+        },
     )
     .await
     .map_err(map_host_err)?;
@@ -85,7 +98,7 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     item: &Value,
     control_gen: u64,
-) -> Result<(BatchStep, ControlArbiter, String), AxpError> {
+) -> Result<(BatchStep, u64, String), AxpError> {
     let tab_id = require_u64(item, "tab")?;
     let ref_hex = require_str(item, "ref")?;
     let action = parse_batch_action(item)?;
@@ -130,7 +143,7 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
         expected_doc_epoch: payload.document_epoch,
         irreversible,
     };
-    Ok((step, tab.arbiter, tab.profile_id))
+    Ok((step, tab_id, tab.profile_id))
 }
 
 fn parse_batch_action(item: &Value) -> Result<WireActionOp, AxpError> {
