@@ -1,6 +1,7 @@
 //! Versioned `browser.*` capability schemas, authenticated `OpaqueRef` codec,
 //! and action receipt contracts bound to AXP `1.0`.
 
+mod ai;
 mod capabilities;
 mod error;
 mod lifecycle;
@@ -9,6 +10,7 @@ mod permissions;
 mod privacy;
 mod shell_control;
 
+pub use ai::{AiCapabilityKind, AiMode, AiProviderKind};
 pub use capabilities::{
     ALL_BROWSER_CAPABILITIES, ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_BATCH,
     BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND, BROWSER_OBSERVE, BROWSER_OPEN,
