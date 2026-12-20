@@ -1,5 +1,7 @@
 //! DOM constructor stubs and `document`/`window` lifecycle event dispatch.
 
+use boa_engine::builtins::promise::ResolvingFunctions;
+use boa_engine::object::builtins::{JsArray, JsPromise};
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
@@ -8,8 +10,15 @@ use boa_engine::{
 };
 use boa_gc::GcRefCell;
 
+use std::collections::HashMap;
+
 use crate::js::dom_bridge::{check_string_limit, read_str_arg, with_bridge};
 use crate::js::iframe::{read_doc_id, record_child_listener};
+use crate::js::web_apis::make_dom_exception_error;
+
+const MAX_CUSTOM_ELEMENTS: usize = 512;
+const MAX_PENDING_CE_TAGS: usize = 512;
+const MAX_PENDING_CE_WAITERS: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LifecycleTarget {
@@ -332,4 +341,258 @@ fn dispatch_to_target(
         state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
     });
     call_result
+}
+
+#[derive(Default, Trace, Finalize, JsData)]
+struct CssStyleSheetData {
+    #[allow(dead_code)]
+    #[unsafe_ignore_trace]
+    css_text: std::cell::RefCell<String>,
+}
+
+/// Install the `CSSStyleSheet` constructor on `window` and the global scope.
+pub(crate) fn install_css_stylesheet_api(context: &mut Context, window: &JsObject) -> JsResult<()> {
+    let ctor: JsObject = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(css_stylesheet_ctor),
+    )
+    .name(js_string!("CSSStyleSheet"))
+    .length(0)
+    .constructor(true)
+    .build()
+    .into();
+    let name = js_string!("CSSStyleSheet");
+    window.set(name.clone(), ctor.clone(), false, context)?;
+    context.register_global_property(name, ctor, Attribute::all())?;
+    Ok(())
+}
+
+fn css_stylesheet_ctor(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let rules = JsArray::new(context);
+    let obj = ObjectInitializer::with_native_data(CssStyleSheetData::default(), context)
+        .function(
+            NativeFunction::from_fn_ptr(css_sheet_replace_sync),
+            js_string!("replaceSync"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(css_sheet_replace),
+            js_string!("replace"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(css_sheet_insert_rule),
+            js_string!("insertRule"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(css_sheet_delete_rule),
+            js_string!("deleteRule"),
+            1,
+        )
+        .property(
+            js_string!("cssRules"),
+            rules,
+            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+        )
+        .build();
+    Ok(obj.into())
+}
+
+fn css_sheet_replace_sync(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let text = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&text, max_bytes, "CSSStyleSheet.replaceSync")?;
+    if let Some(obj) = this.as_object()
+        && let Some(data) = obj.downcast_ref::<CssStyleSheetData>()
+        && let Ok(mut buf) = data.css_text.try_borrow_mut()
+    {
+        *buf = text;
+    }
+    Ok(JsValue::undefined())
+}
+
+fn css_sheet_replace(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    css_sheet_replace_sync(this, args, context)?;
+    Ok(JsPromise::resolve(this.clone(), context).into())
+}
+
+fn css_sheet_insert_rule(
+    _this: &JsValue,
+    _args: &[JsValue],
+    _context: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from(0))
+}
+
+fn css_sheet_delete_rule(
+    _this: &JsValue,
+    _args: &[JsValue],
+    _context: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(JsValue::undefined())
+}
+
+#[derive(Default, Trace, Finalize, JsData)]
+struct CustomElementRegistry {
+    definitions: GcRefCell<HashMap<String, JsObject>>,
+    pending: GcRefCell<HashMap<String, Vec<ResolvingFunctions>>>,
+}
+
+/// Install `window.customElements` and `CSSStyleSheet` backed by a per-`Context` registry.
+pub(crate) fn install_custom_elements_api(ctx: &mut Context, window: &JsObject) -> JsResult<()> {
+    ctx.insert_data(CustomElementRegistry::default());
+    let reg = ObjectInitializer::new(ctx)
+        .function(
+            NativeFunction::from_fn_ptr(ce_define),
+            js_string!("define"),
+            2,
+        )
+        .function(NativeFunction::from_fn_ptr(ce_get), js_string!("get"), 1)
+        .function(
+            NativeFunction::from_fn_ptr(ce_when_defined),
+            js_string!("whenDefined"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(ce_upgrade),
+            js_string!("upgrade"),
+            1,
+        )
+        .build();
+    let name = js_string!("customElements");
+    window.set(name.clone(), reg.clone(), false, ctx)?;
+    ctx.register_global_property(name, reg, Attribute::all())?;
+    install_css_stylesheet_api(ctx, window)?;
+    Ok(())
+}
+
+fn ce_define(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let lower = args
+        .get_or_undefined(0)
+        .to_string(ctx)?
+        .to_std_string_escaped()
+        .to_ascii_lowercase();
+    if lower.is_empty() || !lower.contains('-') {
+        return Err(make_dom_exception_error(
+            ctx,
+            "customElements.define name must contain a hyphen '-'",
+            "SyntaxError",
+        ));
+    }
+    let ctor = args
+        .get_or_undefined(1)
+        .as_object()
+        .filter(|o| o.is_callable())
+        .ok_or_else(|| {
+            JsNativeError::typ().with_message("customElements.define requires a constructor")
+        })?;
+    let (already_defined, at_limit) = ctx
+        .get_data::<CustomElementRegistry>()
+        .and_then(|s| s.definitions.try_borrow().ok())
+        .map_or((false, false), |d| {
+            let exists = d.contains_key(&lower);
+            (exists, !exists && d.len() >= MAX_CUSTOM_ELEMENTS)
+        });
+    if already_defined {
+        return Err(make_dom_exception_error(
+            ctx,
+            "custom element name is already defined",
+            "NotSupportedError",
+        ));
+    }
+    if at_limit {
+        return Err(JsNativeError::range()
+            .with_message("customElements registry limit exceeded")
+            .into());
+    }
+    let Some(store) = ctx.get_data::<CustomElementRegistry>() else {
+        return Ok(JsValue::undefined());
+    };
+    let pending = {
+        let mut defs = store
+            .definitions
+            .try_borrow_mut()
+            .map_err(|_| JsNativeError::error().with_message("customElements re-entrancy error"))?;
+        defs.insert(lower.clone(), ctor.clone());
+        store
+            .pending
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut p| p.remove(&lower))
+            .unwrap_or_default()
+    };
+    let ctor_val: JsValue = ctor.into();
+    for resolvers in pending {
+        let _ = resolvers
+            .resolve
+            .call(&JsValue::undefined(), std::slice::from_ref(&ctor_val), ctx);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn ce_get(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let lower = args
+        .get_or_undefined(0)
+        .to_string(ctx)?
+        .to_std_string_escaped()
+        .to_ascii_lowercase();
+    let found = ctx
+        .get_data::<CustomElementRegistry>()
+        .and_then(|s| s.definitions.try_borrow().ok())
+        .and_then(|d| d.get(&lower).cloned());
+    Ok(found.map_or_else(JsValue::undefined, JsValue::from))
+}
+
+fn ce_when_defined(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let lower = args
+        .get_or_undefined(0)
+        .to_string(ctx)?
+        .to_std_string_escaped()
+        .to_ascii_lowercase();
+    let existing = ctx
+        .get_data::<CustomElementRegistry>()
+        .and_then(|s| s.definitions.try_borrow().ok())
+        .and_then(|d| d.get(&lower).cloned());
+    if let Some(ctor) = existing {
+        return Ok(JsPromise::resolve(ctor, ctx).into());
+    }
+    let over_limit = ctx
+        .get_data::<CustomElementRegistry>()
+        .and_then(|s| s.pending.try_borrow().ok())
+        .is_some_and(|p| {
+            p.get(&lower).map_or_else(
+                || p.len() >= MAX_PENDING_CE_TAGS,
+                |w| w.len() >= MAX_PENDING_CE_WAITERS,
+            )
+        });
+    if over_limit {
+        return Ok(JsPromise::reject(
+            JsNativeError::range().with_message("customElements pending waiter limit exceeded"),
+            ctx,
+        )
+        .into());
+    }
+    let (promise, resolvers) = JsPromise::new_pending(ctx);
+    if let Some(store) = ctx.get_data::<CustomElementRegistry>()
+        && let Ok(mut pending) = store.pending.try_borrow_mut()
+    {
+        pending.entry(lower).or_default().push(resolvers);
+    }
+    Ok(promise.into())
+}
+
+fn ce_upgrade(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::undefined())
 }

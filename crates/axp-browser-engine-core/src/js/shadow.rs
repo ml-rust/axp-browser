@@ -21,6 +21,8 @@ const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
 const MAX_SHADOW_FRAGMENT_DEPTH: usize = 64;
 
+pub(crate) use crate::js::dom_constructors::install_custom_elements_api;
+
 /// Implementation of `el.attachShadow(init)`.
 pub(crate) fn element_attach_shadow(
     this: &JsValue,
@@ -101,6 +103,7 @@ pub(crate) fn make_shadow_root_object(handle: ElementHandle, context: &mut Conte
     let children_get = build_getter(context, "children", element_get_children);
     let mode_get = build_getter(context, "mode", shadow_get_mode);
     let host_get = build_getter(context, "host", shadow_get_host);
+    let adopted = JsArray::new(context);
 
     ObjectInitializer::with_native_data(handle, context)
         .function(
@@ -138,6 +141,11 @@ pub(crate) fn make_shadow_root_object(handle: ElementHandle, context: &mut Conte
         .accessor(js_string!("children"), Some(children_get), None, attrs)
         .accessor(js_string!("mode"), Some(mode_get), None, attrs)
         .accessor(js_string!("host"), Some(host_get), None, attrs)
+        .property(
+            js_string!("adoptedStyleSheets"),
+            adopted,
+            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+        )
         .build()
 }
 

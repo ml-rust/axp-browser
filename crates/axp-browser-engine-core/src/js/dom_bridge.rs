@@ -43,6 +43,7 @@ use crate::js::observer::{
     document_create_document_fragment, document_create_range, document_create_tree_walker,
     document_element_from_point, install_mutation_observer, install_resize_observer,
 };
+use crate::js::shadow::install_custom_elements_api;
 use crate::js::web_apis::{
     document_query_selector_all, find_all_matching, find_first_matching, install_window_web_apis,
     make_dom_exception_error,
@@ -258,6 +259,7 @@ pub(crate) fn install_dom_globals(
     install_crypto_api(context, &window_obj)?;
     install_mutation_observer(context, &window_obj)?;
     install_resize_observer(context, &window_obj)?;
+    install_custom_elements_api(context, &window_obj)?;
     install_window_extras(context, &window_obj)?;
     window_obj.set(js_string!("parent"), window_obj.clone(), false, context)?;
     window_obj.set(js_string!("top"), window_obj.clone(), false, context)?;
