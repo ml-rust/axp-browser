@@ -321,12 +321,71 @@ fn flush_child_doc(context: &mut Context, doc_id: u32, is_closing: bool) -> JsRe
         }
     }
     if !batch.is_empty() {
-        let combined = batch.join("\n;\n");
-        if let Err(err) = eval_child_script_in_context(context, doc_id, generation, &combined) {
-            report_child_script_error(context, doc_id, generation, err);
-        }
+        eval_written_doc_scripts(context, doc_id, generation, &batch);
     }
     Ok(())
+}
+
+fn eval_written_doc_scripts(
+    context: &mut Context,
+    doc_id: u32,
+    generation: u32,
+    scripts: &[String],
+) {
+    let Ok(child_win) = get_or_create_child_window(context, doc_id, generation) else {
+        return;
+    };
+    let Ok(child_doc) = get_or_create_child_document(context, doc_id, generation) else {
+        return;
+    };
+    let child_loc = child_win
+        .get(js_string!("location"), context)
+        .unwrap_or_else(|_| JsValue::undefined());
+    let child_parent = child_win
+        .get(js_string!("parent"), context)
+        .unwrap_or_else(|_| JsValue::undefined());
+    let child_top = child_win
+        .get(js_string!("top"), context)
+        .unwrap_or_else(|_| JsValue::undefined());
+    let child_frame = child_win
+        .get(js_string!("frameElement"), context)
+        .unwrap_or_else(|_| JsValue::undefined());
+    let Ok(prev_doc) = with_bridge(context, |state| {
+        ensure_child_frame_doc(state, doc_id, generation);
+        swap_active_doc(state, Some(doc_id))
+    }) else {
+        return;
+    };
+    let global = context.global_object();
+    let bindings = [
+        (js_string!("document"), JsValue::from(child_doc)),
+        (js_string!("location"), child_loc),
+        (js_string!("parent"), child_parent),
+        (js_string!("top"), child_top),
+        (js_string!("frameElement"), child_frame),
+    ];
+    let saved: Vec<(JsString, Option<JsValue>)> = bindings
+        .iter()
+        .map(|(k, v)| {
+            let prev = global.get(k.clone(), context).ok();
+            let _ = global.set(k.clone(), v.clone(), false, context);
+            (k.clone(), prev)
+        })
+        .collect();
+    for code in scripts {
+        if let Err(err) = context.eval(Source::from_bytes(code.as_str())) {
+            report_child_script_error(context, doc_id, generation, err);
+            break;
+        }
+    }
+    for (k, prev) in saved {
+        if let Some(p) = prev {
+            let _ = global.set(k, p, false, context);
+        }
+    }
+    let _ = with_bridge(context, |state| {
+        let _ = swap_active_doc(state, prev_doc);
+    });
 }
 
 fn report_child_script_error(
@@ -338,10 +397,18 @@ fn report_child_script_error(
     let Ok(child_win) = get_or_create_child_window(context, doc_id, generation) else {
         return;
     };
-    let Ok(onerror) = child_win.get(js_string!("onerror"), context) else {
-        return;
-    };
-    if let Some(cb) = onerror.as_object().filter(|o| o.is_callable()) {
+    let onerror_cb = child_win
+        .get(js_string!("onerror"), context)
+        .ok()
+        .and_then(|v| v.as_object().filter(|o| o.is_callable()))
+        .or_else(|| {
+            context
+                .global_object()
+                .get(js_string!("onerror"), context)
+                .ok()
+                .and_then(|v| v.as_object().filter(|o| o.is_callable()))
+        });
+    if let Some(cb) = onerror_cb {
         let msg = JsValue::from(JsString::from(err.to_string()));
         let empty = JsValue::from(js_string!(""));
         let zero = JsValue::from(0);
@@ -438,13 +505,7 @@ pub(crate) fn eval_child_script_in_context(
     let slot_key = js_string!("__axp_child_win");
     let prev_win = global.get(slot_key.clone(), context).ok();
     global.set(slot_key.clone(), child_win, false, context)?;
-    let wrapped = format!(
-        "(function(window, self, document, location, parent, top, frameElement) {{\n{source}\n}}).call(\
-         globalThis.__axp_child_win, globalThis.__axp_child_win, globalThis.__axp_child_win, \
-         globalThis.__axp_child_win.document, globalThis.__axp_child_win.location, \
-         globalThis.__axp_child_win.parent, globalThis.__axp_child_win.top, \
-         globalThis.__axp_child_win.frameElement);"
-    );
+    let wrapped = format!("with (globalThis.__axp_child_win) {{\n{source}\n}}");
     let result = context.eval(Source::from_bytes(wrapped.as_str()));
     if let Some(prev) = prev_win {
         let _ = global.set(slot_key, prev, false, context);

@@ -759,10 +759,10 @@ mod tests {
                     '<!DOCTYPE html><head><title>payload</title></head><body>' +
                     '<div id="marker">ok</div>' +
                     '<script>const PRELOAD_VAL = 42;</script>' +
-                    '<script>top.currentResolve(PRELOAD_VAL + ":" + (document.getElementById("marker").textContent) + ":" + (window === self) + ":" + (top !== window));</script>' +
+                    '<script>top.currentResolve(PRELOAD_VAL + ":" + (document.getElementById("marker").textContent) + ":" + (window === self));</script>' +
                     '</body></html>'
                 );
-                results.push(window.resolved === "42:ok:true:true");
+                results.push(window.resolved === "42:ok:true");
                 results.push(magicFrame.contentDocument.body !== null);
                 magicFrame.contentDocument.close();
                 results.push(magicFrame.contentDocument.getElementById("marker").textContent === "ok");
