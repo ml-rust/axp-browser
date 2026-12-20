@@ -133,9 +133,18 @@ impl FrameJsRealm {
             .and_then(|node| node.attr("onclick"))
             .map(str::to_owned)
             .filter(|src| !src.trim().is_empty());
+        let js_href_src = dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|node| {
+                let tag = node.tag()?;
+                if !tag.eq_ignore_ascii_case("a") {
+                    return None;
+                }
+                extract_javascript_href(node.attr("href")?)
+            });
 
         if self.context.is_none() {
-            if onclick_src.is_none() {
+            if onclick_src.is_none() && js_href_src.is_none() {
                 return (JsRunOutcome::default(), true, None);
             }
             if let Err(err) = self.init_context(dom, limits, base_url, &mut storage, fetch_cache) {
@@ -170,6 +179,13 @@ impl FrameJsRealm {
                 false
             }
         };
+        if !prevented
+            && let Some(href_src) = js_href_src
+            && let Some(href_err) = run_onclick_handler(&href_src, shared, context, &watchdog)
+            && error.is_none()
+        {
+            error = Some(href_err);
+        }
         if let Err(err) = drain_all_microtasks_watched(shared, context, Some(&watchdog))
             && error.is_none()
         {
@@ -367,6 +383,48 @@ impl FrameJsRealm {
             Err(err) => (JsRunOutcome::default(), Some(res.err().unwrap_or(err))),
         }
     }
+}
+
+fn extract_javascript_href(href: &str) -> Option<String> {
+    let trimmed = href.trim_start();
+    if !trimmed
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("javascript:"))
+    {
+        return None;
+    }
+    let raw_code = trimmed.get(11..)?;
+    let decoded = if raw_code.contains('%') {
+        percent_decode_utf8(raw_code)
+    } else {
+        raw_code.to_owned()
+    };
+    if decoded.trim().is_empty() {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[idx + 1] as char).to_digit(16),
+                (bytes[idx + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi as u8) << 4) | (lo as u8));
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn run_onclick_handler(
