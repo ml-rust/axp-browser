@@ -1,6 +1,7 @@
 //! `browser.batch` AXP capability handler backed by [`crate::batch::execute_bounded_batch_with_guard`].
 
 use axp_browser_ipc::WireActionOp;
+use axp_browser_proto::BROWSER_BATCH;
 use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Value, json};
 
@@ -78,6 +79,9 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
                         },
                     )
                     .await?;
+                state
+                    .subsystems()
+                    .consume_agent_action(state.session_id())?;
                 Ok(guard)
             }
         },
@@ -119,6 +123,10 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
     }
 
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    state
+        .subsystems()
+        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_BATCH)
+        .map_err(map_host_err)?;
     if payload.frame_id != tab.root_frame_id
         || payload.origin_id != tab.origin_id
         || payload.document_epoch != tab.document_epoch

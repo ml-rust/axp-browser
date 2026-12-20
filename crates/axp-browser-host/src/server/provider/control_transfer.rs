@@ -10,7 +10,10 @@ use axp_browser_present::{
     CaptureBarrier, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, MAX_CANVAS_DIM,
     validate_canvas_budget,
 };
-use axp_browser_proto::{ActionReceipt, ActionStatus, ControlOwner};
+use axp_browser_proto::{
+    ActionReceipt, ActionStatus, BROWSER_CAPTURE, BROWSER_CONTROL, BROWSER_TRANSFER, ControlOwner,
+    ModalityKind,
+};
 use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Value, json};
 
@@ -30,6 +33,11 @@ pub(crate) async fn handle_control<A: EngineAdapter + 'static>(
 ) -> Result<InProcessOutput, AxpError> {
     let tab_id = require_u64(params, "tab_id")?;
     let action = require_str(params, "action")?;
+    let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    state
+        .subsystems()
+        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_CONTROL)
+        .map_err(map_host_err)?;
 
     match action {
         "watch" => {
@@ -353,6 +361,10 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
 ) -> Result<InProcessOutput, AxpError> {
     let action = require_str(params, "action")?;
     let profile_id = resolve_transfer_profile_id(state, params).await?;
+    state
+        .subsystems()
+        .check_agent_capability(state.session_id(), &profile_id, BROWSER_TRANSFER)
+        .map_err(map_host_err)?;
     let (broker_lock, upload_root) = state
         .transfer_for_profile(&profile_id)
         .map_err(map_host_err)?;
@@ -442,6 +454,19 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
     let scale = parse_capture_scale(params)?;
 
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    state
+        .subsystems()
+        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_CAPTURE)
+        .map_err(map_host_err)?;
+    state
+        .subsystems()
+        .check_agent_modality(
+            state.session_id(),
+            tab_id,
+            &tab.profile_id,
+            ModalityKind::Image,
+        )
+        .map_err(map_host_err)?;
     let pinned_rev = expected_viewport_rev.unwrap_or(tab.viewport_rev);
     let mut barrier = CaptureBarrier::new(pinned_rev);
     barrier

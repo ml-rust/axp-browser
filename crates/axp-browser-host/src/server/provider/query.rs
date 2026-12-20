@@ -7,6 +7,7 @@ use axp_browser_projection::{
     MAX_QUERY_LIMIT, MAX_QUERY_PREDICATES, ProjectedItem, QueryOp, QueryPredicate, SemanticQuery,
     execute_query,
 };
+use axp_browser_proto::{BROWSER_QUERY, ModalityKind};
 use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Map, Value, json};
 
@@ -27,6 +28,19 @@ pub(crate) async fn handle_query<A: EngineAdapter + 'static>(
     let tab_id = require_u64(params, "tab")?;
     let query = parse_semantic_query(params)?;
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    state
+        .subsystems()
+        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_QUERY)
+        .map_err(map_host_err)?;
+    state
+        .subsystems()
+        .check_agent_modality(
+            state.session_id(),
+            tab_id,
+            &tab.profile_id,
+            ModalityKind::Semantic,
+        )
+        .map_err(map_host_err)?;
 
     let observation = state
         .adapter()

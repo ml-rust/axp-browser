@@ -3,6 +3,7 @@
 mod provider;
 mod state;
 mod state_provider;
+mod subsystem_hooks;
 mod subsystems;
 mod transport;
 
@@ -12,6 +13,7 @@ pub use state::{
     encode_hex, mint_surface_token, validate_profile_id,
 };
 pub use state_provider::BrowserStateProvider;
+pub use subsystem_hooks::NavigationPlan;
 pub use subsystems::HostSubsystems;
 pub use transport::{
     build_browser_app_state, build_browser_app_state_with_options, build_browser_runtime,

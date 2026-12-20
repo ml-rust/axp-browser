@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireActionOp, WireObservation};
-use axp_browser_proto::{ActionReceipt, ActionStatus};
+use axp_browser_proto::{
+    ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_CLOSE, BROWSER_FIND, BROWSER_OBSERVE,
+    BROWSER_OPEN, BROWSER_WAIT, ModalityKind,
+};
 use axp_core::{Error as AxpError, InProcessOutput, InvocationContext};
 use serde_json::{Value, json};
 
@@ -35,13 +38,22 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     let url = require_str(params, "url")?;
-    let profile_id =
-        optional_str(params, "profile_id")?.unwrap_or_else(|| state.default_profile_id());
-    validate_profile_id_or_ephemeral(profile_id).map_err(map_host_err)?;
+    let requested_profile = optional_str(params, "profile_id")?;
+    let plan = state
+        .subsystems()
+        .prepare_navigation(url, requested_profile)
+        .map_err(map_host_err)?;
+    validate_profile_id_or_ephemeral(&plan.target_profile_id).map_err(map_host_err)?;
+    check_cap(state, &plan.target_profile_id, BROWSER_OPEN)?;
+    state
+        .subsystems()
+        .record_navigation(plan.backend)
+        .map_err(map_host_err)?;
+    let profile_id = plan.target_profile_id.as_str();
     let tab_id = state.alloc_tab_id();
     let nav = state
         .adapter()
-        .open_url_in_profile(tab_id, profile_id, url)
+        .open_url_in_profile(tab_id, profile_id, &plan.sanitized_url)
         .await
         .map_err(map_host_err)?;
     if nav.tab_id != tab_id {
@@ -93,6 +105,7 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
         "url": nav.url,
         "control_generation": control_generation,
         "process_slot": swap.active_slot.as_u64(),
+        "backend": plan.backend,
     }))
 }
 
@@ -114,6 +127,7 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
         .unwrap_or(DEFAULT_SETTLE_MAX_WAIT_MS)
         .min(MAX_SETTLE_MAX_WAIT_MS);
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    check_semantic_access(state, &tab, BROWSER_OBSERVE)?;
 
     let settled_flag = if consistency == ObserveConsistency::Settled {
         Some(
@@ -398,6 +412,7 @@ pub(crate) async fn handle_find<A: EngineAdapter + 'static>(
     let query = require_str(params, "query")?;
     let limit = optional_u32(params, "limit")?.unwrap_or(DEFAULT_FIND_LIMIT);
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    check_semantic_access(state, &tab, BROWSER_FIND)?;
 
     let refs = state
         .adapter()
@@ -474,6 +489,7 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
     state
         .check_tab_frame_isolation(tab.tab_id, payload.frame_id)
         .map_err(map_host_err)?;
+    check_cap(state, &tab.profile_id, BROWSER_ACT)?;
 
     let request = ActRequest {
         frame_id: payload.frame_id,
@@ -488,6 +504,10 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
     if let Some(op_id) = op_id {
         return execute_act_with_receipt(state, &tab, request, op_id, op_seq, guard).await;
     }
+    state
+        .subsystems()
+        .consume_agent_action(state.session_id())
+        .map_err(map_host_err)?;
 
     let outcome = state.adapter().act(request).await.map_err(map_host_err)?;
     guard.complete();
@@ -531,6 +551,18 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
         }
         DispatchDecision::Proceed => {}
     }
+    let make_receipt = |status, reason| ActionReceipt {
+        op_id: op_id.to_owned(),
+        op_seq,
+        status,
+        reason,
+        document_epoch: tab.document_epoch,
+    };
+    if let Err(err) = state.subsystems().consume_agent_action(state.session_id()) {
+        let _ = receipts.record_outcome(make_receipt(ActionStatus::Failed, Some(err.to_string())));
+        guard.complete();
+        return Err(map_host_err(err));
+    }
 
     let result = match state.adapter().act(request).await {
         Ok(outcome) => {
@@ -545,13 +577,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
             } else {
                 ActionStatus::Failed
             };
-            let receipt = ActionReceipt {
-                op_id: op_id.to_owned(),
-                op_seq,
-                status,
-                reason: outcome.detail.clone(),
-                document_epoch: tab.document_epoch,
-            };
+            let receipt = make_receipt(status, outcome.detail.clone());
             record_and_format_receipt(
                 &receipts,
                 tab.mutation_seq,
@@ -563,13 +589,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
         }
         Err(HostError::TransportClosed) => {
             let reason = HostError::TransportClosed.to_string();
-            let receipt = ActionReceipt {
-                op_id: op_id.to_owned(),
-                op_seq,
-                status: ActionStatus::OutcomeUnknown,
-                reason: Some(reason.clone()),
-                document_epoch: tab.document_epoch,
-            };
+            let receipt = make_receipt(ActionStatus::OutcomeUnknown, Some(reason.clone()));
             record_and_format_receipt(
                 &receipts,
                 tab.mutation_seq,
@@ -580,13 +600,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
             )
         }
         Err(err) => {
-            let receipt = ActionReceipt {
-                op_id: op_id.to_owned(),
-                op_seq,
-                status: ActionStatus::Failed,
-                reason: Some(err.to_string()),
-                document_epoch: tab.document_epoch,
-            };
+            let receipt = make_receipt(ActionStatus::Failed, Some(err.to_string()));
             match receipts.record_outcome(receipt).map_err(map_host_err)? {
                 OutcomeWrite::Applied => Err(map_host_err(err)),
                 OutcomeWrite::AlreadyTerminal(existing) => {
@@ -649,6 +663,7 @@ pub(crate) async fn handle_wait<A: EngineAdapter + 'static>(
         .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
         .min(MAX_WAIT_TIMEOUT_MS);
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    check_cap(state, &tab.profile_id, BROWSER_WAIT)?;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
     loop {
@@ -704,7 +719,8 @@ pub(crate) async fn handle_close<A: EngineAdapter + 'static>(
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     let tab_id = require_u64(params, "tab_id")?;
-    let _ = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    check_cap(state, &tab.profile_id, BROWSER_CLOSE)?;
     if let Err(err) = state.adapter().close(tab_id).await {
         if matches!(err, HostError::TransportClosed) {
             state.remove_tab(tab_id).await;
@@ -743,4 +759,32 @@ fn parse_action_op(params: &Value) -> Result<WireActionOp, AxpError> {
             "unsupported action `{other}`; expected activate, focus, or input_text"
         ))),
     }
+}
+
+fn check_cap<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    profile_id: &str,
+    cap: &str,
+) -> Result<(), AxpError> {
+    state
+        .subsystems()
+        .check_agent_capability(state.session_id(), profile_id, cap)
+        .map_err(map_host_err)
+}
+
+fn check_semantic_access<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    cap: &str,
+) -> Result<(), AxpError> {
+    check_cap(state, &tab.profile_id, cap)?;
+    state
+        .subsystems()
+        .check_agent_modality(
+            state.session_id(),
+            tab.tab_id,
+            &tab.profile_id,
+            ModalityKind::Semantic,
+        )
+        .map_err(map_host_err)
 }
