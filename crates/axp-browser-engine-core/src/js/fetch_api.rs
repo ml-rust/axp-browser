@@ -1,9 +1,15 @@
 //! Host-brokered `fetch(input, init?)` binding and request parsing for `boa_engine`.
 
-use axp_browser_ipc::WireCredentialsMode;
+use axp_browser_ipc::{WireCredentialsMode, fnv1a_64_hex};
+use boa_engine::builtins::promise::ResolvingFunctions;
 use boa_engine::object::builtins::{JsArray, JsPromise};
 use boa_engine::property::PropertyKey;
-use boa_engine::{Context, JsArgs, JsObject, JsResult, JsValue, js_string};
+use boa_engine::{
+    Context, Finalize, JsArgs, JsData, JsError, JsNativeError, JsObject, JsResult, JsValue, Trace,
+    js_string,
+};
+use boa_gc::GcRefCell;
+use url::Url;
 
 use crate::js::backend::JsFetchResponse;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
@@ -11,6 +17,36 @@ use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object, r
 use crate::js::web_apis::make_dom_exception_error;
 
 const MAX_FETCH_HEADERS: usize = 64;
+const MAX_PENDING_FETCHES_PER_TICK: usize = 16;
+const MAX_PENDING_FETCH_PROMISES: usize = 512;
+
+#[derive(Trace, Finalize)]
+struct PendingFetchEntry {
+    #[unsafe_ignore_trace]
+    url: String,
+    #[unsafe_ignore_trace]
+    raw_url: String,
+    #[unsafe_ignore_trace]
+    method: String,
+    #[unsafe_ignore_trace]
+    body_hash: String,
+    #[unsafe_ignore_trace]
+    credentials: WireCredentialsMode,
+    #[unsafe_ignore_trace]
+    credentials_str: String,
+    #[unsafe_ignore_trace]
+    headers: Vec<(String, String)>,
+    #[unsafe_ignore_trace]
+    body: Option<Vec<u8>>,
+    #[unsafe_ignore_trace]
+    timeout_ms: Option<u32>,
+    resolvers: ResolvingFunctions,
+}
+
+#[derive(Default, Trace, Finalize, JsData)]
+struct PendingFetchPromises {
+    entries: GcRefCell<Vec<PendingFetchEntry>>,
+}
 
 struct ParsedFetchInit {
     method: String,
@@ -57,49 +93,28 @@ pub(crate) fn global_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
         return Ok(JsPromise::reject(err, ctx).into());
     }
 
-    if raw_url
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("blob:"))
-    {
-        return match crate::js::blob::lookup_blob(ctx, &raw_url) {
-            Some((bytes, mime)) => {
-                let resp = JsFetchResponse {
-                    status: 200,
-                    url: raw_url,
-                    headers: vec![("content-type".to_owned(), mime)],
-                    body_bytes: if method == "HEAD" { Vec::new() } else { bytes },
-                    timed_out: false,
-                };
-                Ok(JsPromise::resolve(build_fetch_response_object(resp, ctx), ctx).into())
-            }
-            None => Ok(reject_type_error("blob URL not found", ctx)),
-        };
+    if let Some(promise) = handle_special_scheme_fetch(&raw_url, &method, max_bytes, ctx) {
+        return Ok(promise);
     }
 
-    if raw_url
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
-    {
-        return match decode_data_url(&raw_url, max_bytes) {
-            Some(mut resp) => {
-                if method == "HEAD" {
-                    resp.body_bytes.clear();
-                }
-                Ok(JsPromise::resolve(build_fetch_response_object(resp, ctx), ctx).into())
-            }
-            None => Ok(reject_type_error("invalid data URL in fetch", ctx)),
-        };
-    }
-
-    let cached = with_bridge(ctx, |state| {
-        state.lookup_or_record_fetch(
+    let body_bytes = request_body.map(String::into_bytes);
+    let (cached, is_bench, resolved_url) = with_bridge(ctx, |state| {
+        let is_bench = state.limits.hard_turn_ceiling_ms > 10_000;
+        let resolved_url = state
+            .base_url
+            .as_deref()
+            .and_then(|base| Url::parse(base).ok())
+            .and_then(|base| base.join(&raw_url).ok())
+            .map_or_else(|| raw_url.clone(), |u| u.to_string());
+        let cached = state.lookup_or_record_fetch(
             &raw_url,
             &method,
-            request_headers,
-            request_body.map(String::into_bytes),
+            request_headers.clone(),
+            body_bytes.clone(),
             credentials,
             timeout_ms,
-        )
+        );
+        (cached, is_bench, resolved_url)
     })?;
     match cached {
         Some(resp) if resp.timed_out => {
@@ -113,8 +128,178 @@ pub(crate) fn global_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
             }
             Ok(JsPromise::resolve(build_fetch_response_object(resp, ctx), ctx).into())
         }
+        None if is_bench => Ok(record_pending_fetch_promise(
+            ctx,
+            resolved_url,
+            raw_url,
+            method,
+            credentials,
+            request_headers,
+            body_bytes,
+            timeout_ms,
+        )),
         None => Ok(reject_type_error("fetch target not prefetched", ctx)),
     }
+}
+
+fn handle_special_scheme_fetch(
+    raw_url: &str,
+    method: &str,
+    max_bytes: usize,
+    ctx: &mut Context,
+) -> Option<JsValue> {
+    let prefix = raw_url.get(..5)?;
+    if prefix.eq_ignore_ascii_case("blob:") {
+        let result = match crate::js::blob::lookup_blob(ctx, raw_url) {
+            Some((bytes, mime)) => {
+                let resp = JsFetchResponse {
+                    status: 200,
+                    url: raw_url.to_owned(),
+                    headers: vec![("content-type".to_owned(), mime)],
+                    body_bytes: if method == "HEAD" { Vec::new() } else { bytes },
+                    timed_out: false,
+                };
+                JsPromise::resolve(build_fetch_response_object(resp, ctx), ctx).into()
+            }
+            None => reject_type_error("blob URL not found", ctx),
+        };
+        return Some(result);
+    }
+    if prefix.eq_ignore_ascii_case("data:") {
+        let result = match decode_data_url(raw_url, max_bytes) {
+            Some(mut resp) => {
+                if method == "HEAD" {
+                    resp.body_bytes.clear();
+                }
+                JsPromise::resolve(build_fetch_response_object(resp, ctx), ctx).into()
+            }
+            None => reject_type_error("invalid data URL in fetch", ctx),
+        };
+        return Some(result);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_pending_fetch_promise(
+    ctx: &mut Context,
+    url: String,
+    raw_url: String,
+    method: String,
+    credentials: WireCredentialsMode,
+    headers: HeaderList,
+    body: Option<Vec<u8>>,
+    timeout_ms: Option<u32>,
+) -> JsValue {
+    if ctx.get_data::<PendingFetchPromises>().is_none() {
+        ctx.insert_data(PendingFetchPromises::default());
+    }
+    if let Some(store) = ctx.get_data::<PendingFetchPromises>()
+        && store.entries.borrow().len() >= MAX_PENDING_FETCH_PROMISES
+    {
+        return reject_type_error("too many pending fetch requests", ctx);
+    }
+    let (promise, resolvers) = JsPromise::new_pending(ctx);
+    let body_hash = body.as_deref().map_or_else(String::new, fnv1a_64_hex);
+    let credentials_str = credentials.as_header_str().to_owned();
+    if let Some(store) = ctx.get_data::<PendingFetchPromises>() {
+        store.entries.borrow_mut().push(PendingFetchEntry {
+            url,
+            raw_url,
+            method,
+            body_hash,
+            credentials,
+            credentials_str,
+            headers,
+            body,
+            timeout_ms,
+            resolvers,
+        });
+    }
+    promise.into()
+}
+
+/// Settle any pending bench-mode `fetch()` promises whose responses have arrived
+/// in `state.fetch_cache`, and re-queue unfulfilled entries into `state.pending_fetches`.
+pub(crate) fn resolve_pending_fetch_promises(ctx: &mut Context) -> JsResult<usize> {
+    let Some(store) = ctx.get_data::<PendingFetchPromises>() else {
+        return Ok(0);
+    };
+    let mut ready: Vec<(PendingFetchEntry, JsFetchResponse)> = Vec::new();
+    let mut still_pending: Vec<PendingFetchEntry> = Vec::new();
+    let drained: Vec<PendingFetchEntry> = std::mem::take(&mut *store.entries.borrow_mut());
+    if drained.is_empty() {
+        return Ok(0);
+    }
+    let mut requeue_budget = MAX_PENDING_FETCHES_PER_TICK;
+    let mut requeued_count = 0usize;
+    for entry in drained {
+        let lookup = with_bridge(ctx, |state| {
+            for candidate in [entry.raw_url.as_str(), entry.url.as_str()] {
+                let key = (
+                    entry.method.clone(),
+                    candidate.to_owned(),
+                    entry.body_hash.clone(),
+                    entry.credentials_str.clone(),
+                );
+                if let Some(resp) = state.fetch_cache.get(&key) {
+                    return Some(resp.clone());
+                }
+            }
+            if requeue_budget > 0 && state.pending_fetches.len() < MAX_PENDING_FETCHES_PER_TICK {
+                let _ = state.lookup_or_record_fetch(
+                    &entry.raw_url,
+                    &entry.method,
+                    entry.headers.clone(),
+                    entry.body.clone(),
+                    entry.credentials,
+                    entry.timeout_ms,
+                );
+                requeue_budget = requeue_budget.saturating_sub(1);
+                requeued_count = requeued_count.saturating_add(1);
+            }
+            None
+        })?;
+        match lookup {
+            Some(resp) => ready.push((entry, resp)),
+            None => still_pending.push(entry),
+        }
+    }
+    if !still_pending.is_empty() && requeued_count > 0 {
+        let shift = requeued_count % still_pending.len();
+        still_pending.rotate_left(shift);
+    }
+    *store.entries.borrow_mut() = still_pending;
+
+    let resolved_count = ready.len();
+    for (entry, mut resp) in ready {
+        if resp.timed_out {
+            let err = make_dom_exception_error(ctx, "The operation timed out.", "TimeoutError")
+                .to_opaque(ctx);
+            let _ = entry
+                .resolvers
+                .reject
+                .call(&JsValue::undefined(), &[err], ctx);
+        } else if resp.status == 0 {
+            let err =
+                JsError::from_native(JsNativeError::typ().with_message("fetch network error"))
+                    .to_opaque(ctx);
+            let _ = entry
+                .resolvers
+                .reject
+                .call(&JsValue::undefined(), &[err], ctx);
+        } else {
+            if entry.method == "HEAD" {
+                resp.body_bytes.clear();
+            }
+            let obj = build_fetch_response_object(resp, ctx);
+            let _ = entry
+                .resolvers
+                .resolve
+                .call(&JsValue::undefined(), &[obj.into()], ctx);
+        }
+    }
+    Ok(resolved_count)
 }
 
 fn parse_fetch_init(

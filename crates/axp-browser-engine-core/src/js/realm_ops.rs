@@ -64,8 +64,12 @@ impl FrameJsRealm {
             );
         };
         let turn_res = (|| -> Result<(), CoreEngineError> {
+            let _ = crate::js::fetch_api::resolve_pending_fetch_promises(context)
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
             drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
             drain_due_timers(context, advance_ms, Some(&watchdog))?;
+            let _ = crate::js::fetch_api::resolve_pending_fetch_promises(context)
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
             drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
             drain_mutation_observers(context, Some(&watchdog))?;
             let ts_ms = with_bridge(context, |state| state.elapsed_ms()).unwrap_or(0.0);

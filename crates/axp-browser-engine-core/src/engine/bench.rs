@@ -468,7 +468,14 @@ impl CoreRenderer {
         let before_storage = local_storage.clone();
         let fetch_cache = self.fetch_cache.clone();
 
-        run_ordered_script_phases(frame, &entries, limits, &fetch_cache, local_storage);
+        run_ordered_script_phases(
+            frame,
+            &entries,
+            limits,
+            max_hints,
+            &fetch_cache,
+            local_storage,
+        );
         discover_dynamic_dom_subresources(frame, max_hints);
         diff_local_storage(&before_storage, local_storage)
     }
@@ -478,6 +485,7 @@ fn run_ordered_script_phases(
     frame: &mut FrameState,
     entries: &[PendingScriptEntry],
     limits: JsLimits,
+    max_hints: usize,
     fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
     local_storage: &mut HashMap<String, String>,
 ) {
@@ -540,9 +548,16 @@ fn run_ordered_script_phases(
         // declarations across separate classic/defer scripts resolve in boa_engine 0.21.1.
         // Do not re-run individual scripts on error, which would duplicate earlier side effects.
         let combined = classic_scripts.join("\n;\n");
-        eval_classic_step(frame, &combined, limits, fetch_cache, local_storage);
+        eval_classic_step(
+            frame,
+            &combined,
+            limits,
+            max_hints,
+            fetch_cache,
+            local_storage,
+        );
     } else if let Some(src) = classic_scripts.pop() {
-        eval_classic_step(frame, &src, limits, fetch_cache, local_storage);
+        eval_classic_step(frame, &src, limits, max_hints, fetch_cache, local_storage);
     }
     for (entry_url, source) in module_phase {
         eval_module_step(
@@ -550,17 +565,19 @@ fn run_ordered_script_phases(
             &entry_url,
             &source,
             limits,
+            max_hints,
             fetch_cache,
             local_storage,
         );
     }
-    dispatch_lifecycle_step(frame, limits, fetch_cache, local_storage);
+    dispatch_lifecycle_step(frame, limits, max_hints, fetch_cache, local_storage);
 }
 
 fn eval_classic_step(
     frame: &mut FrameState,
     source: &str,
     limits: JsLimits,
+    max_hints: usize,
     fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
     local_storage: &mut HashMap<String, String>,
 ) {
@@ -593,7 +610,14 @@ fn eval_classic_step(
     frame.session_storage = returned.session_storage;
     frame.child_frames = returned.child_frames;
     match result {
-        Ok(outcome) => apply_turn_side_effects(frame, &outcome),
+        Ok(outcome) => {
+            apply_turn_side_effects(frame, &outcome);
+            append_pending_fetch_hints(
+                &mut frame.pending_tick_subresources,
+                &outcome.pending_fetches,
+                max_hints,
+            );
+        }
         Err(err) => frame.last_script_error = Some(err.to_string()),
     }
 }
@@ -603,6 +627,7 @@ fn eval_module_step(
     entry_url: &str,
     source: &str,
     limits: JsLimits,
+    max_hints: usize,
     fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
     local_storage: &mut HashMap<String, String>,
 ) {
@@ -639,11 +664,17 @@ fn eval_module_step(
         frame.last_script_error = Some(error.to_string());
     }
     apply_turn_side_effects(frame, &outcome);
+    append_pending_fetch_hints(
+        &mut frame.pending_tick_subresources,
+        &outcome.pending_fetches,
+        max_hints,
+    );
 }
 
 fn dispatch_lifecycle_step(
     frame: &mut FrameState,
     limits: JsLimits,
+    max_hints: usize,
     fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
     local_storage: &mut HashMap<String, String>,
 ) {
@@ -677,4 +708,9 @@ fn dispatch_lifecycle_step(
         frame.last_script_error = Some(error.to_string());
     }
     apply_turn_side_effects(frame, &outcome);
+    append_pending_fetch_hints(
+        &mut frame.pending_tick_subresources,
+        &outcome.pending_fetches,
+        max_hints,
+    );
 }
