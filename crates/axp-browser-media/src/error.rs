@@ -36,4 +36,16 @@ pub enum MediaError {
     /// Encoder rejected parameters or could not serialize output.
     #[error("media encoding error: {0}")]
     Encoding(String),
+    /// Container or bitstream syntax is malformed or truncated.
+    #[error("invalid media format: {0}")]
+    InvalidFormat(String),
+    /// Requested codec or pixel format is not supported.
+    #[error("unsupported media codec: {0}")]
+    UnsupportedCodec(String),
+    /// Input or queue exceeded a bounded media resource limit.
+    #[error("media resource limit exceeded: {0}")]
+    ResourceLimit(String),
+    /// Playback or clock operation is invalid in the current state.
+    #[error("invalid media state: {0}")]
+    InvalidState(String),
 }
