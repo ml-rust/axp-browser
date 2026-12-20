@@ -2,6 +2,7 @@
 
 mod dom_bridge;
 mod element;
+mod fetch_response;
 mod observer;
 mod runtime;
 mod shadow;

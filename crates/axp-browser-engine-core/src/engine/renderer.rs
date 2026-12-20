@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use axp_browser_ipc::{RendererToHost, WireObservation};
+use axp_browser_ipc::{RendererToHost, WireCredentialsMode, WireObservation};
 
 use crate::css::{StyleMap, compute_styles};
 use crate::dom::{SlabDom, parse_html_chunked};
@@ -24,8 +24,8 @@ use super::frame_state::{
     FrameState, ImeTraceEvent, SubresourceKind, append_external_stylesheet,
     append_pending_fetch_hints, build_document_state, classify_subresource,
     collect_pending_fetch_keys, diff_local_storage, discover_subresource_hints,
-    merge_local_storage_seed, normalized_origin, primary_document_font_style, record_ime_cancel,
-    target_frame_id,
+    merge_local_storage_seed, normalized_origin, parse_fetch_subresource_meta,
+    primary_document_font_style, record_ime_cancel, target_frame_id,
 };
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
@@ -40,7 +40,7 @@ pub struct CoreRenderer {
     #[cfg(target_os = "linux")]
     font_slab: Option<axp_browser_ipc::SharedFontSlab>,
     pub(super) image_cache: DecodedImageCache,
-    fetch_cache: HashMap<(String, String, String), JsFetchResponse>,
+    fetch_cache: HashMap<(String, String, String, String), JsFetchResponse>,
     local_storage_by_origin: HashMap<String, HashMap<String, String>>,
 }
 
@@ -92,15 +92,18 @@ impl CoreRenderer {
     ) {
         let method = method.into().to_ascii_uppercase();
         let url = url.into();
-        let body = body.into();
-        let body_bytes = body.as_bytes().to_vec();
+        let body_bytes = body.into().into_bytes();
         self.fetch_cache.insert(
-            (method, url.clone(), String::new()),
+            (
+                method,
+                url.clone(),
+                String::new(),
+                WireCredentialsMode::SameOrigin.as_header_str().to_owned(),
+            ),
             JsFetchResponse {
                 status,
                 url,
                 headers,
-                body,
                 body_bytes,
                 timed_out: false,
             },
@@ -548,39 +551,10 @@ impl CoreRenderer {
         &mut self,
         completed: &CompletedSubresource,
     ) -> Vec<(String, Option<String>)> {
-        let Some(url) = completed.headers.iter().find_map(|(name, value)| {
-            let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
-                || name.eq_ignore_ascii_case("content-location")
-                || name.eq_ignore_ascii_case("location");
-            let trimmed = value.trim();
-            (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
-        }) else {
+        let Some(meta) = parse_fetch_subresource_meta(&completed.headers) else {
             return Vec::new();
         };
-        let method = completed
-            .headers
-            .iter()
-            .find_map(|(name, value)| {
-                let trimmed = value.trim();
-                (name.eq_ignore_ascii_case("x-axp-method") && !trimmed.is_empty())
-                    .then(|| trimmed.to_ascii_uppercase())
-            })
-            .unwrap_or_else(|| "GET".to_owned());
-        let body_hash = completed
-            .headers
-            .iter()
-            .find_map(|(name, value)| {
-                let trimmed = value.trim();
-                (name.eq_ignore_ascii_case("x-axp-body-hash") && !trimmed.is_empty())
-                    .then(|| trimmed.to_owned())
-            })
-            .unwrap_or_default();
-        let timed_out = completed
-            .headers
-            .iter()
-            .any(|(name, value)| name.eq_ignore_ascii_case("x-axp-timeout") && value.trim() == "1");
         let body_bytes = completed.body.clone();
-        let body = String::from_utf8_lossy(&body_bytes).into_owned();
         let response_headers: Vec<(String, String)> = completed
             .headers
             .iter()
@@ -588,14 +562,18 @@ impl CoreRenderer {
             .cloned()
             .collect();
         self.fetch_cache.insert(
-            (method.clone(), url.clone(), body_hash.clone()),
+            (
+                meta.method.clone(),
+                meta.url.clone(),
+                meta.body_hash.clone(),
+                meta.credentials.clone(),
+            ),
             JsFetchResponse {
                 status: completed.status,
-                url: url.clone(),
+                url: meta.url.clone(),
                 headers: response_headers,
-                body,
                 body_bytes,
-                timed_out,
+                timed_out: meta.timed_out,
             },
         );
         let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
@@ -604,7 +582,9 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
-        frame.pending_fetch_urls.remove(&(method, url, body_hash));
+        frame
+            .pending_fetch_urls
+            .remove(&(meta.method, meta.url, meta.body_hash, meta.credentials));
         if frame.pending_fetch_urls.is_empty()
             && let Some(html) = frame.initial_html.take()
         {
@@ -747,7 +727,7 @@ fn find_font_in_slab<'a>(
 fn apply_script_to_frame(
     frame: &mut FrameState,
     source: &str,
-    fetch_cache: &HashMap<(String, String, String), JsFetchResponse>,
+    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
     local_storage: &mut HashMap<String, String>,
 ) -> Result<JsRunOutcome, CoreEngineError> {
     let (outcome, err) = eval_script_on_dom_with_fetch(
@@ -1576,7 +1556,7 @@ mod tests {
                 method: "GET".to_owned(),
                 headers: Vec::new(),
                 body: None,
-                with_credentials: false,
+                credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
             }]
         );
@@ -1617,7 +1597,7 @@ mod tests {
                 method: Some("GET".to_owned()),
                 headers: Vec::new(),
                 body: None,
-                with_credentials: false,
+                credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
             }]
         );
@@ -1784,7 +1764,7 @@ mod tests {
                     ("X-Trace".to_owned(), "42".to_owned()),
                 ],
                 body: Some(br#"{"ok":true}"#.to_vec()),
-                with_credentials: false,
+                credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
             }]
         );
@@ -2506,7 +2486,7 @@ mod tests {
                     method: Some("GET".to_owned()),
                     headers: Vec::new(),
                     body: None,
-                    with_credentials: true,
+                    credentials: WireCredentialsMode::Include,
                     timeout_ms: None,
                 },
                 WireSubresourceHint {
@@ -2515,7 +2495,7 @@ mod tests {
                     method: Some("GET".to_owned()),
                     headers: Vec::new(),
                     body: None,
-                    with_credentials: true,
+                    credentials: WireCredentialsMode::Include,
                     timeout_ms: Some(250),
                 },
             ]
@@ -2526,7 +2506,7 @@ mod tests {
             91,
             200,
             "https://example.test/api/bin",
-            &[],
+            &[("x-axp-credentials", "include")],
             vec![0xFFu8, 0x00, 0xFE, 0x01],
         );
         deliver_fetch_subresource(
@@ -2534,7 +2514,7 @@ mod tests {
             92,
             0,
             "https://example.test/api/slow",
-            &[("x-axp-timeout", "1")],
+            &[("x-axp-credentials", "include"), ("x-axp-timeout", "1")],
             Vec::new(),
         );
 
@@ -2549,5 +2529,66 @@ mod tests {
         };
         assert_eq!(text_of("bin"), "255,0,254,1");
         assert_eq!(text_of("to"), "timed-out:4");
+    }
+
+    #[test]
+    fn ingest_fetch_subresource_separates_omit_and_include_credentials_in_cache() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="omit">init</div>
+            <div id="inc">init</div>
+            <script>
+                fetch('/api/whoami', { credentials: 'omit' })
+                    .then(function(r) { return r.text(); })
+                    .then(function(t) { document.getElementById('omit').textContent = t; })
+                    .catch(function() {});
+                fetch('/api/whoami', { credentials: 'include' })
+                    .then(function(r) { return r.text(); })
+                    .then(function(t) { document.getElementById('inc').textContent = t; })
+                    .catch(function() {});
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            frame_id,
+            subresources,
+            ..
+        } = renderer
+            .open_url(1, "https://example.test/page", Some(html), Vec::new())
+            .expect("open doc")
+        else {
+            panic!("expected Navigated");
+        };
+        assert_eq!(subresources.len(), 2);
+        assert_eq!(subresources[0].credentials, WireCredentialsMode::Omit);
+        assert_eq!(subresources[1].credentials, WireCredentialsMode::Include);
+
+        deliver_fetch_subresource(
+            &mut renderer,
+            101,
+            200,
+            "https://example.test/api/whoami",
+            &[("x-axp-credentials", "omit")],
+            b"guest".to_vec(),
+        );
+        deliver_fetch_subresource(
+            &mut renderer,
+            102,
+            200,
+            "https://example.test/api/whoami",
+            &[("x-axp-credentials", "include")],
+            b"alice".to_vec(),
+        );
+
+        let dom = renderer.dom(frame_id).expect("dom");
+        let text_of = |id: &str| {
+            let slot = dom
+                .iter_slots()
+                .find(|s| s.attr("id") == Some(id))
+                .expect("slot")
+                .slot_index;
+            dom.text_content(slot)
+        };
+        assert_eq!(text_of("omit"), "guest");
+        assert_eq!(text_of("inc"), "alice");
     }
 }

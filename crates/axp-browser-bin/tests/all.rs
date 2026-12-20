@@ -3650,6 +3650,252 @@ async fn multiprocess_binary_arraybuffer_credentials_and_xhr_timeout_e2e() -> Te
 }
 
 #[cfg(unix)]
+fn build_w18_origin_a_response(raw_req: &[u8], test_html: &str) -> Vec<u8> {
+    let req_text = String::from_utf8_lossy(raw_req);
+    let req_line = req_text.lines().next().unwrap_or("");
+    if req_line.starts_with("GET /set ") {
+        let html = "<!doctype html><html><body><div>cookie-set</div></body></html>";
+        return format!(
+            "HTTP/1.1 200 OK\r\n\
+             Set-Cookie: sess_w18=secret; Path=/; Max-Age=3600\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{html}",
+            html.len()
+        )
+        .into_bytes();
+    }
+    if req_line.starts_with("GET /echo-cookie ") {
+        let cookie = req_text
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("cookie")
+                    .then(|| val.trim())
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or("none");
+        let body = format!("ck:{cookie}");
+        return format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/plain\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+    }
+    if req_line.starts_with("GET /test ") {
+        return format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{test_html}",
+            test_html.len()
+        )
+        .into_bytes();
+    }
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+}
+
+#[cfg(unix)]
+fn spawn_w18_origin_a_server(listener: TcpListener, origin_b: &str) -> ServerTaskGuard {
+    let test_html = r#"<!doctype html><html><body><div id="omit">p</div><div id="badwild">p</div><div id="preflight">p</div><div id="sigto">p</div><div id="resp">p</div><script>
+fetch('/echo-cookie', { credentials: 'omit' }).then(function(r){
+  var c = r.clone();
+  return r.text().then(function(t){
+    var used = r.bodyUsed;
+    return c.bytes().then(function(b){
+      document.getElementById('omit').textContent = t;
+      document.getElementById('resp').textContent = 'used:' + used + ':bytes:' + b.length;
+    });
+  });
+});
+fetch('__ORIGIN_B__/bad-wild', { credentials: 'include' }).catch(function(e){
+  document.getElementById('badwild').textContent = 'blocked:' + e.name;
+});
+fetch('__ORIGIN_B__/api/delete', { method: 'DELETE', headers: { 'X-Custom-Action': '1' } }).then(function(r){ return r.text(); }).then(function(t){
+  document.getElementById('preflight').textContent = 'del:' + t;
+});
+fetch('__ORIGIN_B__/api/slow', { signal: AbortSignal.timeout(40) }).catch(function(e){
+  document.getElementById('sigto').textContent = 'sigto:' + e.name;
+});
+</script></body></html>"#
+        .replace("__ORIGIN_B__", origin_b);
+    let test_html = Arc::new(test_html);
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let html = Arc::clone(&test_html);
+                    tokio::spawn(async move {
+                        let raw_req = read_http_request(&mut stream).await;
+                        let payload = build_w18_origin_a_response(&raw_req, &html);
+                        let _ = stream.write_all(&payload).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+    ServerTaskGuard::new(shutdown_tx, task)
+}
+
+#[cfg(unix)]
+async fn handle_w18_origin_b_conn(
+    mut stream: tokio::net::TcpStream,
+    options_seen: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+
+    let raw_req = read_http_request(&mut stream).await;
+    let req_text = String::from_utf8_lossy(&raw_req);
+    let req_line = req_text.lines().next().unwrap_or("");
+    let payload: Vec<u8> = if req_line.starts_with("GET /bad-wild ") {
+        let body = "should-not-leak";
+        format!(
+            "HTTP/1.1 200 OK\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Access-Control-Allow-Credentials: true\r\n\
+             Content-Type: text/plain\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    } else if req_line.starts_with("OPTIONS /api/delete ") {
+        options_seen.store(true, Ordering::SeqCst);
+        b"HTTP/1.1 204 No Content\r\n\
+          Access-Control-Allow-Origin: *\r\n\
+          Access-Control-Allow-Methods: DELETE\r\n\
+          Access-Control-Allow-Headers: x-custom-action\r\n\
+          Content-Length: 0\r\n\
+          Connection: close\r\n\r\n"
+            .to_vec()
+    } else if req_line.starts_with("DELETE /api/delete ") {
+        if options_seen.load(Ordering::SeqCst) {
+            let body = "DELETED-OK";
+            format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Access-Control-Allow-Origin: *\r\n\
+                 Content-Type: text/plain\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        } else {
+            let body = "NO-PREFLIGHT";
+            format!(
+                "HTTP/1.1 403 Forbidden\r\n\
+                 Access-Control-Allow-Origin: *\r\n\
+                 Content-Type: text/plain\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        }
+    } else if req_line.starts_with("GET /api/slow ") {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let body = "late";
+        format!(
+            "HTTP/1.1 200 OK\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Content-Type: text/plain\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    } else {
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    };
+    let _ = stream.write_all(&payload).await;
+    let _ = stream.shutdown().await;
+}
+
+#[cfg(unix)]
+fn spawn_w18_origin_b_server(listener: TcpListener) -> ServerTaskGuard {
+    let options_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break; };
+                    let seen = Arc::clone(&options_seen);
+                    tokio::spawn(handle_w18_origin_b_conn(stream, seen));
+                }
+            }
+        }
+    });
+    ServerTaskGuard::new(shutdown_tx, task)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_cors_acao_cookie_omission_preflight_and_fetch_signal_timeout_e2e()
+-> TestResult {
+    use axp_browser_host::EngineAdapter;
+    use axp_browser_ipc::WireObservation;
+
+    let listener_a = TcpListener::bind("127.0.0.1:0").await?;
+    let origin_a = format!("http://{}", listener_a.local_addr()?);
+    let listener_b = TcpListener::bind("127.0.0.1:0").await?;
+    let origin_b = format!("http://{}", listener_b.local_addr()?);
+
+    let server_b_guard = spawn_w18_origin_b_server(listener_b);
+    let server_a_guard = spawn_w18_origin_a_server(listener_a, &origin_b);
+
+    let set_url = format!("{origin_a}/set");
+    let test_url = format!("{origin_a}/test");
+    let (engine, nav_set) = open_live_fetch_engine(&set_url).await?;
+    let nav_test = engine
+        .navigate(nav_set.tab_id, nav_set.frame_id, &test_url)
+        .await?;
+    let child_pid = engine
+        .process_pid_for_frame(nav_test.frame_id)
+        .await
+        .ok_or("missing child pid for w18 CORS/cookie/preflight/timeout frame")?;
+    assert_ne!(
+        child_pid,
+        std::process::id(),
+        "w18 CORS/cookie/preflight/timeout renderer must run out-of-process"
+    );
+
+    let WireObservation::Patch(patch) = engine.observe(nav_test.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation for /test".into());
+    };
+    for expected in [
+        "ck:none",
+        "used:true:bytes:7",
+        "blocked:TypeError",
+        "del:DELETED-OK",
+        "sigto:TimeoutError",
+    ] {
+        assert!(
+            patch.nodes.iter().any(|node| node.label.contains(expected)),
+            "expected {expected:?} in observed nodes: {:?}",
+            patch.nodes
+        );
+    }
+
+    let _ = engine.close(1).await;
+    drop(engine);
+    server_a_guard.shutdown().await;
+    server_b_guard.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn spawn_html_server(
     html: &'static str,
     path: &str,

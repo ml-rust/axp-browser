@@ -3,7 +3,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axp_browser_ipc::{MAX_FRAME_BYTES, WireSubresourceHint, WireSubresourceKind};
+use axp_browser_ipc::{
+    MAX_FRAME_BYTES, WireCredentialsMode, WireSubresourceHint, WireSubresourceKind,
+};
 use axp_browser_net::{
     CookieJar, IpFilterPolicy, NetworkClient, NetworkClientConfig, NetworkRequest, SingleFlightKey,
 };
@@ -11,6 +13,10 @@ use http::Method;
 
 use crate::adapter::ActionResult;
 use crate::error::HostError;
+use crate::socket_adapter::url_util::is_data_url;
+pub(crate) use crate::socket_adapter::url_util::{
+    OriginTuple, format_origin, parse_origin, resolve_subresource_url, should_fetch_url,
+};
 
 pub(crate) const MAX_IPC_HTML_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
 const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
@@ -38,14 +44,8 @@ pub(crate) struct FetchedSubresource {
     pub(crate) body: Vec<u8>,
     pub(crate) method: Option<String>,
     pub(crate) body_hash: Option<String>,
+    pub(crate) credentials: Option<WireCredentialsMode>,
     pub(crate) timed_out: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OriginTuple {
-    pub(crate) scheme: String,
-    pub(crate) host: String,
-    pub(crate) port: u16,
 }
 
 fn active_profile(client: &NetworkClient, fallback: &str) -> String {
@@ -81,8 +81,8 @@ fn build_network_client(
         config.ip_policy = IpFilterPolicy::AllowLoopback;
     }
     NetworkClient::new(config)
-        .map(|client| client.with_cookie_jar(jar))
-        .map_err(|err| err.to_string())
+        .map(|c| c.with_cookie_jar(jar))
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn build_default_network_client() -> Result<NetworkClient, String> {
@@ -112,15 +112,6 @@ pub(crate) fn require_network_client(
         .map_err(|msg| net_err(format!("network client initialization failed: {msg}")))
 }
 
-pub(crate) fn should_fetch_url(url: &str, fetch_https: bool) -> bool {
-    url.get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        || (fetch_https
-            && url
-                .get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
-}
-
 pub(crate) async fn fetch_document_html(
     client: &NetworkClient,
     url: &str,
@@ -141,7 +132,7 @@ pub(crate) async fn fetch_document_html(
     let resp = client
         .send_deduped_get(key, request)
         .await
-        .map_err(|err| net_err(err.to_string()))?;
+        .map_err(|e| net_err(e.to_string()))?;
     if resp.status >= 400 {
         return Err(net_err(format!(
             "HTTP status {} for {}",
@@ -149,7 +140,7 @@ pub(crate) async fn fetch_document_html(
         )));
     }
     let html = std::str::from_utf8(&resp.body)
-        .map_err(|err| net_err(format!("invalid UTF-8 in HTTP response: {err}")))?
+        .map_err(|e| net_err(format!("invalid UTF-8 in HTTP response: {e}")))?
         .to_owned();
     Ok(Some(html))
 }
@@ -183,9 +174,9 @@ pub(crate) async fn execute_host_post(
     let resp = client
         .send(request)
         .await
-        .map_err(|err| net_err(err.to_string()))?;
+        .map_err(|e| net_err(e.to_string()))?;
     let resp_body = String::from_utf8(resp.body)
-        .map_err(|err| net_err(format!("invalid UTF-8 in HTTP response: {err}")))?;
+        .map_err(|e| net_err(format!("invalid UTF-8 in HTTP response: {e}")))?;
     Ok(ActionResult {
         applied: (200..300).contains(&resp.status),
         mutation_seq,
@@ -193,75 +184,24 @@ pub(crate) async fn execute_host_post(
     })
 }
 
-pub(crate) fn parse_origin(raw_url: &str) -> Option<OriginTuple> {
-    let (scheme, rest) = raw_url.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let default_port = match scheme.as_str() {
-        "http" => 80,
-        "https" => 443,
-        _ => return None,
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    if host_port.is_empty() {
-        return None;
-    }
-    let (host_raw, port) = if let Some(after_open) = host_port.strip_prefix('[') {
-        let close = after_open.find(']')?;
-        let host = &after_open[..close];
-        let tail = &after_open[close + 1..];
-        let port = if tail.is_empty() {
-            default_port
-        } else {
-            tail.strip_prefix(':')?.parse::<u16>().ok()?
-        };
-        (host, port)
-    } else if let Some((h, p)) = host_port.rsplit_once(':') {
-        (h, p.parse::<u16>().ok()?)
-    } else {
-        (host_port, default_port)
-    };
-    if host_raw.is_empty() {
-        return None;
-    }
-    let host = host_raw.to_ascii_lowercase();
-    Some(OriginTuple { scheme, host, port })
-}
-
-pub(crate) fn format_origin(origin: &OriginTuple) -> String {
-    let host = if origin.host.contains(':') {
-        format!("[{}]", origin.host)
-    } else {
-        origin.host.clone()
-    };
-    let is_default_port = (origin.scheme == "http" && origin.port == 80)
-        || (origin.scheme == "https" && origin.port == 443);
-    if is_default_port {
-        format!("{}://{host}", origin.scheme)
-    } else {
-        format!("{}://{host}:{}", origin.scheme, origin.port)
-    }
-}
-
 pub(crate) fn check_same_origin_post(
     frame_id: u64,
     frame_origin: Option<&OriginTuple>,
     target_url: &str,
 ) -> Result<String, HostError> {
-    let target_origin = parse_origin(target_url).ok_or_else(|| {
+    let target = parse_origin(target_url).ok_or_else(|| {
         HostError::SiteIsolationViolation(format!(
             "invalid origin in renderer HTTP POST target `{target_url}`"
         ))
     })?;
-    let frame_origin = frame_origin.ok_or_else(|| {
+    let origin = frame_origin.ok_or_else(|| {
         HostError::SiteIsolationViolation(format!(
             "frame {frame_id} has no committed origin for HTTP POST"
         ))
     })?;
-    let src = format_origin(frame_origin);
-    if frame_origin != &target_origin {
-        let dst = format_origin(&target_origin);
+    let src = format_origin(origin);
+    if origin != &target {
+        let dst = format_origin(&target);
         return Err(HostError::SiteIsolationViolation(format!(
             "cross-origin HTTP POST blocked: frame origin {src} vs target {dst}"
         )));
@@ -284,31 +224,86 @@ fn is_forbidden_fetch_header(lower: &str) -> bool {
     lower.starts_with("x-axp-") || lower == "set-cookie" || lower == "set-cookie2"
 }
 
-fn parse_exposed_headers(
-    headers: &[(String, String)],
-    with_credentials: bool,
-) -> (bool, Vec<String>) {
-    let (mut allow_all, mut exposed) = (false, Vec::new());
-    for (name, value) in headers {
-        if !name.eq_ignore_ascii_case("access-control-expose-headers") {
-            continue;
-        }
-        for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            if token == "*" && !with_credentials {
-                allow_all = true;
-            } else {
-                exposed.push(token.to_ascii_lowercase());
-            }
-        }
-    }
-    (allow_all, exposed)
+fn header_csv_tokens<'a>(
+    headers: &'a [(String, String)],
+    target_name: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    headers
+        .iter()
+        .filter(move |(name, _)| name.eq_ignore_ascii_case(target_name))
+        .flat_map(|(_, value)| value.split(',').map(str::trim).filter(|t| !t.is_empty()))
 }
 
-fn has_allow_credentials_true(headers: &[(String, String)]) -> bool {
-    headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("access-control-allow-credentials")
-            && value.trim().eq_ignore_ascii_case("true")
-    })
+fn preflight_request_headers(headers: &[(String, String)]) -> Vec<String> {
+    let mut names: Vec<String> = headers
+        .iter()
+        .filter(|(k, v)| match k.trim().to_ascii_lowercase().as_str() {
+            "accept" | "accept-language" | "content-language" => false,
+            "content-type" => !matches!(
+                v.split(';')
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
+            ),
+            _ => true,
+        })
+        .map(|(k, _)| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn cors_origin_allowed(
+    headers: &[(String, String)],
+    page_origin: Option<&str>,
+    include_credentials: bool,
+) -> bool {
+    let mut values = headers.iter().filter_map(|(k, v)| {
+        k.eq_ignore_ascii_case("access-control-allow-origin")
+            .then_some(v.trim())
+    });
+    let (Some(acao), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let exact = page_origin.is_some_and(|origin| acao.eq_ignore_ascii_case(origin));
+    if include_credentials {
+        let acac = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("access-control-allow-credentials")
+                && v.trim().eq_ignore_ascii_case("true")
+        });
+        exact && acao != "*" && acac
+    } else {
+        acao == "*" || exact
+    }
+}
+
+fn preflight_allowed(
+    headers: &[(String, String)],
+    method: &str,
+    requested_headers: &[String],
+    include_credentials: bool,
+) -> bool {
+    let method_ok = matches!(method, "GET" | "HEAD" | "POST")
+        || header_csv_tokens(headers, "access-control-allow-methods")
+            .any(|t| (t == "*" && !include_credentials) || t.eq_ignore_ascii_case(method));
+    if !method_ok {
+        return false;
+    }
+    if requested_headers.is_empty() {
+        return true;
+    }
+    let allowed: Vec<String> = header_csv_tokens(headers, "access-control-allow-headers")
+        .map(str::to_ascii_lowercase)
+        .collect();
+    (!include_credentials && allowed.iter().any(|t| t == "*"))
+        || requested_headers
+            .iter()
+            .all(|req| allowed.iter().any(|a| a == req))
 }
 
 pub(crate) fn sanitize_fetch_response_headers(
@@ -316,11 +311,16 @@ pub(crate) fn sanitize_fetch_response_headers(
     is_cross_origin: bool,
     with_credentials: bool,
 ) -> Vec<(String, String)> {
-    let (allow_all, exposed) = if is_cross_origin {
-        parse_exposed_headers(headers, with_credentials)
-    } else {
-        (false, Vec::new())
-    };
+    let (mut allow_all, mut exposed) = (false, Vec::new());
+    if is_cross_origin {
+        for token in header_csv_tokens(headers, "access-control-expose-headers") {
+            if token == "*" && !with_credentials {
+                allow_all = true;
+            } else {
+                exposed.push(token.to_ascii_lowercase());
+            }
+        }
+    }
     let mut out = Vec::new();
     for (name, value) in headers {
         if out.len() >= MAX_FETCH_RESPONSE_HEADERS {
@@ -342,16 +342,16 @@ pub(crate) fn sanitize_fetch_response_headers(
 }
 
 fn normalized_fetch_method(raw: Option<&str>) -> String {
-    match raw {
-        Some(m) if !m.trim().is_empty() => m.trim().to_ascii_uppercase(),
-        _ => "GET".to_owned(),
-    }
+    raw.map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map_or_else(|| "GET".to_owned(), str::to_ascii_uppercase)
 }
 
 fn failed_fetch_subresource(
     raw_url: String,
     method: String,
     body_hash: Option<String>,
+    credentials: WireCredentialsMode,
     timed_out: bool,
 ) -> FetchedSubresource {
     FetchedSubresource {
@@ -363,6 +363,7 @@ fn failed_fetch_subresource(
         body: Vec::new(),
         method: Some(method),
         body_hash,
+        credentials: Some(credentials),
         timed_out,
     }
 }
@@ -376,11 +377,12 @@ fn record_failed_fetch(
         && let Some(slot) = ordered.get_mut(idx)
     {
         let method = normalized_fetch_method(hint.method.as_deref());
-        let body_hash = fetch_body_hash(hint.kind, hint.body.as_deref());
+        let hash = fetch_body_hash(hint.kind, hint.body.as_deref());
         *slot = Some(failed_fetch_subresource(
             hint.raw_url.clone(),
             method,
-            body_hash,
+            hash,
+            hint.credentials,
             false,
         ));
     }
@@ -388,31 +390,25 @@ fn record_failed_fetch(
 
 type RawSubresourceResponse = (u16, Option<String>, Vec<(String, String)>, Vec<u8>);
 
-enum SubresourceSendOutcome {
-    Response(RawSubresourceResponse),
-    TimedOut,
-    Failed,
-}
-
 async fn send_subresource_request(
     ctx: &FetchCtx,
     request: NetworkRequest,
     resolved: &str,
     use_dedup: bool,
     timeout_ms: Option<u32>,
-) -> SubresourceSendOutcome {
+) -> Result<RawSubresourceResponse, bool> {
     let fut = async {
         if use_dedup {
             let key =
                 SingleFlightKey::new(ctx.profile.clone(), ctx.cookie_origin.clone(), resolved);
-            ctx.client.send_deduped_get(key, request).await.map(|resp| {
-                let ct = response_content_type(&resp.headers).map(str::to_owned);
-                (resp.status, ct, resp.headers.clone(), resp.body.clone())
+            ctx.client.send_deduped_get(key, request).await.map(|r| {
+                let ct = response_content_type(&r.headers).map(str::to_owned);
+                (r.status, ct, r.headers.clone(), r.body.clone())
             })
         } else {
-            ctx.client.send(request).await.map(|resp| {
-                let ct = response_content_type(&resp.headers).map(str::to_owned);
-                (resp.status, ct, resp.headers, resp.body)
+            ctx.client.send(request).await.map(|r| {
+                let ct = response_content_type(&r.headers).map(str::to_owned);
+                (r.status, ct, r.headers, r.body)
             })
         }
     };
@@ -421,17 +417,53 @@ async fn send_subresource_request(
             let dur = Duration::from_millis(u64::from(
                 ms.clamp(MIN_FETCH_TIMEOUT_MS, MAX_FETCH_TIMEOUT_MS),
             ));
-            match tokio::time::timeout(dur, fut).await {
-                Ok(res) => res,
-                Err(_) => return SubresourceSendOutcome::TimedOut,
-            }
+            let Ok(res) = tokio::time::timeout(dur, fut).await else {
+                return Err(true);
+            };
+            res
         }
         None => fut.await,
     };
-    match result {
-        Ok(resp) => SubresourceSendOutcome::Response(resp),
-        Err(_) => SubresourceSendOutcome::Failed,
+    result.map_err(|_| false)
+}
+
+async fn run_cors_preflight(
+    ctx: &FetchCtx,
+    resolved: &str,
+    method_str: &str,
+    hint: &WireSubresourceHint,
+) -> Result<(), bool> {
+    let acrh = preflight_request_headers(&hint.headers);
+    if matches!(method_str, "GET" | "HEAD" | "POST") && acrh.is_empty() {
+        return Ok(());
     }
+    let origin = ctx.page_origin.clone().unwrap_or_else(|| "null".to_owned());
+    let mut headers = vec![
+        ("origin".to_owned(), origin),
+        (
+            "access-control-request-method".to_owned(),
+            method_str.to_owned(),
+        ),
+    ];
+    if !acrh.is_empty() {
+        headers.push(("access-control-request-headers".to_owned(), acrh.join(",")));
+    }
+    let request = NetworkRequest {
+        method: Method::OPTIONS,
+        url: resolved.to_owned(),
+        headers,
+        body: None,
+        max_body_bytes: Some(MAX_SUBRESOURCE_BYTES),
+        cookie_context: None,
+        cors_request_origin: ctx.page_origin.clone(),
+    };
+    let (status, _, resp_headers, _) =
+        send_subresource_request(ctx, request, resolved, false, hint.timeout_ms).await?;
+    let include_cred = hint.credentials == WireCredentialsMode::Include;
+    let ok = (200..300).contains(&status)
+        && cors_origin_allowed(&resp_headers, ctx.page_origin.as_deref(), include_cred)
+        && preflight_allowed(&resp_headers, method_str, &acrh, include_cred);
+    ok.then_some(()).ok_or(false)
 }
 
 async fn fetch_single_subresource(
@@ -442,25 +474,52 @@ async fn fetch_single_subresource(
     let is_fetch = hint.kind == WireSubresourceKind::Fetch;
     let method_str = normalized_fetch_method(hint.method.as_deref());
     let body_hash = fetch_body_hash(hint.kind, hint.body.as_deref());
+    let credentials = hint.credentials;
+    let fail = |timed_out| {
+        is_fetch.then(|| {
+            failed_fetch_subresource(
+                hint.raw_url.clone(),
+                method_str.clone(),
+                body_hash.clone(),
+                credentials,
+                timed_out,
+            )
+        })
+    };
     let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
-        return is_fetch
-            .then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash, false));
+        return fail(false);
     };
     let is_cross_origin = parse_origin(&resolved).map(|o| format_origin(&o)) != ctx.page_origin;
-    let cookie_context = if is_fetch && is_cross_origin && !hint.with_credentials {
-        None
-    } else {
-        Some((ctx.profile.clone(), ctx.cookie_origin.clone()))
-    };
+    let include_credentials = credentials == WireCredentialsMode::Include;
+    let timeout_ms = is_fetch.then_some(hint.timeout_ms).flatten();
+    if is_fetch
+        && is_cross_origin
+        && let Err(timed_out) = run_cors_preflight(&ctx, &resolved, &method_str, &hint).await
+    {
+        return fail(timed_out);
+    }
+    let send_cookies = !is_fetch
+        || include_credentials
+        || (credentials == WireCredentialsMode::SameOrigin && !is_cross_origin);
+    let cookie_context = send_cookies.then(|| (ctx.profile.clone(), ctx.cookie_origin.clone()));
     let use_dedup = method == Method::GET
         && hint.headers.is_empty()
         && hint.body.is_none()
-        && !(is_fetch && is_cross_origin);
-    let timeout_ms = is_fetch.then_some(hint.timeout_ms).flatten();
+        && !(is_fetch && (is_cross_origin || credentials == WireCredentialsMode::Omit));
+    let mut req_headers = hint.headers;
+    if is_fetch
+        && is_cross_origin
+        && let Some(origin) = &ctx.page_origin
+        && !req_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("origin"))
+    {
+        req_headers.push(("origin".to_owned(), origin.clone()));
+    }
     let request = NetworkRequest {
         method,
         url: resolved.clone(),
-        headers: hint.headers,
+        headers: req_headers,
         body: hint.body,
         max_body_bytes: Some(MAX_SUBRESOURCE_BYTES),
         cookie_context,
@@ -468,24 +527,14 @@ async fn fetch_single_subresource(
     };
     let (status, content_type, headers, body) =
         match send_subresource_request(&ctx, request, &resolved, use_dedup, timeout_ms).await {
-            SubresourceSendOutcome::Response(resp) => resp,
-            SubresourceSendOutcome::TimedOut => {
-                return is_fetch
-                    .then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash, true));
-            }
-            SubresourceSendOutcome::Failed => {
-                return is_fetch
-                    .then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash, false));
-            }
+            Ok(resp) => resp,
+            Err(timed_out) => return fail(timed_out),
         };
-    if is_fetch && is_cross_origin && hint.with_credentials && !has_allow_credentials_true(&headers)
+    if is_fetch
+        && is_cross_origin
+        && !cors_origin_allowed(&headers, ctx.page_origin.as_deref(), include_credentials)
     {
-        return Some(failed_fetch_subresource(
-            hint.raw_url,
-            method_str,
-            body_hash,
-            false,
-        ));
+        return fail(false);
     }
     if !is_fetch && !(200..300).contains(&status) {
         return None;
@@ -496,13 +545,14 @@ async fn fetch_single_subresource(
         status,
         content_type,
         headers: if is_fetch {
-            sanitize_fetch_response_headers(&headers, is_cross_origin, hint.with_credentials)
+            sanitize_fetch_response_headers(&headers, is_cross_origin, include_credentials)
         } else {
             Vec::new()
         },
         body,
         method: is_fetch.then_some(method_str),
         body_hash,
+        credentials: is_fetch.then_some(credentials),
         timed_out: false,
     })
 }
@@ -575,13 +625,6 @@ pub(crate) async fn fetch_page_subresources(
     (ordered.into_iter().flatten().collect(), failures)
 }
 
-fn is_data_url(raw_url: &str) -> bool {
-    raw_url
-        .trim()
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
-}
-
 pub(crate) fn build_subresource_headers(
     item: &FetchedSubresource,
     frame_id: u64,
@@ -597,10 +640,18 @@ pub(crate) fn build_subresource_headers(
         ("x-axp-kind".to_owned(), kind_str.to_owned()),
         ("x-axp-frame-id".to_owned(), frame_id.to_string()),
     ];
-    if let Some(method) = &item.method {
+    if item.kind == WireSubresourceKind::Fetch {
+        headers.push((
+            "x-axp-method".to_owned(),
+            item.method.clone().unwrap_or_else(|| "GET".to_owned()),
+        ));
+        let mode = item.credentials.unwrap_or(WireCredentialsMode::SameOrigin);
+        headers.push((
+            "x-axp-credentials".to_owned(),
+            mode.as_header_str().to_owned(),
+        ));
+    } else if let Some(method) = &item.method {
         headers.push(("x-axp-method".to_owned(), method.clone()));
-    } else if item.kind == WireSubresourceKind::Fetch {
-        headers.push(("x-axp-method".to_owned(), "GET".to_owned()));
     }
     if let Some(hash) = &item.body_hash {
         headers.push(("x-axp-body-hash".to_owned(), hash.clone()));
@@ -629,92 +680,15 @@ fn response_content_type(headers: &[(String, String)]) -> Option<&str> {
     })
 }
 
-pub(crate) fn resolve_subresource_url(base_url: &str, raw_src: &str) -> Option<String> {
-    let trimmed = raw_src.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if should_fetch_url(trimmed, true) {
-        return parse_origin(trimmed).map(|_| trimmed.to_owned());
-    }
-    if trimmed.starts_with("//") {
-        let base_origin = parse_origin(base_url)?;
-        let candidate = format!("{}:{trimmed}", base_origin.scheme);
-        return parse_origin(&candidate).map(|_| candidate);
-    }
-    if has_scheme_prefix(trimmed) || trimmed.starts_with('#') {
-        return None;
-    }
-    let base_origin = parse_origin(base_url)?;
-    let origin_prefix = format_origin(&base_origin);
-    if trimmed.starts_with('/') {
-        return Some(format!("{origin_prefix}{trimmed}"));
-    }
-    let (base_path, _) = split_base_path(base_url)?;
-    if trimmed.starts_with('?') {
-        let clean_path = if base_path.is_empty() { "/" } else { base_path };
-        return Some(format!("{origin_prefix}{clean_path}{trimmed}"));
-    }
-    let dir = base_path.rfind('/').map_or("/", |idx| &base_path[..=idx]);
-    let (rel_path, suffix) = trimmed
-        .find(['?', '#'])
-        .map_or((trimmed, ""), |idx| (&trimmed[..idx], &trimmed[idx..]));
-    let normalized = normalize_url_path(&format!("{dir}{rel_path}"));
-    Some(format!("{origin_prefix}{normalized}{suffix}"))
-}
-
-fn has_scheme_prefix(raw: &str) -> bool {
-    let Some(colon) = raw.find(':') else {
-        return false;
-    };
-    let before = &raw[..colon];
-    if before.is_empty() || before.contains(['/', '?', '#']) {
-        return false;
-    }
-    let bytes = before.as_bytes();
-    bytes[0].is_ascii_alphabetic()
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-}
-
-fn split_base_path(base_url: &str) -> Option<(&str, &str)> {
-    let (_, rest) = base_url.split_once("://")?;
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let after_auth = &rest[auth_end..];
-    let path_end = after_auth.find(['?', '#']).unwrap_or(after_auth.len());
-    Some((&after_auth[..path_end], &after_auth[path_end..]))
-}
-
-fn normalize_url_path(path: &str) -> String {
-    let trailing_slash = path.ends_with('/') && path.len() > 1;
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            other => segments.push(other),
-        }
-    }
-    if segments.is_empty() {
-        return "/".to_owned();
-    }
-    let mut out = format!("/{}", segments.join("/"));
-    if trailing_slash {
-        out.push('/');
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use axp_browser_ipc::{RendererToHost, WireSubresourceHint, WireSubresourceKind};
+    use axp_browser_ipc::{
+        RendererToHost, WireCredentialsMode, WireSubresourceHint, WireSubresourceKind,
+    };
     use axp_browser_net::CookieJar;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -738,6 +712,7 @@ mod tests {
             body: br#"{"items":[]}"#.to_vec(),
             method: Some("GET".to_owned()),
             body_hash: None,
+            credentials: Some(WireCredentialsMode::SameOrigin),
             timed_out: false,
         };
         let headers = build_subresource_headers(&item, 42);
@@ -745,6 +720,7 @@ mod tests {
         assert!(headers.contains(&("x-axp-url".to_owned(), "/api/items.json".to_owned())));
         assert!(headers.contains(&("x-axp-frame-id".to_owned(), "42".to_owned())));
         assert!(headers.contains(&("x-axp-method".to_owned(), "GET".to_owned())));
+        assert!(headers.contains(&("x-axp-credentials".to_owned(), "same-origin".to_owned())));
         assert!(headers.contains(&("content-type".to_owned(), "application/json".to_owned())));
         assert!(headers.contains(&("x-custom".to_owned(), "w15".to_owned())));
         assert!(!headers.iter().any(|(k, _)| k == "x-axp-body-hash"));
@@ -761,10 +737,12 @@ mod tests {
             body: br#"{"ok":true}"#.to_vec(),
             method: Some("POST".to_owned()),
             body_hash: None,
+            credentials: Some(WireCredentialsMode::Include),
             timed_out: false,
         };
         let post_headers = build_subresource_headers(&post_item, 7);
         assert!(post_headers.contains(&("x-axp-method".to_owned(), "POST".to_owned())));
+        assert!(post_headers.contains(&("x-axp-credentials".to_owned(), "include".to_owned())));
 
         let img_item = FetchedSubresource {
             kind: WireSubresourceKind::Image,
@@ -775,10 +753,12 @@ mod tests {
             body: Vec::new(),
             method: None,
             body_hash: None,
+            credentials: None,
             timed_out: false,
         };
         let img_headers = build_subresource_headers(&img_item, 7);
         assert!(!img_headers.iter().any(|(k, _)| k == "x-axp-method"));
+        assert!(!img_headers.iter().any(|(k, _)| k == "x-axp-credentials"));
     }
 
     #[test]
@@ -796,6 +776,7 @@ mod tests {
             body: br#"{"ok":true}"#.to_vec(),
             method: Some("POST".to_owned()),
             body_hash: expected_hash,
+            credentials: Some(WireCredentialsMode::SameOrigin),
             timed_out: false,
         };
         let post_headers = build_subresource_headers(&post_item, 3);
@@ -812,6 +793,7 @@ mod tests {
             body: Vec::new(),
             method: Some("POST".to_owned()),
             body_hash: fnv1a_64_hex(b""),
+            credentials: Some(WireCredentialsMode::SameOrigin),
             timed_out: false,
         };
         let empty_headers = build_subresource_headers(&empty_post_item, 3);
@@ -826,6 +808,7 @@ mod tests {
             body: Vec::new(),
             method: Some("GET".to_owned()),
             body_hash: None,
+            credentials: Some(WireCredentialsMode::SameOrigin),
             timed_out: false,
         };
         let get_headers = build_subresource_headers(&get_item, 3);
@@ -1186,7 +1169,7 @@ mod tests {
                 ("content-type".to_owned(), "application/json".to_owned()),
             ],
             body: Some(payload),
-            with_credentials: false,
+            credentials: WireCredentialsMode::SameOrigin,
             timeout_ms: None,
         }];
 
@@ -1280,7 +1263,7 @@ mod tests {
                 method: Some("post".to_owned()),
                 headers: Vec::new(),
                 body: Some(br#"{"a":1}"#.to_vec()),
-                with_credentials: false,
+                credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
             },
             WireSubresourceHint::get(WireSubresourceKind::Image, "/logo.png"),
@@ -1321,7 +1304,7 @@ mod tests {
                 method: Some("post".to_owned()),
                 headers: Vec::new(),
                 body: Some(b"a".to_vec()),
-                with_credentials: false,
+                credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
             },
             WireSubresourceHint::get(WireSubresourceKind::Fetch, "https://example.com/get"),
@@ -1508,7 +1491,7 @@ mod tests {
                 method: Some("GET".to_owned()),
                 headers: Vec::new(),
                 body: None,
-                with_credentials: true,
+                credentials: WireCredentialsMode::Include,
                 timeout_ms: None,
             },
             WireSubresourceHint {
@@ -1517,7 +1500,7 @@ mod tests {
                 method: Some("GET".to_owned()),
                 headers: Vec::new(),
                 body: None,
-                with_credentials: true,
+                credentials: WireCredentialsMode::Include,
                 timeout_ms: None,
             },
         ];
@@ -1564,7 +1547,7 @@ mod tests {
             method: Some("GET".to_owned()),
             headers: Vec::new(),
             body: None,
-            with_credentials: false,
+            credentials: WireCredentialsMode::SameOrigin,
             timeout_ms: Some(25),
         }];
 
@@ -1639,5 +1622,303 @@ mod tests {
         assert!(!cross_hdrs.iter().any(|(k, _)| k == "x-secret-hdr"));
         assert!(!cross_hdrs.iter().any(|(k, _)| k == "set-cookie"));
         assert!(!cross_hdrs.iter().any(|(k, _)| k == "x-axp-spoof"));
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_same_origin_omit_sends_no_cookie_header() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let raw = read_full_http_request(&mut stream).await;
+                    let req = String::from_utf8_lossy(&raw);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = if path == "/set" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=secret; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
+                    } else {
+                        let cookie = req
+                            .lines()
+                            .skip(1)
+                            .find_map(|line| {
+                                line.split_once(':').and_then(|(k, v)| {
+                                    k.trim()
+                                        .eq_ignore_ascii_case("cookie")
+                                        .then(|| v.trim().to_owned())
+                                })
+                            })
+                            .unwrap_or_else(|| "none".to_owned());
+                        let body = format!("ck:{cookie}");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let jar = Arc::new(Mutex::new(CookieJar::new()));
+        let client =
+            build_loopback_network_client_with_jar(Arc::clone(&jar)).expect("loopback client");
+        let origin = format!("http://{addr}");
+        let html = fetch_document_html(&client, &format!("{origin}/set"), false, "default")
+            .await
+            .expect("fetch set-cookie page");
+        assert_eq!(html.as_deref(), Some("ok"));
+
+        let hints = vec![
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Fetch,
+                raw_url: "/echo".to_owned(),
+                method: Some("GET".to_owned()),
+                headers: Vec::new(),
+                body: None,
+                credentials: WireCredentialsMode::Omit,
+                timeout_ms: None,
+            },
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Fetch,
+                raw_url: "/echo".to_owned(),
+                method: Some("GET".to_owned()),
+                headers: Vec::new(),
+                body: None,
+                credentials: WireCredentialsMode::SameOrigin,
+                timeout_ms: None,
+            },
+        ];
+        let (fetched, failures) = fetch_page_subresources(
+            &client,
+            &format!("{origin}/index.html"),
+            hints,
+            false,
+            "default",
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(failures, 0);
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(fetched[0].status, 200);
+        assert_eq!(fetched[0].body, b"ck:none");
+        let omit_hdrs = build_subresource_headers(&fetched[0], 1);
+        assert!(omit_hdrs.contains(&("x-axp-credentials".to_owned(), "omit".to_owned())));
+
+        assert_eq!(fetched[1].status, 200);
+        assert!(String::from_utf8_lossy(&fetched[1].body).contains("sid=secret"));
+        let same_hdrs = build_subresource_headers(&fetched[1], 1);
+        assert!(same_hdrs.contains(&("x-axp-credentials".to_owned(), "same-origin".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_rejects_cross_origin_wildcard_acao_with_include() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind wildcard listener");
+        let addr = listener.local_addr().expect("wildcard addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_full_http_request(&mut stream).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Credentials: true\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let hints = vec![WireSubresourceHint {
+            kind: WireSubresourceKind::Fetch,
+            raw_url: format!("http://{addr}/cred-star"),
+            method: Some("GET".to_owned()),
+            headers: Vec::new(),
+            body: None,
+            credentials: WireCredentialsMode::Include,
+            timeout_ms: None,
+        }];
+        let (fetched, failures) = fetch_page_subresources(
+            &client,
+            "http://127.0.0.1:1/index.html",
+            hints,
+            false,
+            "default",
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(failures, 1);
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].status, 0);
+        assert!(fetched[0].body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_rejects_cross_origin_acao_mismatch_and_missing() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mismatch listener");
+        let addr = listener.local_addr().expect("mismatch addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let raw = read_full_http_request(&mut stream).await;
+                    let req = String::from_utf8_lossy(&raw);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = if path == "/mismatch" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: http://other.example\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let hints = vec![
+            WireSubresourceHint::get(
+                WireSubresourceKind::Fetch,
+                format!("http://{addr}/mismatch"),
+            ),
+            WireSubresourceHint::get(WireSubresourceKind::Fetch, format!("http://{addr}/missing")),
+        ];
+        let (fetched, failures) = fetch_page_subresources(
+            &client,
+            "http://127.0.0.1:1/index.html",
+            hints,
+            false,
+            "default",
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(failures, 2);
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(fetched[0].status, 0);
+        assert!(fetched[0].body.is_empty());
+        assert_eq!(fetched[1].status, 0);
+        assert!(fetched[1].body.is_empty());
+    }
+
+    fn preflight_test_response(method: &str, path: &str, req: &str) -> &'static str {
+        let has_hdr = |key: &str, val: Option<&str>| {
+            req.lines().any(|l| {
+                l.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case(key)
+                        && val.is_none_or(|want| v.trim().eq_ignore_ascii_case(want))
+                })
+            })
+        };
+        match (method, path) {
+            ("OPTIONS", "/allow")
+                if has_hdr("access-control-request-method", Some("DELETE"))
+                    && has_hdr("access-control-request-headers", Some("x-custom-action"))
+                    && !has_hdr("cookie", None) =>
+            {
+                "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: DELETE\r\nAccess-Control-Allow-Headers: x-custom-action\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            ("OPTIONS", "/allow") => {
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            ("DELETE", "/allow") => {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 7\r\nConnection: close\r\n\r\ndeleted"
+            }
+            ("OPTIONS", "/deny") => {
+                "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            _ => {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_page_subresources_runs_options_preflight_for_cross_origin_delete_with_custom_header()
+     {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind preflight listener");
+        let addr = listener.local_addr().expect("preflight addr");
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_c = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen_req = Arc::clone(&seen_c);
+                tokio::spawn(async move {
+                    let raw = read_full_http_request(&mut stream).await;
+                    let req = String::from_utf8_lossy(&raw);
+                    let req_line = req.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+                    seen_req
+                        .lock()
+                        .expect("lock seen")
+                        .push(format!("{method} {path}"));
+                    let resp = preflight_test_response(method, path, &req);
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let hints = vec![
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Fetch,
+                raw_url: format!("http://{addr}/allow"),
+                method: Some("DELETE".to_owned()),
+                headers: vec![("X-Custom-Action".to_owned(), "1".to_owned())],
+                body: None,
+                credentials: WireCredentialsMode::SameOrigin,
+                timeout_ms: None,
+            },
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Fetch,
+                raw_url: format!("http://{addr}/deny"),
+                method: Some("DELETE".to_owned()),
+                headers: vec![("X-Custom-Action".to_owned(), "1".to_owned())],
+                body: None,
+                credentials: WireCredentialsMode::SameOrigin,
+                timeout_ms: None,
+            },
+        ];
+        let (fetched, failures) = fetch_page_subresources(
+            &client,
+            "http://127.0.0.1:1/index.html",
+            hints,
+            false,
+            "default",
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(failures, 1);
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(fetched[0].status, 200);
+        assert_eq!(fetched[0].method.as_deref(), Some("DELETE"));
+        assert_eq!(fetched[0].body, b"deleted");
+
+        assert_eq!(fetched[1].status, 0);
+        assert!(fetched[1].body.is_empty());
+
+        let log = seen.lock().expect("lock seen").clone();
+        let opt_allow = log.iter().position(|e| e == "OPTIONS /allow");
+        let del_allow = log.iter().position(|e| e == "DELETE /allow");
+        assert!(opt_allow.is_some() && del_allow.is_some() && opt_allow < del_allow);
+        assert!(log.iter().any(|e| e == "OPTIONS /deny"));
+        assert!(!log.iter().any(|e| e == "DELETE /deny"));
     }
 }

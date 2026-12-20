@@ -19,6 +19,8 @@ const MAX_ABORT_LISTENERS: usize = 32;
 const MAX_MICROTASKS: usize = 256;
 const MAX_RAF_CALLBACKS: usize = 64;
 const RAF_TICK_MS: f64 = 16.0;
+const MIN_ABORT_TIMEOUT_MS: f64 = 1.0;
+const MAX_ABORT_TIMEOUT_MS: f64 = 30_000.0;
 
 #[derive(Clone, Trace, Finalize)]
 struct AbortSignalEntry {
@@ -90,6 +92,8 @@ pub(super) fn install_abort_and_sched(
     .into();
     let static_abort = make_fn(context, "abort", 1, abort_signal_static_abort);
     signal_ctor.set(js_string!("abort"), static_abort, false, context)?;
+    let static_timeout = make_fn(context, "timeout", 1, abort_signal_static_timeout);
+    signal_ctor.set(js_string!("timeout"), static_timeout, false, context)?;
     window_obj.set(
         js_string!("AbortSignal"),
         signal_ctor.clone(),
@@ -284,6 +288,29 @@ fn abort_signal_static_abort(
     };
     let id = alloc_abort_entry(true, reason, ctx)?;
     Ok(build_abort_signal_object(id, ctx).into())
+}
+
+fn abort_signal_static_timeout(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let raw = args.get_or_undefined(0).to_number(ctx)?;
+    if !raw.is_finite() || raw < 0.0 {
+        return Err(JsNativeError::typ()
+            .with_message("AbortSignal.timeout requires a non-negative finite number")
+            .into());
+    }
+    let ms = raw.clamp(MIN_ABORT_TIMEOUT_MS, MAX_ABORT_TIMEOUT_MS) as u32;
+    let id = alloc_abort_entry(false, JsValue::undefined(), ctx)?;
+    let sig = build_abort_signal_object(id, ctx);
+    sig.set(
+        js_string!("__axp_timeout_ms"),
+        JsValue::from(ms),
+        false,
+        ctx,
+    )?;
+    Ok(sig.into())
 }
 
 fn read_abort_id(this: &JsValue) -> JsResult<u64> {

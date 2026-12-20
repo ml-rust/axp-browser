@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use axp_browser_ipc::{
-    MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_HINTS, WireSubresourceHint, WireSubresourceKind,
-    fnv1a_64_hex,
+    MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_HINTS, WireCredentialsMode, WireSubresourceHint,
+    WireSubresourceKind, fnv1a_64_hex,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -43,7 +43,7 @@ pub(super) struct FrameState {
     pub(super) ime_seq: u64,
     pub(super) ime_cancelled: bool,
     pub(super) last_script_error: Option<String>,
-    pub(super) pending_fetch_urls: HashSet<(String, String, String)>,
+    pub(super) pending_fetch_urls: HashSet<(String, String, String, String)>,
     pub(super) initial_html: Option<String>,
     pub(super) replay_local_storage: Option<HashMap<String, String>>,
     pub(super) replay_session_storage: Option<HashMap<String, String>>,
@@ -90,14 +90,15 @@ pub(super) fn diff_local_storage(
 
 pub(super) fn collect_pending_fetch_keys(
     subresources: &[WireSubresourceHint],
-) -> HashSet<(String, String, String)> {
+) -> HashSet<(String, String, String, String)> {
     subresources
         .iter()
         .filter(|hint| hint.kind == WireSubresourceKind::Fetch)
         .map(|hint| {
             let method = hint.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
             let body_hash = hint.body.as_deref().map_or_else(String::new, fnv1a_64_hex);
-            (method, hint.raw_url.clone(), body_hash)
+            let credentials = hint.credentials.as_header_str().to_owned();
+            (method, hint.raw_url.clone(), body_hash, credentials)
         })
         .collect()
 }
@@ -216,6 +217,7 @@ pub(super) fn append_pending_fetch_hints(
                 && hint.raw_url == trimmed
                 && hint.method.as_deref() == Some(pf.method.as_str())
                 && hint.body == pf.body
+                && hint.credentials == pf.credentials
         }) {
             continue;
         }
@@ -225,7 +227,7 @@ pub(super) fn append_pending_fetch_hints(
             method: Some(pf.method.clone()),
             headers: pf.headers.clone(),
             body: pf.body.clone(),
-            with_credentials: pf.with_credentials,
+            credentials: pf.credentials,
             timeout_ms: pf.timeout_ms,
         });
     }
@@ -493,6 +495,62 @@ pub(super) fn classify_subresource(headers: &[(String, String)]) -> Option<Subre
         }
     }
     None
+}
+
+pub(super) struct FetchSubresourceMeta {
+    pub(super) url: String,
+    pub(super) method: String,
+    pub(super) body_hash: String,
+    pub(super) credentials: String,
+    pub(super) timed_out: bool,
+}
+
+pub(super) fn parse_fetch_subresource_meta(
+    headers: &[(String, String)],
+) -> Option<FetchSubresourceMeta> {
+    let url = headers.iter().find_map(|(name, value)| {
+        let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
+            || name.eq_ignore_ascii_case("content-location")
+            || name.eq_ignore_ascii_case("location");
+        let trimmed = value.trim();
+        (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
+    })?;
+    let method = headers
+        .iter()
+        .find_map(|(name, value)| {
+            let trimmed = value.trim();
+            (name.eq_ignore_ascii_case("x-axp-method") && !trimmed.is_empty())
+                .then(|| trimmed.to_ascii_uppercase())
+        })
+        .unwrap_or_else(|| "GET".to_owned());
+    let body_hash = headers
+        .iter()
+        .find_map(|(name, value)| {
+            let trimmed = value.trim();
+            (name.eq_ignore_ascii_case("x-axp-body-hash") && !trimmed.is_empty())
+                .then(|| trimmed.to_owned())
+        })
+        .unwrap_or_default();
+    let credentials = headers
+        .iter()
+        .find_map(|(name, value)| {
+            let trimmed = value.trim();
+            (name.eq_ignore_ascii_case("x-axp-credentials") && !trimmed.is_empty())
+                .then(|| WireCredentialsMode::from_header_str(trimmed))
+        })
+        .unwrap_or(WireCredentialsMode::SameOrigin)
+        .as_header_str()
+        .to_owned();
+    let timed_out = headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("x-axp-timeout") && value.trim() == "1");
+    Some(FetchSubresourceMeta {
+        url,
+        method,
+        body_hash,
+        credentials,
+        timed_out,
+    })
 }
 
 pub(super) fn target_frame_id(headers: &[(String, String)], fallback: Option<u64>) -> Option<u64> {

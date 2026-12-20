@@ -4,6 +4,7 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use axp_browser_ipc::WireCredentialsMode;
 use boa_engine::object::builtins::{AlignedVec, JsArrayBuffer};
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
@@ -14,9 +15,10 @@ use boa_engine::{
 use boa_gc::GcRefCell;
 
 use crate::js::dom_bridge::{
-    check_string_limit, decode_data_url, make_accessor_fn, read_str_arg, with_bridge,
+    check_string_limit, decode_data_url, make_accessor_fn, parse_fetch_method, read_str_arg,
+    validate_fetch_header_name, with_bridge,
 };
-use crate::js::runtime::{JsFetchResponse, parse_fetch_method, validate_fetch_header_name};
+use crate::js::runtime::JsFetchResponse;
 use crate::js::web_apis::make_dom_exception_error;
 
 const MAX_XHR_HEADERS: usize = 64;
@@ -104,8 +106,8 @@ fn xhr_ctor(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResu
         make_accessor_fn(context, "get withCredentials", 0, xhr_get_with_credentials);
     let with_creds_setter =
         make_accessor_fn(context, "set withCredentials", 1, xhr_set_with_credentials);
-    let obj = ObjectInitializer::with_native_data(XhrData::default(), context)
-        .property(js_string!("readyState"), JsValue::from(0), attrs)
+    let mut init = ObjectInitializer::with_native_data(XhrData::default(), context);
+    init.property(js_string!("readyState"), JsValue::from(0), attrs)
         .property(js_string!("status"), JsValue::from(0), attrs)
         .property(js_string!("statusText"), js_string!(""), attrs)
         .property(js_string!("responseURL"), js_string!(""), attrs)
@@ -138,45 +140,22 @@ fn xhr_ctor(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResu
             Some(with_creds_getter),
             Some(with_creds_setter),
             accessor_attrs,
-        )
-        .function(NativeFunction::from_fn_ptr(xhr_open), js_string!("open"), 2)
-        .function(
-            NativeFunction::from_fn_ptr(xhr_set_request_header),
-            js_string!("setRequestHeader"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(xhr_override_mime_type),
-            js_string!("overrideMimeType"),
-            1,
-        )
-        .function(NativeFunction::from_fn_ptr(xhr_send), js_string!("send"), 1)
-        .function(
-            NativeFunction::from_fn_ptr(xhr_abort),
-            js_string!("abort"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(xhr_get_response_header),
-            js_string!("getResponseHeader"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(xhr_get_all_response_headers),
-            js_string!("getAllResponseHeaders"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(xhr_add_event_listener),
-            js_string!("addEventListener"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(xhr_remove_event_listener),
-            js_string!("removeEventListener"),
-            2,
-        )
-        .build();
+        );
+    type XhrFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
+    for (name, func, len) in [
+        ("open", xhr_open as XhrFn, 2),
+        ("setRequestHeader", xhr_set_request_header, 2),
+        ("overrideMimeType", xhr_override_mime_type, 1),
+        ("send", xhr_send, 1),
+        ("abort", xhr_abort, 0),
+        ("getResponseHeader", xhr_get_response_header, 1),
+        ("getAllResponseHeaders", xhr_get_all_response_headers, 0),
+        ("addEventListener", xhr_add_event_listener, 2),
+        ("removeEventListener", xhr_remove_event_listener, 2),
+    ] {
+        init.function(NativeFunction::from_fn_ptr(func), JsString::from(name), len);
+    }
+    let obj = init.build();
     if let Some(proto_data) = context.get_data::<XhrProto>() {
         obj.set_prototype(Some(proto_data.proto.clone()));
     }
@@ -573,12 +552,11 @@ fn complete_xhr_success(
     context: &mut Context,
 ) -> JsResult<()> {
     if method == "HEAD" {
-        resp.body.clear();
         resp.body_bytes.clear();
     }
     let response_type = {
         let mut inner = borrow_xhr_mut(inner_rc)?;
-        inner.response_headers = resp.headers;
+        inner.response_headers = std::mem::take(&mut resp.headers);
         inner.ready_state = 2;
         inner.response_type.clone()
     };
@@ -596,7 +574,7 @@ fn complete_xhr_success(
     )?;
     this_obj.set(
         js_string!("responseURL"),
-        JsString::from(resp.url),
+        JsString::from(resp.url.as_str()),
         false,
         context,
     )?;
@@ -612,9 +590,10 @@ fn complete_xhr_success(
         return Ok(());
     }
 
+    let body_text = resp.body_text();
     let response_val =
-        compute_xhr_response_value(&response_type, &resp.body, &resp.body_bytes, context)?;
-    borrow_xhr_mut(inner_rc)?.response_text = resp.body;
+        compute_xhr_response_value(&response_type, &body_text, &resp.body_bytes, context)?;
+    borrow_xhr_mut(inner_rc)?.response_text = body_text.into_owned();
     this_obj.set(js_string!("response"), response_val, false, context)?;
     set_xhr_ready_state(this_obj, inner_rc, 4, context)?;
     dispatch_xhr_event(this_obj, "onreadystatechange", "readystatechange", context)?;
@@ -674,13 +653,18 @@ fn xhr_send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
     {
         decode_data_url(&url, max_bytes)
     } else {
+        let credentials = if with_credentials {
+            WireCredentialsMode::Include
+        } else {
+            WireCredentialsMode::SameOrigin
+        };
         with_bridge(context, |state| {
             state.lookup_or_record_fetch(
                 &url,
                 &method,
                 request_headers,
                 body,
-                with_credentials,
+                credentials,
                 timeout_ms,
             )
         })?
@@ -799,6 +783,8 @@ fn http_status_text(status: u16) -> &'static str {
 mod tests {
     use std::collections::HashMap;
 
+    use axp_browser_ipc::WireCredentialsMode;
+
     use crate::dom::parse_html_chunked;
     use crate::js::{JsFetchResponse, JsLimits, JsPendingFetch, eval_script_on_dom_with_fetch};
 
@@ -812,14 +798,19 @@ mod tests {
     }
 
     fn insert_get_response(
-        cache: &mut HashMap<(String, String, String), JsFetchResponse>,
+        cache: &mut HashMap<(String, String, String, String), JsFetchResponse>,
         url: &str,
         status: u16,
         headers: &[(&str, &str)],
         body: &str,
     ) {
         cache.insert(
-            ("GET".to_owned(), url.to_owned(), String::new()),
+            (
+                "GET".to_owned(),
+                url.to_owned(),
+                String::new(),
+                "same-origin".to_owned(),
+            ),
             JsFetchResponse {
                 status,
                 url: url.to_owned(),
@@ -827,7 +818,6 @@ mod tests {
                     .iter()
                     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                     .collect(),
-                body: body.to_owned(),
                 body_bytes: body.as_bytes().to_vec(),
                 timed_out: false,
             },
@@ -960,12 +950,12 @@ mod tests {
                 "GET".to_owned(),
                 "https://example.test/bin".to_owned(),
                 String::new(),
+                "same-origin".to_owned(),
             ),
             JsFetchResponse {
                 status: 200,
                 url: "https://example.test/final-bin".to_owned(),
                 headers: Vec::new(),
-                body: "hello".to_owned(),
                 body_bytes: b"hello".to_vec(),
                 timed_out: false,
             },
@@ -1025,6 +1015,7 @@ mod tests {
                 "GET".to_owned(),
                 "https://example.test/headers".to_owned(),
                 String::new(),
+                "same-origin".to_owned(),
             ),
             JsFetchResponse {
                 status: 200,
@@ -1039,7 +1030,6 @@ mod tests {
                     ("Cache-Control".to_owned(), "no-cache".to_owned()),
                     ("cache-control".to_owned(), "no-store".to_owned()),
                 ],
-                body: "ok".to_owned(),
                 body_bytes: b"ok".to_vec(),
                 timed_out: false,
             },
@@ -1102,6 +1092,7 @@ mod tests {
                 "GET".to_owned(),
                 "https://example.test/raw.bin".to_owned(),
                 String::new(),
+                "same-origin".to_owned(),
             ),
             JsFetchResponse {
                 status: 200,
@@ -1110,7 +1101,6 @@ mod tests {
                     "content-type".to_owned(),
                     "application/octet-stream".to_owned(),
                 )],
-                body: String::from_utf8_lossy(&raw).into_owned(),
                 body_bytes: raw,
                 timed_out: false,
             },
@@ -1157,12 +1147,12 @@ mod tests {
                 "GET".to_owned(),
                 "https://example.test/slow".to_owned(),
                 String::new(),
+                "same-origin".to_owned(),
             ),
             JsFetchResponse {
                 status: 0,
                 url: "https://example.test/slow".to_owned(),
                 headers: Vec::new(),
-                body: String::new(),
                 body_bytes: Vec::new(),
                 timed_out: true,
             },
@@ -1200,7 +1190,7 @@ mod tests {
                 method: "GET".to_owned(),
                 headers: Vec::new(),
                 body: None,
-                with_credentials: true,
+                credentials: WireCredentialsMode::Include,
                 timeout_ms: Some(1500),
             }]
         );

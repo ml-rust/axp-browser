@@ -1,0 +1,144 @@
+//! Pure URL and origin parsing, formatting, and relative subresource resolution helpers.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OriginTuple {
+    pub(crate) scheme: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+}
+
+pub(crate) fn should_fetch_url(url: &str, fetch_https: bool) -> bool {
+    url.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || (fetch_https
+            && url
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+}
+
+pub(crate) fn is_data_url(raw_url: &str) -> bool {
+    raw_url
+        .trim()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+}
+
+pub(crate) fn parse_origin(raw_url: &str) -> Option<OriginTuple> {
+    let (scheme, rest) = raw_url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return None;
+    }
+    let (host_raw, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let tail = &after_open[close + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (&after_open[..close], port)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        (h, p.parse::<u16>().ok()?)
+    } else {
+        (host_port, default_port)
+    };
+    if host_raw.is_empty() {
+        return None;
+    }
+    Some(OriginTuple {
+        scheme,
+        host: host_raw.to_ascii_lowercase(),
+        port,
+    })
+}
+
+pub(crate) fn format_origin(origin: &OriginTuple) -> String {
+    let host = if origin.host.contains(':') {
+        format!("[{}]", origin.host)
+    } else {
+        origin.host.clone()
+    };
+    let is_default_port = (origin.scheme == "http" && origin.port == 80)
+        || (origin.scheme == "https" && origin.port == 443);
+    if is_default_port {
+        format!("{}://{host}", origin.scheme)
+    } else {
+        format!("{}://{host}:{}", origin.scheme, origin.port)
+    }
+}
+
+pub(crate) fn resolve_subresource_url(base_url: &str, raw_src: &str) -> Option<String> {
+    let trimmed = raw_src.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if should_fetch_url(trimmed, true) {
+        return parse_origin(trimmed).map(|_| trimmed.to_owned());
+    }
+    if trimmed.starts_with("//") {
+        let base_origin = parse_origin(base_url)?;
+        let candidate = format!("{}:{trimmed}", base_origin.scheme);
+        return parse_origin(&candidate).map(|_| candidate);
+    }
+    if has_scheme_prefix(trimmed) || trimmed.starts_with('#') {
+        return None;
+    }
+    let base_origin = parse_origin(base_url)?;
+    let origin_prefix = format_origin(&base_origin);
+    if trimmed.starts_with('/') {
+        return Some(format!("{origin_prefix}{trimmed}"));
+    }
+    let (_, rest) = base_url.split_once("://")?;
+    let after_auth = &rest[rest.find(['/', '?', '#']).unwrap_or(rest.len())..];
+    let base_path = &after_auth[..after_auth.find(['?', '#']).unwrap_or(after_auth.len())];
+    if trimmed.starts_with('?') {
+        let clean_path = if base_path.is_empty() { "/" } else { base_path };
+        return Some(format!("{origin_prefix}{clean_path}{trimmed}"));
+    }
+    let dir = base_path.rfind('/').map_or("/", |idx| &base_path[..=idx]);
+    let (rel_path, suffix) = trimmed
+        .find(['?', '#'])
+        .map_or((trimmed, ""), |idx| (&trimmed[..idx], &trimmed[idx..]));
+    let normalized = normalize_url_path(&format!("{dir}{rel_path}"));
+    Some(format!("{origin_prefix}{normalized}{suffix}"))
+}
+
+fn has_scheme_prefix(raw: &str) -> bool {
+    let Some((before, _)) = raw.split_once(':') else {
+        return false;
+    };
+    let bytes = before.as_bytes();
+    !bytes.is_empty()
+        && !before.contains(['/', '?', '#'])
+        && bytes[0].is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn normalize_url_path(path: &str) -> String {
+    let trailing = path.ends_with('/') && path.len() > 1;
+    let mut segs = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    if segs.is_empty() {
+        return "/".to_owned();
+    }
+    format!("/{}{}", segs.join("/"), if trailing { "/" } else { "" })
+}

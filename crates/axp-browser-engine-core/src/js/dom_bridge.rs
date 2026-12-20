@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use axp_browser_ipc::fnv1a_64_hex;
+use axp_browser_ipc::{WireCredentialsMode, fnv1a_64_hex};
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
@@ -27,6 +27,9 @@ use crate::js::web_storage::install_web_storage;
 const MAX_SCROLL_COORD: f32 = 1_000_000.0;
 const MAX_PENDING_FETCHES: usize = 16;
 
+/// Cache key `(method, url, body_hash, credentials)` for `fetch()` / `XMLHttpRequest`.
+pub(crate) type FetchCacheKey = (String, String, String, String);
+
 /// Pending in-page `fetch(url, init)` request awaiting host subresource fulfillment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsPendingFetch {
@@ -38,8 +41,8 @@ pub struct JsPendingFetch {
     pub headers: Vec<(String, String)>,
     /// Optional raw request body bytes.
     pub body: Option<Vec<u8>>,
-    /// Whether to include credentials (cookies) on cross-origin requests.
-    pub with_credentials: bool,
+    /// Fetch credentials mode (`omit`, `same-origin`, or `include`).
+    pub credentials: WireCredentialsMode,
     /// Optional request timeout in milliseconds.
     pub timeout_ms: Option<u32>,
 }
@@ -60,7 +63,7 @@ pub(crate) struct DomBridgeState {
     pub(crate) created_elements: usize,
     pub(crate) event_dispatch_depth: usize,
     pub(crate) submitted_forms: Vec<String>,
-    pub(crate) fetch_cache: HashMap<(String, String, String), JsFetchResponse>,
+    pub(crate) fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
     pub(crate) pending_fetches: Vec<JsPendingFetch>,
     pub(crate) local_storage: HashMap<String, String>,
     pub(crate) session_storage: HashMap<String, String>,
@@ -71,7 +74,7 @@ impl DomBridgeState {
         dom: SlabDom,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<(String, String, String), JsFetchResponse>,
+        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
         local_storage: HashMap<String, String>,
         session_storage: HashMap<String, String>,
     ) -> Self {
@@ -102,11 +105,12 @@ impl DomBridgeState {
         method: &str,
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
-        with_credentials: bool,
+        credentials: WireCredentialsMode,
         timeout_ms: Option<u32>,
     ) -> Option<JsFetchResponse> {
         let normalized_method = method.to_ascii_uppercase();
         let body_hash = body.as_deref().map_or_else(String::new, fnv1a_64_hex);
+        let credentials_str = credentials.as_header_str().to_owned();
         let resolved = self
             .base_url
             .as_deref()
@@ -118,23 +122,26 @@ impl DomBridgeState {
                 normalized_method.clone(),
                 candidate.to_owned(),
                 body_hash.clone(),
+                credentials_str.clone(),
             )) {
                 return Some(resp.clone());
             }
         }
         let recorded = resolved.unwrap_or_else(|| raw_url.to_owned());
         if self.pending_fetches.len() < MAX_PENDING_FETCHES
-            && !self
-                .pending_fetches
-                .iter()
-                .any(|pf| pf.url == recorded && pf.method == normalized_method && pf.body == body)
+            && !self.pending_fetches.iter().any(|pf| {
+                pf.url == recorded
+                    && pf.method == normalized_method
+                    && pf.body == body
+                    && pf.credentials == credentials
+            })
         {
             self.pending_fetches.push(JsPendingFetch {
                 url: recorded,
                 method: normalized_method,
                 headers,
                 body,
-                with_credentials,
+                credentials,
                 timeout_ms,
             });
         }
@@ -688,15 +695,41 @@ pub(crate) fn decode_data_url(raw_url: &str, max_bytes: usize) -> Option<JsFetch
     if bytes.len() > max_bytes {
         return None;
     }
-    let body = String::from_utf8_lossy(&bytes).into_owned();
     Some(JsFetchResponse {
         status: 200,
         url: raw_url.to_owned(),
         headers: vec![("content-type".to_owned(), content_type)],
-        body,
         body_bytes: bytes,
         timed_out: false,
     })
+}
+
+pub(crate) fn parse_fetch_method(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("invalid fetch method");
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    match upper.as_str() {
+        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH" => Ok(upper),
+        _ => Err("unsupported or forbidden fetch method"),
+    }
+}
+
+pub(crate) fn validate_fetch_header_name(name: &str) -> Result<(), &'static str> {
+    const SEPARATORS: &[u8] = b":()<>@,;\\\"/[]?={}";
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !SEPARATORS.contains(&b))
+    {
+        return Err("invalid fetch header name");
+    }
+    Ok(())
 }
 
 fn percent_decode(input: &str) -> Vec<u8> {

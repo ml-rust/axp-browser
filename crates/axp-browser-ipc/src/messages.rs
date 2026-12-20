@@ -56,6 +56,48 @@ pub enum WireSubresourceKind {
     Fetch,
 }
 
+/// Fetch and XMLHttpRequest credentials mode governing cookie attachment and CORS checks.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+pub enum WireCredentialsMode {
+    /// Omit cookies on both same-origin and cross-origin requests.
+    Omit,
+    /// Attach cookies only on same-origin requests (default).
+    #[default]
+    SameOrigin,
+    /// Attach cookies on same-origin and cross-origin requests.
+    Include,
+}
+
+impl WireCredentialsMode {
+    /// Return the lowercase string representation (`"omit"`, `"same-origin"`, or `"include"`).
+    #[must_use]
+    pub const fn as_header_str(self) -> &'static str {
+        match self {
+            Self::Omit => "omit",
+            Self::SameOrigin => "same-origin",
+            Self::Include => "include",
+        }
+    }
+
+    /// Parse a credentials mode string (`"omit"` or `"include"`), defaulting to `SameOrigin`.
+    #[must_use]
+    pub fn from_header_str(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("omit") {
+            Self::Omit
+        } else if trimmed.eq_ignore_ascii_case("include") {
+            Self::Include
+        } else {
+            Self::SameOrigin
+        }
+    }
+}
+
 /// Hint for a subresource referenced by a navigated document.
 // SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
 // all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
@@ -72,8 +114,8 @@ pub struct WireSubresourceHint {
     pub headers: Vec<(String, String)>,
     /// Optional request body bytes for `Fetch` hints.
     pub body: Option<Vec<u8>>,
-    /// Whether cross-origin credentials (cookies) are requested for `Fetch` hints.
-    pub with_credentials: bool,
+    /// Credentials mode governing cookie attachment and CORS checks for `Fetch` hints.
+    pub credentials: WireCredentialsMode,
     /// Optional request timeout in milliseconds for `Fetch` hints.
     pub timeout_ms: Option<u32>,
 }
@@ -88,7 +130,7 @@ impl WireSubresourceHint {
             method: None,
             headers: Vec::new(),
             body: None,
-            with_credentials: false,
+            credentials: WireCredentialsMode::SameOrigin,
             timeout_ms: None,
         }
     }
@@ -828,7 +870,7 @@ mod tests {
                         ("x-csrf-token".to_owned(), "tok-123".to_owned()),
                     ],
                     body: Some(br#"{"item":"widget","qty":2}"#.to_vec()),
-                    with_credentials: false,
+                    credentials: WireCredentialsMode::SameOrigin,
                     timeout_ms: None,
                 }],
                 local_storage_writes: Vec::new(),
@@ -853,15 +895,35 @@ mod tests {
                 origin_id: 3,
                 document_epoch: 8,
                 url: "https://example.test/app".to_owned(),
-                subresources: vec![WireSubresourceHint {
-                    kind: WireSubresourceKind::Fetch,
-                    raw_url: "https://api.example.test/session".to_owned(),
-                    method: Some("GET".to_owned()),
-                    headers: vec![("accept".to_owned(), "application/json".to_owned())],
-                    body: None,
-                    with_credentials: true,
-                    timeout_ms: Some(150),
-                }],
+                subresources: vec![
+                    WireSubresourceHint {
+                        kind: WireSubresourceKind::Fetch,
+                        raw_url: "https://api.example.test/omit".to_owned(),
+                        method: Some("GET".to_owned()),
+                        headers: vec![("accept".to_owned(), "application/json".to_owned())],
+                        body: None,
+                        credentials: WireCredentialsMode::Omit,
+                        timeout_ms: Some(100),
+                    },
+                    WireSubresourceHint {
+                        kind: WireSubresourceKind::Fetch,
+                        raw_url: "https://example.test/same-origin".to_owned(),
+                        method: Some("GET".to_owned()),
+                        headers: Vec::new(),
+                        body: None,
+                        credentials: WireCredentialsMode::SameOrigin,
+                        timeout_ms: None,
+                    },
+                    WireSubresourceHint {
+                        kind: WireSubresourceKind::Fetch,
+                        raw_url: "https://api.example.test/session".to_owned(),
+                        method: Some("GET".to_owned()),
+                        headers: vec![("accept".to_owned(), "application/json".to_owned())],
+                        body: None,
+                        credentials: WireCredentialsMode::Include,
+                        timeout_ms: Some(150),
+                    },
+                ],
                 local_storage_writes: Vec::new(),
             },
         };
@@ -872,6 +934,30 @@ mod tests {
         let decoded = WireResponse::decode_checked(&encoded)
             .expect("decode navigated with fetch credentials and timeout");
         assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn credentials_mode_header_str_round_trips() {
+        assert_eq!(
+            WireCredentialsMode::default(),
+            WireCredentialsMode::SameOrigin
+        );
+        for (mode, expected) in [
+            (WireCredentialsMode::Omit, "omit"),
+            (WireCredentialsMode::SameOrigin, "same-origin"),
+            (WireCredentialsMode::Include, "include"),
+        ] {
+            assert_eq!(mode.as_header_str(), expected);
+            assert_eq!(WireCredentialsMode::from_header_str(expected), mode);
+        }
+        assert_eq!(
+            WireCredentialsMode::from_header_str("unknown"),
+            WireCredentialsMode::SameOrigin
+        );
+        assert_eq!(
+            WireCredentialsMode::from_header_str(""),
+            WireCredentialsMode::SameOrigin
+        );
     }
 
     #[test]
