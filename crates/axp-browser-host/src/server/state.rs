@@ -27,6 +27,7 @@ use crate::process_pool::{
 use crate::profile_registry::{ProfileRegistry, create_dir_0700, default_transfer_root};
 use crate::receipts::ReceiptLedger;
 use crate::security_policy::ChildProcessSecurityPolicy;
+use crate::server::subsystems::HostSubsystems;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const SURFACE_TOKEN_BYTES: usize = 32;
@@ -183,6 +184,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     openers: StdMutex<OpenerRegistry>,
     process_pool: StdMutex<SiteProcessPool>,
     security_policy: StdMutex<ChildProcessSecurityPolicy>,
+    subsystems: Arc<HostSubsystems>,
     session_key: SessionKey,
     session_id: u64,
     tabs: Mutex<HashMap<u64, TabRecord>>,
@@ -241,6 +243,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         create_dir_0700(&upload_root)?;
         let transfer_broker = TransferBroker::new(transfer_dir, TransferLimits::default())
             .map_err(|err| HostError::Storage(err.to_string()))?;
+        let subsystems = Arc::new(HostSubsystems::new(&options.default_profile_id)?);
         Ok(Self {
             adapter,
             receipts,
@@ -255,6 +258,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             openers: StdMutex::new(OpenerRegistry::new()),
             process_pool: StdMutex::new(SiteProcessPool::new()),
             security_policy: StdMutex::new(ChildProcessSecurityPolicy::new()),
+            subsystems,
             session_key,
             session_id: 1,
             tabs: Mutex::new(HashMap::new()),
@@ -281,6 +285,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn sandbox_report(&self) -> Option<&SandboxReport> {
         self.sandbox_report.as_ref()
+    }
+
+    /// Borrow the aggregated [`HostSubsystems`] container attached to this server state.
+    #[must_use]
+    pub fn subsystems(&self) -> &Arc<HostSubsystems> {
+        &self.subsystems
     }
 
     /// Borrow the durable action receipt ledger.

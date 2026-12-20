@@ -313,12 +313,15 @@ dependencies = [
 name = "axp-browser-host"
 version = "0.1.0"
 dependencies = [
+ "axp-browser-ai",
+ "axp-browser-ext",
  "axp-browser-ipc",
  "axp-browser-net",
  "axp-browser-present",
  "axp-browser-projection",
  "axp-browser-proto",
  "axp-browser-sandbox",
+ "axp-browser-sync",
  "axp-core",
  "axp-proto",
  "axp-transport",

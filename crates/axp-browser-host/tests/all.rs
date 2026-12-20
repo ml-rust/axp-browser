@@ -5047,3 +5047,58 @@ fn unit14_backend_switch_fencing_and_pool_isolation() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn browser_server_state_wires_host_subsystems_defaults() -> TestResult {
+    use axp_browser_host::BrowserServerState;
+    use axp_browser_proto::{AiMode, ExtensionId};
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = BrowserServerState::new(adapter)?;
+    let subsystems = state.subsystems();
+
+    let grants = subsystems
+        .agent_grants()
+        .lock()
+        .map_err(|_| "agent_grants lock poisoned")?;
+    assert!(!grants.check_capability(1, "default", "browser.act"));
+    drop(grants);
+
+    let backend_router = subsystems
+        .backend_router()
+        .lock()
+        .map_err(|_| "backend_router lock poisoned")?;
+    assert_eq!(backend_router.metrics().compat_navigations, 0);
+    drop(backend_router);
+
+    let link_router = subsystems
+        .link_router()
+        .lock()
+        .map_err(|_| "link_router lock poisoned")?;
+    let decision = link_router.evaluate("https://example.test", None);
+    assert_eq!(decision.target_profile_id, "default");
+    drop(link_router);
+
+    let extensions = subsystems
+        .extensions()
+        .lock()
+        .map_err(|_| "extensions lock poisoned")?;
+    assert!(
+        extensions
+            .extension_kind(&ExtensionId::new("missing")?)
+            .is_none()
+    );
+    drop(extensions);
+
+    let ai_router = subsystems
+        .ai_router()
+        .lock()
+        .map_err(|_| "ai_router lock poisoned")?;
+    assert_eq!(ai_router.mode(), AiMode::Disabled);
+    drop(ai_router);
+
+    let sync = subsystems.sync().lock().map_err(|_| "sync lock poisoned")?;
+    assert!(sync.is_none());
+
+    Ok(())
+}

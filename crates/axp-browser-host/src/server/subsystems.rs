@@ -1,0 +1,75 @@
+//! Aggregated optional and core host subsystems wired onto [`BrowserServerState`].
+
+use std::sync::Mutex as StdMutex;
+
+use axp_browser_ai::AiRouter;
+use axp_browser_ext::ExtensionBroker;
+use axp_browser_proto::AiMode;
+use axp_browser_sync::{LocalDirBackend, SyncEngine};
+
+use crate::backend_router::EngineBackendRouter;
+use crate::error::HostError;
+use crate::link_router::LinkRouter;
+use crate::permissions::AgentGrantBroker;
+
+/// Shared container holding host policy, routing, extension, AI, and sync subsystems.
+pub struct HostSubsystems {
+    agent_grants: StdMutex<AgentGrantBroker>,
+    backend_router: StdMutex<EngineBackendRouter>,
+    link_router: StdMutex<LinkRouter>,
+    extensions: StdMutex<ExtensionBroker>,
+    ai_router: StdMutex<AiRouter>,
+    sync: StdMutex<Option<SyncEngine<LocalDirBackend>>>,
+}
+
+impl HostSubsystems {
+    /// Construct default host subsystems bound to `default_profile_id`.
+    pub fn new(default_profile_id: &str) -> Result<Self, HostError> {
+        let extensions =
+            ExtensionBroker::new().map_err(|err| HostError::Server(err.to_string()))?;
+        Ok(Self {
+            agent_grants: StdMutex::new(AgentGrantBroker::new()),
+            backend_router: StdMutex::new(EngineBackendRouter::new(None)),
+            link_router: StdMutex::new(LinkRouter::new(default_profile_id.to_owned(), Vec::new())),
+            extensions: StdMutex::new(extensions),
+            ai_router: StdMutex::new(AiRouter::new(AiMode::Disabled, None, None)),
+            sync: StdMutex::new(None),
+        })
+    }
+
+    /// Borrow the host [`AgentGrantBroker`].
+    #[must_use]
+    pub fn agent_grants(&self) -> &StdMutex<AgentGrantBroker> {
+        &self.agent_grants
+    }
+
+    /// Borrow the host [`EngineBackendRouter`].
+    #[must_use]
+    pub fn backend_router(&self) -> &StdMutex<EngineBackendRouter> {
+        &self.backend_router
+    }
+
+    /// Borrow the host [`LinkRouter`].
+    #[must_use]
+    pub fn link_router(&self) -> &StdMutex<LinkRouter> {
+        &self.link_router
+    }
+
+    /// Borrow the host [`ExtensionBroker`].
+    #[must_use]
+    pub fn extensions(&self) -> &StdMutex<ExtensionBroker> {
+        &self.extensions
+    }
+
+    /// Borrow the host [`AiRouter`].
+    #[must_use]
+    pub fn ai_router(&self) -> &StdMutex<AiRouter> {
+        &self.ai_router
+    }
+
+    /// Borrow the optional host [`SyncEngine`] backed by [`LocalDirBackend`].
+    #[must_use]
+    pub fn sync(&self) -> &StdMutex<Option<SyncEngine<LocalDirBackend>>> {
+        &self.sync
+    }
+}
