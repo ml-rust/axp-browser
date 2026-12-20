@@ -1634,7 +1634,7 @@ dependencies = [
 [[package]]
 name = "ecmar"
 version = "0.1.0"
-source = "git+https://github.com/ml-rust/ecmar.git?rev=7c24fe1#7c24fe1772934fb1e08c8ade44bfda81c44cf833"
+source = "git+https://github.com/ml-rust/ecmar.git?rev=462f321#462f3214fe34f6e93d13b3312b636808bf5df8f9"
 
 [[package]]
 name = "either"
