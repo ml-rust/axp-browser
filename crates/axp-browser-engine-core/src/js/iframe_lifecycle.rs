@@ -438,7 +438,13 @@ pub(crate) fn eval_child_script_in_context(
     let slot_key = js_string!("__axp_child_win");
     let prev_win = global.get(slot_key.clone(), context).ok();
     global.set(slot_key.clone(), child_win, false, context)?;
-    let wrapped = format!("with (globalThis.__axp_child_win) {{\n{source}\n}}");
+    let wrapped = format!(
+        "(function(window, self, document, location, parent, top, frameElement) {{\n{source}\n}}).call(\
+         globalThis.__axp_child_win, globalThis.__axp_child_win, globalThis.__axp_child_win, \
+         globalThis.__axp_child_win.document, globalThis.__axp_child_win.location, \
+         globalThis.__axp_child_win.parent, globalThis.__axp_child_win.top, \
+         globalThis.__axp_child_win.frameElement);"
+    );
     let result = context.eval(Source::from_bytes(wrapped.as_str()));
     if let Some(prev) = prev_win {
         let _ = global.set(slot_key, prev, false, context);
