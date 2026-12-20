@@ -332,58 +332,12 @@ fn eval_written_doc_scripts(
     generation: u32,
     scripts: &[String],
 ) {
-    let Ok(child_win) = get_or_create_child_window(context, doc_id, generation) else {
-        return;
-    };
-    let Ok(child_doc) = get_or_create_child_document(context, doc_id, generation) else {
-        return;
-    };
-    let child_loc = child_win
-        .get(js_string!("location"), context)
-        .unwrap_or_else(|_| JsValue::undefined());
-    let child_parent = child_win
-        .get(js_string!("parent"), context)
-        .unwrap_or_else(|_| JsValue::undefined());
-    let child_top = child_win
-        .get(js_string!("top"), context)
-        .unwrap_or_else(|_| JsValue::undefined());
-    let child_frame = child_win
-        .get(js_string!("frameElement"), context)
-        .unwrap_or_else(|_| JsValue::undefined());
-    let Ok(prev_doc) = with_bridge(context, |state| {
-        ensure_child_frame_doc(state, doc_id, generation);
-        swap_active_doc(state, Some(doc_id))
-    }) else {
-        return;
-    };
-    let global = context.global_object();
-    let bindings = [
-        (js_string!("document"), JsValue::from(child_doc)),
-        (js_string!("location"), child_loc),
-        (js_string!("parent"), child_parent),
-        (js_string!("top"), child_top),
-        (js_string!("frameElement"), child_frame),
-    ];
-    let saved: Vec<(JsString, Option<JsValue>)> = bindings
-        .iter()
-        .map(|(k, v)| {
-            let prev = global.get(k.clone(), context).ok();
-            let _ = global.set(k.clone(), v.clone(), false, context);
-            (k.clone(), prev)
-        })
-        .collect();
-    let combined = format!("{{\n{}\n}}", scripts.join("\n;\n"));
-    if let Err(err) = context.eval(Source::from_bytes(combined.as_str())) {
+    if let Some(err_msg) = crate::js::iframe_isolated::eval_written_doc_scripts_isolated(
+        context, doc_id, generation, scripts,
+    ) {
+        let err = JsNativeError::error().with_message(err_msg).into();
         report_child_script_error(context, doc_id, generation, err);
     }
-    for (k, prev) in saved {
-        if let Some(p) = prev {
-            let _ = global.set(k, p, false, context);
-        }
-    }
-    let _ = with_bridge(context, |state| {
-        let _ = swap_active_doc(state, prev_doc);
-    });
 }
 
 fn report_child_script_error(

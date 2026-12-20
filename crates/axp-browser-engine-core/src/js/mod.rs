@@ -18,6 +18,7 @@ mod fetch_api;
 mod fetch_response;
 mod history;
 mod iframe;
+mod iframe_isolated;
 mod iframe_lifecycle;
 mod indexed_db;
 mod isolated_world;

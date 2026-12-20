@@ -53,6 +53,15 @@ pub(crate) fn lookup_blob(context: &Context, url: &str) -> Option<(Vec<u8>, Stri
         .cloned()
 }
 
+/// Return a cloned snapshot of all live `blob:` URLs registered in `context`.
+pub(crate) fn snapshot_blobs(context: &Context) -> HashMap<String, (Vec<u8>, String)> {
+    context
+        .get_data::<BlobStore>()
+        .and_then(|store| store.blobs.try_borrow().ok())
+        .map(|map| map.clone())
+        .unwrap_or_default()
+}
+
 /// Register the global `Blob` constructor.
 pub(crate) fn install_blob_api(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
     context.insert_data(BlobStore::default());
