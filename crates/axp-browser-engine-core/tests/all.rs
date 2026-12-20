@@ -5,10 +5,11 @@ mod wpt_subset;
 use std::fmt::Write as _;
 
 use axp_browser_engine_core::{
-    Color, CoreEngineError, CoreRenderer, Display, FindQuery, HTML_CHUNK_BYTES, HitTestOutcome,
-    JsLimits, NodeKind, SlabDom, Viewport, compute_layout, compute_styles,
-    execute_document_scripts, find_nodes, find_wire_refs_with_layout, parse_html_chunked,
-    project_snapshot, project_snapshot_with_layout, utf8_to_utf16_offset, utf16_to_utf8_offset,
+    Color, ColorScheme, CoreEngineError, CoreRenderer, Display, FindQuery, HTML_CHUNK_BYTES,
+    HitTestOutcome, JsLimits, MediaEnv, NodeKind, SlabDom, Viewport, compute_layout,
+    compute_styles, compute_styles_with_media, execute_document_scripts, find_nodes,
+    find_wire_refs_with_layout, parse_html_chunked, project_snapshot, project_snapshot_with_layout,
+    utf8_to_utf16_offset, utf16_to_utf8_offset,
 };
 use axp_browser_ipc::{
     FramedTransport, HostToRenderer, MAX_NODES_PER_PATCH, MAX_TREE_DEPTH, RendererToHost,
@@ -1803,4 +1804,96 @@ async fn core_renderer_subresource_png_and_font_paint_via_capture() -> TestResul
     assert!(matches!(closed, RendererToHost::Closed { tab_id: 1 }));
     assert!(renderer.image_cache().is_empty());
     Ok(())
+}
+
+#[test]
+fn complex_selectors_var_media_and_layer_end_to_end() {
+    let html = r#"<!doctype html><html><head><style>
+        @layer base, theme;
+        @layer base {
+            ul.nav > li { color: var(--base-color, #111111); }
+            ul.nav > li:nth-child(odd) { padding-left: 10px; }
+        }
+        @layer theme {
+            ul.nav > li:not(.skip) { color: var(--accent); }
+        }
+        :root, body { --accent: #0055ff; }
+        ul.nav > li.lead + li { padding-right: 16px; }
+        @media (prefers-color-scheme: dark) and (max-width: 800px) {
+            body { --accent: #ffcc00; }
+        }
+    </style></head><body>
+        <div id="wrap">
+            <ul class="nav">
+                <li id="a" class="lead" data-kind="primary-nav">A</li>
+                <li id="b" class="skip">B</li>
+                <li id="c" data-role="item link">C</li>
+            </ul>
+        </div>
+        <script>
+            const first = document.querySelector("ul.nav > li:first-child");
+            const second = document.querySelector("li.lead + li");
+            const active = document.querySelectorAll("ul.nav > li:not(.skip)");
+            const roleItem = document.querySelector('[data-role~="link"]');
+            const closestWrap = roleItem.closest("div#wrap");
+            console.log(first.id);
+            console.log(second.id);
+            console.log(active.length);
+            console.log(roleItem.matches("li:last-child"));
+            console.log(roleItem.matches(":is(.skip, #c)"));
+            console.log(closestWrap ? closestWrap.id : "none");
+        </script>
+    </body></html>"#;
+
+    let mut dom = parse_html_chunked(html);
+    let outcome =
+        execute_document_scripts(&mut dom, JsLimits::default()).expect("execute document scripts");
+    assert_eq!(
+        outcome.console_logs,
+        vec!["a", "b", "2", "true", "true", "wrap"]
+    );
+
+    let find_id = |d: &SlabDom, id: &str| -> u32 {
+        (0..d.len() as u32)
+            .find(|&idx| d.get(idx).is_some_and(|s| s.attr("id") == Some(id)))
+            .expect("slot exists")
+    };
+
+    let light_styles = compute_styles(&dom);
+    assert_eq!(
+        light_styles[&find_id(&dom, "a")].color,
+        Some(Color {
+            r: 0x00,
+            g: 0x55,
+            b: 0xff,
+            a: 255
+        })
+    );
+    assert_eq!(light_styles[&find_id(&dom, "a")].padding.left, 10.0);
+    assert_eq!(light_styles[&find_id(&dom, "b")].padding.right, 16.0);
+    assert_eq!(
+        light_styles[&find_id(&dom, "b")].color,
+        Some(Color {
+            r: 0x11,
+            g: 0x11,
+            b: 0x11,
+            a: 255
+        })
+    );
+
+    let dark_env = MediaEnv {
+        viewport_width: 640.0,
+        viewport_height: 480.0,
+        color_scheme: ColorScheme::Dark,
+    };
+    let dark_styles = compute_styles_with_media(&dom, &dark_env);
+    assert_eq!(
+        dark_styles[&find_id(&dom, "c")].color,
+        Some(Color {
+            r: 0xff,
+            g: 0xcc,
+            b: 0x00,
+            a: 255
+        })
+    );
 }

@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use super::selector::Selector;
+
 /// CSS `display` keyword supported by the core layout engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
@@ -319,28 +321,6 @@ pub(super) struct InheritedFlags {
     pub(super) font_size_set: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct AttrSelector {
-    pub(super) name: String,
-    pub(super) value: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(super) struct CompoundSelector {
-    pub(super) tag: Option<String>,
-    pub(super) id: Option<String>,
-    pub(super) classes: Vec<String>,
-    pub(super) attrs: Vec<AttrSelector>,
-    pub(super) never_match: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct Selector {
-    /// Ancestor-to-target compound sequence separated by descendant combinators.
-    pub(super) compounds: Vec<CompoundSelector>,
-    pub(super) specificity: (u32, u32, u32),
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct Declaration {
     pub(super) property: String,
@@ -352,5 +332,6 @@ pub(super) struct Declaration {
 pub(super) struct StyleRule {
     pub(super) selector: Selector,
     pub(super) declarations: Vec<Declaration>,
+    pub(super) layer_rank: Option<usize>,
     pub(super) order: usize,
 }

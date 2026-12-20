@@ -17,9 +17,9 @@ pub use canvas2d::{
     Canvas2D, CanvasImageData, MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES,
 };
 pub use css::{
-    AlignItems, BoxEdges, Color, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack,
-    GridTracks, JustifyContent, Length, MAX_GRID_TRACKS, Position, StyleMap, Visibility,
-    compute_styles,
+    AlignItems, BoxEdges, Color, ColorScheme, ComputedStyle, Display, FlexDirection, FlexWrap,
+    GridTrack, GridTracks, JustifyContent, Length, MAX_GRID_TRACKS, MediaEnv, Position, StyleMap,
+    Visibility, compute_styles, compute_styles_with_media,
 };
 pub use dom::{
     HTML_CHUNK_BYTES, NO_NODE, NodeKind, NodeSlot, ShadowMode, ShadowRootMeta, SlabDom,

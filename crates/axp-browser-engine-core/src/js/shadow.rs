@@ -8,13 +8,14 @@ use boa_engine::{
     js_string,
 };
 
+use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::element::{
     ElementHandle, element_append_child, make_element_object, require_live_handle,
 };
 use crate::js::observer::{element_get_children, element_insert_before};
-use crate::js::web_apis::matches_selector;
+use crate::js::web_apis::make_dom_exception_error;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
@@ -312,11 +313,13 @@ fn shadow_query_selector(
         .to_std_string_escaped();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
+    let list = parse_selector_list_strict(&selector)
+        .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
     let found = with_bridge(context, |state| {
         find_in_subtree(
             &state.dom,
             handle.slot,
-            |slot| matches_selector(slot, &selector),
+            |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
             1,
         )
         .into_iter()
@@ -337,11 +340,13 @@ fn shadow_query_selector_all(
         .to_std_string_escaped();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
+    let list = parse_selector_list_strict(&selector)
+        .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
     let handles = with_bridge(context, |state| {
         find_in_subtree(
             &state.dom,
             handle.slot,
-            |slot| matches_selector(slot, &selector),
+            |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
             MAX_QUERY_RESULTS,
         )
     })?;

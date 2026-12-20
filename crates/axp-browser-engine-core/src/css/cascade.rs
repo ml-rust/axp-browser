@@ -4,32 +4,38 @@ use std::collections::HashMap;
 
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 
+use super::at_rules::{LayerRegistry, MediaEnv};
+use super::custom_props::{contains_var_call, resolve_var_references};
 use super::parser::{apply_declaration, parse_declaration_list, parse_stylesheet};
-use super::types::{
-    CompoundSelector, ComputedStyle, Declaration, Display, InheritedFlags, Selector, StyleMap,
-    StyleRule,
-};
+use super::selector::selector_matches_slot;
+use super::types::{ComputedStyle, Declaration, Display, InheritedFlags, StyleMap, StyleRule};
 
-/// Compute cascaded styles for every live node in `dom`.
+/// Compute cascaded styles for every live node in `dom` using default media values.
 #[must_use]
 pub fn compute_styles(dom: &SlabDom) -> StyleMap {
+    compute_styles_with_media(dom, &MediaEnv::default())
+}
+
+/// Compute cascaded styles for every live node in `dom` against `env`.
+#[must_use]
+pub fn compute_styles_with_media(dom: &SlabDom, env: &MediaEnv) -> StyleMap {
     let mut rules = Vec::new();
+    let mut layers = LayerRegistry::default();
     let mut next_order = 0usize;
     let mut style_texts = Vec::new();
     collect_style_texts(dom, dom.document_slot(), &mut style_texts, 0);
     for css in style_texts {
-        parse_stylesheet(&css, &mut rules, &mut next_order);
+        parse_stylesheet(&css, env, &mut layers, &mut rules, &mut next_order);
     }
 
     let mut styles: StyleMap = HashMap::with_capacity(dom.len().min(65_536));
-    let mut ancestors: Vec<u32> = Vec::new();
     let root_style = ComputedStyle::default();
     walk_cascade(
         dom,
         dom.document_slot(),
         &root_style,
+        None,
         &rules,
-        &mut ancestors,
         &mut styles,
         0,
     );
@@ -59,8 +65,8 @@ fn walk_cascade(
     dom: &SlabDom,
     slot_idx: u32,
     parent_style: &ComputedStyle,
+    parent_props: Option<&HashMap<String, String>>,
     rules: &[StyleRule],
-    ancestors: &mut Vec<u32>,
     out: &mut StyleMap,
     depth: usize,
 ) {
@@ -71,8 +77,8 @@ fn walk_cascade(
         return;
     };
 
-    let style = match &slot.kind {
-        NodeKind::Document | NodeKind::ShadowRoot(_) => ComputedStyle::default(),
+    let (style, own_props) = match &slot.kind {
+        NodeKind::Document | NodeKind::ShadowRoot(_) => (ComputedStyle::default(), None),
         NodeKind::Comment(_) => {
             return;
         }
@@ -95,7 +101,7 @@ fn walk_cascade(
             return;
         }
         NodeKind::Element { tag } => {
-            resolve_element_style(dom, slot, tag, parent_style, rules, ancestors)
+            resolve_element_style(dom, slot, tag, parent_style, parent_props, rules)
         }
     };
 
@@ -110,97 +116,132 @@ fn walk_cascade(
 
     let child_parent = style.clone();
     out.insert(slot_idx, style);
+    let child_props = own_props.as_ref().or(parent_props);
 
-    if matches!(slot.kind, NodeKind::Element { .. }) {
-        ancestors.push(slot_idx);
-        for &child in &slot.children {
-            walk_cascade(
-                dom,
-                child,
-                &child_parent,
-                rules,
-                ancestors,
-                out,
-                depth.saturating_add(1),
-            );
-        }
-        ancestors.pop();
-        if let Some(sr_slot) = open_shadow {
-            walk_cascade(
-                dom,
-                sr_slot,
-                &child_parent,
-                rules,
-                ancestors,
-                out,
-                depth.saturating_add(1),
-            );
-        }
-    } else {
-        for &child in &slot.children {
-            walk_cascade(
-                dom,
-                child,
-                &child_parent,
-                rules,
-                ancestors,
-                out,
-                depth.saturating_add(1),
-            );
-        }
+    for &child in &slot.children {
+        walk_cascade(
+            dom,
+            child,
+            &child_parent,
+            child_props,
+            rules,
+            out,
+            depth.saturating_add(1),
+        );
+    }
+    if matches!(slot.kind, NodeKind::Element { .. })
+        && let Some(sr_slot) = open_shadow
+    {
+        walk_cascade(
+            dom,
+            sr_slot,
+            &child_parent,
+            child_props,
+            rules,
+            out,
+            depth.saturating_add(1),
+        );
     }
 }
 
-type MatchedRule<'a> = ((u32, u32, u32), usize, &'a [Declaration]);
+type NormalSortKey = (u8, usize, (u32, u32, u32), usize);
+type ImportantSortKey = (u8, usize, (u32, u32, u32), usize);
+
+fn normal_sort_key(rule: &StyleRule) -> NormalSortKey {
+    match rule.layer_rank {
+        Some(rank) => (0, rank, rule.selector.specificity, rule.order),
+        None => (1, 0, rule.selector.specificity, rule.order),
+    }
+}
+
+fn important_sort_key(rule: &StyleRule) -> ImportantSortKey {
+    match rule.layer_rank {
+        None => (0, 0, rule.selector.specificity, rule.order),
+        Some(rank) => (
+            1,
+            usize::MAX.saturating_sub(rank),
+            rule.selector.specificity,
+            rule.order,
+        ),
+    }
+}
 
 fn resolve_element_style(
     dom: &SlabDom,
     slot: &NodeSlot,
     tag: &str,
     parent_style: &ComputedStyle,
+    parent_props: Option<&HashMap<String, String>>,
     rules: &[StyleRule],
-    ancestors: &[u32],
-) -> ComputedStyle {
+) -> (ComputedStyle, Option<HashMap<String, String>>) {
     let mut style = ua_default_style(tag, slot, parent_style);
     let mut flags = InheritedFlags::default();
 
-    let mut important_sheet: Vec<&Declaration> = Vec::new();
-    if !rules.is_empty() {
-        let mut matched: Vec<MatchedRule<'_>> = Vec::new();
-        for rule in rules {
-            if selector_matches(dom, slot, ancestors, &rule.selector) {
-                matched.push((rule.selector.specificity, rule.order, &rule.declarations));
-            }
-        }
-        matched.sort_by_key(|(spec, order, _)| (*spec, *order));
-        for (_, _, decls) in matched {
-            for decl in decls {
-                if decl.important {
-                    important_sheet.push(decl);
-                } else {
-                    apply_cascaded_declaration(&mut style, &mut flags, &decl.property, &decl.value);
-                }
-            }
+    let mut matched_rules: Vec<&StyleRule> = Vec::new();
+    for rule in rules {
+        if selector_matches_slot(dom, slot.slot_index, &rule.selector) {
+            matched_rules.push(rule);
         }
     }
 
-    let mut important_inline: Vec<Declaration> = Vec::new();
-    if let Some(inline_css) = slot.attr("style") {
-        let decls = parse_declaration_list(inline_css);
-        for decl in decls {
+    let mut normal_sheet: Vec<(NormalSortKey, &Declaration)> = Vec::new();
+    let mut important_sheet: Vec<(ImportantSortKey, &Declaration)> = Vec::new();
+    for rule in &matched_rules {
+        let n_key = normal_sort_key(rule);
+        let i_key = important_sort_key(rule);
+        for decl in &rule.declarations {
             if decl.important {
-                important_inline.push(decl);
+                important_sheet.push((i_key, decl));
             } else {
-                apply_cascaded_declaration(&mut style, &mut flags, &decl.property, &decl.value);
+                normal_sheet.push((n_key, decl));
             }
         }
     }
+    normal_sheet.sort_by_key(|(key, _)| *key);
+    important_sheet.sort_by_key(|(key, _)| *key);
 
-    for decl in important_sheet {
-        apply_cascaded_declaration(&mut style, &mut flags, &decl.property, &decl.value);
+    let inline_decls = slot
+        .attr("style")
+        .map(parse_declaration_list)
+        .unwrap_or_default();
+    let mut normal_inline: Vec<&Declaration> = Vec::new();
+    let mut important_inline: Vec<&Declaration> = Vec::new();
+    for decl in &inline_decls {
+        if decl.important {
+            important_inline.push(decl);
+        } else {
+            normal_inline.push(decl);
+        }
+    }
+
+    let own_props = collect_custom_props(
+        parent_props,
+        normal_sheet.iter().map(|(_, d)| *d),
+        normal_inline.iter().copied(),
+        important_sheet.iter().map(|(_, d)| *d),
+        important_inline.iter().copied(),
+    );
+    let effective_props = own_props.as_ref().or(parent_props);
+
+    for (_, decl) in normal_sheet {
+        if !decl.property.starts_with("--") {
+            apply_with_vars(&mut style, &mut flags, decl, effective_props);
+        }
+    }
+    for decl in normal_inline {
+        if !decl.property.starts_with("--") {
+            apply_with_vars(&mut style, &mut flags, decl, effective_props);
+        }
+    }
+    for (_, decl) in important_sheet {
+        if !decl.property.starts_with("--") {
+            apply_with_vars(&mut style, &mut flags, decl, effective_props);
+        }
     }
     for decl in important_inline {
-        apply_cascaded_declaration(&mut style, &mut flags, &decl.property, &decl.value);
+        if !decl.property.starts_with("--") {
+            apply_with_vars(&mut style, &mut flags, decl, effective_props);
+        }
     }
 
     if !flags.visibility_set {
@@ -218,7 +259,52 @@ fn resolve_element_style(
     if !flags.font_size_set {
         style.font_size = parent_style.font_size;
     }
-    style
+    (style, own_props)
+}
+
+fn collect_custom_props<'a>(
+    parent_props: Option<&HashMap<String, String>>,
+    normal_sheet: impl Iterator<Item = &'a Declaration>,
+    normal_inline: impl Iterator<Item = &'a Declaration>,
+    important_sheet: impl Iterator<Item = &'a Declaration>,
+    important_inline: impl Iterator<Item = &'a Declaration>,
+) -> Option<HashMap<String, String>> {
+    let mut own: Option<HashMap<String, String>> = None;
+    let mut record = |decl: &'a Declaration| {
+        if decl.property.starts_with("--") {
+            let map = own.get_or_insert_with(|| parent_props.cloned().unwrap_or_default());
+            map.insert(decl.property.clone(), decl.value.clone());
+        }
+    };
+    for decl in normal_sheet {
+        record(decl);
+    }
+    for decl in normal_inline {
+        record(decl);
+    }
+    for decl in important_sheet {
+        record(decl);
+    }
+    for decl in important_inline {
+        record(decl);
+    }
+    own
+}
+
+fn apply_with_vars(
+    style: &mut ComputedStyle,
+    flags: &mut InheritedFlags,
+    decl: &Declaration,
+    props: Option<&HashMap<String, String>>,
+) {
+    if contains_var_call(&decl.value) {
+        let Some(val) = resolve_var_references(&decl.value, props) else {
+            return;
+        };
+        apply_cascaded_declaration(style, flags, &decl.property, &val);
+    } else {
+        apply_cascaded_declaration(style, flags, &decl.property, &decl.value);
+    }
 }
 
 fn apply_cascaded_declaration(
@@ -330,74 +416,6 @@ fn ua_default_style(tag: &str, slot: &NodeSlot, parent_style: &ComputedStyle) ->
         font_italic,
         ..ComputedStyle::default()
     }
-}
-
-fn selector_matches(dom: &SlabDom, target: &NodeSlot, ancestors: &[u32], sel: &Selector) -> bool {
-    let Some((last, rest)) = sel.compounds.split_last() else {
-        return false;
-    };
-    if !compound_matches(target, last) {
-        return false;
-    }
-    if rest.is_empty() {
-        return true;
-    }
-
-    let mut anc_idx = ancestors.len();
-    for compound in rest.iter().rev() {
-        let mut matched = false;
-        while anc_idx > 0 {
-            anc_idx -= 1;
-            if let Some(anc_slot) = dom.get(ancestors[anc_idx])
-                && compound_matches(anc_slot, compound)
-            {
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            return false;
-        }
-    }
-    true
-}
-
-fn compound_matches(slot: &NodeSlot, compound: &CompoundSelector) -> bool {
-    if compound.never_match {
-        return false;
-    }
-    let Some(tag) = slot.tag() else {
-        return false;
-    };
-    if let Some(ref want_tag) = compound.tag
-        && !tag.eq_ignore_ascii_case(want_tag)
-    {
-        return false;
-    }
-    if let Some(ref want_id) = compound.id
-        && slot.attr("id") != Some(want_id.as_str())
-    {
-        return false;
-    }
-    if !compound.classes.is_empty() {
-        let classes = slot.attr("class").unwrap_or_default();
-        for want_cls in &compound.classes {
-            if !classes.split_ascii_whitespace().any(|c| c == want_cls) {
-                return false;
-            }
-        }
-    }
-    for attr in &compound.attrs {
-        let Some(actual) = slot.attr(&attr.name) else {
-            return false;
-        };
-        if let Some(ref want_val) = attr.value
-            && actual != want_val
-        {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]
@@ -513,6 +531,132 @@ mod tests {
                 .font_family
                 .as_deref(),
             Some("Noto Sans")
+        );
+    }
+
+    #[test]
+    fn custom_properties_inherit_and_resolve_var_in_cascade() {
+        let html = r#"<!doctype html><html><head><style>
+            #parent { --fg: #112233; --pad: 12px; }
+            #child { color: var(--fg); padding-left: var(--pad); padding-right: var(--missing, 8px); }
+            #bad { color: red; color: var(--missing); }
+        </style></head><body>
+            <div id="parent"><span id="child">ok</span></div>
+            <div id="bad">keep</div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+
+        let child = &styles[&find_slot_by_id(&dom, "child")];
+        assert_eq!(
+            child.color,
+            Some(super::super::types::Color {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+                a: 255
+            })
+        );
+        assert_eq!(child.padding.left, 12.0);
+        assert_eq!(child.padding.right, 8.0);
+
+        let bad = &styles[&find_slot_by_id(&dom, "bad")];
+        assert_eq!(
+            bad.color,
+            Some(super::super::types::Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255
+            })
+        );
+    }
+
+    #[test]
+    fn media_queries_and_layer_precedence() {
+        let html = r#"<!doctype html><html><head><style>
+            @layer base, theme;
+            @layer theme { #a { color: green; } #b { color: blue !important; } }
+            @layer base { #a { color: red; } #b { color: orange !important; } #c { color: navy; } }
+            #c { color: teal; }
+            #d { color: black; }
+            @media (max-width: 600px) and (prefers-color-scheme: dark) {
+                #d { color: white; }
+            }
+            @media print, (min-width: 900px) {
+                #e { display: none; }
+            }
+        </style></head><body>
+            <div id="a"></div>
+            <div id="b"></div>
+            <div id="c"></div>
+            <div id="d"></div>
+            <div id="e"></div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+
+        let dark_env = MediaEnv {
+            viewport_width: 500.0,
+            viewport_height: 800.0,
+            color_scheme: super::super::at_rules::ColorScheme::Dark,
+        };
+        let dark_styles = compute_styles_with_media(&dom, &dark_env);
+        assert_eq!(
+            dark_styles[&find_slot_by_id(&dom, "a")].color,
+            Some(super::super::types::Color {
+                r: 0,
+                g: 128,
+                b: 0,
+                a: 255
+            })
+        );
+        // Earlier layer !important beats later layer !important.
+        assert_eq!(
+            dark_styles[&find_slot_by_id(&dom, "b")].color,
+            Some(super::super::types::Color {
+                r: 255,
+                g: 165,
+                b: 0,
+                a: 255
+            })
+        );
+        // Unlayered normal beats layered normal.
+        assert_eq!(
+            dark_styles[&find_slot_by_id(&dom, "c")].color,
+            Some(super::super::types::Color {
+                r: 0,
+                g: 128,
+                b: 128,
+                a: 255
+            })
+        );
+        assert_eq!(
+            dark_styles[&find_slot_by_id(&dom, "d")].color,
+            Some(super::super::types::Color {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255
+            })
+        );
+        assert_eq!(
+            dark_styles[&find_slot_by_id(&dom, "e")].display,
+            Display::Block
+        );
+
+        let wide_styles = compute_styles(&dom);
+        assert_eq!(
+            wide_styles[&find_slot_by_id(&dom, "d")].color,
+            Some(super::super::types::Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255
+            })
+        );
+        assert_eq!(
+            wide_styles[&find_slot_by_id(&dom, "e")].display,
+            Display::None
         );
     }
 }

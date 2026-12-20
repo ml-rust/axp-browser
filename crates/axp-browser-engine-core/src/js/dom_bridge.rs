@@ -14,12 +14,14 @@ use boa_engine::{
 use boa_gc::GcRefCell;
 use url::Url;
 
+use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, SlabDom};
 use crate::js::element::{ElementHandle, make_element_object, set_text_content};
 use crate::js::observer::install_mutation_observer;
 use crate::js::runtime::{JsFetchResponse, JsLimits};
 use crate::js::web_apis::{
-    document_query_selector_all, find_first_matching, install_window_web_apis, matches_selector,
+    document_query_selector_all, find_all_matching, find_first_matching, install_window_web_apis,
+    make_dom_exception_error,
 };
 use crate::js::web_std::install_web_std_apis;
 use crate::js::web_storage::install_web_storage;
@@ -424,8 +426,16 @@ fn document_query_selector(
     let selector = read_str_arg(args, 0, context)?;
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
+    let list = parse_selector_list_strict(&selector)
+        .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
     let found = with_bridge(context, |state| {
-        find_first_matching(&state.dom, |slot| matches_selector(slot, &selector))
+        find_all_matching(
+            &state.dom,
+            |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
+            1,
+        )
+        .into_iter()
+        .next()
     })?;
     Ok(found.map_or_else(JsValue::null, |handle| {
         make_element_object(handle, context).into()

@@ -11,6 +11,7 @@ use boa_engine::{
 use boa_gc::GcRefCell;
 use url::Url;
 
+use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, with_bridge};
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
@@ -132,32 +133,6 @@ pub(crate) fn find_all_matching(
     results
 }
 
-/// Match `#id`, `.class`, `tag`, `[attr="value"]`, and `[attr]` selectors.
-pub(crate) fn matches_selector(slot: &NodeSlot, raw_selector: &str) -> bool {
-    let selector = raw_selector.trim();
-    if selector.is_empty() {
-        return false;
-    }
-    if let Some(id) = selector.strip_prefix('#') {
-        return slot.attr("id") == Some(id);
-    }
-    if let Some(cls) = selector.strip_prefix('.') {
-        return slot
-            .attr("class")
-            .is_some_and(|classes| classes.split_ascii_whitespace().any(|tok| tok == cls));
-    }
-    if let Some(inner) = selector.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return if let Some((key, raw_val)) = inner.split_once('=') {
-            let val = raw_val.trim().trim_matches(|c| c == '"' || c == '\'');
-            slot.attr(key.trim()) == Some(val)
-        } else {
-            slot.attr(inner.trim()).is_some()
-        };
-    }
-    slot.tag()
-        .is_some_and(|tag| tag.eq_ignore_ascii_case(selector))
-}
-
 /// Implementation of `document.querySelectorAll(selector)`.
 pub(crate) fn document_query_selector_all(
     _this: &JsValue,
@@ -170,10 +145,12 @@ pub(crate) fn document_query_selector_all(
         .to_std_string_escaped();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
+    let list = parse_selector_list_strict(&selector)
+        .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
     let handles = with_bridge(context, |state| {
         find_all_matching(
             &state.dom,
-            |slot| matches_selector(slot, &selector),
+            |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
             MAX_QUERY_RESULTS,
         )
     })?;

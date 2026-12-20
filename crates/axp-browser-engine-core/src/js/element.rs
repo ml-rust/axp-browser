@@ -7,6 +7,7 @@ use boa_engine::{
     NativeFunction, Trace, js_string,
 };
 
+use crate::css::{matches_selector_str, parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{ListenerEntry, ListenerStore, check_string_limit, with_bridge};
 use crate::js::observer::{
@@ -15,7 +16,9 @@ use crate::js::observer::{
     record_attribute_mutation, record_child_list_mutation,
 };
 use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
-use crate::js::web_apis::{element_get_class_list, element_remove_attribute};
+use crate::js::web_apis::{
+    element_get_class_list, element_remove_attribute, make_dom_exception_error,
+};
 use crate::js::web_std::element_get_context;
 
 const MAX_PARENT_HOPS: usize = 512;
@@ -276,8 +279,23 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
             js_string!("getContext"),
             1,
         );
+    attach_selector_methods(&mut builder);
     attach_element_accessors(&mut builder, accessors);
     builder.build()
+}
+
+fn attach_selector_methods(builder: &mut ObjectInitializer<'_>) {
+    builder
+        .function(
+            NativeFunction::from_fn_ptr(element_matches),
+            js_string!("matches"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_closest),
+            js_string!("closest"),
+            1,
+        );
 }
 
 pub(crate) fn read_handle_from_value(value: &JsValue) -> Option<ElementHandle> {
@@ -711,4 +729,54 @@ fn element_dispatch_event(
 fn element_click(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
     dispatch_event_on_handle(handle, "click", context)
+}
+
+fn element_matches(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let selector = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&selector, max_bytes, "selector")?;
+    let res = with_bridge(context, |state| {
+        matches_selector_str(&state.dom, handle.slot, &selector)
+    })?;
+    let matched =
+        res.map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
+    Ok(JsValue::from(matched))
+}
+
+fn element_closest(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let selector = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&selector, max_bytes, "selector")?;
+    let list = parse_selector_list_strict(&selector)
+        .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
+    let found = with_bridge(context, |state| {
+        let mut cur = handle.slot;
+        let mut hops = 0usize;
+        while cur != NO_NODE && hops < MAX_PARENT_HOPS {
+            let Some(node) = state.dom.get(cur) else {
+                break;
+            };
+            if !matches!(node.kind, NodeKind::Element { .. }) {
+                break;
+            }
+            if selector_list_matches(&state.dom, cur, &list) {
+                return Some(ElementHandle {
+                    slot: node.slot_index,
+                    generation: node.generation,
+                });
+            }
+            cur = node.parent;
+            hops = hops.saturating_add(1);
+        }
+        None
+    })?;
+    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, context).into()))
 }

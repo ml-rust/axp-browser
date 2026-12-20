@@ -2,13 +2,40 @@
 
 use cssparser::{ParseError, Parser, Token};
 
+use super::at_rules::{LayerRegistry, MediaEnv, join_layer_name, media_query_matches};
+use super::selector::parse_selector_list;
 use super::types::{
-    AlignItems, AttrSelector, BoxEdges, Color, CompoundSelector, ComputedStyle, Declaration,
-    Display, FlexDirection, FlexWrap, GridTrack, GridTracks, InheritedFlags, JustifyContent,
-    Length, MAX_GRID_TRACKS, Position, Selector, StyleRule, Visibility,
+    AlignItems, BoxEdges, Color, ComputedStyle, Declaration, Display, FlexDirection, FlexWrap,
+    GridTrack, GridTracks, InheritedFlags, JustifyContent, Length, MAX_GRID_TRACKS, Position,
+    StyleRule, Visibility,
 };
 
-pub(super) fn parse_stylesheet(css: &str, out: &mut Vec<StyleRule>, next_order: &mut usize) {
+const MAX_AT_RULE_DEPTH: usize = 16;
+
+pub(super) fn parse_stylesheet(
+    css: &str,
+    env: &MediaEnv,
+    layers: &mut LayerRegistry,
+    out: &mut Vec<StyleRule>,
+    next_order: &mut usize,
+) {
+    parse_stylesheet_inner(css, env, layers, None, None, 0, out, next_order);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_stylesheet_inner(
+    css: &str,
+    env: &MediaEnv,
+    layers: &mut LayerRegistry,
+    layer_prefix: Option<&str>,
+    layer_rank: Option<usize>,
+    depth: usize,
+    out: &mut Vec<StyleRule>,
+    next_order: &mut usize,
+) {
+    if depth > MAX_AT_RULE_DEPTH {
+        return;
+    }
     let mut parser = Parser::new(css);
 
     while !parser.is_exhausted() {
@@ -17,13 +44,13 @@ pub(super) fn parse_stylesheet(css: &str, out: &mut Vec<StyleRule>, next_order: 
             break;
         }
         let prelude_start = parser.position();
-        let mut is_at_rule = false;
+        let mut at_keyword: Option<String> = None;
         let mut found_block = false;
 
         loop {
             match parser.next() {
-                Ok(Token::AtKeyword(_)) => {
-                    is_at_rule = true;
+                Ok(Token::AtKeyword(kw)) if at_keyword.is_none() => {
+                    at_keyword = Some(kw.to_ascii_lowercase());
                 }
                 Ok(Token::CurlyBracketBlock) => {
                     found_block = true;
@@ -37,31 +64,126 @@ pub(super) fn parse_stylesheet(css: &str, out: &mut Vec<StyleRule>, next_order: 
             }
         }
 
+        let raw_prelude = parser.slice_from(prelude_start);
+        let prelude = raw_prelude.trim_end_matches(['{', ';']).trim();
+
         if !found_block {
+            if let Some(kw) = at_keyword.as_deref()
+                && kw == "layer"
+            {
+                let rest = strip_at_keyword(prelude, "layer");
+                layers.register_list(rest, layer_prefix);
+            }
             continue;
         }
-        let prelude = parser.slice_from(prelude_start);
-        let prelude = prelude.trim_end_matches('{').trim();
 
-        let decls = parser
+        let block_text = parser
             .parse_nested_block(|nested| {
                 let block_start = nested.position();
                 while nested.next().is_ok() {}
-                Ok::<_, ParseError<()>>(parse_declaration_list(nested.slice_from(block_start)))
+                Ok::<_, ParseError<()>>(nested.slice_from(block_start).to_owned())
             })
             .unwrap_or_default();
 
-        if is_at_rule || decls.is_empty() {
+        if let Some(kw) = at_keyword.as_deref() {
+            handle_at_rule_block(
+                kw,
+                prelude,
+                &block_text,
+                env,
+                layers,
+                layer_prefix,
+                layer_rank,
+                depth,
+                out,
+                next_order,
+            );
             continue;
         }
-        for selector in parse_selector_list(prelude) {
+
+        let decls = parse_declaration_list(&block_text);
+        if decls.is_empty() {
+            continue;
+        }
+        let selector_list = parse_selector_list(prelude);
+        for selector in selector_list.selectors {
             out.push(StyleRule {
                 selector,
                 declarations: decls.clone(),
+                layer_rank,
                 order: *next_order,
             });
             *next_order = next_order.saturating_add(1);
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_at_rule_block(
+    kw: &str,
+    prelude: &str,
+    block_text: &str,
+    env: &MediaEnv,
+    layers: &mut LayerRegistry,
+    layer_prefix: Option<&str>,
+    layer_rank: Option<usize>,
+    depth: usize,
+    out: &mut Vec<StyleRule>,
+    next_order: &mut usize,
+) {
+    match kw {
+        "media" => {
+            let query = strip_at_keyword(prelude, "media");
+            if media_query_matches(query, env) {
+                parse_stylesheet_inner(
+                    block_text,
+                    env,
+                    layers,
+                    layer_prefix,
+                    layer_rank,
+                    depth.saturating_add(1),
+                    out,
+                    next_order,
+                );
+            }
+        }
+        "layer" => {
+            let name = strip_at_keyword(prelude, "layer").trim();
+            let (next_prefix, next_rank) = if name.is_empty() {
+                (None, layers.register_anon())
+            } else {
+                let full = join_layer_name(layer_prefix, name);
+                let rank = layers.register_named(&full);
+                (Some(full), rank)
+            };
+            parse_stylesheet_inner(
+                block_text,
+                env,
+                layers,
+                next_prefix.as_deref(),
+                Some(next_rank),
+                depth.saturating_add(1),
+                out,
+                next_order,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn strip_at_keyword<'a>(prelude: &'a str, kw: &str) -> &'a str {
+    let trimmed = prelude.trim_start();
+    let Some(after_at) = trimmed.strip_prefix('@') else {
+        return trimmed;
+    };
+    if after_at.len() >= kw.len()
+        && after_at
+            .get(..kw.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(kw))
+    {
+        after_at[kw.len()..].trim()
+    } else {
+        trimmed
     }
 }
 
@@ -75,7 +197,11 @@ pub(super) fn parse_declaration_list(css: &str) -> Vec<Declaration> {
             consume_until_semicolon(&mut parser);
             continue;
         };
-        let property = name.to_ascii_lowercase();
+        let property = if name.starts_with("--") {
+            name.to_string()
+        } else {
+            name.to_ascii_lowercase()
+        };
         if !matches!(parser.next(), Ok(Token::Colon)) {
             consume_until_semicolon(&mut parser);
             continue;
@@ -122,151 +248,6 @@ fn consume_until_semicolon(parser: &mut Parser<'_>) {
             Ok(_) => {}
         }
     }
-}
-
-fn parse_selector_list(prelude: &str) -> Vec<Selector> {
-    let mut out = Vec::new();
-    for raw in split_selector_list(prelude) {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(sel) = parse_selector(trimmed) {
-            out.push(sel);
-        }
-    }
-    out
-}
-
-fn split_selector_list(prelude: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-
-    for (idx, ch) in prelude.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if let Some(q) = quote {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '[' => bracket_depth = bracket_depth.saturating_add(1),
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            ',' if bracket_depth == 0 => {
-                parts.push(&prelude[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&prelude[start..]);
-    parts
-}
-
-fn parse_selector(src: &str) -> Option<Selector> {
-    let mut parser = Parser::new(src);
-    let mut compounds: Vec<CompoundSelector> = Vec::new();
-    let mut current = CompoundSelector::default();
-    let mut has_part = false;
-    let mut ids = 0u32;
-    let mut classes_attrs = 0u32;
-    let mut tags = 0u32;
-
-    while let Ok(tok) = parser.next_including_whitespace() {
-        match tok {
-            Token::WhiteSpace(_) => {
-                if has_part {
-                    compounds.push(std::mem::take(&mut current));
-                    has_part = false;
-                }
-            }
-            Token::Ident(tag) => {
-                current.tag = Some(tag.to_ascii_lowercase());
-                tags = tags.saturating_add(1);
-                has_part = true;
-            }
-            Token::Delim('*') => {
-                has_part = true;
-            }
-            Token::IDHash(id) | Token::Hash(id) => {
-                current.id = Some(id.to_string());
-                ids = ids.saturating_add(1);
-                has_part = true;
-            }
-            Token::Delim('.') => {
-                if let Ok(Token::Ident(cls)) = parser.next() {
-                    current.classes.push(cls.to_string());
-                    classes_attrs = classes_attrs.saturating_add(1);
-                    has_part = true;
-                } else {
-                    return None;
-                }
-            }
-            Token::SquareBracketBlock => {
-                let parsed = parser
-                    .parse_nested_block(parse_attr_selector)
-                    .ok()
-                    .flatten()?;
-                current.attrs.push(parsed);
-                classes_attrs = classes_attrs.saturating_add(1);
-                has_part = true;
-            }
-            Token::Colon => {
-                // Unknown pseudo-classes do not match unconditionally.
-                current.never_match = true;
-                has_part = true;
-                let _ = parser.next();
-            }
-            Token::Delim('>' | '+' | '~') => {
-                // Unsupported combinators must not silently collapse into descendant matching.
-                current.never_match = true;
-                has_part = true;
-            }
-            _ => {}
-        }
-    }
-
-    if has_part {
-        compounds.push(current);
-    }
-    if compounds.is_empty() {
-        return None;
-    }
-    Some(Selector {
-        compounds,
-        specificity: (ids, classes_attrs, tags),
-    })
-}
-
-fn parse_attr_selector(parser: &mut Parser<'_>) -> Result<Option<AttrSelector>, ParseError<()>> {
-    parser.skip_whitespace();
-    let name = match parser.next()? {
-        Token::Ident(n) => n.to_ascii_lowercase(),
-        _ => return Ok(None),
-    };
-    parser.skip_whitespace();
-    let value = match parser.next() {
-        Ok(Token::Delim('=')) => {
-            parser.skip_whitespace();
-            match parser.next() {
-                Ok(Token::Ident(v)) | Ok(Token::QuotedString(v)) => Some(v.to_string()),
-                _ => return Ok(None),
-            }
-        }
-        Ok(_) => None,
-        Err(_) => None,
-    };
-    Ok(Some(AttrSelector { name, value }))
 }
 
 pub(super) fn apply_declaration(
