@@ -25,6 +25,10 @@ pub enum SandboxError {
     #[error("landlock error: {0}")]
     Landlock(String),
 
+    /// Landlock is unavailable or inactive and degraded mode was not enabled.
+    #[error("landlock is unsupported on this kernel and degraded sandbox mode is disabled")]
+    LandlockUnsupported,
+
     /// A Linux sandbox setup syscall returned an error.
     #[error("sandbox syscall failed during {stage}: errno {errno}")]
     Syscall {

@@ -39,3 +39,25 @@ pub fn apply_empty_landlock_ruleset() -> Result<LandlockStatus, SandboxError> {
         Err(SandboxError::UnsupportedPlatform)
     }
 }
+
+/// Probe kernel Landlock ABI support without calling `restrict_self()`.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_landlock_status() -> LandlockStatus {
+    use landlock::{ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr};
+
+    let supports = |abi: ABI| {
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessFs::from_all(abi))
+            .and_then(Ruleset::create)
+            .is_ok()
+    };
+
+    if supports(ABI::V5) {
+        LandlockStatus::FullyEnforced
+    } else if supports(ABI::V1) {
+        LandlockStatus::PartiallyEnforced
+    } else {
+        LandlockStatus::Unsupported
+    }
+}

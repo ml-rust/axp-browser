@@ -4,6 +4,7 @@
 //! executes inside a renderer process.
 
 mod apply;
+mod backend;
 mod error;
 mod landlock;
 mod profile;
@@ -11,8 +12,14 @@ mod profile;
 mod seccomp;
 
 pub use apply::{
-    SandboxApplyOptions, SandboxReport, apply_renderer_sandbox, parse_proc_status_threads,
+    SandboxApplyOptions, SandboxReport, apply_landlock_policy, apply_renderer_sandbox,
+    parse_proc_status_threads, probe_sandbox_report,
 };
+#[cfg(target_os = "linux")]
+pub use backend::LinuxSandboxBackend;
+#[cfg(not(target_os = "linux"))]
+pub use backend::UnsupportedSandboxBackend;
+pub use backend::{SandboxBackend, SandboxBackendKind, default_sandbox_backend};
 pub use error::SandboxError;
 pub use landlock::{LandlockStatus, apply_empty_landlock_ruleset};
 pub use profile::{

@@ -672,6 +672,7 @@ mod tests {
         let cfg = ChildRendererConfig {
             binary: PathBuf::from("/nonexistent/axp-browser"),
             sandbox: false,
+            allow_degraded_sandbox: false,
             open_timeout: Duration::from_secs(1),
             allow_loopback: true,
         };
@@ -694,6 +695,7 @@ mod tests {
         let cfg = ChildRendererConfig {
             binary: PathBuf::from("/nonexistent/axp-browser"),
             sandbox: false,
+            allow_degraded_sandbox: false,
             open_timeout: Duration::from_secs(1),
             allow_loopback: true,
         };

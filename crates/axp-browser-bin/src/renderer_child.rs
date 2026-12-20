@@ -5,8 +5,13 @@ use std::process::ExitCode;
 /// Adopt the inherited IPC socket descriptor, optionally apply the Linux sandbox,
 /// and serve `CoreRenderer` commands until the host closes the transport.
 #[cfg(unix)]
-pub fn run_renderer_child(ipc_fd: i32, sandbox: bool, parent_pid: Option<u32>) -> ExitCode {
-    match run_renderer_child_inner(ipc_fd, sandbox, parent_pid) {
+pub fn run_renderer_child(
+    ipc_fd: i32,
+    sandbox: bool,
+    allow_degraded_sandbox: bool,
+    parent_pid: Option<u32>,
+) -> ExitCode {
+    match run_renderer_child_inner(ipc_fd, sandbox, allow_degraded_sandbox, parent_pid) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("axp-browser renderer-child failed: {err}");
@@ -17,7 +22,12 @@ pub fn run_renderer_child(ipc_fd: i32, sandbox: bool, parent_pid: Option<u32>) -
 
 /// Reject `renderer-child` on non-Unix platforms.
 #[cfg(not(unix))]
-pub fn run_renderer_child(_ipc_fd: i32, _sandbox: bool, _parent_pid: Option<u32>) -> ExitCode {
+pub fn run_renderer_child(
+    _ipc_fd: i32,
+    _sandbox: bool,
+    _allow_degraded_sandbox: bool,
+    _parent_pid: Option<u32>,
+) -> ExitCode {
     eprintln!("axp-browser renderer-child requires a Unix platform");
     ExitCode::from(1)
 }
@@ -100,6 +110,7 @@ fn load_renderer_font_slab() -> Option<axp_browser_ipc::SharedFontSlab> {
 fn run_renderer_child_inner(
     ipc_fd: i32,
     sandbox: bool,
+    allow_degraded_sandbox: bool,
     parent_pid: Option<u32>,
 ) -> Result<(), String> {
     use std::os::fd::AsRawFd as _;
@@ -108,6 +119,10 @@ fn run_renderer_child_inner(
     use axp_browser_host::DEFAULT_RENDERER_BUILD_ID;
     use axp_browser_ipc::{SyncFramedTransport, adopt_inherited_stream};
     use axp_browser_sandbox::{SandboxApplyOptions, SandboxProfile, apply_renderer_sandbox};
+
+    if allow_degraded_sandbox && !sandbox {
+        return Err("--allow-degraded-sandbox requires --sandbox".to_owned());
+    }
 
     let stream = adopt_inherited_stream(ipc_fd)
         .map_err(|err| format!("failed to adopt inherited ipc fd {ipc_fd}: {err}"))?;
@@ -123,15 +138,24 @@ fn run_renderer_child_inner(
 
     if sandbox {
         let profile = SandboxProfile::default();
+        let base_options =
+            SandboxApplyOptions::strict().with_allow_degraded(allow_degraded_sandbox);
         let options = match parent_pid {
-            Some(ppid) => SandboxApplyOptions::strict().with_expected_parent_pid(ppid),
-            None => SandboxApplyOptions::strict(),
+            Some(ppid) => base_options.with_expected_parent_pid(ppid),
+            None => base_options,
         };
         let raw_fd = u32::try_from(stream.as_raw_fd())
             .map_err(|_| "adopted ipc fd is negative".to_owned())?;
         let max_kept_fd = raw_fd.max(2);
-        apply_renderer_sandbox(&profile, &options, max_kept_fd)
+        let report = apply_renderer_sandbox(&profile, &options, max_kept_fd)
             .map_err(|err| format!("failed to apply renderer sandbox: {err}"))?;
+        if report.degraded {
+            eprintln!(
+                "WARNING: event=sandbox_degraded_active backend={} landlock_status={:?}",
+                report.backend.as_str(),
+                report.landlock_status
+            );
+        }
     }
 
     let mut renderer = CoreRenderer::new();
@@ -142,4 +166,16 @@ fn run_renderer_child_inner(
     renderer
         .serve_loop_sync(SyncFramedTransport::new(stream), DEFAULT_RENDERER_BUILD_ID)
         .map_err(|err| err.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_allow_degraded_sandbox_without_sandbox() {
+        let err = run_renderer_child_inner(-1, false, true, None)
+            .expect_err("degraded sandbox without --sandbox must fail");
+        assert!(err.contains("--allow-degraded-sandbox requires --sandbox"));
+    }
 }

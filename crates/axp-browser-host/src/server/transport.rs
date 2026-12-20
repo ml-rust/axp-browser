@@ -1,6 +1,8 @@
 //! AXP runtime assembly and Unix-domain socket server helpers.
 
+#[cfg(unix)]
 use std::future::Future;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
 

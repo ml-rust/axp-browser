@@ -22,6 +22,8 @@ pub struct ChildRendererConfig {
     pub binary: PathBuf,
     /// Whether the child must apply the strict Linux sandbox before serving IPC.
     pub sandbox: bool,
+    /// Whether the sandboxed child may continue in degraded mode if Landlock is unsupported.
+    pub allow_degraded_sandbox: bool,
     /// Timeout enforced while waiting for the child to complete its IPC handshake.
     pub open_timeout: Duration,
     /// Whether the host adapter may fetch loopback `http://` targets for local fixtures/tests.
@@ -139,6 +141,9 @@ pub async fn spawn_renderer_child_with_profile_and_storage(
         .stderr(Stdio::inherit());
     if config.sandbox {
         cmd.arg("--sandbox");
+        if config.allow_degraded_sandbox {
+            cmd.arg("--allow-degraded-sandbox");
+        }
     }
 
     let child = cmd.spawn().map_err(|err| {

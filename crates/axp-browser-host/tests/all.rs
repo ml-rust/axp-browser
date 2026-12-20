@@ -2630,6 +2630,7 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
         transfer_root: Some(transfer_root.clone()),
         default_profile_id: "work-1".to_owned(),
         profile_registry: None,
+        sandbox_report: None,
     };
     let (_runtime, state) = build_browser_runtime_with_options(adapter, options)?;
     assert_eq!(state.default_profile_id(), "work-1");
@@ -3785,6 +3786,7 @@ async fn browser_open_ephemeral_isolates_receipts_and_transfers_from_default() -
             .map(|p| p.join("transfers")),
         default_profile_id: "default".to_owned(),
         profile_registry: Some(Arc::clone(&registry)),
+        sandbox_report: None,
     };
     let (srv, _state) = spawn_test_unix_server_with_options(options).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;

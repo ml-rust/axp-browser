@@ -33,6 +33,9 @@ pub enum Command {
         /// Apply strict Linux renderer isolation (requires `--multiprocess`).
         #[arg(long)]
         sandbox: bool,
+        /// Permit degraded sandbox mode if Landlock is unsupported (requires `--sandbox`).
+        #[arg(long)]
+        allow_degraded_sandbox: bool,
         /// Allow host fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
@@ -60,6 +63,9 @@ pub enum Command {
         /// Apply the strict Linux renderer sandbox before serving IPC.
         #[arg(long)]
         sandbox: bool,
+        /// Permit degraded sandbox mode if Landlock is unsupported (requires `--sandbox`).
+        #[arg(long)]
+        allow_degraded_sandbox: bool,
         /// Expected host parent PID verified after `PR_SET_PDEATHSIG(SIGKILL)`.
         #[arg(long)]
         parent_pid: Option<u32>,
@@ -121,12 +127,19 @@ where
         Command::RendererChild {
             ipc_fd,
             sandbox,
+            allow_degraded_sandbox,
             parent_pid,
-        } => crate::renderer_child::run_renderer_child(ipc_fd, sandbox, parent_pid),
+        } => crate::renderer_child::run_renderer_child(
+            ipc_fd,
+            sandbox,
+            allow_degraded_sandbox,
+            parent_pid,
+        ),
         Command::Serve {
             socket,
             multiprocess,
             sandbox,
+            allow_degraded_sandbox,
             allow_loopback,
             data_dir,
             profile,
@@ -134,6 +147,7 @@ where
             socket,
             multiprocess,
             sandbox,
+            allow_degraded_sandbox,
             allow_loopback,
             data_dir,
             profile,
@@ -163,6 +177,7 @@ mod tests {
                 socket: Some(PathBuf::from("/tmp/axp.sock")),
                 multiprocess: false,
                 sandbox: false,
+                allow_degraded_sandbox: false,
                 allow_loopback: false,
                 data_dir: None,
                 profile: "default".to_owned(),
@@ -175,6 +190,7 @@ mod tests {
             "/tmp/axp.sock",
             "--multiprocess",
             "--sandbox",
+            "--allow-degraded-sandbox",
             "--allow-loopback",
             "--data-dir",
             "/tmp/axp-data",
@@ -187,6 +203,7 @@ mod tests {
                 socket: Some(PathBuf::from("/tmp/axp.sock")),
                 multiprocess: true,
                 sandbox: true,
+                allow_degraded_sandbox: true,
                 allow_loopback: true,
                 data_dir: Some(PathBuf::from("/tmp/axp-data")),
                 profile: "work".to_owned(),
@@ -256,6 +273,7 @@ mod tests {
             Command::RendererChild {
                 ipc_fd: 3,
                 sandbox: false,
+                allow_degraded_sandbox: false,
                 parent_pid: None,
             }
         );
@@ -266,6 +284,7 @@ mod tests {
             "--ipc-fd",
             "3",
             "--sandbox",
+            "--allow-degraded-sandbox",
             "--parent-pid",
             "4242",
         ])?;
@@ -274,6 +293,7 @@ mod tests {
             Command::RendererChild {
                 ipc_fd: 3,
                 sandbox: true,
+                allow_degraded_sandbox: true,
                 parent_pid: Some(4242),
             }
         );

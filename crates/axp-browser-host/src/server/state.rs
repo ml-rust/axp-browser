@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use axp_browser_net::{TransferBroker, TransferLimits};
 use axp_browser_proto::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
+use axp_browser_sandbox::SandboxReport;
 use axp_core::HostStateStore;
 use tokio::sync::Mutex;
 use zeroize::Zeroize;
@@ -127,6 +128,8 @@ pub struct BrowserServerOptions {
     pub default_profile_id: String,
     /// Optional shared [`ProfileRegistry`] for multi-profile container resolution.
     pub profile_registry: Option<Arc<ProfileRegistry>>,
+    /// Optional renderer [`SandboxReport`] surfaced under `browser://tabs/{tab_id}/metrics`.
+    pub sandbox_report: Option<SandboxReport>,
 }
 
 impl Default for BrowserServerOptions {
@@ -136,6 +139,7 @@ impl Default for BrowserServerOptions {
             transfer_root: None,
             default_profile_id: "default".to_owned(),
             profile_registry: None,
+            sandbox_report: None,
         }
     }
 }
@@ -147,6 +151,7 @@ impl std::fmt::Debug for BrowserServerOptions {
             .field("transfer_root", &self.transfer_root)
             .field("default_profile_id", &self.default_profile_id)
             .field("has_profile_registry", &self.profile_registry.is_some())
+            .field("has_sandbox_report", &self.sandbox_report.is_some())
             .finish()
     }
 }
@@ -157,6 +162,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     receipts: Arc<ReceiptLedger>,
     default_profile_id: String,
     profile_registry: Option<Arc<ProfileRegistry>>,
+    sandbox_report: Option<SandboxReport>,
     transfer_broker: Arc<Mutex<TransferBroker>>,
     upload_root: PathBuf,
     activation: StdMutex<UserActivationState>,
@@ -228,6 +234,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             receipts,
             default_profile_id: options.default_profile_id,
             profile_registry: options.profile_registry,
+            sandbox_report: options.sandbox_report,
             transfer_broker: Arc::new(Mutex::new(transfer_broker)),
             upload_root,
             activation: StdMutex::new(UserActivationState::new()),
@@ -256,6 +263,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn profile_registry(&self) -> Option<&Arc<ProfileRegistry>> {
         self.profile_registry.as_ref()
+    }
+
+    /// Borrow the optional renderer [`SandboxReport`], if configured.
+    #[must_use]
+    pub fn sandbox_report(&self) -> Option<&SandboxReport> {
+        self.sandbox_report.as_ref()
     }
 
     /// Borrow the durable action receipt ledger.
@@ -638,6 +651,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             if let Some(store) = self.clone_state_store() {
                 store.notify_removed(format!("browser://tabs/{tab_id}/summary"), revision);
                 store.notify_removed(format!("browser://tabs/{tab_id}/rev"), revision);
+                store.notify_removed(format!("browser://tabs/{tab_id}/metrics"), revision);
             }
             true
         } else {
@@ -675,6 +689,11 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             );
             store.notify_changed(
                 format!("browser://tabs/{tab_id}/rev"),
+                "application/json",
+                revision,
+            );
+            store.notify_changed(
+                format!("browser://tabs/{tab_id}/metrics"),
                 "application/json",
                 revision,
             );

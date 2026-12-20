@@ -25,6 +25,7 @@ pub fn run_serve(
     socket: Option<PathBuf>,
     multiprocess: bool,
     sandbox: bool,
+    allow_degraded_sandbox: bool,
     allow_loopback: bool,
     data_dir: Option<PathBuf>,
     profile: String,
@@ -34,6 +35,15 @@ pub fn run_serve(
             "axp-browser serve: --sandbox requires --multiprocess (in-process mode cannot isolate the host)"
         );
         return ExitCode::from(2);
+    }
+    if allow_degraded_sandbox && !sandbox {
+        eprintln!("axp-browser serve: --allow-degraded-sandbox requires --sandbox");
+        return ExitCode::from(2);
+    }
+    if allow_degraded_sandbox {
+        eprintln!(
+            "WARNING: event=sandbox_degraded_enabled component=serve reason=allow_degraded_sandbox"
+        );
     }
     if let Err(err) = validate_profile_id(&profile) {
         eprintln!("axp-browser serve: {err}");
@@ -56,6 +66,7 @@ pub fn run_serve(
         socket_path,
         multiprocess,
         sandbox,
+        allow_degraded_sandbox,
         allow_loopback,
         data_dir,
         profile,
@@ -98,6 +109,7 @@ fn open_profile_storage(
                 transfer_root: None,
                 default_profile_id: profile.to_owned(),
                 profile_registry: None,
+                sandbox_report: None,
             },
         ));
     };
@@ -125,6 +137,7 @@ fn open_profile_storage(
         transfer_root: Some(layout.transfers_dir.clone()),
         default_profile_id: profile.to_owned(),
         profile_registry: None,
+        sandbox_report: None,
     };
     Ok((Some(layout), options))
 }
@@ -149,12 +162,21 @@ async fn serve_until_ctrl_c(
     socket_path: PathBuf,
     multiprocess: bool,
     sandbox: bool,
+    allow_degraded_sandbox: bool,
     allow_loopback: bool,
     data_dir: Option<PathBuf>,
     profile: String,
 ) -> Result<(), String> {
     if multiprocess {
-        serve_multiprocess(socket_path, sandbox, allow_loopback, data_dir, profile).await
+        serve_multiprocess(
+            socket_path,
+            sandbox,
+            allow_degraded_sandbox,
+            allow_loopback,
+            data_dir,
+            profile,
+        )
+        .await
     } else {
         serve_in_process(socket_path, allow_loopback, data_dir, profile).await
     }
@@ -221,6 +243,7 @@ async fn serve_in_process(
 async fn serve_multiprocess(
     socket_path: PathBuf,
     sandbox: bool,
+    allow_degraded_sandbox: bool,
     allow_loopback: bool,
     data_dir: Option<PathBuf>,
     profile: String,
@@ -235,6 +258,7 @@ async fn serve_multiprocess(
     let config = ChildRendererConfig {
         binary,
         sandbox,
+        allow_degraded_sandbox,
         open_timeout: MULTIPROCESS_OPEN_TIMEOUT,
         allow_loopback,
     };
@@ -284,6 +308,11 @@ async fn serve_multiprocess(
         _ => Arc::new(ProfileRegistry::in_memory(&profile).map_err(|err| err.to_string())?),
     };
     server_options.profile_registry = Some(Arc::clone(&registry));
+    server_options.sandbox_report = sandbox.then(|| {
+        let probe_options = axp_browser_sandbox::SandboxApplyOptions::strict()
+            .with_allow_degraded(allow_degraded_sandbox);
+        axp_browser_sandbox::probe_sandbox_report(&probe_options)
+    });
     let engine = Arc::new(MultiProcessEngine::with_profile_registry(config, registry));
     let app_state = build_browser_app_state_with_options(Arc::clone(&engine), server_options)
         .map_err(|err| err.to_string())?;
@@ -304,6 +333,7 @@ async fn serve_multiprocess(
 async fn serve_multiprocess(
     _socket_path: PathBuf,
     _sandbox: bool,
+    _allow_degraded_sandbox: bool,
     _allow_loopback: bool,
     _data_dir: Option<PathBuf>,
     _profile: String,
@@ -320,4 +350,23 @@ fn current_uid() -> Option<u32> {
 #[cfg(not(unix))]
 fn current_uid() -> Option<u32> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_allow_degraded_sandbox_without_sandbox() {
+        let code = run_serve(
+            Some(PathBuf::from("/tmp/unused-axp.sock")),
+            true,
+            false,
+            true,
+            false,
+            None,
+            "default".to_owned(),
+        );
+        assert_eq!(code, ExitCode::from(2));
+    }
 }

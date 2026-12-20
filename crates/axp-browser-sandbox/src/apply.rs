@@ -1,5 +1,6 @@
 //! Ordered application of the Linux renderer sandbox stages.
 
+use crate::backend::SandboxBackendKind;
 use crate::error::SandboxError;
 use crate::landlock::LandlockStatus;
 use crate::profile::{KERNEL_SETUP_ORDER, SandboxProfile, SandboxStage};
@@ -17,6 +18,8 @@ pub struct SandboxApplyOptions {
     pub close_extra_fds: bool,
     /// Compile and install the default-deny `seccomp-bpf` filter last.
     pub install_seccomp: bool,
+    /// Allow continuing in degraded mode when Landlock is unsupported by the kernel.
+    pub allow_degraded: bool,
     /// Optional parent PID checked immediately after `PR_SET_PDEATHSIG(SIGKILL)` to close the
     /// parent-exit race window.
     pub expected_parent_pid: Option<u32>,
@@ -32,8 +35,16 @@ impl SandboxApplyOptions {
             enable_landlock: true,
             close_extra_fds: true,
             install_seccomp: true,
+            allow_degraded: false,
             expected_parent_pid: None,
         }
+    }
+
+    /// Control whether `LandlockStatus::Unsupported` may proceed in degraded mode.
+    #[must_use]
+    pub const fn with_allow_degraded(mut self, allow: bool) -> Self {
+        self.allow_degraded = allow;
+        self
     }
 
     /// Require `getppid()` to match `expected_parent_pid` immediately after
@@ -68,12 +79,96 @@ impl SandboxApplyOptions {
 /// Summary returned after applying the requested sandbox stages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxReport {
+    /// Platform sandbox backend that produced this report.
+    pub backend: SandboxBackendKind,
+    /// Whether isolation proceeded in degraded mode (for example unsupported Landlock).
+    pub degraded: bool,
     /// Ordered stage labels executed on the calling thread or process.
     pub stages_applied: Vec<&'static str>,
     /// Landlock enforcement status when `enable_landlock` was set.
     pub landlock_status: Option<LandlockStatus>,
     /// Number of compiled BPF instructions installed when `install_seccomp` was set.
     pub seccomp_instructions: usize,
+}
+
+/// Apply the fail-closed or degraded policy for a reported [`LandlockStatus`].
+///
+/// When `status` is [`LandlockStatus::Unsupported`] and `allow_degraded` is `false`,
+/// returns [`SandboxError::LandlockUnsupported`]. When `allow_degraded` is `true`,
+/// records `Some(LandlockStatus::Unsupported)` and marks `report.degraded = true`.
+pub fn apply_landlock_policy(
+    status: LandlockStatus,
+    allow_degraded: bool,
+    report: &mut SandboxReport,
+) -> Result<(), SandboxError> {
+    report.landlock_status = Some(status);
+    match status {
+        LandlockStatus::Unsupported if !allow_degraded => Err(SandboxError::LandlockUnsupported),
+        LandlockStatus::Unsupported => {
+            report.degraded = true;
+            Ok(())
+        }
+        LandlockStatus::FullyEnforced | LandlockStatus::PartiallyEnforced => {
+            report.stages_applied.push("apply_landlock");
+            Ok(())
+        }
+    }
+}
+
+fn stage_label(stage: SandboxStage) -> &'static str {
+    match stage {
+        SandboxStage::UnshareNamespaces => "unshare_namespaces",
+        SandboxStage::PivotEmptyRoot => "pivot_empty_root",
+        SandboxStage::ApplyLandlock => "apply_landlock",
+        SandboxStage::CloseExtraFds => "close_extra_fds",
+        SandboxStage::DropPrivileges => "drop_privileges",
+        SandboxStage::InstallSeccomp => "install_seccomp",
+    }
+}
+
+/// Probe host kernel sandbox capabilities without mutating the calling process.
+///
+/// On Linux, probes Landlock ABI support via `landlock` without calling `restrict_self()`.
+/// Records `backend`, `landlock_status`, `degraded` when `options.allow_degraded` permits
+/// unsupported Landlock, and the configured stage labels.
+#[must_use]
+pub fn probe_sandbox_report(options: &SandboxApplyOptions) -> SandboxReport {
+    #[cfg(target_os = "linux")]
+    {
+        let landlock_status = options
+            .enable_landlock
+            .then(crate::landlock::probe_landlock_status);
+        let degraded =
+            options.allow_degraded && matches!(landlock_status, Some(LandlockStatus::Unsupported));
+        let stages_applied = options
+            .planned_stages()
+            .into_iter()
+            .filter(|stage| {
+                !(*stage == SandboxStage::ApplyLandlock
+                    && matches!(landlock_status, Some(LandlockStatus::Unsupported)))
+            })
+            .map(stage_label)
+            .collect();
+        SandboxReport {
+            backend: SandboxBackendKind::Linux,
+            degraded,
+            stages_applied,
+            landlock_status,
+            seccomp_instructions: 0,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = options;
+        SandboxReport {
+            backend: SandboxBackendKind::Unsupported,
+            degraded: false,
+            stages_applied: Vec::new(),
+            landlock_status: None,
+            seccomp_instructions: 0,
+        }
+    }
 }
 
 /// Apply enabled renderer isolation stages in exact [`KERNEL_SETUP_ORDER`].
@@ -152,6 +247,8 @@ fn apply_linux(
     assert_single_threaded()?;
 
     let mut report = SandboxReport {
+        backend: SandboxBackendKind::Linux,
+        degraded: false,
         stages_applied: Vec::with_capacity(KERNEL_SETUP_ORDER.len()),
         landlock_status: None,
         seccomp_instructions: 0,
@@ -169,8 +266,7 @@ fn apply_linux(
             }
             SandboxStage::ApplyLandlock if options.enable_landlock => {
                 let status = crate::landlock::apply_empty_landlock_ruleset()?;
-                report.landlock_status = Some(status);
-                report.stages_applied.push("apply_landlock");
+                apply_landlock_policy(status, options.allow_degraded, &mut report)?;
             }
             SandboxStage::CloseExtraFds if options.close_extra_fds => {
                 close_extra_fds(max_kept_fd)?;
@@ -212,9 +308,9 @@ fn write_proc_map(stage: &'static str, path: &str, contents: &str) -> Result<(),
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn unshare_namespaces() -> Result<(), SandboxError> {
-    // SAFETY: `geteuid` and `getegid` take no arguments and always succeed.
+    // SAFETY: `geteuid` takes no arguments and always succeeds.
     let euid = unsafe { libc::geteuid() };
-    // SAFETY: `getegid` takes no arguments and always succeed.
+    // SAFETY: `getegid` takes no arguments and always succeeds.
     let egid = unsafe { libc::getegid() };
 
     let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS;
@@ -385,4 +481,94 @@ fn drop_privileges(expected_parent_pid: Option<u32>) -> Result<(), SandboxError>
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_report() -> SandboxReport {
+        SandboxReport {
+            backend: SandboxBackendKind::Linux,
+            degraded: false,
+            stages_applied: Vec::new(),
+            landlock_status: None,
+            seccomp_instructions: 0,
+        }
+    }
+
+    #[test]
+    fn strict_options_disable_degraded_mode_by_default() {
+        let strict = SandboxApplyOptions::strict();
+        assert!(!strict.allow_degraded);
+        let degraded = strict.with_allow_degraded(true);
+        assert!(degraded.allow_degraded);
+    }
+
+    #[test]
+    fn landlock_unsupported_fails_closed_unless_degraded_enabled() {
+        let mut strict_report = empty_report();
+        let err = apply_landlock_policy(LandlockStatus::Unsupported, false, &mut strict_report)
+            .expect_err("strict mode must reject unsupported landlock");
+        assert_eq!(err, SandboxError::LandlockUnsupported);
+        assert_eq!(
+            strict_report.landlock_status,
+            Some(LandlockStatus::Unsupported)
+        );
+        assert!(!strict_report.degraded);
+        assert!(strict_report.stages_applied.is_empty());
+
+        let mut degraded_report = empty_report();
+        apply_landlock_policy(LandlockStatus::Unsupported, true, &mut degraded_report)
+            .expect("degraded mode must accept unsupported landlock");
+        assert_eq!(
+            degraded_report.landlock_status,
+            Some(LandlockStatus::Unsupported)
+        );
+        assert!(degraded_report.degraded);
+        assert!(degraded_report.stages_applied.is_empty());
+    }
+
+    #[test]
+    fn landlock_enforced_records_stage_without_degraded_flag() {
+        let mut report = empty_report();
+        apply_landlock_policy(LandlockStatus::FullyEnforced, false, &mut report)
+            .expect("enforced landlock succeeds");
+        assert_eq!(report.landlock_status, Some(LandlockStatus::FullyEnforced));
+        assert!(!report.degraded);
+        assert_eq!(report.stages_applied, vec!["apply_landlock"]);
+    }
+
+    #[test]
+    fn probe_sandbox_report_is_non_mutating_and_records_configured_stages() {
+        let options = SandboxApplyOptions {
+            enable_landlock: false,
+            allow_degraded: true,
+            ..SandboxApplyOptions::strict()
+        };
+        let report = probe_sandbox_report(&options);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(report.backend, SandboxBackendKind::Linux);
+            assert_eq!(report.landlock_status, None);
+            assert!(!report.degraded);
+            assert_eq!(
+                report.stages_applied,
+                vec![
+                    "unshare_namespaces",
+                    "pivot_empty_root",
+                    "close_extra_fds",
+                    "drop_privileges",
+                    "install_seccomp",
+                ]
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(report.backend, SandboxBackendKind::Unsupported);
+            assert_eq!(report.landlock_status, None);
+            assert!(!report.degraded);
+            assert!(report.stages_applied.is_empty());
+        }
+    }
 }
