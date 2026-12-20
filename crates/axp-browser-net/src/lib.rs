@@ -7,19 +7,25 @@
 
 mod broker;
 mod client;
+mod client_cache;
+mod client_http;
 mod client_privacy;
 mod cookies;
 mod cors;
 mod error;
 mod filter;
 mod hsts;
+mod http_cache;
+mod indexed_db;
 mod loopback;
 mod singleflight;
+mod sse;
 mod ssrf;
 mod storage;
 mod tls_info;
 mod tracking;
 mod transfer;
+mod websocket;
 
 pub use broker::{
     MAX_TRANSFER_ID_BYTES, TransferBroker, TransferReceipt, sanitize_redirect_headers,
@@ -39,8 +45,14 @@ pub use filter::{
     CosmeticRuleIndex, FilterDecision, FilterEngine, FilterRequest, FilterResourceType,
 };
 pub use hsts::HstsStore;
+pub use http_cache::{
+    CacheControl, CacheLookup, CachedResponse, HttpCache, HttpCacheKey, RevalidationHeaders,
+    is_cacheable_status, parse_http_date, vary_matches,
+};
+pub use indexed_db::IndexedDbStore;
 pub use loopback::{HttpResponse, LoopbackHttpClient, MAX_HTTP_BODY_BYTES};
 pub use singleflight::{SingleFlight, SingleFlightKey};
+pub use sse::{SseEvent, SseParser};
 pub use ssrf::{IpFilterPolicy, check_ip_allowed, resolve_and_filter_host};
 pub use storage::{
     MAX_ORIGIN_STORAGE_BYTES, MAX_PROFILE_STORAGE_BYTES, MAX_TOP_SITE_STORAGE_BYTES,
@@ -51,4 +63,10 @@ pub use tracking::strip_tracking_params;
 pub use transfer::{
     DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES, MAX_FILENAME_BYTES, TransferLimits,
     sanitize_filename, sha256_hex,
+};
+pub use websocket::{
+    WebSocketBroker, WsConnectionId, WsConnectionTicket, WsFrame, WsOpcode, base64_encode,
+    build_upgrade_request, compute_accept_key, decode_server_frame, encode_client_frame,
+    encode_client_frame_random, generate_client_key, generate_mask_key, sha1,
+    validate_upgrade_response,
 };

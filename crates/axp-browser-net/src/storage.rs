@@ -16,10 +16,13 @@ pub const MAX_TOP_SITE_STORAGE_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_PROFILE_STORAGE_BYTES: u64 = 256 * 1024 * 1024;
 
 const KV_TABLE: TableDefinition<(&str, &str, &str), &[u8]> = TableDefinition::new("kv");
-const ORIGIN_BYTES_TABLE: TableDefinition<(&str, &str), u64> = TableDefinition::new("origin_bytes");
-const TOP_SITE_BYTES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("top_site_bytes");
-const PROFILE_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("profile_meta");
-const PROFILE_TOTAL_KEY: &str = "total_bytes";
+pub(crate) const ORIGIN_BYTES_TABLE: TableDefinition<(&str, &str), u64> =
+    TableDefinition::new("origin_bytes");
+pub(crate) const TOP_SITE_BYTES_TABLE: TableDefinition<&str, u64> =
+    TableDefinition::new("top_site_bytes");
+pub(crate) const PROFILE_META_TABLE: TableDefinition<&str, u64> =
+    TableDefinition::new("profile_meta");
+pub(crate) const PROFILE_TOTAL_KEY: &str = "total_bytes";
 
 /// Configurable byte caps for [`PartitionedStorage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +87,10 @@ impl PartitionedStorage {
     #[must_use]
     pub const fn quotas(&self) -> StorageQuotas {
         self.quotas
+    }
+
+    pub(crate) const fn database(&self) -> &Database {
+        &self.db
     }
 
     /// Read the value for `(top_site, origin, key)` if present.
@@ -291,7 +298,7 @@ fn init_tables(db: Database, quotas: StorageQuotas) -> Result<PartitionedStorage
     Ok(PartitionedStorage { db, quotas })
 }
 
-fn entry_size_bytes(key: &str, value_len: usize) -> Result<u64, NetError> {
+pub(crate) fn entry_size_bytes(key: &str, value_len: usize) -> Result<u64, NetError> {
     let key_len = u64::try_from(key.len()).map_err(|_| NetError::Storage {
         message: "key length exceeds u64".to_owned(),
     })?;
@@ -305,7 +312,7 @@ fn entry_size_bytes(key: &str, value_len: usize) -> Result<u64, NetError> {
         })
 }
 
-fn project_bytes(
+pub(crate) fn project_bytes(
     scope: &str,
     current: u64,
     old_bytes: u64,
@@ -336,25 +343,25 @@ fn map_db_err(err: redb::DatabaseError) -> NetError {
     }
 }
 
-fn map_txn_err(err: redb::TransactionError) -> NetError {
+pub(crate) fn map_txn_err(err: redb::TransactionError) -> NetError {
     NetError::Storage {
         message: err.to_string(),
     }
 }
 
-fn map_table_err(err: redb::TableError) -> NetError {
+pub(crate) fn map_table_err(err: redb::TableError) -> NetError {
     NetError::Storage {
         message: err.to_string(),
     }
 }
 
-fn map_storage_err(err: redb::StorageError) -> NetError {
+pub(crate) fn map_storage_err(err: redb::StorageError) -> NetError {
     NetError::Storage {
         message: err.to_string(),
     }
 }
 
-fn map_commit_err(err: redb::CommitError) -> NetError {
+pub(crate) fn map_commit_err(err: redb::CommitError) -> NetError {
     NetError::Storage {
         message: err.to_string(),
     }

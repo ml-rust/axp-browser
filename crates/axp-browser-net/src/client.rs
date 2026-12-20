@@ -7,8 +7,7 @@ use std::time::Duration;
 
 use axp_browser_proto::{ShieldMode, TlsCertSummary};
 use bytes::{Bytes, BytesMut};
-use http::header::{HeaderName, HeaderValue};
-use http::{HeaderMap, Method, Request, header};
+use http::{HeaderMap, Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -17,9 +16,12 @@ use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use url::{Host, Url};
 
 use crate::broker::sanitize_redirect_headers;
+use crate::client_cache::{
+    cache_key_for_request, finalize_cache_response, pre_check_cache, unix_now_secs,
+};
+use crate::client_http::{TargetUrl, build_request, parse_target_url};
 use crate::client_privacy::{
     apply_cors_set_cookie_policy, apply_post_response_privacy, apply_pre_resolve_privacy,
     apply_redirect_method_rewrite, find_header_value, is_hsts_host,
@@ -28,6 +30,7 @@ use crate::cookies::{ClearSiteDataDirective, Cookie, CookieJar};
 use crate::error::NetError;
 use crate::filter::FilterEngine;
 use crate::hsts::HstsStore;
+use crate::http_cache::HttpCache;
 use crate::loopback::MAX_HTTP_BODY_BYTES;
 use crate::singleflight::{SingleFlight, SingleFlightKey};
 use crate::ssrf::{IpFilterPolicy, resolve_and_filter_host};
@@ -133,6 +136,7 @@ pub struct NetworkClient {
     shield_mode: ShieldMode,
     filter_engine: Option<Arc<FilterEngine>>,
     hsts_store: Option<Arc<Mutex<HstsStore>>>,
+    http_cache: Option<Arc<Mutex<HttpCache>>>,
     singleflight: Arc<SingleFlight<NetworkResponse>>,
 }
 
@@ -165,6 +169,7 @@ impl NetworkClient {
             shield_mode: ShieldMode::Standard,
             filter_engine: None,
             hsts_store: None,
+            http_cache: None,
             singleflight: Arc::new(SingleFlight::new()),
         })
     }
@@ -194,6 +199,13 @@ impl NetworkClient {
     #[must_use]
     pub fn with_hsts_store(mut self, store: Arc<Mutex<HstsStore>>) -> Self {
         self.hsts_store = Some(store);
+        self
+    }
+
+    /// Attach a double-keyed [`HttpCache`] for RFC 9111 caching and conditional revalidation.
+    #[must_use]
+    pub fn with_http_cache(mut self, cache: Arc<Mutex<HttpCache>>) -> Self {
+        self.http_cache = Some(cache);
         self
     }
 
@@ -264,13 +276,27 @@ impl NetworkClient {
         loop {
             let is_top_level_safe_navigation =
                 (method == Method::GET || method == Method::HEAD) && cors_request_origin.is_none();
-            let hop_headers = self.headers_with_jar_cookies(
+            let cache_key =
+                cache_key_for_request(&method, cookie_context.as_ref(), target.url.as_str());
+            let mut hop_headers = self.headers_with_jar_cookies(
                 &target,
                 cookie_context.as_ref(),
                 &headers,
                 is_top_level_safe_navigation,
             );
-            let (status, mut resp_headers, resp_body, tls_summary) = self
+            if let Some(cached) = pre_check_cache(
+                self.http_cache.as_ref(),
+                cache_key.as_ref(),
+                &mut hop_headers,
+                unix_now_secs(),
+            ) {
+                return Ok(cached_network_response(
+                    target.url.to_string(),
+                    cached,
+                    redirects_followed,
+                ));
+            }
+            let (mut status, mut resp_headers, mut resp_body, tls_summary) = self
                 .execute_hop(
                     &target,
                     &method,
@@ -280,35 +306,19 @@ impl NetworkClient {
                 )
                 .await?;
 
-            let clear_site_data = apply_post_response_privacy(
-                target.is_tls,
-                &target.host,
-                &target.origin,
-                &resp_headers,
-                cookie_context.as_ref(),
-                self.cookie_jar.as_ref(),
-                self.hsts_store.as_ref(),
-            );
-
-            let cors_strip_set_cookie = apply_cors_set_cookie_policy(
-                cors_request_origin.as_deref(),
-                target.url.scheme(),
-                &target.host_header,
+            let clear_site_data = self.finalize_hop_response(
+                &target,
                 &method,
                 &hop_headers,
-                cookie_context.is_some(),
+                cookie_context.as_ref(),
+                cors_request_origin.as_deref(),
+                cache_key.as_ref(),
+                &mut status,
                 &mut resp_headers,
-            );
-            if !cors_strip_set_cookie {
-                self.store_response_cookies(&target, cookie_context.as_ref(), &resp_headers);
-            }
+                &mut resp_body,
+            )?;
 
-            let next_location = if is_redirect_status(status) {
-                find_header_value(&resp_headers, "location").map(ToOwned::to_owned)
-            } else {
-                None
-            };
-            let Some(location) = next_location else {
+            let Some(location) = redirect_location(status, &resp_headers) else {
                 return Ok(NetworkResponse {
                     final_url: target.url.to_string(),
                     status,
@@ -338,6 +348,55 @@ impl NetworkClient {
             )?;
             redirects_followed = redirects_followed.saturating_add(1);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_hop_response(
+        &self,
+        target: &TargetUrl,
+        method: &Method,
+        hop_headers: &[(String, String)],
+        cookie_context: Option<&(String, String)>,
+        cors_request_origin: Option<&str>,
+        cache_key: Option<&crate::http_cache::HttpCacheKey>,
+        status: &mut u16,
+        resp_headers: &mut Vec<(String, String)>,
+        resp_body: &mut Vec<u8>,
+    ) -> Result<Option<ClearSiteDataDirective>, NetError> {
+        let clear_site_data = apply_post_response_privacy(
+            target.is_tls,
+            &target.host,
+            &target.origin,
+            resp_headers,
+            cookie_context,
+            self.cookie_jar.as_ref(),
+            self.hsts_store.as_ref(),
+        );
+        let cors_strip_set_cookie = apply_cors_set_cookie_policy(
+            cors_request_origin,
+            target.url.scheme(),
+            &target.host_header,
+            method,
+            hop_headers,
+            cookie_context.is_some(),
+            resp_headers,
+        );
+        if !cors_strip_set_cookie {
+            self.store_response_cookies(target, cookie_context, resp_headers);
+        }
+        finalize_cache_response(
+            self.http_cache.as_ref(),
+            cookie_context,
+            clear_site_data.as_ref().is_some_and(|d| d.cache),
+            cache_key,
+            &target.origin,
+            hop_headers,
+            status,
+            resp_headers,
+            resp_body,
+            unix_now_secs(),
+        )?;
+        Ok(clear_site_data)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -504,88 +563,6 @@ impl NetworkClient {
     }
 }
 
-struct TargetUrl {
-    url: Url,
-    h2_uri: String,
-    is_tls: bool,
-    host: String,
-    host_header: String,
-    port: u16,
-    path_and_query: String,
-    origin: String,
-}
-
-fn parse_target_url(raw_url: &str) -> Result<TargetUrl, NetError> {
-    let url = Url::parse(raw_url).map_err(|err| NetError::InvalidUrl {
-        url: raw_url.to_owned(),
-        reason: err.to_string(),
-    })?;
-    let is_tls = match url.scheme() {
-        "http" => false,
-        "https" => true,
-        other => {
-            return Err(NetError::InvalidUrl {
-                url: raw_url.to_owned(),
-                reason: format!("unsupported scheme `{other}`"),
-            });
-        }
-    };
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| NetError::InvalidUrl {
-            url: raw_url.to_owned(),
-            reason: "missing port".to_owned(),
-        })?;
-    let (host, origin_host) = match url.host() {
-        Some(Host::Domain(domain)) => {
-            let lower = domain.to_ascii_lowercase();
-            (lower.clone(), lower)
-        }
-        Some(Host::Ipv4(v4)) => {
-            let s = v4.to_string();
-            (s.clone(), s)
-        }
-        Some(Host::Ipv6(v6)) => (v6.to_string(), format!("[{v6}]")),
-        None => {
-            return Err(NetError::InvalidUrl {
-                url: raw_url.to_owned(),
-                reason: "missing host".to_owned(),
-            });
-        }
-    };
-    let default_port = if is_tls { 443 } else { 80 };
-    let host_header = if port == default_port {
-        origin_host.clone()
-    } else {
-        format!("{origin_host}:{port}")
-    };
-    let origin = format!("{}://{origin_host}:{port}", url.scheme());
-
-    let mut path_and_query = url.path().to_owned();
-    if path_and_query.is_empty() {
-        path_and_query.push('/');
-    }
-    if let Some(query) = url.query() {
-        path_and_query.push('?');
-        path_and_query.push_str(query);
-    }
-
-    let mut h2_url = url.clone();
-    h2_url.set_fragment(None);
-    let h2_uri: String = h2_url.into();
-
-    Ok(TargetUrl {
-        url,
-        h2_uri,
-        is_tls,
-        host,
-        host_header,
-        port,
-        path_and_query,
-        origin,
-    })
-}
-
 async fn connect_checked_tcp(
     addrs: &[SocketAddr],
     timeout: Duration,
@@ -601,51 +578,6 @@ async fn connect_checked_tcp(
     Err(NetError::Http(last_err.unwrap_or_else(|| {
         "no reachable checked addresses".to_owned()
     })))
-}
-
-fn build_request(
-    target: &TargetUrl,
-    method: &Method,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-    default_user_agent: &str,
-    is_http2: bool,
-) -> Result<Request<Full<Bytes>>, NetError> {
-    let uri = if is_http2 {
-        target.h2_uri.as_str()
-    } else {
-        target.path_and_query.as_str()
-    };
-    let mut builder = Request::builder().method(method.clone()).uri(uri);
-    if !is_http2 {
-        builder = builder
-            .header(header::HOST, &target.host_header)
-            .header(header::CONNECTION, "close");
-    }
-
-    let mut has_user_agent = false;
-    for (name, value) in headers {
-        let lower = name.to_ascii_lowercase();
-        if lower == "host" || lower == "connection" {
-            continue;
-        }
-        if lower == "user-agent" {
-            has_user_agent = true;
-        }
-        let header_name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|err| NetError::Http(format!("invalid header name `{name}`: {err}")))?;
-        let header_value = HeaderValue::from_str(value)
-            .map_err(|err| NetError::Http(format!("invalid header value for `{name}`: {err}")))?;
-        builder = builder.header(header_name, header_value);
-    }
-    if !has_user_agent {
-        builder = builder.header(header::USER_AGENT, default_user_agent);
-    }
-
-    let payload = body.map(Bytes::copy_from_slice).unwrap_or_default();
-    builder
-        .body(Full::new(payload))
-        .map_err(|err| NetError::Http(format!("failed to build request: {err}")))
 }
 
 async fn send_http1<S>(
@@ -724,23 +656,30 @@ async fn read_bounded_body(
     Ok(out.to_vec())
 }
 
-const fn is_redirect_status(status: u16) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
+fn cached_network_response(
+    final_url: String,
+    cached: crate::http_cache::CachedResponse,
+    redirects_followed: usize,
+) -> NetworkResponse {
+    NetworkResponse {
+        final_url,
+        status: cached.status,
+        headers: cached.headers,
+        body: cached.body,
+        redirects_followed,
+        tls_summary: None,
+        clear_site_data: None,
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn h2_request_uri_strips_fragment() -> Result<(), NetError> {
-        let target = parse_target_url("https://example.test/docs/page?q=1#section-2")?;
-        let req = build_request(&target, &Method::GET, &[], None, DEFAULT_USER_AGENT, true)?;
-        assert_eq!(req.uri().to_string(), "https://example.test/docs/page?q=1");
-        assert!(!req.uri().to_string().contains('#'));
-
-        let h1_req = build_request(&target, &Method::GET, &[], None, DEFAULT_USER_AGENT, false)?;
-        assert_eq!(h1_req.uri().to_string(), "/docs/page?q=1");
-        Ok(())
+fn redirect_location(status: u16, resp_headers: &[(String, String)]) -> Option<String> {
+    if is_redirect_status(status) {
+        find_header_value(resp_headers, "location").map(ToOwned::to_owned)
+    } else {
+        None
     }
+}
+
+const fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
 }

@@ -1427,3 +1427,210 @@ async fn network_client_ignores_clear_site_data_on_plain_http_and_clear_origin_w
     srv.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn network_client_http_cache_fresh_hit_and_304_revalidation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_net::HttpCache;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let saw_inm = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let inm_srv = Arc::clone(&saw_inm);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let count = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let resp = if req.contains("/fresh") {
+                "HTTP/1.1 200 OK\r\nCache-Control: max-age=120\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+            } else if req.to_ascii_lowercase().contains("if-none-match: \"v1\"") {
+                inm_srv.fetch_add(1, Ordering::SeqCst);
+                "HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=60\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+            } else if count >= 2 {
+                "HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nETag: \"v1\"\r\nContent-Length: 7\r\nConnection: close\r\n\r\nupdated"
+            } else {
+                "HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nETag: \"v1\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let cache = Arc::new(Mutex::new(HttpCache::in_memory(1024 * 1024)?));
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        ..NetworkClientConfig::default()
+    })?
+    .with_http_cache(Arc::clone(&cache));
+
+    let mut req1 = NetworkRequest::get(format!("{origin}/fresh"));
+    req1.cookie_context = Some(("p1".to_owned(), origin.clone()));
+    let r1 = client.send(req1.clone()).await?;
+    assert_eq!(r1.body, b"hello");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let r2 = client.send(req1).await?;
+    assert_eq!(r2.body, b"hello");
+    // Fresh hit must not dial the server a second time.
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Different top_site must miss the double-keyed cache and hit the server.
+    let mut req_other_site = NetworkRequest::get(format!("{origin}/fresh"));
+    req_other_site.cookie_context = Some(("p1".to_owned(), "https://other.test".to_owned()));
+    let r_other = client.send(req_other_site).await?;
+    assert_eq!(r_other.body, b"hello");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Revalidation flow with no-cache + ETag -> 304 Not Modified returns cached body.
+    let mut reval_req = NetworkRequest::get(format!("{origin}/reval"));
+    reval_req.cookie_context = Some(("p1".to_owned(), origin.clone()));
+    let rv1 = client.send(reval_req.clone()).await?;
+    assert_eq!(rv1.status, 200);
+    assert_eq!(rv1.body, b"updated");
+
+    let rv2 = client.send(reval_req).await?;
+    assert_eq!(rv2.status, 200);
+    assert_eq!(rv2.body, b"updated");
+    assert_eq!(saw_inm.load(Ordering::SeqCst), 1);
+
+    srv.abort();
+    Ok(())
+}
+
+#[test]
+fn http_cache_disk_double_key_and_indexed_db_persistent_roundtrip()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_net::{CacheLookup, HttpCache, HttpCacheKey, IndexedDbStore};
+
+    let dir = unique_temp_dir("axp-net-u6b-persist")?;
+    let cache_dir = dir.join("cache");
+    let key_a = HttpCacheKey::new("p1", "https://site-a.test", "https://cdn.test/lib.js");
+    let key_b = HttpCacheKey::new("p1", "https://site-b.test", "https://cdn.test/lib.js");
+    let hdrs = vec![("cache-control".to_owned(), "max-age=300".to_owned())];
+    {
+        let mut cache = HttpCache::open(&cache_dir, 4096)?;
+        assert!(cache.store(&key_a, "https://cdn.test:443", &[], 200, &hdrs, b"aaa", 10)?);
+        assert!(matches!(cache.lookup(&key_b, &[], 11)?, CacheLookup::Miss));
+    }
+    {
+        let mut cache = HttpCache::open(&cache_dir, 4096)?;
+        match cache.lookup(&key_a, &[], 20)? {
+            CacheLookup::Fresh(resp) => assert_eq!(resp.body, b"aaa"),
+            other => return Err(format!("expected fresh disk hit, got {other:?}").into()),
+        }
+        assert_eq!(cache.clear_origin("p1", "https://cdn.test:443")?, 1);
+        assert!(matches!(cache.lookup(&key_a, &[], 21)?, CacheLookup::Miss));
+    }
+
+    let idb_path = dir.join("webstorage.redb");
+    {
+        let storage = PartitionedStorage::open(&idb_path)?;
+        let idb = IndexedDbStore::open(&storage)?;
+        idb.open_db("p1", "https://site-a.test", "https://site-a.test", "app", 1)?;
+        idb.put(
+            "p1",
+            "https://site-a.test",
+            "https://site-a.test",
+            "app",
+            "notes",
+            "n1",
+            b"persisted",
+        )?;
+    }
+    {
+        let storage = PartitionedStorage::open(&idb_path)?;
+        let idb = IndexedDbStore::open(&storage)?;
+        assert_eq!(
+            idb.get(
+                "p1",
+                "https://site-a.test",
+                "https://site-a.test",
+                "app",
+                "notes",
+                "n1",
+            )?,
+            Some(b"persisted".to_vec())
+        );
+        assert_eq!(idb.clear_origin("p1", "https://site-a.test")?, 1);
+        assert_eq!(storage.profile_bytes()?, 0);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sse_chunked_stream_and_websocket_codec_broker() -> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_net::{
+        FilterEngine, SseParser, WebSocketBroker, WsFrame, WsOpcode, build_upgrade_request,
+        compute_accept_key, decode_server_frame, encode_client_frame, generate_client_key,
+        validate_upgrade_response,
+    };
+
+    let mut parser = SseParser::new(1024);
+    assert!(parser.push(b"data: hel")?.is_empty());
+    assert!(parser.push(b"lo\ndata: wor")?.is_empty());
+    let events = parser.push(b"ld\n\n")?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "message");
+    assert_eq!(events[0].data, "hello\nworld");
+
+    let client_key = generate_client_key()?;
+    let req = build_upgrade_request("ws://127.0.0.1:9001/ws", &client_key, None, Some("echo"))?;
+    assert!(req.contains("Upgrade: websocket\r\n"));
+    let accept = compute_accept_key(&client_key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\
+         Sec-WebSocket-Protocol: echo\r\n\r\n"
+    );
+    assert_eq!(
+        validate_upgrade_response(&resp, &client_key)?.as_deref(),
+        Some("echo")
+    );
+
+    let frame = WsFrame {
+        fin: true,
+        opcode: WsOpcode::Text,
+        payload: b"ping".to_vec(),
+    };
+    let wire = encode_client_frame(&frame, [0xAA, 0xBB, 0xCC, 0xDD])?;
+    assert_eq!(wire[1] & 0x80, 0x80);
+    let server_wire = [0x81, 0x04, b'p', b'o', b'n', b'g'];
+    let decoded = decode_server_frame(&server_wire, 128)?;
+    assert_eq!(
+        decoded.map(|(f, n)| (f.payload, n)),
+        Some((b"pong".to_vec(), 6))
+    );
+
+    let engine = Arc::new(FilterEngine::from_easylist("||blocked.example^"));
+    let mut broker =
+        WebSocketBroker::new(IpFilterPolicy::AllowLoopback, 1).with_filter_engine(engine);
+    let blocked = broker
+        .authorize_connect("p1", Some("https://app.test"), "wss://blocked.example/ws")
+        .await;
+    assert!(matches!(blocked, Err(NetError::BlockedByFilter { .. })));
+
+    let t1 = broker
+        .authorize_connect("p1", Some("http://127.0.0.1"), "ws://127.0.0.1:9001/ws")
+        .await?;
+    assert_eq!(broker.active_count("p1", "ws://127.0.0.1:9001"), 1);
+    assert!(
+        broker
+            .authorize_connect("p1", Some("http://127.0.0.1"), "ws://127.0.0.1:9001/ws2")
+            .await
+            .is_err()
+    );
+    assert!(broker.release(t1.id));
+    assert_eq!(broker.total_active(), 0);
+    Ok(())
+}

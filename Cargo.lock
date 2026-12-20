@@ -202,6 +202,7 @@ version = "0.1.0"
 dependencies = [
  "axp-browser-proto",
  "bytes",
+ "getrandom 0.3.4",
  "http",
  "http-body-util",
  "hyper",
@@ -210,6 +211,7 @@ dependencies = [
  "redb",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "sha2",
  "thiserror",
