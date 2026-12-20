@@ -2231,6 +2231,7 @@ fn assert_bundled_orlo_html_renders_glyphs(
             tab_id,
             url: url.to_owned(),
             html: Some(html.to_owned()),
+            local_storage_seed: Vec::new(),
         })
     else {
         return Err(format!("expected Navigated reply for {url}").into());
@@ -3067,6 +3068,189 @@ async fn multiprocess_live_js_fetch_distinct_post_bodies_abort_and_storage_e2e()
     let _ = engine.close(1).await;
     drop(engine);
     server_guard.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn build_xhr_and_persist_storage_response(raw_req: &[u8]) -> Vec<u8> {
+    let req_text = String::from_utf8_lossy(raw_req);
+    let req_line = req_text.lines().next().unwrap_or("");
+    if req_line.starts_with("GET /api/xhr ") {
+        let body = "OK-W14";
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+    }
+    let html = if req_line.starts_with("GET /page2 ") {
+        r#"<!doctype html><html><body><div id="restored">p</div><script>document.getElementById('restored').textContent = 'ls:' + localStorage.getItem('ls_persist');</script></body></html>"#
+    } else {
+        r#"<!doctype html><html><body><div id="domex">p</div><div id="stev">p</div><div id="xhr">p</div><script>var ex = new DOMException('aborted', 'AbortError'); document.getElementById('domex').textContent = 'domex:' + (ex instanceof DOMException) + ':' + ex.name; window.addEventListener('storage', function(e){ document.getElementById('stev').textContent = 'ev:' + e.key + '=' + e.newValue; }); localStorage.setItem('ls_persist', 'w14-saved'); var x = new XMLHttpRequest(); x.open('GET', '/api/xhr'); x.onload = function(){ document.getElementById('xhr').textContent = 'xhr:' + x.status + ':' + x.responseText; }; x.send();</script></body></html>"#
+    };
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    )
+    .into_bytes()
+}
+
+#[cfg(unix)]
+async fn spawn_xhr_and_persist_storage_server() -> TestResult<(String, ServerTaskGuard)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let raw_req = read_http_request(&mut stream).await;
+                    let payload = build_xhr_and_persist_storage_response(&raw_req);
+                    let _ = stream.write_all(&payload).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((
+        format!("http://{addr}"),
+        ServerTaskGuard::new(shutdown_tx, task),
+    ))
+}
+
+#[cfg(unix)]
+async fn open_persistent_live_engine(
+    url: &str,
+    storage_path: &Path,
+) -> TestResult<(
+    axp_browser_host::MultiProcessEngine,
+    axp_browser_host::NavigatedState,
+)> {
+    use axp_browser_host::{ChildRendererConfig, EngineAdapter, MultiProcessEngine};
+
+    #[cfg(target_os = "linux")]
+    {
+        let sandboxed = MultiProcessEngine::open_persistent(
+            ChildRendererConfig {
+                binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+                sandbox: true,
+                open_timeout: Duration::from_secs(10),
+                allow_loopback: true,
+            },
+            "default",
+            storage_path,
+        )?;
+        match sandboxed.open_url(1, url).await {
+            Ok(nav) => return Ok((sandboxed, nav)),
+            Err(err) if is_explicit_userns_eperm(&err) => {
+                eprintln!(
+                    "falling back to unsandboxed MultiProcessEngine in \
+                     multiprocess_local_storage_persists_across_engine_restart_and_xhr_e2e: \
+                     kernel blocks unprivileged user namespaces (EPERM): {err}"
+                );
+                drop(sandboxed);
+            }
+            Err(err) => {
+                drop(sandboxed);
+                return Err(err.into());
+            }
+        }
+    }
+
+    let unsandboxed = MultiProcessEngine::open_persistent(
+        ChildRendererConfig {
+            binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+            sandbox: false,
+            open_timeout: Duration::from_secs(10),
+            allow_loopback: true,
+        },
+        "default",
+        storage_path,
+    )?;
+    let nav = unsandboxed.open_url(1, url).await?;
+    Ok((unsandboxed, nav))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_local_storage_persists_across_engine_restart_and_xhr_e2e() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    use axp_browser_host::EngineAdapter;
+    use axp_browser_ipc::WireObservation;
+
+    let (base_url, server_guard) = spawn_xhr_and_persist_storage_server().await?;
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("axp-w14-ls-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let storage_path = dir.join("storage.redb");
+
+    let (engine1, nav1) =
+        open_persistent_live_engine(&format!("{base_url}/page1"), &storage_path).await?;
+    let child_pid1 = engine1
+        .process_pid_for_frame(nav1.frame_id)
+        .await
+        .ok_or("missing child pid for engine1 /page1 frame")?;
+    assert_ne!(
+        child_pid1,
+        std::process::id(),
+        "engine1 renderer must run out-of-process"
+    );
+
+    let WireObservation::Patch(patch1) = engine1.observe(nav1.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation for /page1".into());
+    };
+    for expected in [
+        "domex:true:AbortError",
+        "ev:ls_persist=w14-saved",
+        "xhr:200:OK-W14",
+    ] {
+        assert!(
+            patch1
+                .nodes
+                .iter()
+                .any(|node| node.label.contains(expected)),
+            "expected {expected:?} in /page1 observed nodes: {:?}",
+            patch1.nodes
+        );
+    }
+
+    let _ = engine1.close(1).await;
+    drop(engine1);
+
+    let (engine2, nav2) =
+        open_persistent_live_engine(&format!("{base_url}/page2"), &storage_path).await?;
+    let child_pid2 = engine2
+        .process_pid_for_frame(nav2.frame_id)
+        .await
+        .ok_or("missing child pid for engine2 /page2 frame")?;
+    assert_ne!(
+        child_pid2,
+        std::process::id(),
+        "engine2 renderer must run out-of-process"
+    );
+
+    let WireObservation::Patch(patch2) = engine2.observe(nav2.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation for /page2".into());
+    };
+    assert!(
+        patch2
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("ls:w14-saved")),
+        "expected \"ls:w14-saved\" in /page2 observed nodes after engine restart: {:?}",
+        patch2.nodes
+    );
+
+    let _ = engine2.close(1).await;
+    drop(engine2);
+    server_guard.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 

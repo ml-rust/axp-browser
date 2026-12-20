@@ -199,6 +199,7 @@ async fn setup_renderer_with_form() -> TestResult<(
                 tab_id: 1,
                 url: "http://127.0.0.1/b03".to_owned(),
                 html: Some(B03_TEST_HTML.to_owned()),
+                local_storage_seed: Vec::new(),
             },
         })
         .await?;
@@ -490,6 +491,7 @@ async fn core_renderer_blocks_b07_modal_and_overlay_click_through() -> TestResul
                 tab_id: 1,
                 url: "http://127.0.0.1/overlay".to_owned(),
                 html: Some(html.to_owned()),
+                local_storage_seed: Vec::new(),
             },
         })
         .await?;
@@ -582,6 +584,7 @@ async fn core_renderer_blocks_activation_behind_open_dialog() -> TestResult {
                 tab_id: 1,
                 url: "http://127.0.0.1/dialog".to_owned(),
                 html: Some(html.to_owned()),
+                local_storage_seed: Vec::new(),
             },
         })
         .await?;
@@ -666,6 +669,7 @@ async fn inline_script_mutates_dom_and_scroll_in_observe_and_layout() -> TestRes
                 tab_id: 1,
                 url: "http://127.0.0.1/scripted".to_owned(),
                 html: Some(html.to_owned()),
+                local_storage_seed: Vec::new(),
             },
         })
         .await?;
@@ -840,6 +844,7 @@ async fn core_renderer_recovers_from_partial_script_error_and_refreshes_layout()
                 tab_id: 1,
                 url: "http://127.0.0.1/partial-err".to_owned(),
                 html: Some(html.to_owned()),
+                local_storage_seed: Vec::new(),
             },
         })
         .await?;
@@ -942,6 +947,7 @@ async fn m6_100_cycle_open_observe_close_reclaims_memory() -> TestResult {
                 tab_id: cycle,
                 url: format!("http://127.0.0.1/cycle/{cycle}"),
                 html: Some(html.clone()),
+                local_storage_seed: Vec::new(),
             })
             .await
         {
@@ -1564,6 +1570,7 @@ async fn canvas2d_typed_array_total_budget_and_taint_origin_rules() -> TestResul
             tab_id: 1,
             url: "https://app.example/dashboard".to_owned(),
             html: Some(html.to_owned()),
+            local_storage_seed: Vec::new(),
         })
         .await;
     let RendererToHost::Navigated { frame_id, .. } = nav else {
@@ -1663,6 +1670,7 @@ async fn ime_cancel_tracks_cancelled_flag_and_w3c_events() -> TestResult {
             tab_id: 1,
             url: "https://app.example/form".to_owned(),
             html: Some("<!doctype html><html><body><input id=\"q\"></body></html>".to_owned()),
+            local_storage_seed: Vec::new(),
         })
         .await;
     let RendererToHost::Navigated { frame_id, .. } = nav else {
@@ -1747,6 +1755,7 @@ async fn core_renderer_subresource_png_and_font_paint_via_capture() -> TestResul
             tab_id: 1,
             url: "https://app.example/".to_owned(),
             html: Some(html),
+            local_storage_seed: Vec::new(),
         })
         .await;
     let RendererToHost::Navigated { frame_id, .. } = nav else {

@@ -176,7 +176,6 @@ async fn serve_multiprocess(
 ) -> Result<(), String> {
     use axp_browser_host::{ChildRendererConfig, MultiProcessEngine};
 
-    let cookie_jar = open_cookie_jar(data_dir.as_deref(), &profile)?;
     let binary = std::env::current_exe()
         .map_err(|err| format!("failed to resolve current executable: {err}"))?;
     let config = ChildRendererConfig {
@@ -185,8 +184,18 @@ async fn serve_multiprocess(
         open_timeout: MULTIPROCESS_OPEN_TIMEOUT,
         allow_loopback,
     };
-    let engine = match cookie_jar {
-        Some(jar) => Arc::new(MultiProcessEngine::with_cookie_jar(config, profile, jar)),
+    let engine = match data_dir.as_deref() {
+        Some(dir) => {
+            let storage_path = dir.join("storage.redb");
+            let persistent = MultiProcessEngine::open_persistent(config, profile, &storage_path)
+                .map_err(|err| {
+                    format!(
+                        "failed to open persistent storage at {}: {err}",
+                        storage_path.display()
+                    )
+                })?;
+            Arc::new(persistent)
+        }
         None => Arc::new(MultiProcessEngine::with_profile_id(config, profile)),
     };
     let app_state = build_browser_app_state(Arc::clone(&engine)).map_err(|err| err.to_string())?;

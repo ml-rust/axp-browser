@@ -5,17 +5,18 @@ use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
+    Context, Finalize, JsArgs, JsData, JsError, JsNativeError, JsObject, JsResult, JsString,
+    JsValue, NativeFunction, Trace, js_string,
 };
 use boa_gc::GcRefCell;
 use url::Url;
 
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
-use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, with_bridge};
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::observer::{drain_mutation_observers, record_attribute_mutation};
 use crate::js::runtime::global_fetch;
+use crate::js::web_storage::install_xml_http_request;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
@@ -58,14 +59,7 @@ pub(crate) fn install_window_web_apis(
         )
         .build();
 
-    let pathname_getter = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(location_get_pathname),
-    )
-    .name(js_string!("get pathname"))
-    .length(0)
-    .constructor(false)
-    .build();
+    let pathname_getter = make_accessor_fn(context, "get pathname", 0, location_get_pathname);
     let location_obj = ObjectInitializer::new(context)
         .accessor(
             js_string!("pathname"),
@@ -75,54 +69,22 @@ pub(crate) fn install_window_web_apis(
         )
         .build();
 
-    let set_timeout_fn = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(global_set_timeout),
-    )
-    .name(js_string!("setTimeout"))
-    .length(2)
-    .constructor(false)
-    .build();
-    let clear_timeout_fn = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(global_clear_timeout),
-    )
-    .name(js_string!("clearTimeout"))
-    .length(1)
-    .constructor(false)
-    .build();
-    let fetch_fn =
-        FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(global_fetch))
-            .name(js_string!("fetch"))
-            .length(2)
-            .constructor(false)
-            .build();
+    let set_timeout_fn = make_accessor_fn(context, "setTimeout", 2, global_set_timeout);
+    let clear_timeout_fn = make_accessor_fn(context, "clearTimeout", 1, global_clear_timeout);
+    let fetch_fn = make_accessor_fn(context, "fetch", 2, global_fetch);
 
-    window_obj.set(js_string!("history"), history_obj.clone(), false, context)?;
-    window_obj.set(js_string!("location"), location_obj.clone(), false, context)?;
-    window_obj.set(
-        js_string!("setTimeout"),
-        set_timeout_fn.clone(),
-        false,
-        context,
-    )?;
-    window_obj.set(
-        js_string!("clearTimeout"),
-        clear_timeout_fn.clone(),
-        false,
-        context,
-    )?;
-    window_obj.set(js_string!("fetch"), fetch_fn.clone(), false, context)?;
-
-    context.register_global_property(js_string!("history"), history_obj, Attribute::all())?;
-    context.register_global_property(js_string!("location"), location_obj, Attribute::all())?;
-    context.register_global_property(js_string!("setTimeout"), set_timeout_fn, Attribute::all())?;
-    context.register_global_property(
-        js_string!("clearTimeout"),
-        clear_timeout_fn,
-        Attribute::all(),
-    )?;
-    context.register_global_property(js_string!("fetch"), fetch_fn, Attribute::all())?;
+    for (name, val) in [
+        (js_string!("history"), JsValue::from(history_obj)),
+        (js_string!("location"), JsValue::from(location_obj)),
+        (js_string!("setTimeout"), JsValue::from(set_timeout_fn)),
+        (js_string!("clearTimeout"), JsValue::from(clear_timeout_fn)),
+        (js_string!("fetch"), JsValue::from(fetch_fn)),
+    ] {
+        window_obj.set(name.clone(), val.clone(), false, context)?;
+        context.register_global_property(name, val, Attribute::all())?;
+    }
+    install_dom_exception(context, window_obj)?;
+    install_xml_http_request(context, window_obj)?;
     Ok(())
 }
 
@@ -131,30 +93,7 @@ pub(crate) fn find_first_matching(
     dom: &SlabDom,
     predicate: impl Fn(&NodeSlot) -> bool,
 ) -> Option<ElementHandle> {
-    let mut stack = vec![dom.document_slot()];
-    let mut visited = 0usize;
-    while let Some(idx) = stack.pop() {
-        if visited >= MAX_TRAVERSAL_NODES {
-            break;
-        }
-        let Some(slot) = dom.get(idx) else {
-            continue;
-        };
-        visited = visited.saturating_add(1);
-        if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
-            continue;
-        }
-        if matches!(slot.kind, NodeKind::Element { .. }) && predicate(slot) {
-            return Some(ElementHandle {
-                slot: slot.slot_index,
-                generation: slot.generation,
-            });
-        }
-        for &child in slot.children.iter().rev() {
-            stack.push(child);
-        }
-    }
-    None
+    find_all_matching(dom, predicate, 1).into_iter().next()
 }
 
 /// Find up to `limit` elements in document order matching `predicate`.
@@ -763,36 +702,85 @@ pub(crate) fn drain_timers(context: &mut Context, max_delay_ms: Option<u64>) -> 
     Ok(())
 }
 
-/// Decode a standard base64 payload (ignoring ASCII whitespace) for `data:` URL fetches.
-pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !clean.len().is_multiple_of(4) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.as_chunks::<4>().0 {
-        let a = base64_val(chunk[0])?;
-        let b = base64_val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = base64_val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = base64_val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Some(out)
+#[derive(Clone, Trace, Finalize, JsData)]
+struct DomExceptionProto {
+    proto: JsObject,
 }
 
-fn base64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
+fn install_dom_exception(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
+    let ctor: JsObject = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(dom_exception_ctor),
+    )
+    .name(js_string!("DOMException"))
+    .length(2)
+    .constructor(true)
+    .build()
+    .into();
+    let proto = match ctor.get(js_string!("prototype"), context)?.as_object() {
+        Some(existing) => existing,
+        None => {
+            let created = ObjectInitializer::new(context)
+                .property(
+                    js_string!("constructor"),
+                    ctor.clone(),
+                    Attribute::WRITABLE | Attribute::CONFIGURABLE,
+                )
+                .build();
+            ctor.set(js_string!("prototype"), created.clone(), false, context)?;
+            created
+        }
+    };
+    let error_proto = context.intrinsics().constructors().error().prototype();
+    proto.set_prototype(Some(error_proto));
+    context.insert_data(DomExceptionProto { proto });
+    window_obj.set(js_string!("DOMException"), ctor.clone(), false, context)?;
+    context.register_global_property(js_string!("DOMException"), ctor, Attribute::all())?;
+    Ok(())
+}
+
+fn dom_exception_ctor(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    let message = match args.first() {
+        Some(val) if !val.is_undefined() => {
+            let s = val.to_string(context)?.to_std_string_escaped();
+            check_string_limit(&s, max_bytes, "DOMException message")?;
+            s
+        }
+        _ => String::new(),
+    };
+    let name = match args.get(1) {
+        Some(val) if !val.is_undefined() => {
+            let s = val.to_string(context)?.to_std_string_escaped();
+            check_string_limit(&s, max_bytes, "DOMException name")?;
+            s
+        }
+        _ => "Error".to_owned(),
+    };
+    Ok(build_dom_exception_object(context, &message, &name).into())
+}
+
+fn build_dom_exception_object(context: &mut Context, message: &str, name: &str) -> JsObject {
+    let attrs = Attribute::WRITABLE | Attribute::CONFIGURABLE;
+    let obj = ObjectInitializer::new(context)
+        .property(js_string!("message"), JsString::from(message), attrs)
+        .property(js_string!("name"), JsString::from(name), attrs)
+        .build();
+    if let Some(proto_data) = context.get_data::<DomExceptionProto>() {
+        obj.set_prototype(Some(proto_data.proto.clone()));
     }
+    obj
+}
+
+/// Construct a `DOMException` JS error with the given `message` and `name`.
+pub(crate) fn make_dom_exception_error(
+    context: &mut Context,
+    message: &str,
+    name: &str,
+) -> JsError {
+    JsError::from_opaque(build_dom_exception_object(context, message, name).into())
 }

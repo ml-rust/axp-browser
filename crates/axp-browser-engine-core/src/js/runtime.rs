@@ -8,18 +8,19 @@ use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::{JsArray, JsPromise};
 use boa_engine::property::{Attribute, PropertyKey};
 use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsError, JsNativeError, JsObject, JsResult, JsString,
-    JsValue, NativeFunction, Source, Trace, js_string,
+    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
+    NativeFunction, Source, Trace, js_string,
 };
 
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 pub use crate::js::dom_bridge::JsPendingFetch;
 use crate::js::dom_bridge::{
-    DomBridgeState, check_string_limit, dispatch_lifecycle_event, install_dom_globals, with_bridge,
+    DomBridgeState, check_string_limit, decode_data_url, dispatch_lifecycle_event,
+    install_dom_globals, with_bridge,
 };
 use crate::js::observer::drain_mutation_observers;
-use crate::js::web_apis::{decode_base64, drain_timers};
+use crate::js::web_apis::{drain_timers, make_dom_exception_error};
 use crate::js::web_std::{drain_animation_frames, drain_microtasks};
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
@@ -369,13 +370,8 @@ pub(crate) fn global_fetch(
     };
 
     if aborted {
-        let err_val =
-            JsError::from(JsNativeError::error().with_message("The operation was aborted."))
-                .to_opaque(context);
-        if let Some(err_obj) = err_val.as_object() {
-            err_obj.set(js_string!("name"), js_string!("AbortError"), false, context)?;
-        }
-        return Ok(JsPromise::reject(JsError::from_opaque(err_val), context).into());
+        let err = make_dom_exception_error(context, "The operation was aborted.", "AbortError");
+        return Ok(JsPromise::reject(err, context).into());
     }
 
     if raw_url
@@ -489,7 +485,7 @@ fn parse_fetch_init(
     }))
 }
 
-fn parse_fetch_method(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn parse_fetch_method(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed
@@ -596,7 +592,7 @@ fn parse_fetch_header_record(
     Ok(Ok(out))
 }
 
-fn validate_fetch_header_name(name: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_fetch_header_name(name: &str) -> Result<(), &'static str> {
     const SEPARATORS: &[u8] = b":()<>@,;\\\"/[]?={}";
     if name.is_empty()
         || !name
@@ -736,63 +732,6 @@ fn fetch_response_json(
         )
         .into()),
     }
-}
-
-fn decode_data_url(raw_url: &str, max_bytes: usize) -> Option<JsFetchResponse> {
-    let rest = raw_url.get(5..)?;
-    let (meta, payload) = rest.split_once(',')?;
-    let mut is_base64 = false;
-    let mut mime_parts = Vec::new();
-    for part in meta.split(';') {
-        let trimmed = part.trim();
-        if trimmed.eq_ignore_ascii_case("base64") {
-            is_base64 = true;
-        } else if !trimmed.is_empty() {
-            mime_parts.push(trimmed);
-        }
-    }
-    let content_type = if mime_parts.is_empty() {
-        "text/plain;charset=US-ASCII".to_owned()
-    } else {
-        mime_parts.join(";")
-    };
-    let bytes = if is_base64 {
-        decode_base64(payload)?
-    } else {
-        percent_decode(payload)
-    };
-    if bytes.len() > max_bytes {
-        return None;
-    }
-    let body = String::from_utf8_lossy(&bytes).into_owned();
-    Some(JsFetchResponse {
-        status: 200,
-        url: raw_url.to_owned(),
-        headers: vec![("content-type".to_owned(), content_type)],
-        body,
-    })
-}
-
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%'
-            && idx + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[idx + 1] as char).to_digit(16),
-                (bytes[idx + 2] as char).to_digit(16),
-            )
-        {
-            out.push(((hi as u8) << 4) | (lo as u8));
-            idx += 3;
-            continue;
-        }
-        out.push(bytes[idx]);
-        idx += 1;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -954,7 +893,7 @@ mod tests {
             (
                 "POST".to_owned(),
                 "https://example.test/api/submit".to_owned(),
-                crate::js::dom_bridge::fnv1a_64_hex(br#"{"name":"test"}"#),
+                axp_browser_ipc::fnv1a_64_hex(br#"{"name":"test"}"#),
             ),
             submit_response.clone(),
         );
@@ -1039,7 +978,7 @@ mod tests {
             (
                 "POST".to_owned(),
                 "https://example.test/api/item".to_owned(),
-                crate::js::dom_bridge::fnv1a_64_hex(b"x"),
+                axp_browser_ipc::fnv1a_64_hex(b"x"),
             ),
             JsFetchResponse {
                 status: 201,
@@ -1157,7 +1096,7 @@ mod tests {
             (
                 "POST".to_owned(),
                 "https://example.test/api/echo".to_owned(),
-                crate::js::dom_bridge::fnv1a_64_hex(b"alpha"),
+                axp_browser_ipc::fnv1a_64_hex(b"alpha"),
             ),
             JsFetchResponse {
                 status: 200,
@@ -1170,7 +1109,7 @@ mod tests {
             (
                 "POST".to_owned(),
                 "https://example.test/api/echo".to_owned(),
-                crate::js::dom_bridge::fnv1a_64_hex(b"beta"),
+                axp_browser_ipc::fnv1a_64_hex(b"beta"),
             ),
             JsFetchResponse {
                 status: 200,
@@ -1199,5 +1138,284 @@ mod tests {
         assert!(outcome.pending_fetches.is_empty());
         assert_eq!(text_by_id(&dom, "a"), "echo:alpha");
         assert_eq!(text_by_id(&dom, "b"), "echo:beta");
+    }
+
+    #[test]
+    fn fetch_non_empty_post_does_not_hit_empty_body_cache_entry() {
+        let html = r#"<!doctype html><html><body><div id="out">pending</div></body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let mut cache = HashMap::new();
+        cache.insert(
+            (
+                "POST".to_owned(),
+                "https://example.test/api/submit".to_owned(),
+                String::new(),
+            ),
+            JsFetchResponse {
+                status: 200,
+                url: "https://example.test/api/submit".to_owned(),
+                headers: Vec::new(),
+                body: "empty-body-response".to_owned(),
+            },
+        );
+        let script = r#"
+            fetch('/api/submit', { method: 'POST', body: 'non-empty' })
+                .then(function(r) { return r.text(); })
+                .then(function(t) { document.getElementById('out').textContent = t; })
+                .catch(function(e) { document.getElementById('out').textContent = 'miss:' + e.message; });
+        "#;
+        let (outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &cache,
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(text_by_id(&dom, "out"), "miss:fetch target not prefetched");
+        assert_eq!(
+            outcome.pending_fetches,
+            vec![JsPendingFetch {
+                url: "https://example.test/api/submit".to_owned(),
+                method: "POST".to_owned(),
+                headers: Vec::new(),
+                body: Some(b"non-empty".to_vec()),
+            }]
+        );
+    }
+
+    #[test]
+    fn dom_exception_constructor_abort_error_and_quota_exceeded_error() {
+        let html = r#"<!doctype html><html><body>
+            <div id="ctor">pending</div>
+            <div id="abort">pending</div>
+            <div id="quota">pending</div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let script = r#"
+            var ex = new DOMException('bad state', 'InvalidStateError');
+            var def = new DOMException();
+            document.getElementById('ctor').textContent =
+                String(ex instanceof DOMException) + ':' +
+                String(ex instanceof Error) + ':' +
+                ex.name + ':' + ex.message + ':' +
+                def.name + ':' + def.message;
+
+            var ctrl = new AbortController();
+            ctrl.abort();
+            fetch('/api/aborted', { signal: ctrl.signal }).catch(function(e) {
+                document.getElementById('abort').textContent =
+                    String(e instanceof DOMException) + ':' + e.name;
+            });
+
+            try {
+                for (var i = 0; i < 260; i++) {
+                    localStorage.setItem('k' + i, 'v');
+                }
+            } catch (e) {
+                document.getElementById('quota').textContent =
+                    String(e instanceof DOMException) + ':' + e.name;
+            }
+        "#;
+        let (_outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/app"),
+            JsLimits::default(),
+            &HashMap::new(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(
+            text_by_id(&dom, "ctor"),
+            "true:true:InvalidStateError:bad state:Error:"
+        );
+        assert_eq!(text_by_id(&dom, "abort"), "true:AbortError");
+        assert_eq!(text_by_id(&dom, "quota"), "true:QuotaExceededError");
+    }
+
+    #[test]
+    fn local_storage_dispatches_storage_events_on_window() {
+        let html = r#"<!doctype html><html><body><div id="log"></div></body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let script = r#"
+            var events = [];
+            window.addEventListener('storage', function(e) {
+                events.push([e.type, String(e.key), String(e.oldValue), String(e.newValue), e.url].join('|'));
+            });
+            localStorage.setItem('theme', 'dark');
+            localStorage.setItem('theme', 'dark');
+            localStorage.setItem('theme', 'light');
+            localStorage.removeItem('missing');
+            localStorage.removeItem('theme');
+            localStorage.clear();
+            localStorage.setItem('a', '1');
+            localStorage.clear();
+            document.getElementById('log').textContent = events.join('\n');
+        "#;
+        let (_outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/settings"),
+            JsLimits::default(),
+            &HashMap::new(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(
+            text_by_id(&dom, "log"),
+            [
+                "storage|theme|null|dark|https://example.test/settings",
+                "storage|theme|dark|light|https://example.test/settings",
+                "storage|theme|light|null|https://example.test/settings",
+                "storage|a|null|1|https://example.test/settings",
+                "storage|null|null|null|https://example.test/settings",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn xml_http_request_get_post_and_data_url() {
+        let html = r#"<!doctype html><html><body>
+            <div id="get">pending</div>
+            <div id="post">pending</div>
+            <div id="data">pending</div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let mut cache = HashMap::new();
+        cache.insert(
+            (
+                "GET".to_owned(),
+                "https://example.test/api/info".to_owned(),
+                String::new(),
+            ),
+            JsFetchResponse {
+                status: 200,
+                url: "https://example.test/api/info".to_owned(),
+                headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                body: r#"{"ok":true}"#.to_owned(),
+            },
+        );
+        cache.insert(
+            (
+                "POST".to_owned(),
+                "https://example.test/api/echo".to_owned(),
+                axp_browser_ipc::fnv1a_64_hex(b"hello"),
+            ),
+            JsFetchResponse {
+                status: 201,
+                url: "https://example.test/api/echo".to_owned(),
+                headers: vec![("X-Reply".to_owned(), "yes".to_owned())],
+                body: "echo:hello".to_owned(),
+            },
+        );
+        let script = r#"
+            var states = [];
+            var x1 = new XMLHttpRequest();
+            states.push(x1.readyState);
+            x1.onreadystatechange = function() { states.push(x1.readyState); };
+            x1.onload = function() {
+                document.getElementById('get').textContent =
+                    String(x1 instanceof XMLHttpRequest) + ':' +
+                    states.join(',') + ':' +
+                    x1.status + ':' +
+                    x1.getResponseHeader('content-type') + ':' +
+                    x1.responseText;
+            };
+            x1.open('GET', '/api/info', true);
+            x1.send();
+
+            var x2 = new XMLHttpRequest();
+            x2.open('post', '/api/echo');
+            x2.setRequestHeader('X-Custom', '1');
+            x2.onload = function() {
+                document.getElementById('post').textContent =
+                    x2.status + ':' + x2.getResponseHeader('x-reply') + ':' + x2.responseText;
+            };
+            x2.send('hello');
+
+            var x3 = new XMLHttpRequest();
+            x3.open('GET', 'data:text/plain;base64,SGk=');
+            x3.onload = function() {
+                document.getElementById('data').textContent = x3.status + ':' + x3.responseText;
+            };
+            x3.send();
+        "#;
+        let (_outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &cache,
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(
+            text_by_id(&dom, "get"),
+            r#"true:0,1,4:200:application/json:{"ok":true}"#
+        );
+        assert_eq!(text_by_id(&dom, "post"), "201:yes:echo:hello");
+        assert_eq!(text_by_id(&dom, "data"), "200:Hi");
+    }
+
+    #[test]
+    fn xml_http_request_error_and_uncached_paths() {
+        let html = r#"<!doctype html><html><body>
+            <div id="err0">pending</div>
+            <div id="miss">pending</div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let mut cache = HashMap::new();
+        cache.insert(
+            (
+                "GET".to_owned(),
+                "https://example.test/api/down".to_owned(),
+                String::new(),
+            ),
+            JsFetchResponse {
+                status: 0,
+                url: "https://example.test/api/down".to_owned(),
+                headers: Vec::new(),
+                body: String::new(),
+            },
+        );
+        let script = r#"
+            var x4 = new XMLHttpRequest();
+            x4.open('GET', '/api/down');
+            x4.onerror = function() {
+                document.getElementById('err0').textContent = 'err:' + x4.readyState + ':' + x4.status;
+            };
+            x4.send();
+
+            var x5 = new XMLHttpRequest();
+            x5.open('POST', '/api/uncached');
+            x5.setRequestHeader('X-Test', 'ok');
+            x5.onerror = function() {
+                document.getElementById('miss').textContent = 'miss:' + x5.readyState + ':' + x5.status;
+            };
+            x5.send('payload');
+        "#;
+        let (outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &cache,
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(text_by_id(&dom, "err0"), "err:4:0");
+        assert_eq!(text_by_id(&dom, "miss"), "miss:4:0");
+        assert_eq!(
+            outcome.pending_fetches,
+            vec![JsPendingFetch {
+                url: "https://example.test/api/uncached".to_owned(),
+                method: "POST".to_owned(),
+                headers: vec![("X-Test".to_owned(), "ok".to_owned())],
+                body: Some(b"payload".to_vec()),
+            }]
+        );
     }
 }

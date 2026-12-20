@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axp_browser_ipc::{WireNodeRef, WireObservation};
-use axp_browser_net::CookieJar;
+use axp_browser_net::{CookieJar, PartitionedStorage};
 use tokio::sync::Mutex;
 
 use crate::adapter::{
@@ -58,6 +58,7 @@ pub struct MultiProcessEngine {
     config: ChildRendererConfig,
     profile_id: String,
     cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
+    web_storage: Option<Arc<PartitionedStorage>>,
     state: Mutex<MultiProcessState>,
 }
 
@@ -89,11 +90,13 @@ impl MultiProcessEngine {
             config,
             profile_id: profile_id.into(),
             cookie_jar,
+            web_storage: None,
             state: Mutex::new(MultiProcessState::new()),
         }
     }
 
-    /// Construct a new [`MultiProcessEngine`] backed by a persistent `storage.redb` [`CookieJar`].
+    /// Construct a new [`MultiProcessEngine`] backed by a persistent `storage.redb` [`CookieJar`]
+    /// and a sibling `webstorage.redb` [`PartitionedStorage`] for `localStorage`.
     pub fn open_persistent(
         config: ChildRendererConfig,
         profile_id: impl Into<String>,
@@ -102,11 +105,16 @@ impl MultiProcessEngine {
         let profile_id = profile_id.into();
         let jar = CookieJar::open_persistent(storage_path, &profile_id)
             .map_err(|err| HostError::Server(err.to_string()))?;
-        Ok(Self::with_cookie_jar(
+        let web_storage_path = storage_path.with_file_name("webstorage.redb");
+        let web_storage = PartitionedStorage::open(&web_storage_path)
+            .map_err(|err| HostError::Server(err.to_string()))?;
+        Ok(Self {
             config,
             profile_id,
-            Arc::new(std::sync::Mutex::new(jar)),
-        ))
+            cookie_jar: Arc::new(std::sync::Mutex::new(jar)),
+            web_storage: Some(Arc::new(web_storage)),
+            state: Mutex::new(MultiProcessState::new()),
+        })
     }
 
     /// Return the OS process ID currently hosting `frame_id`, if mapped and alive.
@@ -157,10 +165,11 @@ impl MultiProcessEngine {
         };
 
         let spawned = Arc::new(
-            SupervisedRenderer::start_with_profile(
+            SupervisedRenderer::start_with_storage(
                 self.config.clone(),
                 Arc::clone(&self.cookie_jar),
                 self.profile_id.as_str(),
+                self.web_storage.clone(),
             )
             .await?,
         );
@@ -569,5 +578,29 @@ mod tests {
 
         let custom_engine = MultiProcessEngine::with_profile_id(cfg, "ephemeral-work");
         assert_eq!(custom_engine.profile_id, "ephemeral-work");
+        assert!(custom_engine.web_storage.is_none());
+    }
+
+    #[test]
+    fn open_persistent_creates_sibling_webstorage_db() {
+        let dir = std::env::temp_dir().join(format!("axp-host-mp-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage_path = dir.join("storage.redb");
+        let sibling_path = dir.join("webstorage.redb");
+        let cfg = ChildRendererConfig {
+            binary: PathBuf::from("/nonexistent/axp-browser"),
+            sandbox: false,
+            open_timeout: Duration::from_secs(1),
+            allow_loopback: true,
+        };
+
+        let engine = MultiProcessEngine::open_persistent(cfg, "work", &storage_path)
+            .expect("open persistent engine");
+        assert_eq!(engine.profile_id, "work");
+        assert!(engine.web_storage.is_some());
+        assert!(storage_path.exists());
+        assert!(sibling_path.exists());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

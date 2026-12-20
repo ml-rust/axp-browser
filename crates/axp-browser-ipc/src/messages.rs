@@ -21,6 +21,25 @@ pub const MAX_SUBRESOURCE_CREDITS: u32 = 4;
 /// Maximum number of subresource hints reported in a single `Navigated` reply.
 pub const MAX_SUBRESOURCE_HINTS: usize = 32;
 
+/// Maximum number of `localStorage` writes reported in a single `Navigated` reply.
+pub const MAX_LOCAL_STORAGE_WRITES: usize = 256;
+
+/// Compute a lowercase 16-hex-character 64-bit FNV-1a digest of `bytes`.
+///
+/// Returns an empty string when `bytes` is empty.
+#[must_use]
+pub fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 /// Kind of subresource discovered during document parsing.
 // SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
 // all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
@@ -119,6 +138,8 @@ pub enum HostToRenderer {
         url: String,
         /// Optional HTML payload pre-fetched by the host network layer.
         html: Option<String>,
+        /// Initial `localStorage` key/value pairs seeded for the target origin.
+        local_storage_seed: Vec<(String, String)>,
     },
     /// Navigate an existing frame to a new URL.
     Navigate {
@@ -130,6 +151,8 @@ pub enum HostToRenderer {
         url: String,
         /// Optional HTML payload pre-fetched by the host network layer.
         html: Option<String>,
+        /// Initial `localStorage` key/value pairs seeded for the target origin.
+        local_storage_seed: Vec<(String, String)>,
     },
     /// Query the renderer's current document epoch, mutation sequence, and cursor.
     Watermark {
@@ -356,6 +379,9 @@ pub enum RendererToHost {
         url: String,
         /// Bounded list of subresource hints discovered in the document.
         subresources: Vec<WireSubresourceHint>,
+        /// Bounded list of `localStorage` mutations (`Some(value)` set, `None` remove)
+        /// recorded during navigation, capped at `MAX_LOCAL_STORAGE_WRITES`.
+        local_storage_writes: Vec<(String, Option<String>)>,
     },
     /// Current renderer watermark snapshot.
     Watermark {
@@ -707,6 +733,7 @@ mod tests {
                         "https://cdn.example.test/app.js",
                     ),
                 ],
+                local_storage_writes: Vec::new(),
             },
         };
 
@@ -729,6 +756,7 @@ mod tests {
                 document_epoch: 1,
                 url: "https://example.test/empty".to_string(),
                 subresources: Vec::new(),
+                local_storage_writes: Vec::new(),
             },
         };
 
@@ -754,6 +782,7 @@ mod tests {
                     WireSubresourceKind::Fetch,
                     "/api/part",
                 )],
+                local_storage_writes: Vec::new(),
             },
         };
 
@@ -785,6 +814,7 @@ mod tests {
                     ],
                     body: Some(br#"{"item":"widget","qty":2}"#.to_vec()),
                 }],
+                local_storage_writes: Vec::new(),
             },
         };
 
@@ -793,6 +823,72 @@ mod tests {
             .expect("encode navigated with post fetch subresource");
         let decoded = WireResponse::decode_checked(&encoded)
             .expect("decode navigated with post fetch subresource");
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn fnv1a_64_hex_matches_empty_and_known_vectors() {
+        assert_eq!(fnv1a_64_hex(b""), "");
+        assert_eq!(fnv1a_64_hex(b"a"), "af63dc4c8601ec8c");
+        assert_eq!(fnv1a_64_hex(b"foobar"), "85944171f73967e8");
+    }
+
+    #[test]
+    fn open_url_and_navigate_local_storage_seed_round_trip() {
+        let open_req = WireRequest {
+            request_id: 101,
+            command: HostToRenderer::OpenUrl {
+                tab_id: 1,
+                url: "https://example.test/".to_owned(),
+                html: Some("<p>hi</p>".to_owned()),
+                local_storage_seed: vec![
+                    ("theme".to_owned(), "dark".to_owned()),
+                    ("token".to_owned(), "abc".to_owned()),
+                ],
+            },
+        };
+        let encoded_open = open_req.encode_checked().expect("encode open_url");
+        let decoded_open = WireRequest::decode_checked(&encoded_open).expect("decode open_url");
+        assert_eq!(decoded_open, open_req);
+
+        let nav_req = WireRequest {
+            request_id: 102,
+            command: HostToRenderer::Navigate {
+                tab_id: 1,
+                frame_id: 2,
+                url: "https://example.test/next".to_owned(),
+                html: None,
+                local_storage_seed: vec![("draft".to_owned(), "hello".to_owned())],
+            },
+        };
+        let encoded_nav = nav_req.encode_checked().expect("encode navigate");
+        let decoded_nav = WireRequest::decode_checked(&encoded_nav).expect("decode navigate");
+        assert_eq!(decoded_nav, nav_req);
+    }
+
+    #[test]
+    fn navigated_with_local_storage_writes_round_trips() {
+        let response = WireResponse {
+            request_id: 103,
+            reply: RendererToHost::Navigated {
+                tab_id: 1,
+                frame_id: 2,
+                origin_id: 3,
+                document_epoch: 7,
+                url: "https://example.test/store".to_owned(),
+                subresources: Vec::new(),
+                local_storage_writes: vec![
+                    ("theme".to_owned(), Some("light".to_owned())),
+                    ("obsolete".to_owned(), None),
+                ],
+            },
+        };
+
+        let encoded = response
+            .encode_checked()
+            .expect("encode navigated with local_storage_writes");
+        let decoded = WireResponse::decode_checked(&encoded)
+            .expect("decode navigated with local_storage_writes");
         assert_eq!(decoded, response);
     }
 }

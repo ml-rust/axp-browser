@@ -23,8 +23,9 @@ use crate::subresource::{CompletedSubresource, SubresourceBuffer};
 use super::frame_state::{
     FrameState, ImeTraceEvent, SubresourceKind, append_external_stylesheet,
     append_pending_fetch_hints, build_document_state, classify_subresource,
-    collect_pending_fetch_keys, discover_subresource_hints, normalized_origin,
-    primary_document_font_style, record_ime_cancel, target_frame_id,
+    collect_pending_fetch_keys, diff_local_storage, discover_subresource_hints,
+    merge_local_storage_seed, normalized_origin, primary_document_font_style, record_ime_cancel,
+    target_frame_id,
 };
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
@@ -264,6 +265,7 @@ impl CoreRenderer {
         tab_id: u64,
         url: &str,
         html: Option<&str>,
+        local_storage_seed: Vec<(String, String)>,
     ) -> Result<RendererToHost, CoreEngineError> {
         let html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
             url: url.to_owned(),
@@ -273,17 +275,18 @@ impl CoreRenderer {
         self.image_cache.evict_all();
         self.fetch_cache.clear();
         let origin = normalized_origin(url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        merge_local_storage_seed(local_storage, local_storage_seed);
+        let before_local_storage = local_storage.clone();
         let mut session_storage = HashMap::new();
-        let built = build_document_state(
-            url,
-            html,
-            self.local_storage_by_origin.entry(origin).or_default(),
-            &mut session_storage,
-        );
+        let built = build_document_state(url, html, local_storage, &mut session_storage);
+        let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
         let mut subresources = discover_subresource_hints(&built.dom);
         append_pending_fetch_hints(&mut subresources, &built.pending_fetches);
         let pending_fetch_urls = collect_pending_fetch_keys(&subresources);
         let initial_html = (!pending_fetch_urls.is_empty()).then(|| html.to_owned());
+        let replay_local_storage = (!pending_fetch_urls.is_empty()).then_some(before_local_storage);
+        let replay_session_storage = (!pending_fetch_urls.is_empty()).then(HashMap::new);
         self.next_frame_id = self.next_frame_id.saturating_add(1);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let frame_id = self.next_frame_id;
@@ -306,6 +309,8 @@ impl CoreRenderer {
             last_script_error: built.last_script_error,
             pending_fetch_urls,
             initial_html,
+            replay_local_storage,
+            replay_session_storage,
             session_storage,
         };
         self.frames.insert(frame_id, frame);
@@ -317,6 +322,7 @@ impl CoreRenderer {
             document_epoch: 1,
             url: url.to_owned(),
             subresources,
+            local_storage_writes,
         })
     }
 
@@ -326,6 +332,7 @@ impl CoreRenderer {
         frame_id: u64,
         url: &str,
         html: Option<&str>,
+        local_storage_seed: Vec<(String, String)>,
     ) -> Result<RendererToHost, CoreEngineError> {
         let old_origin = normalized_origin(
             &self
@@ -351,16 +358,19 @@ impl CoreRenderer {
         } else {
             HashMap::new()
         };
-        let built = build_document_state(
-            url,
-            html,
-            self.local_storage_by_origin.entry(new_origin).or_default(),
-            &mut session_storage,
-        );
+        let before_session_storage = session_storage.clone();
+        let local_storage = self.local_storage_by_origin.entry(new_origin).or_default();
+        merge_local_storage_seed(local_storage, local_storage_seed);
+        let before_local_storage = local_storage.clone();
+        let built = build_document_state(url, html, local_storage, &mut session_storage);
+        let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
         let mut subresources = discover_subresource_hints(&built.dom);
         append_pending_fetch_hints(&mut subresources, &built.pending_fetches);
         let pending_fetch_urls = collect_pending_fetch_keys(&subresources);
         let initial_html = (!pending_fetch_urls.is_empty()).then(|| html.to_owned());
+        let replay_local_storage = (!pending_fetch_urls.is_empty()).then_some(before_local_storage);
+        let replay_session_storage =
+            (!pending_fetch_urls.is_empty()).then_some(before_session_storage);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let origin_id = self.next_origin_id;
         let frame = self
@@ -383,6 +393,8 @@ impl CoreRenderer {
         frame.last_script_error = built.last_script_error;
         frame.pending_fetch_urls = pending_fetch_urls;
         frame.initial_html = initial_html;
+        frame.replay_local_storage = replay_local_storage;
+        frame.replay_session_storage = replay_session_storage;
         frame.session_storage = session_storage;
         self.last_active_frame_id = Some(frame_id);
         Ok(RendererToHost::Navigated {
@@ -392,6 +404,7 @@ impl CoreRenderer {
             document_epoch: frame.document_epoch,
             url: frame.url.clone(),
             subresources,
+            local_storage_writes,
         })
     }
 
@@ -579,6 +592,12 @@ impl CoreRenderer {
             let mut dom = parse_html_chunked(&html);
             let origin = normalized_origin(&frame.url);
             let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+            if let Some(saved_local) = frame.replay_local_storage.take() {
+                *local_storage = saved_local;
+            }
+            if let Some(saved_session) = frame.replay_session_storage.take() {
+                frame.session_storage = saved_session;
+            }
             let (outcome, err) = execute_document_scripts_with_partial(
                 &mut dom,
                 Some(frame.url.as_str()),
@@ -887,7 +906,12 @@ mod tests {
             frame_id: matched_id,
             ..
         } = renderer
-            .open_url(1, "https://example.test/matched", Some(matched_html))
+            .open_url(
+                1,
+                "https://example.test/matched",
+                Some(matched_html),
+                Vec::new(),
+            )
             .expect("open matched doc")
         else {
             panic!("expected Navigated");
@@ -915,7 +939,12 @@ mod tests {
             frame_id: fallback_id,
             ..
         } = renderer
-            .open_url(2, "https://example.test/fallback", Some(fallback_html))
+            .open_url(
+                2,
+                "https://example.test/fallback",
+                Some(fallback_html),
+                Vec::new(),
+            )
             .expect("open fallback doc")
         else {
             panic!("expected Navigated");
@@ -958,7 +987,12 @@ mod tests {
         let mut renderer = CoreRenderer::new();
         let plain_html = "<!doctype html><html><body><p>Plain page</p></body></html>";
         let RendererToHost::Navigated { subresources, .. } = renderer
-            .open_url(1, "https://example.test/plain", Some(plain_html))
+            .open_url(
+                1,
+                "https://example.test/plain",
+                Some(plain_html),
+                Vec::new(),
+            )
             .expect("open plain doc")
         else {
             panic!("expected Navigated");
@@ -981,7 +1015,7 @@ mod tests {
             <img src="">
         </body></html>"#;
         let RendererToHost::Navigated { subresources, .. } = renderer
-            .open_url(2, "https://example.test/rich", Some(rich_html))
+            .open_url(2, "https://example.test/rich", Some(rich_html), Vec::new())
             .expect("open rich doc")
         else {
             panic!("expected Navigated");
@@ -1008,7 +1042,7 @@ mod tests {
         }
         many_imgs.push_str("</body></html>");
         let RendererToHost::Navigated { subresources, .. } = renderer
-            .open_url(3, "https://example.test/many", Some(&many_imgs))
+            .open_url(3, "https://example.test/many", Some(&many_imgs), Vec::new())
             .expect("open capped doc")
         else {
             panic!("expected Navigated");
@@ -1028,6 +1062,7 @@ mod tests {
                 1,
                 "https://example.test/a",
                 Some("<html><body>a</body></html>"),
+                Vec::new(),
             )
             .expect("open initial doc")
         else {
@@ -1065,6 +1100,7 @@ mod tests {
                 frame_id,
                 "https://example.test/b",
                 Some("<html><body>b</body></html>"),
+                Vec::new(),
             )
             .expect("navigate to b");
         assert!(renderer.image_cache().is_empty());
@@ -1080,7 +1116,7 @@ mod tests {
         let html =
             r#"<!doctype html><html><head></head><body><div id="box">before</div></body></html>"#;
         let RendererToHost::Navigated { frame_id, .. } = renderer
-            .open_url(1, "https://example.test/app", Some(html))
+            .open_url(1, "https://example.test/app", Some(html), Vec::new())
             .expect("open doc")
         else {
             panic!("expected Navigated");
@@ -1228,7 +1264,12 @@ mod tests {
             #heading { position: absolute; left: 20px; top: 20px; width: 200px; height: 60px; font-size: 32px; color: rgb(0, 0, 0); }
         </style></head><body><div id="heading">BOLD</div></body></html>"#;
         let RendererToHost::Navigated { frame_id, .. } = renderer
-            .open_url(1, "https://example.test/bold-italic", Some(styled_html))
+            .open_url(
+                1,
+                "https://example.test/bold-italic",
+                Some(styled_html),
+                Vec::new(),
+            )
             .expect("open bold italic doc")
         else {
             panic!("expected Navigated");
@@ -1298,7 +1339,12 @@ mod tests {
         );
 
         let RendererToHost::Navigated { frame_id, .. } = renderer
-            .open_url(1, "https://example.test/per-elem-font", Some(html))
+            .open_url(
+                1,
+                "https://example.test/per-elem-font",
+                Some(html),
+                Vec::new(),
+            )
             .expect("open per-elem doc")
         else {
             panic!("expected Navigated");
@@ -1362,7 +1408,7 @@ mod tests {
         let mut renderer = CoreRenderer::new();
         let html = r#"<!doctype html><html><body><div id="out">init</div></body></html>"#;
         let RendererToHost::Navigated { frame_id, .. } = renderer
-            .open_url(1, "https://example.test/app", Some(html))
+            .open_url(1, "https://example.test/app", Some(html), Vec::new())
             .expect("open doc")
         else {
             panic!("expected Navigated");
@@ -1433,7 +1479,7 @@ mod tests {
         let mut renderer = CoreRenderer::new();
         let html = r#"<!doctype html><html><body><div id="out">init</div></body></html>"#;
         let RendererToHost::Navigated { frame_id, .. } = renderer
-            .open_url(1, "https://example.test/app", Some(html))
+            .open_url(1, "https://example.test/app", Some(html), Vec::new())
             .expect("open doc")
         else {
             panic!("expected Navigated");
@@ -1484,7 +1530,13 @@ mod tests {
         );
 
         let _ = renderer
-            .navigate(1, frame_id, "https://example.test/next", Some(html))
+            .navigate(
+                1,
+                frame_id,
+                "https://example.test/next",
+                Some(html),
+                Vec::new(),
+            )
             .expect("navigate clears fetch cache");
         let after_nav = renderer
             .eval_script(frame_id, r#"fetch('/api/sub').catch(function() {});"#)
@@ -1521,7 +1573,7 @@ mod tests {
             subresources,
             ..
         } = renderer
-            .open_url(1, "https://example.test/page", Some(html))
+            .open_url(1, "https://example.test/page", Some(html), Vec::new())
             .expect("open doc with pending fetch")
         else {
             panic!("expected Navigated");
@@ -1683,7 +1735,7 @@ mod tests {
             </script>
         </body></html>"#;
         let RendererToHost::Navigated { subresources, .. } = renderer
-            .open_url(1, "https://example.test/form", Some(html))
+            .open_url(1, "https://example.test/form", Some(html), Vec::new())
             .expect("open doc with POST fetch")
         else {
             panic!("expected Navigated");
@@ -1723,7 +1775,7 @@ mod tests {
             </script>
         </body></html>"#;
         let RendererToHost::Navigated { frame_id, .. } = renderer
-            .open_url(1, "https://example.test/page", Some(html))
+            .open_url(1, "https://example.test/page", Some(html), Vec::new())
             .expect("open doc with missing fetch")
         else {
             panic!("expected Navigated");
@@ -1788,7 +1840,7 @@ mod tests {
             }, 0);
         </script></body></html>"#;
         let RendererToHost::Navigated { subresources, .. } = renderer
-            .open_url(1, "https://example.test/page", Some(html))
+            .open_url(1, "https://example.test/page", Some(html), Vec::new())
             .expect("open_url")
         else {
             panic!("expected Navigated");
@@ -1811,7 +1863,7 @@ mod tests {
             <div id="post-out">init</div>
         </body></html>"#;
         let RendererToHost::Navigated { frame_id, .. } = renderer
-            .open_url(1, "https://example.test/app", Some(html))
+            .open_url(1, "https://example.test/app", Some(html), Vec::new())
             .expect("open doc")
         else {
             panic!("expected Navigated");
@@ -1838,7 +1890,7 @@ mod tests {
                 fetch('/api/resource')
                     .then(function(r) { return r.text(); })
                     .then(function(t) { document.getElementById('get-out').textContent = t; });
-                fetch('/api/resource', { method: 'POST', body: 'payload' })
+                fetch('/api/resource', { method: 'POST' })
                     .then(function(r) { return r.text(); })
                     .then(function(t) { document.getElementById('post-out').textContent = t; });
                 "#,
@@ -1921,7 +1973,7 @@ mod tests {
             </script>
         </body></html>"#;
         let RendererToHost::Navigated { frame_id, .. } = renderer
-            .open_url(1, "https://example.test/page", Some(html))
+            .open_url(1, "https://example.test/page", Some(html), Vec::new())
             .expect("open doc with offline fetch")
         else {
             panic!("expected Navigated");
@@ -1939,7 +1991,7 @@ mod tests {
                 ),
                 (
                     "x-axp-body-hash".to_owned(),
-                    crate::engine::frame_state::fnv1a_64_hex(b"{}"),
+                    axp_browser_ipc::fnv1a_64_hex(b"{}"),
                 ),
             ],
             total_len: Some(0),
@@ -2011,7 +2063,7 @@ mod tests {
             subresources,
             ..
         } = renderer
-            .open_url(1, "https://example.test/page", Some(html))
+            .open_url(1, "https://example.test/page", Some(html), Vec::new())
             .expect("open doc with two POST fetches")
         else {
             panic!("expected Navigated");
@@ -2034,7 +2086,7 @@ mod tests {
                     ),
                     (
                         "x-axp-body-hash".to_owned(),
-                        crate::engine::frame_state::fnv1a_64_hex(req_body),
+                        axp_browser_ipc::fnv1a_64_hex(req_body),
                     ),
                 ],
                 total_len: Some(resp_body.len() as u64),
@@ -2076,7 +2128,7 @@ mod tests {
             </script>
         </body></html>"#;
         let RendererToHost::Navigated { frame_id, .. } = renderer
-            .open_url(1, "https://app.example.test/one", Some(page1))
+            .open_url(1, "https://app.example.test/one", Some(page1), Vec::new())
             .expect("open page1")
         else {
             panic!("expected Navigated");
@@ -2101,7 +2153,13 @@ mod tests {
             </script>
         </body></html>"#;
         let _ = renderer
-            .navigate(1, frame_id, "https://app.example.test/two", Some(page2))
+            .navigate(
+                1,
+                frame_id,
+                "https://app.example.test/two",
+                Some(page2),
+                Vec::new(),
+            )
             .expect("same-origin navigate");
         assert_eq!(read_out(&renderer), "abc:1");
 
@@ -2121,6 +2179,7 @@ mod tests {
                 frame_id,
                 "https://other.example.test/",
                 Some(cross_origin),
+                Vec::new(),
             )
             .expect("cross-origin navigate");
         assert_eq!(read_out(&renderer), "null:null:0");
@@ -2137,7 +2196,13 @@ mod tests {
             </script>
         </body></html>"#;
         let _ = renderer
-            .navigate(1, frame_id, "https://app.example.test/three", Some(back))
+            .navigate(
+                1,
+                frame_id,
+                "https://app.example.test/three",
+                Some(back),
+                Vec::new(),
+            )
             .expect("navigate back to first origin");
         assert_eq!(read_out(&renderer), "abc:null:1");
         assert!(
@@ -2145,6 +2210,102 @@ mod tests {
                 .local_storage_by_origin
                 .get("https://app.example.test")
                 .is_some_and(HashMap::is_empty)
+        );
+    }
+
+    #[test]
+    fn open_url_and_navigate_merge_local_storage_seed_and_emit_writes() {
+        let mut renderer = CoreRenderer::new();
+        let page1 = r#"<!doctype html><html><body>
+            <div id="out">init</div>
+            <script>
+                document.getElementById('out').textContent =
+                    String(localStorage.getItem('keep')) + ':' +
+                    String(localStorage.getItem('update')) + ':' +
+                    String(localStorage.getItem('drop'));
+                localStorage.setItem('update', 'new-val');
+                localStorage.setItem('added', 'fresh');
+                localStorage.removeItem('drop');
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            frame_id,
+            local_storage_writes,
+            ..
+        } = renderer
+            .open_url(
+                1,
+                "https://seed.example.test/start",
+                Some(page1),
+                vec![
+                    ("keep".to_owned(), "same".to_owned()),
+                    ("update".to_owned(), "old-val".to_owned()),
+                    ("drop".to_owned(), "gone".to_owned()),
+                ],
+            )
+            .expect("open_url with local_storage_seed")
+        else {
+            panic!("expected Navigated");
+        };
+
+        let out_slot = renderer
+            .dom(frame_id)
+            .expect("dom")
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out slot")
+            .slot_index;
+        assert_eq!(
+            renderer.dom(frame_id).expect("dom").text_content(out_slot),
+            "same:old-val:gone"
+        );
+        assert_eq!(
+            local_storage_writes,
+            vec![
+                ("added".to_owned(), Some("fresh".to_owned())),
+                ("drop".to_owned(), None),
+                ("update".to_owned(), Some("new-val".to_owned())),
+            ]
+        );
+
+        let page2 = r#"<!doctype html><html><body>
+            <div id="out">init</div>
+            <script>
+                document.getElementById('out').textContent =
+                    String(localStorage.getItem('added')) + ':' +
+                    String(localStorage.getItem('from_host'));
+                localStorage.setItem('from_host', 'updated_by_nav');
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            local_storage_writes: nav_writes,
+            ..
+        } = renderer
+            .navigate(
+                1,
+                frame_id,
+                "https://seed.example.test/next",
+                Some(page2),
+                vec![("from_host".to_owned(), "seeded".to_owned())],
+            )
+            .expect("navigate with local_storage_seed")
+        else {
+            panic!("expected Navigated");
+        };
+        let out_slot2 = renderer
+            .dom(frame_id)
+            .expect("dom")
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out slot")
+            .slot_index;
+        assert_eq!(
+            renderer.dom(frame_id).expect("dom").text_content(out_slot2),
+            "fresh:seeded"
+        );
+        assert_eq!(
+            nav_writes,
+            vec![("from_host".to_owned(), Some("updated_by_nav".to_owned()))]
         );
     }
 }

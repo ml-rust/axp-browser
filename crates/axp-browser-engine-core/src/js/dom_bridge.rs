@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use axp_browser_ipc::fnv1a_64_hex;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
@@ -25,19 +26,6 @@ use crate::js::web_storage::install_web_storage;
 
 const MAX_SCROLL_COORD: f32 = 1_000_000.0;
 const MAX_PENDING_FETCHES: usize = 16;
-
-/// Compute the lowercase 16-hex-digit FNV-1a 64-bit hash of `bytes` (empty string for empty input).
-pub(crate) fn fnv1a_64_hex(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{hash:016x}")
-}
 
 /// Pending in-page `fetch(url, init)` request awaiting host subresource fulfillment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,20 +107,13 @@ impl DomBridgeState {
             .and_then(|base| Url::parse(base).ok())
             .and_then(|base| base.join(raw_url).ok())
             .map(|u| u.to_string());
-        let hashes: &[&str] = if body_hash.is_empty() {
-            &[""]
-        } else {
-            &[body_hash.as_str(), ""]
-        };
-        for &hash in hashes {
-            for candidate in std::iter::once(raw_url).chain(resolved.as_deref()) {
-                if let Some(resp) = self.fetch_cache.get(&(
-                    normalized_method.clone(),
-                    candidate.to_owned(),
-                    hash.to_owned(),
-                )) {
-                    return Some(resp.clone());
-                }
+        for candidate in std::iter::once(raw_url).chain(resolved.as_deref()) {
+            if let Some(resp) = self.fetch_cache.get(&(
+                normalized_method.clone(),
+                candidate.to_owned(),
+                body_hash.clone(),
+            )) {
+                return Some(resp.clone());
             }
         }
         let recorded = resolved.unwrap_or_else(|| raw_url.to_owned());
@@ -577,10 +558,33 @@ pub(crate) fn dispatch_lifecycle_event(context: &mut Context, event_name: &str) 
     dispatch_lifecycle_target(context, LifecycleTarget::Window, event_name)
 }
 
+/// Dispatch a custom event object to registered `window` listeners for `event_name`.
+pub(crate) fn dispatch_window_event(
+    context: &mut Context,
+    event_name: &str,
+    event_obj: JsValue,
+) -> JsResult<()> {
+    dispatch_to_target(
+        context,
+        LifecycleTarget::Window,
+        event_name,
+        Some(event_obj),
+    )
+}
+
 fn dispatch_lifecycle_target(
     context: &mut Context,
     target: LifecycleTarget,
     event_name: &str,
+) -> JsResult<()> {
+    dispatch_to_target(context, target, event_name, None)
+}
+
+fn dispatch_to_target(
+    context: &mut Context,
+    target: LifecycleTarget,
+    event_name: &str,
+    custom_event: Option<JsValue>,
 ) -> JsResult<()> {
     let normalized = event_name.to_ascii_lowercase();
     let listeners: Vec<JsObject> = {
@@ -619,19 +623,22 @@ fn dispatch_lifecycle_target(
         LifecycleTarget::Window => js_string!("window"),
     };
     let target_obj = global.get(prop_name, context)?;
-    let event_obj: JsValue = ObjectInitializer::new(context)
-        .property(
-            js_string!("type"),
-            JsString::from(event_name),
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .property(
-            js_string!("target"),
-            target_obj.clone(),
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .build()
-        .into();
+    let event_obj = match custom_event {
+        Some(ev) => ev,
+        None => ObjectInitializer::new(context)
+            .property(
+                js_string!("type"),
+                JsString::from(event_name),
+                Attribute::READONLY | Attribute::ENUMERABLE,
+            )
+            .property(
+                js_string!("target"),
+                target_obj.clone(),
+                Attribute::READONLY | Attribute::ENUMERABLE,
+            )
+            .build()
+            .into(),
+    };
 
     let mut call_result = Ok(());
     for listener in listeners {
@@ -644,4 +651,95 @@ fn dispatch_lifecycle_target(
         state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
     });
     call_result
+}
+
+/// Decode a `data:` URL into a synthetic [`JsFetchResponse`] bounded by `max_bytes`.
+pub(crate) fn decode_data_url(raw_url: &str, max_bytes: usize) -> Option<JsFetchResponse> {
+    let rest = raw_url.get(5..)?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mut is_base64 = false;
+    let mut mime_parts = Vec::new();
+    for part in meta.split(';') {
+        let trimmed = part.trim();
+        if trimmed.eq_ignore_ascii_case("base64") {
+            is_base64 = true;
+        } else if !trimmed.is_empty() {
+            mime_parts.push(trimmed);
+        }
+    }
+    let content_type = if mime_parts.is_empty() {
+        "text/plain;charset=US-ASCII".to_owned()
+    } else {
+        mime_parts.join(";")
+    };
+    let bytes = if is_base64 {
+        decode_base64(payload)?
+    } else {
+        percent_decode(payload)
+    };
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    Some(JsFetchResponse {
+        status: 200,
+        url: raw_url.to_owned(),
+        headers: vec![("content-type".to_owned(), content_type)],
+        body,
+    })
+}
+
+fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[idx + 1] as char).to_digit(16),
+                (bytes[idx + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi as u8) << 4) | (lo as u8));
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let a = base64_val(chunk[0])?;
+        let b = base64_val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = base64_val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = base64_val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn base64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }

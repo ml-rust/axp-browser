@@ -36,11 +36,12 @@ pub use messages::{
     ArchivedWireGeometryScrollDelta, ArchivedWireNodeEntry, ArchivedWireNodeRef,
     ArchivedWireObservation, ArchivedWireProjectionPatch, ArchivedWireRequest,
     ArchivedWireResponse, ArchivedWireSubresourceHint, ArchivedWireSubresourceKind, HostToRenderer,
-    MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_CREDITS, MAX_SUBRESOURCE_HINTS, NO_PARENT_SLOT,
-    RendererToHost, WireActionOp, WireGeometryScrollDelta, WireNodeEntry, WireNodeRef,
-    WireObservation, WireProjectionPatch, WireRequest, WireResponse, WireSubresourceHint,
-    WireSubresourceKind, check_patch_limits, decode_checked_patch, decode_checked_request,
-    decode_checked_response, encode_checked_patch, encode_checked_request, encode_checked_response,
+    MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_CREDITS,
+    MAX_SUBRESOURCE_HINTS, NO_PARENT_SLOT, RendererToHost, WireActionOp, WireGeometryScrollDelta,
+    WireNodeEntry, WireNodeRef, WireObservation, WireProjectionPatch, WireRequest, WireResponse,
+    WireSubresourceHint, WireSubresourceKind, check_patch_limits, decode_checked_patch,
+    decode_checked_request, decode_checked_response, encode_checked_patch, encode_checked_request,
+    encode_checked_response, fnv1a_64_hex,
 };
 #[cfg(unix)]
 pub use scm_rights::{peer_uid, recv_with_fds, send_with_fds};

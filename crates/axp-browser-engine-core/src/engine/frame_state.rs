@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use axp_browser_ipc::{MAX_SUBRESOURCE_HINTS, WireSubresourceHint, WireSubresourceKind};
+use axp_browser_ipc::{
+    MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_HINTS, WireSubresourceHint, WireSubresourceKind,
+    fnv1a_64_hex,
+};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -42,25 +45,47 @@ pub(super) struct FrameState {
     pub(super) last_script_error: Option<String>,
     pub(super) pending_fetch_urls: HashSet<(String, String, String)>,
     pub(super) initial_html: Option<String>,
+    pub(super) replay_local_storage: Option<HashMap<String, String>>,
+    pub(super) replay_session_storage: Option<HashMap<String, String>>,
     pub(super) session_storage: HashMap<String, String>,
-}
-
-pub(super) fn fnv1a_64_hex(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{hash:016x}")
 }
 
 pub(super) fn normalized_origin(url: &str) -> String {
     Url::parse(url)
         .map(|parsed| parsed.origin().ascii_serialization())
         .unwrap_or_else(|_| "null".to_owned())
+}
+
+pub(super) fn merge_local_storage_seed(
+    map: &mut HashMap<String, String>,
+    seed: Vec<(String, String)>,
+) {
+    for (key, value) in seed {
+        if map.len() >= MAX_LOCAL_STORAGE_WRITES && !map.contains_key(&key) {
+            break;
+        }
+        map.insert(key, value);
+    }
+}
+
+pub(super) fn diff_local_storage(
+    before: &HashMap<String, String>,
+    after: &HashMap<String, String>,
+) -> Vec<(String, Option<String>)> {
+    let mut writes = Vec::new();
+    for (key, val) in after {
+        if before.get(key) != Some(val) {
+            writes.push((key.clone(), Some(val.clone())));
+        }
+    }
+    for key in before.keys() {
+        if !after.contains_key(key) {
+            writes.push((key.clone(), None));
+        }
+    }
+    writes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    writes.truncate(MAX_LOCAL_STORAGE_WRITES);
+    writes
 }
 
 pub(super) fn collect_pending_fetch_keys(

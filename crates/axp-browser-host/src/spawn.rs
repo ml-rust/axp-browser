@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_browser_ipc::FramedTransport;
-use axp_browser_net::CookieJar;
+use axp_browser_net::{CookieJar, PartitionedStorage};
 
 use crate::error::HostError;
 use crate::socket_adapter::SocketPairAdapter;
@@ -112,6 +112,20 @@ pub async fn spawn_renderer_child_with_profile(
     cookie_jar: Arc<Mutex<CookieJar>>,
     profile_id: &str,
 ) -> Result<(SocketPairAdapter, ChildRendererHandle), HostError> {
+    spawn_renderer_child_with_profile_and_storage(config, cookie_jar, profile_id, None).await
+}
+
+/// Spawn a renderer child process sharing `cookie_jar`, tagging contexts with
+/// `profile_id`, and optionally persisting `localStorage` via `web_storage`.
+///
+/// Must be called inside a Tokio runtime context so the adopted IPC stream can be
+/// registered with the async reactor and response multiplexer.
+pub async fn spawn_renderer_child_with_profile_and_storage(
+    config: &ChildRendererConfig,
+    cookie_jar: Arc<Mutex<CookieJar>>,
+    profile_id: &str,
+    web_storage: Option<Arc<PartitionedStorage>>,
+) -> Result<(SocketPairAdapter, ChildRendererHandle), HostError> {
     let (parent_stream, child_fd) = axp_browser_ipc::inheritable_socketpair()
         .map_err(|err| HostError::Ipc(format!("failed to create inheritable socketpair: {err}")))?;
 
@@ -158,7 +172,11 @@ pub async fn spawn_renderer_child_with_profile(
     })?
     .map_err(|err| HostError::Ipc(err.to_string()))?;
 
-    let adapter = SocketPairAdapter::with_cookie_jar(transport, config.allow_loopback, cookie_jar)
-        .with_profile_id(profile_id);
+    let mut adapter =
+        SocketPairAdapter::with_cookie_jar(transport, config.allow_loopback, cookie_jar)
+            .with_profile_id(profile_id);
+    if let Some(storage) = web_storage {
+        adapter = adapter.with_web_storage(storage);
+    }
     Ok((adapter, handle))
 }

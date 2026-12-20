@@ -78,15 +78,19 @@ impl CoreRenderer {
     /// Synchronously dispatch a single host IPC command against this renderer.
     pub fn handle_command_sync(&mut self, command: HostToRenderer) -> RendererToHost {
         let result = match command {
-            HostToRenderer::OpenUrl { tab_id, url, html } => {
-                self.open_url(tab_id, &url, html.as_deref())
-            }
+            HostToRenderer::OpenUrl {
+                tab_id,
+                url,
+                html,
+                local_storage_seed,
+            } => self.open_url(tab_id, &url, html.as_deref(), local_storage_seed),
             HostToRenderer::Navigate {
                 tab_id,
                 frame_id,
                 url,
                 html,
-            } => self.navigate(tab_id, frame_id, &url, html.as_deref()),
+                local_storage_seed,
+            } => self.navigate(tab_id, frame_id, &url, html.as_deref(), local_storage_seed),
             HostToRenderer::Watermark { frame_id } => self.watermark(frame_id),
             HostToRenderer::Observe {
                 frame_id,

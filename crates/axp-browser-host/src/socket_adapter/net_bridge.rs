@@ -264,12 +264,7 @@ fn fnv1a_64_hex(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    Some(format!("{hash:016x}"))
+    Some(axp_browser_ipc::fnv1a_64_hex(bytes))
 }
 
 fn fetch_body_hash(kind: WireSubresourceKind, body: Option<&[u8]>) -> Option<String> {
@@ -581,6 +576,12 @@ fn normalize_url_path(path: &str) -> String {
     out
 }
 
+pub(crate) struct NavigatedReply {
+    pub(crate) state: NavigatedState,
+    pub(crate) subresources: Vec<WireSubresourceHint>,
+    pub(crate) local_storage_writes: Vec<(String, Option<String>)>,
+}
+
 pub(crate) fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
     RendererToHost::Navigated {
         tab_id: nav.tab_id,
@@ -589,12 +590,11 @@ pub(crate) fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
         document_epoch: nav.document_epoch,
         url: nav.url,
         subresources: Vec::new(),
+        local_storage_writes: Vec::new(),
     }
 }
 
-pub(crate) fn expect_navigated(
-    reply: RendererToHost,
-) -> Result<(NavigatedState, Vec<WireSubresourceHint>), HostError> {
+pub(crate) fn expect_navigated(reply: RendererToHost) -> Result<NavigatedReply, HostError> {
     match reply {
         RendererToHost::Navigated {
             tab_id,
@@ -603,8 +603,9 @@ pub(crate) fn expect_navigated(
             document_epoch,
             url,
             subresources,
-        } => Ok((
-            NavigatedState {
+            local_storage_writes,
+        } => Ok(NavigatedReply {
+            state: NavigatedState {
                 tab_id,
                 frame_id,
                 origin_id,
@@ -612,7 +613,8 @@ pub(crate) fn expect_navigated(
                 url,
             },
             subresources,
-        )),
+            local_storage_writes,
+        }),
         other => Err(unexpected_or_error(other, "Navigated")),
     }
 }

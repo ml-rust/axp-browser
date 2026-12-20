@@ -1,23 +1,24 @@
 //! `SocketPairAdapter` multiplexing `EngineAdapter` calls over framed Unix IPC.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axp_browser_ipc::{
     FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError,
-    MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_HINTS, RendererToHost, WireNodeRef,
-    WireObservation, WireRequest, WireResponse,
+    MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_HINTS, RendererToHost,
+    WireNodeRef, WireObservation, WireRequest, WireResponse,
 };
-use axp_browser_net::{CookieJar, NetworkClient};
+use axp_browser_net::{CookieJar, NetworkClient, PartitionedStorage};
 use tokio::sync::{Mutex, oneshot};
 
 use super::net_bridge::{
     OriginTuple, build_default_network_client, build_default_network_client_with_jar,
     build_loopback_network_client, build_loopback_network_client_with_jar,
     build_subresource_headers, check_same_origin_post, check_subresource_ack, dispatch_command,
-    execute_host_post, expect_navigated, fetch_document_html, fetch_page_subresources, map_ipc,
-    parse_origin, require_network_client, should_fetch_url, unexpected_or_error,
+    execute_host_post, expect_navigated, fetch_document_html, fetch_page_subresources,
+    format_origin, map_ipc, parse_origin, require_network_client, should_fetch_url,
+    unexpected_or_error,
 };
 use crate::adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, WatermarkState,
@@ -70,6 +71,8 @@ struct AdapterState {
     cache: ObservationCache,
 }
 
+const LOCAL_STORAGE_KEY: &str = "__axp_local_storage_v1";
+
 /// Host-side `EngineAdapter` backed by a connected `FramedTransport` `socketpair`.
 pub struct SocketPairAdapter {
     next_request_id: AtomicU64,
@@ -81,6 +84,7 @@ pub struct SocketPairAdapter {
     net_client: Result<NetworkClient, String>,
     fetch_https: bool,
     profile_id: String,
+    web_storage: Option<Arc<PartitionedStorage>>,
 }
 
 impl SocketPairAdapter {
@@ -132,6 +136,13 @@ impl SocketPairAdapter {
         self
     }
 
+    /// Attach a persistent [`PartitionedStorage`] store for per-origin `localStorage`.
+    #[must_use]
+    pub fn with_web_storage(mut self, storage: Arc<PartitionedStorage>) -> Self {
+        self.web_storage = Some(storage);
+        self
+    }
+
     fn build_with_net_client(
         transport: FramedTransport,
         net_client: Result<NetworkClient, String>,
@@ -153,6 +164,7 @@ impl SocketPairAdapter {
             net_client,
             fetch_https,
             profile_id: "default".to_owned(),
+            web_storage: None,
         }
     }
 
@@ -426,9 +438,60 @@ impl SocketPairAdapter {
         check_same_origin_post(frame_id, frame_origin, target_url)
     }
 
+    fn load_local_storage_seed(&self, url: &str) -> Vec<(String, String)> {
+        let Some(storage) = self.web_storage.as_ref() else {
+            return Vec::new();
+        };
+        let Some(origin) = parse_origin(url).as_ref().map(format_origin) else {
+            return Vec::new();
+        };
+        let Ok(Some(bytes)) = storage.get(&self.profile_id, &origin, LOCAL_STORAGE_KEY) else {
+            return Vec::new();
+        };
+        serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
+            .map(|entries| entries.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn persist_local_storage_writes(&self, url: &str, writes: Vec<(String, Option<String>)>) {
+        if writes.is_empty() {
+            return;
+        }
+        let Some(storage) = self.web_storage.as_ref() else {
+            return;
+        };
+        let Some(origin) = parse_origin(url).as_ref().map(format_origin) else {
+            return;
+        };
+        let mut entries: BTreeMap<String, String> = storage
+            .get(&self.profile_id, &origin, LOCAL_STORAGE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        for (key, value) in writes.into_iter().take(MAX_LOCAL_STORAGE_WRITES) {
+            match value {
+                Some(val) => {
+                    entries.insert(key, val);
+                }
+                None => {
+                    entries.remove(&key);
+                }
+            }
+        }
+        if entries.is_empty() {
+            let _ = storage.remove(&self.profile_id, &origin, LOCAL_STORAGE_KEY);
+        } else if let Ok(bytes) = serde_json::to_vec(&entries) {
+            let _ = storage.set(&self.profile_id, &origin, LOCAL_STORAGE_KEY, &bytes);
+        }
+    }
+
     async fn finish_navigation(&self, reply: RendererToHost) -> Result<NavigatedState, HostError> {
-        let (nav, mut subresources) = expect_navigated(reply)?;
+        let navigated = expect_navigated(reply)?;
+        let nav = navigated.state;
+        let mut subresources = navigated.subresources;
         self.record_frame_nav(&nav).await;
+        self.persist_local_storage_writes(&nav.url, navigated.local_storage_writes);
         if subresources.is_empty() {
             return Ok(nav);
         }
@@ -463,11 +526,13 @@ impl SocketPairAdapter {
 impl EngineAdapter for SocketPairAdapter {
     async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
         let html = self.fetch_html_for_url(url).await?;
+        let local_storage_seed = self.load_local_storage_seed(url);
         let reply = self
             .call(HostToRenderer::OpenUrl {
                 tab_id,
                 url: url.to_string(),
                 html,
+                local_storage_seed,
             })
             .await?;
         self.finish_navigation(reply).await
@@ -480,12 +545,14 @@ impl EngineAdapter for SocketPairAdapter {
         url: &str,
     ) -> Result<NavigatedState, HostError> {
         let html = self.fetch_html_for_url(url).await?;
+        let local_storage_seed = self.load_local_storage_seed(url);
         let reply = self
             .call(HostToRenderer::Navigate {
                 tab_id,
                 frame_id,
                 url: url.to_string(),
                 html,
+                local_storage_seed,
             })
             .await?;
         self.finish_navigation(reply).await
@@ -701,18 +768,29 @@ async fn run_mux_reader(mut reader: FramedReader, pending: Arc<Mutex<PendingStat
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use axp_browser_ipc::{
-        FramedTransport, HostToRenderer, MAX_SUBRESOURCE_HINTS, RendererToHost, WireResponse,
-        WireSubresourceHint, WireSubresourceKind,
+        FramedTransport, HostToRenderer, MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_HINTS,
+        RendererToHost, WireResponse, WireSubresourceHint, WireSubresourceKind,
     };
-    use axp_browser_net::CookieJar;
+    use axp_browser_net::{CookieJar, PartitionedStorage};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::SocketPairAdapter;
     use crate::adapter::EngineAdapter;
+
+    fn unique_storage_path(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "axp-host-webstorage-{tag}-{}-{id}.redb",
+            std::process::id()
+        ))
+    }
 
     async fn spawn_ok_http_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -755,6 +833,7 @@ mod tests {
                         document_epoch: 1,
                         url: url.clone(),
                         subresources,
+                        local_storage_writes: Vec::new(),
                     }
                 }
                 HostToRenderer::SubresourceHeaders { .. } => {
@@ -930,5 +1009,194 @@ mod tests {
         assert!(custom_names.contains(&"sid"));
         assert!(custom_names.contains(&"asset"));
         assert!(guard.cookies_for("default", &origin, &origin).is_empty());
+    }
+
+    async fn run_storage_fake_child(
+        mut child: FramedTransport,
+        mut scripted_writes: std::collections::VecDeque<Vec<(String, Option<String>)>>,
+    ) -> Vec<Vec<(String, String)>> {
+        let mut received_seeds = Vec::new();
+        while let Ok(req) = child.recv_request().await {
+            let reply = match req.command {
+                HostToRenderer::OpenUrl {
+                    tab_id,
+                    url,
+                    local_storage_seed,
+                    ..
+                } => {
+                    received_seeds.push(local_storage_seed);
+                    RendererToHost::Navigated {
+                        tab_id,
+                        frame_id: 1,
+                        origin_id: 1,
+                        document_epoch: 1,
+                        url,
+                        subresources: Vec::new(),
+                        local_storage_writes: scripted_writes.pop_front().unwrap_or_default(),
+                    }
+                }
+                HostToRenderer::Navigate {
+                    tab_id,
+                    frame_id,
+                    url,
+                    local_storage_seed,
+                    ..
+                } => {
+                    received_seeds.push(local_storage_seed);
+                    RendererToHost::Navigated {
+                        tab_id,
+                        frame_id,
+                        origin_id: 1,
+                        document_epoch: 2,
+                        url,
+                        subresources: Vec::new(),
+                        local_storage_writes: scripted_writes.pop_front().unwrap_or_default(),
+                    }
+                }
+                _ => RendererToHost::Error {
+                    code: 4,
+                    message: "unexpected command".to_owned(),
+                },
+            };
+            let resp = WireResponse {
+                request_id: req.request_id,
+                reply,
+            };
+            if child.send_response(&resp).await.is_err() {
+                break;
+            }
+        }
+        received_seeds
+    }
+
+    #[tokio::test]
+    async fn local_storage_seed_loads_and_writes_persist_across_restarts() {
+        let db_path = unique_storage_path("persist");
+        let _ = std::fs::remove_file(&db_path);
+
+        {
+            let storage = Arc::new(PartitionedStorage::open(&db_path).expect("open storage"));
+            let (host_transport, child_transport) =
+                FramedTransport::pair().expect("transport pair");
+            let adapter = SocketPairAdapter::for_loopback(host_transport)
+                .with_profile_id("prof-a")
+                .with_web_storage(storage);
+            let writes = std::collections::VecDeque::from([
+                vec![
+                    ("theme".to_owned(), Some("dark".to_owned())),
+                    ("token".to_owned(), Some("abc".to_owned())),
+                ],
+                vec![
+                    ("theme".to_owned(), Some("light".to_owned())),
+                    ("token".to_owned(), None),
+                ],
+            ]);
+            let child_task = tokio::spawn(run_storage_fake_child(child_transport, writes));
+
+            let nav = adapter
+                .open_url(1, "https://App.Example.Test:443/home")
+                .await
+                .expect("open_url succeeds");
+            let _ = adapter
+                .navigate(1, nav.frame_id, "https://app.example.test/settings")
+                .await
+                .expect("navigate succeeds");
+
+            drop(adapter);
+            let seeds = child_task.await.expect("child task joins");
+            assert_eq!(seeds.len(), 2);
+            assert!(seeds[0].is_empty());
+            assert_eq!(
+                seeds[1],
+                vec![
+                    ("theme".to_owned(), "dark".to_owned()),
+                    ("token".to_owned(), "abc".to_owned()),
+                ]
+            );
+        }
+
+        let reopened = Arc::new(PartitionedStorage::open(&db_path).expect("reopen storage"));
+        let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::for_loopback(host_transport)
+            .with_profile_id("prof-a")
+            .with_web_storage(Arc::clone(&reopened));
+        let child_task = tokio::spawn(run_storage_fake_child(
+            child_transport,
+            std::collections::VecDeque::new(),
+        ));
+
+        let _ = adapter
+            .open_url(1, "https://app.example.test/dashboard")
+            .await
+            .expect("open_url after restart");
+        let _ = adapter
+            .open_url(2, "https://other.example.test/")
+            .await
+            .expect("open_url other origin");
+        drop(adapter);
+        let seeds = child_task.await.expect("child task joins");
+        assert_eq!(seeds.len(), 2);
+        assert_eq!(seeds[0], vec![("theme".to_owned(), "light".to_owned())]);
+        assert!(seeds[1].is_empty());
+
+        let (host_b, child_b) = FramedTransport::pair().expect("transport pair");
+        let adapter_b = SocketPairAdapter::for_loopback(host_b)
+            .with_profile_id("prof-b")
+            .with_web_storage(reopened);
+        let child_b_task = tokio::spawn(run_storage_fake_child(
+            child_b,
+            std::collections::VecDeque::new(),
+        ));
+        let _ = adapter_b
+            .open_url(1, "https://app.example.test/dashboard")
+            .await
+            .expect("open_url other profile");
+        drop(adapter_b);
+        let seeds_b = child_b_task.await.expect("child b joins");
+        assert_eq!(seeds_b, vec![Vec::<(String, String)>::new()]);
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn local_storage_writes_are_clamped_to_max_limit() {
+        let db_path = unique_storage_path("clamp");
+        let _ = std::fs::remove_file(&db_path);
+
+        let storage = Arc::new(PartitionedStorage::open(&db_path).expect("open storage"));
+        let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::for_loopback(host_transport).with_web_storage(storage);
+        let overflow_writes: Vec<(String, Option<String>)> = (0..(MAX_LOCAL_STORAGE_WRITES + 16))
+            .map(|i| (format!("k{i:04}"), Some(format!("v{i}"))))
+            .collect();
+        let child_task = tokio::spawn(run_storage_fake_child(
+            child_transport,
+            std::collections::VecDeque::from([overflow_writes]),
+        ));
+
+        let _ = adapter
+            .open_url(1, "https://clamp.example.test/write")
+            .await
+            .expect("open_url write");
+        let _ = adapter
+            .open_url(2, "https://clamp.example.test/read")
+            .await
+            .expect("open_url read");
+        drop(adapter);
+
+        let seeds = child_task.await.expect("child task joins");
+        assert_eq!(seeds.len(), 2);
+        assert!(seeds[0].is_empty());
+        assert_eq!(seeds[1].len(), MAX_LOCAL_STORAGE_WRITES);
+        assert_eq!(seeds[1][0], ("k0000".to_owned(), "v0".to_owned()));
+        assert_eq!(
+            seeds[1][MAX_LOCAL_STORAGE_WRITES - 1],
+            (
+                format!("k{:04}", MAX_LOCAL_STORAGE_WRITES - 1),
+                format!("v{}", MAX_LOCAL_STORAGE_WRITES - 1)
+            )
+        );
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

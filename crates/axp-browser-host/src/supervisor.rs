@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axp_browser_ipc::{WireNodeRef, WireObservation};
-use axp_browser_net::CookieJar;
+use axp_browser_net::{CookieJar, PartitionedStorage};
 use tokio::sync::Mutex;
 
 use crate::adapter::{
@@ -11,7 +11,9 @@ use crate::adapter::{
 };
 use crate::error::HostError;
 use crate::socket_adapter::SocketPairAdapter;
-use crate::spawn::{ChildRendererConfig, ChildRendererHandle, spawn_renderer_child_with_profile};
+use crate::spawn::{
+    ChildRendererConfig, ChildRendererHandle, spawn_renderer_child_with_profile_and_storage,
+};
 
 struct ActiveRenderer {
     adapter: Arc<SocketPairAdapter>,
@@ -33,6 +35,7 @@ pub struct SupervisedRenderer {
     config: ChildRendererConfig,
     cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
     profile_id: String,
+    web_storage: Option<Arc<PartitionedStorage>>,
     restart_lock: Mutex<()>,
     state: Mutex<SupervisedState>,
 }
@@ -58,10 +61,26 @@ impl SupervisedRenderer {
         cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
         profile_id: impl Into<String>,
     ) -> Result<Self, HostError> {
+        Self::start_with_storage(config, cookie_jar, profile_id, None).await
+    }
+
+    /// Spawn an initial renderer child process using `config`, sharing `cookie_jar`,
+    /// tagging contexts with `profile_id`, and optionally persisting `localStorage`
+    /// via `web_storage`.
+    pub async fn start_with_storage(
+        config: ChildRendererConfig,
+        cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
+        profile_id: impl Into<String>,
+        web_storage: Option<Arc<PartitionedStorage>>,
+    ) -> Result<Self, HostError> {
         let profile_id = profile_id.into();
-        let (adapter, child) =
-            spawn_renderer_child_with_profile(&config, Arc::clone(&cookie_jar), &profile_id)
-                .await?;
+        let (adapter, child) = spawn_renderer_child_with_profile_and_storage(
+            &config,
+            Arc::clone(&cookie_jar),
+            &profile_id,
+            web_storage.clone(),
+        )
+        .await?;
         let state = SupervisedState {
             active: Some(ActiveRenderer {
                 adapter: Arc::new(adapter),
@@ -75,6 +94,7 @@ impl SupervisedRenderer {
             config,
             cookie_jar,
             profile_id,
+            web_storage,
             restart_lock: Mutex::new(()),
             state: Mutex::new(state),
         })
@@ -127,10 +147,11 @@ impl SupervisedRenderer {
             let _ = reap_child(child).await;
         }
 
-        let (adapter, child) = spawn_renderer_child_with_profile(
+        let (adapter, child) = spawn_renderer_child_with_profile_and_storage(
             &self.config,
             Arc::clone(&self.cookie_jar),
             &self.profile_id,
+            self.web_storage.clone(),
         )
         .await?;
         let new_pid = child.pid();
