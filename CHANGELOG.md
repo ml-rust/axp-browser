@@ -2,24 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format follows [Keep a Changelog](https://keepachangelog.com/ki-1.1.0/) (`1.1.0`), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
 ### Added
 
-- Native AXP `1.0` Unix-socket server via `axp-browser serve` supporting all ten `browser.*` capabilities: `browser.open`, `browser.observe`, `browser.find`, `browser.query`, `browser.act`, `browser.wait`, `browser.capture`, `browser.transfer`, `browser.control`, and `browser.close`.
-- Out-of-process supervised renderer mode via `axp-browser serve --multiprocess` with optional Linux kernel isolation via `--sandbox`.
-- Child renderer entry point `axp-browser renderer-child --ipc-fd <fd> [--sandbox]` for inherited IPC socket execution.
-- Loopback fixture benchmark runner `axp-browser bench-core --portal <url> --fixture <id>` covering `B01` through `B12`.
-- Pure-Rust core semantic renderer with HTML parsing, semantic observation and query, scoped JavaScript execution, and idempotent interactive actions with durable receipts.
-- Initial multi-crate Rust workspace for `axp-browser` targeting AXP `1.0`.
-- Authenticated element reference codec, browser capability names, and action receipt contracts.
-- Length-capped IPC framing, handshake codec, and Linux renderer sandbox stage profile.
-- Coalescing semantic projection lifecycle, bounded latest-frame presentation queue, transfer filename sanitization, host frame tree, and human/agent control arbiter.
-- Minimal `axp-browser` CLI with `serve`, `renderer-child`, `bench-core`, and `version` subcommands.
-- Automated architecture hygiene checks, Rust formatting/linting/test CI workflow, and dependency security audit workflow.
+- Native AXP `1.0` Unix-socket server via `axp-browser serve` supporting `browser.open`, `browser.observe`, `browser.find`, `browser.query`, `browser.act`, `browser.batch`, `browser.wait`, `browser.capture`, `browser.transfer`, `browser.control`, and `browser.close`.
+- Site-isolated multi-process renderer supervision (`--multiprocess`) with strict Linux sandboxing (`--sandbox`: user namespaces, `pivot_root`, Landlock, capability drops, and seccomp-bpf) and persistent per-profile cookie and `localStorage` storage (`--data-dir`, `--profile`).
+- Standalone Rust client SDK (`axp-browser-client`) for calling AXP `1.0` browser capabilities over a local Unix socket.
+- Live presentation sideband viewer CLI (`axp-browser viewer --sideband <path> --token <token> [--dump-ppm <path>] [--max-frames <n>]`).
+- Embedded pure-Rust web engine supporting HTML parsing, open and closed Shadow DOM, CSS cascade with Block/Flexbox/Grid layout, `Canvas2D`, image decoding, and software vector rendering with bundled **Orlo Sans** and **Orlo Mono** fonts (SIL Open Font License 1.1).
+- Scoped JavaScript runtime supporting `DOMContentLoaded`, `fetch()` (with binary `ArrayBuffer`, `credentials` modes, `AbortSignal.timeout()`, `Response.clone()`, `Response.bytes()`, and `Response.bodyUsed`), `XMLHttpRequest` (`arraybuffer`, `json`, `text`, `timeout`, `withCredentials`, `overrideMimeType`, response headers), `DOMException`, `MutationObserver`, and origin-scoped `localStorage` and `sessionStorage`.
+- Hardened HTTP/1.1 and HTTP/2 client with TLS, pinned SSRF IP filtering, schemeful `SameSite`/`Max-Age`/`Expires` cookies, CORS `Access-Control-Expose-Headers` and `OPTIONS` preflight enforcement, and bounded parallel subresource streaming.
+- Deterministic loopback fixture runner (`axp-browser bench-core --portal <url> --fixture <id>`) covering `B01` through `B12`.
 
 ### Changed
 
-- Updated project documentation to reflect the shipped CLI subcommands, AXP `1.0` capabilities, isolated layer architecture, and 30-repetition loopback benchmark results.
+- Raised minimum supported Rust version to `1.89`.
+- Rewrote project documentation for public readability and accurate CLI usage.
