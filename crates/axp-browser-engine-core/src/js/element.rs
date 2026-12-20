@@ -584,7 +584,7 @@ fn element_get_value(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let value = with_bridge(context, |state| {
+    let value = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -603,7 +603,7 @@ fn element_set_value(this: &JsValue, args: &[JsValue], context: &mut Context) ->
         .to_std_string_escaped();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&value, max_bytes, "value")?;
-    with_bridge(context, |state| {
+    with_doc_dom(context, handle.doc_id, |state| {
         if state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -622,7 +622,7 @@ fn element_is_disabled(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let disabled = with_bridge(context, |state| {
+    let disabled = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -638,7 +638,7 @@ fn element_set_disabled(
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
     let disabled = args.get_or_undefined(0).to_boolean();
-    with_bridge(context, |state| {
+    with_doc_dom(context, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
@@ -684,7 +684,7 @@ fn element_remove(this: &JsValue, _args: &[JsValue], context: &mut Context) -> J
 
 fn element_click(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let onclick_src = with_bridge(context, |state| {
+    let onclick_src = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -706,7 +706,7 @@ fn element_matches(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
         .to_std_string_escaped();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
-    let res = with_bridge(context, |state| {
+    let res = with_doc_dom(context, handle.doc_id, |state| {
         matches_selector_str(&state.dom, handle.slot, &selector)
     })?;
     let matched =
@@ -724,7 +724,7 @@ fn element_closest(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     check_string_limit(&selector, max_bytes, "selector")?;
     let list = parse_selector_list_strict(&selector)
         .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
-    let found = with_bridge(context, |state| {
+    let found = with_doc_dom(context, handle.doc_id, |state| {
         let mut cur = handle.slot;
         let mut hops = 0usize;
         while cur != NO_NODE && hops < MAX_PARENT_HOPS {

@@ -48,7 +48,7 @@ pub(crate) fn element_attach_shadow(
         }
     };
 
-    let root_handle = with_bridge(context, |state| {
+    let root_handle = crate::js::iframe::with_doc_dom(context, host.doc_id, |state| {
         state.dom.get_checked(host.slot, host.generation)?;
         let root_slot = state.dom.attach_shadow(host.slot, mode)?;
         let generation = state.dom.get(root_slot).map_or(0, |n| n.generation);
@@ -76,7 +76,7 @@ pub(crate) fn element_get_shadow_root(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let host = require_live_handle(this, context)?;
-    let open_root = with_bridge(context, |state| {
+    let open_root = crate::js::iframe::with_doc_dom(context, host.doc_id, |state| {
         let (root_slot, mode) = state.dom.shadow_root(host.slot)?;
         if mode != ShadowMode::Open {
             return None;
