@@ -20,7 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "linux")]
 use axp_browser_engine_core::CoreRenderer;
 #[cfg(target_os = "linux")]
-use axp_browser_host::{EngineAdapter, SocketPairAdapter, mint_surface_token};
+use axp_browser_host::{
+    ControlArbiter, EngineAdapter, ShellControlServer, SocketPairAdapter, mint_surface_token,
+};
 #[cfg(target_os = "linux")]
 use axp_browser_ipc::FramedTransport;
 #[cfg(target_os = "linux")]
@@ -28,6 +30,8 @@ use axp_browser_present::{
     DamageRect, SidebandFrameMeta, SidebandServer, ViewerInputEvent, bind_validated_listener,
     validate_canvas_budget,
 };
+#[cfg(target_os = "linux")]
+use axp_browser_proto::{ControlPrivilege, ShellControlAuth, ShellControlCommand};
 
 #[cfg(target_os = "linux")]
 const DESKTOP_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
@@ -57,6 +61,8 @@ pub fn run_desktop(
         height,
         sideband_socket: None,
         surface_token: None,
+        control_socket: None,
+        control_token: None,
     };
     match run_desktop_shell(config) {
         Ok(()) => ExitCode::SUCCESS,
@@ -86,6 +92,41 @@ impl Drop for HostSessionGuard {
 }
 
 #[cfg(target_os = "linux")]
+struct SidebandCredentials {
+    dir: PathBuf,
+    socket_path: PathBuf,
+    control_socket_path: PathBuf,
+    surface_token: String,
+    control_token: String,
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_sideband_credentials() -> Result<SidebandCredentials, String> {
+    let (dir, socket_path, control_socket_path) = create_private_sideband_dir()?;
+    let surface_token = match mint_surface_token() {
+        Ok(tok) => tok,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("failed to mint surface token: {err}"));
+        }
+    };
+    let control_token = match mint_surface_token() {
+        Ok(tok) => tok,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("failed to mint control token: {err}"));
+        }
+    };
+    Ok(SidebandCredentials {
+        dir,
+        socket_path,
+        control_socket_path,
+        surface_token,
+        control_token,
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn run_desktop_with_sideband(
     profile: String,
     target_url: String,
@@ -98,26 +139,20 @@ fn run_desktop_with_sideband(
         return ExitCode::from(2);
     }
 
-    let (dir, socket_path) = match create_private_sideband_dir() {
-        Ok(paths) => paths,
+    let creds = match prepare_sideband_credentials() {
+        Ok(creds) => creds,
         Err(err) => {
             eprintln!("axp-browser desktop: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let token = match mint_surface_token() {
-        Ok(tok) => tok,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&dir);
-            eprintln!("axp-browser desktop: failed to mint surface token: {err}");
             return ExitCode::FAILURE;
         }
     };
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    let host_socket = socket_path.clone();
-    let host_token = token.clone();
+    let host_socket = creds.socket_path.clone();
+    let host_control_socket = creds.control_socket_path.clone();
+    let host_token = creds.surface_token.clone();
+    let host_control_token = creds.control_token.clone();
     let host_url = target_url.clone();
     let host_shutdown = Arc::clone(&shutdown);
 
@@ -126,7 +161,9 @@ fn run_desktop_with_sideband(
         .spawn(move || {
             run_host_thread(
                 host_socket,
+                host_control_socket,
                 host_token,
+                host_control_token,
                 host_url,
                 width,
                 height,
@@ -137,14 +174,14 @@ fn run_desktop_with_sideband(
         }) {
         Ok(handle) => handle,
         Err(err) => {
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&creds.dir);
             eprintln!("axp-browser desktop: failed to spawn host thread: {err}");
             return ExitCode::FAILURE;
         }
     };
 
     let _guard = HostSessionGuard {
-        dir,
+        dir: creds.dir,
         shutdown,
         thread: Some(thread),
     };
@@ -166,8 +203,10 @@ fn run_desktop_with_sideband(
         initial_url: Some(target_url),
         width,
         height,
-        sideband_socket: Some(socket_path),
-        surface_token: Some(token),
+        sideband_socket: Some(creds.socket_path),
+        surface_token: Some(creds.surface_token),
+        control_socket: Some(creds.control_socket_path),
+        control_token: Some(creds.control_token),
     };
     match run_desktop_shell(config) {
         Ok(()) => ExitCode::SUCCESS,
@@ -179,7 +218,7 @@ fn run_desktop_with_sideband(
 }
 
 #[cfg(target_os = "linux")]
-fn create_private_sideband_dir() -> Result<(PathBuf, PathBuf), String> {
+fn create_private_sideband_dir() -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|err| format!("system clock error: {err}"))?
@@ -191,7 +230,8 @@ fn create_private_sideband_dir() -> Result<(PathBuf, PathBuf), String> {
         .create(&dir)
         .map_err(|err| format!("failed to create sideband dir {}: {err}", dir.display()))?;
     let socket_path = dir.join("sideband.sock");
-    Ok((dir, socket_path))
+    let control_socket_path = dir.join("control.sock");
+    Ok((dir, socket_path, control_socket_path))
 }
 
 #[cfg(target_os = "linux")]
@@ -211,7 +251,9 @@ fn current_effective_uid() -> Result<u32, String> {
 #[allow(clippy::too_many_arguments)]
 fn run_host_thread(
     socket_path: PathBuf,
+    control_socket_path: PathBuf,
     surface_token: String,
+    control_token: String,
     target_url: String,
     width: u32,
     height: u32,
@@ -233,7 +275,9 @@ fn run_host_thread(
 
     if let Err(err) = runtime.block_on(host_session_loop(
         socket_path,
+        control_socket_path,
         surface_token,
+        control_token,
         target_url,
         width,
         height,
@@ -246,10 +290,77 @@ fn run_host_thread(
 }
 
 #[cfg(target_os = "linux")]
+fn bind_host_endpoints(
+    socket_path: &std::path::Path,
+    control_socket_path: &std::path::Path,
+    control_token: String,
+) -> Result<(u32, tokio::net::UnixListener, ShellControlServer), String> {
+    let expected_uid = current_effective_uid()?;
+    let listener = bind_validated_listener(socket_path).map_err(|err| err.to_string())?;
+    let control_auth =
+        ShellControlAuth::new(control_token.into_bytes()).map_err(|err| err.to_string())?;
+    let control_server = ShellControlServer::bind(control_socket_path, control_auth, expected_uid)
+        .map_err(|err| err.to_string())?;
+    Ok((expected_uid, listener, control_server))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_control_accept_task(
+    control_server: ShellControlServer,
+    ctrl_tx: tokio::sync::mpsc::Sender<ShellControlCommand>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if ctrl_tx.is_closed() {
+                break;
+            }
+            let res = control_server
+                .accept_one(|privilege, command| {
+                    if privilege != ControlPrivilege::PrivilegedShell {
+                        return Err("privileged shell token required".to_owned());
+                    }
+                    match &command {
+                        ShellControlCommand::TakeOver { .. }
+                        | ShellControlCommand::ResumeAgent { .. } => ctrl_tx
+                            .try_send(command)
+                            .map_err(|err| format!("control channel unavailable: {err}")),
+                        other => Err(format!(
+                            "unsupported desktop control command: {}",
+                            other.kind_name()
+                        )),
+                    }
+                })
+                .await;
+            if let Err(err) = res {
+                eprintln!("axp-browser desktop control error: {err}");
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn apply_control_command(
+    arbiter: &mut ControlArbiter,
+    command: ShellControlCommand,
+) -> Option<u64> {
+    match command {
+        ShellControlCommand::TakeOver { .. } => {
+            let next_gen = arbiter.request_human_control();
+            arbiter.finish_takeover();
+            Some(next_gen)
+        }
+        ShellControlCommand::ResumeAgent { .. } => Some(arbiter.release_human_control(true)),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 async fn host_session_loop(
     socket_path: PathBuf,
+    control_socket_path: PathBuf,
     surface_token: String,
+    control_token: String,
     target_url: String,
     width: u32,
     height: u32,
@@ -257,21 +368,14 @@ async fn host_session_loop(
     shutdown: Arc<AtomicBool>,
     ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
-    let expected_uid = match current_effective_uid() {
-        Ok(uid) => uid,
-        Err(err) => {
-            let _ = ready_tx.send(Err(err.clone()));
-            return Err(err);
-        }
-    };
-    let listener = match bind_validated_listener(&socket_path) {
-        Ok(l) => l,
-        Err(err) => {
-            let msg = err.to_string();
-            let _ = ready_tx.send(Err(msg.clone()));
-            return Err(msg);
-        }
-    };
+    let (expected_uid, listener, control_server) =
+        match bind_host_endpoints(&socket_path, &control_socket_path, control_token) {
+            Ok(endpoints) => endpoints,
+            Err(err) => {
+                let _ = ready_tx.send(Err(err.clone()));
+                return Err(err);
+            }
+        };
 
     let (host_tx, renderer_tx) = match FramedTransport::pair() {
         Ok(pair) => pair,
@@ -311,10 +415,14 @@ async fn host_session_loop(
         }
     };
 
+    let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(32);
+    let ctrl_task = spawn_control_accept_task(control_server, ctrl_tx);
+
     let _ = ready_tx.send(Ok(()));
 
     let res = stream_frames_to_viewer(
         listener,
+        ctrl_rx,
         &surface_token,
         expected_uid,
         &adapter,
@@ -325,6 +433,8 @@ async fn host_session_loop(
     )
     .await;
 
+    ctrl_task.abort();
+    let _ = ctrl_task.await;
     let _ = adapter.close(DESKTOP_TAB_ID).await;
     drop(adapter);
     shutdown_renderer(&mut renderer_task).await;
@@ -335,6 +445,7 @@ async fn host_session_loop(
 #[allow(clippy::too_many_arguments)]
 async fn stream_frames_to_viewer(
     listener: tokio::net::UnixListener,
+    mut ctrl_rx: tokio::sync::mpsc::Receiver<ShellControlCommand>,
     surface_token: &str,
     expected_uid: u32,
     adapter: &SocketPairAdapter,
@@ -358,24 +469,39 @@ async fn stream_frames_to_viewer(
         .await
         .map_err(|err| format!("sideband viewer auth failed: {err}"))?;
 
+    let mut arbiter = ControlArbiter::default();
     let mut frame_seq = 1u64;
     send_captured_frame(&server, adapter, frame_id, width, height, frame_seq).await?;
 
     while !shutdown.load(Ordering::Acquire) {
-        match tokio::time::timeout(HOST_POLL_TIMEOUT, server.recv_input()).await {
-            Ok(Ok(ViewerInputEvent::AckFrame { .. } | ViewerInputEvent::PointerMove { .. })) => {}
-            Ok(Ok(
-                ViewerInputEvent::PointerDown { .. }
-                | ViewerInputEvent::PointerUp { .. }
-                | ViewerInputEvent::Wheel { .. }
-                | ViewerInputEvent::KeyDown { .. }
-                | ViewerInputEvent::TextInput { .. },
-            )) => {
-                frame_seq = frame_seq.saturating_add(1);
-                send_captured_frame(&server, adapter, frame_id, width, height, frame_seq).await?;
+        tokio::select! {
+            input_res = tokio::time::timeout(HOST_POLL_TIMEOUT, server.recv_input()) => {
+                match input_res {
+                    Ok(Ok(ViewerInputEvent::AckFrame { .. } | ViewerInputEvent::PointerMove { .. })) => {}
+                    Ok(Ok(
+                        ViewerInputEvent::PointerDown { .. }
+                        | ViewerInputEvent::PointerUp { .. }
+                        | ViewerInputEvent::Wheel { .. }
+                        | ViewerInputEvent::KeyDown { .. }
+                        | ViewerInputEvent::TextInput { .. },
+                    )) => {
+                        frame_seq = frame_seq.saturating_add(1);
+                        send_captured_frame(&server, adapter, frame_id, width, height, frame_seq).await?;
+                    }
+                    Ok(Err(_)) => return Ok(()),
+                    Err(_) => {}
+                }
             }
-            Ok(Err(_)) => return Ok(()),
-            Err(_) => {}
+            ctrl_cmd = ctrl_rx.recv() => {
+                let Some(command) = ctrl_cmd else {
+                    return Ok(());
+                };
+                if let Some(next_gen) = apply_control_command(&mut arbiter, command)
+                    && let Err(err) = adapter.push_control_generation(next_gen).await
+                {
+                    eprintln!("axp-browser desktop: push_control_generation({next_gen}) failed: {err}");
+                }
+            }
         }
     }
     Ok(())

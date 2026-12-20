@@ -4,6 +4,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axp_browser_present::{DamageRect, ViewerInputEvent, ViewportTransform};
+#[cfg(unix)]
+use axp_browser_proto::{
+    MAX_CONTROL_FRAME_BYTES, ShellControlCommand, ShellControlRequest, decode_control_response,
+    encode_control_request,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -33,6 +38,10 @@ pub struct ShellLaunchConfig {
     pub sideband_socket: Option<PathBuf>,
     /// Optional per-surface bearer token for authenticating with `sideband_socket`.
     pub surface_token: Option<String>,
+    /// Optional host shell control Unix socket path (`control.sock`).
+    pub control_socket: Option<PathBuf>,
+    /// Optional privileged bearer token for authenticating with `control_socket`.
+    pub control_token: Option<String>,
 }
 
 impl Default for ShellLaunchConfig {
@@ -44,6 +53,24 @@ impl Default for ShellLaunchConfig {
             height: 720,
             sideband_socket: None,
             surface_token: None,
+            control_socket: None,
+            control_token: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ControlSender {
+    tx: Option<std::sync::mpsc::SyncSender<ShellControlCommand>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for ControlSender {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -57,6 +84,8 @@ pub struct ShellApp {
     compositor: Option<GpuCompositor>,
     event_loop_proxy: Option<EventLoopProxy<ShellUserEvent>>,
     sideband: Option<SidebandBridgeHandle>,
+    #[cfg(unix)]
+    control_sender: Option<ControlSender>,
     modifiers: ModifiersState,
     transform: ViewportTransform,
     last_pointer_phys: (f64, f64),
@@ -86,6 +115,8 @@ impl ShellApp {
             compositor: None,
             event_loop_proxy: None,
             sideband: None,
+            #[cfg(unix)]
+            control_sender: None,
             modifiers: ModifiersState::empty(),
             transform,
             last_pointer_phys: (0.0, 0.0),
@@ -309,12 +340,83 @@ impl ShellApp {
                 };
                 self.pending_inputs.push(ev);
             }
+            ChromeHitTarget::TakeoverBanner if is_left_press => {
+                if let Some((tab_id, new_agent_active)) = self.toggle_active_tab_agent() {
+                    self.send_takeover_command(tab_id, new_agent_active);
+                    self.request_redraw_with_chrome();
+                }
+            }
             ChromeHitTarget::Tab(_)
             | ChromeHitTarget::Omnibox
             | ChromeHitTarget::TakeoverBanner
             | ChromeHitTarget::ChromeBackground => {}
         }
     }
+
+    fn toggle_active_tab_agent(&mut self) -> Option<(u64, bool)> {
+        let ws = self.state.active_workspace_mut()?;
+        let active_id = ws.active_tab_id?;
+        let tab = ws.tabs.iter_mut().find(|t| t.tab_id == active_id)?;
+        tab.agent_active = !tab.agent_active;
+        Some((tab.tab_id, tab.agent_active))
+    }
+
+    #[cfg(unix)]
+    fn ensure_control_sender(
+        &mut self,
+    ) -> Option<&std::sync::mpsc::SyncSender<ShellControlCommand>> {
+        if self.control_sender.is_none() {
+            let (Some(socket_path), Some(control_token)) = (
+                self.config.control_socket.clone(),
+                self.config.control_token.clone(),
+            ) else {
+                return None;
+            };
+            let (tx, rx) = std::sync::mpsc::sync_channel::<ShellControlCommand>(16);
+            let worker = match std::thread::Builder::new()
+                .name("axp-shell-control-tx".to_owned())
+                .spawn(move || {
+                    while let Ok(command) = rx.recv() {
+                        let request = ShellControlRequest {
+                            token: Some(control_token.clone()),
+                            command,
+                        };
+                        if let Err(err) = send_control_request_blocking(&socket_path, &request) {
+                            eprintln!("axp-browser shell control request failed: {err}");
+                        }
+                    }
+                }) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    eprintln!("axp-browser shell control thread spawn failed: {err}");
+                    return None;
+                }
+            };
+            self.control_sender = Some(ControlSender {
+                tx: Some(tx),
+                worker: Some(worker),
+            });
+        }
+        self.control_sender.as_ref()?.tx.as_ref()
+    }
+
+    #[cfg(unix)]
+    fn send_takeover_command(&mut self, tab_id: u64, agent_active: bool) {
+        let Some(tx) = self.ensure_control_sender() else {
+            return;
+        };
+        let command = if agent_active {
+            ShellControlCommand::ResumeAgent { tab_id }
+        } else {
+            ShellControlCommand::TakeOver { tab_id }
+        };
+        if let Err(err) = tx.try_send(command) {
+            eprintln!("axp-browser shell control queue rejected command: {err}");
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn send_takeover_command(&mut self, _tab_id: u64, _agent_active: bool) {}
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta) {
         let (dx, dy) = match delta {
@@ -406,6 +508,10 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.sideband = None;
+                #[cfg(unix)]
+                {
+                    self.control_sender = None;
+                }
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
@@ -512,5 +618,46 @@ pub fn run_desktop_shell(config: ShellLaunchConfig) -> Result<(), ShellError> {
     if let Some(err) = app.take_init_error() {
         return Err(err);
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn send_control_request_blocking(
+    socket_path: &std::path::Path,
+    request: &ShellControlRequest,
+) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    const CONTROL_IO_TIMEOUT: Duration = Duration::from_millis(250);
+    const FRAME_PREFIX_BYTES: usize = 4;
+
+    let encoded = encode_control_request(request).map_err(|err| err.to_string())?;
+    let mut stream = UnixStream::connect(socket_path).map_err(|err| err.to_string())?;
+    stream
+        .set_read_timeout(Some(CONTROL_IO_TIMEOUT))
+        .map_err(|err| err.to_string())?;
+    stream
+        .set_write_timeout(Some(CONTROL_IO_TIMEOUT))
+        .map_err(|err| err.to_string())?;
+    stream.write_all(&encoded).map_err(|err| err.to_string())?;
+    stream.flush().map_err(|err| err.to_string())?;
+
+    let mut prefix = [0u8; FRAME_PREFIX_BYTES];
+    stream
+        .read_exact(&mut prefix)
+        .map_err(|err| err.to_string())?;
+    let payload_len = usize::try_from(u32::from_be_bytes(prefix))
+        .map_err(|_| "control response length overflow".to_owned())?;
+    if payload_len > MAX_CONTROL_FRAME_BYTES {
+        return Err("control response exceeds max frame size".to_owned());
+    }
+    let mut frame = vec![0u8; FRAME_PREFIX_BYTES + payload_len];
+    frame[..FRAME_PREFIX_BYTES].copy_from_slice(&prefix);
+    stream
+        .read_exact(&mut frame[FRAME_PREFIX_BYTES..])
+        .map_err(|err| err.to_string())?;
+    let _ = decode_control_response(&frame).map_err(|err| err.to_string())?;
     Ok(())
 }
