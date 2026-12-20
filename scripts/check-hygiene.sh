@@ -35,6 +35,7 @@ ALLOWED_WORKSPACE_DEPS: dict[str, set[str]] = {
         "axp-browser-present",
     },
     "axp-browser-client": {"axp-browser-proto"},
+    "axp-browser-sync": {"axp-browser-proto"},
     "axp-browser-bin": {
         "axp-browser-proto",
         "axp-browser-ipc",
@@ -132,6 +133,23 @@ FORBIDDEN_DEPS: dict[str, set[str]] = {
         "axp-browser-present",
         "axp-browser-projection",
         "axp-browser-sandbox",
+    },
+    "axp-browser-sync": {
+        "axp-browser-host",
+        "axp-browser-engine-core",
+        "axp-browser-ipc",
+        "axp-browser-net",
+        "axp-browser-sandbox",
+        "axp-browser-present",
+        "axp-browser-projection",
+        "winit",
+        "wgpu",
+    },
+    "axp-browser-host": {
+        "winit",
+        "wgpu",
+        "html5ever",
+        "cssparser",
     },
 }
 
