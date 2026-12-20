@@ -1898,3 +1898,60 @@ fn complex_selectors_var_media_and_layer_end_to_end() {
         })
     );
 }
+
+#[test]
+fn unit16_importmap_module_webcrypto_three_phase_events_and_content_editable() {
+    let html = r#"<!doctype html><html><body>
+        <div id="outer" contenteditable="true">
+            <span id="inner"><button id="target">Run</button></span>
+        </div>
+        <div id="digest-out">pending</div>
+        <div id="event-out">pending</div>
+        <div id="edit-out">pending</div>
+        <script type="importmap">
+            { "imports": { "app/util": "https://example.test/util.js" } }
+        </script>
+        <script type="module">
+            const log = [];
+            const outer = document.getElementById("outer");
+            const inner = document.getElementById("inner");
+            const target = document.getElementById("target");
+
+            outer.addEventListener("ping", function(e) { log.push("outer-cap:" + e.eventPhase); }, true);
+            inner.addEventListener("ping", function(e) { log.push("inner-cap:" + e.eventPhase); }, { capture: true });
+            target.addEventListener("ping", function(e) { log.push("target:" + e.eventPhase); e.stopPropagation(); });
+            outer.addEventListener("ping", function() { log.push("outer-bub-skip"); });
+            target.dispatchEvent({ type: "ping", bubbles: true, cancelable: true });
+            document.getElementById("event-out").textContent = log.join("|");
+
+            document.getElementById("edit-out").textContent =
+                outer.contentEditable + ":" + String(inner.isContentEditable) + ":" + String(target.isContentEditable);
+
+            const data = new Uint8Array([97, 98, 99]);
+            crypto.subtle.digest("SHA-256", data).then(function(buf) {
+                const bytes = new Uint8Array(buf);
+                let hex = "";
+                for (let i = 0; i < bytes.length; i++) {
+                    hex += bytes[i].toString(16).padStart(2, "0");
+                }
+                document.getElementById("digest-out").textContent = hex;
+            });
+        </script>
+    </body></html>"#;
+
+    let mut dom = parse_html_chunked(html);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default())
+        .expect("execute unit16 document scripts");
+    assert!(outcome.dom_mutated);
+
+    let text_of = |id: &str| {
+        let slot = find_slot_by_id(&dom, id).expect("element present");
+        dom.text_content(slot)
+    };
+    assert_eq!(text_of("event-out"), "outer-cap:1|inner-cap:1|target:2");
+    assert_eq!(text_of("edit-out"), "true:true:true");
+    assert_eq!(
+        text_of("digest-out"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}

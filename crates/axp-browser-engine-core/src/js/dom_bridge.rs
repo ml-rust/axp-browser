@@ -17,7 +17,9 @@ use url::Url;
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, SlabDom};
 use crate::js::backend::{JsFetchResponse, JsLimits};
+use crate::js::crypto_api::install_crypto_api;
 use crate::js::element::{ElementHandle, make_element_object, set_text_content};
+use crate::js::events::ListenerStore;
 use crate::js::observer::install_mutation_observer;
 use crate::js::web_apis::{
     document_query_selector_all, find_all_matching, find_first_matching, install_window_web_apis,
@@ -164,20 +166,6 @@ impl BridgeData {
     }
 }
 
-/// One registered JS event listener tied to a generational DOM slot.
-#[derive(Clone, Trace, Finalize)]
-pub(crate) struct ListenerEntry {
-    pub(crate) handle: ElementHandle,
-    pub(crate) event_type: String,
-    pub(crate) callback: JsObject,
-}
-
-/// GC-traced event listener registry stored inside [`Context`].
-#[derive(Default, Trace, Finalize, JsData)]
-pub(crate) struct ListenerStore {
-    pub(crate) entries: GcRefCell<Vec<ListenerEntry>>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LifecycleTarget {
     Document,
@@ -237,6 +225,7 @@ pub(crate) fn install_dom_globals(
     install_window_web_apis(context, &window_obj)?;
     install_web_std_apis(context, &window_obj)?;
     install_web_storage(context, &window_obj)?;
+    install_crypto_api(context, &window_obj)?;
     install_mutation_observer(context, &window_obj)?;
     context.register_global_property(js_string!("document"), document_obj, Attribute::all())?;
     context.register_global_property(js_string!("window"), window_obj, Attribute::all())?;

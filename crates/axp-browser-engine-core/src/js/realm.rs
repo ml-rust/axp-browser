@@ -14,6 +14,7 @@ use crate::js::backend::{
     configure_context_limits,
 };
 use crate::js::dom_bridge::{DomBridgeState, FetchCacheKey, install_dom_globals};
+use crate::js::modules::ImportMapModuleLoader;
 use crate::js::observer::drain_mutation_observers;
 use crate::js::runtime::drain_all_microtasks_watched;
 use crate::js::web_apis::drain_timers;
@@ -152,7 +153,14 @@ impl FrameJsRealm {
             owned_local,
             owned_session,
         )));
-        let mut context = Context::default();
+        let loader = Rc::new(ImportMapModuleLoader::new(base_url.map(str::to_owned)));
+        let mut context = match Context::builder().module_loader(loader).build() {
+            Ok(ctx) => ctx,
+            Err(js_err) => {
+                restore_from_bridge(&shared, dom, storage);
+                return Err(CoreEngineError::Script(js_err.to_string()));
+            }
+        };
         configure_context_limits(&mut context, limits);
         if let Err(js_err) = install_dom_globals(&mut context, Rc::clone(&shared)) {
             drop(context);

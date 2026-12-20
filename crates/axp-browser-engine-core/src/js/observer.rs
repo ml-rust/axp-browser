@@ -14,9 +14,10 @@ use crate::error::CoreEngineError;
 use crate::js::backend::WatchdogTimer;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::element::{
-    ElementHandle, dispatch_event_on_handle, is_ancestor_or_too_deep, make_element_object,
-    read_handle_from_value, require_live_handle,
+    ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
+    require_live_handle,
 };
+use crate::js::events::dispatch_event_on_handle;
 
 const MAX_CHILDREN_RESULTS: usize = 4_096;
 const MAX_SUBMITTED_FORMS: usize = 64;

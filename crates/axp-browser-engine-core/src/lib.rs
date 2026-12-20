@@ -35,8 +35,8 @@ pub use images::{
     decode_image_rgba, probe_image_dimensions,
 };
 pub use js::{
-    FarblingSeed, FrameJsRealm, JsLimits, JsPendingFetch, JsRunOutcome, RafMode, WatchdogTimer,
-    execute_document_scripts,
+    FarblingSeed, FrameJsRealm, ImportMap, JsLimits, JsPendingFetch, JsRunOutcome, RafMode,
+    WatchdogTimer, execute_document_scripts,
 };
 pub use layout::{HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout};
 pub use project::{

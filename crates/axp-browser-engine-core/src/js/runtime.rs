@@ -13,6 +13,7 @@ use crate::js::backend::{WatchdogTimer, configure_context_limits};
 use crate::js::dom_bridge::{
     DomBridgeState, FetchCacheKey, dispatch_lifecycle_event, install_dom_globals,
 };
+use crate::js::modules::{ImportMapModuleLoader, ScriptItem, ScriptKind, evaluate_module_source};
 use crate::js::observer::drain_mutation_observers;
 use crate::js::web_apis::drain_timers;
 use crate::js::web_std::{drain_animation_frames, drain_microtasks};
@@ -43,14 +44,13 @@ pub(crate) fn execute_document_scripts_with_partial(
     max_timer_delay_ms: Option<u64>,
     storage: Option<StoragePair<'_>>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
-    let scripts = collect_inline_scripts(dom);
-    if scripts.is_empty() {
+    let items = collect_script_items(dom);
+    if items.is_empty() {
         return (JsRunOutcome::default(), None);
     }
-    let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
-    run_scripts_with_partial(
+    run_script_items_with_partial(
         dom,
-        &refs,
+        &items,
         (base_url, true, max_timer_delay_ms),
         limits,
         fetch_cache,
@@ -68,9 +68,13 @@ pub(crate) fn eval_script_on_dom_with_fetch(
     fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
     storage: Option<StoragePair<'_>>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
-    run_scripts_with_partial(
+    let item = ScriptItem {
+        kind: ScriptKind::Classic,
+        source: source.to_owned(),
+    };
+    run_script_items_with_partial(
         dom,
-        &[source],
+        &[item],
         (base_url, false, None),
         limits,
         Some(fetch_cache),
@@ -102,9 +106,58 @@ pub(crate) fn drain_all_microtasks_watched(
     Ok(())
 }
 
-fn run_scripts_with_partial(
+fn build_module_context(
+    base_url: Option<&str>,
+) -> Result<(Context, Rc<ImportMapModuleLoader>), CoreEngineError> {
+    let loader = Rc::new(ImportMapModuleLoader::new(base_url.map(str::to_owned)));
+    let context = Context::builder()
+        .module_loader(Rc::clone(&loader))
+        .build()
+        .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+    Ok((context, loader))
+}
+
+fn execute_script_items(
+    items: &[ScriptItem],
+    loader: &Rc<ImportMapModuleLoader>,
+    base_url: Option<&str>,
+    shared: &Rc<RefCell<DomBridgeState>>,
+    context: &mut Context,
+    watchdog: &WatchdogTimer,
+    scripts_executed: &mut usize,
+) -> Result<(), CoreEngineError> {
+    for item in items {
+        if item.kind == ScriptKind::ImportMap {
+            let import_map = loader.import_map();
+            let mut map = import_map
+                .try_borrow_mut()
+                .map_err(|_| CoreEngineError::Script("import map re-entrancy error".to_owned()))?;
+            map.merge_json(&item.source)?;
+        }
+    }
+    for item in items {
+        watchdog.check()?;
+        match item.kind {
+            ScriptKind::ImportMap => {}
+            ScriptKind::Classic => {
+                context
+                    .eval(Source::from_bytes(item.source.as_str()))
+                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                *scripts_executed = scripts_executed.saturating_add(1);
+                drain_all_microtasks_watched(shared, context, Some(watchdog))?;
+            }
+            ScriptKind::Module => {
+                evaluate_module_source(&item.source, base_url, shared, context, Some(watchdog))?;
+                *scripts_executed = scripts_executed.saturating_add(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_script_items_with_partial(
     dom: &mut SlabDom,
-    scripts: &[&str],
+    scripts: &[ScriptItem],
     (base_url, dispatch_dom_content_loaded, max_timer_delay_ms): (Option<&str>, bool, Option<u64>),
     limits: JsLimits,
     fetch_cache: Option<&HashMap<FetchCacheKey, JsFetchResponse>>,
@@ -128,21 +181,30 @@ fn run_scripts_with_partial(
         owned_local,
         owned_session,
     )));
-    let mut context = Context::default();
+    let (mut context, loader) = match build_module_context(base_url) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Ok(mut guard) = shared.try_borrow_mut() {
+                *dom = std::mem::take(&mut guard.dom);
+            }
+            return (JsRunOutcome::default(), Some(err));
+        }
+    };
     configure_context_limits(&mut context, limits);
 
     let mut scripts_executed = 0usize;
     let eval_res = install_dom_globals(&mut context, Rc::clone(&shared))
         .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
         .and_then(|()| {
-            for source in scripts {
-                watchdog.check()?;
-                context
-                    .eval(Source::from_bytes(*source))
-                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
-                scripts_executed = scripts_executed.saturating_add(1);
-                drain_all_microtasks_watched(&shared, &mut context, Some(&watchdog))?;
-            }
+            execute_script_items(
+                scripts,
+                &loader,
+                base_url,
+                &shared,
+                &mut context,
+                &watchdog,
+                &mut scripts_executed,
+            )?;
             if dispatch_dom_content_loaded {
                 watchdog.check()?;
                 dispatch_lifecycle_event(&mut context, "DOMContentLoaded")
@@ -167,14 +229,25 @@ fn run_scripts_with_partial(
     // Drop the context before extracting the DOM so no Rc clones remain in host data.
     drop(context);
 
-    let outcome = match shared.try_borrow_mut() {
+    extract_script_outcome(dom, storage, &shared, scripts_executed, eval_res, &watchdog)
+}
+
+fn extract_script_outcome(
+    dom: &mut SlabDom,
+    storage: Option<StoragePair<'_>>,
+    shared: &Rc<RefCell<DomBridgeState>>,
+    scripts_executed: usize,
+    eval_res: Result<(), CoreEngineError>,
+    watchdog: &WatchdogTimer,
+) -> (JsRunOutcome, Option<CoreEngineError>) {
+    match shared.try_borrow_mut() {
         Ok(mut guard) => {
             *dom = std::mem::take(&mut guard.dom);
             if let Some((local, session)) = storage {
                 *local = std::mem::take(&mut guard.local_storage);
                 *session = std::mem::take(&mut guard.session_storage);
             }
-            JsRunOutcome {
+            let outcome = JsRunOutcome {
                 scripts_executed,
                 dom_mutated: guard.dom_mutated,
                 console_logs: std::mem::take(&mut guard.console_logs),
@@ -183,26 +256,23 @@ fn run_scripts_with_partial(
                 history_entries: std::mem::take(&mut guard.history_entries),
                 submitted_forms: std::mem::take(&mut guard.submitted_forms),
                 pending_fetches: std::mem::take(&mut guard.pending_fetches),
-            }
+            };
+            let err = eval_res.err().or_else(|| watchdog.check().err());
+            (outcome, err)
         }
-        Err(_) => {
-            return (
-                JsRunOutcome {
-                    scripts_executed,
-                    ..JsRunOutcome::default()
-                },
-                Some(CoreEngineError::Script(
-                    "DOM bridge remained borrowed after script context dropped".to_owned(),
-                )),
-            );
-        }
-    };
-
-    let err = eval_res.err().or_else(|| watchdog.check().err());
-    (outcome, err)
+        Err(_) => (
+            JsRunOutcome {
+                scripts_executed,
+                ..JsRunOutcome::default()
+            },
+            Some(CoreEngineError::Script(
+                "DOM bridge remained borrowed after script context dropped".to_owned(),
+            )),
+        ),
+    }
 }
 
-fn collect_inline_scripts(dom: &SlabDom) -> Vec<String> {
+fn collect_script_items(dom: &SlabDom) -> Vec<ScriptItem> {
     let mut scripts = Vec::new();
     let mut stack = vec![dom.document_slot()];
     let mut visited = 0usize;
@@ -215,10 +285,12 @@ fn collect_inline_scripts(dom: &SlabDom) -> Vec<String> {
         };
         visited = visited.saturating_add(1);
         if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
-            if slot.attr("src").is_none() && is_js_script_type(slot.attr("type")) {
+            if slot.attr("src").is_none()
+                && let Some(kind) = classify_script_type(slot.attr("type"))
+            {
                 let text = dom.text_content(idx);
                 if !text.trim().is_empty() {
-                    scripts.push(text);
+                    scripts.push(ScriptItem { kind, source: text });
                 }
             }
             continue;
@@ -232,18 +304,30 @@ fn collect_inline_scripts(dom: &SlabDom) -> Vec<String> {
     scripts
 }
 
-fn is_js_script_type(raw_type: Option<&str>) -> bool {
-    const JS_TYPES: &[&str] = &[
+fn classify_script_type(raw_type: Option<&str>) -> Option<ScriptKind> {
+    const CLASSIC_TYPES: &[&str] = &[
         "",
         "text/javascript",
         "application/javascript",
         "text/ecmascript",
         "application/ecmascript",
-        "module",
     ];
-    raw_type
-        .map(str::trim)
-        .is_none_or(|t| JS_TYPES.iter().any(|k| t.eq_ignore_ascii_case(k)))
+    let Some(trimmed) = raw_type.map(str::trim) else {
+        return Some(ScriptKind::Classic);
+    };
+    if trimmed.eq_ignore_ascii_case("importmap") {
+        return Some(ScriptKind::ImportMap);
+    }
+    if trimmed.eq_ignore_ascii_case("module") {
+        return Some(ScriptKind::Module);
+    }
+    if CLASSIC_TYPES
+        .iter()
+        .any(|k| trimmed.eq_ignore_ascii_case(k))
+    {
+        return Some(ScriptKind::Classic);
+    }
+    None
 }
 
 #[cfg(test)]

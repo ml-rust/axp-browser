@@ -9,7 +9,12 @@ use boa_engine::{
 
 use crate::css::{matches_selector_str, parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
-use crate::js::dom_bridge::{ListenerEntry, ListenerStore, check_string_limit, with_bridge};
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::events::{
+    dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
+    element_get_content_editable, element_is_content_editable, element_remove_event_listener,
+    element_set_content_editable,
+};
 use crate::js::observer::{
     element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
     element_get_tag_name, element_insert_before, element_set_id, element_submit,
@@ -71,6 +76,9 @@ struct ElementAccessors {
     id_get: boa_engine::object::builtins::JsFunction,
     id_set: boa_engine::object::builtins::JsFunction,
     shadow_root_get: boa_engine::object::builtins::JsFunction,
+    content_editable_get: boa_engine::object::builtins::JsFunction,
+    content_editable_set: boa_engine::object::builtins::JsFunction,
+    is_content_editable_get: boa_engine::object::builtins::JsFunction,
 }
 
 fn build_getter(
@@ -97,6 +105,12 @@ fn build_element_accessors(context: &mut Context) -> ElementAccessors {
         element_set_disabled,
     );
     let (id_get, id_set) = build_accessor_pair(context, "id", element_get_id, element_set_id);
+    let (content_editable_get, content_editable_set) = build_accessor_pair(
+        context,
+        "contentEditable",
+        element_get_content_editable,
+        element_set_content_editable,
+    );
     ElementAccessors {
         text_get,
         text_set,
@@ -116,6 +130,13 @@ fn build_element_accessors(context: &mut Context) -> ElementAccessors {
         id_get,
         id_set,
         shadow_root_get: build_getter(context, "shadowRoot", element_get_shadow_root),
+        content_editable_get,
+        content_editable_set,
+        is_content_editable_get: build_getter(
+            context,
+            "isContentEditable",
+            element_is_content_editable,
+        ),
     }
 }
 
@@ -179,6 +200,18 @@ fn attach_element_accessors(builder: &mut ObjectInitializer<'_>, accessors: Elem
         .accessor(
             js_string!("shadowRoot"),
             Some(accessors.shadow_root_get),
+            None,
+            attrs,
+        )
+        .accessor(
+            js_string!("contentEditable"),
+            Some(accessors.content_editable_get),
+            Some(accessors.content_editable_set),
+            attrs,
+        )
+        .accessor(
+            js_string!("isContentEditable"),
+            Some(accessors.is_content_editable_get),
             None,
             attrs,
         );
@@ -250,16 +283,6 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
             2,
         )
         .function(
-            NativeFunction::from_fn_ptr(element_add_event_listener),
-            js_string!("addEventListener"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(element_dispatch_event),
-            js_string!("dispatchEvent"),
-            1,
-        )
-        .function(
             NativeFunction::from_fn_ptr(element_click),
             js_string!("click"),
             0,
@@ -279,9 +302,29 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
             js_string!("getContext"),
             1,
         );
+    attach_event_methods(&mut builder);
     attach_selector_methods(&mut builder);
     attach_element_accessors(&mut builder, accessors);
     builder.build()
+}
+
+fn attach_event_methods(builder: &mut ObjectInitializer<'_>) {
+    builder
+        .function(
+            NativeFunction::from_fn_ptr(element_add_event_listener),
+            js_string!("addEventListener"),
+            3,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_remove_event_listener),
+            js_string!("removeEventListener"),
+            3,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(element_dispatch_event),
+            js_string!("dispatchEvent"),
+            1,
+        );
 }
 
 fn attach_selector_methods(builder: &mut ObjectInitializer<'_>) {
@@ -572,158 +615,6 @@ pub(crate) fn element_append_child(
     outcome.map_err(|msg| JsNativeError::error().with_message(msg))?;
     record_child_list_mutation(context, parent, vec![child], Vec::new());
     Ok(child_val)
-}
-
-fn element_add_event_listener(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let event_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped()
-        .to_ascii_lowercase();
-    let (max_string, max_total, max_per_el) = with_bridge(context, |state| {
-        (
-            state.limits.max_string_bytes,
-            state.limits.max_event_listeners,
-            state.limits.max_event_listeners_per_element,
-        )
-    })?;
-    check_string_limit(&event_type, max_string, "event type")?;
-    let callback = args
-        .get_or_undefined(1)
-        .as_object()
-        .filter(|obj| obj.is_callable())
-        .ok_or_else(|| {
-            JsNativeError::typ().with_message("addEventListener requires a callable listener")
-        })?;
-    let store = context
-        .get_data::<ListenerStore>()
-        .ok_or_else(|| JsNativeError::error().with_message("listener store not initialized"))?;
-    let mut entries = store
-        .entries
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("listener store re-entrancy error"))?;
-    if entries.len() >= max_total {
-        return Err(JsNativeError::range()
-            .with_message("maximum total event listeners exceeded")
-            .into());
-    }
-    let per_element = entries
-        .iter()
-        .filter(|entry| entry.handle == handle)
-        .count();
-    if per_element >= max_per_el {
-        return Err(JsNativeError::range()
-            .with_message("maximum event listeners per element exceeded")
-            .into());
-    }
-    entries.push(ListenerEntry {
-        handle,
-        event_type,
-        callback,
-    });
-    Ok(JsValue::undefined())
-}
-
-pub(crate) fn dispatch_event_on_handle(
-    handle: ElementHandle,
-    event_type: &str,
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let entered = with_bridge(context, |state| {
-        if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
-            return false;
-        }
-        state.event_dispatch_depth = state.event_dispatch_depth.saturating_add(1);
-        true
-    })?;
-    if !entered {
-        return Err(JsNativeError::range()
-            .with_message("event dispatch re-entrancy depth exceeded")
-            .into());
-    }
-
-    let listeners: Vec<JsObject> = {
-        let store = context.get_data::<ListenerStore>();
-        match store {
-            Some(store) => match store.entries.try_borrow() {
-                Ok(entries) => entries
-                    .iter()
-                    .filter(|entry| entry.handle == handle && entry.event_type == event_type)
-                    .map(|entry| entry.callback.clone())
-                    .collect(),
-                Err(_) => {
-                    let _ = with_bridge(context, |state| {
-                        state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
-                    });
-                    return Err(JsNativeError::error()
-                        .with_message("listener store re-entrancy error")
-                        .into());
-                }
-            },
-            None => {
-                let _ = with_bridge(context, |state| {
-                    state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
-                });
-                return Err(JsNativeError::error()
-                    .with_message("listener store not initialized")
-                    .into());
-            }
-        }
-    };
-
-    let target_obj: JsValue = make_element_object(handle, context).into();
-    let event_obj: JsValue = ObjectInitializer::new(context)
-        .property(
-            js_string!("type"),
-            JsString::from(event_type),
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .property(
-            js_string!("target"),
-            target_obj.clone(),
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .build()
-        .into();
-
-    let mut call_result = Ok(());
-    for listener in listeners {
-        if let Err(err) = listener.call(&target_obj, std::slice::from_ref(&event_obj), context) {
-            call_result = Err(err);
-            break;
-        }
-    }
-
-    let _ = with_bridge(context, |state| {
-        state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
-    });
-    call_result?;
-    Ok(JsValue::from(true))
-}
-
-fn element_dispatch_event(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let arg = args.get_or_undefined(0);
-    let event_type = if let Some(obj) = arg.as_object() {
-        obj.get(js_string!("type"), context)?
-            .to_string(context)?
-            .to_std_string_escaped()
-            .to_ascii_lowercase()
-    } else {
-        arg.to_string(context)?
-            .to_std_string_escaped()
-            .to_ascii_lowercase()
-    };
-    dispatch_event_on_handle(handle, &event_type, context)
 }
 
 fn element_click(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
