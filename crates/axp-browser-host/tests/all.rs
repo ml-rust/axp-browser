@@ -5420,3 +5420,147 @@ fn compat_sidecar_rejects_missing_binary_enforces_opt_in_and_fences_receipts()
     let _ = std::fs::remove_file(&fake_bin);
     Ok(())
 }
+
+#[test]
+fn export_har_1_2_serializes_valid_har_and_enforces_entry_bound() -> Result<(), HostError> {
+    use axp_browser_host::{MAX_HAR_ENTRIES, export_har_1_2};
+    use axp_browser_proto::DevToolsNetworkEntry;
+
+    let entries = vec![
+        DevToolsNetworkEntry {
+            method: "GET".to_owned(),
+            url: "https://example.test/index.html".to_owned(),
+            status: 200,
+            bytes: 1_024,
+            duration_ms: 42,
+        },
+        DevToolsNetworkEntry {
+            method: "POST".to_owned(),
+            url: "https://example.test/api".to_owned(),
+            status: 201,
+            bytes: 256,
+            duration_ms: 17,
+        },
+    ];
+
+    let json = export_har_1_2("Browsr", "0.1.0", &entries)?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json).map_err(|err| HostError::InvalidInput(err.to_string()))?;
+
+    assert_eq!(parsed["log"]["version"], "1.2");
+    assert_eq!(parsed["log"]["creator"]["name"], "Browsr");
+    assert_eq!(parsed["log"]["creator"]["version"], "0.1.0");
+    let har_entries = parsed["log"]["entries"]
+        .as_array()
+        .ok_or_else(|| HostError::InvalidInput("missing log.entries array".to_owned()))?;
+    assert_eq!(har_entries.len(), 2);
+    assert_eq!(
+        har_entries[0]["startedDateTime"],
+        "1970-01-01T00:00:00.000Z"
+    );
+    assert_eq!(har_entries[0]["time"], 42);
+    assert_eq!(har_entries[0]["request"]["method"], "GET");
+    assert_eq!(
+        har_entries[0]["request"]["url"],
+        "https://example.test/index.html"
+    );
+    assert_eq!(har_entries[0]["response"]["status"], 200);
+    assert_eq!(har_entries[0]["response"]["statusText"], "OK");
+    assert_eq!(har_entries[0]["response"]["content"]["size"], 1_024);
+    assert!(har_entries[0]["cache"].is_object());
+    assert_eq!(har_entries[0]["timings"]["wait"], 42);
+    assert_eq!(har_entries[1]["response"]["status"], 201);
+    assert_eq!(har_entries[1]["response"]["statusText"], "Created");
+
+    let oversized: Vec<DevToolsNetworkEntry> = (0..=MAX_HAR_ENTRIES)
+        .map(|i| DevToolsNetworkEntry {
+            method: "GET".to_owned(),
+            url: format!("https://example.test/{i}"),
+            status: 200,
+            bytes: 1,
+            duration_ms: 1,
+        })
+        .collect();
+    assert!(matches!(
+        export_har_1_2("Browsr", "0.1.0", &oversized),
+        Err(HostError::InvalidInput(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn update_manifest_verifies_ed25519_signature_and_artifact_sha256()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_host::{
+        UpdateManifest, canonical_manifest_payload, encode_hex, verify_artifact_sha256,
+        verify_update_manifest,
+    };
+    use ring::digest::{SHA256, digest};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let seed = [7u8; 32];
+    let key_pair =
+        Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|err| format!("key rejected: {err}"))?;
+    let pub_key: [u8; 32] = key_pair.public_key().as_ref().try_into()?;
+
+    let artifact_bytes = b"browsr-release-archive-v0.2.0";
+    let sha256_hex = encode_hex(digest(&SHA256, artifact_bytes).as_ref());
+
+    let mut manifest = UpdateManifest {
+        version: "0.2.0".to_owned(),
+        channel: "stable".to_owned(),
+        platform: "x86_64-unknown-linux-gnu".to_owned(),
+        artifact_url: "https://updates.example.test/browsr-0.2.0.tar.zst".to_owned(),
+        sha256_hex: sha256_hex.clone(),
+        published_at: "2026-12-20T00:00:00Z".to_owned(),
+        signature_hex: String::new(),
+    };
+    let payload = canonical_manifest_payload(&manifest);
+    let sig = key_pair.sign(&payload);
+    manifest.signature_hex = encode_hex(sig.as_ref());
+
+    verify_update_manifest(&manifest, &pub_key)?;
+    verify_artifact_sha256(artifact_bytes, &sha256_hex)?;
+
+    // Reject corrupted artifact bytes.
+    assert!(matches!(
+        verify_artifact_sha256(b"corrupted-bytes", &sha256_hex),
+        Err(HostError::InvalidInput(_))
+    ));
+
+    // Reject tampered payload field.
+    let mut tampered_version = manifest.clone();
+    tampered_version.version = "0.2.1".to_owned();
+    assert!(matches!(
+        verify_update_manifest(&tampered_version, &pub_key),
+        Err(HostError::Unauthorized(_))
+    ));
+
+    // Reject tampered URL (even valid HTTPS).
+    let mut tampered_url = manifest.clone();
+    tampered_url.artifact_url = "https://evil.example.test/browsr.tar.zst".to_owned();
+    assert!(matches!(
+        verify_update_manifest(&tampered_url, &pub_key),
+        Err(HostError::Unauthorized(_))
+    ));
+
+    // Reject tampered hash (even valid 64-char hex).
+    let mut tampered_hash = manifest.clone();
+    tampered_hash.sha256_hex = "0".repeat(64);
+    assert!(matches!(
+        verify_update_manifest(&tampered_hash, &pub_key),
+        Err(HostError::Unauthorized(_))
+    ));
+
+    // Reject non-HTTPS URL even if validly signed.
+    let mut http_manifest = manifest;
+    http_manifest.artifact_url = "http://updates.example.test/browsr-0.2.0.tar.zst".to_owned();
+    let http_payload = canonical_manifest_payload(&http_manifest);
+    http_manifest.signature_hex = encode_hex(key_pair.sign(&http_payload).as_ref());
+    assert!(matches!(
+        verify_update_manifest(&http_manifest, &pub_key),
+        Err(HostError::InvalidInput(_))
+    ));
+
+    Ok(())
+}

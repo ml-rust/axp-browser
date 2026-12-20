@@ -11,7 +11,9 @@ mod input;
 mod ipc_loop;
 mod navigation;
 mod renderer;
+mod repl;
 
 pub use find_in_page::FindInPageResult;
 pub use ime::ImeTraceEvent;
 pub use renderer::CoreRenderer;
+pub use repl::{ConsoleEvalResult, MAX_REPL_EXPR_BYTES, MAX_REPL_RESULT_BYTES};

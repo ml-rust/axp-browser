@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Browsr
+Comment=Standalone multi-process AXP v1.0 web browser
+Exec=axp-browser desktop --url %u
+Icon=browsr
+Terminal=false
+StartupNotify=true
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+Categories=Network;WebBrowser;

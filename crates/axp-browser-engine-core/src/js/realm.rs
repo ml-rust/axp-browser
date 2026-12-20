@@ -273,31 +273,64 @@ impl FrameJsRealm {
         script: &str,
         limits: JsLimits,
         base_url: Option<&str>,
-        mut storage: Option<StoragePair<'_>>,
+        storage: Option<StoragePair<'_>>,
         fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
     ) -> Result<JsRunOutcome, CoreEngineError> {
-        let watchdog = WatchdogTimer::new(limits);
-        watchdog.check()?;
+        let (outcome, result) =
+            self.eval_script_with_value(dom, script, limits, base_url, storage, fetch_cache);
+        result?;
+        Ok(outcome)
+    }
 
-        if self.context.is_none() {
-            self.init_context(dom, limits, base_url, &mut storage, fetch_cache)?;
+    /// Evaluate `script` against `dom` inside this persistent realm, returning partial
+    /// turn side effects alongside the stringified completion value or script error.
+    pub(crate) fn eval_script_with_value(
+        &mut self,
+        dom: &mut SlabDom,
+        script: &str,
+        limits: JsLimits,
+        base_url: Option<&str>,
+        mut storage: Option<StoragePair<'_>>,
+        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+    ) -> (JsRunOutcome, Result<String, CoreEngineError>) {
+        let watchdog = WatchdogTimer::new(limits);
+        if let Err(err) = watchdog.check() {
+            return (JsRunOutcome::default(), Err(err));
+        }
+
+        let init_res = if self.context.is_none() {
+            self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
         } else {
-            self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)?;
+            self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)
+        };
+        if let Err(err) = init_res {
+            return (JsRunOutcome::default(), Err(err));
         }
 
         let (Some(shared), Some(context)) = (self.bridge_state.as_ref(), self.context.as_mut())
         else {
             self.restore_dom_and_storage(dom, &mut storage);
-            return Err(CoreEngineError::Script(
-                "JS realm context failed to initialize".to_owned(),
-            ));
+            return (
+                JsRunOutcome::default(),
+                Err(CoreEngineError::Script(
+                    "JS realm context failed to initialize".to_owned(),
+                )),
+            );
         };
 
         let turn_res = run_turn_with_watchdog(shared, context, script, self.raf_mode, &watchdog);
         let outcome =
-            self.take_turn_outcome(dom, &mut storage, usize::from(turn_res.is_ok()), false)?;
-        turn_res?;
-        Ok(outcome)
+            match self.take_turn_outcome(dom, &mut storage, usize::from(turn_res.is_ok()), false) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    let final_err = match turn_res {
+                        Ok(_) => err,
+                        Err(turn_err) => turn_err,
+                    };
+                    return (JsRunOutcome::default(), Err(final_err));
+                }
+            };
+        (outcome, turn_res)
     }
 
     fn init_context(
@@ -483,12 +516,17 @@ fn run_turn_with_watchdog(
     script: &str,
     raf_mode: RafMode,
     watchdog: &WatchdogTimer,
-) -> Result<(), CoreEngineError> {
+) -> Result<String, CoreEngineError> {
     watchdog.check()?;
-    context
+    let value = context
         .eval(Source::from_bytes(script))
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    drain_queues(state, context, raf_mode, None, watchdog)
+    let rendered = value
+        .to_string(context)
+        .map(|s| s.to_std_string_escaped())
+        .unwrap_or_else(|_| format!("{value:?}"));
+    drain_queues(state, context, raf_mode, None, watchdog)?;
+    Ok(rendered)
 }
 
 #[cfg(test)]

@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Browsr"
+    Manufacturer="ml-rust"
+    Version="0.1.0.0"
+    UpgradeCode="8A6E6B7B-9A43-4E2A-B42F-7F5D8E9B3C10"
+    Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Browsr is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="Browsr.ico" SourceFile="Browsr.ico" />
+    <Property Id="ARPPRODUCTICON" Value="Browsr.ico" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Browsr" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Browsr" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="BrowsrExecutable" Guid="5E12D0C4-1C77-4F8C-9F6A-3D9A72D1A5B2">
+        <File Id="AxpBrowserExe" Source="axp-browser.exe" KeyPath="yes" />
+        <RegistryKey Root="HKCU" Key="Software\Classes\http">
+          <RegistryValue Type="string" Value="URL:HyperText Transfer Protocol" />
+          <RegistryValue Name="URL Protocol" Type="string" Value="" />
+          <RegistryValue Key="DefaultIcon" Type="string" Value="[INSTALLFOLDER]axp-browser.exe,0" />
+          <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLFOLDER]axp-browser.exe&quot; desktop --url &quot;%1&quot;" />
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\https">
+          <RegistryValue Type="string" Value="URL:HyperText Transfer Protocol with Privacy" />
+          <RegistryValue Name="URL Protocol" Type="string" Value="" />
+          <RegistryValue Key="DefaultIcon" Type="string" Value="[INSTALLFOLDER]axp-browser.exe,0" />
+          <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLFOLDER]axp-browser.exe&quot; desktop --url &quot;%1&quot;" />
+        </RegistryKey>
+      </Component>
+
+      <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="C4E2B8F1-7B39-4E11-A6C0-8F2E5B7D4A19">
+        <Shortcut
+          Id="BrowsrStartMenuShortcut"
+          Name="Browsr"
+          Description="Standalone multi-process AXP v1.0 web browser"
+          Target="[INSTALLFOLDER]axp-browser.exe"
+          Arguments="desktop"
+          Icon="Browsr.ico"
+          WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\ml-rust\Browsr" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Browsr" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+  </Package>
+</Wix>

@@ -2445,3 +2445,83 @@ fn ecmar_backend_evaluates_script_and_reports_vm_stats() -> Result<(), CoreEngin
     assert!(report.stats.instructions_executed > 0);
     Ok(())
 }
+
+#[test]
+fn devtools_console_repl_persists_globals_mutates_dom_logs_and_bounds_expr()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_engine_core::MAX_REPL_EXPR_BYTES;
+
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html>
+        <html>
+          <head><script>window.replCounter = 10;</script></head>
+          <body><div id="status">initial</div></body>
+        </html>"#;
+    let opened = renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 1,
+        url: "https://repl.example/".to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    });
+    let frame_id = match opened {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => return Err(format!("expected Navigated, got {other:?}").into()),
+    };
+
+    // Turn 1: read & mutate persistent global set during document load.
+    let res1 = renderer.eval_console_expression(frame_id, "window.replCounter += 5")?;
+    assert!(!res1.is_error);
+    assert_eq!(res1.value, "15");
+    assert!(res1.console_entries.is_empty());
+
+    // Turn 2: confirm global persisted, mutate DOM, emit console.log.
+    let res2 = renderer.eval_console_expression(
+        frame_id,
+        "console.log('tick', window.replCounter); document.getElementById('status').textContent = 'count=' + window.replCounter; window.replCounter * 2",
+    )?;
+    assert!(!res2.is_error);
+    assert_eq!(res2.value, "30");
+    assert!(
+        res2.console_entries
+            .iter()
+            .any(|e| e.level == "log" && e.message.contains("tick") && e.message.contains("15"))
+    );
+
+    let dom = renderer.dom(frame_id).ok_or("missing dom")?;
+    let mut status_text = String::new();
+    for idx in 0..dom.len() {
+        let slot = idx as u32;
+        if let Some(node) = dom.get(slot)
+            && node.attr("id") == Some("status")
+        {
+            for &child_slot in &node.children {
+                if let Some(child) = dom.get(child_slot)
+                    && let NodeKind::Text(t) = &child.kind
+                {
+                    status_text.push_str(t);
+                }
+            }
+        }
+    }
+    assert_eq!(status_text, "count=15");
+
+    // Turn 3: runtime error returns is_error=true and records an error console entry.
+    let res3 = renderer.eval_console_expression(frame_id, "throw new Error('repl-boom')")?;
+    assert!(res3.is_error);
+    assert!(res3.value.contains("repl-boom"));
+    assert!(
+        res3.console_entries
+            .iter()
+            .any(|e| e.level == "error" && e.message.contains("repl-boom"))
+    );
+
+    // Oversized expression is rejected before touching the JS realm.
+    let oversized = "x".repeat(MAX_REPL_EXPR_BYTES + 1);
+    assert!(
+        renderer
+            .eval_console_expression(frame_id, &oversized)
+            .is_err()
+    );
+
+    Ok(())
+}

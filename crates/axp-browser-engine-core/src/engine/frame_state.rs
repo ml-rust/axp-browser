@@ -649,7 +649,7 @@ fn elapsed_us(start: std::time::Instant) -> u32 {
 
 const MAX_CONSOLE_LOGS: usize = 256;
 
-fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOutcome) {
+pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOutcome) {
     if !outcome.console_logs.is_empty() {
         frame
             .console_logs

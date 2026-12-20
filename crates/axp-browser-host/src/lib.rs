@@ -12,6 +12,7 @@ mod control;
 mod cosmetic;
 mod error;
 mod frame_tree;
+mod har;
 mod lifecycle;
 mod link_router;
 #[cfg(unix)]
@@ -30,6 +31,7 @@ mod socket_adapter;
 mod spawn;
 #[cfg(unix)]
 mod supervisor;
+mod updater;
 mod validity;
 mod vault;
 #[cfg(target_os = "linux")]
@@ -66,6 +68,7 @@ pub use control::{
 pub use cosmetic::cosmetic_rules_for_url;
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
+pub use har::{MAX_HAR_ENTRIES, export_har_1_2};
 pub use lifecycle::{DemotionOutcome, TabLifecycleController, WakeOutcome};
 pub use link_router::{
     HostPattern, LinkRouteRule, LinkRouter, RouteDecision, RouteSource,
@@ -100,6 +103,9 @@ pub use spawn::{
 };
 #[cfg(unix)]
 pub use supervisor::SupervisedRenderer;
+pub use updater::{
+    UpdateManifest, canonical_manifest_payload, verify_artifact_sha256, verify_update_manifest,
+};
 pub use validity::{MAX_VALIDITY_NODES, NO_PARENT, NodeValidityTable, ValidityEntry};
 pub use vault::{CredentialVault, VaultSecret, derive_key_pbkdf2};
 #[cfg(target_os = "linux")]
