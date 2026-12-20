@@ -132,7 +132,10 @@ pub(crate) fn eval_written_doc_scripts_isolated(
             break;
         }
     }
-    drain_jobs_and_timers(&mut sub_ctx, limits.max_timer_drains);
+    let timer_err = drain_jobs_and_timers(&mut sub_ctx, limits.max_timer_drains);
+    if first_err.is_none() {
+        first_err = timer_err;
+    }
     if let Some(res) = outcome.borrow().clone() {
         let reject_msg = match &res {
             CapturedOutcome::Reject(msg) => Some(format!("top.currentReject: {msg}")),
@@ -198,7 +201,7 @@ fn install_isolated_globals(ctx: &mut Context) -> JsResult<()> {
         ctx.register_global_property(JsString::from(k), v, a)?;
     }
     install_browser_env_globals(ctx)?;
-    let _ = crate::js::wasm::install_wasm_api(ctx);
+    crate::js::wasm::install_wasm_api(ctx)?;
     reg_fn(ctx, "setTimeout", 1, false, iso_set_timeout)?;
     reg_fn(ctx, "clearTimeout", 1, false, iso_clear_timeout)?;
     reg_fn(ctx, "XMLHttpRequest", 0, true, iso_xhr_ctor)
@@ -235,8 +238,11 @@ fn install_browser_env_globals(ctx: &mut Context) -> JsResult<()> {
     reg_fn(ctx, "TextEncoder", 0, true, iso_text_encoder_ctor)
 }
 
-fn drain_jobs_and_timers(ctx: &mut Context, max_drains: usize) {
-    let _ = ctx.run_jobs();
+fn drain_jobs_and_timers(ctx: &mut Context, max_drains: usize) -> Option<String> {
+    let mut first_err: Option<String> = None;
+    if let Err(e) = ctx.run_jobs() {
+        first_err = Some(e.to_string());
+    }
     let global: JsValue = ctx.global_object().into();
     for _ in 0..max_drains {
         let next = ctx
@@ -250,9 +256,18 @@ fn drain_jobs_and_timers(ctx: &mut Context, max_drains: usize) {
                 }
             });
         let Some(timer) = next else { break };
-        let _ = timer.callback.call(&global, &timer.args, ctx);
-        let _ = ctx.run_jobs();
+        if let Err(e) = timer.callback.call(&global, &timer.args, ctx)
+            && first_err.is_none()
+        {
+            first_err = Some(e.to_string());
+        }
+        if let Err(e) = ctx.run_jobs()
+            && first_err.is_none()
+        {
+            first_err = Some(e.to_string());
+        }
     }
+    first_err
 }
 
 fn json_method(ctx: &mut Context, name: &str, arg: &JsValue) -> Option<JsValue> {
