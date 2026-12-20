@@ -692,10 +692,12 @@ impl EngineAdapter for SocketPairAdapter {
                 width,
                 height,
                 rgba,
+                sensitive_rects,
             } => Ok(CaptureResult {
                 width,
                 height,
                 rgba,
+                sensitive_rects,
             }),
             other => Err(unexpected_or_error(other, "CaptureFrame")),
         }

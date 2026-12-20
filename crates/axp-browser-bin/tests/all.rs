@@ -2247,6 +2247,7 @@ fn assert_bundled_orlo_html_renders_glyphs(
         width,
         height,
         rgba,
+        ..
     } = renderer.handle_command_sync(HostToRenderer::Capture {
         frame_id,
         max_width: 240,
@@ -4898,6 +4899,54 @@ async fn media_cli_writes_pdf_y4m_wav_and_stream_summary() -> TestResult {
     assert!(stream_sum.last_frame_bytes > 0);
     let json = serde_json::to_string(&stream_sum)?;
     assert!(json.contains("\"frames_sent\":2"));
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn screenshot_masks_password_input_sensitive_rects() -> TestResult {
+    use axp_browser_bin::{ScreenshotFormat, screenshot_async};
+    use axp_browser_host::EngineAdapter;
+
+    let html = r#"<!doctype html><html><body style="margin:0;background:#ffffff;"><input type="password" value="hunter2" style="width:120px;height:30px;"></body></html>"#;
+    let (url, shutdown_tx, server_task) = spawn_unit9a_http_server(html).await?;
+
+    // First verify CoreRenderer -> SocketPairAdapter emits non-empty sensitive_rects.
+    let (host_tx, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let mut renderer_task = tokio::spawn(async move {
+        let _ = renderer.serve_loop(renderer_tx, "test-sensitive").await;
+    });
+    let adapter = SocketPairAdapter::connect_loopback(host_tx, "test-sensitive").await?;
+    let nav = adapter.open_url(1, &url).await?;
+    let capture = adapter.capture(nav.frame_id, 320, 120).await?;
+    let _ = adapter.close(1).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), &mut renderer_task).await;
+    assert!(
+        !capture.sensitive_rects.is_empty(),
+        "expected non-empty sensitive_rects for password input"
+    );
+    let rect = capture.sensitive_rects[0];
+
+    // Now verify screenshot_async writes redacted [0x18, 0x18, 0x18, 0xFF] pixels.
+    let dir = std::env::temp_dir().join(format!("axp-screenshot-sensitive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let png_path = dir.join("login.png");
+    let summary = screenshot_async(&url, 320, 120, &png_path, ScreenshotFormat::Png, true).await?;
+    assert_eq!(summary.width, 320);
+    assert_eq!(summary.height, 120);
+
+    let decoded = image::open(&png_path)?.to_rgba8();
+    let px = decoded.get_pixel(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    assert_eq!(
+        px.0,
+        [0x18, 0x18, 0x18, 0xFF],
+        "expected password input pixel to be redacted"
+    );
 
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use axp_browser_ipc::{
     NO_PARENT_SLOT, WireActionOp, WireNodeEntry, WireNodeRef, WireObservation, WireProjectionPatch,
+    WireRect,
 };
 
 use crate::error::HostError;
@@ -92,6 +93,8 @@ pub struct CaptureResult {
     pub height: u32,
     /// Raw RGBA8 pixel buffer.
     pub rgba: Vec<u8>,
+    /// Layout-resolved sensitive pixel regions requiring redaction for agents.
+    pub sensitive_rects: Vec<WireRect>,
 }
 
 /// Async host-to-engine boundary implemented by IPC adapters and test doubles.
@@ -538,6 +541,7 @@ impl EngineAdapter for InProcessTestAdapter {
             width,
             height,
             rgba,
+            sensitive_rects: Vec::new(),
         })
     }
 

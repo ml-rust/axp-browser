@@ -14,8 +14,9 @@ use axp_browser_media::{
     encode_y4m_frame_from_rgba, encode_y4m_header, mix_tab_audio_f32,
 };
 use axp_browser_present::{
-    DamageRect, LoopbackStreamTransport, ModalitySet, RemoteStreamTransport, SidebandFrameMeta,
-    StreamNegotiation, build_redacted_frame_packet, mask_rgba_for_agent, validate_canvas_budget,
+    DamageRect, LoopbackStreamTransport, ModalitySet, RemoteStreamTransport, SensitiveReason,
+    SensitiveRect, SidebandFrameMeta, StreamNegotiation, build_redacted_frame_packet,
+    mask_rgba_for_agent, validate_canvas_budget,
 };
 use serde::{Deserialize, Serialize};
 
@@ -339,7 +340,7 @@ pub async fn stream_async(
     let mut frames_sent = 0_u32;
     let mut last_frame_bytes = 0_usize;
     if video {
-        let (cw, ch, rgba) = capture_redacted_rgba(
+        let (cw, ch, rgba, sensitive_rects) = capture_redacted_rgba_with_rects(
             url,
             STREAM_DEFAULT_WIDTH,
             STREAM_DEFAULT_HEIGHT,
@@ -362,7 +363,7 @@ pub async fn stream_async(
                 },
                 byte_len,
             };
-            let packet = build_redacted_frame_packet(meta, rgba.clone(), &[])
+            let packet = build_redacted_frame_packet(meta, rgba.clone(), &sensitive_rects)
                 .map_err(|err| err.to_string())?;
             last_frame_bytes = packet.rgba().len();
             transport
@@ -424,6 +425,17 @@ async fn capture_redacted_rgba(
     height: u32,
     allow_loopback: bool,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    let (cw, ch, rgba, _) =
+        capture_redacted_rgba_with_rects(url, width, height, allow_loopback).await?;
+    Ok((cw, ch, rgba))
+}
+
+async fn capture_redacted_rgba_with_rects(
+    url: &str,
+    width: u32,
+    height: u32,
+    allow_loopback: bool,
+) -> Result<(u32, u32, Vec<u8>, Vec<SensitiveRect>), String> {
     validate_canvas_budget(width, height).map_err(|err| err.to_string())?;
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
@@ -449,10 +461,27 @@ async fn capture_redacted_rgba(
             .await
             .map_err(|err| err.to_string())?;
         let _ = adapter.close(MEDIA_TAB_ID).await;
-        // Layout-resolved SensitiveRect bounds plug in here once CaptureFrame carries them.
-        mask_rgba_for_agent(capture.width, capture.height, &mut capture.rgba, &[])
-            .map_err(|err| err.to_string())?;
-        Ok::<_, String>((capture.width, capture.height, capture.rgba))
+        let sensitive_rects: Vec<SensitiveRect> = capture
+            .sensitive_rects
+            .iter()
+            .map(|r| SensitiveRect {
+                rect: DamageRect {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                },
+                reason: SensitiveReason::HostPolicyRule,
+            })
+            .collect();
+        mask_rgba_for_agent(
+            capture.width,
+            capture.height,
+            &mut capture.rgba,
+            &sensitive_rects,
+        )
+        .map_err(|err| err.to_string())?;
+        Ok::<_, String>((capture.width, capture.height, capture.rgba, sensitive_rects))
     }
     .await;
 

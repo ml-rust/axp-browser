@@ -1777,6 +1777,7 @@ async fn core_renderer_subresource_png_and_font_paint_via_capture() -> TestResul
         width,
         height,
         rgba,
+        ..
     } = cap
     else {
         return Err("expected CaptureFrame".into());

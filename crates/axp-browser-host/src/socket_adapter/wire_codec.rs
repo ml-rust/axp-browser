@@ -207,6 +207,7 @@ pub(crate) async fn dispatch_command<A: EngineAdapter>(
                 width: frame.width,
                 height: frame.height,
                 rgba: frame.rgba,
+                sensitive_rects: frame.sensitive_rects,
             }),
         HostToRenderer::Close { tab_id } => adapter
             .close(tab_id)

@@ -7,7 +7,9 @@ use std::time::Duration;
 use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{EngineAdapter, SocketPairAdapter};
 use axp_browser_ipc::FramedTransport;
-use axp_browser_present::{mask_rgba_for_agent, validate_canvas_budget};
+use axp_browser_present::{
+    DamageRect, SensitiveReason, SensitiveRect, mask_rgba_for_agent, validate_canvas_budget,
+};
 use image::ImageEncoder;
 use image::codecs::png::PngEncoder;
 use serde::{Deserialize, Serialize};
@@ -174,10 +176,26 @@ pub async fn screenshot_async(
             .map_err(|err| err.to_string())?;
         let _ = adapter.close(SCREENSHOT_TAB_ID).await;
 
-        // Mandatory pre-encode redaction hook before serializing any screenshot bytes.
-        // Layout-resolved `SensitiveRect` bounds plug in here once `CaptureFrame` carries them.
-        mask_rgba_for_agent(capture.width, capture.height, &mut capture.rgba, &[])
-            .map_err(|err| err.to_string())?;
+        let sensitive_rects: Vec<SensitiveRect> = capture
+            .sensitive_rects
+            .iter()
+            .map(|r| SensitiveRect {
+                rect: DamageRect {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                },
+                reason: SensitiveReason::HostPolicyRule,
+            })
+            .collect();
+        mask_rgba_for_agent(
+            capture.width,
+            capture.height,
+            &mut capture.rgba,
+            &sensitive_rects,
+        )
+        .map_err(|err| err.to_string())?;
         Ok::<_, String>(capture)
     }
     .await;

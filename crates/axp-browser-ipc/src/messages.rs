@@ -385,6 +385,22 @@ pub enum WireObservation {
     Patch(WireProjectionPatch),
 }
 
+/// Axis-aligned pixel rectangle transported across IPC.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WireRect {
+    /// Left pixel coordinate.
+    pub x: u32,
+    /// Top pixel coordinate.
+    pub y: u32,
+    /// Rectangle width in pixels.
+    pub width: u32,
+    /// Rectangle height in pixels.
+    pub height: u32,
+}
+
 /// Stable wire reference to a semantic node slot and generation.
 // SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
 // all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
@@ -503,6 +519,8 @@ pub enum RendererToHost {
         height: u32,
         /// Raw RGBA8 pixel buffer.
         rgba: Vec<u8>,
+        /// Layout-resolved sensitive pixel regions requiring redaction for agents.
+        sensitive_rects: Vec<WireRect>,
     },
     /// Acknowledgement of `Close`.
     Closed {

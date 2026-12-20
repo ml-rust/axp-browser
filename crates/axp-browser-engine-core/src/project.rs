@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use axp_browser_ipc::{
     MAX_NODES_PER_PATCH, MAX_TREE_DEPTH, NO_PARENT_SLOT, WireNodeEntry, WireNodeRef,
-    WireProjectionPatch,
+    WireProjectionPatch, WireRect,
 };
 
 use crate::css::{Display, StyleMap, Visibility};
@@ -572,6 +572,82 @@ fn is_sensitive_semantic_slot(slot: &NodeSlot) -> bool {
         && slot
             .attr("type")
             .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+}
+
+/// Collect clamped layout pixel bounds for all visible sensitive semantic nodes.
+pub(crate) fn collect_sensitive_wire_rects(
+    dom: &SlabDom,
+    layout: &LayoutTree,
+    styles: &StyleMap,
+    max_width: u32,
+    max_height: u32,
+) -> Vec<WireRect> {
+    let mut rects = Vec::new();
+    let mut stack = vec![dom.document_slot()];
+    while let Some(slot_idx) = stack.pop() {
+        let Some(slot) = dom.get(slot_idx) else {
+            continue;
+        };
+        if let Some(style) = styles.get(&slot_idx)
+            && style.display == Display::None
+        {
+            continue;
+        }
+        if is_inert_subtree(slot) {
+            continue;
+        }
+        let is_hidden = styles
+            .get(&slot_idx)
+            .is_some_and(|s| s.visibility == Visibility::Hidden);
+        if !is_hidden
+            && is_sensitive_semantic_slot(slot)
+            && let Some([bx, by, bw, bh]) = layout.bounds(slot_idx)
+            && let Some(rect) = clamp_bounds_to_wire_rect(bx, by, bw, bh, max_width, max_height)
+        {
+            rects.push(rect);
+        }
+        if let Some((sr_idx, ShadowMode::Open)) = dom.shadow_root(slot_idx) {
+            if shadow_root_has_slot(dom, sr_idx) {
+                for &child in slot.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+            stack.push(sr_idx);
+        } else {
+            for &child in slot.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    rects
+}
+
+fn clamp_bounds_to_wire_rect(
+    bx: f32,
+    by: f32,
+    bw: f32,
+    bh: f32,
+    max_width: u32,
+    max_height: u32,
+) -> Option<WireRect> {
+    if !bx.is_finite() || !by.is_finite() || !bw.is_finite() || !bh.is_finite() {
+        return None;
+    }
+    let mw = max_width as f32;
+    let mh = max_height as f32;
+    let x0 = bx.floor().clamp(0.0, mw);
+    let y0 = by.floor().clamp(0.0, mh);
+    let x1 = (bx + bw).ceil().clamp(0.0, mw);
+    let y1 = (by + bh).ceil().clamp(0.0, mh);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(WireRect {
+        x: (x0 as u32).min(max_width),
+        y: (y0 as u32).min(max_height),
+        width: ((x1 - x0) as u32).min(max_width),
+        height: ((y1 - y0) as u32).min(max_height),
+    })
 }
 
 fn build_label_for_map(dom: &SlabDom) -> HashMap<&str, String> {

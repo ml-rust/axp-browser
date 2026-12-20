@@ -16,7 +16,9 @@ use crate::js::{
     execute_document_scripts_with_partial,
 };
 use crate::layout::{LayoutTree, compute_layout};
-use crate::project::{find_wire_refs_with_layout, project_snapshot_with_layout};
+use crate::project::{
+    collect_sensitive_wire_rects, find_wire_refs_with_layout, project_snapshot_with_layout,
+};
 use crate::raster::{PaintContext, render_rgba_with_font_resolver};
 use crate::subresource::{CompletedSubresource, SubresourceBuffer};
 
@@ -517,10 +519,14 @@ impl CoreRenderer {
             max_width,
             max_height,
         )?;
+        let (w, h) = (raster.width, raster.height);
+        let sensitive_rects =
+            collect_sensitive_wire_rects(&frame.dom, &frame.layout, &frame.styles, w, h);
         Ok(RendererToHost::CaptureFrame {
-            width: raster.width,
-            height: raster.height,
+            width: w,
+            height: h,
             rgba: raster.rgba,
+            sensitive_rects,
         })
     }
 
@@ -960,6 +966,7 @@ mod tests {
             width,
             height,
             rgba: matched_rgba,
+            ..
         } = renderer
             .capture(matched_id, 640, 360)
             .expect("capture matched doc")
@@ -1318,6 +1325,7 @@ mod tests {
             width,
             height,
             rgba,
+            ..
         } = renderer
             .capture(frame_id, 640, 360)
             .expect("capture bold italic doc")
@@ -1392,6 +1400,7 @@ mod tests {
             width,
             height,
             rgba,
+            ..
         } = renderer
             .capture(frame_id, 640, 360)
             .expect("capture per-elem doc")
