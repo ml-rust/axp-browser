@@ -1,5 +1,7 @@
 //! Hardware video probe, HDR tone-mapping, and lock-free real-time audio bridge.
 
+use std::sync::Arc;
+
 use vidr::{HdrParams, HwBackendInfo, ToneMapOperator, probe_hw_backends, tone_map_scalar};
 use voxr::realtime::{
     AudioHardwareClock, AudioMixer, AudioRingConsumer, AudioRingProducer, StreamId, audio_ring,
@@ -29,7 +31,7 @@ pub fn create_audio_ring(
 /// Real-time audio playback bridge combining `voxr::realtime`'s seqlock hardware
 /// clock and zero-allocation multi-stream mixer.
 pub struct RealtimeAudioBridge {
-    clock: AudioHardwareClock,
+    clock: Arc<AudioHardwareClock>,
     mixer: AudioMixer,
 }
 
@@ -41,8 +43,10 @@ impl RealtimeAudioBridge {
         max_frames: usize,
         max_streams: usize,
     ) -> Result<Self, MediaError> {
-        let clock = AudioHardwareClock::new(sample_rate)
-            .map_err(|_| MediaError::InvalidSampleRate { sample_rate })?;
+        let clock = Arc::new(
+            AudioHardwareClock::new(sample_rate)
+                .map_err(|_| MediaError::InvalidSampleRate { sample_rate })?,
+        );
         let mixer = AudioMixer::new(channels, max_frames, max_streams)
             .map_err(|err| MediaError::ResourceLimit(err.to_string()))?;
         Ok(Self { clock, mixer })
@@ -52,6 +56,12 @@ impl RealtimeAudioBridge {
     #[must_use]
     pub fn clock(&self) -> &AudioHardwareClock {
         &self.clock
+    }
+
+    /// Return a shared handle to the underlying seqlock [`AudioHardwareClock`].
+    #[must_use]
+    pub fn shared_clock(&self) -> Arc<AudioHardwareClock> {
+        Arc::clone(&self.clock)
     }
 
     /// Register a lock-free stream consumer with linear `gain`.

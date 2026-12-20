@@ -7,6 +7,7 @@ use winit::window::Window;
 
 use crate::error::ShellError;
 use crate::gpu_video::{GpuVideoPlane, VideoColorMatrix, VideoRectNdc};
+use crate::webgl2_wgpu::{WebGl2Vertex, WebGl2WgpuPipeline};
 
 /// Alignment required by `wgpu` for `bytes_per_row` in texture uploads.
 pub const COPY_BYTES_PER_ROW_ALIGNMENT: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -164,6 +165,7 @@ pub struct GpuCompositor {
     tex_width: u32,
     tex_height: u32,
     video_plane: GpuVideoPlane,
+    webgl2_pipeline: WebGl2WgpuPipeline,
 }
 
 impl GpuCompositor {
@@ -221,6 +223,7 @@ impl GpuCompositor {
         let (pane_texture, bind_group) =
             create_pane_texture(&device, &bind_group_layout, &sampler, width, height);
         let video_plane = GpuVideoPlane::new(&device, format);
+        let webgl2_pipeline = WebGl2WgpuPipeline::new(&device, format);
 
         Ok(Self {
             surface,
@@ -235,6 +238,7 @@ impl GpuCompositor {
             tex_width: width,
             tex_height: height,
             video_plane,
+            webgl2_pipeline,
         })
     }
 
@@ -326,6 +330,60 @@ impl GpuCompositor {
     /// Clear the active GPU video overlay plane.
     pub fn clear_video_plane(&mut self) {
         self.video_plane.clear();
+    }
+
+    /// Borrow the compositor's [`WebGl2WgpuPipeline`].
+    #[must_use]
+    pub fn webgl2_pipeline(&self) -> &WebGl2WgpuPipeline {
+        &self.webgl2_pipeline
+    }
+
+    /// Render a WebGL2 triangle overlay into an offscreen `wgpu::Texture` matching the
+    /// compositor surface format.
+    pub fn render_webgl2_overlay(
+        &self,
+        vertices: &[WebGl2Vertex],
+        clear_color: [f64; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<wgpu::Texture, ShellError> {
+        if width == 0 || height == 0 {
+            return Err(ShellError::Present(
+                "WebGL2 overlay dimensions must be non-zero".to_owned(),
+            ));
+        }
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if width > max_dim || height > max_dim {
+            return Err(ShellError::Present(format!(
+                "WebGL2 overlay dimensions {width}x{height} exceed device limit {max_dim}"
+            )));
+        }
+        validate_canvas_budget(width, height)
+            .map_err(|err| ShellError::Present(err.to_string()))?;
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("axp-shell-webgl2-overlay"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        self.webgl2_pipeline.render_triangles_to_texture(
+            &self.device,
+            &self.queue,
+            &target,
+            clear_color,
+            vertices,
+        )?;
+        Ok(target)
     }
 
     /// Render the current pane texture to the swapchain surface.

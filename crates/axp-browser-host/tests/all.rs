@@ -5672,3 +5672,57 @@ fn host_subsystems_keyring_round_trips_sync_key_and_saved_password() -> Result<(
 
     Ok(())
 }
+
+#[test]
+fn host_subsystems_load_or_create_sync_root_key_and_login_crud() -> Result<(), HostError> {
+    use axp_browser_host::{FallbackVaultKeyring, HostSubsystems, KeyringBackend, KeyringManager};
+    use zeroize::Zeroizing;
+
+    struct DisabledOsKeyring;
+
+    impl KeyringBackend for DisabledOsKeyring {
+        fn store_secret(
+            &self,
+            _service: &str,
+            _account: &str,
+            _secret: &[u8],
+        ) -> Result<(), HostError> {
+            Err(HostError::Storage("os keyring unavailable".to_owned()))
+        }
+
+        fn load_secret(
+            &self,
+            _service: &str,
+            _account: &str,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+            Err(HostError::Storage("os keyring unavailable".to_owned()))
+        }
+
+        fn delete_secret(&self, _service: &str, _account: &str) -> Result<bool, HostError> {
+            Err(HostError::Storage("os keyring unavailable".to_owned()))
+        }
+    }
+
+    let subsystems = HostSubsystems::new("default")?;
+    let fallback = FallbackVaultKeyring::in_memory(Zeroizing::new([0x5Cu8; 32]))?;
+    subsystems.set_keyring(KeyringManager::with_backends(
+        Box::new(DisabledOsKeyring),
+        fallback,
+    ))?;
+
+    let first = subsystems.load_or_create_sync_root_key("work")?;
+    let second = subsystems.load_or_create_sync_root_key("work")?;
+    assert_eq!(first.as_bytes(), second.as_bytes());
+
+    let account = "bob@example.test";
+    let secret = b"s3cr3t-passphrase";
+    subsystems.save_login_credential(account, secret)?;
+    let loaded = subsystems
+        .load_login_credential(account)?
+        .expect("saved login credential must load");
+    assert_eq!(loaded.as_slice(), secret);
+    assert!(subsystems.delete_login_credential(account)?);
+    assert!(subsystems.load_login_credential(account)?.is_none());
+
+    Ok(())
+}

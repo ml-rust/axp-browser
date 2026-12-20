@@ -318,6 +318,7 @@ impl CoreRenderer {
             focused_slot: None,
             hovered_slot: None,
             pointer_down_slot: None,
+            video_frames: HashMap::new(),
             canvas_frames: built.canvas_frames,
             last_script_error: built.last_script_error,
             console_logs: built.console_logs,
@@ -538,7 +539,7 @@ impl CoreRenderer {
                 doc_font_style.italic,
             ),
             images: Some(&self.image_cache),
-            video_frames: None,
+            video_frames: Some(&frame.video_frames),
             canvas_frames: Some(&frame.canvas_frames),
         };
         let raster = render_rgba_with_font_resolver(

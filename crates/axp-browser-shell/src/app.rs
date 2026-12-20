@@ -1,5 +1,6 @@
 //! Cross-OS `winit` application handler and event loop launcher for the desktop shell.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +19,10 @@ use crate::app_input::{
     apply_context_menu_key, apply_context_menu_pointer, apply_find_bar_key,
     apply_internal_editor_key, apply_primary_shortcut, apply_profile_switcher_key,
     is_new_window_shortcut, save_page_dialog_request, translate_page_key,
+};
+use crate::app_windows::{
+    MAX_SECONDARY_WINDOWS, close_secondary_window, content_damage_rect, create_secondary_window,
+    resolved_control_endpoint, resolved_sideband_endpoint,
 };
 use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
 use crate::chrome_icons::build_browsr_window_icon;
@@ -70,6 +75,7 @@ pub struct ShellApp {
     window_manager: WindowManager,
     file_dialog: Box<dyn FileDialogBackend>,
     window: Option<Arc<Window>>,
+    secondary_windows: HashMap<WindowId, (ShellWindowId, Arc<Window>)>,
     compositor: Option<GpuCompositor>,
     rendr_compositor: Option<RendrShellCompositor>,
     event_loop_proxy: Option<EventLoopProxy<ShellUserEvent>>,
@@ -111,6 +117,7 @@ impl ShellApp {
             window_manager,
             file_dialog: Box::new(OsFileDialogBackend),
             window: None,
+            secondary_windows: HashMap::new(),
             compositor: None,
             rendr_compositor: None,
             event_loop_proxy: None,
@@ -172,6 +179,9 @@ impl ShellApp {
 
     /// Run a frame composite check, skipping rasterization and upload when nothing is dirty.
     pub fn composite_and_upload(&mut self) -> Result<(), ShellError> {
+        let web_pane_only = !self.chrome_dirty
+            && self.last_layout.is_some()
+            && self.last_uploaded_generation != Some(self.web_pane_generation);
         let can_skip = !self.chrome_dirty
             && self.last_layout.is_some()
             && self.last_uploaded_generation == Some(self.web_pane_generation);
@@ -202,19 +212,19 @@ impl ShellApp {
         };
         let _stats =
             rc.sync_frame_with_generation(&layout, &tokens, web_pane, self.web_pane_generation)?;
-        self.last_layout = Some(layout);
-        if let Some(comp) = self.compositor.as_mut() {
-            comp.upload_damage(
+        let damage = if web_pane_only {
+            content_damage_rect(&layout, width, height)
+        } else {
+            DamageRect {
+                x: 0,
+                y: 0,
                 width,
                 height,
-                &rgba,
-                DamageRect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                },
-            )?;
+            }
+        };
+        self.last_layout = Some(layout);
+        if let Some(comp) = self.compositor.as_mut() {
+            comp.upload_damage(width, height, &rgba, damage)?;
         }
         self.chrome_dirty = false;
         self.last_uploaded_generation = Some(self.web_pane_generation);
@@ -246,46 +256,12 @@ impl ShellApp {
         }
     }
 
-    fn resolved_sideband_endpoint(&self) -> Option<SidebandEndpoint> {
-        if let Some(ep) = &self.config.sideband_endpoint {
-            return Some(ep.clone());
-        }
-        #[cfg(target_os = "linux")]
-        {
-            self.config
-                .sideband_socket
-                .clone()
-                .map(SidebandEndpoint::Unix)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
-    }
-
-    fn resolved_control_endpoint(&self) -> Option<ControlEndpoint> {
-        if let Some(ep) = &self.config.control_endpoint {
-            return Some(ep.clone());
-        }
-        #[cfg(unix)]
-        {
-            self.config
-                .control_socket
-                .clone()
-                .map(ControlEndpoint::Unix)
-        }
-        #[cfg(not(unix))]
-        {
-            None
-        }
-    }
-
     fn spawn_sideband_if_configured(&mut self) {
         if self.sideband.is_some() {
             return;
         }
         let (Some(endpoint), Some(token), Some(proxy)) = (
-            self.resolved_sideband_endpoint(),
+            resolved_sideband_endpoint(&self.config),
             self.config.surface_token.clone(),
             self.event_loop_proxy.clone(),
         ) else {
@@ -325,9 +301,26 @@ impl ShellApp {
         }
     }
 
-    fn handle_key_event(&mut self, event: &KeyEvent) {
+    fn handle_key_event(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
         if is_new_window_shortcut(self.modifiers, event) {
-            self.open_new_window();
+            if self.secondary_windows.len() >= MAX_SECONDARY_WINDOWS {
+                self.init_error = Some(ShellError::WindowInit(format!(
+                    "secondary window limit reached (max {MAX_SECONDARY_WINDOWS})"
+                )));
+                self.request_redraw_with_chrome();
+                return;
+            }
+            let sw_id = self.open_new_window();
+            if let Err(err) = create_secondary_window(
+                event_loop,
+                sw_id,
+                self.config.width,
+                self.config.height,
+                &mut self.secondary_windows,
+            ) {
+                self.window_manager.close_window(sw_id);
+                self.init_error = Some(err);
+            }
             self.request_redraw_with_chrome();
             return;
         }
@@ -507,7 +500,7 @@ impl ShellApp {
     fn send_control_command(&mut self, command: ShellControlCommand) {
         if self.control_sender.is_none() {
             let (Some(endpoint), Some(token)) = (
-                self.resolved_control_endpoint(),
+                resolved_control_endpoint(&self.config),
                 self.config.control_token.clone(),
             ) else {
                 return;
@@ -661,11 +654,18 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
         match event {
             WindowEvent::CloseRequested => {
+                if close_secondary_window(
+                    window_id,
+                    &mut self.secondary_windows,
+                    &mut self.window_manager,
+                ) {
+                    return;
+                }
                 self.sideband = None;
                 self.control_sender = None;
                 event_loop.exit();
@@ -712,7 +712,7 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 self.flush_inputs_to_sideband();
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                self.handle_key_event(&event);
+                self.handle_key_event(event_loop, &event);
                 self.flush_inputs_to_sideband();
             }
             WindowEvent::Ime(Ime::Commit(text)) => {

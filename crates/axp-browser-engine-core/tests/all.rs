@@ -3101,3 +3101,65 @@ async fn shaped_bidi_and_cjk_layout_and_capture_end_to_end() -> TestResult {
     renderer_task.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn push_video_frame_composites_pixels_into_capture() -> Result<(), Box<dyn std::error::Error>>
+{
+    let html = "<!doctype html><html><body style=\"margin:0;background:#000000\">\
+        <video id=\"v\" width=\"64\" height=\"64\" style=\"display:block;width:64px;height:64px\"></video>\
+        </body></html>"
+        .to_owned();
+    let dom = parse_html_chunked(&html);
+    let video_slot = dom
+        .iter_slots()
+        .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("video")))
+        .map(|s| s.slot_index)
+        .ok_or("missing video slot")?;
+
+    let mut renderer = CoreRenderer::new();
+    let nav = renderer
+        .handle_command(HostToRenderer::OpenUrl {
+            tab_id: 1,
+            url: "https://example.test/video".to_owned(),
+            html: Some(html),
+            local_storage_seed: Vec::new(),
+        })
+        .await;
+    let frame_id = match nav {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => return Err(format!("unexpected OpenUrl reply: {other:?}").into()),
+    };
+
+    // Push a solid bright green 2x2 RGBA video frame.
+    let mut green = Vec::with_capacity(2 * 2 * 4);
+    for _ in 0..4 {
+        green.extend_from_slice(&[0, 255, 0, 255]);
+    }
+    renderer.push_video_frame(frame_id, video_slot, 2, 2, green)?;
+
+    let cap = renderer
+        .handle_command(HostToRenderer::Capture {
+            frame_id,
+            max_width: 1280,
+            max_height: 720,
+        })
+        .await;
+    match cap {
+        RendererToHost::CaptureFrame {
+            width,
+            height,
+            rgba,
+            ..
+        } => {
+            assert_eq!((width, height), (1280, 720));
+            let px = ((16 * width + 16) * 4) as usize;
+            assert!(
+                rgba[px + 1] > 200 && rgba[px] < 40 && rgba[px + 2] < 40,
+                "expected composited green video pixel, got {:?}",
+                &rgba[px..px + 4]
+            );
+        }
+        other => return Err(format!("unexpected Capture reply: {other:?}").into()),
+    }
+    Ok(())
+}

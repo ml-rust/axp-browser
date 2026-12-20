@@ -38,6 +38,7 @@ pub(super) struct FrameState {
     pub(super) focused_slot: Option<(u32, u32)>,
     pub(super) hovered_slot: Option<(u32, u32)>,
     pub(super) pointer_down_slot: Option<(u32, u32)>,
+    pub(super) video_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     pub(super) canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     pub(super) last_script_error: Option<String>,
     pub(super) console_logs: Vec<String>,
@@ -64,6 +65,7 @@ impl FrameState {
         if let Some(actor) = self.js_actor.as_mut() {
             actor.reset_epoch(self.document_epoch);
         }
+        self.video_frames.clear();
         self.canvas_frames.clear();
     }
 

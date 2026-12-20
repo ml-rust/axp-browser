@@ -255,3 +255,70 @@ fn clearkey_cdm_jwk_aes128_ctr_roundtrip_and_external_boundary() -> Result<(), M
     assert!(matches!(missing_wv, Err(MediaError::Unsupported(_))));
     Ok(())
 }
+
+#[test]
+fn live_media_pipeline_clearkey_and_audio_playback_pump_end_to_end() -> Result<(), MediaError> {
+    use std::time::{Duration, Instant};
+
+    use axp_browser_media::{
+        CdmAdapter, ClearKeyCdm, LiveMediaPipeline, MediaReadyState, StreamingDemuxFormat,
+        aes128_ctr_apply,
+    };
+    use voxr::realtime::{AudioOutConfig, MemoryAudioSink};
+
+    let kid: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let key: [u8; 16] = core::array::from_fn(|i| 0x10 + i as u8);
+    let iv = [0x02u8; 16];
+    let license =
+        r#"{"keys":[{"kty":"oct","kid":"AAECAwQFBgcICQoLDA0ODw","k":"EBESExQVFhcYGRobHB0eHw"}]}"#;
+
+    let mut cdm = ClearKeyCdm::new();
+    let session_id = cdm.create_session(b"init-data")?;
+    assert_eq!(cdm.update_license(&session_id, license.as_bytes())?, 1);
+
+    let mut pipeline = LiveMediaPipeline::new(
+        StreamingDemuxFormat::FragmentedMp4,
+        64 * 1024,
+        48_000,
+        2,
+        1024,
+        8,
+    )?;
+    pipeline.attach_clearkey_cdm(cdm);
+
+    // Encrypt a minimal ftyp box with ClearKey AES-128-CTR and pump it into MSE.
+    let ftyp = [
+        0u8, 0, 0, 16, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0,
+    ];
+    let mut encrypted = ftyp.to_vec();
+    aes128_ctr_apply(&key, &iv, &mut encrypted);
+    let summary = pipeline.push_encrypted_mse_segment(&session_id, &kid, &iv, &encrypted)?;
+    assert_eq!(summary.bytes_ingested, ftyp.len());
+    assert!(summary.ready_state >= MediaReadyState::HaveMetadata);
+
+    // Start AudioPlaybackPump backed by MemoryAudioSink and verify clock advances.
+    let cfg = AudioOutConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        buffer_frames: 64,
+    };
+    let sink =
+        MemoryAudioSink::new(cfg, 512).map_err(|err| MediaError::InvalidState(err.to_string()))?;
+    let capture = sink.capture();
+    pipeline.play();
+    pipeline.start_audio_playback(Box::new(sink))?;
+    assert!(pipeline.is_audio_playback_running());
+
+    let pcm = vec![0.5f32; 128 * 2];
+    assert_eq!(pipeline.push_decoded_audio_pcm(&pcm)?, pcm.len());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pipeline.audio_clock_pts_us() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pipeline.stop_audio_playback();
+    assert!(!pipeline.is_audio_playback_running());
+    assert!(pipeline.audio_clock_pts_us() > 0);
+    assert!(capture.frames_captured() >= 128);
+    Ok(())
+}

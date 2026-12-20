@@ -15,9 +15,10 @@ use axp_browser_sync::{
     SyncMode, WebDavBackend,
 };
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::error::HostError;
-use crate::server::validate_profile_id;
+use crate::server::{HostSubsystems, validate_profile_id};
 
 const SYNC_KEY_FILE: &str = "master.key";
 const SYNC_STATE_FILE: &str = "state.json";
@@ -234,13 +235,22 @@ fn execute_sync(
     let sync_dir = profile_sync_dir(data_dir, profile_id);
     let key_path = sync_dir.join(SYNC_KEY_FILE);
     let state_path = sync_dir.join(SYNC_STATE_FILE);
-    if !path_exists_no_symlink(&key_path)? || !path_exists_no_symlink(&state_path)? {
+    if !path_exists_no_symlink(&state_path)? {
         return Err(HostError::InvalidParams(format!(
             "sync not initialized for profile `{profile_id}`; run `axp-browser sync init` first"
         )));
     }
 
-    let master_key = load_master_key(&key_path)?;
+    let master_key = if path_exists_no_symlink(&key_path)? {
+        load_master_key(&key_path)?
+    } else if matches!(op, SyncOp::Pull) {
+        return Err(HostError::InvalidParams(format!(
+            "missing sync key `{}` for profile `{profile_id}`; cannot pull without existing key",
+            key_path.display()
+        )));
+    } else {
+        HostSubsystems::new(profile_id)?.load_or_create_sync_root_key(profile_id)?
+    };
     let mut state = load_sync_state(&state_path)?;
 
     let report = match backend {
@@ -408,15 +418,19 @@ fn status_from_state(
 
 fn load_master_key(path: &Path) -> Result<MasterSyncKey, HostError> {
     reject_symlink(path)?;
-    let bytes = fs::read(path)
-        .map_err(|err| HostError::Storage(format!("failed to read sync key: {err}")))?;
-    let raw: [u8; SYNC_KEY_LEN] = bytes.try_into().map_err(|_| {
-        HostError::Storage(format!(
+    let bytes = Zeroizing::new(
+        fs::read(path)
+            .map_err(|err| HostError::Storage(format!("failed to read sync key: {err}")))?,
+    );
+    if bytes.len() != SYNC_KEY_LEN {
+        return Err(HostError::Storage(format!(
             "invalid sync key length in `{}` (expected {SYNC_KEY_LEN} bytes)",
             path.display()
-        ))
-    })?;
-    Ok(MasterSyncKey::from_bytes(raw))
+        )));
+    }
+    let mut raw = Zeroizing::new([0u8; SYNC_KEY_LEN]);
+    raw.copy_from_slice(&bytes);
+    Ok(MasterSyncKey::from_bytes(*raw))
 }
 
 fn load_sync_state(path: &Path) -> Result<PersistedSyncState, HostError> {

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axp_browser_ai::AiRouter;
 use axp_browser_ext::ExtensionBroker;
 use axp_browser_proto::AiMode;
-use axp_browser_sync::{LocalDirBackend, SyncEngine};
+use axp_browser_sync::{LocalDirBackend, MasterSyncKey, SYNC_KEY_LEN, SyncEngine};
 use zeroize::Zeroizing;
 
 use crate::backend_router::EngineBackendRouter;
@@ -17,6 +17,28 @@ use crate::permissions::AgentGrantBroker;
 
 const KEYRING_SYNC_SERVICE: &str = "axp-browser-sync-root-key";
 const KEYRING_PASSWORD_SERVICE: &str = "axp-browser-passwords";
+const MAX_CREDENTIAL_ACCOUNT_BYTES: usize = 512;
+const MAX_CREDENTIAL_SECRET_BYTES: usize = 16 * 1024;
+
+fn validate_credential_account(account: &str) -> Result<(), HostError> {
+    if account.is_empty() || account.len() > MAX_CREDENTIAL_ACCOUNT_BYTES {
+        return Err(HostError::InvalidParams(format!(
+            "credential account length {} out of bounds (1..={MAX_CREDENTIAL_ACCOUNT_BYTES})",
+            account.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_credential_secret(secret: &[u8]) -> Result<(), HostError> {
+    if secret.len() > MAX_CREDENTIAL_SECRET_BYTES {
+        return Err(HostError::InvalidParams(format!(
+            "credential secret length {} exceeds limit {MAX_CREDENTIAL_SECRET_BYTES}",
+            secret.len()
+        )));
+    }
+    Ok(())
+}
 
 /// Shared container holding host policy, routing, extension, AI, sync, and keyring subsystems.
 pub struct HostSubsystems {
@@ -154,6 +176,12 @@ impl HostSubsystems {
 
     /// Store a 32-byte `SyncScheduler` root key for `profile_id` via [`KeyringManager`].
     pub fn store_sync_root_key(&self, profile_id: &str, root_key: &[u8]) -> Result<(), HostError> {
+        if root_key.len() != SYNC_KEY_LEN {
+            return Err(HostError::InvalidParams(format!(
+                "invalid sync root key length for profile `{profile_id}` (expected {SYNC_KEY_LEN} bytes, got {})",
+                root_key.len()
+            )));
+        }
         let guard = self
             .keyring
             .lock()
@@ -173,8 +201,56 @@ impl HostSubsystems {
         guard.load_secret(KEYRING_SYNC_SERVICE, profile_id)
     }
 
+    /// Load the 32-byte `SyncScheduler` root key for `profile_id` from [`KeyringManager`],
+    /// generating and persisting a random key if none is stored yet.
+    pub fn load_or_create_sync_root_key(
+        &self,
+        profile_id: &str,
+    ) -> Result<MasterSyncKey, HostError> {
+        if let Some(existing) = self.load_sync_root_key(profile_id)? {
+            if existing.len() != SYNC_KEY_LEN {
+                return Err(HostError::Storage(format!(
+                    "invalid stored sync root key length for profile `{profile_id}` (expected {SYNC_KEY_LEN} bytes)"
+                )));
+            }
+            let mut raw = Zeroizing::new([0u8; SYNC_KEY_LEN]);
+            raw.copy_from_slice(existing.as_slice());
+            return Ok(MasterSyncKey::from_bytes(*raw));
+        }
+        let mut raw = Zeroizing::new([0u8; SYNC_KEY_LEN]);
+        getrandom::fill(&mut *raw)
+            .map_err(|err| HostError::Entropy(format!("generate sync root key: {err}")))?;
+        self.store_sync_root_key(profile_id, &*raw)?;
+        Ok(MasterSyncKey::from_bytes(*raw))
+    }
+
+    /// Store a `browsr://passwords` login credential for `account` via [`KeyringManager`].
+    pub fn save_login_credential(&self, account: &str, secret: &[u8]) -> Result<(), HostError> {
+        self.store_saved_password(account, secret)
+    }
+
+    /// Load a `browsr://passwords` login credential for `account` via [`KeyringManager`].
+    pub fn load_login_credential(
+        &self,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+        self.load_saved_password(account)
+    }
+
+    /// Delete a `browsr://passwords` login credential for `account` via [`KeyringManager`].
+    pub fn delete_login_credential(&self, account: &str) -> Result<bool, HostError> {
+        validate_credential_account(account)?;
+        let guard = self
+            .keyring
+            .lock()
+            .map_err(|_| HostError::Server("keyring lock poisoned".to_owned()))?;
+        guard.delete_secret(KEYRING_PASSWORD_SERVICE, account)
+    }
+
     /// Store a `browsr://passwords` secret for `account` via [`KeyringManager`].
     pub fn store_saved_password(&self, account: &str, secret: &[u8]) -> Result<(), HostError> {
+        validate_credential_account(account)?;
+        validate_credential_secret(secret)?;
         let guard = self
             .keyring
             .lock()
@@ -187,6 +263,7 @@ impl HostSubsystems {
         &self,
         account: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+        validate_credential_account(account)?;
         let guard = self
             .keyring
             .lock()

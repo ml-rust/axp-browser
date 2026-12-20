@@ -5,6 +5,7 @@ mod a11y;
 mod ai_drawer;
 mod app;
 mod app_input;
+mod app_windows;
 mod bookmarks;
 mod chrome;
 mod chrome_find_bar;

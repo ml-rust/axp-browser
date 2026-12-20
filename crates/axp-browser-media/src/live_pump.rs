@@ -3,16 +3,21 @@
 use std::collections::VecDeque;
 
 use containr::{OwnedPacket, TrackKind};
-use voxr::realtime::{AudioRingProducer, StreamId};
+use voxr::realtime::{
+    AudioOutConfig, AudioOutSink, AudioPlaybackPump, AudioRingProducer, MIN_BUFFER_FRAMES, StreamId,
+};
 
 use crate::audio_video_bridge::{RealtimeAudioBridge, create_audio_ring};
 use crate::demux_bridge::{StreamingDemuxFormat, StreamingDemuxer};
+use crate::eme::{CdmAdapter, ClearKeyCdm};
 use crate::error::MediaError;
 use crate::playback::MediaPlaybackSession;
 use crate::video_frame::VideoPlaneFrame;
 
 /// Maximum number of demuxed packets retained in the pipeline staging queue.
 pub const MAX_DEMUXED_PACKETS: usize = 1_024;
+/// Maximum allowed ciphertext size for a single encrypted MSE segment push.
+pub const MAX_ENCRYPTED_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
 /// Fallback byte-rate estimate used to advance `buffered_end_us` before packet timestamps arrive.
 const FALLBACK_BYTES_PER_SECOND: u64 = 65_536;
 /// Duration threshold in microseconds for transitioning to `HaveEnoughData`.
@@ -63,11 +68,21 @@ pub struct LiveMediaPipeline {
     session: MediaPlaybackSession,
     sample_rate: u32,
     channels: u16,
+    ring_capacity_samples: usize,
+    playback_pump: Option<AudioPlaybackPump>,
+    playback_producer: Option<AudioRingProducer>,
+    clearkey_cdm: Option<ClearKeyCdm>,
     bytes_ingested: usize,
     buffered_end_us: u64,
     duration_us: Option<u64>,
     ready_state: MediaReadyState,
     demuxed_packets: VecDeque<OwnedPacket>,
+}
+
+impl Drop for LiveMediaPipeline {
+    fn drop(&mut self) {
+        self.stop_audio_playback();
+    }
 }
 
 impl LiveMediaPipeline {
@@ -99,12 +114,86 @@ impl LiveMediaPipeline {
             session,
             sample_rate,
             channels,
+            ring_capacity_samples,
+            playback_pump: None,
+            playback_producer: None,
+            clearkey_cdm: None,
             bytes_ingested: 0,
             buffered_end_us: 0,
             duration_us: None,
             ready_state: MediaReadyState::HaveNothing,
             demuxed_packets: VecDeque::new(),
         })
+    }
+
+    /// Start background audio playback draining into `sink` and advancing the shared
+    /// `AudioHardwareClock`.
+    pub fn start_audio_playback(
+        &mut self,
+        sink: Box<dyn AudioOutSink + Send>,
+    ) -> Result<(), MediaError> {
+        self.stop_audio_playback();
+        let ch = usize::from(self.channels);
+        let buffer_frames = (self.ring_capacity_samples / ch).clamp(MIN_BUFFER_FRAMES, 512);
+        let config = AudioOutConfig {
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            buffer_frames,
+        };
+        let min_ring_samples = buffer_frames.saturating_mul(ch).saturating_mul(2);
+        let ring_cap = self.ring_capacity_samples.max(min_ring_samples);
+        let (producer, consumer) = create_audio_ring(ring_cap)?;
+        let pump =
+            AudioPlaybackPump::start(config, consumer, self.audio_bridge.shared_clock(), sink)
+                .map_err(|err| MediaError::InvalidState(err.to_string()))?;
+        self.playback_producer = Some(producer);
+        self.playback_pump = Some(pump);
+        Ok(())
+    }
+
+    /// Stop and join the background audio playback pump thread, if running.
+    pub fn stop_audio_playback(&mut self) {
+        if let Some(mut pump) = self.playback_pump.take() {
+            pump.stop();
+        }
+        self.playback_producer = None;
+    }
+
+    /// Return `true` while the background audio playback pump thread is running.
+    #[must_use]
+    pub fn is_audio_playback_running(&self) -> bool {
+        self.playback_pump
+            .as_ref()
+            .is_some_and(AudioPlaybackPump::is_running)
+    }
+
+    /// Attach a [`ClearKeyCdm`] used by [`Self::push_encrypted_mse_segment`].
+    pub fn attach_clearkey_cdm(&mut self, cdm: ClearKeyCdm) {
+        self.clearkey_cdm = Some(cdm);
+    }
+
+    /// Decrypt an AES-128-CTR encrypted MSE segment with the attached [`ClearKeyCdm`]
+    /// and push the plaintext container bytes into [`Self::push_mse_segment`].
+    pub fn push_encrypted_mse_segment(
+        &mut self,
+        session_id: &str,
+        key_id: &[u8; 16],
+        iv: &[u8; 16],
+        ciphertext: &[u8],
+    ) -> Result<DemuxSegmentSummary, MediaError> {
+        let cdm = self
+            .clearkey_cdm
+            .as_ref()
+            .ok_or_else(|| MediaError::InvalidState("no ClearKey CDM attached".to_owned()))?;
+        if ciphertext.len() > MAX_ENCRYPTED_SEGMENT_BYTES {
+            return Err(MediaError::ResourceLimit(format!(
+                "encrypted MSE segment size {} exceeds limit {MAX_ENCRYPTED_SEGMENT_BYTES}",
+                ciphertext.len()
+            )));
+        }
+        let mut plaintext = ciphertext.to_vec();
+        cdm.decrypt_sample(session_id, key_id, iv, &mut plaintext)?;
+        self.push_mse_segment(&plaintext)
     }
 
     /// Push raw MSE container segment bytes through `StreamingDemuxer`, drain available
@@ -126,8 +215,11 @@ impl LiveMediaPipeline {
         Ok(summary)
     }
 
-    /// Push decoded interleaved `f32` PCM samples into the lock-free `voxr` SPSC ring buffer
-    /// and advance the `AudioHardwareClock` by the number of pushed frames.
+    /// Push decoded interleaved `f32` PCM samples into the lock-free `voxr` SPSC ring buffer.
+    ///
+    /// When [`Self::start_audio_playback`] is active, samples route directly to the background
+    /// playback pump which advances `AudioHardwareClock` as frames reach the sink. Otherwise
+    /// samples enter the pull mixer ring and advance the clock immediately.
     pub fn push_decoded_audio_pcm(&mut self, pcm: &[f32]) -> Result<usize, MediaError> {
         let ch = usize::from(self.channels);
         if !pcm.len().is_multiple_of(ch) {
@@ -136,9 +228,14 @@ impl LiveMediaPipeline {
                 actual: pcm.len(),
             });
         }
-        let pushed = self.audio_producer.push_slice(pcm);
-        let frames = u64::try_from(pushed / ch).unwrap_or(0);
-        self.audio_bridge.clock().advance(frames);
+        let pushed = if let Some(producer) = self.playback_producer.as_mut() {
+            producer.push_slice(pcm)
+        } else {
+            let count = self.audio_producer.push_slice(pcm);
+            let frames = u64::try_from(count / ch).unwrap_or(0);
+            self.audio_bridge.clock().advance(frames);
+            count
+        };
         let clock_pts = self.audio_clock_pts_us();
         if clock_pts > self.buffered_end_us {
             self.buffered_end_us = clock_pts;

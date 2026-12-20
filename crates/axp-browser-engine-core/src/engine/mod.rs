@@ -10,6 +10,7 @@ mod frame_state;
 mod ime;
 mod input;
 mod ipc_loop;
+mod media_frames;
 mod navigation;
 mod renderer;
 mod repl;
