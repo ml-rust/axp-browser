@@ -379,10 +379,17 @@ pub(super) fn el_get_node_name(
 }
 
 pub(super) fn el_get_owner_doc(
-    _this: &JsValue,
+    this: &JsValue,
     _args: &[JsValue],
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
+    if let Ok(handle) = require_live_handle(this, ctx)
+        && let Some(doc_id) = handle.doc_id
+    {
+        let frame_gen =
+            with_bridge(ctx, |st| st.child_frames.get(&doc_id).map(|c| c.generation))?.unwrap_or(0);
+        return Ok(crate::js::iframe::get_or_create_child_document(ctx, doc_id, frame_gen)?.into());
+    }
     ctx.global_object()
         .get(boa_engine::js_string!("document"), ctx)
 }
