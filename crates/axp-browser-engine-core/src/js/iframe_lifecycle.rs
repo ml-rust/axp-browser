@@ -18,7 +18,8 @@ use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::{
     ABOUT_BLANK_HTML, ChildListener, ChildWindowHandle, ChildWindowStore, ensure_child_frame_doc,
-    get_or_create_child_document, get_or_create_child_window, read_doc_id, swap_active_doc,
+    get_or_create_child_document, get_or_create_child_window, lookup_frame_origin, read_doc_id,
+    swap_active_doc,
 };
 use crate::js::modules::{ImportMapModuleLoader, evaluate_module_source_with_loader};
 
@@ -26,7 +27,7 @@ fn require_child_window_key(this: &JsValue) -> JsResult<(u32, u32)> {
     this.as_object()
         .and_then(|o| {
             o.downcast_ref::<ChildWindowHandle>()
-                .map(|h| (h.iframe_slot, h.generation))
+                .map(|h| (h.doc_id, h.generation))
         })
         .ok_or_else(|| {
             JsNativeError::typ()
@@ -128,6 +129,31 @@ pub(crate) fn child_window_dispatch_event(
     Ok(JsValue::from(!prevented))
 }
 
+fn find_last_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    (0..=h.len() - n.len())
+        .rev()
+        .find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    find_last_ascii_ci(haystack, needle).is_some()
+}
+
+fn has_unclosed_script(html: &str) -> bool {
+    match find_last_ascii_ci(html, "<script") {
+        None => false,
+        Some(open_pos) => match find_last_ascii_ci(html, "</script") {
+            None => true,
+            Some(close_pos) => open_pos > close_pos,
+        },
+    }
+}
+
 pub(crate) fn child_doc_open(
     this: &JsValue,
     _args: &[JsValue],
@@ -136,18 +162,26 @@ pub(crate) fn child_doc_open(
     let Some(doc_id) = read_doc_id(this) else {
         return Ok(this.clone());
     };
-    with_bridge(context, |state| {
-        if let Some(child) = state.child_frames.get_mut(&doc_id) {
-            child.write_buf.clear();
-            let empty = parse_html_chunked(ABOUT_BLANK_HTML);
-            if state.active_doc == Some(doc_id) {
-                state.dom = empty;
-            } else {
-                child.dom = empty;
-            }
-            state.dom_mutated = true;
+    let generation = with_bridge(context, |state| {
+        let child = state.child_frames.get_mut(&doc_id)?;
+        child.write_buf.clear();
+        child.loaded = false;
+        let frame_gen = child.generation;
+        let empty = parse_html_chunked(ABOUT_BLANK_HTML);
+        if state.active_doc == Some(doc_id) {
+            state.dom = empty;
+        } else {
+            child.dom = empty;
         }
+        state.dom_mutated = true;
+        Some(frame_gen)
     })?;
+    if let Some(frame_gen) = generation
+        && let Some(store) = context.get_data::<ChildWindowStore>()
+        && let Ok(mut counts) = store.executed_script_counts.try_borrow_mut()
+    {
+        counts.remove(&(doc_id, frame_gen));
+    }
     Ok(this.clone())
 }
 
@@ -164,19 +198,49 @@ pub(crate) fn child_doc_write(
         chunk.push_str(&arg.to_string(context)?.to_std_string_escaped());
     }
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    with_bridge(context, |state| {
+    let should_flush = with_bridge(context, |state| {
         if let Some(child) = state.child_frames.get_mut(&doc_id)
             && child.write_buf.len().saturating_add(chunk.len()) <= max_bytes
         {
             child.write_buf.push_str(&chunk);
+            return contains_ascii_ci(&chunk, "</script")
+                || contains_ascii_ci(&chunk, "</body>")
+                || contains_ascii_ci(&chunk, "</html>");
         }
+        false
     })?;
+    if should_flush {
+        flush_child_doc(context, doc_id, false)?;
+    }
     Ok(JsValue::undefined())
 }
 
 enum ChildScriptEntry {
     Inline(String),
     External(String),
+}
+
+fn collect_child_scripts(parsed: &crate::dom::SlabDom) -> Vec<ChildScriptEntry> {
+    parsed
+        .iter_slots()
+        .filter(|s| {
+            s.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
+                && s.attr("type").is_none_or(|t| {
+                    let l = t.trim().to_ascii_lowercase();
+                    l.is_empty() || l.contains("javascript") || l == "module"
+                })
+        })
+        .filter_map(|s| match s.attr("src") {
+            Some(src) => {
+                let trimmed = src.trim();
+                (!trimmed.is_empty()).then(|| ChildScriptEntry::External(trimmed.to_owned()))
+            }
+            None => {
+                let text = parsed.text_content(s.slot_index);
+                (!text.trim().is_empty()).then_some(ChildScriptEntry::Inline(text))
+            }
+        })
+        .collect()
 }
 
 fn resolve_child_script_src(context: &Context, src: &str, max_bytes: usize) -> Option<String> {
@@ -196,6 +260,100 @@ fn resolve_child_script_src(context: &Context, src: &str, max_bytes: usize) -> O
     None
 }
 
+fn flush_child_doc(context: &mut Context, doc_id: u32, is_closing: bool) -> JsResult<()> {
+    let info = with_bridge(context, |state| {
+        let max_bytes = state.limits.max_string_bytes;
+        let child = state.child_frames.get_mut(&doc_id)?;
+        let html = if is_closing {
+            std::mem::take(&mut child.write_buf)
+        } else {
+            child.write_buf.clone()
+        };
+        if html.is_empty() {
+            return None;
+        }
+        let parsed = parse_html_chunked(&html);
+        let scripts = collect_child_scripts(&parsed);
+        let complete_count = if !is_closing && has_unclosed_script(&html) {
+            scripts.len().saturating_sub(1)
+        } else {
+            scripts.len()
+        };
+        let generation = child.generation;
+        if state.active_doc == Some(doc_id) {
+            state.dom = parsed;
+        } else {
+            child.dom = parsed;
+        }
+        state.dom_mutated = true;
+        Some((generation, max_bytes, scripts, complete_count))
+    })?;
+    let Some((generation, max_bytes, scripts, complete_count)) = info else {
+        return Ok(());
+    };
+    let already_executed = context
+        .get_data::<ChildWindowStore>()
+        .and_then(|store| store.executed_script_counts.try_borrow().ok())
+        .and_then(|counts| counts.get(&(doc_id, generation)).copied())
+        .unwrap_or(0);
+    if complete_count <= already_executed {
+        return Ok(());
+    }
+    if let Some(store) = context.get_data::<ChildWindowStore>()
+        && let Ok(mut counts) = store.executed_script_counts.try_borrow_mut()
+    {
+        counts.insert((doc_id, generation), complete_count);
+    }
+    let mut batch = Vec::new();
+    for entry in scripts
+        .into_iter()
+        .take(complete_count)
+        .skip(already_executed)
+    {
+        let source = match entry {
+            ChildScriptEntry::Inline(code) => Some(code),
+            ChildScriptEntry::External(src) => resolve_child_script_src(context, &src, max_bytes),
+        };
+        if let Some(code) = source
+            && !code.trim().is_empty()
+        {
+            batch.push(code);
+        }
+    }
+    if !batch.is_empty() {
+        let combined = batch.join("\n;\n");
+        if let Err(err) = eval_child_script_in_context(context, doc_id, generation, &combined) {
+            report_child_script_error(context, doc_id, generation, err);
+        }
+    }
+    Ok(())
+}
+
+fn report_child_script_error(
+    context: &mut Context,
+    doc_id: u32,
+    generation: u32,
+    err: boa_engine::JsError,
+) {
+    let Ok(child_win) = get_or_create_child_window(context, doc_id, generation) else {
+        return;
+    };
+    let Ok(onerror) = child_win.get(js_string!("onerror"), context) else {
+        return;
+    };
+    if let Some(cb) = onerror.as_object().filter(|o| o.is_callable()) {
+        let msg = JsValue::from(JsString::from(err.to_string()));
+        let empty = JsValue::from(js_string!(""));
+        let zero = JsValue::from(0);
+        let err_val = err.to_opaque(context);
+        let _ = cb.call(
+            &child_win.into(),
+            &[msg, empty, zero.clone(), zero, err_val],
+            context,
+        );
+    }
+}
+
 pub(crate) fn child_doc_close(
     this: &JsValue,
     _args: &[JsValue],
@@ -204,55 +362,7 @@ pub(crate) fn child_doc_close(
     let Some(doc_id) = read_doc_id(this) else {
         return Ok(JsValue::undefined());
     };
-    let info = with_bridge(context, |state| {
-        let max_bytes = state.limits.max_string_bytes;
-        let child = state.child_frames.get_mut(&doc_id)?;
-        let html = std::mem::take(&mut child.write_buf);
-        let parsed = parse_html_chunked(&html);
-        let scripts: Vec<ChildScriptEntry> = parsed
-            .iter_slots()
-            .filter(|s| {
-                s.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
-                    && s.attr("type").is_none_or(|t| {
-                        let l = t.trim().to_ascii_lowercase();
-                        l.is_empty() || l.contains("javascript") || l == "module"
-                    })
-            })
-            .filter_map(|s| match s.attr("src") {
-                Some(src) => {
-                    let trimmed = src.trim();
-                    (!trimmed.is_empty()).then(|| ChildScriptEntry::External(trimmed.to_owned()))
-                }
-                None => {
-                    let text = parsed.text_content(s.slot_index);
-                    (!text.trim().is_empty()).then_some(ChildScriptEntry::Inline(text))
-                }
-            })
-            .collect();
-        let generation = child.generation;
-        if state.active_doc == Some(doc_id) {
-            state.dom = parsed;
-        } else {
-            child.dom = parsed;
-        }
-        state.dom_mutated = true;
-        Some((generation, max_bytes, scripts))
-    })?;
-    if let Some((generation, max_bytes, scripts)) = info {
-        for entry in scripts {
-            let source = match entry {
-                ChildScriptEntry::Inline(code) => Some(code),
-                ChildScriptEntry::External(src) => {
-                    resolve_child_script_src(context, &src, max_bytes)
-                }
-            };
-            if let Some(code) = source
-                && !code.trim().is_empty()
-            {
-                let _ = eval_child_script_in_context(context, doc_id, generation, &code);
-            }
-        }
-    }
+    flush_child_doc(context, doc_id, true)?;
     Ok(JsValue::undefined())
 }
 
@@ -309,20 +419,20 @@ pub(crate) fn child_window_eval(
         .get_or_undefined(0)
         .to_string(context)?
         .to_std_string_escaped();
-    eval_child_script_in_context(context, handle.iframe_slot, handle.generation, &code)
+    eval_child_script_in_context(context, handle.doc_id, handle.generation, &code)
 }
 
-/// Evaluate `source` scoped to child iframe `(iframe_slot, generation)`.
+/// Evaluate `source` scoped to child iframe `(doc_id, generation)`.
 pub(crate) fn eval_child_script_in_context(
     context: &mut Context,
-    iframe_slot: u32,
+    doc_id: u32,
     generation: u32,
     source: &str,
 ) -> JsResult<JsValue> {
-    let child_win = get_or_create_child_window(context, iframe_slot, generation)?;
+    let child_win = get_or_create_child_window(context, doc_id, generation)?;
     let prev_doc = with_bridge(context, |state| {
-        ensure_child_frame_doc(state, iframe_slot, generation);
-        swap_active_doc(state, Some(iframe_slot))
+        ensure_child_frame_doc(state, doc_id, generation);
+        swap_active_doc(state, Some(doc_id))
     })?;
     let global = context.global_object();
     let slot_key = js_string!("__axp_child_win");
@@ -453,24 +563,24 @@ pub(crate) fn dispatch_iframe_lifecycle_and_load(
     fire_parent_iframe_onload(context, iframe_slot, generation)
 }
 
-fn fire_parent_iframe_onload(
-    context: &mut Context,
-    iframe_slot: u32,
-    generation: u32,
-) -> JsResult<()> {
+fn fire_parent_iframe_onload(context: &mut Context, doc_id: u32, generation: u32) -> JsResult<()> {
+    let (parent_doc_id, iframe_slot) = lookup_frame_origin(context, doc_id);
     let parent_handle = ElementHandle {
         slot: iframe_slot,
         generation,
-        doc_id: None,
+        doc_id: parent_doc_id,
     };
     let iframe_val: JsValue = make_element_object(parent_handle.clone(), context).into();
     let inline_onload = with_bridge(context, |state| {
-        state
+        let prev = swap_active_doc(state, parent_doc_id);
+        let out = state
             .dom
             .get_checked(iframe_slot, generation)
             .and_then(|node| node.attr("onload"))
             .map(str::to_owned)
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty());
+        let _ = swap_active_doc(state, prev);
+        out
     })?;
     if let Some(src) = inline_onload {
         let _ = context.eval(Source::from_bytes(src.as_str()))?;
@@ -479,7 +589,7 @@ fn fire_parent_iframe_onload(
         .get_data::<ChildWindowStore>()
         .and_then(|store| store.onload_handlers.try_borrow().ok())
         .and_then(|map| {
-            map.get(&iframe_slot)
+            map.get(&doc_id)
                 .filter(|(g, _)| *g == generation)
                 .map(|(_, cb)| cb.clone())
         });

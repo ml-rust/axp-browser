@@ -64,6 +64,10 @@ pub(crate) struct DocumentHandle {
     pub(crate) doc_id: Option<u32>,
 }
 
+/// Base offset for synthetic `doc_id`s assigned to nested `<iframe>` documents
+/// so they never collide with top-level `SlabDom` slot indices.
+pub(crate) const NESTED_DOC_ID_BASE: u32 = 0x8000_0000;
+
 /// Native object data attached to every child `window` object.
 #[derive(Clone, Debug, PartialEq, Eq, Trace, Finalize, JsData)]
 pub(crate) struct ChildWindowHandle {
@@ -71,6 +75,10 @@ pub(crate) struct ChildWindowHandle {
     pub(crate) iframe_slot: u32,
     #[unsafe_ignore_trace]
     pub(crate) generation: u32,
+    #[unsafe_ignore_trace]
+    pub(crate) doc_id: u32,
+    #[unsafe_ignore_trace]
+    pub(crate) parent_doc_id: Option<u32>,
 }
 
 /// Per-child-iframe lifecycle listener entry stored inside [`ChildWindowStore`].
@@ -89,6 +97,54 @@ pub(crate) struct ChildWindowStore {
     pub(crate) documents: GcRefCell<HashMap<u32, (u32, JsObject)>>,
     pub(crate) onload_handlers: GcRefCell<HashMap<u32, (u32, JsObject)>>,
     pub(crate) listeners: GcRefCell<HashMap<(u32, u32), Vec<ChildListener>>>,
+    /// Maps `(parent_doc_id, iframe_slot)` to a collision-free synthetic `doc_id`.
+    pub(crate) nested_ids: GcRefCell<HashMap<(u32, u32), u32>>,
+    /// Reverse map from `doc_id` to `(parent_doc_id, iframe_slot)`.
+    pub(crate) frame_origins: GcRefCell<HashMap<u32, (Option<u32>, u32)>>,
+    /// Count of `<script>` elements already executed per `(doc_id, generation)` via `document.write`.
+    pub(crate) executed_script_counts: GcRefCell<HashMap<(u32, u32), usize>>,
+}
+
+/// Resolve the collision-free `doc_id` for an `<iframe>` at `(parent_doc_id, iframe_slot)`.
+///
+/// Top-level iframes (`parent_doc_id == None`) keep `doc_id == iframe_slot` for full
+/// compatibility with host/engine callers. Nested iframes receive a monotonic ID
+/// starting at [`NESTED_DOC_ID_BASE`].
+pub(crate) fn resolve_child_doc_id(
+    context: &Context,
+    parent_doc_id: Option<u32>,
+    iframe_slot: u32,
+) -> u32 {
+    let Some(parent_id) = parent_doc_id else {
+        return iframe_slot;
+    };
+    let Some(store) = context.get_data::<ChildWindowStore>() else {
+        return NESTED_DOC_ID_BASE | iframe_slot;
+    };
+    let doc_id = if let Ok(mut nested) = store.nested_ids.try_borrow_mut() {
+        if let Some(&existing) = nested.get(&(parent_id, iframe_slot)) {
+            existing
+        } else {
+            let next = NESTED_DOC_ID_BASE.wrapping_add(nested.len() as u32);
+            nested.insert((parent_id, iframe_slot), next);
+            next
+        }
+    } else {
+        NESTED_DOC_ID_BASE | iframe_slot
+    };
+    if let Ok(mut origins) = store.frame_origins.try_borrow_mut() {
+        origins.insert(doc_id, (Some(parent_id), iframe_slot));
+    }
+    doc_id
+}
+
+/// Look up `(parent_doc_id, iframe_slot)` for a previously resolved child `doc_id`.
+pub(crate) fn lookup_frame_origin(context: &Context, doc_id: u32) -> (Option<u32>, u32) {
+    context
+        .get_data::<ChildWindowStore>()
+        .and_then(|store| store.frame_origins.try_borrow().ok())
+        .and_then(|origins| origins.get(&doc_id).copied())
+        .unwrap_or((None, doc_id))
 }
 
 /// Read the `doc_id` from a JS `document` receiver (`None` for the main document).
@@ -303,36 +359,49 @@ const SHARED_WINDOW_PROPS: &[&str] = &[
     "Worker",
 ];
 
-/// Return the cached child `window` JS object for `(iframe_slot, generation)`.
+/// Return the cached child `window` JS object for `(doc_id, generation)`.
 pub(crate) fn get_or_create_child_window(
     context: &mut Context,
-    iframe_slot: u32,
+    doc_id: u32,
     generation: u32,
 ) -> JsResult<JsObject> {
-    let doc_obj = get_or_create_child_document(context, iframe_slot, generation)?;
+    let doc_obj = get_or_create_child_document(context, doc_id, generation)?;
     if let Some(store) = context.get_data::<ChildWindowStore>()
         && let Ok(wins) = store.windows.try_borrow()
-        && let Some((existing_gen, obj)) = wins.get(&iframe_slot)
+        && let Some((existing_gen, obj)) = wins.get(&doc_id)
         && *existing_gen == generation
     {
         return Ok(obj.clone());
     }
 
+    let (parent_doc_id, iframe_slot) = lookup_frame_origin(context, doc_id);
     let root_window = context.global_object();
+    let parent_window = if let Some(pid) = parent_doc_id {
+        let pgen = with_bridge(context, |st| {
+            st.child_frames.get(&pid).map(|c| c.generation)
+        })?
+        .unwrap_or(0);
+        get_or_create_child_window(context, pid, pgen).unwrap_or_else(|_| root_window.clone())
+    } else {
+        root_window.clone()
+    };
     let frame_el = make_element_object(
         ElementHandle {
             slot: iframe_slot,
             generation,
-            doc_id: None,
+            doc_id: parent_doc_id,
         },
         context,
     );
-    let location_obj = build_child_location(context, iframe_slot, generation);
+    let location_obj =
+        build_child_location(context, doc_id, iframe_slot, generation, parent_doc_id);
 
     let win_obj = ObjectInitializer::with_native_data(
         ChildWindowHandle {
             iframe_slot,
             generation,
+            doc_id,
+            parent_doc_id,
         },
         context,
     )
@@ -370,7 +439,7 @@ pub(crate) fn get_or_create_child_window(
     win_obj.set(js_string!("window"), win_obj.clone(), false, context)?;
     win_obj.set(js_string!("self"), win_obj.clone(), false, context)?;
     win_obj.set(js_string!("globalThis"), win_obj.clone(), false, context)?;
-    win_obj.set(js_string!("parent"), root_window.clone(), false, context)?;
+    win_obj.set(js_string!("parent"), parent_window, false, context)?;
     win_obj.set(js_string!("top"), root_window, false, context)?;
     win_obj.set(js_string!("document"), doc_obj, false, context)?;
     win_obj.set(js_string!("location"), location_obj, false, context)?;
@@ -379,12 +448,18 @@ pub(crate) fn get_or_create_child_window(
     if let Some(store) = context.get_data::<ChildWindowStore>()
         && let Ok(mut wins) = store.windows.try_borrow_mut()
     {
-        wins.insert(iframe_slot, (generation, win_obj.clone()));
+        wins.insert(doc_id, (generation, win_obj.clone()));
     }
     Ok(win_obj)
 }
 
-fn build_child_location(context: &mut Context, iframe_slot: u32, generation: u32) -> JsObject {
+fn build_child_location(
+    context: &mut Context,
+    doc_id: u32,
+    iframe_slot: u32,
+    generation: u32,
+    parent_doc_id: Option<u32>,
+) -> JsObject {
     type LocFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
     let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
     let getters: &[(&str, LocFn)] = &[
@@ -406,6 +481,8 @@ fn build_child_location(context: &mut Context, iframe_slot: u32, generation: u32
         ChildWindowHandle {
             iframe_slot,
             generation,
+            doc_id,
+            parent_doc_id,
         },
         context,
     );
@@ -421,10 +498,10 @@ fn build_child_location(context: &mut Context, iframe_slot: u32, generation: u32
 }
 
 fn child_loc_part(this: &JsValue, ctx: &Context, f: impl FnOnce(Url) -> String) -> JsValue {
-    let slot = this
+    let doc_id = this
         .as_object()
-        .and_then(|o| o.downcast_ref::<ChildWindowHandle>().map(|h| h.iframe_slot));
-    let u = slot
+        .and_then(|o| o.downcast_ref::<ChildWindowHandle>().map(|h| h.doc_id));
+    let u = doc_id
         .and_then(|id| {
             with_bridge(ctx, |st| st.child_frames.get(&id).map(|c| c.url.clone()))
                 .ok()
@@ -435,10 +512,10 @@ fn child_loc_part(this: &JsValue, ctx: &Context, f: impl FnOnce(Url) -> String) 
 }
 
 fn child_loc_href(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let slot = this
+    let doc_id = this
         .as_object()
-        .and_then(|o| o.downcast_ref::<ChildWindowHandle>().map(|h| h.iframe_slot));
-    let u = slot
+        .and_then(|o| o.downcast_ref::<ChildWindowHandle>().map(|h| h.doc_id));
+    let u = doc_id
         .and_then(|id| {
             with_bridge(ctx, |st| st.child_frames.get(&id).map(|c| c.url.clone()))
                 .ok()
@@ -509,7 +586,8 @@ pub(crate) fn element_get_content_window(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let h = require_live_handle(this, ctx)?;
-    Ok(get_or_create_child_window(ctx, h.slot, h.generation)?.into())
+    let doc_id = resolve_child_doc_id(ctx, h.doc_id, h.slot);
+    Ok(get_or_create_child_window(ctx, doc_id, h.generation)?.into())
 }
 
 /// Property getter for `iframe.contentDocument`.
@@ -519,7 +597,8 @@ pub(crate) fn element_get_content_document(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let h = require_live_handle(this, ctx)?;
-    Ok(get_or_create_child_document(ctx, h.slot, h.generation)?.into())
+    let doc_id = resolve_child_doc_id(ctx, h.doc_id, h.slot);
+    Ok(get_or_create_child_document(ctx, doc_id, h.generation)?.into())
 }
 
 /// Property getter for `iframe.src`.
@@ -568,9 +647,10 @@ pub(crate) fn element_get_iframe_onload(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let h = require_live_handle(this, ctx)?;
+    let doc_id = resolve_child_doc_id(ctx, h.doc_id, h.slot);
     if let Some(store) = ctx.get_data::<ChildWindowStore>()
         && let Ok(map) = store.onload_handlers.try_borrow()
-        && let Some((g, cb)) = map.get(&h.slot)
+        && let Some((g, cb)) = map.get(&doc_id)
         && *g == h.generation
     {
         return Ok(cb.clone().into());
@@ -585,14 +665,15 @@ pub(crate) fn element_set_iframe_onload(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let h = require_live_handle(this, ctx)?;
+    let doc_id = resolve_child_doc_id(ctx, h.doc_id, h.slot);
     let val = args.get_or_undefined(0);
     if let Some(store) = ctx.get_data::<ChildWindowStore>()
         && let Ok(mut map) = store.onload_handlers.try_borrow_mut()
     {
         if let Some(obj) = val.as_object().filter(|o| o.is_callable()) {
-            map.insert(h.slot, (h.generation, obj));
+            map.insert(doc_id, (h.generation, obj));
         } else {
-            map.remove(&h.slot);
+            map.remove(&doc_id);
         }
     }
     Ok(JsValue::undefined())
@@ -640,6 +721,59 @@ mod tests {
                 &cache,
             )
             .expect("eval about:blank iframe test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true,true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn nested_iframe_document_write_executes_scripts_and_avoids_doc_id_collision() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><iframe id="magic"></iframe><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var results = [];
+                window.currentResolve = function(v) { window.resolved = v; };
+                window.currentReject = function(e) { window.rejected = String(e); };
+                var magic = document.getElementById("magic");
+                magic.contentDocument.body.textContent = "";
+                magic.contentDocument.body.innerHTML = '<iframe id="magicframe" frameborder="0">';
+                var magicFrame = magic.contentDocument.getElementById("magicframe");
+                results.push(magicFrame !== null);
+                results.push(magicFrame.contentDocument !== magic.contentDocument);
+                results.push(magicFrame.contentWindow !== magic.contentWindow);
+                results.push(magicFrame.contentWindow.parent === magic.contentWindow);
+                results.push(magicFrame.contentWindow.top === window);
+                magicFrame.contentDocument.open();
+                magicFrame.contentDocument.write(
+                    '<!DOCTYPE html><head><title>payload</title></head><body>' +
+                    '<div id="marker">ok</div>' +
+                    '<script>const PRELOAD_VAL = 42;</script>' +
+                    '<script>top.currentResolve(PRELOAD_VAL + ":" + (document.getElementById("marker").textContent) + ":" + (window === self) + ":" + (top !== window));</script>' +
+                    '</body></html>'
+                );
+                results.push(window.resolved === "42:ok:true:true");
+                results.push(magicFrame.contentDocument.body !== null);
+                magicFrame.contentDocument.close();
+                results.push(magicFrame.contentDocument.getElementById("marker").textContent === "ok");
+                document.getElementById("out").textContent = results.join(",");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval nested iframe test");
         let out_slot = dom
             .iter_slots()
             .find(|s| s.attr("id") == Some("out"))
