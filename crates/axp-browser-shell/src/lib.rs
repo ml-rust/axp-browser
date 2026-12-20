@@ -15,6 +15,7 @@ mod control;
 mod devtools;
 mod error;
 mod gpu;
+mod gpu_video;
 mod interaction;
 mod internal_pages;
 mod model;
@@ -40,6 +41,10 @@ pub use error::ShellError;
 pub use gpu::{
     COPY_BYTES_PER_ROW_ALIGNMENT, GpuCompositor, PackedDamageUpload, align_bytes_per_row,
     clamp_damage_rect, pack_damage_subrect,
+};
+pub use gpu_video::{
+    GpuVideoPlane, VIDEO_YUV_WGSL, VideoColorMatrix, VideoPlaneUniform, VideoRectNdc,
+    pack_r8_plane, yuv_to_rgb_ref,
 };
 pub use interaction::UiInteractionState;
 pub use internal_pages::{

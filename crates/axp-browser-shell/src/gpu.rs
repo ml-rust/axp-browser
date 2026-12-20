@@ -6,6 +6,7 @@ use axp_browser_present::{DamageRect, validate_canvas_budget};
 use winit::window::Window;
 
 use crate::error::ShellError;
+use crate::gpu_video::{GpuVideoPlane, VideoColorMatrix, VideoRectNdc};
 
 /// Alignment required by `wgpu` for `bytes_per_row` in texture uploads.
 pub const COPY_BYTES_PER_ROW_ALIGNMENT: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -162,6 +163,7 @@ pub struct GpuCompositor {
     bind_group: wgpu::BindGroup,
     tex_width: u32,
     tex_height: u32,
+    video_plane: GpuVideoPlane,
 }
 
 impl GpuCompositor {
@@ -218,6 +220,7 @@ impl GpuCompositor {
         let (bind_group_layout, sampler, pipeline) = create_pipeline(&device, format);
         let (pane_texture, bind_group) =
             create_pane_texture(&device, &bind_group_layout, &sampler, width, height);
+        let video_plane = GpuVideoPlane::new(&device, format);
 
         Ok(Self {
             surface,
@@ -231,6 +234,7 @@ impl GpuCompositor {
             bind_group,
             tex_width: width,
             tex_height: height,
+            video_plane,
         })
     }
 
@@ -294,6 +298,36 @@ impl GpuCompositor {
         Ok(())
     }
 
+    /// Upload a YUV420p video frame to the GPU video overlay plane.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_video_yuv420p(
+        &mut self,
+        width: u32,
+        height: u32,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        color_matrix: VideoColorMatrix,
+        rect_ndc: VideoRectNdc,
+    ) -> Result<(), ShellError> {
+        self.video_plane.upload_yuv420p(
+            &self.device,
+            &self.queue,
+            width,
+            height,
+            y,
+            u,
+            v,
+            color_matrix,
+            rect_ndc,
+        )
+    }
+
+    /// Clear the active GPU video overlay plane.
+    pub fn clear_video_plane(&mut self) {
+        self.video_plane.clear();
+    }
+
     /// Render the current pane texture to the swapchain surface.
     pub fn render(&mut self) -> Result<(), ShellError> {
         let (frame, reconfigure_after) = match self.surface.get_current_texture() {
@@ -345,6 +379,7 @@ impl GpuCompositor {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.draw(0..3, 0..1);
+            self.video_plane.draw(&mut pass);
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
