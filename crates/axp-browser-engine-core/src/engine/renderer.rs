@@ -518,31 +518,49 @@ impl CoreRenderer {
         bytes: Vec<u8>,
         eof: bool,
     ) -> RendererToHost {
-        let reply = self.subresources.append_chunk(stream_id, seq, bytes, eof);
+        let mut reply = self.subresources.append_chunk(stream_id, seq, bytes, eof);
         if eof && let Some(completed) = self.subresources.take_completed(stream_id) {
-            self.ingest_completed_subresource(completed);
+            let writes = self.ingest_completed_subresource(completed);
+            if let RendererToHost::SubresourceAck {
+                ref mut local_storage_writes,
+                ..
+            } = reply
+            {
+                *local_storage_writes = writes;
+            }
         }
         reply
     }
 
-    fn ingest_completed_subresource(&mut self, completed: CompletedSubresource) {
+    fn ingest_completed_subresource(
+        &mut self,
+        completed: CompletedSubresource,
+    ) -> Vec<(String, Option<String>)> {
         let kind = classify_subresource(&completed.headers);
         if matches!(kind, Some(SubresourceKind::Fetch)) {
-            self.ingest_fetch_subresource(&completed);
-            return;
+            return self.ingest_fetch_subresource(&completed);
         }
         if !(200..300).contains(&completed.status) {
-            return;
+            return Vec::new();
         }
         match kind {
-            Some(SubresourceKind::Image) => self.ingest_image_subresource(&completed),
-            Some(SubresourceKind::Stylesheet) => self.ingest_stylesheet_subresource(&completed),
+            Some(SubresourceKind::Image) => {
+                self.ingest_image_subresource(&completed);
+                Vec::new()
+            }
+            Some(SubresourceKind::Stylesheet) => {
+                self.ingest_stylesheet_subresource(&completed);
+                Vec::new()
+            }
             Some(SubresourceKind::Script) => self.ingest_script_subresource(&completed),
-            Some(SubresourceKind::Fetch) | None => {}
+            Some(SubresourceKind::Fetch) | None => Vec::new(),
         }
     }
 
-    fn ingest_fetch_subresource(&mut self, completed: &CompletedSubresource) {
+    fn ingest_fetch_subresource(
+        &mut self,
+        completed: &CompletedSubresource,
+    ) -> Vec<(String, Option<String>)> {
         let Some(url) = completed.headers.iter().find_map(|(name, value)| {
             let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
                 || name.eq_ignore_ascii_case("content-location")
@@ -550,7 +568,7 @@ impl CoreRenderer {
             let trimmed = value.trim();
             (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
         }) else {
-            return;
+            return Vec::new();
         };
         let method = completed
             .headers
@@ -571,19 +589,25 @@ impl CoreRenderer {
             })
             .unwrap_or_default();
         let body = String::from_utf8_lossy(&completed.body).into_owned();
+        let response_headers: Vec<(String, String)> = completed
+            .headers
+            .iter()
+            .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("x-axp-"))
+            .cloned()
+            .collect();
         self.register_fetch_response_with_hash(
             method.clone(),
             url.clone(),
             body_hash.clone(),
             completed.status,
-            completed.headers.clone(),
+            response_headers,
             body,
         );
         let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
-            return;
+            return Vec::new();
         };
         let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return;
+            return Vec::new();
         };
         frame.pending_fetch_urls.remove(&(method, url, body_hash));
         if frame.pending_fetch_urls.is_empty()
@@ -592,6 +616,7 @@ impl CoreRenderer {
             let mut dom = parse_html_chunked(&html);
             let origin = normalized_origin(&frame.url);
             let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+            let before_local_storage = local_storage.clone();
             if let Some(saved_local) = frame.replay_local_storage.take() {
                 *local_storage = saved_local;
             }
@@ -606,6 +631,7 @@ impl CoreRenderer {
                 Some(0),
                 Some((local_storage, &mut frame.session_storage)),
             );
+            let writes = diff_local_storage(&before_local_storage, local_storage);
             if let Some((x, y)) = outcome.scroll_to {
                 frame.viewport.scroll_x = x.max(0.0);
                 frame.viewport.scroll_y = y.max(0.0);
@@ -617,7 +643,9 @@ impl CoreRenderer {
             frame.mutation_seq = frame.mutation_seq.saturating_add(1);
             frame.cursor = frame.cursor.saturating_add(1);
             self.fetch_cache.retain(|_, resp| resp.status != 0);
+            return writes;
         }
+        Vec::new()
     }
 
     fn ingest_image_subresource(&mut self, completed: &CompletedSubresource) {
@@ -655,22 +683,27 @@ impl CoreRenderer {
         frame.cursor = frame.cursor.saturating_add(1);
     }
 
-    fn ingest_script_subresource(&mut self, completed: &CompletedSubresource) {
+    fn ingest_script_subresource(
+        &mut self,
+        completed: &CompletedSubresource,
+    ) -> Vec<(String, Option<String>)> {
         let Ok(source) = std::str::from_utf8(&completed.body) else {
-            return;
+            return Vec::new();
         };
         if source.trim().is_empty() {
-            return;
+            return Vec::new();
         }
         let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
-            return;
+            return Vec::new();
         };
         let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return;
+            return Vec::new();
         };
         let origin = normalized_origin(&frame.url);
         let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let before_local_storage = local_storage.clone();
         let _ = apply_script_to_frame(frame, source, &self.fetch_cache, local_storage);
+        diff_local_storage(&before_local_storage, local_storage)
     }
 }
 
@@ -2306,6 +2339,91 @@ mod tests {
         assert_eq!(
             nav_writes,
             vec![("from_host".to_owned(), Some("updated_by_nav".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn subresource_chunk_fetch_replay_returns_local_storage_writes_in_ack() {
+        use axp_browser_ipc::HostToRenderer;
+
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="tok">pending</div>
+            <script>
+                fetch('/api/token')
+                    .then(function(r) { return r.text(); })
+                    .then(function(t) {
+                        localStorage.setItem('async_token', t);
+                        document.getElementById('tok').textContent = 'tok:' + t;
+                    })
+                    .catch(function() {});
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            frame_id,
+            local_storage_writes,
+            ..
+        } = renderer
+            .open_url(
+                1,
+                "https://replay.example.test/page",
+                Some(html),
+                Vec::new(),
+            )
+            .expect("open page with pending fetch")
+        else {
+            panic!("expected Navigated");
+        };
+        assert!(local_storage_writes.is_empty());
+
+        let body = b"TOK-W15".to_vec();
+        let hdr_reply = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
+            stream_id: 77,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://replay.example.test/api/token".to_owned(),
+                ),
+                ("content-type".to_owned(), "text/plain".to_owned()),
+            ],
+            total_len: Some(body.len() as u64),
+        });
+        assert!(matches!(
+            hdr_reply,
+            RendererToHost::SubresourceAck {
+                stream_id: 77,
+                ref local_storage_writes,
+                ..
+            } if local_storage_writes.is_empty()
+        ));
+
+        let chunk_reply = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
+            stream_id: 77,
+            seq: 0,
+            bytes: body,
+            eof: true,
+        });
+        assert_eq!(
+            chunk_reply,
+            RendererToHost::SubresourceAck {
+                stream_id: 77,
+                credits: 0,
+                local_storage_writes: vec![("async_token".to_owned(), Some("TOK-W15".to_owned()))],
+            }
+        );
+
+        let tok_slot = renderer
+            .dom(frame_id)
+            .expect("dom after replay")
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("tok"))
+            .expect("tok slot")
+            .slot_index;
+        assert_eq!(
+            renderer.dom(frame_id).expect("dom").text_content(tok_slot),
+            "tok:TOK-W15"
         );
     }
 }

@@ -1354,7 +1354,7 @@ mod tests {
         assert!(err.is_none(), "unexpected script error: {err:?}");
         assert_eq!(
             text_by_id(&dom, "get"),
-            r#"true:0,1,4:200:application/json:{"ok":true}"#
+            r#"true:0,1,2,3,4:200:application/json:{"ok":true}"#
         );
         assert_eq!(text_by_id(&dom, "post"), "201:yes:echo:hello");
         assert_eq!(text_by_id(&dom, "data"), "200:Hi");

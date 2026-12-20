@@ -78,6 +78,7 @@ pub struct SocketPairAdapter {
     next_request_id: AtomicU64,
     next_stream_id: AtomicU64,
     subresource_errors: AtomicU64,
+    storage_errors: AtomicU64,
     writer: Arc<Mutex<FramedWriter>>,
     pending: Arc<Mutex<PendingState>>,
     state: Arc<Mutex<AdapterState>>,
@@ -158,6 +159,7 @@ impl SocketPairAdapter {
             next_request_id: AtomicU64::new(1),
             next_stream_id: AtomicU64::new(1),
             subresource_errors: AtomicU64::new(0),
+            storage_errors: AtomicU64::new(0),
             writer: Arc::new(Mutex::new(writer)),
             pending,
             state: Arc::new(Mutex::new(AdapterState::default())),
@@ -283,6 +285,12 @@ impl SocketPairAdapter {
         self.subresource_errors.load(Ordering::Relaxed)
     }
 
+    /// Return the number of `localStorage` persistence or deserialization errors encountered.
+    #[must_use]
+    pub fn storage_error_count(&self) -> u64 {
+        self.storage_errors.load(Ordering::Relaxed)
+    }
+
     /// Push a host-fetched subresource response over the live IPC transport in bounded chunks.
     pub async fn push_subresource(
         &self,
@@ -295,8 +303,10 @@ impl SocketPairAdapter {
             ("x-axp-url".to_owned(), url.to_owned()),
             ("content-type".to_owned(), content_type.to_owned()),
         ];
-        self.push_subresource_with_headers(stream_id, 200, headers, bytes)
-            .await
+        let _ = self
+            .push_subresource_with_headers(stream_id, 200, headers, bytes)
+            .await?;
+        Ok(())
     }
 
     async fn push_subresource_with_headers(
@@ -305,7 +315,7 @@ impl SocketPairAdapter {
         status: u16,
         headers: Vec<(String, String)>,
         bytes: &[u8],
-    ) -> Result<(), HostError> {
+    ) -> Result<Vec<(String, Option<String>)>, HostError> {
         let reply = self
             .call(HostToRenderer::SubresourceHeaders {
                 stream_id,
@@ -314,7 +324,8 @@ impl SocketPairAdapter {
                 total_len: Some(bytes.len() as u64),
             })
             .await?;
-        check_subresource_ack(reply, stream_id)?;
+        let mut writes = check_subresource_ack(reply, stream_id)?;
+        writes.truncate(MAX_LOCAL_STORAGE_WRITES);
 
         let chunks: Vec<&[u8]> = if bytes.is_empty() {
             vec![&[]]
@@ -333,9 +344,11 @@ impl SocketPairAdapter {
                     eof: idx == last_idx,
                 })
                 .await?;
-            check_subresource_ack(reply, stream_id)?;
+            let ack = check_subresource_ack(reply, stream_id)?;
+            let cap = MAX_LOCAL_STORAGE_WRITES.saturating_sub(writes.len());
+            writes.extend(ack.into_iter().take(cap));
         }
-        Ok(())
+        Ok(writes)
     }
 
     async fn fetch_html_for_url(&self, url: &str) -> Result<Option<String>, HostError> {
@@ -438,51 +451,63 @@ impl SocketPairAdapter {
         check_same_origin_post(frame_id, frame_origin, target_url)
     }
 
+    fn storage_target(&self, url: &str) -> Option<(&PartitionedStorage, String)> {
+        Some((
+            self.web_storage.as_deref()?,
+            format_origin(&parse_origin(url)?),
+        ))
+    }
+
+    fn read_storage(&self, s: &PartitionedStorage, origin: &str) -> BTreeMap<String, String> {
+        let bytes = match s.get(&self.profile_id, origin, LOCAL_STORAGE_KEY) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return BTreeMap::new(),
+            Err(_) => {
+                self.storage_errors.fetch_add(1, Ordering::Relaxed);
+                return BTreeMap::new();
+            }
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            self.storage_errors.fetch_add(1, Ordering::Relaxed);
+            BTreeMap::new()
+        })
+    }
+
     fn load_local_storage_seed(&self, url: &str) -> Vec<(String, String)> {
-        let Some(storage) = self.web_storage.as_ref() else {
+        let Some((storage, origin)) = self.storage_target(url) else {
             return Vec::new();
         };
-        let Some(origin) = parse_origin(url).as_ref().map(format_origin) else {
-            return Vec::new();
-        };
-        let Ok(Some(bytes)) = storage.get(&self.profile_id, &origin, LOCAL_STORAGE_KEY) else {
-            return Vec::new();
-        };
-        serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
-            .map(|entries| entries.into_iter().collect())
-            .unwrap_or_default()
+        self.read_storage(storage, &origin).into_iter().collect()
     }
 
     fn persist_local_storage_writes(&self, url: &str, writes: Vec<(String, Option<String>)>) {
         if writes.is_empty() {
             return;
         }
-        let Some(storage) = self.web_storage.as_ref() else {
+        let Some((storage, origin)) = self.storage_target(url) else {
             return;
         };
-        let Some(origin) = parse_origin(url).as_ref().map(format_origin) else {
-            return;
-        };
-        let mut entries: BTreeMap<String, String> = storage
-            .get(&self.profile_id, &origin, LOCAL_STORAGE_KEY)
-            .ok()
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let mut entries = self.read_storage(storage, &origin);
         for (key, value) in writes.into_iter().take(MAX_LOCAL_STORAGE_WRITES) {
-            match value {
-                Some(val) => {
-                    entries.insert(key, val);
-                }
-                None => {
-                    entries.remove(&key);
-                }
+            if let Some(val) = value {
+                entries.insert(key, val);
+            } else {
+                entries.remove(&key);
             }
         }
-        if entries.is_empty() {
-            let _ = storage.remove(&self.profile_id, &origin, LOCAL_STORAGE_KEY);
-        } else if let Ok(bytes) = serde_json::to_vec(&entries) {
-            let _ = storage.set(&self.profile_id, &origin, LOCAL_STORAGE_KEY, &bytes);
+        let ok = if entries.is_empty() {
+            storage
+                .remove(&self.profile_id, &origin, LOCAL_STORAGE_KEY)
+                .is_ok()
+        } else {
+            serde_json::to_vec(&entries).is_ok_and(|bytes| {
+                storage
+                    .set(&self.profile_id, &origin, LOCAL_STORAGE_KEY, &bytes)
+                    .is_ok()
+            })
+        };
+        if !ok {
+            self.storage_errors.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -510,12 +535,14 @@ impl SocketPairAdapter {
             for item in fetched {
                 let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
                 let headers = build_subresource_headers(&item, nav.frame_id);
-                if self
+                match self
                     .push_subresource_with_headers(stream_id, item.status, headers, &item.body)
                     .await
-                    .is_err()
                 {
-                    self.subresource_errors.fetch_add(1, Ordering::Relaxed);
+                    Ok(writes) => self.persist_local_storage_writes(&nav.url, writes),
+                    Err(_) => {
+                        self.subresource_errors.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -1198,5 +1225,158 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn storage_error_count_increments_on_corrupt_local_storage_json() {
+        let db_path = unique_storage_path("corrupt-json");
+        let _ = std::fs::remove_file(&db_path);
+
+        let storage = Arc::new(PartitionedStorage::open(&db_path).expect("open storage"));
+        storage
+            .set(
+                "default",
+                "https://corrupt.example.test",
+                super::LOCAL_STORAGE_KEY,
+                b"{not valid json",
+            )
+            .expect("seed corrupt json");
+
+        let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::for_loopback(host_transport).with_web_storage(storage);
+        assert_eq!(adapter.storage_error_count(), 0);
+
+        let child_task = tokio::spawn(run_storage_fake_child(
+            child_transport,
+            std::collections::VecDeque::from([vec![(
+                "recovered".to_owned(),
+                Some("yes".to_owned()),
+            )]]),
+        ));
+
+        let _ = adapter
+            .open_url(1, "https://corrupt.example.test/page")
+            .await
+            .expect("open_url with corrupt seed");
+        assert_eq!(adapter.storage_error_count(), 2);
+
+        let _ = adapter
+            .open_url(2, "https://corrupt.example.test/next")
+            .await
+            .expect("open_url with recovered seed");
+        assert_eq!(adapter.storage_error_count(), 2);
+
+        drop(adapter);
+        let seeds = child_task.await.expect("child task joins");
+        assert_eq!(seeds.len(), 2);
+        assert!(seeds[0].is_empty());
+        assert_eq!(seeds[1], vec![("recovered".to_owned(), "yes".to_owned())]);
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn subresource_ack_local_storage_writes_persist_to_web_storage() {
+        let (addr, server) = spawn_ok_http_server().await;
+        let url = format!("http://{addr}/");
+        let db_path = unique_storage_path("subresource-ack");
+        let _ = std::fs::remove_file(&db_path);
+
+        let storage = Arc::new(PartitionedStorage::open(&db_path).expect("open storage"));
+        let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::for_loopback(host_transport).with_web_storage(storage);
+
+        let child_task = tokio::spawn(async move {
+            let mut child = child_transport;
+            let mut received_seeds = Vec::new();
+            let mut nav_count = 0usize;
+            while let Ok(req) = child.recv_request().await {
+                let reply = match req.command {
+                    HostToRenderer::OpenUrl {
+                        tab_id,
+                        url,
+                        local_storage_seed,
+                        ..
+                    } => {
+                        received_seeds.push(local_storage_seed);
+                        nav_count += 1;
+                        let (subresources, local_storage_writes) = if nav_count == 1 {
+                            (
+                                vec![WireSubresourceHint::get(
+                                    WireSubresourceKind::Fetch,
+                                    "/api/data",
+                                )],
+                                vec![("initial".to_owned(), Some("1".to_owned()))],
+                            )
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                        RendererToHost::Navigated {
+                            tab_id,
+                            frame_id: 1,
+                            origin_id: 1,
+                            document_epoch: nav_count as u64,
+                            url,
+                            subresources,
+                            local_storage_writes,
+                        }
+                    }
+                    HostToRenderer::SubresourceHeaders { stream_id, .. } => {
+                        RendererToHost::SubresourceAck {
+                            stream_id,
+                            credits: 1,
+                            local_storage_writes: Vec::new(),
+                        }
+                    }
+                    HostToRenderer::SubresourceChunk { stream_id, eof, .. } => {
+                        let local_storage_writes = if eof {
+                            vec![
+                                ("from_fetch".to_owned(), Some("ok".to_owned())),
+                                ("initial".to_owned(), Some("2".to_owned())),
+                            ]
+                        } else {
+                            Vec::new()
+                        };
+                        RendererToHost::SubresourceAck {
+                            stream_id,
+                            credits: 1,
+                            local_storage_writes,
+                        }
+                    }
+                    _ => RendererToHost::Error {
+                        code: 4,
+                        message: "unexpected command".to_owned(),
+                    },
+                };
+                let resp = WireResponse {
+                    request_id: req.request_id,
+                    reply,
+                };
+                if child.send_response(&resp).await.is_err() {
+                    break;
+                }
+            }
+            received_seeds
+        });
+
+        let _ = adapter.open_url(1, &url).await.expect("first open_url");
+        let _ = adapter.open_url(2, &url).await.expect("second open_url");
+        assert_eq!(adapter.subresource_error_count(), 0);
+        assert_eq!(adapter.storage_error_count(), 0);
+
+        drop(adapter);
+        let seeds = child_task.await.expect("child task joins");
+        server.abort();
+        let _ = std::fs::remove_file(&db_path);
+
+        assert_eq!(seeds.len(), 2);
+        assert!(seeds[0].is_empty());
+        assert_eq!(
+            seeds[1],
+            vec![
+                ("from_fetch".to_owned(), "ok".to_owned()),
+                ("initial".to_owned(), "2".to_owned()),
+            ]
+        );
     }
 }

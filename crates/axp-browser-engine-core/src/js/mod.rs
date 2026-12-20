@@ -8,6 +8,7 @@ mod shadow;
 mod web_apis;
 mod web_std;
 mod web_storage;
+mod xhr;
 
 pub use runtime::{
     JsFetchResponse, JsLimits, JsPendingFetch, JsRunOutcome, execute_document_scripts,

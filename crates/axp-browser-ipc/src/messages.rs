@@ -462,6 +462,15 @@ pub enum RendererToHost {
         /// Stream identifier to abort.
         stream_id: u64,
     },
+    /// Acknowledge host-delivered subresource headers or a body chunk.
+    SubresourceAck {
+        /// Stream identifier being acknowledged.
+        stream_id: u64,
+        /// Flow-control chunk credits granted to the host.
+        credits: u32,
+        /// Bounded `localStorage` write diffs produced when a completed subresource triggers script replay.
+        local_storage_writes: Vec<(String, Option<String>)>,
+    },
     /// Typed renderer-side error reply.
     Error {
         /// Numeric error code.
@@ -889,6 +898,28 @@ mod tests {
             .expect("encode navigated with local_storage_writes");
         let decoded = WireResponse::decode_checked(&encoded)
             .expect("decode navigated with local_storage_writes");
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn subresource_ack_with_local_storage_writes_round_trips() {
+        let response = WireResponse {
+            request_id: 104,
+            reply: RendererToHost::SubresourceAck {
+                stream_id: 9,
+                credits: MAX_SUBRESOURCE_CREDITS,
+                local_storage_writes: vec![
+                    ("async_token".to_owned(), Some("TOK-W15".to_owned())),
+                    ("stale_key".to_owned(), None),
+                ],
+            },
+        };
+
+        let encoded = response
+            .encode_checked()
+            .expect("encode subresource ack with local_storage_writes");
+        let decoded = WireResponse::decode_checked(&encoded)
+            .expect("decode subresource ack with local_storage_writes");
         assert_eq!(decoded, response);
     }
 }

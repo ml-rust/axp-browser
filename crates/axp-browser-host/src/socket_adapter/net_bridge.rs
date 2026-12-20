@@ -24,6 +24,7 @@ pub(crate) struct FetchedSubresource {
     pub(crate) raw_url: String,
     pub(crate) status: u16,
     pub(crate) content_type: Option<String>,
+    pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
     pub(crate) method: Option<String>,
     pub(crate) body_hash: Option<String>,
@@ -291,6 +292,7 @@ fn failed_fetch_subresource(
         raw_url,
         status: 0,
         content_type: None,
+        headers: Vec::new(),
         body: Vec::new(),
         method: Some(method),
         body_hash,
@@ -337,7 +339,12 @@ async fn fetch_single_subresource(
         let key = SingleFlightKey::new(active_profile, cookie_origin, &resolved);
         client.send_deduped_get(key, request).await.map(|resp| {
             let content_type = response_content_type(&resp.headers).map(str::to_owned);
-            (resp.status, content_type, resp.body.clone())
+            (
+                resp.status,
+                content_type,
+                resp.headers.clone(),
+                resp.body.clone(),
+            )
         })
     } else {
         let request = NetworkRequest {
@@ -351,10 +358,10 @@ async fn fetch_single_subresource(
         };
         client.send(request).await.map(|resp| {
             let content_type = response_content_type(&resp.headers).map(str::to_owned);
-            (resp.status, content_type, resp.body)
+            (resp.status, content_type, resp.headers, resp.body)
         })
     };
-    let Ok((status, content_type, body)) = result else {
+    let Ok((status, content_type, headers, body)) = result else {
         return is_fetch.then(|| failed_fetch_subresource(hint.raw_url, method_str, body_hash));
     };
     if !is_fetch && !(200..300).contains(&status) {
@@ -365,6 +372,7 @@ async fn fetch_single_subresource(
         raw_url: hint.raw_url,
         status,
         content_type,
+        headers: if is_fetch { headers } else { Vec::new() },
         body,
         method: is_fetch.then_some(method_str),
         body_hash,
@@ -482,6 +490,17 @@ pub(crate) fn build_subresource_headers(
         headers.push(("content-type".to_owned(), ct.clone()));
     } else if item.kind == WireSubresourceKind::Image {
         headers.push(("content-type".to_owned(), "image/png".to_owned()));
+    }
+    for (name, value) in item.headers.iter().take(64) {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("x-axp-")
+            || lower == "content-type"
+            || lower == "set-cookie"
+            || lower == "set-cookie2"
+        {
+            continue;
+        }
+        headers.push((lower, value.clone()));
     }
     headers
 }
@@ -642,9 +661,22 @@ pub(crate) fn host_error_to_wire(err: HostError) -> RendererToHost {
 pub(crate) fn check_subresource_ack(
     reply: RendererToHost,
     stream_id: u64,
-) -> Result<(), HostError> {
+) -> Result<Vec<(String, Option<String>)>, HostError> {
     match reply {
-        RendererToHost::ActionOutcome { applied: true, .. } => Ok(()),
+        RendererToHost::SubresourceAck {
+            stream_id: ack_id,
+            local_storage_writes,
+            ..
+        } if ack_id == stream_id => Ok(local_storage_writes),
+        RendererToHost::SubresourceAck {
+            stream_id: ack_id, ..
+        } => Err(HostError::RendererError {
+            code: 4,
+            message: format!(
+                "subresource ack stream_id mismatch: expected {stream_id}, got {ack_id}"
+            ),
+        }),
+        RendererToHost::ActionOutcome { applied: true, .. } => Ok(Vec::new()),
         RendererToHost::ActionOutcome { detail, .. } => Err(HostError::RendererError {
             code: 4,
             message: detail.unwrap_or_else(|| format!("subresource stream {stream_id} rejected")),
@@ -653,7 +685,7 @@ pub(crate) fn check_subresource_ack(
             code: 4,
             message: format!("renderer cancelled subresource stream {id}"),
         }),
-        other => Err(unexpected_or_error(other, "ActionOutcome")),
+        other => Err(unexpected_or_error(other, "SubresourceAck")),
     }
 }
 
@@ -768,16 +800,16 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+    use axp_browser_ipc::{RendererToHost, WireSubresourceHint, WireSubresourceKind};
     use axp_browser_net::CookieJar;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::{
         FetchedSubresource, OriginTuple, build_loopback_network_client,
-        build_loopback_network_client_with_jar, build_subresource_headers, execute_host_post,
-        fetch_document_html, fetch_page_subresources, fnv1a_64_hex, parse_origin,
-        resolve_subresource_url,
+        build_loopback_network_client_with_jar, build_subresource_headers, check_subresource_ack,
+        execute_host_post, fetch_document_html, fetch_page_subresources, fnv1a_64_hex,
+        parse_origin, resolve_subresource_url,
     };
 
     #[test]
@@ -787,6 +819,7 @@ mod tests {
             raw_url: "/api/items.json".to_owned(),
             status: 200,
             content_type: Some("application/json".to_owned()),
+            headers: vec![("X-Custom".to_owned(), "w15".to_owned())],
             body: br#"{"items":[]}"#.to_vec(),
             method: Some("GET".to_owned()),
             body_hash: None,
@@ -797,6 +830,7 @@ mod tests {
         assert!(headers.contains(&("x-axp-frame-id".to_owned(), "42".to_owned())));
         assert!(headers.contains(&("x-axp-method".to_owned(), "GET".to_owned())));
         assert!(headers.contains(&("content-type".to_owned(), "application/json".to_owned())));
+        assert!(headers.contains(&("x-custom".to_owned(), "w15".to_owned())));
         assert!(!headers.iter().any(|(k, _)| k == "x-axp-body-hash"));
     }
 
@@ -807,6 +841,7 @@ mod tests {
             raw_url: "/api/submit".to_owned(),
             status: 201,
             content_type: Some("application/json".to_owned()),
+            headers: Vec::new(),
             body: br#"{"ok":true}"#.to_vec(),
             method: Some("POST".to_owned()),
             body_hash: None,
@@ -819,6 +854,7 @@ mod tests {
             raw_url: "/logo.png".to_owned(),
             status: 200,
             content_type: None,
+            headers: Vec::new(),
             body: Vec::new(),
             method: None,
             body_hash: None,
@@ -838,6 +874,7 @@ mod tests {
             raw_url: "/api/submit".to_owned(),
             status: 200,
             content_type: Some("application/json".to_owned()),
+            headers: Vec::new(),
             body: br#"{"ok":true}"#.to_vec(),
             method: Some("POST".to_owned()),
             body_hash: expected_hash,
@@ -852,6 +889,7 @@ mod tests {
             raw_url: "/api/submit".to_owned(),
             status: 200,
             content_type: None,
+            headers: Vec::new(),
             body: Vec::new(),
             method: Some("POST".to_owned()),
             body_hash: fnv1a_64_hex(b""),
@@ -864,6 +902,7 @@ mod tests {
             raw_url: "/api/items".to_owned(),
             status: 200,
             content_type: None,
+            headers: Vec::new(),
             body: Vec::new(),
             method: Some("GET".to_owned()),
             body_hash: None,
@@ -1383,5 +1422,48 @@ mod tests {
         assert!(fetched[1].body.is_empty());
         assert_eq!(fetched[1].method.as_deref(), Some("GET"));
         assert!(fetched[1].body_hash.is_none());
+    }
+
+    #[test]
+    fn check_subresource_ack_extracts_writes_and_rejects_mismatch() {
+        let writes = vec![
+            ("k1".to_owned(), Some("v1".to_owned())),
+            ("k2".to_owned(), None),
+        ];
+        let ok = check_subresource_ack(
+            RendererToHost::SubresourceAck {
+                stream_id: 7,
+                credits: 1,
+                local_storage_writes: writes.clone(),
+            },
+            7,
+        )
+        .expect("matching stream_id ack");
+        assert_eq!(ok, writes);
+
+        let mismatch = check_subresource_ack(
+            RendererToHost::SubresourceAck {
+                stream_id: 8,
+                credits: 1,
+                local_storage_writes: Vec::new(),
+            },
+            7,
+        );
+        assert!(mismatch.is_err());
+
+        let legacy_ok = check_subresource_ack(
+            RendererToHost::ActionOutcome {
+                applied: true,
+                mutation_seq: 1,
+                detail: None,
+            },
+            7,
+        )
+        .expect("legacy ActionOutcome ack");
+        assert!(legacy_ok.is_empty());
+
+        let cancelled =
+            check_subresource_ack(RendererToHost::SubresourceCancel { stream_id: 7 }, 7);
+        assert!(cancelled.is_err());
     }
 }

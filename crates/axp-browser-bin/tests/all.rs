@@ -3255,6 +3255,135 @@ async fn multiprocess_local_storage_persists_across_engine_restart_and_xhr_e2e()
 }
 
 #[cfg(unix)]
+fn build_async_ls_and_full_xhr_response(raw_req: &[u8]) -> Vec<u8> {
+    let req_text = String::from_utf8_lossy(raw_req);
+    let req_line = req_text.lines().next().unwrap_or("");
+    if req_line.starts_with("GET /api/token ") {
+        let body = "TOK-W15";
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+    }
+    if req_line.starts_with("GET /api/json ") {
+        let body = r#"{"code":"JSON-OK"}"#;
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Custom: w15\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+    }
+    let html = if req_line.starts_with("GET /page2 ") {
+        r#"<!doctype html><html><body><div id="restored-async">p</div><script>document.getElementById('restored-async').textContent = 'async:' + localStorage.getItem('async_token');</script></body></html>"#
+    } else {
+        r#"<!doctype html><html><body><div id="tok">p</div><div id="xhr-json">p</div><div id="xhr-abort">p</div><script>fetch('/api/token').then(function(r){ return r.text(); }).then(function(t){ localStorage.setItem('async_token', t); document.getElementById('tok').textContent = 'tok:' + t; }); var xhr = new XMLHttpRequest(); xhr.responseType = 'json'; xhr.open('GET', '/api/json'); xhr.addEventListener('load', function(){ document.getElementById('xhr-json').textContent = xhr.statusText + ':' + xhr.response.code + ':' + (xhr.getAllResponseHeaders().indexOf('x-custom: w15') >= 0); }); xhr.send(); var xhr2 = new XMLHttpRequest(); xhr2.open('GET', '/api/json'); xhr2.addEventListener('abort', function(){ document.getElementById('xhr-abort').textContent = 'xhr-aborted'; }); xhr2.abort();</script></body></html>"#
+    };
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    )
+    .into_bytes()
+}
+
+#[cfg(unix)]
+async fn spawn_async_ls_and_full_xhr_server() -> TestResult<(String, ServerTaskGuard)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let raw_req = read_http_request(&mut stream).await;
+                    let payload = build_async_ls_and_full_xhr_response(&raw_req);
+                    let _ = stream.write_all(&payload).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((
+        format!("http://{addr}"),
+        ServerTaskGuard::new(shutdown_tx, task),
+    ))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_async_fetch_local_storage_persists_across_restart_and_full_xhr_e2e()
+-> TestResult {
+    use axp_browser_host::EngineAdapter;
+    use axp_browser_ipc::WireObservation;
+
+    let temp_dir_guard = TempDirGuard::create("axp-w15-ls")?;
+    let storage_path = temp_dir_guard.0.join("storage.redb");
+
+    let (base_url, server_guard) = spawn_async_ls_and_full_xhr_server().await?;
+
+    let (engine1, nav1) =
+        open_persistent_live_engine(&format!("{base_url}/page1"), &storage_path).await?;
+    let child_pid1 = engine1
+        .process_pid_for_frame(nav1.frame_id)
+        .await
+        .ok_or("missing child pid for engine1 /page1 frame")?;
+    assert_ne!(
+        child_pid1,
+        std::process::id(),
+        "engine1 renderer must run out-of-process"
+    );
+
+    let WireObservation::Patch(patch1) = engine1.observe(nav1.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation for /page1".into());
+    };
+    for expected in ["tok:TOK-W15", "OK:JSON-OK:true", "xhr-aborted"] {
+        assert!(
+            patch1
+                .nodes
+                .iter()
+                .any(|node| node.label.contains(expected)),
+            "expected {expected:?} in /page1 observed nodes: {:?}",
+            patch1.nodes
+        );
+    }
+
+    let _ = engine1.close(1).await;
+    drop(engine1);
+
+    let (engine2, nav2) =
+        open_persistent_live_engine(&format!("{base_url}/page2"), &storage_path).await?;
+    let child_pid2 = engine2
+        .process_pid_for_frame(nav2.frame_id)
+        .await
+        .ok_or("missing child pid for engine2 /page2 frame")?;
+    assert_ne!(
+        child_pid2,
+        std::process::id(),
+        "engine2 renderer must run out-of-process"
+    );
+
+    let WireObservation::Patch(patch2) = engine2.observe(nav2.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation for /page2".into());
+    };
+    assert!(
+        patch2
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("async:TOK-W15")),
+        "expected \"async:TOK-W15\" in /page2 observed nodes after engine restart: {:?}",
+        patch2.nodes
+    );
+
+    let _ = engine2.close(1).await;
+    drop(engine2);
+    server_guard.shutdown().await;
+    drop(temp_dir_guard);
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn spawn_html_server(
     html: &'static str,
     path: &str,

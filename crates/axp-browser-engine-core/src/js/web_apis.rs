@@ -16,7 +16,7 @@ use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, with_bridge};
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::observer::{drain_mutation_observers, record_attribute_mutation};
 use crate::js::runtime::global_fetch;
-use crate::js::web_storage::install_xml_http_request;
+use crate::js::xhr::install_xml_http_request;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;

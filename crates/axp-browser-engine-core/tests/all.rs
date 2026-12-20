@@ -1700,7 +1700,7 @@ async fn send_png_subresource(renderer: &mut CoreRenderer, stream_id: u64, url: 
         .await;
     assert!(matches!(
         hdr,
-        RendererToHost::ActionOutcome { applied: true, .. }
+        RendererToHost::SubresourceAck { stream_id: s, .. } if s == stream_id
     ));
     let c0 = renderer
         .handle_command(HostToRenderer::SubresourceChunk {
@@ -1712,7 +1712,7 @@ async fn send_png_subresource(renderer: &mut CoreRenderer, stream_id: u64, url: 
         .await;
     assert!(matches!(
         c0,
-        RendererToHost::ActionOutcome { applied: true, .. }
+        RendererToHost::SubresourceAck { stream_id: s, .. } if s == stream_id
     ));
     let c1 = renderer
         .handle_command(HostToRenderer::SubresourceChunk {
@@ -1724,7 +1724,7 @@ async fn send_png_subresource(renderer: &mut CoreRenderer, stream_id: u64, url: 
         .await;
     assert!(matches!(
         c1,
-        RendererToHost::ActionOutcome { applied: true, .. }
+        RendererToHost::SubresourceAck { stream_id: s, .. } if s == stream_id
     ));
 }
 

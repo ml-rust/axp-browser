@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use axp_browser_ipc::{MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost};
+use axp_browser_ipc::{MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_CREDITS, RendererToHost};
 
 /// Maximum concurrent in-flight subresource streams buffered by one renderer.
 pub(crate) const MAX_SUBRESOURCE_STREAMS: usize = 64;
@@ -67,10 +67,10 @@ impl SubresourceBuffer {
                 body: Vec::new(),
             },
         );
-        RendererToHost::ActionOutcome {
-            applied: true,
-            mutation_seq: 0,
-            detail: None,
+        RendererToHost::SubresourceAck {
+            stream_id,
+            credits: MAX_SUBRESOURCE_CREDITS,
+            local_storage_writes: Vec::new(),
         }
     }
 
@@ -116,10 +116,10 @@ impl SubresourceBuffer {
                 body: finished.body,
             });
         }
-        RendererToHost::ActionOutcome {
-            applied: true,
-            mutation_seq: 0,
-            detail: None,
+        RendererToHost::SubresourceAck {
+            stream_id,
+            credits: if eof { 0 } else { 1 },
+            local_storage_writes: Vec::new(),
         }
     }
 
