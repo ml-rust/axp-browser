@@ -4758,3 +4758,167 @@ fn unit7_lifecycle_and_link_router() -> TestResult {
     assert!(headers.is_empty());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+fn setup_test_shell_control_server() -> TestResult<(
+    std::path::PathBuf,
+    std::path::PathBuf,
+    String,
+    std::sync::Arc<axp_browser_host::ShellControlServer>,
+)> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{ShellControlServer, mint_surface_token};
+    use axp_browser_proto::ShellControlAuth;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "axp-shell-control-test-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("control.sock");
+
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let euid: u32 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .ok_or("missing effective uid")?
+        .parse()?;
+
+    let token = mint_surface_token()?;
+    let auth = ShellControlAuth::new(token.as_bytes().to_vec())?;
+    let server = Arc::new(ShellControlServer::bind(&socket_path, auth, euid)?);
+    Ok((dir, socket_path, token, server))
+}
+
+#[cfg(target_os = "linux")]
+fn assert_privileged_denied(resp: &axp_browser_proto::ShellControlResponse) {
+    assert!(!resp.ok);
+    assert_eq!(resp.privilege, None);
+    let err_msg = resp
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(
+        err_msg.contains("privileged") || err_msg.contains("denied"),
+        "expected privileged/denied error, got: {err_msg}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shell_control_server_enforces_two_tier_auth_and_link_routing() -> TestResult {
+    use std::sync::Arc;
+
+    use axp_browser_host::{
+        HostPattern, LinkRouteRule, LinkRouter, RouteSource, send_shell_control_request,
+    };
+    use axp_browser_proto::{ControlPrivilege, ShellControlCommand, ShellControlRequest};
+
+    let (dir, socket_path, token, server) = setup_test_shell_control_server()?;
+    let router = LinkRouter::new(
+        "personal".to_owned(),
+        vec![LinkRouteRule {
+            id: "corp".to_owned(),
+            order: 1,
+            enabled: true,
+            source: RouteSource::ExternalOs,
+            host_pattern: HostPattern::SuffixWildcard("corp.test".to_owned()),
+            path_prefix: None,
+            query_match: None,
+            target_profile_id: "work".to_owned(),
+            re_evaluate_on_redirect: true,
+        }],
+    );
+
+    let srv = Arc::clone(&server);
+    let server_task = tokio::spawn(async move {
+        let mut routed_profile = None;
+        let mut taken_over_tab = None;
+        for _ in 0..4 {
+            srv.accept_one(|privilege, cmd| match cmd {
+                ShellControlCommand::OpenExternalUrl { url, .. } => {
+                    assert_eq!(privilege, ControlPrivilege::UnprivilegedCli);
+                    routed_profile = Some(router.evaluate(&url, None).target_profile_id);
+                    Ok(())
+                }
+                ShellControlCommand::TakeOver { tab_id } => {
+                    assert_eq!(privilege, ControlPrivilege::PrivilegedShell);
+                    taken_over_tab = Some(tab_id);
+                    Ok(())
+                }
+                other => Err(format!("unexpected command: {}", other.kind_name())),
+            })
+            .await?;
+        }
+        Ok::<_, HostError>((routed_profile, taken_over_tab))
+    });
+
+    let open_resp = send_shell_control_request(
+        &socket_path,
+        &ShellControlRequest {
+            token: None,
+            command: ShellControlCommand::OpenExternalUrl {
+                url: "https://portal.corp.test/?utm_source=cli".to_owned(),
+                activation_token: None,
+            },
+        },
+    )
+    .await?;
+    assert!(open_resp.ok);
+    assert_eq!(open_resp.privilege, Some(ControlPrivilege::UnprivilegedCli));
+    assert!(open_resp.error.is_none());
+
+    assert_privileged_denied(
+        &send_shell_control_request(
+            &socket_path,
+            &ShellControlRequest {
+                token: None,
+                command: ShellControlCommand::TakeOver { tab_id: 7 },
+            },
+        )
+        .await?,
+    );
+    assert_privileged_denied(
+        &send_shell_control_request(
+            &socket_path,
+            &ShellControlRequest {
+                token: None,
+                command: ShellControlCommand::GrantAgent {
+                    session_id: "s1".to_owned(),
+                    capability: "input".to_owned(),
+                },
+            },
+        )
+        .await?,
+    );
+
+    let takeover_ok = send_shell_control_request(
+        &socket_path,
+        &ShellControlRequest {
+            token: Some(token),
+            command: ShellControlCommand::TakeOver { tab_id: 7 },
+        },
+    )
+    .await?;
+    assert!(takeover_ok.ok);
+    assert_eq!(
+        takeover_ok.privilege,
+        Some(ControlPrivilege::PrivilegedShell)
+    );
+    assert!(takeover_ok.error.is_none());
+
+    let (routed_profile, taken_over_tab) = server_task.await??;
+    assert_eq!(routed_profile.as_deref(), Some("work"));
+    assert_eq!(taken_over_tab, Some(7));
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

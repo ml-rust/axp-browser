@@ -7,6 +7,7 @@ mod lifecycle;
 mod opaque_ref;
 mod permissions;
 mod privacy;
+mod shell_control;
 
 pub use capabilities::{
     ALL_BROWSER_CAPABILITIES, ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_BATCH,
@@ -19,3 +20,8 @@ pub use lifecycle::{DiscardBlocker, DiscardBlockers, TabLifecycleState};
 pub use opaque_ref::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
 pub use permissions::{AgentGrantScope, ModalityKind, PermissionDecision, PermissionKind};
 pub use privacy::{ShieldMode, ThirdPartyCookiePolicy, TlsCertSummary};
+pub use shell_control::{
+    ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth, ShellControlCommand,
+    ShellControlRequest, ShellControlResponse, decode_control_frame, decode_control_request,
+    decode_control_response, encode_control_frame, encode_control_request, encode_control_response,
+};

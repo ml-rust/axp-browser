@@ -1,18 +1,20 @@
 //! Cross-OS `winit` application handler and event loop launcher for the desktop shell.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axp_browser_present::{ViewerInputEvent, ViewportTransform};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 use crate::error::ShellError;
 use crate::gpu::GpuCompositor;
 use crate::model::{ShellState, SplitAxis};
+use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle};
 
 /// Startup configuration for launching the desktop shell window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +27,10 @@ pub struct ShellLaunchConfig {
     pub width: u32,
     /// Initial logical window height in CSS pixels.
     pub height: u32,
+    /// Optional host presentation sideband Unix socket path.
+    pub sideband_socket: Option<PathBuf>,
+    /// Optional per-surface bearer token for authenticating with `sideband_socket`.
+    pub surface_token: Option<String>,
 }
 
 impl Default for ShellLaunchConfig {
@@ -34,6 +40,8 @@ impl Default for ShellLaunchConfig {
             initial_url: None,
             width: 1280,
             height: 720,
+            sideband_socket: None,
+            surface_token: None,
         }
     }
 }
@@ -45,6 +53,8 @@ pub struct ShellApp {
     pub state: ShellState,
     window: Option<Arc<Window>>,
     compositor: Option<GpuCompositor>,
+    event_loop_proxy: Option<EventLoopProxy<ShellUserEvent>>,
+    sideband: Option<SidebandBridgeHandle>,
     modifiers: ModifiersState,
     transform: ViewportTransform,
     last_pointer_phys: (f64, f64),
@@ -70,12 +80,19 @@ impl ShellApp {
             state,
             window: None,
             compositor: None,
+            event_loop_proxy: None,
+            sideband: None,
             modifiers: ModifiersState::empty(),
             transform,
             last_pointer_phys: (0.0, 0.0),
             pending_inputs: Vec::new(),
             init_error: None,
         }
+    }
+
+    /// Attach an [`EventLoopProxy`] used to receive frames from a background sideband bridge.
+    pub fn set_event_loop_proxy(&mut self, proxy: EventLoopProxy<ShellUserEvent>) {
+        self.event_loop_proxy = Some(proxy);
     }
 
     /// Drain queued [`ViewerInputEvent`] items translated from window events.
@@ -86,6 +103,32 @@ impl ShellApp {
     /// Return and clear any fatal initialization error captured inside event callbacks.
     pub fn take_init_error(&mut self) -> Option<ShellError> {
         self.init_error.take()
+    }
+
+    fn flush_inputs_to_sideband(&mut self) {
+        let Some(bridge) = self.sideband.as_ref() else {
+            return;
+        };
+        for ev in self.pending_inputs.drain(..) {
+            let _ = bridge.send_input(ev);
+        }
+    }
+
+    fn spawn_sideband_if_configured(&mut self) {
+        if self.sideband.is_some() {
+            return;
+        }
+        let (Some(socket), Some(token), Some(proxy)) = (
+            self.config.sideband_socket.clone(),
+            self.config.surface_token.clone(),
+            self.event_loop_proxy.clone(),
+        ) else {
+            return;
+        };
+        match SidebandBridgeHandle::spawn(socket, token, proxy) {
+            Ok(handle) => self.sideband = Some(handle),
+            Err(err) => self.init_error = Some(err),
+        }
     }
 
     fn map_physical_to_css_u32(&self, x: f64, y: f64) -> (u32, u32) {
@@ -210,7 +253,7 @@ impl ShellApp {
     }
 }
 
-impl ApplicationHandler for ShellApp {
+impl ApplicationHandler<ShellUserEvent> for ShellApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -238,10 +281,39 @@ impl ApplicationHandler for ShellApp {
                 self.compositor = Some(comp);
                 window.request_redraw();
                 self.window = Some(window);
+                self.spawn_sideband_if_configured();
+                if self.init_error.is_some() {
+                    event_loop.exit();
+                }
             }
             Err(err) => {
                 self.init_error = Some(err);
                 event_loop.exit();
+            }
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ShellUserEvent) {
+        match event {
+            ShellUserEvent::Frame {
+                width,
+                height,
+                damage,
+                rgba,
+            } => {
+                if let Some(comp) = self.compositor.as_mut()
+                    && let Err(err) = comp.upload_damage(width, height, &rgba, damage)
+                {
+                    self.init_error = Some(err);
+                    event_loop.exit();
+                    return;
+                }
+                if let Some(win) = &self.window {
+                    win.request_redraw();
+                }
+            }
+            ShellUserEvent::Disconnected(_reason) => {
+                self.sideband = None;
             }
         }
     }
@@ -253,7 +325,10 @@ impl ApplicationHandler for ShellApp {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.sideband = None;
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 let scale = self.transform.scale;
                 if scale.is_finite() && scale > 0.0 {
@@ -286,20 +361,25 @@ impl ApplicationHandler for ShellApp {
                 let (x, y) = self.map_physical_to_css_u32(position.x, position.y);
                 self.pending_inputs
                     .push(ViewerInputEvent::PointerMove { x, y });
+                self.flush_inputs_to_sideband();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.handle_pointer_button(state, button);
+                self.flush_inputs_to_sideband();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.handle_wheel(delta);
+                self.flush_inputs_to_sideband();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.handle_key_event(&event);
+                self.flush_inputs_to_sideband();
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 if !text.is_empty() {
                     self.pending_inputs
                         .push(ViewerInputEvent::TextInput { text });
+                    self.flush_inputs_to_sideband();
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -317,9 +397,13 @@ impl ApplicationHandler for ShellApp {
 
 /// Launch the cross-OS desktop shell window and run its event loop until closed.
 pub fn run_desktop_shell(config: ShellLaunchConfig) -> Result<(), ShellError> {
-    let event_loop = EventLoop::new().map_err(|err| ShellError::WindowInit(err.to_string()))?;
+    let event_loop = EventLoop::<ShellUserEvent>::with_user_event()
+        .build()
+        .map_err(|err| ShellError::WindowInit(err.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
     let mut app = ShellApp::new(config);
+    app.set_event_loop_proxy(proxy);
     event_loop
         .run_app(&mut app)
         .map_err(|err| ShellError::WindowInit(err.to_string()))?;

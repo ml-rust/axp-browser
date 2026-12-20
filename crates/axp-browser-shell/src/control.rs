@@ -1,219 +1,90 @@
-//! Authenticated two-tier shell control protocol.
+//! Authenticated two-tier shell control protocol re-exported from `axp-browser-proto`.
 
 use std::fmt;
 
-use axp_browser_proto::PermissionKind;
-use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
+use axp_browser_proto::ProtoError;
+pub use axp_browser_proto::{
+    ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlCommand, ShellControlRequest,
+    ShellControlResponse,
+};
 
 use crate::error::ShellError;
 
-/// Maximum permitted byte length of a serialized JSON shell control payload (`256 KiB`).
-pub const MAX_CONTROL_FRAME_BYTES: usize = 256 * 1024;
-
-/// Length of the big-endian `u32` frame length prefix.
-const FRAME_PREFIX_BYTES: usize = 4;
-
-/// Caller privilege tier derived from shell control authentication.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControlPrivilege {
-    /// External CLI caller without the shell's privileged token.
-    UnprivilegedCli,
-    /// Authenticated desktop shell process presenting the minted token.
-    PrivilegedShell,
-}
-
-/// Command sent over the local desktop shell control channel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ShellControlCommand {
-    /// Open an external URL (permitted for unprivileged CLI callers).
-    OpenExternalUrl {
-        /// Target URL to open.
-        url: String,
-        /// Optional platform activation token for window raising.
-        activation_token: Option<String>,
-    },
-    /// Grant an agent capability for a session (privileged shell only).
-    GrantAgent {
-        /// Target session identifier.
-        session_id: String,
-        /// Capability scope name.
-        capability: String,
-    },
-    /// Approve a pending permission prompt (privileged shell only).
-    ApprovePermission {
-        /// Identifier of the permission request.
-        request_id: String,
-        /// Site permission category being approved or denied.
-        kind: PermissionKind,
-        /// Whether the permission is granted.
-        allow: bool,
-    },
-    /// Fill a stored credential into the active origin (privileged shell only).
-    FillCredential {
-        /// Credential vault entry identifier.
-        entry_id: String,
-        /// Expected origin string.
-        origin: String,
-    },
-    /// Revoke agent control and hand input directly to the human user (privileged shell only).
-    TakeOver {
-        /// Target tab identifier.
-        tab_id: u64,
-    },
-    /// Resume agent control after a human takeover (privileged shell only).
-    ResumeAgent {
-        /// Target tab identifier.
-        tab_id: u64,
-    },
-    /// Terminate a renderer process slot (privileged shell only).
-    KillRendererSlot {
-        /// Renderer slot identifier.
-        slot_id: u64,
-    },
-    /// Switch active profile/workspace/tab (privileged shell only).
-    SwitchWorkspace {
-        /// Target profile identifier.
-        profile_id: String,
-        /// Target workspace identifier.
-        workspace_id: String,
-        /// Optional tab identifier to focus.
-        tab_id: Option<u64>,
-    },
-}
-
-impl ShellControlCommand {
-    /// Return `true` when this command requires [`ControlPrivilege::PrivilegedShell`].
-    #[must_use]
-    pub const fn requires_privileged_shell(&self) -> bool {
-        !matches!(self, Self::OpenExternalUrl { .. })
-    }
-
-    /// Return a static label describing the command variant.
-    #[must_use]
-    pub const fn kind_name(&self) -> &'static str {
-        match self {
-            Self::OpenExternalUrl { .. } => "OpenExternalUrl",
-            Self::GrantAgent { .. } => "GrantAgent",
-            Self::ApprovePermission { .. } => "ApprovePermission",
-            Self::FillCredential { .. } => "FillCredential",
-            Self::TakeOver { .. } => "TakeOver",
-            Self::ResumeAgent { .. } => "ResumeAgent",
-            Self::KillRendererSlot { .. } => "KillRendererSlot",
-            Self::SwitchWorkspace { .. } => "SwitchWorkspace",
+fn map_proto_error(err: ProtoError) -> ShellError {
+    match err {
+        ProtoError::ControlFrameTooLarge { len, max } => {
+            ShellError::ControlFrameTooLarge { len, max }
         }
+        ProtoError::Unauthorized(msg) => ShellError::Unauthorized(msg),
+        ProtoError::PrivilegedActionDenied(msg) => ShellError::PrivilegedActionDenied(msg),
+        ProtoError::Serialization(msg) => ShellError::Serialization(msg),
+        other => ShellError::InvalidState(other.to_string()),
     }
 }
 
 /// Authenticator holding the shell's minted CSPRNG token with redacted [`fmt::Debug`].
 pub struct ShellControlAuth {
-    token: Vec<u8>,
+    inner: axp_browser_proto::ShellControlAuth,
 }
 
 impl fmt::Debug for ShellControlAuth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ShellControlAuth")
-            .field("token", &"<redacted>")
-            .finish()
+        self.inner.fmt(f)
     }
 }
 
 impl ShellControlAuth {
     /// Construct a [`ShellControlAuth`] from a minted non-empty CSPRNG token.
     pub fn new(token: Vec<u8>) -> Result<Self, ShellError> {
-        if token.is_empty() {
-            return Err(ShellError::Unauthorized(
-                "control token must not be empty".to_owned(),
-            ));
-        }
-        Ok(Self { token })
+        axp_browser_proto::ShellControlAuth::new(token)
+            .map(|inner| Self { inner })
+            .map_err(map_proto_error)
     }
 
     /// Check the presented token in constant time and authorize `cmd`.
-    ///
-    /// - When `token` is `None`, the caller is treated as [`ControlPrivilege::UnprivilegedCli`].
-    /// - When `token` is `Some(bytes)`, it must match the minted token in constant time or
-    ///   [`ShellError::Unauthorized`] is returned.
-    /// - Any command requiring [`ControlPrivilege::PrivilegedShell`] is rejected with
-    ///   [`ShellError::PrivilegedActionDenied`] for unprivileged callers.
     pub fn authorize(
         &self,
         token: Option<&[u8]>,
         cmd: &ShellControlCommand,
     ) -> Result<ControlPrivilege, ShellError> {
-        let privilege = match token {
-            None => ControlPrivilege::UnprivilegedCli,
-            Some(candidate) => {
-                if bool::from(candidate.ct_eq(&self.token)) {
-                    ControlPrivilege::PrivilegedShell
-                } else {
-                    return Err(ShellError::Unauthorized(
-                        "invalid shell control token".to_owned(),
-                    ));
-                }
-            }
-        };
-
-        if cmd.requires_privileged_shell() && privilege != ControlPrivilege::PrivilegedShell {
-            return Err(ShellError::PrivilegedActionDenied(
-                cmd.kind_name().to_owned(),
-            ));
-        }
-
-        Ok(privilege)
+        self.inner.authorize(token, cmd).map_err(map_proto_error)
     }
 }
 
 /// Encode a [`ShellControlCommand`] as a 4-byte big-endian length prefix followed by JSON bytes.
 pub fn encode_control_frame(cmd: &ShellControlCommand) -> Result<Vec<u8>, ShellError> {
-    let payload =
-        serde_json::to_vec(cmd).map_err(|err| ShellError::Serialization(err.to_string()))?;
-    if payload.len() > MAX_CONTROL_FRAME_BYTES {
-        return Err(ShellError::ControlFrameTooLarge {
-            len: payload.len(),
-            max: MAX_CONTROL_FRAME_BYTES,
-        });
-    }
-    let len = u32::try_from(payload.len()).map_err(|_| ShellError::ControlFrameTooLarge {
-        len: payload.len(),
-        max: MAX_CONTROL_FRAME_BYTES,
-    })?;
-    let mut frame = Vec::with_capacity(FRAME_PREFIX_BYTES + payload.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(&payload);
-    Ok(frame)
+    axp_browser_proto::encode_control_frame(cmd).map_err(map_proto_error)
 }
 
 /// Decode a length-prefixed JSON control frame, enforcing [`MAX_CONTROL_FRAME_BYTES`].
 pub fn decode_control_frame(frame: &[u8]) -> Result<ShellControlCommand, ShellError> {
-    if frame.len() < FRAME_PREFIX_BYTES {
-        return Err(ShellError::Serialization(
-            "control frame shorter than 4-byte length prefix".to_owned(),
-        ));
-    }
-    let mut len_bytes = [0u8; FRAME_PREFIX_BYTES];
-    len_bytes.copy_from_slice(&frame[..FRAME_PREFIX_BYTES]);
-    let payload_len = usize::try_from(u32::from_be_bytes(len_bytes))
-        .map_err(|_| ShellError::Serialization("frame length overflow".to_owned()))?;
-    if payload_len > MAX_CONTROL_FRAME_BYTES {
-        return Err(ShellError::ControlFrameTooLarge {
-            len: payload_len,
-            max: MAX_CONTROL_FRAME_BYTES,
-        });
-    }
-    let payload = &frame[FRAME_PREFIX_BYTES..];
-    if payload.len() != payload_len {
-        return Err(ShellError::Serialization(format!(
-            "control frame length mismatch: header={payload_len}, actual={}",
-            payload.len()
-        )));
-    }
-    serde_json::from_slice(payload).map_err(|err| ShellError::Serialization(err.to_string()))
+    axp_browser_proto::decode_control_frame(frame).map_err(map_proto_error)
+}
+
+/// Encode a [`ShellControlRequest`] as a length-prefixed JSON frame.
+pub fn encode_control_request(req: &ShellControlRequest) -> Result<Vec<u8>, ShellError> {
+    axp_browser_proto::encode_control_request(req).map_err(map_proto_error)
+}
+
+/// Decode a length-prefixed JSON [`ShellControlRequest`] frame.
+pub fn decode_control_request(frame: &[u8]) -> Result<ShellControlRequest, ShellError> {
+    axp_browser_proto::decode_control_request(frame).map_err(map_proto_error)
+}
+
+/// Encode a [`ShellControlResponse`] as a length-prefixed JSON frame.
+pub fn encode_control_response(resp: &ShellControlResponse) -> Result<Vec<u8>, ShellError> {
+    axp_browser_proto::encode_control_response(resp).map_err(map_proto_error)
+}
+
+/// Decode a length-prefixed JSON [`ShellControlResponse`] frame.
+pub fn decode_control_response(frame: &[u8]) -> Result<ShellControlResponse, ShellError> {
+    axp_browser_proto::decode_control_response(frame).map_err(map_proto_error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axp_browser_proto::PermissionKind;
 
     #[test]
     fn redacts_token_in_debug() {

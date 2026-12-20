@@ -3,6 +3,8 @@
 mod attach;
 mod bench_core;
 mod cli;
+#[cfg(feature = "desktop")]
+mod desktop;
 mod extract;
 mod profile_storage;
 mod renderer_child;
@@ -13,6 +15,8 @@ mod viewer;
 pub use attach::{resolve_attach_socket_path, run_attach, validate_session_id};
 pub use bench_core::{BenchFixture, BenchSummary, parse_fixture, run_bench_core};
 pub use cli::{Cli, Command, ExtractFormat, run, run_from};
+#[cfg(feature = "desktop")]
+pub use desktop::run_desktop;
 pub use extract::{extract_async, format_observation, run_extract};
 pub use profile_storage::{ProfileStorageLayout, prepare_profile_storage};
 pub use renderer_child::run_renderer_child;

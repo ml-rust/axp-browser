@@ -88,4 +88,8 @@ pub enum HostError {
         /// Last cached mutation sequence known to the host.
         last_known_rev: u64,
     },
+
+    /// Caller failed authentication or peer credential checks.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
 }

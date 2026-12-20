@@ -21,4 +21,25 @@ pub enum ProtoError {
     /// The session signing key could not initialize the HMAC state.
     #[error("invalid session key")]
     InvalidKey,
+
+    /// Control frame payload exceeded `MAX_CONTROL_FRAME_BYTES`.
+    #[error("control frame too large: {len} bytes (max {max})")]
+    ControlFrameTooLarge {
+        /// Encoded payload byte length.
+        len: usize,
+        /// Maximum permitted payload byte length.
+        max: usize,
+    },
+
+    /// Caller presented a missing or invalid shell control token.
+    #[error("unauthorized shell control request: {0}")]
+    Unauthorized(String),
+
+    /// Unprivileged CLI caller attempted a privileged shell-only control action.
+    #[error("privileged action denied for unprivileged caller: {0}")]
+    PrivilegedActionDenied(String),
+
+    /// JSON control frame serialization or deserialization failed.
+    #[error("serialization error: {0}")]
+    Serialization(String),
 }

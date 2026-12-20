@@ -168,6 +168,9 @@ pub enum Command {
         /// Initial window height in logical CSS pixels.
         #[arg(long, default_value_t = 720)]
         height: u32,
+        /// Allow host fetches to loopback `http://` targets for local fixtures or tests.
+        #[arg(long)]
+        allow_loopback: bool,
     },
     /// Print browser and AXP protocol version details.
     Version,
@@ -278,29 +281,30 @@ where
             url,
             width,
             height,
-        } => run_desktop(profile, url, width, height),
+            allow_loopback,
+        } => run_desktop(profile, url, width, height, allow_loopback),
     }
 }
 
 #[cfg(feature = "desktop")]
-fn run_desktop(profile: String, url: Option<String>, width: u32, height: u32) -> ExitCode {
-    let config = axp_browser_shell::ShellLaunchConfig {
-        profile,
-        initial_url: url,
-        width,
-        height,
-    };
-    match axp_browser_shell::run_desktop_shell(config) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("desktop shell error: {err}");
-            ExitCode::FAILURE
-        }
-    }
+fn run_desktop(
+    profile: String,
+    url: Option<String>,
+    width: u32,
+    height: u32,
+    allow_loopback: bool,
+) -> ExitCode {
+    crate::desktop::run_desktop(profile, url, width, height, allow_loopback)
 }
 
 #[cfg(not(feature = "desktop"))]
-fn run_desktop(_profile: String, _url: Option<String>, _width: u32, _height: u32) -> ExitCode {
+fn run_desktop(
+    _profile: String,
+    _url: Option<String>,
+    _width: u32,
+    _height: u32,
+    _allow_loopback: bool,
+) -> ExitCode {
     eprintln!("desktop shell is disabled in this headless build; rebuild with --features desktop");
     ExitCode::from(2)
 }
@@ -547,6 +551,7 @@ mod tests {
                 url: None,
                 width: 1280,
                 height: 720,
+                allow_loopback: false,
             }
         );
 
@@ -561,6 +566,7 @@ mod tests {
             "1440",
             "--height",
             "900",
+            "--allow-loopback",
         ])?;
         assert_eq!(
             custom.command,
@@ -569,6 +575,7 @@ mod tests {
                 url: Some("https://example.com".to_owned()),
                 width: 1440,
                 height: 900,
+                allow_loopback: true,
             }
         );
         Ok(())

@@ -19,6 +19,8 @@ mod profile_registry;
 mod receipts;
 mod security_policy;
 mod server;
+#[cfg(target_os = "linux")]
+mod shell_control;
 mod socket_adapter;
 #[cfg(unix)]
 mod spawn;
@@ -74,6 +76,8 @@ pub use server::{
     build_browser_runtime_with_options, decode_hex_opaque_ref, encode_hex, mint_surface_token,
     serve_browser_unix, serve_browser_unix_with_shutdown, validate_profile_id,
 };
+#[cfg(target_os = "linux")]
+pub use shell_control::{SHELL_CONTROL_IO_TIMEOUT, ShellControlServer, send_shell_control_request};
 pub use socket_adapter::{SocketPairAdapter, serve_renderer_loop};
 #[cfg(unix)]
 pub use spawn::{

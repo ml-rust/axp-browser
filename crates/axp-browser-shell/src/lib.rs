@@ -7,12 +7,14 @@ mod control;
 mod error;
 mod gpu;
 mod model;
+mod sideband_bridge;
 
 pub use a11y::{build_chrome_a11y_tree, pane_node_id, tab_node_id};
 pub use app::{ShellApp, ShellLaunchConfig, run_desktop_shell};
 pub use control::{
     ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth, ShellControlCommand,
-    decode_control_frame, encode_control_frame,
+    ShellControlRequest, ShellControlResponse, decode_control_frame, decode_control_request,
+    decode_control_response, encode_control_frame, encode_control_request, encode_control_response,
 };
 pub use error::ShellError;
 pub use gpu::{
@@ -24,3 +26,4 @@ pub use model::{
     PaletteEntry, PaneRect, ProfileContainer, ProfileMeta, ShellState, SidebarMode, SplitAxis,
     SplitNode, TabItem, ThemeMode, Workspace,
 };
+pub use sideband_bridge::{ShellUserEvent, SidebandBridgeHandle};
