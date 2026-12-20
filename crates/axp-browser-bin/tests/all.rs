@@ -4851,3 +4851,56 @@ fn attach_cli_validates_session_and_attaches_to_live_sideband() -> TestResult {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn media_cli_writes_pdf_y4m_wav_and_stream_summary() -> TestResult {
+    use axp_browser_bin::{audio_async, pdf_async, record_async, stream_async};
+
+    let (url, shutdown_tx, server_task) = spawn_unit9a_http_server(PORTAL_HTML).await?;
+    let dir = std::env::temp_dir().join(format!("axp-media-ok-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let pdf_path = dir.join("page.pdf");
+    let pdf_sum = pdf_async(&url, 160, 120, &pdf_path, true).await?;
+    assert_eq!(pdf_sum.width, 160);
+    assert_eq!(pdf_sum.height, 120);
+    let pdf_bytes = std::fs::read(&pdf_path)?;
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"), "missing PDF header");
+    assert!(pdf_bytes.ends_with(b"%%EOF\n"), "missing PDF EOF");
+
+    let y4m_path = dir.join("page.y4m");
+    let rec_sum = record_async(&url, 1, 2, 160, 120, &y4m_path, true).await?;
+    assert_eq!(rec_sum.frames, 2);
+    let y4m_bytes = std::fs::read(&y4m_path)?;
+    assert!(
+        y4m_bytes.starts_with(b"YUV4MPEG2 W160 H120 F2:1"),
+        "missing Y4M header"
+    );
+    assert!(
+        y4m_bytes.windows(6).any(|w| w == b"FRAME\n"),
+        "missing Y4M FRAME marker"
+    );
+
+    let wav_path = dir.join("tab.wav");
+    let aud_sum = audio_async(&url, 1, 8_000, &wav_path, true).await?;
+    assert_eq!(aud_sum.sample_rate, 8_000);
+    assert_eq!(aud_sum.frames, 8_000);
+    let wav_bytes = std::fs::read(&wav_path)?;
+    assert!(wav_bytes.starts_with(b"RIFF"), "missing RIFF magic");
+    assert_eq!(&wav_bytes[8..12], b"WAVE", "missing WAVE magic");
+
+    let stream_sum = stream_async(&url, true, true, 2, 15, true).await?;
+    assert!(stream_sum.modalities.semantic);
+    assert!(stream_sum.modalities.video);
+    assert!(stream_sum.audio_enabled);
+    assert_eq!(stream_sum.frames_sent, 2);
+    assert!(stream_sum.last_frame_bytes > 0);
+    let json = serde_json::to_string(&stream_sum)?;
+    assert!(json.contains("\"frames_sent\":2"));
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

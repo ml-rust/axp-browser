@@ -250,6 +250,7 @@ dependencies = [
  "axp-browser-engine-core",
  "axp-browser-host",
  "axp-browser-ipc",
+ "axp-browser-media",
  "axp-browser-net",
  "axp-browser-present",
  "axp-browser-proto",
@@ -341,6 +342,13 @@ dependencies = [
  "rkyv",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "axp-browser-media"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

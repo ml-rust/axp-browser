@@ -6,6 +6,7 @@ mod cli;
 #[cfg(feature = "desktop")]
 mod desktop;
 mod extract;
+mod media_cli;
 mod profile_storage;
 mod renderer_child;
 mod screenshot;
@@ -18,6 +19,10 @@ pub use cli::{Cli, Command, ExtractFormat, run, run_from};
 #[cfg(feature = "desktop")]
 pub use desktop::run_desktop;
 pub use extract::{extract_async, format_observation, run_extract};
+pub use media_cli::{
+    AudioSummary, PdfSummary, RecordSummary, StreamSummary, audio_async, pdf_async, record_async,
+    run_audio, run_pdf, run_record, run_stream, stream_async,
+};
 pub use profile_storage::{ProfileStorageLayout, prepare_profile_storage};
 pub use renderer_child::run_renderer_child;
 pub use screenshot::{

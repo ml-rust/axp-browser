@@ -172,6 +172,83 @@ pub enum Command {
         #[arg(long)]
         allow_loopback: bool,
     },
+    /// Export a redacted single-page PDF 1.4 capture of a URL.
+    Pdf {
+        /// Target HTTP/HTTPS URL to export.
+        url: String,
+        /// Capture width in physical pixels.
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        /// Capture height in physical pixels.
+        #[arg(long, default_value_t = 720)]
+        height: u32,
+        /// Destination PDF path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Allow fetches to loopback `http://` targets for local fixtures or tests.
+        #[arg(long)]
+        allow_loopback: bool,
+    },
+    /// Record a redacted `YUV4MPEG2` (`.y4m`) video capture of a URL.
+    Record {
+        /// Target HTTP/HTTPS URL to record.
+        url: String,
+        /// Recording duration in seconds (`1..=60`).
+        #[arg(long, default_value_t = 1)]
+        duration_secs: u32,
+        /// Frames per second (`1..=60`).
+        #[arg(long, default_value_t = 5)]
+        fps: u32,
+        /// Capture width in physical pixels (even, `>= 2`).
+        #[arg(long, default_value_t = 640)]
+        width: u32,
+        /// Capture height in physical pixels (even, `>= 2`).
+        #[arg(long, default_value_t = 360)]
+        height: u32,
+        /// Destination `.y4m` file path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Allow fetches to loopback `http://` targets for local fixtures or tests.
+        #[arg(long)]
+        allow_loopback: bool,
+    },
+    /// Capture an isolated tab audio mix to a RIFF/WAVE `.wav` file.
+    Audio {
+        /// Target HTTP/HTTPS URL to open.
+        url: String,
+        /// Audio duration in seconds (`1..=60`).
+        #[arg(long, default_value_t = 1)]
+        duration_secs: u32,
+        /// Sample rate in Hz (`8000..=192000`).
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+        /// Destination `.wav` file path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Allow fetches to loopback `http://` targets for local fixtures or tests.
+        #[arg(long)]
+        allow_loopback: bool,
+    },
+    /// Negotiate a multimodal loopback stream and emit a JSON summary.
+    Stream {
+        /// Target HTTP/HTTPS URL to stream.
+        url: String,
+        /// Enable video track negotiation and redacted frame transmission.
+        #[arg(long)]
+        video: bool,
+        /// Enable audio track negotiation.
+        #[arg(long)]
+        audio: bool,
+        /// Maximum number of frames to transmit over loopback (`1..=100`).
+        #[arg(long, default_value_t = 1)]
+        max_frames: u32,
+        /// Maximum frames per second (`1..=60`).
+        #[arg(long, default_value_t = 15)]
+        fps: u32,
+        /// Allow fetches to loopback `http://` targets for local fixtures or tests.
+        #[arg(long)]
+        allow_loopback: bool,
+    },
     /// Print browser and AXP protocol version details.
     Version,
 }
@@ -199,7 +276,11 @@ where
         }
     };
 
-    match cli.command {
+    dispatch_command(cli.command)
+}
+
+fn dispatch_command(command: Command) -> ExitCode {
+    match command {
         Command::Version => {
             println!(
                 "axp-browser {} (axp {})",
@@ -283,6 +364,52 @@ where
             height,
             allow_loopback,
         } => run_desktop(profile, url, width, height, allow_loopback),
+        other => dispatch_media(other),
+    }
+}
+
+fn dispatch_media(command: Command) -> ExitCode {
+    match command {
+        Command::Pdf {
+            url,
+            width,
+            height,
+            output,
+            allow_loopback,
+        } => crate::media_cli::run_pdf(url, width, height, output, allow_loopback),
+        Command::Record {
+            url,
+            duration_secs,
+            fps,
+            width,
+            height,
+            output,
+            allow_loopback,
+        } => crate::media_cli::run_record(
+            url,
+            duration_secs,
+            fps,
+            width,
+            height,
+            output,
+            allow_loopback,
+        ),
+        Command::Audio {
+            url,
+            duration_secs,
+            sample_rate,
+            output,
+            allow_loopback,
+        } => crate::media_cli::run_audio(url, duration_secs, sample_rate, output, allow_loopback),
+        Command::Stream {
+            url,
+            video,
+            audio,
+            max_frames,
+            fps,
+            allow_loopback,
+        } => crate::media_cli::run_stream(url, video, audio, max_frames, fps, allow_loopback),
+        _ => ExitCode::from(2),
     }
 }
 
@@ -575,6 +702,109 @@ mod tests {
                 url: Some("https://example.com".to_owned()),
                 width: 1440,
                 height: 900,
+                allow_loopback: true,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_media_subcommands() -> Result<(), clap::Error> {
+        let pdf = Cli::try_parse_from([
+            "axp-browser",
+            "pdf",
+            "http://127.0.0.1:8080/page",
+            "--width",
+            "800",
+            "--height",
+            "600",
+            "-o",
+            "/tmp/out.pdf",
+            "--allow-loopback",
+        ])?;
+        assert_eq!(
+            pdf.command,
+            Command::Pdf {
+                url: "http://127.0.0.1:8080/page".to_owned(),
+                width: 800,
+                height: 600,
+                output: PathBuf::from("/tmp/out.pdf"),
+                allow_loopback: true,
+            }
+        );
+
+        let record = Cli::try_parse_from([
+            "axp-browser",
+            "record",
+            "http://127.0.0.1:8080/page",
+            "--duration-secs",
+            "2",
+            "--fps",
+            "10",
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "-o",
+            "/tmp/out.y4m",
+            "--allow-loopback",
+        ])?;
+        assert_eq!(
+            record.command,
+            Command::Record {
+                url: "http://127.0.0.1:8080/page".to_owned(),
+                duration_secs: 2,
+                fps: 10,
+                width: 320,
+                height: 240,
+                output: PathBuf::from("/tmp/out.y4m"),
+                allow_loopback: true,
+            }
+        );
+
+        let audio = Cli::try_parse_from([
+            "axp-browser",
+            "audio",
+            "http://127.0.0.1:8080/page",
+            "--duration-secs",
+            "3",
+            "--sample-rate",
+            "16000",
+            "-o",
+            "/tmp/out.wav",
+            "--allow-loopback",
+        ])?;
+        assert_eq!(
+            audio.command,
+            Command::Audio {
+                url: "http://127.0.0.1:8080/page".to_owned(),
+                duration_secs: 3,
+                sample_rate: 16_000,
+                output: PathBuf::from("/tmp/out.wav"),
+                allow_loopback: true,
+            }
+        );
+
+        let stream = Cli::try_parse_from([
+            "axp-browser",
+            "stream",
+            "http://127.0.0.1:8080/page",
+            "--video",
+            "--audio",
+            "--max-frames",
+            "4",
+            "--fps",
+            "30",
+            "--allow-loopback",
+        ])?;
+        assert_eq!(
+            stream.command,
+            Command::Stream {
+                url: "http://127.0.0.1:8080/page".to_owned(),
+                video: true,
+                audio: true,
+                max_frames: 4,
+                fps: 30,
                 allow_loopback: true,
             }
         );
