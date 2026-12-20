@@ -10,6 +10,7 @@ mod fetch_api;
 mod fetch_response;
 mod history;
 mod indexed_db;
+mod isolated_world;
 mod media_api;
 mod media_mse;
 mod modules;
@@ -26,6 +27,7 @@ mod xhr;
 pub(crate) use actor::{JsRealmActor, TurnState};
 pub use backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, WatchdogTimer};
 pub use dom_bridge::JsPendingFetch;
+pub use isolated_world::{IsolatedWorldOutcome, execute_isolated_content_scripts};
 pub use modules::{
     ImportMap, MAX_MODULES, MapModuleFetcher, ModuleFetchResponse, ModuleFetcher,
     same_origin_or_cors,

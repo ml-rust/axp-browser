@@ -13,8 +13,9 @@ use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_s
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
 use crate::js::{
-    FarblingSeed, JsFetchResponse, JsLimits, JsPendingFetch, JsRealmActor, JsRunOutcome,
-    ModuleFetchResponse, RafMode, TurnState, collect_script_items,
+    FarblingSeed, IsolatedWorldOutcome, JsFetchResponse, JsLimits, JsPendingFetch, JsRealmActor,
+    JsRunOutcome, ModuleFetchResponse, RafMode, TurnState, collect_script_items,
+    execute_isolated_content_scripts,
 };
 use crate::layout::{LayoutTree, Viewport, compute_layout};
 
@@ -561,6 +562,31 @@ pub(super) fn apply_script_to_frame(
         }
     };
     apply_turn_side_effects(frame, &outcome);
+    Ok(outcome)
+}
+
+pub(super) fn apply_isolated_scripts_to_frame(
+    frame: &mut FrameState,
+    scripts: &[String],
+) -> Result<IsolatedWorldOutcome, CoreEngineError> {
+    let outcome = execute_isolated_content_scripts(
+        &mut frame.dom,
+        scripts,
+        JsLimits::default(),
+        Some(&frame.url),
+    )?;
+    if outcome.dom_mutated {
+        let interaction = frame.interaction_state();
+        frame.styles = compute_styles_with_state(
+            &frame.dom,
+            &MediaEnv::default(),
+            &frame.cosmetic_selectors,
+            &interaction,
+        );
+        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
+    }
     Ok(outcome)
 }
 

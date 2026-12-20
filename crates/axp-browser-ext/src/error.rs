@@ -54,6 +54,22 @@ pub enum ExtError {
     #[error("serialization error: {0}")]
     Serialization(String),
 
+    /// Filesystem read error while loading an unpacked extension package.
+    #[error("extension I/O error: {0}")]
+    Io(String),
+
+    /// Unpacked extension path attempted to escape the root directory or follow a symlink.
+    #[error("extension path rejected: {0}")]
+    PathTraversal(String),
+
+    /// Unpacked extension package exceeded [`crate::MAX_EXTENSION_BYTES`].
+    #[error("extension package too large: {0}")]
+    PackageTooLarge(String),
+
+    /// MV3 background service worker JavaScript execution failed.
+    #[error("service worker JS error: {0}")]
+    JsRuntime(String),
+
     /// Protocol identifier or capability validation failed.
     #[error(transparent)]
     Proto(#[from] ProtoError),

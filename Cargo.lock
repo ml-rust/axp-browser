@@ -305,6 +305,8 @@ version = "0.1.0"
 dependencies = [
  "axp-browser-net",
  "axp-browser-proto",
+ "boa_engine",
+ "boa_gc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

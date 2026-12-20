@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use axp_browser_proto::{BrowserSettings, SettingsCategory, WELCOME_URL};
+use axp_browser_proto::{BrowserSettings, ExtensionEntry, SettingsCategory, WELCOME_URL};
 
 use crate::bookmarks::BookmarkEntry;
 use crate::chrome::PixelRect;
@@ -398,6 +398,8 @@ pub struct ShellState {
     pub downloads: Vec<DownloadEntry>,
     /// Saved login metadata shown on `browsr://passwords`.
     pub saved_logins: Vec<SavedLoginEntry>,
+    /// Installed extensions shown on `browsr://extensions`.
+    pub extensions: Vec<ExtensionEntry>,
     next_tab_id: u64,
 }
 
@@ -478,6 +480,7 @@ impl ShellState {
             history: Vec::new(),
             downloads: Vec::new(),
             saved_logins: Vec::new(),
+            extensions: Vec::new(),
             next_tab_id: 2,
         };
         state.sync_from_settings();

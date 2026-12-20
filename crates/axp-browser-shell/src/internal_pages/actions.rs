@@ -3,15 +3,16 @@
 use std::path::PathBuf;
 
 use axp_browser_proto::{
-    BOOKMARKS_URL, BrowserSettings, DOWNLOADS_URL, FilterListKind, HISTORY_URL, LayoutPreference,
-    PASSWORDS_URL, SETTINGS_URL, SearchEngine, SettingsCategory, ShieldMode, ThemePreference,
-    WELCOME_URL, save_settings,
+    BOOKMARKS_URL, BrowserSettings, DOWNLOADS_URL, EXTENSIONS_URL, FilterListKind, HISTORY_URL,
+    LayoutPreference, PASSWORDS_URL, SETTINGS_URL, SearchEngine, SettingsCategory, ShieldMode,
+    ThemePreference, WELCOME_URL, save_settings,
 };
 
 use crate::chrome::PixelRect;
 use crate::model::{ShellState, SidebarMode, ThemeMode};
 use crate::tokens::derive_tint_rgb;
 
+use super::managers::build_manager_scene;
 use super::render::build_settings_scene;
 use super::welcome::build_welcome_scene;
 use super::widgets::{PageScene, dummy_palette};
@@ -101,6 +102,8 @@ pub enum InternalHitTarget {
     AddCustomRule,
     /// Remove a custom Adblock rule by index.
     RemoveCustomRule(usize),
+    /// Toggle whether an installed extension is enabled.
+    ToggleExtensionEnabled(usize),
 }
 
 /// Return `true` when `url` is a built-in `browsr://` screen rendered by the shell.
@@ -108,7 +111,13 @@ pub enum InternalHitTarget {
 pub fn is_internal_url(url: &str) -> bool {
     matches!(
         url,
-        WELCOME_URL | SETTINGS_URL | BOOKMARKS_URL | HISTORY_URL | DOWNLOADS_URL | PASSWORDS_URL
+        WELCOME_URL
+            | SETTINGS_URL
+            | BOOKMARKS_URL
+            | HISTORY_URL
+            | DOWNLOADS_URL
+            | PASSWORDS_URL
+            | EXTENSIONS_URL
     )
 }
 
@@ -137,8 +146,10 @@ pub fn hit_test_internal_page(
     let mut scene = PageScene::new();
     if url == WELCOME_URL {
         build_welcome_scene(None, &mut scene, state, content_rect, &palette, accent);
-    } else {
+    } else if url == SETTINGS_URL {
         build_settings_scene(None, &mut scene, state, content_rect, &palette, accent);
+    } else {
+        build_manager_scene(url, None, &mut scene, state, content_rect, &palette, accent);
     }
     scene
         .hits
@@ -214,6 +225,14 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
         InternalHitTarget::RemoveCustomRule(idx) => {
             if idx < state.settings.content_blocking.custom_rules.len() {
                 state.settings.content_blocking.custom_rules.remove(idx);
+            } else {
+                return blurred;
+            }
+        }
+        InternalHitTarget::ToggleExtensionEnabled(idx) => {
+            if let Some(ext) = state.extensions.get_mut(idx) {
+                ext.enabled = !ext.enabled;
+                persist = false;
             } else {
                 return blurred;
             }

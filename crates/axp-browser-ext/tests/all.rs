@@ -372,3 +372,128 @@ fn broker_dispatches_content_scripts_and_wasm_event_hooks() -> Result<(), Box<dy
     assert_eq!(summaries.len(), 2);
     Ok(())
 }
+
+#[test]
+fn loads_unpacked_mv3_runs_service_worker_and_rejects_traversal()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_ext::ServiceWorkerLimits;
+    use std::fs;
+
+    let temp_root =
+        std::env::temp_dir().join(format!("axp-ext-unpacked-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_root);
+    fs::create_dir_all(temp_root.join("rules"))?;
+
+    let manifest = r#"{
+        "manifest_version": 3,
+        "name": "Demo Unpacked",
+        "version": "1.2.3",
+        "permissions": ["storage", "declarativeNetRequest", "tabs"],
+        "background": { "service_worker": "sw.js" },
+        "content_scripts": [
+            { "matches": ["https://*.example/*"], "js": ["content.js"], "css": ["style.css"] }
+        ],
+        "declarative_net_request": {
+            "rule_resources": [
+                { "id": "default", "enabled": true, "path": "rules/dnr.json" }
+            ]
+        }
+    }"#;
+    let sw_js = r#"
+        chrome.storage.local.set({ count: 1, mode: "active" });
+        chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+            if (msg.type === "ping") {
+                const current = chrome.storage.local.get("count");
+                const next = (current.count || 0) + 1;
+                chrome.storage.local.set({ count: next });
+                sendResponse({ pong: true, extId: chrome.runtime.id, count: next, echo: msg.value });
+            }
+        });
+    "#;
+    let dnr_json = r#"[
+        {
+            "id": 42,
+            "action": { "type": "block" },
+            "condition": { "urlFilter": "||tracker.unpacked.example/", "resourceTypes": ["script"] }
+        }
+    ]"#;
+    fs::write(temp_root.join("manifest.json"), manifest)?;
+    fs::write(temp_root.join("sw.js"), sw_js)?;
+    fs::write(temp_root.join("content.js"), "document.title = 'injected';")?;
+    fs::write(temp_root.join("style.css"), "body { color: teal; }")?;
+    fs::write(temp_root.join("rules/dnr.json"), dnr_json)?;
+
+    let mut broker = ExtensionBroker::new()?;
+    let id = ExtensionId::new("demo-unpacked")?;
+    let loaded = broker.install_unpacked_mv3(
+        id.clone(),
+        &temp_root,
+        &["storage.read", "storage.write", "tabs.read", "rules.reload"],
+        ServiceWorkerLimits::default(),
+    )?;
+    assert_eq!(loaded.manifest.name, "Demo Unpacked");
+    assert_eq!(loaded.dnr_rules.len(), 1);
+    assert!(loaded.content_scripts_js.contains_key("content.js"));
+    assert!(loaded.content_scripts_css.contains_key("style.css"));
+
+    assert_eq!(broker.read_storage(&id, "count")?, Some("1"));
+    assert_eq!(broker.read_storage(&id, "mode")?, Some("active"));
+
+    let reply = broker.dispatch_extension_message(
+        &id,
+        serde_json::json!({ "type": "ping", "value": "hello" }),
+        serde_json::json!({ "tabId": 3 }),
+    )?;
+    assert_eq!(
+        reply,
+        Some(serde_json::json!({
+            "pong": true,
+            "extId": "demo-unpacked",
+            "count": 2,
+            "echo": "hello"
+        }))
+    );
+    assert_eq!(broker.read_storage(&id, "count")?, Some("2"));
+
+    let blocked_url = Url::parse("https://tracker.unpacked.example/a.js")?;
+    let req = FilterRequest {
+        url: &blocked_url,
+        top_site: Some("https://site.example"),
+        initiator_origin: Some("https://site.example"),
+        resource_type: FilterResourceType::Script,
+        is_third_party: true,
+    };
+    assert_eq!(
+        broker.check_network_request(&req, ShieldMode::Standard),
+        FilterDecision::Block {
+            rule: "dnr:42".to_owned()
+        }
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+    Ok(())
+}
+
+#[test]
+fn unpacked_loader_rejects_path_traversal_manifest() -> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_ext::load_unpacked_extension;
+    use std::fs;
+
+    let bad_dir =
+        std::env::temp_dir().join(format!("axp-ext-traversal-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&bad_dir);
+    fs::create_dir_all(&bad_dir)?;
+    fs::write(
+        bad_dir.join("manifest.json"),
+        r#"{
+            "manifest_version": 3,
+            "name": "Evil",
+            "version": "1.0.0",
+            "background": { "service_worker": "../escape.js" }
+        }"#,
+    )?;
+    let err = load_unpacked_extension(&bad_dir);
+    assert!(matches!(err, Err(ExtError::PathTraversal(_))));
+    let _ = fs::remove_dir_all(&bad_dir);
+    Ok(())
+}

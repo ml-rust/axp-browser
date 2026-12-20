@@ -38,6 +38,26 @@ pub struct Mv3ContentScript {
     pub run_at: Option<String>,
 }
 
+/// Single static ruleset resource entry inside `declarative_net_request.rule_resources`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mv3DnrRuleResource {
+    /// Logical ruleset identifier.
+    pub id: String,
+    /// Whether this ruleset is enabled by default.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Relative path to the JSON file containing DNR rules.
+    pub path: String,
+}
+
+/// Optional `declarative_net_request` section inside a Manifest V3 package.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mv3DeclarativeNetRequest {
+    /// Static ruleset JSON resources packaged with the extension.
+    #[serde(default)]
+    pub rule_resources: Vec<Mv3DnrRuleResource>,
+}
+
 /// Parsed Manifest V3 extension descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mv3Manifest {
@@ -62,6 +82,9 @@ pub struct Mv3Manifest {
     /// Optional content script definitions matched against navigated URLs.
     #[serde(default)]
     pub content_scripts: Vec<Mv3ContentScript>,
+    /// Optional `declarative_net_request` static ruleset declarations.
+    #[serde(default)]
+    pub declarative_net_request: Option<Mv3DeclarativeNetRequest>,
 }
 
 /// Supported MV3 `declarativeNetRequest` action types.

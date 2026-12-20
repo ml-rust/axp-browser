@@ -59,6 +59,21 @@ pub enum ExtensionKind {
     Mv3Package,
 }
 
+/// Public display entry describing an installed extension for manager surfaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionEntry {
+    /// Extension identifier.
+    pub id: String,
+    /// Human-readable extension name.
+    pub name: String,
+    /// Extension version string.
+    pub version: String,
+    /// Whether the extension is currently enabled.
+    pub enabled: bool,
+    /// Granted permission strings displayed in the manager UI.
+    pub permissions: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct RawExtensionCapability {
     extension_id: ExtensionId,

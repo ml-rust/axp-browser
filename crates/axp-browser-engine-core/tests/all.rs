@@ -2355,3 +2355,79 @@ fn canvas_2d_js_api_draws_and_composites_into_page_capture() {
     let put = px(100, 40);
     assert!(put[1] > 180 && put[0] < 30, "putImageData pixel: {put:?}");
 }
+
+#[test]
+fn isolated_content_script_world_hides_page_and_extension_globals()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html>
+        <html>
+          <body>
+            <div id="from-ext">before</div>
+            <div id="page-check">pending</div>
+            <div id="ext-sees-page">pending</div>
+          </body>
+        </html>"#;
+    let opened = renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 1,
+        url: "https://isolated.example/".to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    });
+    let frame_id = match opened {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => return Err(format!("expected Navigated, got {other:?}").into()),
+    };
+
+    // Page JS sets window.pageSecret.
+    renderer.eval_script(frame_id, "window.pageSecret = 'top-secret';")?;
+
+    // Content script runs in isolated world: sees DOM, cannot see window.pageSecret, sets window.extSecret.
+    let scripts = vec![
+        r#"
+        window.extSecret = 'ext-only';
+        document.getElementById('ext-sees-page').textContent = typeof window.pageSecret;
+        const target = document.getElementById('from-ext');
+        target.textContent = 'updated-by-extension';
+        target.setAttribute('data-ext', 'yes');
+        chrome.runtime.sendMessage({ hello: 'host' });
+        "#
+        .to_owned(),
+    ];
+    let outcome = renderer.run_isolated_content_scripts(frame_id, &scripts)?;
+    assert_eq!(outcome.scripts_executed, 1);
+    assert!(outcome.dom_mutated);
+    assert_eq!(outcome.outbound_messages, vec![r#"{"hello":"host"}"#]);
+
+    // Page JS must NOT see window.extSecret set by the content script.
+    renderer.eval_script(
+        frame_id,
+        "document.getElementById('page-check').textContent = typeof window.extSecret;",
+    )?;
+
+    let dom = renderer.dom(frame_id).ok_or("missing dom")?;
+    let text_of_id = |target_id: &str| -> String {
+        for idx in 0..dom.len() {
+            let slot = idx as u32;
+            if let Some(node) = dom.get(slot)
+                && node.attr("id") == Some(target_id)
+            {
+                let mut out = String::new();
+                for &child_slot in &node.children {
+                    if let Some(child) = dom.get(child_slot)
+                        && let NodeKind::Text(t) = &child.kind
+                    {
+                        out.push_str(t);
+                    }
+                }
+                return out;
+            }
+        }
+        String::new()
+    };
+
+    assert_eq!(text_of_id("from-ext"), "updated-by-extension");
+    assert_eq!(text_of_id("ext-sees-page"), "undefined");
+    assert_eq!(text_of_id("page-check"), "undefined");
+    Ok(())
+}

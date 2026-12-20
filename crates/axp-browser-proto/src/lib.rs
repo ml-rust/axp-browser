@@ -27,15 +27,17 @@ pub use devtools::{
     DevToolsSnapshot, DevToolsSourceEntry, DevToolsStorageEntry, MAX_DEVTOOLS_ROWS,
 };
 pub use error::ProtoError;
-pub use ext::{ExtensionCapability, ExtensionId, ExtensionKind, ext_capability_name};
+pub use ext::{
+    ExtensionCapability, ExtensionEntry, ExtensionId, ExtensionKind, ext_capability_name,
+};
 pub use lifecycle::{DiscardBlocker, DiscardBlockers, TabLifecycleState};
 pub use opaque_ref::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
 pub use permissions::{AgentGrantScope, ModalityKind, PermissionDecision, PermissionKind};
 pub use privacy::{ShieldMode, ThirdPartyCookiePolicy, TlsCertSummary};
 pub use settings::{
     ACCENT_SWATCHES, BOOKMARKS_URL, BrowserSettings, ContentBlockingSettings, DOWNLOADS_URL,
-    FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, SETTINGS_URL, SearchEngine,
-    SettingsCategory, ThemePreference, WELCOME_URL, load_settings, save_settings,
+    EXTENSIONS_URL, FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, SETTINGS_URL,
+    SearchEngine, SettingsCategory, ThemePreference, WELCOME_URL, load_settings, save_settings,
 };
 pub use shell_control::{
     ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth, ShellControlCommand,

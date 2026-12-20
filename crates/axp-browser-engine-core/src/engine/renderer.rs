@@ -251,6 +251,22 @@ impl CoreRenderer {
         apply_script_to_frame(frame, source, &self.fetch_cache, local_storage)
     }
 
+    /// Execute content scripts inside a fresh isolated JS world sharing `frame_id`'s DOM.
+    ///
+    /// Page JS globals remain invisible to content scripts, and content-script globals
+    /// remain invisible to page JS. Styles and layout refresh automatically on DOM mutation.
+    pub fn run_isolated_content_scripts(
+        &mut self,
+        frame_id: u64,
+        scripts: &[String],
+    ) -> Result<crate::js::IsolatedWorldOutcome, CoreEngineError> {
+        let frame = self
+            .frames
+            .get_mut(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        super::frame_state::apply_isolated_scripts_to_frame(frame, scripts)
+    }
+
     pub(super) fn open_url(
         &mut self,
         tab_id: u64,

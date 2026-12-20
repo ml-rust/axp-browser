@@ -535,3 +535,32 @@ fn home_button_layout_respects_show_home_button_setting() {
         Some("https://home.example")
     );
 }
+
+#[test]
+fn extensions_manager_renders_in_light_and_dark_themes_and_toggles() {
+    use axp_browser_proto::{EXTENSIONS_URL, ExtensionEntry};
+    use axp_browser_shell::{InternalHitTarget, apply_internal_action, is_internal_url};
+
+    assert!(is_internal_url(EXTENSIONS_URL));
+    let mut state = ShellState::new("default", Some(EXTENSIONS_URL));
+    state.extensions.push(ExtensionEntry {
+        id: "demo-ext".to_owned(),
+        name: "Demo Blocker".to_owned(),
+        version: "1.0.0".to_owned(),
+        enabled: true,
+        permissions: vec!["storage".to_owned(), "declarativeNetRequest".to_owned()],
+    });
+
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        state.theme_mode = theme;
+        let (_, rgba) =
+            render_browser_frame(&state, 960, 600, None).expect("render extensions page");
+        assert_eq!(rgba.len(), 960 * 600 * 4);
+    }
+
+    assert!(apply_internal_action(
+        &mut state,
+        InternalHitTarget::ToggleExtensionEnabled(0)
+    ));
+    assert!(!state.extensions[0].enabled);
+}

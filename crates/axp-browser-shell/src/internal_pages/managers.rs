@@ -1,7 +1,9 @@
 //! Vector scene builders for `browsr://bookmarks`, `browsr://history`,
-//! `browsr://downloads`, and `browsr://passwords`.
+//! `browsr://downloads`, `browsr://passwords`, and `browsr://extensions`.
 
-use axp_browser_proto::{BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, PASSWORDS_URL};
+use axp_browser_proto::{
+    BOOKMARKS_URL, DOWNLOADS_URL, EXTENSIONS_URL, ExtensionEntry, HISTORY_URL, PASSWORDS_URL,
+};
 
 use crate::chrome::PixelRect;
 use crate::chrome_font::GLYPH_H;
@@ -9,6 +11,7 @@ use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::VectorPainter;
 use crate::model::ShellState;
 
+use super::actions::InternalHitTarget;
 use super::widgets::PageScene;
 
 const CARD_RADIUS: f64 = 12.0;
@@ -16,7 +19,7 @@ const ROW_H: u32 = 44;
 const ROW_GAP: u32 = 8;
 const MAX_ROWS: usize = 12;
 
-/// Dispatch a manager internal page (`bookmarks`, `history`, `downloads`, `passwords`).
+/// Dispatch a manager internal page (`bookmarks`, `history`, `downloads`, `passwords`, `extensions`).
 pub(super) fn build_manager_scene(
     url: &str,
     painter: Option<&mut VectorPainter>,
@@ -31,6 +34,7 @@ pub(super) fn build_manager_scene(
         HISTORY_URL => build_history_scene(painter, scene, state, rect, palette, accent),
         DOWNLOADS_URL => build_downloads_scene(painter, scene, state, rect, palette, accent),
         PASSWORDS_URL => build_passwords_scene(painter, scene, state, rect, palette, accent),
+        EXTENSIONS_URL => build_extensions_scene(painter, scene, state, rect, palette, accent),
         _ => return false,
     }
     true
@@ -247,6 +251,136 @@ pub(super) fn build_passwords_scene(
         );
         y = y.saturating_add(ROW_H + ROW_GAP);
     }
+}
+
+pub(super) fn build_extensions_scene(
+    mut painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
+    state: &ShellState,
+    rect: PixelRect,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+) {
+    let (x, mut y, w) = page_header(
+        painter.as_deref_mut(),
+        scene,
+        rect,
+        palette,
+        accent,
+        "Extensions",
+        "Installed Manifest V3 extensions, permissions, and runtime state.",
+    );
+    if state.extensions.is_empty() {
+        draw_empty_card(
+            painter,
+            scene,
+            PixelRect {
+                x,
+                y,
+                width: w,
+                height: 76,
+            },
+            palette,
+            "No extensions installed",
+            "Load an unpacked Manifest V3 extension directory to manage it here.",
+        );
+        return;
+    }
+    for (idx, entry) in state.extensions.iter().take(MAX_ROWS).enumerate() {
+        let row_rect = PixelRect {
+            x,
+            y,
+            width: w,
+            height: 52,
+        };
+        draw_extension_row(
+            painter.as_deref_mut(),
+            scene,
+            row_rect,
+            palette,
+            accent,
+            idx,
+            entry,
+        );
+        y = y.saturating_add(52 + ROW_GAP);
+    }
+}
+
+fn draw_extension_row(
+    painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
+    row_rect: PixelRect,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+    idx: usize,
+    entry: &ExtensionEntry,
+) {
+    let title = format!("{} v{}", entry.name, entry.version);
+    let permissions_text = if entry.permissions.is_empty() {
+        "Permissions: none".to_owned()
+    } else {
+        format!("Permissions: {}", entry.permissions.join(", "))
+    };
+    let dot_color = if entry.enabled {
+        accent
+    } else {
+        palette.text_muted
+    };
+    let pill_rect = PixelRect {
+        x: row_rect.x.saturating_add(row_rect.width.saturating_sub(88)),
+        y: row_rect.y.saturating_add(14),
+        width: 74,
+        height: 24,
+    };
+    if let Some(p) = painter {
+        p.fill_rounded_rect(row_rect, 8.0, palette.omnibox_bg);
+        p.stroke_rounded_rect(row_rect, 8.0, 1.0, palette.divider);
+        p.fill_rounded_rect(
+            PixelRect {
+                x: row_rect.x.saturating_add(12),
+                y: row_rect
+                    .y
+                    .saturating_add((row_rect.height / 2).saturating_sub(4)),
+                width: 8,
+                height: 8,
+            },
+            4.0,
+            dot_color,
+        );
+        let pill_bg = if entry.enabled {
+            accent
+        } else {
+            palette.divider
+        };
+        p.fill_rounded_rect(pill_rect, 12.0, pill_bg);
+    }
+    let tx = row_rect.x.saturating_add(30);
+    let tw = row_rect.width.saturating_sub(132);
+    let ty = row_rect.y.saturating_add(10);
+    scene.text(tx, ty, tw, 1, palette.text, &title);
+    scene.text(
+        tx,
+        ty.saturating_add(GLYPH_H + 6),
+        tw,
+        1,
+        palette.text_muted,
+        &permissions_text,
+    );
+    let label = if entry.enabled { "Enabled" } else { "Disabled" };
+    let label_color = if entry.enabled {
+        [255, 255, 255, 255]
+    } else {
+        palette.text
+    };
+    scene.text(
+        pill_rect.x.saturating_add(10),
+        pill_rect.y.saturating_add(6),
+        pill_rect.width.saturating_sub(20),
+        1,
+        label_color,
+        label,
+    );
+    scene.hit(pill_rect, InternalHitTarget::ToggleExtensionEnabled(idx));
 }
 
 fn page_header(

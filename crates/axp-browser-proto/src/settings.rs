@@ -28,6 +28,9 @@ pub const DOWNLOADS_URL: &str = "browsr://downloads";
 /// Internal page URL for saved login metadata.
 pub const PASSWORDS_URL: &str = "browsr://passwords";
 
+/// Internal page URL for installed extension management.
+pub const EXTENSIONS_URL: &str = "browsr://extensions";
+
 /// Minimum allowed default page zoom percentage.
 const MIN_ZOOM_PERCENT: u16 = 80;
 

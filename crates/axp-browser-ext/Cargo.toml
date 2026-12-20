@@ -14,6 +14,8 @@ categories.workspace = true
 [dependencies]
 axp-browser-proto = { workspace = true }
 axp-browser-net = { workspace = true }
+boa_engine = { workspace = true }
+boa_gc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -2,12 +2,16 @@
 //! capability grants, and quota-bounded `storage.local` namespaces.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 use axp_browser_net::{FilterDecision, FilterEngine, FilterRequest};
 use axp_browser_proto::{ExtensionId, ExtensionKind, ShieldMode, ext_capability_name};
+use serde_json::Value;
 
 use crate::ExtError;
+use crate::loader::{LoadedExtension, load_unpacked_extension};
 use crate::mv3::{DnrRule, Mv3Manifest, compile_dnr_rules, parse_mv3_manifest};
+use crate::sw_runtime::{ServiceWorkerActor, ServiceWorkerLimits};
 use crate::wasm_runtime::{CompiledWasmModule, WasmExtensionRuntime, WasmLimits};
 
 /// Maximum cumulative bytes stored per extension in `storage.local` (5 MiB).
@@ -25,6 +29,7 @@ pub(crate) struct InstalledExtension {
     pub(crate) wasm_module: Option<CompiledWasmModule>,
     pub(crate) mv3_manifest: Option<Mv3Manifest>,
     pub(crate) dnr_filter: Option<FilterEngine>,
+    pub(crate) service_worker: Option<ServiceWorkerActor>,
     storage: ExtensionStorage,
 }
 
@@ -65,6 +70,7 @@ impl ExtensionBroker {
                 wasm_module: Some(module),
                 mv3_manifest: None,
                 dnr_filter: None,
+                service_worker: None,
                 storage: ExtensionStorage::default(),
             },
         );
@@ -93,10 +99,89 @@ impl ExtensionBroker {
                 wasm_module: None,
                 mv3_manifest: Some(manifest),
                 dnr_filter: Some(filter),
+                service_worker: None,
                 storage: ExtensionStorage::default(),
             },
         );
         Ok(())
+    }
+
+    /// Safely load and install an unpacked MV3 extension directory, initializing its
+    /// background service worker when `background.service_worker` is declared.
+    pub fn install_unpacked_mv3(
+        &mut self,
+        id: ExtensionId,
+        dir: &Path,
+        granted_actions: &[&str],
+        limits: ServiceWorkerLimits,
+    ) -> Result<LoadedExtension, ExtError> {
+        if self.extensions.contains_key(&id) {
+            return Err(ExtError::AlreadyInstalled(id.as_str().to_owned()));
+        }
+        let loaded = load_unpacked_extension(dir)?;
+        let filter = compile_dnr_rules(&loaded.dnr_rules)?;
+        let granted_capabilities = build_capability_set(&id, granted_actions)?;
+        let service_worker = match loaded.background_js.as_deref() {
+            Some(sw_js) => Some(ServiceWorkerActor::spawn(
+                id.clone(),
+                granted_capabilities.clone(),
+                loaded.dnr_rules.clone(),
+                limits,
+                sw_js.to_owned(),
+            )?),
+            None => None,
+        };
+        let mut ext = InstalledExtension {
+            kind: ExtensionKind::Mv3Package,
+            granted_capabilities,
+            wasm_module: None,
+            mv3_manifest: Some(loaded.manifest.clone()),
+            dnr_filter: Some(filter),
+            service_worker,
+            storage: ExtensionStorage::default(),
+        };
+        sync_worker_into_broker(&mut ext)?;
+        self.extensions.insert(id, ext);
+        Ok(loaded)
+    }
+
+    /// Dispatch a runtime message to `id`'s MV3 background service worker and sync
+    /// storage and dynamic DNR rule updates back into the broker.
+    pub fn dispatch_extension_message(
+        &mut self,
+        id: &ExtensionId,
+        message: Value,
+        sender: Value,
+    ) -> Result<Option<Value>, ExtError> {
+        let ext = self
+            .extensions
+            .get_mut(id)
+            .ok_or_else(|| ExtError::NotFound(format!("extension `{id}`")))?;
+        let Some(worker) = ext.service_worker.as_mut() else {
+            return Err(ExtError::NotFound(format!(
+                "service worker for extension `{id}`"
+            )));
+        };
+        worker.sync_storage(ext.storage.entries.clone());
+        let reply = worker.dispatch_message(message, sender)?;
+        sync_worker_into_broker(ext)?;
+        Ok(reply)
+    }
+
+    /// Drain outbound `(tab_id, message)` payloads queued by `id`'s service worker.
+    pub fn take_extension_tab_messages(
+        &mut self,
+        id: &ExtensionId,
+    ) -> Result<Vec<(u64, Value)>, ExtError> {
+        let ext = self
+            .extensions
+            .get_mut(id)
+            .ok_or_else(|| ExtError::NotFound(format!("extension `{id}`")))?;
+        Ok(ext
+            .service_worker
+            .as_ref()
+            .map(ServiceWorkerActor::take_outbound_tab_messages)
+            .unwrap_or_default())
     }
 
     /// Uninstall an extension and drop its compiled artifacts, rules, and storage.
@@ -230,6 +315,22 @@ impl ExtensionBroker {
         }
         FilterDecision::Allow
     }
+}
+
+fn sync_worker_into_broker(ext: &mut InstalledExtension) -> Result<(), ExtError> {
+    let Some(worker) = ext.service_worker.as_ref() else {
+        return Ok(());
+    };
+    let (snapshot, updated_rules) = worker.snapshot()?;
+    let used_bytes = snapshot.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len()).saturating_add(v.len())
+    });
+    ext.storage.entries = snapshot;
+    ext.storage.used_bytes = used_bytes;
+    if let Some(rules) = updated_rules {
+        ext.dnr_filter = Some(compile_dnr_rules(&rules)?);
+    }
+    Ok(())
 }
 
 fn build_capability_set(
