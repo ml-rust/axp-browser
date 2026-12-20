@@ -18,9 +18,9 @@ use crate::js::fetch_response::ResponseBlobData;
 use crate::js::web_apis::make_dom_exception_error;
 
 /// Maximum number of live `blob:` object URLs stored in one realm.
-const MAX_BLOB_URLS: usize = 256;
-/// Aggregate byte quota for all live `blob:` object URLs in one realm (`64 MiB`).
-const MAX_BLOB_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BLOB_URLS: usize = 1_024;
+/// Aggregate byte quota for all live `blob:` object URLs in one realm (`128 MiB`).
+const MAX_BLOB_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum byte size assembled inside a single `Blob` constructor call (`16 MiB`).
 const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
