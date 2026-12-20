@@ -1,11 +1,18 @@
 //! Integration tests for axp-browser-sync.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axp_browser_sync::{
-    InMemorySyncBackend, LocalDirBackend, MasterSyncKey, SyncEngine, SyncError, SyncMode,
+    EncryptedSegment, HttpSyncConfig, InMemorySyncBackend, LanPairBackend, LanPairServer,
+    LocalDirBackend, MasterSyncKey, PairingCode, SelfHostedHttpBackend, SyncBackend, SyncEngine,
+    SyncError, SyncMode, WebDavBackend,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -241,4 +248,354 @@ fn concurrent_multi_device_segments_do_not_skip_lower_seqs() {
     assert_eq!(dev_a.state().settings.get("k_c1"), Some(&"vc1".to_owned()));
 
     let _ = fs::remove_dir_all(&sync_dir);
+}
+
+struct MockHttpRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl MockHttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k == &lower)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn read_mock_http_request(stream: &mut std::net::TcpStream) -> Option<MockHttpRequest> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let path = parts.next()?.to_owned();
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            let lower = name.trim().to_ascii_lowercase();
+            let val = value.trim().to_owned();
+            if lower == "content-length" {
+                content_length = val.parse::<usize>().unwrap_or(0);
+            }
+            headers.push((lower, val));
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).ok()?;
+    }
+    Some(MockHttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn write_mock_http_response(
+    stream: &mut std::net::TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        207 => "Multi-Status",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Status",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn spawn_webdav_mock() -> Result<(String, thread::JoinHandle<()>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let collections: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let handle = thread::spawn(move || {
+        for stream_res in listener.incoming().take(16) {
+            let Ok(mut stream) = stream_res else {
+                break;
+            };
+            let Some(req) = read_mock_http_request(&mut stream) else {
+                continue;
+            };
+            match req.method.as_str() {
+                "MKCOL" => {
+                    if let Ok(mut cols) = collections.lock() {
+                        if cols.contains(&req.path) {
+                            write_mock_http_response(&mut stream, 405, "text/plain", b"exists");
+                        } else {
+                            cols.push(req.path);
+                            write_mock_http_response(&mut stream, 201, "text/plain", b"created");
+                        }
+                    }
+                }
+                "PUT" => {
+                    if let Ok(mut map) = objects.lock() {
+                        map.insert(req.path, req.body);
+                    }
+                    write_mock_http_response(&mut stream, 201, "text/plain", b"stored");
+                }
+                "PROPFIND" => {
+                    let mut xml =
+                        String::from(r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">"#);
+                    if let Ok(map) = objects.lock() {
+                        for key in map.keys() {
+                            if key.starts_with(&req.path) {
+                                xml.push_str("<d:response><d:href>");
+                                xml.push_str(key);
+                                xml.push_str("</d:href></d:response>");
+                            }
+                        }
+                    }
+                    xml.push_str("</d:multistatus>");
+                    write_mock_http_response(&mut stream, 207, "application/xml", xml.as_bytes());
+                }
+                "GET" => {
+                    let found = objects
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(&req.path).cloned());
+                    match found {
+                        Some(data) => {
+                            write_mock_http_response(&mut stream, 200, "application/json", &data);
+                        }
+                        None => {
+                            write_mock_http_response(&mut stream, 404, "text/plain", b"not found");
+                        }
+                    }
+                }
+                _ => {
+                    write_mock_http_response(&mut stream, 405, "text/plain", b"unsupported");
+                }
+            }
+        }
+    });
+    Ok((format!("http://{addr}/dav"), handle))
+}
+
+fn sample_encrypted_segment(profile_id: &str, device_id: &str, seq: u64) -> EncryptedSegment {
+    EncryptedSegment {
+        schema_ver: 1,
+        profile_id: profile_id.to_owned(),
+        device_id: device_id.to_owned(),
+        segment_seq: seq,
+        nonce: [seq as u8; 12],
+        ciphertext: vec![0x42; 24],
+    }
+}
+
+#[test]
+fn webdav_backend_push_and_pull_roundtrip_over_loopback() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (base_url, _handle) = spawn_webdav_mock()?;
+    let config = HttpSyncConfig::new(base_url)
+        .with_allow_loopback_http(true)
+        .with_timeout(Duration::from_secs(5));
+    let backend = WebDavBackend::new(config)?;
+
+    let seg1 = sample_encrypted_segment("default", "dev-a", 1);
+    let seg2 = sample_encrypted_segment("default", "dev-b", 2);
+    backend.push_segment(&seg1)?;
+    backend.push_segment(&seg2)?;
+
+    let all = backend.pull_segments_since("default", &BTreeMap::new())?;
+    assert_eq!(all, vec![seg1.clone(), seg2.clone()]);
+
+    let mut cursors = BTreeMap::new();
+    cursors.insert("dev-a".to_owned(), 1);
+    let newer = backend.pull_segments_since("default", &cursors)?;
+    assert_eq!(newer, vec![seg2]);
+    Ok(())
+}
+
+#[test]
+fn webdav_backend_rejects_plaintext_non_loopback_http() {
+    let remote = HttpSyncConfig::new("http://sync.example.com/dav").with_allow_loopback_http(true);
+    assert!(matches!(
+        WebDavBackend::new(remote),
+        Err(SyncError::Backend { .. })
+    ));
+
+    let loopback_denied = HttpSyncConfig::new("http://127.0.0.1:8080/dav");
+    assert!(matches!(
+        WebDavBackend::new(loopback_denied),
+        Err(SyncError::Backend { .. })
+    ));
+}
+
+#[test]
+fn self_hosted_http_backend_push_pull_and_bearer_auth() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let store: Arc<Mutex<Vec<EncryptedSegment>>> = Arc::new(Mutex::new(Vec::new()));
+    let expected_auth = "Bearer secret-token-123".to_owned();
+
+    let handle = thread::spawn(move || {
+        for stream_res in listener.incoming().take(3) {
+            let Ok(mut stream) = stream_res else {
+                break;
+            };
+            let Some(req) = read_mock_http_request(&mut stream) else {
+                continue;
+            };
+            if req.header("authorization") != Some(expected_auth.as_str()) {
+                write_mock_http_response(&mut stream, 401, "text/plain", b"unauthorized");
+                continue;
+            }
+            if req.method == "PUT" && req.path.starts_with("/v1/profiles/") {
+                if let Ok(seg) = serde_json::from_slice::<EncryptedSegment>(&req.body)
+                    && let Ok(mut guard) = store.lock()
+                {
+                    guard.push(seg);
+                    write_mock_http_response(&mut stream, 201, "application/json", b"{}");
+                }
+            } else if req.method == "POST" && req.path.ends_with("/segments/pull") {
+                let segments = store.lock().map(|g| g.clone()).unwrap_or_default();
+                let payload = serde_json::json!({ "segments": segments }).to_string();
+                write_mock_http_response(&mut stream, 200, "application/json", payload.as_bytes());
+            } else {
+                write_mock_http_response(&mut stream, 404, "text/plain", b"not found");
+            }
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let bad_cfg = HttpSyncConfig::new(&base_url)
+        .with_allow_loopback_http(true)
+        .with_bearer_token("wrong-token");
+    let bad_backend = SelfHostedHttpBackend::new(bad_cfg)?;
+    let seg = sample_encrypted_segment("work", "laptop", 1);
+    assert!(matches!(
+        bad_backend.push_segment(&seg),
+        Err(SyncError::Backend { .. })
+    ));
+
+    let good_cfg = HttpSyncConfig::new(&base_url)
+        .with_allow_loopback_http(true)
+        .with_bearer_token("secret-token-123");
+    let good_backend = SelfHostedHttpBackend::new(good_cfg)?;
+    good_backend.push_segment(&seg)?;
+    let pulled = good_backend.pull_segments_since("work", &BTreeMap::new())?;
+    assert_eq!(pulled, vec![seg]);
+
+    let _ = handle.join();
+    Ok(())
+}
+
+#[test]
+fn lan_pair_backend_authenticated_exchange_and_wrong_code_rejection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let code = PairingCode::generate()?;
+    let wrong_code = PairingCode::generate()?;
+    let server = LanPairServer::bind("127.0.0.1:0".parse()?, code.clone())?;
+    let addr = server.local_addr()?;
+
+    let handle = thread::spawn(move || {
+        for _ in 0..3 {
+            let _ = server.accept_one();
+        }
+    });
+
+    let client = LanPairBackend::new(addr, code);
+    let seg = sample_encrypted_segment("default", "phone", 1);
+    client.push_segment(&seg)?;
+
+    let wrong_client = LanPairBackend::new(addr, wrong_code);
+    assert!(
+        wrong_client
+            .pull_segments_since("default", &BTreeMap::new())
+            .is_err()
+    );
+
+    let pulled = client.pull_segments_since("default", &BTreeMap::new())?;
+    assert_eq!(pulled, vec![seg]);
+
+    let _ = handle.join();
+    Ok(())
+}
+
+#[test]
+fn sync_engine_checkpoint_restore_with_remote_backend() -> Result<(), Box<dyn std::error::Error>> {
+    let (base_url, _handle) = spawn_webdav_mock()?;
+    let master = MasterSyncKey::generate()?;
+    let make_backend = || -> Result<WebDavBackend, SyncError> {
+        WebDavBackend::new(
+            HttpSyncConfig::new(&base_url)
+                .with_allow_loopback_http(true)
+                .with_timeout(Duration::from_secs(5)),
+        )
+    };
+
+    let mut dev_a = SyncEngine::new(
+        SyncMode::Enabled,
+        &master,
+        "default",
+        "dev-a",
+        make_backend()?,
+    )?;
+    dev_a.add_bookmark("https://example.org", 10)?;
+    dev_a.push_delta(11)?;
+
+    let mut dev_b = SyncEngine::new(
+        SyncMode::Enabled,
+        &master,
+        "default",
+        "dev-b",
+        make_backend()?,
+    )?;
+    let first_pull = dev_b.pull_and_merge(20)?;
+    assert_eq!(first_pull, 1);
+    let checkpoint = dev_b.checkpoint();
+
+    let mut restored_b = SyncEngine::new(
+        SyncMode::Enabled,
+        &master,
+        "default",
+        "dev-b",
+        make_backend()?,
+    )?;
+    restored_b.restore_checkpoint(checkpoint);
+    let second_pull = restored_b.pull_and_merge(25)?;
+    assert_eq!(second_pull, 0);
+
+    dev_a.add_bookmark("https://rust-lang.org", 30)?;
+    dev_a.push_delta(31)?;
+    let third_pull = restored_b.pull_and_merge(35)?;
+    assert_eq!(third_pull, 1);
+    assert!(
+        restored_b
+            .state()
+            .bookmarks
+            .contains(&"https://rust-lang.org".to_owned())
+    );
+    Ok(())
 }
