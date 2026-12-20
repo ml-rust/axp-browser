@@ -5,10 +5,7 @@ use std::sync::Arc;
 
 use axp_browser_present::{DamageRect, ViewerInputEvent, ViewportTransform};
 #[cfg(unix)]
-use axp_browser_proto::{
-    MAX_CONTROL_FRAME_BYTES, ShellControlCommand, ShellControlRequest, decode_control_response,
-    encode_control_request,
-};
+use axp_browser_proto::{ShellControlCommand, ShellControlRequest};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -18,13 +15,16 @@ use winit::window::{Window, WindowId};
 
 use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
 use crate::chrome_paint::render_browser_frame;
+#[cfg(unix)]
+use crate::control::send_control_request_blocking;
 use crate::error::ShellError;
 use crate::gpu::GpuCompositor;
 use crate::model::{ShellState, SplitAxis};
+use crate::omnibox::{OmniboxKeyOutcome, blur_omnibox_for_content_click, handle_omnibox_key};
 use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle};
 
 /// Startup configuration for launching the desktop shell window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShellLaunchConfig {
     /// Profile identifier to activate on startup.
     pub profile: String,
@@ -42,6 +42,27 @@ pub struct ShellLaunchConfig {
     pub control_socket: Option<PathBuf>,
     /// Optional privileged bearer token for authenticating with `control_socket`.
     pub control_token: Option<String>,
+}
+
+impl std::fmt::Debug for ShellLaunchConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellLaunchConfig")
+            .field("profile", &self.profile)
+            .field("initial_url", &self.initial_url)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("sideband_socket", &self.sideband_socket)
+            .field(
+                "surface_token",
+                &self.surface_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("control_socket", &self.control_socket)
+            .field(
+                "control_token",
+                &self.control_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl Default for ShellLaunchConfig {
@@ -250,6 +271,17 @@ impl ShellApp {
             self.handle_profile_switcher_key(event);
             return;
         }
+        if self.state.omnibox.focused {
+            match handle_omnibox_key(&mut self.state, event) {
+                OmniboxKeyOutcome::None => {}
+                OmniboxKeyOutcome::Redraw => self.request_redraw_with_chrome(),
+                OmniboxKeyOutcome::Navigate { tab_id, url } => {
+                    self.send_control_command(ShellControlCommand::Navigate { tab_id, url });
+                    self.request_redraw_with_chrome();
+                }
+            }
+            return;
+        }
         let key_name = match &event.logical_key {
             Key::Named(NamedKey::Enter) => "Enter".to_owned(),
             Key::Named(NamedKey::Escape) => "Escape".to_owned(),
@@ -265,7 +297,7 @@ impl ShellApp {
         self.pending_inputs
             .push(ViewerInputEvent::KeyDown { key: key_name });
         if let Some(text) = &event.text {
-            let s = text.to_string();
+            let s: String = text.chars().filter(|ch| !ch.is_control()).collect();
             if !s.is_empty() {
                 self.pending_inputs
                     .push(ViewerInputEvent::TextInput { text: s });
@@ -388,6 +420,9 @@ impl ShellApp {
             ChromeHitTarget::ContentPane {
                 local_x, local_y, ..
             } => {
+                if is_left_press && blur_omnibox_for_content_click(&mut self.state) {
+                    self.request_redraw_with_chrome();
+                }
                 let x = Self::css_coord_u32(local_x);
                 let y = Self::css_coord_u32(local_y);
                 let btn = match button {
@@ -468,14 +503,9 @@ impl ShellApp {
     }
 
     #[cfg(unix)]
-    fn send_takeover_command(&mut self, tab_id: u64, agent_active: bool) {
+    fn send_control_command(&mut self, command: ShellControlCommand) {
         let Some(tx) = self.ensure_control_sender() else {
             return;
-        };
-        let command = if agent_active {
-            ShellControlCommand::ResumeAgent { tab_id }
-        } else {
-            ShellControlCommand::TakeOver { tab_id }
         };
         if let Err(err) = tx.try_send(command) {
             eprintln!("axp-browser shell control queue rejected command: {err}");
@@ -483,7 +513,16 @@ impl ShellApp {
     }
 
     #[cfg(not(unix))]
-    fn send_takeover_command(&mut self, _tab_id: u64, _agent_active: bool) {}
+    fn send_control_command(&mut self, _command: ShellControlCommand) {}
+
+    fn send_takeover_command(&mut self, tab_id: u64, agent_active: bool) {
+        let command = if agent_active {
+            ShellControlCommand::ResumeAgent { tab_id }
+        } else {
+            ShellControlCommand::TakeOver { tab_id }
+        };
+        self.send_control_command(command);
+    }
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta) {
         if self.state.profile_switcher.open
@@ -717,43 +756,20 @@ pub fn run_desktop_shell(config: ShellLaunchConfig) -> Result<(), ShellError> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn send_control_request_blocking(
-    socket_path: &std::path::Path,
-    request: &ShellControlRequest,
-) -> Result<(), String> {
-    use std::io::{Read as _, Write as _};
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    const CONTROL_IO_TIMEOUT: Duration = Duration::from_millis(250);
-    const FRAME_PREFIX_BYTES: usize = 4;
-
-    let encoded = encode_control_request(request).map_err(|err| err.to_string())?;
-    let mut stream = UnixStream::connect(socket_path).map_err(|err| err.to_string())?;
-    stream
-        .set_read_timeout(Some(CONTROL_IO_TIMEOUT))
-        .map_err(|err| err.to_string())?;
-    stream
-        .set_write_timeout(Some(CONTROL_IO_TIMEOUT))
-        .map_err(|err| err.to_string())?;
-    stream.write_all(&encoded).map_err(|err| err.to_string())?;
-    stream.flush().map_err(|err| err.to_string())?;
-
-    let mut prefix = [0u8; FRAME_PREFIX_BYTES];
-    stream
-        .read_exact(&mut prefix)
-        .map_err(|err| err.to_string())?;
-    let payload_len = usize::try_from(u32::from_be_bytes(prefix))
-        .map_err(|_| "control response length overflow".to_owned())?;
-    if payload_len > MAX_CONTROL_FRAME_BYTES {
-        return Err("control response exceeds max frame size".to_owned());
+    #[test]
+    fn launch_config_debug_redacts_tokens() {
+        let cfg = ShellLaunchConfig {
+            surface_token: Some("secret-surface".to_owned()),
+            control_token: Some("secret-control".to_owned()),
+            ..ShellLaunchConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("secret-surface"));
+        assert!(!dbg.contains("secret-control"));
+        assert!(dbg.contains("[REDACTED]"));
     }
-    let mut frame = vec![0u8; FRAME_PREFIX_BYTES + payload_len];
-    frame[..FRAME_PREFIX_BYTES].copy_from_slice(&prefix);
-    stream
-        .read_exact(&mut frame[FRAME_PREFIX_BYTES..])
-        .map_err(|err| err.to_string())?;
-    let _ = decode_control_response(&frame).map_err(|err| err.to_string())?;
-    Ok(())
 }

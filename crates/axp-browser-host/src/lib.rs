@@ -35,8 +35,8 @@ mod webauthn;
 
 pub use activation::{TRANSIENT_ACTIVATION_WINDOW, UserActivationState};
 pub use adapter::{
-    ActRequest, ActionResult, CaptureResult, EngineAdapter, InProcessTestAdapter, NavigatedState,
-    SettledState, WatermarkState,
+    ActRequest, ActionResult, CaptureResult, EngineAdapter, InProcessTestAdapter, InputResult,
+    NavigatedState, SettledState, WatermarkState,
 };
 pub use backend_router::{
     BackendUsageMetrics, CompatOptInResult, EngineBackendRouter, MAX_CAPABILITY_LOG_ENTRIES,

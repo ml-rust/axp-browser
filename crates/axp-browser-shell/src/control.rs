@@ -81,6 +81,51 @@ pub fn decode_control_response(frame: &[u8]) -> Result<ShellControlResponse, She
     axp_browser_proto::decode_control_response(frame).map_err(map_proto_error)
 }
 
+#[cfg(unix)]
+pub(crate) fn send_control_request_blocking(
+    socket_path: &std::path::Path,
+    request: &ShellControlRequest,
+) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    const CONTROL_IO_TIMEOUT: Duration = Duration::from_millis(250);
+    const FRAME_PREFIX_BYTES: usize = 4;
+
+    let encoded = encode_control_request(request).map_err(|err| err.to_string())?;
+    let mut stream = UnixStream::connect(socket_path).map_err(|err| err.to_string())?;
+    stream
+        .set_read_timeout(Some(CONTROL_IO_TIMEOUT))
+        .map_err(|err| err.to_string())?;
+    stream
+        .set_write_timeout(Some(CONTROL_IO_TIMEOUT))
+        .map_err(|err| err.to_string())?;
+    stream.write_all(&encoded).map_err(|err| err.to_string())?;
+    stream.flush().map_err(|err| err.to_string())?;
+
+    let mut prefix = [0u8; FRAME_PREFIX_BYTES];
+    stream
+        .read_exact(&mut prefix)
+        .map_err(|err| err.to_string())?;
+    let payload_len = usize::try_from(u32::from_be_bytes(prefix))
+        .map_err(|_| "control response length overflow".to_owned())?;
+    if payload_len > MAX_CONTROL_FRAME_BYTES {
+        return Err("control response exceeds max frame size".to_owned());
+    }
+    let mut frame = vec![0u8; FRAME_PREFIX_BYTES + payload_len];
+    frame[..FRAME_PREFIX_BYTES].copy_from_slice(&prefix);
+    stream
+        .read_exact(&mut frame[FRAME_PREFIX_BYTES..])
+        .map_err(|err| err.to_string())?;
+    let resp = decode_control_response(&frame).map_err(|err| err.to_string())?;
+    if !resp.ok {
+        let detail = resp.error.unwrap_or_else(|| "request rejected".to_owned());
+        return Err(format!("control request rejected: {detail}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

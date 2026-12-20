@@ -11,8 +11,10 @@ use url::Url;
 
 use crate::css::{StyleMap, compute_styles};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
+use crate::error::CoreEngineError;
 use crate::js::{
-    FarblingSeed, JsLimits, JsPendingFetch, RafMode, execute_document_scripts_with_partial,
+    FarblingSeed, FrameJsRealm, JsFetchResponse, JsLimits, JsPendingFetch, JsRunOutcome, RafMode,
+    execute_document_scripts_with_partial,
 };
 use crate::layout::{LayoutTree, Viewport, compute_layout};
 
@@ -44,6 +46,8 @@ pub(super) struct FrameState {
     pub(super) ime_events: Vec<ImeTraceEvent>,
     pub(super) ime_seq: u64,
     pub(super) ime_cancelled: bool,
+    pub(super) focused_slot: Option<(u32, u32)>,
+    pub(super) pointer_down_slot: Option<(u32, u32)>,
     pub(super) last_script_error: Option<String>,
     pub(super) pending_fetch_urls: HashSet<(String, String, String, String)>,
     pub(super) initial_html: Option<String>,
@@ -573,4 +577,43 @@ pub(super) fn target_frame_id(headers: &[(String, String)], fallback: Option<u64
                 .flatten()
         })
         .or(fallback)
+}
+
+// Builds a per-turn realm so `CoreRenderer` stays `Send` (`FrameState` keeps `Send` config, not `!Send` `boa_engine::Context`).
+pub(super) fn apply_script_to_frame(
+    frame: &mut FrameState,
+    source: &str,
+    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    local_storage: &mut HashMap<String, String>,
+) -> Result<JsRunOutcome, CoreEngineError> {
+    let mut realm = FrameJsRealm::new(frame.document_epoch);
+    realm.set_raf_mode(frame.js_raf_mode);
+    if let Some(seed) = frame.js_farbling_seed {
+        realm.set_farbling_seed(seed);
+    }
+    let outcome = match realm.eval_script(
+        &mut frame.dom,
+        source,
+        JsLimits::default(),
+        Some(frame.url.as_str()),
+        Some((local_storage, &mut frame.session_storage)),
+        fetch_cache,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            frame.last_script_error = Some(error.to_string());
+            return Err(error);
+        }
+    };
+    if let Some((x, y)) = outcome.scroll_to {
+        frame.viewport.scroll_x = x.max(0.0);
+        frame.viewport.scroll_y = y.max(0.0);
+    }
+    if outcome.dom_mutated || outcome.scroll_to.is_some() {
+        frame.styles = compute_styles(&frame.dom);
+        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
+    }
+    Ok(outcome)
 }

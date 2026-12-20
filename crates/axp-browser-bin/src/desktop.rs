@@ -24,7 +24,7 @@ use axp_browser_host::{
     ControlArbiter, EngineAdapter, ShellControlServer, SocketPairAdapter, mint_surface_token,
 };
 #[cfg(target_os = "linux")]
-use axp_browser_ipc::FramedTransport;
+use axp_browser_ipc::{FramedTransport, WireInputEvent};
 #[cfg(target_os = "linux")]
 use axp_browser_present::{
     DamageRect, SidebandFrameMeta, SidebandServer, ViewerInputEvent, bind_validated_listener,
@@ -321,7 +321,11 @@ fn spawn_control_accept_task(
                     }
                     match &command {
                         ShellControlCommand::TakeOver { .. }
-                        | ShellControlCommand::ResumeAgent { .. } => ctrl_tx
+                        | ShellControlCommand::ResumeAgent { .. }
+                        | ShellControlCommand::Navigate { .. }
+                        | ShellControlCommand::Back { .. }
+                        | ShellControlCommand::Forward { .. }
+                        | ShellControlCommand::Reload { .. } => ctrl_tx
                             .try_send(command)
                             .map_err(|err| format!("control channel unavailable: {err}")),
                         other => Err(format!(
@@ -336,6 +340,178 @@ fn spawn_control_accept_task(
             }
         }
     })
+}
+
+#[cfg(target_os = "linux")]
+struct DesktopNavState {
+    active_frame_id: u64,
+    history: Vec<String>,
+    history_index: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl DesktopNavState {
+    fn new(frame_id: u64, initial_url: String) -> Self {
+        Self {
+            active_frame_id: frame_id,
+            history: vec![initial_url],
+            history_index: 0,
+        }
+    }
+
+    fn record_push(&mut self, url: String) {
+        let keep = self.history_index.saturating_add(1);
+        self.history.truncate(keep);
+        self.history.push(url);
+        self.history_index = self.history.len().saturating_sub(1);
+    }
+
+    fn back_target(&self) -> Option<(usize, String)> {
+        let idx = self.history_index.checked_sub(1)?;
+        self.history.get(idx).cloned().map(|url| (idx, url))
+    }
+
+    fn forward_target(&self) -> Option<(usize, String)> {
+        let idx = self.history_index.checked_add(1)?;
+        self.history.get(idx).cloned().map(|url| (idx, url))
+    }
+
+    fn current_url(&self) -> Option<String> {
+        self.history.get(self.history_index).cloned()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn viewer_to_wire_input(event: ViewerInputEvent) -> Option<WireInputEvent> {
+    match event {
+        ViewerInputEvent::AckFrame { .. } => None,
+        ViewerInputEvent::PointerMove { x, y } => Some(WireInputEvent::PointerMove { x, y }),
+        ViewerInputEvent::PointerDown { x, y, button } => {
+            Some(WireInputEvent::PointerDown { x, y, button })
+        }
+        ViewerInputEvent::PointerUp { x, y, button } => {
+            Some(WireInputEvent::PointerUp { x, y, button })
+        }
+        ViewerInputEvent::Wheel { dx, dy } => Some(WireInputEvent::Wheel { dx, dy }),
+        ViewerInputEvent::KeyDown { key } => Some(WireInputEvent::KeyDown { key }),
+        ViewerInputEvent::TextInput { text } => Some(WireInputEvent::TextInput { text }),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn navigate_and_push_frame(
+    server: &SidebandServer,
+    adapter: &SocketPairAdapter,
+    nav_state: &mut DesktopNavState,
+    url: &str,
+    size: (u32, u32),
+    frame_seq: &mut u64,
+    record_history: Option<usize>,
+) -> Result<bool, String> {
+    let nav = match adapter
+        .navigate(DESKTOP_TAB_ID, nav_state.active_frame_id, url)
+        .await
+    {
+        Ok(nav) => nav,
+        Err(err) => {
+            eprintln!("axp-browser desktop: navigate({url}) failed: {err}");
+            return Ok(false);
+        }
+    };
+    nav_state.active_frame_id = nav.frame_id;
+    match record_history {
+        Some(idx) => nav_state.history_index = idx,
+        None => nav_state.record_push(nav.url),
+    }
+    *frame_seq = frame_seq.saturating_add(1);
+    let fid = nav_state.active_frame_id;
+    send_captured_frame(server, adapter, fid, size.0, size.1, *frame_seq).await?;
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+async fn handle_viewer_input(
+    server: &SidebandServer,
+    adapter: &SocketPairAdapter,
+    nav_state: &mut DesktopNavState,
+    event: ViewerInputEvent,
+    size: (u32, u32),
+    frame_seq: &mut u64,
+) -> Result<(), String> {
+    if matches!(
+        event,
+        ViewerInputEvent::AckFrame { .. } | ViewerInputEvent::PointerMove { .. }
+    ) {
+        return Ok(());
+    }
+    let Some(wire_event) = viewer_to_wire_input(event) else {
+        return Ok(());
+    };
+    let outcome = match adapter
+        .send_input(nav_state.active_frame_id, wire_event)
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            eprintln!("axp-browser desktop: send_input failed: {err}");
+            return Ok(());
+        }
+    };
+    if let Some(target_url) = outcome.navigate_url {
+        let _ = navigate_and_push_frame(
+            server,
+            adapter,
+            nav_state,
+            &target_url,
+            size,
+            frame_seq,
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+    if outcome.applied {
+        *frame_seq = frame_seq.saturating_add(1);
+        let fid = nav_state.active_frame_id;
+        send_captured_frame(server, adapter, fid, size.0, size.1, *frame_seq).await?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn handle_desktop_control(
+    command: ShellControlCommand,
+    arbiter: &mut ControlArbiter,
+    server: &SidebandServer,
+    adapter: &SocketPairAdapter,
+    nav_state: &mut DesktopNavState,
+    size: (u32, u32),
+    frame_seq: &mut u64,
+) -> Result<(), String> {
+    let target = match command {
+        ShellControlCommand::Navigate { url, .. } => Some((url, None)),
+        ShellControlCommand::Back { .. } => nav_state.back_target().map(|(i, u)| (u, Some(i))),
+        ShellControlCommand::Forward { .. } => {
+            nav_state.forward_target().map(|(i, u)| (u, Some(i)))
+        }
+        ShellControlCommand::Reload { .. } => nav_state
+            .current_url()
+            .map(|u| (u, Some(nav_state.history_index))),
+        other => {
+            if let Some(next_gen) = apply_control_command(arbiter, other)
+                && let Err(err) = adapter.push_control_generation(next_gen).await
+            {
+                eprintln!("axp-browser desktop: push_control_generation({next_gen}) failed: {err}");
+            }
+            None
+        }
+    };
+    if let Some((url, hist_idx)) = target {
+        let _ =
+            navigate_and_push_frame(server, adapter, nav_state, &url, size, frame_seq, hist_idx)
+                .await?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -427,6 +603,7 @@ async fn host_session_loop(
         expected_uid,
         &adapter,
         nav.frame_id,
+        nav.url,
         width,
         height,
         &shutdown,
@@ -450,6 +627,7 @@ async fn stream_frames_to_viewer(
     expected_uid: u32,
     adapter: &SocketPairAdapter,
     frame_id: u64,
+    initial_url: String,
     width: u32,
     height: u32,
     shutdown: &AtomicBool,
@@ -470,23 +648,24 @@ async fn stream_frames_to_viewer(
         .map_err(|err| format!("sideband viewer auth failed: {err}"))?;
 
     let mut arbiter = ControlArbiter::default();
+    let mut nav_state = DesktopNavState::new(frame_id, initial_url);
     let mut frame_seq = 1u64;
-    send_captured_frame(&server, adapter, frame_id, width, height, frame_seq).await?;
+    send_captured_frame(
+        &server,
+        adapter,
+        nav_state.active_frame_id,
+        width,
+        height,
+        frame_seq,
+    )
+    .await?;
 
     while !shutdown.load(Ordering::Acquire) {
         tokio::select! {
             input_res = tokio::time::timeout(HOST_POLL_TIMEOUT, server.recv_input()) => {
                 match input_res {
-                    Ok(Ok(ViewerInputEvent::AckFrame { .. } | ViewerInputEvent::PointerMove { .. })) => {}
-                    Ok(Ok(
-                        ViewerInputEvent::PointerDown { .. }
-                        | ViewerInputEvent::PointerUp { .. }
-                        | ViewerInputEvent::Wheel { .. }
-                        | ViewerInputEvent::KeyDown { .. }
-                        | ViewerInputEvent::TextInput { .. },
-                    )) => {
-                        frame_seq = frame_seq.saturating_add(1);
-                        send_captured_frame(&server, adapter, frame_id, width, height, frame_seq).await?;
+                    Ok(Ok(event)) => {
+                        handle_viewer_input(&server, adapter, &mut nav_state, event, (width, height), &mut frame_seq).await?;
                     }
                     Ok(Err(_)) => return Ok(()),
                     Err(_) => {}
@@ -496,11 +675,7 @@ async fn stream_frames_to_viewer(
                 let Some(command) = ctrl_cmd else {
                     return Ok(());
                 };
-                if let Some(next_gen) = apply_control_command(&mut arbiter, command)
-                    && let Err(err) = adapter.push_control_generation(next_gen).await
-                {
-                    eprintln!("axp-browser desktop: push_control_generation({next_gen}) failed: {err}");
-                }
+                handle_desktop_control(command, &mut arbiter, &server, adapter, &mut nav_state, (width, height), &mut frame_seq).await?;
             }
         }
     }
@@ -547,5 +722,163 @@ async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {
     {
         task.abort();
         let _ = task.await;
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use super::*;
+    use axp_browser_host::send_shell_control_request;
+    use axp_browser_present::SidebandClient;
+    use axp_browser_proto::ShellControlRequest;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn spawn_fixture_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let html = if req.contains("GET /next ") {
+                    "<!doctype html><html><body style='background:#00ff00'><input type='text' style='width:200px;height:40px'><div style='height:1200px'>next</div></body></html>"
+                } else {
+                    "<!doctype html><html><body style='background:#ff0000'><a href='/next' style='display:block;width:200px;height:60px'>go</a></body></html>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (addr, task)
+    }
+
+    async fn exercise_history_commands(
+        client: &mut SidebandClient,
+        ctrl_path: &std::path::Path,
+        ctrl_token: &str,
+        start_url: String,
+        mut last_frame_id: u64,
+    ) {
+        for cmd in [
+            ShellControlCommand::Back {
+                tab_id: DESKTOP_TAB_ID,
+            },
+            ShellControlCommand::Forward {
+                tab_id: DESKTOP_TAB_ID,
+            },
+            ShellControlCommand::Reload {
+                tab_id: DESKTOP_TAB_ID,
+            },
+            ShellControlCommand::Navigate {
+                tab_id: DESKTOP_TAB_ID,
+                url: start_url,
+            },
+        ] {
+            let req = ShellControlRequest {
+                token: Some(ctrl_token.to_owned()),
+                command: cmd,
+            };
+            let resp = send_shell_control_request(ctrl_path, &req)
+                .await
+                .expect("control ok");
+            assert!(resp.ok);
+            let (meta, _) = client.recv_frame().await.expect("frame after control");
+            assert!(meta.frame_id > last_frame_id);
+            last_frame_id = meta.frame_id;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_sideband_and_control_forward_input_and_history() {
+        let (addr, http_task) = spawn_fixture_server().await;
+
+        let creds = prepare_sideband_credentials().expect("creds");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let host_shutdown = Arc::clone(&shutdown);
+        let socket_path = creds.socket_path.clone();
+        let ctrl_path = creds.control_socket_path.clone();
+        let surf_tok = creds.surface_token.clone();
+        let ctrl_tok = creds.control_token.clone();
+        let start_url = format!("http://{addr}/start");
+
+        let host_thread = std::thread::spawn(move || {
+            run_host_thread(
+                socket_path,
+                ctrl_path,
+                surf_tok,
+                ctrl_tok,
+                start_url,
+                320,
+                200,
+                true,
+                host_shutdown,
+                ready_tx,
+            );
+        });
+        ready_rx.recv().expect("ready recv").expect("host ready");
+
+        let stream = tokio::net::UnixStream::connect(&creds.socket_path)
+            .await
+            .expect("connect sideband socket");
+        let mut client = SidebandClient::connect_authenticated(stream, &creds.surface_token)
+            .await
+            .expect("connect sideband");
+        let (meta1, _rgba1) = client.recv_frame().await.expect("initial frame");
+        assert_eq!(meta1.frame_id, 1);
+
+        client
+            .send_input(&ViewerInputEvent::PointerDown {
+                x: 20,
+                y: 20,
+                button: 0,
+            })
+            .await
+            .expect("pointer down");
+        let (meta2, _) = client.recv_frame().await.expect("frame after down");
+        assert!(meta2.frame_id > meta1.frame_id);
+
+        client
+            .send_input(&ViewerInputEvent::PointerUp {
+                x: 20,
+                y: 20,
+                button: 0,
+            })
+            .await
+            .expect("pointer up");
+        let (meta3, _) = client.recv_frame().await.expect("frame after link click");
+        assert!(meta3.frame_id > meta2.frame_id);
+
+        client
+            .send_input(&ViewerInputEvent::Wheel { dx: 0.0, dy: 80.0 })
+            .await
+            .expect("wheel");
+        let (meta4, _) = client.recv_frame().await.expect("frame after wheel");
+        assert!(meta4.frame_id > meta3.frame_id);
+
+        exercise_history_commands(
+            &mut client,
+            &creds.control_socket_path,
+            &creds.control_token,
+            format!("http://{addr}/start"),
+            meta4.frame_id,
+        )
+        .await;
+
+        shutdown.store(true, Ordering::Release);
+        drop(client);
+        let _ = host_thread.join();
+        http_task.abort();
+        let _ = std::fs::remove_dir_all(&creds.dir);
     }
 }

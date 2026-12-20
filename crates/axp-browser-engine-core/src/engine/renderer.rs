@@ -12,8 +12,7 @@ use crate::fonts::canonical_generic_orlo_family;
 use crate::fonts::resolve_bundled_orlo_font;
 use crate::images::DecodedImageCache;
 use crate::js::{
-    FrameJsRealm, JsFetchResponse, JsLimits, JsRunOutcome, RafMode,
-    execute_document_scripts_with_partial,
+    JsFetchResponse, JsLimits, JsRunOutcome, RafMode, execute_document_scripts_with_partial,
 };
 use crate::layout::{LayoutTree, compute_layout};
 use crate::project::{
@@ -24,7 +23,7 @@ use crate::subresource::{CompletedSubresource, SubresourceBuffer};
 
 use super::frame_state::{
     FrameState, ImeTraceEvent, SubresourceKind, append_external_stylesheet,
-    append_pending_fetch_hints, build_document_state, classify_subresource,
+    append_pending_fetch_hints, apply_script_to_frame, build_document_state, classify_subresource,
     collect_pending_fetch_keys, diff_local_storage, discover_subresource_hints,
     merge_local_storage_seed, normalized_origin, parse_fetch_subresource_meta,
     primary_document_font_style, record_ime_cancel, target_frame_id,
@@ -42,8 +41,8 @@ pub struct CoreRenderer {
     #[cfg(target_os = "linux")]
     font_slab: Option<axp_browser_ipc::SharedFontSlab>,
     pub(super) image_cache: DecodedImageCache,
-    fetch_cache: HashMap<(String, String, String, String), JsFetchResponse>,
-    local_storage_by_origin: HashMap<String, HashMap<String, String>>,
+    pub(super) fetch_cache: HashMap<(String, String, String, String), JsFetchResponse>,
+    pub(super) local_storage_by_origin: HashMap<String, HashMap<String, String>>,
 }
 
 impl Default for CoreRenderer {
@@ -298,6 +297,8 @@ impl CoreRenderer {
             ime_events: Vec::new(),
             ime_seq: 0,
             ime_cancelled: false,
+            focused_slot: None,
+            pointer_down_slot: None,
             last_script_error: built.last_script_error,
             pending_fetch_urls,
             initial_html,
@@ -386,6 +387,8 @@ impl CoreRenderer {
         frame.ime_events.clear();
         frame.ime_seq = 0;
         frame.ime_cancelled = false;
+        frame.focused_slot = None;
+        frame.pointer_down_slot = None;
         frame.last_script_error = built.last_script_error;
         frame.pending_fetch_urls = pending_fetch_urls;
         frame.initial_html = initial_html;
@@ -751,45 +754,6 @@ fn find_font_in_slab<'a>(
         }
     }
     None
-}
-
-// Builds a per-turn realm so `CoreRenderer` stays `Send` (`FrameState` keeps `Send` config, not `!Send` `boa_engine::Context`).
-fn apply_script_to_frame(
-    frame: &mut FrameState,
-    source: &str,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
-    local_storage: &mut HashMap<String, String>,
-) -> Result<JsRunOutcome, CoreEngineError> {
-    let mut realm = FrameJsRealm::new(frame.document_epoch);
-    realm.set_raf_mode(frame.js_raf_mode);
-    if let Some(seed) = frame.js_farbling_seed {
-        realm.set_farbling_seed(seed);
-    }
-    let outcome = match realm.eval_script(
-        &mut frame.dom,
-        source,
-        JsLimits::default(),
-        Some(frame.url.as_str()),
-        Some((local_storage, &mut frame.session_storage)),
-        fetch_cache,
-    ) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            frame.last_script_error = Some(error.to_string());
-            return Err(error);
-        }
-    };
-    if let Some((x, y)) = outcome.scroll_to {
-        frame.viewport.scroll_x = x.max(0.0);
-        frame.viewport.scroll_y = y.max(0.0);
-    }
-    if outcome.dom_mutated || outcome.scroll_to.is_some() {
-        frame.styles = compute_styles(&frame.dom);
-        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
-        frame.cursor = frame.cursor.saturating_add(1);
-    }
-    Ok(outcome)
 }
 
 #[cfg(test)]

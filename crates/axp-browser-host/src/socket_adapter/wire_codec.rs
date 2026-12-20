@@ -192,6 +192,16 @@ pub(crate) async fn dispatch_command<A: EngineAdapter>(
                 mutation_seq: o.mutation_seq,
                 detail: o.detail,
             }),
+        HostToRenderer::InputEvent { frame_id, event } => {
+            adapter.send_input(frame_id, event).await.map(|o| {
+                RendererToHost::InputOutcome(axp_browser_ipc::WireInputOutcome {
+                    applied: o.applied,
+                    navigate_url: o.navigate_url,
+                    mutation_seq: o.mutation_seq,
+                    cursor: o.cursor,
+                })
+            })
+        }
         HostToRenderer::PushControlGeneration { control_generation } => adapter
             .push_control_generation(control_generation)
             .await

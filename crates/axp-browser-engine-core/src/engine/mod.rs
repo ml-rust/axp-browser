@@ -2,6 +2,7 @@
 
 mod actions;
 mod frame_state;
+mod input;
 mod ipc_loop;
 mod renderer;
 

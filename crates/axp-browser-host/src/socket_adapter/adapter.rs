@@ -703,6 +703,14 @@ impl EngineAdapter for SocketPairAdapter {
         }
     }
 
+    async fn send_input(
+        &self,
+        frame_id: u64,
+        event: axp_browser_ipc::WireInputEvent,
+    ) -> Result<crate::adapter::InputResult, HostError> {
+        self.send_input_rpc(frame_id, event).await
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         let reply = match self.call(HostToRenderer::Close { tab_id }).await {
             Ok(reply) => reply,

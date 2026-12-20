@@ -1745,6 +1745,14 @@ impl EngineAdapter for SlowAdapter {
         Err(HostError::FaultInjected("unused".to_owned()))
     }
 
+    async fn send_input(
+        &self,
+        _frame_id: u64,
+        _event: axp_browser_ipc::WireInputEvent,
+    ) -> Result<axp_browser_host::InputResult, HostError> {
+        Err(HostError::FaultInjected("unused".to_owned()))
+    }
+
     async fn close(&self, _tab_id: u64) -> Result<(), HostError> {
         Ok(())
     }
@@ -2802,6 +2810,14 @@ impl EngineAdapter for CountingAdapter {
         max_height: u32,
     ) -> Result<axp_browser_host::CaptureResult, HostError> {
         self.inner.capture(frame_id, max_width, max_height).await
+    }
+
+    async fn send_input(
+        &self,
+        frame_id: u64,
+        event: axp_browser_ipc::WireInputEvent,
+    ) -> Result<axp_browser_host::InputResult, HostError> {
+        self.inner.send_input(frame_id, event).await
     }
 
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
@@ -4057,6 +4073,14 @@ impl EngineAdapter for TakeoverTestAdapter {
         self.inner.capture(frame_id, max_width, max_height).await
     }
 
+    async fn send_input(
+        &self,
+        frame_id: u64,
+        event: axp_browser_ipc::WireInputEvent,
+    ) -> Result<axp_browser_host::InputResult, HostError> {
+        self.inner.send_input(frame_id, event).await
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         self.inner.close(tab_id).await
     }
@@ -5100,5 +5124,142 @@ fn browser_server_state_wires_host_subsystems_defaults() -> TestResult {
     let sync = subsystems.sync().lock().map_err(|_| "sync lock poisoned")?;
     assert!(sync.is_none());
 
+    Ok(())
+}
+
+struct EchoInputAdapter {
+    inner: InProcessTestAdapter,
+}
+
+impl EngineAdapter for EchoInputAdapter {
+    async fn open_url(
+        &self,
+        tab_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        self.inner.open_url(tab_id, url).await
+    }
+    async fn navigate(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        self.inner.navigate(tab_id, frame_id, url).await
+    }
+    async fn watermark(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_host::WatermarkState, HostError> {
+        self.inner.watermark(frame_id).await
+    }
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        quiet_window_ms: u64,
+        max_wait_ms: u64,
+    ) -> Result<axp_browser_host::SettledState, HostError> {
+        self.inner
+            .wait_settled(frame_id, quiet_window_ms, max_wait_ms)
+            .await
+    }
+    async fn observe(
+        &self,
+        frame_id: u64,
+        since_cursor: Option<u64>,
+        max_nodes: u32,
+    ) -> Result<WireObservation, HostError> {
+        self.inner.observe(frame_id, since_cursor, max_nodes).await
+    }
+    async fn find(
+        &self,
+        frame_id: u64,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<axp_browser_ipc::WireNodeRef>, HostError> {
+        self.inner.find(frame_id, query, limit).await
+    }
+    async fn act(
+        &self,
+        request: axp_browser_host::ActRequest,
+    ) -> Result<axp_browser_host::ActionResult, HostError> {
+        self.inner.act(request).await
+    }
+    async fn send_input(
+        &self,
+        _frame_id: u64,
+        event: axp_browser_ipc::WireInputEvent,
+    ) -> Result<axp_browser_host::InputResult, HostError> {
+        let nav = match event {
+            axp_browser_ipc::WireInputEvent::PointerUp { button: 0, .. } => {
+                Some("https://example.test/next".to_owned())
+            }
+            _ => None,
+        };
+        Ok(axp_browser_host::InputResult {
+            applied: true,
+            navigate_url: nav,
+            mutation_seq: 42,
+            cursor: 9,
+        })
+    }
+    async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
+        self.inner.push_control_generation(control_generation).await
+    }
+    async fn capture(
+        &self,
+        frame_id: u64,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<axp_browser_host::CaptureResult, HostError> {
+        self.inner.capture(frame_id, max_width, max_height).await
+    }
+    async fn close(&self, tab_id: u64) -> Result<(), HostError> {
+        self.inner.close(tab_id).await
+    }
+}
+
+#[tokio::test]
+async fn socket_pair_adapter_forwards_input_events_over_ipc() -> TestResult {
+    use axp_browser_host::serve_renderer_loop;
+    use axp_browser_ipc::WireInputEvent;
+
+    let (host_tx, renderer_tx) = FramedTransport::pair()?;
+    let renderer_adapter = EchoInputAdapter {
+        inner: InProcessTestAdapter::new(),
+    };
+    let renderer_task =
+        tokio::spawn(async move { serve_renderer_loop(renderer_tx, renderer_adapter).await });
+
+    let adapter = SocketPairAdapter::for_loopback(host_tx);
+    let nav = adapter.open_url(1, "https://example.test/start").await?;
+
+    let up = adapter
+        .send_input(
+            nav.frame_id,
+            WireInputEvent::PointerUp {
+                x: 20,
+                y: 20,
+                button: 0,
+            },
+        )
+        .await?;
+    assert!(up.applied);
+    assert_eq!(
+        up.navigate_url.as_deref(),
+        Some("https://example.test/next")
+    );
+    assert_eq!(up.mutation_seq, 42);
+    assert_eq!(up.cursor, 9);
+
+    let wheel = adapter
+        .send_input(nav.frame_id, WireInputEvent::Wheel { dx: 0.0, dy: 96.0 })
+        .await?;
+    assert!(wheel.applied);
+    assert_eq!(wheel.navigate_url, None);
+
+    adapter.close(1).await?;
+    drop(adapter);
+    let _ = renderer_task.await;
     Ok(())
 }

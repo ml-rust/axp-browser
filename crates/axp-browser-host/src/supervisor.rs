@@ -303,6 +303,16 @@ impl EngineAdapter for SupervisedRenderer {
         self.record_if_transport_error(call_gen, result).await
     }
 
+    async fn send_input(
+        &self,
+        frame_id: u64,
+        event: axp_browser_ipc::WireInputEvent,
+    ) -> Result<crate::adapter::InputResult, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = adapter.send_input(frame_id, event).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         let (call_gen, adapter) = self.current_adapter().await?;
         let result = adapter.close(tab_id).await;

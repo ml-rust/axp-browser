@@ -526,6 +526,15 @@ impl EngineAdapter for MultiProcessEngine {
             .await
     }
 
+    async fn send_input(
+        &self,
+        frame_id: u64,
+        event: axp_browser_ipc::WireInputEvent,
+    ) -> Result<crate::adapter::InputResult, HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        renderer.send_input(route.child_frame_id, event).await
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         let (targets, idle_renderers) = {
             let mut state = self.state.lock().await;

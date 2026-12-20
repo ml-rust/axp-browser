@@ -124,6 +124,9 @@ impl CoreRenderer {
                 slot_generation,
                 op,
             ),
+            HostToRenderer::InputEvent { frame_id, event } => {
+                self.handle_input_event(frame_id, event)
+            }
             HostToRenderer::PushControlGeneration { control_generation } => {
                 if control_generation > self.live_control_generation {
                     self.live_control_generation = control_generation;

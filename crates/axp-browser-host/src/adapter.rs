@@ -5,8 +5,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use axp_browser_ipc::{
-    NO_PARENT_SLOT, WireActionOp, WireNodeEntry, WireNodeRef, WireObservation, WireProjectionPatch,
-    WireRect,
+    NO_PARENT_SLOT, WireActionOp, WireInputEvent, WireNodeEntry, WireNodeRef, WireObservation,
+    WireProjectionPatch, WireRect,
 };
 
 use crate::error::HostError;
@@ -82,6 +82,19 @@ pub struct ActionResult {
     pub mutation_seq: u64,
     /// Optional diagnostic detail.
     pub detail: Option<String>,
+}
+
+/// Outcome returned by `EngineAdapter::send_input`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputResult {
+    /// `true` when the input changed DOM, focus, scroll, or requested navigation.
+    pub applied: bool,
+    /// Optional resolved URL when the input activated a link or submitted a GET form.
+    pub navigate_url: Option<String>,
+    /// Renderer mutation sequence after handling the event.
+    pub mutation_seq: u64,
+    /// Renderer projection cursor after handling the event.
+    pub cursor: u64,
 }
 
 /// Captured RGBA8 frame pixels returned by `EngineAdapter::capture`.
@@ -174,6 +187,13 @@ pub trait EngineAdapter: Send + Sync {
         &self,
         request: ActRequest,
     ) -> impl Future<Output = Result<ActionResult, HostError>> + Send;
+
+    /// Forward an interactive user input event to `frame_id`.
+    fn send_input(
+        &self,
+        frame_id: u64,
+        event: WireInputEvent,
+    ) -> impl Future<Output = Result<InputResult, HostError>> + Send;
 
     /// Advance the renderer's live control generation fence.
     fn push_control_generation(
@@ -511,6 +531,25 @@ impl EngineAdapter for InProcessTestAdapter {
             applied: true,
             mutation_seq: frame.mutation_seq,
             detail: None,
+        })
+    }
+
+    async fn send_input(
+        &self,
+        frame_id: u64,
+        _event: WireInputEvent,
+    ) -> Result<InputResult, HostError> {
+        let mut state = self.lock_state()?;
+        Self::take_injected_error(&mut state)?;
+        let frame = state
+            .frames
+            .get(&frame_id)
+            .ok_or(HostError::UnknownFrame(frame_id))?;
+        Ok(InputResult {
+            applied: false,
+            navigate_url: None,
+            mutation_seq: frame.mutation_seq,
+            cursor: frame.cursor,
         })
     }
 

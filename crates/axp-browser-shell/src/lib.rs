@@ -11,6 +11,7 @@ mod control;
 mod error;
 mod gpu;
 mod model;
+mod omnibox;
 mod palette;
 mod sideband_bridge;
 mod tokens;

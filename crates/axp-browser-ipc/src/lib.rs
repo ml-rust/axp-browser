@@ -7,6 +7,7 @@ mod font_slab;
 mod frame;
 #[cfg(unix)]
 mod inherit;
+mod input_wire;
 mod limits;
 mod messages;
 mod patch_limits;
@@ -32,6 +33,9 @@ pub use frame::{ArchivedHandshake, FrameHeader, Handshake, HandshakeResolver, Me
 pub use inherit::{
     RENDERER_IPC_FD, adopt_inherited_stream, configure_child_ipc_fd, inheritable_socketpair,
     prepare_inherited_fd3,
+};
+pub use input_wire::{
+    ArchivedWireInputEvent, ArchivedWireInputOutcome, WireInputEvent, WireInputOutcome,
 };
 pub use limits::{
     FRAME_HEADER_BYTES, IPC_MAGIC, IPC_PROTOCOL_VERSION, MAX_FDS_PER_MSG, MAX_FRAME_BYTES,

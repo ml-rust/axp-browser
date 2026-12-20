@@ -5,6 +5,7 @@ use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 
 use crate::error::IpcError;
+use crate::input_wire::{WireInputEvent, WireInputOutcome};
 use crate::limits::{MAX_FRAME_BYTES, MAX_NODES_PER_PATCH};
 use crate::patch_limits::check_patch_limits;
 
@@ -249,6 +250,13 @@ pub enum HostToRenderer {
         slot_generation: u32,
         /// Action operation to perform.
         op: WireActionOp,
+    },
+    /// Forward an interactive user input event to a renderer frame.
+    InputEvent {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Input event payload.
+        event: WireInputEvent,
     },
     /// Advance the renderer's live control generation fence.
     PushControlGeneration {
@@ -497,6 +505,8 @@ pub enum RendererToHost {
         /// Optional diagnostic detail when rejected or noteworthy.
         detail: Option<String>,
     },
+    /// Result of `InputEvent`.
+    InputOutcome(WireInputOutcome),
     /// Renderer request asking the host network layer to execute a JSON `POST`.
     HttpPostRequest {
         /// Target URL string.

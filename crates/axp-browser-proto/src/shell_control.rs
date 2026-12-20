@@ -80,6 +80,28 @@ pub enum ShellControlCommand {
         /// Optional tab identifier to focus.
         tab_id: Option<u64>,
     },
+    /// Navigate a tab to a URL (privileged shell only).
+    Navigate {
+        /// Target tab identifier.
+        tab_id: u64,
+        /// Target URL string.
+        url: String,
+    },
+    /// Step back in a tab's navigation history (privileged shell only).
+    Back {
+        /// Target tab identifier.
+        tab_id: u64,
+    },
+    /// Step forward in a tab's navigation history (privileged shell only).
+    Forward {
+        /// Target tab identifier.
+        tab_id: u64,
+    },
+    /// Reload the active document in a tab (privileged shell only).
+    Reload {
+        /// Target tab identifier.
+        tab_id: u64,
+    },
 }
 
 impl ShellControlCommand {
@@ -101,6 +123,10 @@ impl ShellControlCommand {
             Self::ResumeAgent { .. } => "ResumeAgent",
             Self::KillRendererSlot { .. } => "KillRendererSlot",
             Self::SwitchWorkspace { .. } => "SwitchWorkspace",
+            Self::Navigate { .. } => "Navigate",
+            Self::Back { .. } => "Back",
+            Self::Forward { .. } => "Forward",
+            Self::Reload { .. } => "Reload",
         }
     }
 }
