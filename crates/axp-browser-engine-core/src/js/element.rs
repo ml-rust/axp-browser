@@ -11,6 +11,8 @@ use crate::css::{matches_selector_str, parse_selector_list_strict, selector_list
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_extras::{attach_extra_element_apis, build_extra_element_accessors};
+pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
+use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::events::{
     dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
     element_get_content_editable, element_is_content_editable, element_remove_event_listener,
@@ -24,8 +26,8 @@ use crate::js::iframe::{
 use crate::js::media_api::{attach_media_element_api, build_media_accessors, is_media_tag};
 use crate::js::observer::{
     element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
-    element_get_tag_name, element_insert_before, element_set_id, element_submit,
-    record_attribute_mutation, record_child_list_mutation,
+    element_get_tag_name, element_set_id, element_submit, record_attribute_mutation,
+    record_child_list_mutation,
 };
 use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
 use crate::js::web_apis::{
@@ -316,7 +318,7 @@ fn attach_dom_action_methods(builder: &mut ObjectInitializer<'_>) {
             1,
         )
         .function(
-            NativeFunction::from_fn_ptr(element_insert_before),
+            NativeFunction::from_fn_ptr(element_insert_before_impl),
             js_string!("insertBefore"),
             2,
         )
@@ -459,15 +461,24 @@ pub(crate) fn set_text_content(dom: &mut SlabDom, handle: ElementHandle, text: S
     let Some(node) = dom.get_checked(handle.slot, handle.generation) else {
         return false;
     };
+    if matches!(node.kind, NodeKind::Text(_)) {
+        if let Some(slot) = dom.get_mut(handle.slot) {
+            slot.kind = NodeKind::Text(text);
+            return true;
+        }
+        return false;
+    }
     if !matches!(node.kind, NodeKind::Element { .. }) {
         return false;
     }
     let children = node.children.clone();
     for child in children {
-        dom.remove_subtree(child);
+        dom.detach(child);
     }
-    let text_slot = dom.alloc_slot(NodeKind::Text(text), Vec::new());
-    dom.append_child(handle.slot, text_slot);
+    if !text.is_empty() {
+        let text_slot = dom.alloc_slot(NodeKind::Text(text), Vec::new());
+        dom.append_child(handle.slot, text_slot);
+    }
     true
 }
 
@@ -640,7 +651,7 @@ fn element_set_disabled(
 
 fn element_remove(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let outcome = with_bridge(context, |state| {
+    let outcome = with_doc_dom(context, handle.doc_id, |state| {
         if handle.slot == state.dom.document_slot() {
             return Err("HierarchyRequestError: cannot remove document node");
         }
@@ -669,43 +680,6 @@ fn element_remove(this: &JsValue, _args: &[JsValue], context: &mut Context) -> J
         record_child_list_mutation(context, parent, Vec::new(), vec![handle]);
     }
     Ok(JsValue::undefined())
-}
-
-pub(crate) fn element_append_child(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let parent = require_live_handle(this, context)?;
-    let child_val = args.get_or_undefined(0).clone();
-    let child = read_handle_from_value(&child_val)
-        .ok_or_else(|| JsNativeError::typ().with_message("appendChild requires a DOM element"))?;
-    let outcome = with_doc_dom(context, parent.doc_id, |state| {
-        if parent.doc_id != child.doc_id {
-            return Err("HierarchyRequestError: cross-document appendChild not supported");
-        }
-        let Some(child_node) = state.dom.get_checked(child.slot, child.generation) else {
-            return Err("appendChild target child is stale or removed");
-        };
-        if matches!(child_node.kind, NodeKind::ShadowRoot(_)) {
-            return Err("HierarchyRequestError: cannot append a ShadowRoot as a child");
-        }
-        if parent.slot == child.slot {
-            return Err("HierarchyRequestError: cannot append an element to itself");
-        }
-        if child.slot == state.dom.document_slot() {
-            return Err("HierarchyRequestError: cannot append the document node");
-        }
-        if is_ancestor_or_too_deep(&state.dom, child.slot, parent.slot) {
-            return Err("HierarchyRequestError: cyclic DOM appendChild rejected");
-        }
-        state.dom.append_child(parent.slot, child.slot);
-        state.dom_mutated = true;
-        Ok(())
-    })?;
-    outcome.map_err(|msg| JsNativeError::error().with_message(msg))?;
-    record_child_list_mutation(context, parent, vec![child], Vec::new());
-    Ok(child_val)
 }
 
 fn element_click(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

@@ -10,6 +10,7 @@ use boa_engine::{
 
 use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_ranges::append_node_or_fragment;
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
@@ -65,6 +66,8 @@ pub(crate) struct ExtraElementAccessors {
     child_nodes_g: boa_engine::object::builtins::JsFunction,
     node_type_g: boa_engine::object::builtins::JsFunction,
     node_name_g: boa_engine::object::builtins::JsFunction,
+    node_value_g: boa_engine::object::builtins::JsFunction,
+    node_value_s: boa_engine::object::builtins::JsFunction,
     owner_doc_g: boa_engine::object::builtins::JsFunction,
     parent_el_g: boa_engine::object::builtins::JsFunction,
 }
@@ -96,6 +99,8 @@ pub(crate) fn build_extra_element_accessors(context: &mut Context) -> ExtraEleme
         child_nodes_g: build_fn(context, "get childNodes", 0, el_get_child_nodes),
         node_type_g: build_fn(context, "get nodeType", 0, el_get_node_type),
         node_name_g: build_fn(context, "get nodeName", 0, el_get_node_name),
+        node_value_g: build_fn(context, "get nodeValue", 0, element_get_node_value),
+        node_value_s: build_fn(context, "set nodeValue", 1, element_set_node_value),
         owner_doc_g: build_fn(context, "get ownerDocument", 0, el_get_owner_doc),
         parent_el_g: build_fn(context, "get parentElement", 0, el_get_parent_element),
     }
@@ -172,7 +177,19 @@ pub(crate) fn attach_extra_element_apis(
             attrs,
         )
         .accessor(js_string!("dataset"), Some(acc.dataset_g), None, attrs)
-        .accessor(js_string!("tBodies"), Some(acc.tbodies_g), None, attrs);
+        .accessor(js_string!("tBodies"), Some(acc.tbodies_g), None, attrs)
+        .accessor(
+            js_string!("nodeValue"),
+            Some(acc.node_value_g.clone()),
+            Some(acc.node_value_s.clone()),
+            attrs,
+        )
+        .accessor(
+            js_string!("data"),
+            Some(acc.node_value_g),
+            Some(acc.node_value_s),
+            attrs,
+        );
     attach_node_relation_accessors(
         builder,
         [
@@ -369,6 +386,50 @@ fn element_get_first_child(
     })
 }
 
+fn element_get_node_value(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let val = with_doc_dom(context, handle.doc_id, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        match &node.kind {
+            NodeKind::Text(s) | NodeKind::Comment(s) => Some(s.clone()),
+            _ => None,
+        }
+    })?;
+    Ok(val.map_or_else(JsValue::null, |s| JsString::from(s).into()))
+}
+
+fn element_set_node_value(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    let val = args
+        .get_or_undefined(0)
+        .to_string(context)?
+        .to_std_string_escaped();
+    check_string_limit(&val, max_bytes, "nodeValue")?;
+    with_doc_dom(context, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+        {
+            match &mut node.kind {
+                NodeKind::Text(s) | NodeKind::Comment(s) => {
+                    *s = val;
+                    state.dom_mutated = true;
+                }
+                _ => {}
+            }
+        }
+    })?;
+    Ok(JsValue::undefined())
+}
+
 fn element_remove_child(
     this: &JsValue,
     args: &[JsValue],
@@ -379,6 +440,9 @@ fn element_remove_child(
     let child = read_handle_from_value(child_val)
         .ok_or_else(|| JsNativeError::typ().with_message("removeChild requires a DOM node"))?;
     let removed = with_doc_dom(context, parent.doc_id, |state| {
+        if parent.doc_id != child.doc_id {
+            return None;
+        }
         let child_node = state.dom.get_checked(child.slot, child.generation)?;
         if child_node.parent != parent.slot {
             return None;
@@ -401,10 +465,17 @@ fn element_append(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     for arg in args {
         if let Some(child) = read_handle_from_value(arg) {
             with_doc_dom(context, parent.doc_id, |state| {
-                if let Some(parent_node) = state.dom.get_checked(parent.slot, parent.generation)
-                    && parent_node.slot_index == parent.slot
+                if parent.doc_id == child.doc_id
+                    && state
+                        .dom
+                        .get_checked(parent.slot, parent.generation)
+                        .is_some()
+                    && state
+                        .dom
+                        .get_checked(child.slot, child.generation)
+                        .is_some()
+                    && append_node_or_fragment(&mut state.dom, parent.slot, child.slot)
                 {
-                    state.dom.append_child(parent.slot, child.slot);
                     state.dom_mutated = true;
                 }
             })?;
@@ -714,6 +785,61 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "alpha beta|red|true|false|true|true|1280|720"
+        );
+    }
+
+    #[test]
+    fn document_fragment_append_insert_remove_and_text_node_value() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="p"></div><div id="q"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var p = document.getElementById("p");
+                var q = document.getElementById("q");
+                var frag = document.createDocumentFragment();
+                var a = document.createElement("span");
+                var t = document.createTextNode("init");
+                t.nodeValue = "hello";
+                a.appendChild(t);
+                var b = document.createElement("b");
+                b.textContent = "world";
+                frag.appendChild(a);
+                frag.appendChild(b);
+                p.appendChild(frag);
+                var fragEmpty = frag.childNodes.length === 0;
+                p.removeChild(b);
+                var frag2 = document.createDocumentFragment();
+                frag2.appendChild(b);
+                p.insertBefore(frag2, a);
+                var movedOrder = p.childNodes.length === 2 && p.childNodes[0].tagName === "B" && p.childNodes[1].tagName === "SPAN";
+                q.insertBefore(a, null);
+                var movedParent = a.parentNode !== null && p.childNodes.length === 1 && q.childNodes.length === 1;
+                var tnVal = t.nodeValue + "/" + t.data;
+                t.data = "updated";
+                var tnUpd = t.textContent;
+                q.textContent = "";
+                var cleared = q.childNodes.length === 0;
+                document.getElementById("out").textContent =
+                    [fragEmpty, movedOrder, movedParent, tnVal, tnUpd, cleared].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval fragment and text node value");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|true|true|hello/hello|updated|true"
         );
     }
 }
