@@ -7,11 +7,14 @@ use axp_browser_ipc::{MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_CREDITS, Rend
 /// Maximum concurrent in-flight subresource streams buffered by one renderer.
 pub(crate) const MAX_SUBRESOURCE_STREAMS: usize = 64;
 
-/// Maximum buffered body bytes retained per subresource stream (4 MiB).
-pub(crate) const MAX_SUBRESOURCE_STREAM_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum buffered body bytes retained per subresource stream (16 MiB).
+pub(crate) const MAX_SUBRESOURCE_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum completed subresource streams retained in the FIFO queue.
 pub(crate) const MAX_COMPLETED_STREAMS: usize = 16;
+
+/// Maximum aggregate buffered bytes across all in-flight and completed streams (64 MiB).
+pub(crate) const MAX_TOTAL_SUBRESOURCE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Completed subresource response ready for consumption by script or style loading.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +39,7 @@ struct StreamState {
 pub(crate) struct SubresourceBuffer {
     streams: HashMap<u64, StreamState>,
     completed: VecDeque<CompletedSubresource>,
+    total_bytes: usize,
 }
 
 impl SubresourceBuffer {
@@ -82,32 +86,53 @@ impl SubresourceBuffer {
         eof: bool,
     ) -> RendererToHost {
         if bytes.len() > MAX_SUBRESOURCE_CHUNK_BYTES {
-            self.streams.remove(&stream_id);
+            self.remove_stream(stream_id);
             return RendererToHost::SubresourceCancel { stream_id };
         }
-        let Some(state) = self.streams.get_mut(&stream_id) else {
+        let Some((next_seq, body_len)) = self
+            .streams
+            .get(&stream_id)
+            .map(|state| (state.next_seq, state.body.len()))
+        else {
             return RendererToHost::SubresourceCancel { stream_id };
         };
-        if seq != state.next_seq {
-            self.streams.remove(&stream_id);
+        if seq != next_seq {
+            self.remove_stream(stream_id);
             return RendererToHost::SubresourceCancel { stream_id };
         }
-        let next_len = state.body.len().saturating_add(bytes.len());
+        let Some(next_len) = body_len.checked_add(bytes.len()) else {
+            self.remove_stream(stream_id);
+            return RendererToHost::SubresourceCancel { stream_id };
+        };
         if next_len > MAX_SUBRESOURCE_STREAM_BYTES {
-            self.streams.remove(&stream_id);
+            self.remove_stream(stream_id);
+            return RendererToHost::SubresourceCancel { stream_id };
+        }
+        let Some(next_total) = self.total_bytes.checked_add(bytes.len()) else {
+            self.remove_stream(stream_id);
+            return RendererToHost::SubresourceCancel { stream_id };
+        };
+        if next_total > MAX_TOTAL_SUBRESOURCE_BYTES {
+            self.remove_stream(stream_id);
             return RendererToHost::SubresourceCancel { stream_id };
         }
         if !eof {
-            let Some(next_seq) = state.next_seq.checked_add(1) else {
-                self.streams.remove(&stream_id);
+            let Some(updated_seq) = next_seq.checked_add(1) else {
+                self.remove_stream(stream_id);
                 return RendererToHost::SubresourceCancel { stream_id };
             };
-            state.body.extend_from_slice(&bytes);
-            state.next_seq = next_seq;
+            if let Some(state) = self.streams.get_mut(&stream_id) {
+                state.body.extend_from_slice(&bytes);
+                state.next_seq = updated_seq;
+                self.total_bytes = next_total;
+            }
         } else if let Some(mut finished) = self.streams.remove(&stream_id) {
             finished.body.extend_from_slice(&bytes);
-            if self.completed.len() >= MAX_COMPLETED_STREAMS {
-                self.completed.pop_front();
+            self.total_bytes = next_total;
+            if self.completed.len() >= MAX_COMPLETED_STREAMS
+                && let Some(evicted) = self.completed.pop_front()
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.body.len());
             }
             self.completed.push_back(CompletedSubresource {
                 stream_id,
@@ -128,11 +153,20 @@ impl SubresourceBuffer {
             .completed
             .iter()
             .position(|item| item.stream_id == stream_id)?;
-        self.completed.remove(pos)
+        let removed = self.completed.remove(pos)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
+        Some(removed)
     }
 
     pub(crate) fn clear(&mut self) {
         self.streams.clear();
         self.completed.clear();
+        self.total_bytes = 0;
+    }
+
+    fn remove_stream(&mut self, stream_id: u64) {
+        if let Some(removed) = self.streams.remove(&stream_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
+        }
     }
 }
