@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use axp_browser_net::{TransferBroker, TransferLimits};
-use axp_browser_proto::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
+use axp_browser_proto::{
+    DiscardBlockers, OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey, TabLifecycleState,
+};
 use axp_browser_sandbox::SandboxReport;
 use axp_core::HostStateStore;
 use tokio::sync::Mutex;
@@ -56,6 +58,10 @@ pub struct TabRecord {
     pub in_flight: Arc<StdMutex<TabInFlightTracker>>,
     /// Ephemeral CSPRNG token bound to the currently attached visual surface, if any.
     pub surface_token: Option<String>,
+    /// Current tab lifecycle state governing sleep and hibernation.
+    pub lifecycle_state: TabLifecycleState,
+    /// Active discard blockers preventing automatic sleep or hibernation.
+    pub discard_blockers: DiscardBlockers,
 }
 
 /// Lock-friendly read-only snapshot of a tab exported to `BrowserStateProvider`.
@@ -81,6 +87,10 @@ pub struct TabSnapshot {
     pub control_generation: u64,
     /// Last published state revision for this tab.
     pub revision: u64,
+    /// Current tab lifecycle state.
+    pub lifecycle_state: TabLifecycleState,
+    /// Active discard blockers.
+    pub discard_blockers: DiscardBlockers,
 }
 
 impl TabSnapshot {
@@ -96,6 +106,8 @@ impl TabSnapshot {
             cursor: record.cursor,
             control_generation: record.arbiter.control_generation(),
             revision,
+            lifecycle_state: record.lifecycle_state,
+            discard_blockers: record.discard_blockers,
         }
     }
 }

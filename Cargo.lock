@@ -179,10 +179,12 @@ dependencies = [
  "getrandom 0.3.4",
  "http",
  "redb",
+ "ring",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "url",
  "zeroize",
 ]
 

@@ -4574,3 +4574,187 @@ async fn mid_batch_takeover_stops_remaining_steps_with_control_generation_change
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn unit7_permissions_and_agent_grants() -> TestResult {
+    use axp_browser_host::{AgentGrantBroker, SitePermissionBroker};
+    use axp_browser_proto::{AgentGrantScope, ModalityKind, PermissionDecision, PermissionKind};
+
+    let site_perms = SitePermissionBroker::in_memory()?;
+    site_perms.set(
+        "work",
+        "https://app.example.com",
+        "https://app.example.com",
+        PermissionKind::WebAuthn,
+        PermissionDecision::Allow,
+    )?;
+    assert_eq!(
+        site_perms.get(
+            "work",
+            "https://app.example.com",
+            "https://app.example.com",
+            PermissionKind::WebAuthn,
+        )?,
+        PermissionDecision::Allow
+    );
+
+    let agent_grants = AgentGrantBroker::new();
+    let mut scope = AgentGrantScope::default();
+    scope.allowed_profiles.insert("work".to_owned());
+    scope.modalities.insert(ModalityKind::Semantic);
+    scope.max_actions = Some(1);
+    agent_grants.grant_session(99, scope);
+    assert!(agent_grants.check_modality(99, 1, "work", ModalityKind::Semantic));
+    assert!(!agent_grants.check_modality(99, 1, "work", ModalityKind::Image));
+    assert_eq!(agent_grants.consume_action_budget(99)?, 1);
+    assert!(agent_grants.consume_action_budget(99).is_err());
+    Ok(())
+}
+
+#[test]
+fn unit7_vault_and_webauthn_validation() -> TestResult {
+    use std::num::NonZeroU32;
+    use std::time::Instant;
+
+    use axp_browser_host::{
+        ChildProcessSecurityPolicy, CoopCoepGroup, CredentialVault, ProcessSlotId, SiteInstanceKey,
+        SitePermissionBroker, UserActivationState, WebAuthnBroker, WebAuthnRequest,
+        derive_key_pbkdf2,
+    };
+    use axp_browser_proto::{PermissionDecision, PermissionKind};
+
+    let iters = NonZeroU32::new(1000).ok_or("nonzero")?;
+    let master_key = derive_key_pbkdf2(b"passphrase", b"unit7-salt", iters);
+    let vault = CredentialVault::in_memory(master_key)?;
+    vault.put(
+        "work",
+        "https://app.example.com",
+        "login-1",
+        "alice",
+        "pw123",
+    )?;
+    assert_eq!(
+        vault.list_entry_ids("work", "https://app.example.com")?,
+        vec!["login-1".to_owned()]
+    );
+    let filled = vault
+        .get_for_fill("work", "https://app.example.com", "login-1", true, 3, 3)?
+        .ok_or("missing secret")?;
+    assert_eq!(filled.username, "alice");
+    assert!(
+        vault
+            .get_for_fill("work", "https://app.example.com", "login-1", false, 3, 3)
+            .is_err()
+    );
+    assert!(
+        vault
+            .get_for_fill("work", "https://app.example.com", "login-1", true, 3, 4)
+            .is_err()
+    );
+
+    let site_perms = SitePermissionBroker::in_memory()?;
+    site_perms.set(
+        "work",
+        "https://app.example.com",
+        "https://app.example.com",
+        PermissionKind::WebAuthn,
+        PermissionDecision::Allow,
+    )?;
+
+    let mut policy = ChildProcessSecurityPolicy::new();
+    let slot = ProcessSlotId(1);
+    policy.bind_process(
+        slot,
+        SiteInstanceKey {
+            profile_id: "work".to_owned(),
+            site_origin: "https://app.example.com".to_owned(),
+            coop_coep: CoopCoepGroup::Default,
+        },
+    );
+    policy.bind_frame(slot, 42)?;
+    let mut activation = UserActivationState::new();
+    let now = Instant::now();
+    activation.notify_human_input(42, now);
+    let validated = WebAuthnBroker::new().validate_request(
+        &WebAuthnRequest {
+            slot_id: 1,
+            frame_id: 42,
+            rp_id: "example.com".to_owned(),
+            challenge_b64url: "dGVzdA".to_owned(),
+            is_create: false,
+        },
+        &policy,
+        &activation,
+        Some(&site_perms),
+        "https://app.example.com",
+        now,
+    )?;
+    assert_eq!(validated.rp_id, "example.com");
+    Ok(())
+}
+
+#[test]
+fn unit7_lifecycle_and_link_router() -> TestResult {
+    use axp_browser_host::{
+        DemotionOutcome, HostPattern, LinkRouteRule, LinkRouter, OpenerEdge, OpenerRegistry,
+        RouteSource, TabLifecycleController, WakeOutcome, apply_cross_profile_isolation,
+    };
+    use axp_browser_proto::{DiscardBlocker, DiscardBlockers, TabLifecycleState};
+
+    let mut unsaved = DiscardBlockers::empty();
+    unsaved.insert(DiscardBlocker::UnsavedForm);
+    assert_eq!(
+        TabLifecycleController::try_sleep(TabLifecycleState::Background, unsaved),
+        DemotionOutcome::Transitioned(TabLifecycleState::Sleeping)
+    );
+    assert!(matches!(
+        TabLifecycleController::try_hibernate(TabLifecycleState::Sleeping, unsaved),
+        DemotionOutcome::Declined(_)
+    ));
+    assert_eq!(
+        TabLifecycleController::wake(TabLifecycleState::Hibernated, false),
+        (TabLifecycleState::Active, WakeOutcome::RequiresReload)
+    );
+
+    let router = LinkRouter::new(
+        "personal".to_owned(),
+        vec![LinkRouteRule {
+            id: "corp".to_owned(),
+            order: 1,
+            enabled: true,
+            source: RouteSource::AnyTab,
+            host_pattern: HostPattern::SuffixWildcard("corp.test".to_owned()),
+            path_prefix: None,
+            query_match: None,
+            target_profile_id: "work".to_owned(),
+            re_evaluate_on_redirect: true,
+        }],
+    );
+    let mut headers = vec![
+        ("Authorization".to_owned(), "Bearer secret".to_owned()),
+        ("Referer".to_owned(), "https://personal.test/".to_owned()),
+    ];
+    let decision = router.evaluate_redirect(
+        "https://personal.test",
+        "https://portal.corp.test/?gclid=999",
+        "personal",
+        &mut headers,
+    );
+    assert_eq!(decision.target_profile_id, "work");
+    assert!(decision.strip_referer);
+    assert!(decision.sever_opener);
+    assert!(!decision.sanitized_url.contains("gclid"));
+
+    let mut openers = OpenerRegistry::new();
+    openers.register(OpenerEdge {
+        opener_tab_id: 1,
+        popup_tab_id: 2,
+        opener_origin_id: 1,
+        popup_origin_id: 2,
+        closed: false,
+    })?;
+    apply_cross_profile_isolation(&mut openers, 2, &mut headers);
+    assert!(openers.get(2).is_none());
+    assert!(headers.is_empty());
+    Ok(())
+}

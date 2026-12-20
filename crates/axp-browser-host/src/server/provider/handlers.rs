@@ -80,6 +80,8 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
         arbiter,
         in_flight: Arc::new(StdMutex::new(TabInFlightTracker::new())),
         surface_token: None,
+        lifecycle_state: axp_browser_proto::TabLifecycleState::Active,
+        discard_blockers: axp_browser_proto::DiscardBlockers::empty(),
     };
     state.upsert_tab(record).await;
     InProcessOutput::json(&json!({

@@ -8,9 +8,12 @@ mod cache;
 mod control;
 mod error;
 mod frame_tree;
+mod lifecycle;
+mod link_router;
 #[cfg(unix)]
 mod multi_process_adapter;
 mod oopif;
+mod permissions;
 mod process_pool;
 mod profile_registry;
 mod receipts;
@@ -22,8 +25,10 @@ mod spawn;
 #[cfg(unix)]
 mod supervisor;
 mod validity;
+mod vault;
 #[cfg(target_os = "linux")]
 mod viewer;
+mod webauthn;
 
 pub use activation::{TRANSIENT_ACTIVATION_WINDOW, UserActivationState};
 pub use adapter::{
@@ -44,9 +49,15 @@ pub use control::{
 };
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
+pub use lifecycle::{DemotionOutcome, TabLifecycleController, WakeOutcome};
+pub use link_router::{
+    HostPattern, LinkRouteRule, LinkRouter, RouteDecision, RouteSource,
+    apply_cross_profile_isolation,
+};
 #[cfg(unix)]
 pub use multi_process_adapter::MultiProcessEngine;
 pub use oopif::{OpenerEdge, OpenerOp, OpenerRegistry};
+pub use permissions::{AgentGrantBroker, SitePermissionBroker};
 pub use process_pool::{
     BfCacheEntry, CoopCoepGroup, MAX_PROCESS_SLOTS, ProcessSlotId, ProcessSwapOutcome,
     SiteInstanceKey, SiteProcessPool,
@@ -71,7 +82,9 @@ pub use spawn::{
 #[cfg(unix)]
 pub use supervisor::SupervisedRenderer;
 pub use validity::{MAX_VALIDITY_NODES, NO_PARENT, NodeValidityTable, ValidityEntry};
+pub use vault::{CredentialVault, VaultSecret, derive_key_pbkdf2};
 #[cfg(target_os = "linux")]
 pub use viewer::{
     TakeoverSnapshot, ViewerBridge, attach_and_takeover, publish_live_frame, release_to_agent,
 };
+pub use webauthn::{ValidatedWebAuthnRequest, WebAuthnBroker, WebAuthnRequest};

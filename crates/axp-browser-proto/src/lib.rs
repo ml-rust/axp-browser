@@ -3,7 +3,9 @@
 
 mod capabilities;
 mod error;
+mod lifecycle;
 mod opaque_ref;
+mod permissions;
 mod privacy;
 
 pub use capabilities::{
@@ -13,5 +15,7 @@ pub use capabilities::{
     axp_protocol_version,
 };
 pub use error::ProtoError;
+pub use lifecycle::{DiscardBlocker, DiscardBlockers, TabLifecycleState};
 pub use opaque_ref::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
+pub use permissions::{AgentGrantScope, ModalityKind, PermissionDecision, PermissionKind};
 pub use privacy::{ShieldMode, ThirdPartyCookiePolicy, TlsCertSummary};

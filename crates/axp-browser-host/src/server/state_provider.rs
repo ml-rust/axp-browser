@@ -109,6 +109,7 @@ mod tests {
     use crate::adapter::InProcessTestAdapter;
     use crate::control::{ControlArbiter, TabInFlightTracker};
     use crate::server::state::{BrowserServerOptions, TabRecord};
+    use axp_browser_proto::{DiscardBlockers, TabLifecycleState};
 
     async fn seed_tab(state: &BrowserServerState<InProcessTestAdapter>, tab_id: u64) {
         state
@@ -125,6 +126,8 @@ mod tests {
                 arbiter: ControlArbiter::default(),
                 in_flight: Arc::new(StdMutex::new(TabInFlightTracker::default())),
                 surface_token: None,
+                lifecycle_state: TabLifecycleState::Active,
+                discard_blockers: DiscardBlockers::empty(),
             })
             .await;
     }
