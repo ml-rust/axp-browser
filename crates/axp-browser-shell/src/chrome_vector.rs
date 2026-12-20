@@ -398,3 +398,51 @@ pub(crate) fn blit_web_pane(
         }
     }
 }
+
+pub(crate) fn draw_split_dividers(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    content: PixelRect,
+    panes: &[(u64, PixelRect)],
+    divider: [u8; 4],
+    thickness: u32,
+) {
+    if panes.len() <= 1 {
+        return;
+    }
+    let c_right = content.x.saturating_add(content.width);
+    let c_bottom = content.y.saturating_add(content.height);
+    for (_, rect) in panes {
+        let rx = rect.x.saturating_add(rect.width);
+        if rx < c_right {
+            fill_rect(
+                buf,
+                cw,
+                ch,
+                PixelRect {
+                    x: rx.saturating_sub(thickness / 2),
+                    y: rect.y,
+                    width: thickness,
+                    height: rect.height,
+                },
+                divider,
+            );
+        }
+        let by = rect.y.saturating_add(rect.height);
+        if by < c_bottom {
+            fill_rect(
+                buf,
+                cw,
+                ch,
+                PixelRect {
+                    x: rect.x,
+                    y: by.saturating_sub(thickness / 2),
+                    width: rect.width,
+                    height: thickness,
+                },
+                divider,
+            );
+        }
+    }
+}

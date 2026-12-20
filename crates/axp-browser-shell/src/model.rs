@@ -1,10 +1,14 @@
 //! Desktop shell state model (`Profile -> Workspace -> Tab`), split layouts,
 //! command palette, omnibox, find bar, glance modal, and DevTools state.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use axp_browser_proto::{BrowserSettings, SettingsCategory, WELCOME_URL};
 
+use crate::bookmarks::BookmarkEntry;
+use crate::chrome::PixelRect;
+use crate::daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry};
 use crate::devtools::DevToolsState;
 use crate::error::ShellError;
 use crate::palette::CommandPalette;
@@ -336,6 +340,8 @@ pub struct FindBarState {
     pub active_match: usize,
     /// Total number of matches reported by the renderer.
     pub match_count: usize,
+    /// Bounding highlight rectangles in content-relative pixel coordinates.
+    pub highlights: Vec<PixelRect>,
 }
 
 /// Profile container holding metadata and workspaces.
@@ -382,6 +388,16 @@ pub struct ShellState {
     pub custom_rule_input: String,
     /// Whether the custom Adblock rule editor currently holds keyboard focus.
     pub custom_rule_editor_focused: bool,
+    /// Per-tab scroll offsets (`(scroll_x, scroll_y)`) persisted in the session journal.
+    pub scroll_offsets: HashMap<u64, (f32, f32)>,
+    /// Saved bookmarks shown on `browsr://bookmarks`.
+    pub bookmarks: Vec<BookmarkEntry>,
+    /// Local browsing history shown on `browsr://history`.
+    pub history: Vec<HistoryEntry>,
+    /// Download entries shown on `browsr://downloads`.
+    pub downloads: Vec<DownloadEntry>,
+    /// Saved login metadata shown on `browsr://passwords`.
+    pub saved_logins: Vec<SavedLoginEntry>,
     next_tab_id: u64,
 }
 
@@ -457,10 +473,22 @@ impl ShellState {
             active_settings_category: SettingsCategory::Appearance,
             custom_rule_input: String::new(),
             custom_rule_editor_focused: false,
+            scroll_offsets: HashMap::new(),
+            bookmarks: Vec::new(),
+            history: Vec::new(),
+            downloads: Vec::new(),
+            saved_logins: Vec::new(),
             next_tab_id: 2,
         };
         state.sync_from_settings();
         state
+    }
+
+    /// Ensure the next allocated tab identifier is at least `min_id`.
+    pub(crate) fn set_min_next_tab_id(&mut self, min_id: u64) {
+        if self.next_tab_id < min_id {
+            self.next_tab_id = min_id;
+        }
     }
 
     /// Return a shared reference to the currently active profile.

@@ -384,3 +384,154 @@ fn export_gui_proof_ppms() {
     let (_, rgba) = render_browser_frame(&popover, w, h, None).expect("popover");
     write_ppm(&out_dir.join("04-profile-popover-light.ppm"), w, h, &rgba);
 }
+
+#[test]
+fn session_journal_round_trip_and_corrupt_fallback() {
+    use axp_browser_shell::SessionJournal;
+
+    let dir_path = std::env::temp_dir().join(format!("axp-ws6-journal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_path);
+    std::fs::create_dir_all(&dir_path).expect("create temp dir");
+    let journal = SessionJournal::new(dir_path.join("session-journal.json"));
+
+    let mut state = ShellState::new("default", Some("https://example.com"));
+    state.open_tab("Docs", "https://docs.example");
+    if let Some(tab_id) = state.active_tab().map(|t| t.tab_id) {
+        state.scroll_offsets.insert(tab_id, (12.5, 420.0));
+    }
+
+    journal.save_state(&state).expect("save session journal");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(journal.path())
+            .expect("journal metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "session journal must be written with 0o600");
+    }
+
+    let loaded = journal.load_resilient().expect("load valid snapshot");
+    let mut restored = ShellState::new("default", Some("about:blank"));
+    SessionJournal::restore_into_state(&loaded, &mut restored);
+
+    let ws = restored.active_workspace().expect("active workspace");
+    assert_eq!(ws.tabs.len(), 2);
+    assert_eq!(ws.tabs[0].url, "https://example.com");
+    assert_eq!(ws.tabs[1].url, "https://docs.example");
+    let active_tid = ws.active_tab_id.expect("active tab id");
+    assert_eq!(
+        restored.scroll_offsets.get(&active_tid).copied(),
+        Some((12.5, 420.0))
+    );
+
+    // Corrupt JSON must fail safely and return None.
+    std::fs::write(journal.path(), b"{corrupt json").expect("write corrupt file");
+    assert!(journal.load_resilient().is_none());
+    let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+#[test]
+fn bookmark_importer_parses_netscape_html_and_chromium_json() {
+    use axp_browser_shell::{BookmarkEntry, BookmarkImportFormat, BookmarkImporter};
+
+    let existing = vec![BookmarkEntry {
+        title: "Existing".to_owned(),
+        url: "https://example.com".to_owned(),
+        folder: None,
+    }];
+
+    let netscape = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+    <DL><p>
+      <DT><H3>Work</H3>
+      <DL><p>
+        <DT><A HREF="https://example.com/">Dup Example</A>
+        <DT><A HREF="https://rust-lang.org">Rust &amp; Cargo</A>
+        <DT><A HREF="javascript:alert(1)">Bad Scheme</A>
+      </DL><p>
+    </DL><p>"#;
+    let html_report = BookmarkImporter::import_auto(netscape, &existing).expect("netscape import");
+    assert_eq!(html_report.format, Some(BookmarkImportFormat::NetscapeHtml));
+    assert_eq!(html_report.imported.len(), 1);
+    assert_eq!(html_report.imported[0].title, "Rust & Cargo");
+    assert_eq!(html_report.imported[0].folder.as_deref(), Some("Work"));
+    assert_eq!(html_report.duplicates_skipped, 1);
+    assert_eq!(html_report.rejected_entries, 1);
+
+    let chromium = r#"{
+      "roots": {
+        "bookmark_bar": {
+          "type": "folder",
+          "name": "Bookmarks Bar",
+          "children": [
+            { "type": "url", "name": "Example Dup", "url": "https://example.com" },
+            { "type": "url", "name": "AXP Docs", "url": "https://axp.example/docs" }
+          ]
+        }
+      }
+    }"#;
+    let json_report = BookmarkImporter::import_auto(chromium, &existing).expect("chromium import");
+    assert_eq!(json_report.format, Some(BookmarkImportFormat::ChromiumJson));
+    assert_eq!(json_report.imported.len(), 1);
+    assert_eq!(json_report.imported[0].url, "https://axp.example/docs");
+    assert_eq!(json_report.duplicates_skipped, 1);
+}
+
+#[test]
+fn internal_manager_surfaces_render_light_and_dark_themes() {
+    use axp_browser_proto::{BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, PASSWORDS_URL};
+    use axp_browser_shell::{
+        BookmarkEntry, DownloadEntry, HistoryEntry, SavedLoginEntry, is_internal_url,
+    };
+
+    for url in [BOOKMARKS_URL, HISTORY_URL, DOWNLOADS_URL, PASSWORDS_URL] {
+        assert!(is_internal_url(url), "{url} must be recognized as internal");
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut state = ShellState::new("default", Some(url));
+            state.theme_mode = theme;
+            state.bookmarks.push(BookmarkEntry {
+                title: "Rust".to_owned(),
+                url: "https://rust-lang.org".to_owned(),
+                folder: Some("Dev".to_owned()),
+            });
+            state.history.push(HistoryEntry {
+                title: "Example".to_owned(),
+                url: "https://example.com".to_owned(),
+                visited_at_secs: 1,
+            });
+            state.downloads.push(DownloadEntry {
+                filename: "report.pdf".to_owned(),
+                url: "https://example.com/report.pdf".to_owned(),
+                status: "Complete".to_owned(),
+                bytes_received: 2048,
+            });
+            state.saved_logins.push(SavedLoginEntry {
+                origin: "https://example.com".to_owned(),
+                username: "alice@example.com".to_owned(),
+            });
+            let (_, rgba) =
+                render_browser_frame(&state, 960, 600, None).expect("render manager surface");
+            assert_eq!(rgba.len(), 960 * 600 * 4);
+        }
+    }
+}
+
+#[test]
+fn home_button_layout_respects_show_home_button_setting() {
+    let mut state = ShellState::new("default", Some("about:blank"));
+    let layout_hidden = compute_chrome_layout(&state, 1024, 640);
+    assert!(layout_hidden.home_button.is_none());
+
+    state.settings.show_home_button = true;
+    state.settings.home_url = "https://home.example".to_owned();
+    let layout_shown = compute_chrome_layout(&state, 1024, 640);
+    assert!(layout_shown.home_button.is_some());
+
+    state.open_home();
+    assert_eq!(
+        state.active_tab().map(|t| t.url.as_str()),
+        Some("https://home.example")
+    );
+}

@@ -98,6 +98,58 @@ pub(crate) fn apply_profile_switcher_key(state: &mut ShellState, event: &KeyEven
     }
 }
 
+/// Handle a key event while the Find-in-Page bar is open.
+pub(crate) fn apply_find_bar_key(
+    state: &mut ShellState,
+    modifiers: ModifiersState,
+    event: &KeyEvent,
+) -> bool {
+    if !state.find_bar.open || event.state != ElementState::Pressed {
+        return false;
+    }
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => {
+            state.close_find_bar();
+            true
+        }
+        Key::Named(NamedKey::Enter) => {
+            if modifiers.shift_key() {
+                state.find_prev();
+            } else {
+                state.find_next();
+            }
+            true
+        }
+        Key::Named(NamedKey::Backspace) => {
+            let mut q = state.find_bar.query.clone();
+            if q.pop().is_some() {
+                state.set_find_query(q);
+            }
+            true
+        }
+        _ => {
+            if modifiers.control_key() || modifiers.super_key() || modifiers.alt_key() {
+                return false;
+            }
+            let text = event.text.as_deref().or(match &event.logical_key {
+                Key::Character(s) => Some(s.as_str()),
+                _ => None,
+            });
+            let Some(text) = text else {
+                return false;
+            };
+            let printable: String = text.chars().filter(|c| !c.is_control()).collect();
+            if printable.is_empty() {
+                return false;
+            }
+            let mut q = state.find_bar.query.clone();
+            q.push_str(&printable);
+            state.set_find_query(q);
+            true
+        }
+    }
+}
+
 /// Handle a key event while the custom Adblock rule editor on `browsr://settings` is focused.
 pub(crate) fn apply_internal_editor_key(state: &mut ShellState, event: &KeyEvent) -> bool {
     let is_bs = matches!(event.logical_key, Key::Named(NamedKey::Backspace));

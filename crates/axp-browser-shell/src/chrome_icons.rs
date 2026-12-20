@@ -32,6 +32,7 @@ pub(crate) enum ChromeIcon {
     Sun,
     Moon,
     Check,
+    Home,
 }
 
 /// Build the canonical `24x24` `kurbo::BezPath` for `icon`.
@@ -53,6 +54,7 @@ pub(crate) fn icon_path(icon: ChromeIcon) -> BezPath {
         ChromeIcon::Sun => build_sun(),
         ChromeIcon::Moon => build_moon(),
         ChromeIcon::Check => build_check(),
+        ChromeIcon::Home => build_home(),
     }
 }
 
@@ -319,5 +321,21 @@ fn build_logo_stem() -> BezPath {
     p.curve_to((202.0, 196.0), (113.0, 235.0), (107.0, 299.0));
     p.quad_to((105.0, 291.0), (105.0, 279.0));
     p.close_path();
+    p
+}
+
+fn build_home() -> BezPath {
+    let mut p = BezPath::new();
+    p.move_to((3.0, 10.5));
+    p.line_to((12.0, 3.0));
+    p.line_to((21.0, 10.5));
+    p.move_to((5.5, 9.5));
+    p.line_to((5.5, 20.0));
+    p.line_to((18.5, 20.0));
+    p.line_to((18.5, 9.5));
+    p.move_to((10.0, 20.0));
+    p.line_to((10.0, 14.0));
+    p.line_to((14.0, 14.0));
+    p.line_to((14.0, 20.0));
     p
 }

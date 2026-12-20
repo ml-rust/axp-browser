@@ -1973,3 +1973,127 @@ fn unit16_importmap_module_webcrypto_three_phase_events_and_content_editable() {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 }
+
+#[test]
+fn cosmetic_adblock_collapses_ads_to_zero_height_and_preserves_content() {
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html><html><head><style>
+        .ad-slot { width: 320px; height: 120px; background: #ff0000; display: block !important; }
+        .article { width: 320px; height: 60px; background: #00aa44; display: block; }
+    </style></head><body>
+        <div id="ad" class="ad-slot" style="display: block !important;">Sponsored Ad</div>
+        <div id="content" class="article">Real article content</div>
+    </body></html>"#;
+
+    let nav = renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 1,
+        url: "https://news.example/story".to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    });
+    let frame_id = match nav {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => panic!("expected Navigated, got {other:?}"),
+    };
+
+    let ad_slot = find_slot_by_id(renderer.dom(frame_id).expect("dom"), "ad").expect("ad slot");
+    let content_slot =
+        find_slot_by_id(renderer.dom(frame_id).expect("dom"), "content").expect("content slot");
+
+    let before_ad_h = renderer
+        .layout(frame_id)
+        .expect("layout")
+        .get(ad_slot)
+        .map_or(0.0, |b| b.bounds.height);
+    assert!(
+        before_ad_h > 0.0,
+        "ad should have height before cosmetic blocking"
+    );
+
+    let ack = renderer.handle_command_sync(HostToRenderer::SetCosmeticRules {
+        frame_id,
+        selectors: vec![".ad-slot".to_owned()],
+    });
+    assert_eq!(
+        ack,
+        RendererToHost::CosmeticRulesAck {
+            frame_id,
+            rule_count: 1,
+        }
+    );
+
+    let after_ad_h = renderer
+        .layout(frame_id)
+        .expect("layout")
+        .get(ad_slot)
+        .map_or(0.0, |b| b.bounds.height);
+    assert_eq!(
+        after_ad_h, 0.0,
+        "cosmetic rule must collapse ad height to 0"
+    );
+
+    let after_content_h = renderer
+        .layout(frame_id)
+        .expect("layout")
+        .get(content_slot)
+        .map_or(0.0, |b| b.bounds.height);
+    assert!(after_content_h > 0.0, "non-ad content must remain visible");
+
+    // Verify captured RGBA frame contains zero pure-red ad pixels.
+    let capture = renderer.handle_command_sync(HostToRenderer::Capture {
+        frame_id,
+        max_width: 400,
+        max_height: 300,
+    });
+    let RendererToHost::CaptureFrame { rgba, .. } = capture else {
+        panic!("expected CaptureFrame");
+    };
+    let red_ad_pixels = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 230 && px[1] < 20 && px[2] < 20)
+        .count();
+    assert_eq!(
+        red_ad_pixels, 0,
+        "cosmetic-blocked ad must paint zero pixels"
+    );
+}
+
+#[test]
+fn find_in_page_matches_cycles_and_reports_highlight_rects() {
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html><html><body>
+        <p>Alpha beta ALPHA gamma</p>
+        <p style="display:none">Hidden alpha</p>
+        <p>Delta alpha</p>
+    </body></html>"#;
+    let nav = renderer.handle_command_sync(HostToRenderer::OpenUrl {
+        tab_id: 2,
+        url: "https://docs.example/page".to_owned(),
+        html: Some(html.to_owned()),
+        local_storage_seed: Vec::new(),
+    });
+    let frame_id = match nav {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => panic!("expected Navigated, got {other:?}"),
+    };
+
+    let res = renderer
+        .find_in_page(frame_id, "alpha", 4)
+        .expect("find_in_page succeeds");
+    assert_eq!(res.match_count, 3);
+    assert_eq!(res.active_index, 1, "active_index wraps modulo match_count");
+    assert_eq!(res.highlight_rects.len(), 3);
+    assert!(
+        res.highlight_rects
+            .iter()
+            .all(|r| r.width > 0 && r.height > 0)
+    );
+
+    let empty = renderer
+        .find_in_page(frame_id, "", 0)
+        .expect("empty query succeeds");
+    assert_eq!(empty.match_count, 0);
+    assert!(empty.highlight_rects.is_empty());
+}

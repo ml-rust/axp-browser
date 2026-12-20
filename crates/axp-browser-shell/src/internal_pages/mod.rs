@@ -1,6 +1,7 @@
-//! Interactive `browsr://welcome` and `browsr://settings` pages rendered with `vello_cpu`.
+//! Interactive `browsr://` pages rendered with `vello_cpu`.
 
 mod actions;
+mod managers;
 mod render;
 mod welcome;
 mod widgets;

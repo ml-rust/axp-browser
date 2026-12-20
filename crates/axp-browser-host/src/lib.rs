@@ -8,6 +8,7 @@ mod batch;
 mod cache;
 mod cli_bridge;
 mod control;
+mod cosmetic;
 mod error;
 mod frame_tree;
 mod lifecycle;
@@ -59,6 +60,7 @@ pub use control::{
     ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, InFlightGuard, InFlightOp, TabInFlightTracker,
     TakeoverPhase, host_protocol_version,
 };
+pub use cosmetic::cosmetic_rules_for_url;
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
 pub use lifecycle::{DemotionOutcome, TabLifecycleController, WakeOutcome};

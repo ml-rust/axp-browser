@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 
 use axp_browser_proto::{
-    BrowserSettings, FilterListKind, LayoutPreference, SETTINGS_URL, SearchEngine,
-    SettingsCategory, ShieldMode, ThemePreference, WELCOME_URL, save_settings,
+    BOOKMARKS_URL, BrowserSettings, DOWNLOADS_URL, FilterListKind, HISTORY_URL, LayoutPreference,
+    PASSWORDS_URL, SETTINGS_URL, SearchEngine, SettingsCategory, ShieldMode, ThemePreference,
+    WELCOME_URL, save_settings,
 };
 
 use crate::chrome::PixelRect;
@@ -105,7 +106,10 @@ pub enum InternalHitTarget {
 /// Return `true` when `url` is a built-in `browsr://` screen rendered by the shell.
 #[must_use]
 pub fn is_internal_url(url: &str) -> bool {
-    url == WELCOME_URL || url == SETTINGS_URL
+    matches!(
+        url,
+        WELCOME_URL | SETTINGS_URL | BOOKMARKS_URL | HISTORY_URL | DOWNLOADS_URL | PASSWORDS_URL
+    )
 }
 
 /// Hit-test a window coordinate `(x, y)` inside an active `browsr://` screen.

@@ -19,6 +19,17 @@ pub fn compute_styles(dom: &SlabDom) -> StyleMap {
 /// Compute cascaded styles for every live node in `dom` against `env`.
 #[must_use]
 pub fn compute_styles_with_media(dom: &SlabDom, env: &MediaEnv) -> StyleMap {
+    compute_styles_with_cosmetic(dom, env, &[])
+}
+
+/// Compute cascaded styles for every live node in `dom` against `env`, applying
+/// author-unmodifiable cosmetic hiding selectors (`display: none !important`).
+#[must_use]
+pub fn compute_styles_with_cosmetic(
+    dom: &SlabDom,
+    env: &MediaEnv,
+    cosmetic_selectors: &[String],
+) -> StyleMap {
     let mut rules = Vec::new();
     let mut layers = LayerRegistry::default();
     let mut next_order = 0usize;
@@ -39,7 +50,50 @@ pub fn compute_styles_with_media(dom: &SlabDom, env: &MediaEnv) -> StyleMap {
         &mut styles,
         0,
     );
+
+    if !cosmetic_selectors.is_empty() {
+        apply_cosmetic_rules(dom, cosmetic_selectors, &mut styles);
+    }
     styles
+}
+
+fn apply_cosmetic_rules(dom: &SlabDom, cosmetic_selectors: &[String], styles: &mut StyleMap) {
+    let parsed: Vec<_> = cosmetic_selectors
+        .iter()
+        .filter_map(|raw| super::selector::parse_selector_list_strict(raw).ok())
+        .collect();
+    if parsed.is_empty() {
+        return;
+    }
+    apply_cosmetic_walk(dom, dom.document_slot(), &parsed, styles, 0);
+}
+
+fn apply_cosmetic_walk(
+    dom: &SlabDom,
+    slot_idx: u32,
+    parsed: &[super::selector::SelectorList],
+    styles: &mut StyleMap,
+    depth: usize,
+) {
+    if depth > 256 {
+        return;
+    }
+    let Some(slot) = dom.get(slot_idx) else {
+        return;
+    };
+    if matches!(slot.kind, NodeKind::Element { .. })
+        && parsed
+            .iter()
+            .any(|list| super::selector::selector_list_matches(dom, slot_idx, list))
+    {
+        if let Some(style) = styles.get_mut(&slot_idx) {
+            style.display = Display::None;
+        }
+        return;
+    }
+    for &child in &slot.children {
+        apply_cosmetic_walk(dom, child, parsed, styles, depth.saturating_add(1));
+    }
 }
 
 fn collect_style_texts(dom: &SlabDom, slot_idx: u32, out: &mut Vec<String>, depth: usize) {

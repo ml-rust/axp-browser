@@ -195,31 +195,23 @@ pub(crate) async fn dispatch_command<A: EngineAdapter>(
             slot_index,
             slot_generation,
             op,
-        } => adapter
-            .act(ActRequest {
-                frame_id,
-                origin_id,
-                document_epoch,
-                control_generation,
-                slot_index,
-                slot_generation,
-                op,
-            })
+        } => {
+            dispatch_act(
+                adapter,
+                ActRequest {
+                    frame_id,
+                    origin_id,
+                    document_epoch,
+                    control_generation,
+                    slot_index,
+                    slot_generation,
+                    op,
+                },
+            )
             .await
-            .map(|o| RendererToHost::ActionOutcome {
-                applied: o.applied,
-                mutation_seq: o.mutation_seq,
-                detail: o.detail,
-            }),
+        }
         HostToRenderer::InputEvent { frame_id, event } => {
-            adapter.send_input(frame_id, event).await.map(|o| {
-                RendererToHost::InputOutcome(axp_browser_ipc::WireInputOutcome {
-                    applied: o.applied,
-                    navigate_url: o.navigate_url,
-                    mutation_seq: o.mutation_seq,
-                    cursor: o.cursor,
-                })
-            })
+            dispatch_input(adapter, frame_id, event).await
         }
         HostToRenderer::PushControlGeneration { control_generation } => adapter
             .push_control_generation(control_generation)
@@ -229,18 +221,17 @@ pub(crate) async fn dispatch_command<A: EngineAdapter>(
             frame_id: f,
             max_width: w,
             max_height: h,
-        } => adapter
-            .capture(f, w, h)
-            .await
-            .map(|frame| RendererToHost::CaptureFrame {
-                width: frame.width,
-                height: frame.height,
-                rgba: frame.rgba,
-                sensitive_rects: frame.sensitive_rects,
-            }),
+        } => dispatch_capture(adapter, f, w, h).await,
         HostToRenderer::QueryDevTools { frame_id } => {
             dispatch_query_devtools(adapter, frame_id).await
         }
+        HostToRenderer::SetCosmeticRules {
+            frame_id,
+            selectors,
+        } => Ok(RendererToHost::CosmeticRulesAck {
+            frame_id,
+            rule_count: u32::try_from(selectors.len()).unwrap_or(u32::MAX),
+        }),
         HostToRenderer::Close { tab_id } => adapter
             .close(tab_id)
             .await
@@ -251,6 +242,52 @@ pub(crate) async fn dispatch_command<A: EngineAdapter>(
     };
 
     result.unwrap_or_else(host_error_to_wire)
+}
+
+async fn dispatch_act<A: EngineAdapter>(
+    adapter: &A,
+    req: ActRequest,
+) -> Result<RendererToHost, HostError> {
+    adapter
+        .act(req)
+        .await
+        .map(|o| RendererToHost::ActionOutcome {
+            applied: o.applied,
+            mutation_seq: o.mutation_seq,
+            detail: o.detail,
+        })
+}
+
+async fn dispatch_input<A: EngineAdapter>(
+    adapter: &A,
+    frame_id: u64,
+    event: axp_browser_ipc::WireInputEvent,
+) -> Result<RendererToHost, HostError> {
+    adapter.send_input(frame_id, event).await.map(|o| {
+        RendererToHost::InputOutcome(axp_browser_ipc::WireInputOutcome {
+            applied: o.applied,
+            navigate_url: o.navigate_url,
+            mutation_seq: o.mutation_seq,
+            cursor: o.cursor,
+        })
+    })
+}
+
+async fn dispatch_capture<A: EngineAdapter>(
+    adapter: &A,
+    frame_id: u64,
+    max_width: u32,
+    max_height: u32,
+) -> Result<RendererToHost, HostError> {
+    adapter
+        .capture(frame_id, max_width, max_height)
+        .await
+        .map(|frame| RendererToHost::CaptureFrame {
+            width: frame.width,
+            height: frame.height,
+            rgba: frame.rgba,
+            sensitive_rects: frame.sensitive_rects,
+        })
 }
 
 pub(crate) fn map_ipc(err: IpcError) -> HostError {

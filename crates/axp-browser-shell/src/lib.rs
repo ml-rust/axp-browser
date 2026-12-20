@@ -4,7 +4,9 @@
 mod a11y;
 mod app;
 mod app_input;
+mod bookmarks;
 mod chrome;
+mod chrome_find_bar;
 mod chrome_font;
 mod chrome_font_vector;
 mod chrome_icons;
@@ -12,6 +14,7 @@ mod chrome_overlays;
 mod chrome_paint;
 mod chrome_vector;
 mod control;
+mod daily_data;
 mod devtools;
 mod error;
 mod gpu;
@@ -21,11 +24,16 @@ mod internal_pages;
 mod model;
 mod omnibox;
 mod palette;
+mod session_journal;
 mod sideband_bridge;
 mod tokens;
 
 pub use a11y::{build_chrome_a11y_tree, pane_node_id, tab_node_id};
 pub use app::{ShellApp, ShellLaunchConfig, run_desktop_shell};
+pub use bookmarks::{
+    BookmarkEntry, BookmarkImportFormat, BookmarkImportReport, BookmarkImporter, MAX_IMPORT_BYTES,
+    MAX_IMPORT_ENTRIES,
+};
 pub use chrome::{
     ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout, hit_test_chrome,
 };
@@ -36,6 +44,7 @@ pub use control::{
     decode_control_request, decode_control_response, encode_control_frame, encode_control_request,
     encode_control_response, send_control_request_endpoint, send_control_request_tcp,
 };
+pub use daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry};
 pub use devtools::{DevToolsState, DevToolsTab};
 pub use error::ShellError;
 pub use gpu::{
@@ -56,6 +65,7 @@ pub use model::{
     SidebarMode, SplitAxis, SplitNode, TabItem, ThemeMode, Workspace,
 };
 pub use palette::{CommandPalette, PaletteEntry};
+pub use session_journal::{JournalSnapshot, JournalTab, JournalWorkspace, SessionJournal};
 pub use sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
 pub use tokens::{
     BANNER_RADIUS_PX, CANVAS_RADIUS_PX, DARK_TOKENS, LIGHT_TOKENS, MAX_VISIBLE_PROFILE_ROWS,

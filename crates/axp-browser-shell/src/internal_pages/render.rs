@@ -12,6 +12,7 @@ use crate::chrome_vector::{VectorPainter, fill_rect, lerp_rgba};
 use crate::model::ShellState;
 
 use super::actions::InternalHitTarget;
+use super::managers::build_manager_scene;
 use super::welcome::build_welcome_scene;
 use super::widgets::{
     PageScene, build_accent_swatches, build_layout_cards, build_search_grid, build_toggle_row,
@@ -57,7 +58,15 @@ pub(crate) fn render_internal_page(
             palette,
             accent,
         );
-    } else {
+    } else if !build_manager_scene(
+        url,
+        Some(&mut painter),
+        &mut scene,
+        state,
+        content_rect,
+        palette,
+        accent,
+    ) {
         return;
     }
 

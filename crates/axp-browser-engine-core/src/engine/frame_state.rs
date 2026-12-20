@@ -9,7 +9,7 @@ use axp_browser_ipc::{
 use url::Url;
 
 pub(super) use super::ime::ImeTraceEvent;
-use crate::css::{StyleMap, compute_styles};
+use crate::css::{MediaEnv, StyleMap, compute_styles, compute_styles_with_cosmetic};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
 use crate::js::{
@@ -52,6 +52,7 @@ pub(super) struct FrameState {
     pub(super) js_farbling_seed: Option<FarblingSeed>,
     pub(super) js_epoch: u64,
     pub(super) js_actor: Option<JsRealmActor>,
+    pub(super) cosmetic_selectors: Vec<String>,
 }
 
 impl FrameState {
@@ -649,7 +650,8 @@ pub(super) fn replay_document_scripts(
     }
     frame.last_script_error = err.map(|e| e.to_string());
     frame.dom = dom;
-    frame.styles = compute_styles(&frame.dom);
+    frame.styles =
+        compute_styles_with_cosmetic(&frame.dom, &MediaEnv::default(), &frame.cosmetic_selectors);
     frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
     frame.mutation_seq = frame.mutation_seq.saturating_add(1);
     frame.cursor = frame.cursor.saturating_add(1);
@@ -772,7 +774,11 @@ fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOutcome) {
         frame.viewport.scroll_y = y.max(0.0);
     }
     if outcome.dom_mutated || outcome.scroll_to.is_some() {
-        frame.styles = compute_styles(&frame.dom);
+        frame.styles = compute_styles_with_cosmetic(
+            &frame.dom,
+            &MediaEnv::default(),
+            &frame.cosmetic_selectors,
+        );
         frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);

@@ -10,7 +10,9 @@ use crate::chrome_overlays::{
     draw_takeover_labels, paint_brand_header_vector, paint_icon_button_vector,
     paint_takeover_pill_vector,
 };
-use crate::chrome_vector::{VectorPainter, blit_web_pane, fill_rect, lerp_rgba};
+use crate::chrome_vector::{
+    VectorPainter, blit_web_pane, draw_split_dividers, fill_rect, lerp_rgba,
+};
 use crate::error::ShellError;
 use crate::interaction::UiInteractionState;
 use crate::internal_pages::{is_internal_url, render_internal_page};
@@ -176,22 +178,54 @@ pub fn render_browser_frame_with_interaction(
         draw_takeover_labels(&mut buf, width, height, banner, &palette);
     }
 
-    fill_rect(&mut buf, width, height, layout.content, palette.content_bg);
-    let showing_internal = state.active_tab().is_some_and(|t| is_internal_url(&t.url));
-    if showing_internal {
+    let overlay_ctx = OverlayPaintCtx {
+        state,
+        layout: &layout,
+        palette: &palette,
+        accent,
+        interaction,
+    };
+    paint_content_and_overlays(&mut buf, width, height, &overlay_ctx, web_pane);
+
+    Ok((layout, buf))
+}
+
+fn paint_content_and_overlays(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    ctx: &OverlayPaintCtx<'_>,
+    web_pane: Option<(u32, u32, &[u8])>,
+) {
+    let layout = ctx.layout;
+    let palette = ctx.palette;
+    fill_rect(buf, width, height, layout.content, palette.content_bg);
+    if ctx
+        .state
+        .active_tab()
+        .is_some_and(|t| is_internal_url(&t.url))
+    {
         render_internal_page(
-            &mut buf,
+            buf,
             width,
             height,
-            state,
+            ctx.state,
             layout.content,
-            &palette,
-            accent,
+            palette,
+            ctx.accent,
         );
     } else if let Some((pw, ph, rgba)) = web_pane {
-        blit_web_pane(&mut buf, width, height, layout.content, pw, ph, rgba);
+        blit_web_pane(buf, width, height, layout.content, pw, ph, rgba);
     }
-    draw_split_dividers(&mut buf, width, height, &layout, &palette);
+    draw_split_dividers(
+        buf,
+        width,
+        height,
+        layout.content,
+        &layout.panes,
+        palette.divider,
+        SPLIT_DIVIDER_PX,
+    );
 
     let mut frame_vec = VectorPainter::new(width, height);
     frame_vec.stroke_rounded_rect(
@@ -200,19 +234,10 @@ pub fn render_browser_frame_with_interaction(
         1.0,
         palette.divider,
     );
-    frame_vec.render_into_rgba(&mut buf, width, height);
+    frame_vec.render_into_rgba(buf, width, height);
 
-    let overlay_ctx = OverlayPaintCtx {
-        state,
-        layout: &layout,
-        palette: &palette,
-        accent,
-        interaction,
-    };
-    draw_overlays(&mut buf, width, height, &overlay_ctx);
-    draw_profile_switcher_popover(&mut buf, width, height, &overlay_ctx);
-
-    Ok((layout, buf))
+    draw_overlays(buf, width, height, ctx);
+    draw_profile_switcher_popover(buf, width, height, ctx);
 }
 
 fn paint_chrome_containers(
@@ -450,7 +475,9 @@ fn paint_omnibox_vector(
         }
     }
 
-    let right_anchor = if layout.theme_button.width > 0 {
+    let right_anchor = if let Some(home_btn) = layout.home_button {
+        home_btn.x
+    } else if layout.theme_button.width > 0 {
         layout.theme_button.x
     } else if layout.settings_button.width > 0 {
         layout.settings_button.x
@@ -508,22 +535,30 @@ fn paint_toolbar_right_buttons(
         ThemeMode::Light => ChromeIcon::Moon,
         ThemeMode::Dark | ThemeMode::System => ChromeIcon::Sun,
     };
-    paint_icon_button_vector(
-        painter,
-        layout.theme_button,
-        ChromeHitTarget::ThemeToggle,
-        theme_icon,
-        palette,
-        interaction,
-    );
-    paint_icon_button_vector(
-        painter,
-        layout.settings_button,
-        ChromeHitTarget::SettingsButton,
-        ChromeIcon::Settings,
-        palette,
-        interaction,
-    );
+    if let Some(home_btn) = layout.home_button {
+        paint_icon_button_vector(
+            painter,
+            home_btn,
+            ChromeHitTarget::Home,
+            ChromeIcon::Home,
+            palette,
+            interaction,
+        );
+    }
+    for (rect, target, icon) in [
+        (
+            layout.theme_button,
+            ChromeHitTarget::ThemeToggle,
+            theme_icon,
+        ),
+        (
+            layout.settings_button,
+            ChromeHitTarget::SettingsButton,
+            ChromeIcon::Settings,
+        ),
+    ] {
+        paint_icon_button_vector(painter, rect, target, icon, palette, interaction);
+    }
     paint_layout_toggle_vector(
         painter,
         state,
@@ -739,51 +774,5 @@ fn top_profile_badge_rect(rect: PixelRect) -> PixelRect {
             .saturating_add(rect.height.saturating_sub(badge_size) / 2),
         width: badge_size,
         height: badge_size,
-    }
-}
-
-fn draw_split_dividers(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    layout: &ChromeLayout,
-    palette: &ChromePalette,
-) {
-    if layout.panes.len() <= 1 {
-        return;
-    }
-    let c_right = layout.content.x.saturating_add(layout.content.width);
-    let c_bottom = layout.content.y.saturating_add(layout.content.height);
-    for (_, rect) in &layout.panes {
-        let rx = rect.x.saturating_add(rect.width);
-        if rx < c_right {
-            fill_rect(
-                buf,
-                cw,
-                ch,
-                PixelRect {
-                    x: rx.saturating_sub(SPLIT_DIVIDER_PX / 2),
-                    y: rect.y,
-                    width: SPLIT_DIVIDER_PX,
-                    height: rect.height,
-                },
-                palette.divider,
-            );
-        }
-        let by = rect.y.saturating_add(rect.height);
-        if by < c_bottom {
-            fill_rect(
-                buf,
-                cw,
-                ch,
-                PixelRect {
-                    x: rect.x,
-                    y: by.saturating_sub(SPLIT_DIVIDER_PX / 2),
-                    width: rect.width,
-                    height: SPLIT_DIVIDER_PX,
-                },
-                palette.divider,
-            );
-        }
     }
 }

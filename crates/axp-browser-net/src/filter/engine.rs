@@ -212,6 +212,20 @@ impl FilterEngine {
         snapshot.cosmetic.selectors_for_host(host)
     }
 
+    /// Return cosmetic CSS selectors active for `host` after applying per-site
+    /// [`ShieldMode`] overrides and `default_mode`.
+    #[must_use]
+    pub fn cosmetic_selectors_for_site(&self, host: &str, default_mode: ShieldMode) -> Vec<&str> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        let effective = effective_shield_mode_for_host(snapshot, host, default_mode);
+        if effective == ShieldMode::Off {
+            return Vec::new();
+        }
+        snapshot.cosmetic.selectors_for_host(host)
+    }
+
     fn from_snapshot_if_nonempty(snapshot: FilterSnapshot) -> Self {
         if snapshot.block_rules.is_empty()
             && snapshot.allow_rules.is_empty()
@@ -243,6 +257,18 @@ fn effective_shield_mode(
         return default_mode;
     };
     let host = extract_host_normalized(raw_site);
+    effective_shield_mode_for_host(snapshot, &host, default_mode)
+}
+
+fn effective_shield_mode_for_host(
+    snapshot: &FilterSnapshot,
+    raw_host: &str,
+    default_mode: ShieldMode,
+) -> ShieldMode {
+    if snapshot.site_overrides.is_empty() {
+        return default_mode;
+    }
+    let host = extract_host_normalized(raw_host);
     let mut cursor = host.as_str();
     loop {
         if let Some(&mode) = snapshot.site_overrides.get(cursor) {
@@ -720,5 +746,23 @@ mod tests {
             FilterDecision::Allow
         );
         Ok(())
+    }
+
+    #[test]
+    fn cosmetic_selectors_for_site_honors_per_site_shield_off() {
+        let engine = FilterEngine::from_easylist("##.ad-banner\nnews.example##.sponsored\n");
+        let overridden = engine.with_site_override("news.example", ShieldMode::Off);
+        assert!(
+            overridden
+                .cosmetic_selectors_for_site("news.example", ShieldMode::Standard)
+                .is_empty()
+        );
+        let active = overridden.cosmetic_selectors_for_site("other.example", ShieldMode::Standard);
+        assert!(active.contains(&".ad-banner"));
+        assert!(
+            overridden
+                .cosmetic_selectors_for_site("other.example", ShieldMode::Off)
+                .is_empty()
+        );
     }
 }

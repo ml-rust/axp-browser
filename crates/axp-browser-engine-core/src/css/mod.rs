@@ -9,7 +9,7 @@ mod selector;
 mod types;
 
 pub use at_rules::{ColorScheme, MediaEnv};
-pub use cascade::{compute_styles, compute_styles_with_media};
+pub use cascade::{compute_styles, compute_styles_with_cosmetic, compute_styles_with_media};
 pub(crate) use selector::{
     matches_selector_str, parse_selector_list_strict, selector_list_matches,
 };

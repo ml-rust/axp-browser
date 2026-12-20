@@ -33,9 +33,9 @@ pub use opaque_ref::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
 pub use permissions::{AgentGrantScope, ModalityKind, PermissionDecision, PermissionKind};
 pub use privacy::{ShieldMode, ThirdPartyCookiePolicy, TlsCertSummary};
 pub use settings::{
-    ACCENT_SWATCHES, BrowserSettings, ContentBlockingSettings, FilterListKind, LayoutPreference,
-    SETTINGS_URL, SearchEngine, SettingsCategory, ThemePreference, WELCOME_URL, load_settings,
-    save_settings,
+    ACCENT_SWATCHES, BOOKMARKS_URL, BrowserSettings, ContentBlockingSettings, DOWNLOADS_URL,
+    FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, SETTINGS_URL, SearchEngine,
+    SettingsCategory, ThemePreference, WELCOME_URL, load_settings, save_settings,
 };
 pub use shell_control::{
     ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth, ShellControlCommand,

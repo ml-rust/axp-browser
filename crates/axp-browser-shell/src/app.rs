@@ -14,8 +14,8 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::app_input::{
-    apply_internal_editor_key, apply_primary_shortcut, apply_profile_switcher_key,
-    translate_page_key,
+    apply_find_bar_key, apply_internal_editor_key, apply_primary_shortcut,
+    apply_profile_switcher_key, translate_page_key,
 };
 use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
 use crate::chrome_icons::build_browsr_window_icon;
@@ -271,6 +271,12 @@ impl ShellApp {
             }
             return;
         }
+        if self.state.find_bar.open {
+            if apply_find_bar_key(&mut self.state, self.modifiers, event) {
+                self.request_redraw_with_chrome();
+            }
+            return;
+        }
         if self.state.omnibox.focused {
             match handle_omnibox_key(&mut self.state, event) {
                 OmniboxKeyOutcome::None => {}
@@ -367,6 +373,10 @@ impl ShellApp {
             }
             ChromeHitTarget::SettingsButton if is_left_press => {
                 open_or_focus_settings(&mut self.state);
+                self.request_redraw_with_chrome();
+            }
+            ChromeHitTarget::Home if is_left_press => {
+                self.state.open_home();
                 self.request_redraw_with_chrome();
             }
             ChromeHitTarget::NewTabButton if is_left_press => {

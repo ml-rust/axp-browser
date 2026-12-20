@@ -19,13 +19,14 @@ pub use canvas2d::{
 pub use css::{
     AlignItems, BoxEdges, Color, ColorScheme, ComputedStyle, Display, FlexDirection, FlexWrap,
     GridLine, GridPlacement, GridTrack, GridTracks, JustifyContent, Length, MAX_GRID_TRACKS,
-    MediaEnv, Position, StyleMap, Visibility, compute_styles, compute_styles_with_media,
+    MediaEnv, Position, StyleMap, Visibility, compute_styles, compute_styles_with_cosmetic,
+    compute_styles_with_media,
 };
 pub use dom::{
     HTML_CHUNK_BYTES, NO_NODE, NodeKind, NodeSlot, ShadowMode, ShadowRootMeta, SlabDom,
     parse_html_chunked, utf8_to_utf16_offset, utf16_to_utf8_offset,
 };
-pub use engine::{CoreRenderer, ImeTraceEvent};
+pub use engine::{CoreRenderer, FindInPageResult, ImeTraceEvent};
 pub use error::CoreEngineError;
 #[cfg(target_os = "linux")]
 pub use fonts::build_bundled_orlo_font_slab;

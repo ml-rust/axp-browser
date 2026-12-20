@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use axp_browser_ipc::{RendererToHost, WireCredentialsMode, WireObservation};
 
-use crate::css::{StyleMap, compute_styles};
+use crate::css::{MediaEnv, StyleMap, compute_styles_with_cosmetic};
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
 #[cfg(target_os = "linux")]
@@ -27,6 +27,7 @@ use super::frame_state::{
     parse_fetch_subresource_meta, primary_document_font_style, record_ime_cancel,
     replay_document_scripts, target_frame_id,
 };
+use super::navigation::{NavigationCommit, commit_navigation_frame};
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
 pub struct CoreRenderer {
@@ -314,6 +315,7 @@ impl CoreRenderer {
             js_farbling_seed: None,
             js_epoch: 1,
             js_actor: built.js_actor,
+            cosmetic_selectors: Vec::new(),
         };
         self.frames.insert(frame_id, frame);
         self.last_active_frame_id = Some(frame_id);
@@ -384,42 +386,28 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        frame.tab_id = tab_id;
-        frame.origin_id = origin_id;
-        frame.document_epoch = frame.document_epoch.saturating_add(1);
-        frame.reset_js_realm();
-        frame.js_actor = built.js_actor;
-        frame.url = url.to_owned();
-        frame.mutation_seq = 1;
-        frame.cursor = frame.cursor.saturating_add(1);
-        frame.dom = built.dom;
-        frame.styles = built.styles;
-        frame.layout = built.layout;
-        frame.viewport = built.viewport;
-        frame.ime_events.clear();
-        frame.ime_seq = 0;
-        frame.ime_cancelled = false;
-        frame.focused_slot = None;
-        frame.pointer_down_slot = None;
-        frame.last_script_error = built.last_script_error;
-        frame.console_logs = built.console_logs;
-        frame.layout_us = built.layout_us;
-        frame.paint_us = 0;
-        frame.script_us = built.script_us;
-        frame.last_frame_bytes = 0;
-        frame.pending_fetch_urls = pending_fetch_urls;
-        frame.module_sources.clear();
-        frame.initial_html = initial_html;
-        frame.replay_local_storage = replay_local_storage;
-        frame.replay_session_storage = replay_session_storage;
-        frame.session_storage = session_storage;
+        commit_navigation_frame(
+            frame,
+            NavigationCommit {
+                tab_id,
+                origin_id,
+                url,
+                built,
+                pending_fetch_urls,
+                initial_html,
+                replay_local_storage,
+                replay_session_storage,
+                session_storage,
+            },
+        );
+        let (doc_epoch, frame_url) = (frame.document_epoch, frame.url.clone());
         self.last_active_frame_id = Some(frame_id);
         Ok(RendererToHost::Navigated {
-            tab_id: frame.tab_id,
-            frame_id: frame.frame_id,
-            origin_id: frame.origin_id,
-            document_epoch: frame.document_epoch,
-            url: frame.url.clone(),
+            tab_id,
+            frame_id,
+            origin_id,
+            document_epoch: doc_epoch,
+            url: frame_url,
             subresources,
             local_storage_writes,
         })
@@ -679,7 +667,11 @@ impl CoreRenderer {
             return;
         };
         append_external_stylesheet(&mut frame.dom, css);
-        frame.styles = compute_styles(&frame.dom);
+        frame.styles = compute_styles_with_cosmetic(
+            &frame.dom,
+            &MediaEnv::default(),
+            &frame.cosmetic_selectors,
+        );
         frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);

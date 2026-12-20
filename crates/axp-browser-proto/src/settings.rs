@@ -16,6 +16,18 @@ pub const WELCOME_URL: &str = "browsr://welcome";
 /// Internal page URL for browser preferences and settings.
 pub const SETTINGS_URL: &str = "browsr://settings";
 
+/// Internal page URL for the bookmark manager.
+pub const BOOKMARKS_URL: &str = "browsr://bookmarks";
+
+/// Internal page URL for browsing history.
+pub const HISTORY_URL: &str = "browsr://history";
+
+/// Internal page URL for downloads management.
+pub const DOWNLOADS_URL: &str = "browsr://downloads";
+
+/// Internal page URL for saved login metadata.
+pub const PASSWORDS_URL: &str = "browsr://passwords";
+
 /// Minimum allowed default page zoom percentage.
 const MIN_ZOOM_PERCENT: u16 = 80;
 
@@ -366,6 +378,10 @@ pub struct BrowserSettings {
     pub default_zoom_percent: u16,
     /// Whether to check for browser updates.
     pub check_for_updates: bool,
+    /// Whether to show the optional Home button in the top toolbar.
+    pub show_home_button: bool,
+    /// Destination URL navigated when clicking the Home button.
+    pub home_url: String,
     /// Content-blocking and filter-list settings.
     pub content_blocking: ContentBlockingSettings,
 }
@@ -381,6 +397,8 @@ impl Default for BrowserSettings {
             accent_rgb: DEFAULT_ACCENT_RGB,
             default_zoom_percent: 100,
             check_for_updates: true,
+            show_home_button: false,
+            home_url: WELCOME_URL.to_owned(),
             content_blocking: ContentBlockingSettings::default(),
         }
     }
@@ -577,6 +595,8 @@ mod tests {
             accent_rgb: ACCENT_SWATCHES[2],
             default_zoom_percent: 115,
             check_for_updates: false,
+            show_home_button: true,
+            home_url: "https://example.com".to_owned(),
             content_blocking: ContentBlockingSettings {
                 shield_mode: ShieldMode::Strict,
                 enabled_lists: vec![

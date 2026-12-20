@@ -57,7 +57,7 @@ impl CosmeticRuleIndex {
         let mut include_domains = Vec::new();
         let mut exclude_domains = Vec::new();
         for token in domains_part.split(',') {
-            let item = token.trim().to_ascii_lowercase();
+            let item = token.trim().trim_end_matches('.').to_ascii_lowercase();
             if item.is_empty() {
                 continue;
             }

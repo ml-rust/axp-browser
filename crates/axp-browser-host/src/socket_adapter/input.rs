@@ -49,4 +49,22 @@ impl SocketPairAdapter {
             other => Err(unexpected_or_error(other, "DevToolsSnapshot")),
         }
     }
+
+    /// Push author-unmodifiable cosmetic ad-blocking CSS selectors to the renderer.
+    pub async fn set_cosmetic_rules(
+        &self,
+        frame_id: u64,
+        selectors: Vec<String>,
+    ) -> Result<u32, HostError> {
+        match self
+            .call(HostToRenderer::SetCosmeticRules {
+                frame_id,
+                selectors,
+            })
+            .await?
+        {
+            RendererToHost::CosmeticRulesAck { rule_count, .. } => Ok(rule_count),
+            other => Err(unexpected_or_error(other, "CosmeticRulesAck")),
+        }
+    }
 }

@@ -71,6 +71,8 @@ pub struct ChromeLayout {
     pub theme_button: PixelRect,
     /// Icon button in the top toolbar that opens `browsr://settings`.
     pub settings_button: PixelRect,
+    /// Optional Home button shown when `BrowserSettings::show_home_button` is enabled.
+    pub home_button: Option<PixelRect>,
     /// Button in the sidebar header or top tab strip that opens a new tab.
     pub new_tab_button: PixelRect,
     /// Button in the top toolbar that toggles between top tabs and sidebar layouts.
@@ -104,6 +106,8 @@ pub enum ChromeHitTarget {
     ThemeToggle,
     /// Click landed on the settings gear button in the top toolbar.
     SettingsButton,
+    /// Click landed on the optional Home button in the top toolbar.
+    Home,
     /// Click landed on the new-tab (`+`) button.
     NewTabButton,
     /// Click landed on the tab-layout toggle button in the top toolbar.
@@ -181,27 +185,19 @@ pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> Chr
     };
     let (theme_button, settings_button, layout_toggle_button, profile_button) =
         layout_toolbar_buttons(omnibox);
+    let home_button = layout_home_button(state.settings.show_home_button, omnibox, theme_button);
     let (profile_switcher_popover, profile_switcher_rows) =
         layout_profile_switcher(state, profile_button, width, height);
 
-    let mut next_y = col_y.saturating_add(omnibox_h);
-    let mut rem_h = col_h.saturating_sub(omnibox_h);
-
-    let agent_active = state.active_tab().is_some_and(|t| t.agent_active);
-    let takeover_banner = if agent_active && rem_h > 0 {
-        let banner_h = TAKEOVER_BANNER_H.min(rem_h);
-        let rect = PixelRect {
-            x: col_x,
-            y: next_y,
-            width: col_w,
-            height: banner_h,
-        };
-        next_y = next_y.saturating_add(banner_h);
-        rem_h = rem_h.saturating_sub(banner_h);
-        Some(rect)
-    } else {
-        None
-    };
+    let after_bar_y = col_y.saturating_add(omnibox_h);
+    let after_bar_h = col_h.saturating_sub(omnibox_h);
+    let (takeover_banner, next_y, rem_h) = layout_takeover_banner(
+        state.active_tab().is_some_and(|t| t.agent_active),
+        col_x,
+        col_w,
+        after_bar_y,
+        after_bar_h,
+    );
 
     let content = PixelRect {
         x: col_x,
@@ -222,6 +218,7 @@ pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> Chr
         omnibox,
         theme_button,
         settings_button,
+        home_button,
         new_tab_button,
         layout_toggle_button,
         profile_button,
@@ -233,6 +230,48 @@ pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> Chr
         content,
         panes,
     }
+}
+
+fn layout_home_button(
+    show: bool,
+    omnibox: PixelRect,
+    theme_button: PixelRect,
+) -> Option<PixelRect> {
+    if !show || omnibox.width < 440 {
+        return None;
+    }
+    let gap = 6u32;
+    let x = theme_button.x.saturating_sub(gap + ICON_BTN_W);
+    Some(PixelRect {
+        x,
+        y: theme_button.y,
+        width: ICON_BTN_W,
+        height: theme_button.height,
+    })
+}
+
+fn layout_takeover_banner(
+    agent_active: bool,
+    col_x: u32,
+    col_w: u32,
+    y: u32,
+    rem_h: u32,
+) -> (Option<PixelRect>, u32, u32) {
+    if !agent_active || rem_h == 0 {
+        return (None, y, rem_h);
+    }
+    let banner_h = TAKEOVER_BANNER_H.min(rem_h);
+    let rect = PixelRect {
+        x: col_x,
+        y,
+        width: col_w,
+        height: banner_h,
+    };
+    (
+        Some(rect),
+        y.saturating_add(banner_h),
+        rem_h.saturating_sub(banner_h),
+    )
 }
 
 fn layout_devtools_dock(
@@ -638,6 +677,9 @@ pub fn hit_test_chrome(layout: &ChromeLayout, x: f32, y: f32) -> ChromeHitTarget
     }
     if layout.settings_button.contains(x, y) {
         return ChromeHitTarget::SettingsButton;
+    }
+    if layout.home_button.is_some_and(|r| r.contains(x, y)) {
+        return ChromeHitTarget::Home;
     }
     if layout.layout_toggle_button.contains(x, y) {
         return ChromeHitTarget::LayoutToggle;

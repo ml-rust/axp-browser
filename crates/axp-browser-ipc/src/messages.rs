@@ -277,6 +277,13 @@ pub enum HostToRenderer {
         /// Target frame identifier.
         frame_id: u64,
     },
+    /// Inject author-unmodifiable cosmetic ad-blocking CSS selectors for a frame.
+    SetCosmeticRules {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Cosmetic CSS selectors to force to `display: none !important`.
+        selectors: Vec<String>,
+    },
     /// Close a tab and release its renderer state.
     Close {
         /// Host-assigned tab identifier.
@@ -543,6 +550,13 @@ pub enum RendererToHost {
         frame_id: u64,
         /// Serialized `DevToolsSnapshot` JSON payload.
         json: String,
+    },
+    /// Acknowledgement of `SetCosmeticRules`.
+    CosmeticRulesAck {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Number of active cosmetic selectors applied.
+        rule_count: u32,
     },
     /// Acknowledgement of `Close`.
     Closed {

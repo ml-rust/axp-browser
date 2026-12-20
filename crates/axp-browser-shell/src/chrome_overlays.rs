@@ -15,7 +15,6 @@ use crate::tokens::{
 const PROFILE_SEARCH_H: u32 = 34;
 const PROFILE_FOOTER_H: u32 = 26;
 const SEARCH_INPUT_RADIUS: f64 = 10.0;
-const FIND_BAR_RADIUS: f64 = 12.0;
 
 /// Shared rendering context for chrome overlay and popover painters.
 pub(crate) struct OverlayPaintCtx<'a> {
@@ -297,33 +296,8 @@ pub(crate) fn draw_overlays(buf: &mut [u8], cw: u32, ch: u32, ctx: &OverlayPaint
         return;
     }
     if state.find_bar.open {
-        let w = 260u32.min(c.width);
-        let h = 34u32.min(c.height);
-        let card = PixelRect {
-            x: c.x
-                .saturating_add(c.width)
-                .saturating_sub(w)
-                .saturating_sub(12.min(c.width.saturating_sub(w))),
-            y: c.y.saturating_add(8.min(c.height.saturating_sub(h))),
-            width: w,
-            height: h,
-        };
-        let label = format!(
-            "FIND: {} ({}/{})",
-            state.find_bar.query, state.find_bar.active_match, state.find_bar.match_count
-        );
-        draw_rounded_overlay_card(
-            buf,
-            cw,
-            ch,
-            card,
-            FIND_BAR_RADIUS,
-            Some(ChromeIcon::Search),
-            &label,
-            palette,
-            palette.overlay_border,
-            false,
-            1.0,
+        crate::chrome_find_bar::draw_find_bar_and_highlights(
+            buf, cw, ch, state, c, palette, accent,
         );
     }
     if let Some(dock) = layout.devtools_dock {
