@@ -1634,3 +1634,94 @@ async fn sse_chunked_stream_and_websocket_codec_broker() -> Result<(), Box<dyn s
     assert_eq!(broker.total_active(), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn http3_fallback_to_tcp_and_ssrf_blocks_before_udp_dial()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_net::DEFAULT_H3_FALLBACK_DELAY;
+    use std::time::{Duration, Instant};
+    use tokio::net::UdpSocket;
+
+    // SSRF-blocked loopback IP must fail before any UDP datagram is sent.
+    let ssrf_udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let ssrf_port = ssrf_udp.local_addr()?.port();
+    let ssrf_origin = format!("https://127.0.0.1:{ssrf_port}");
+
+    let ssrf_client = NetworkClient::new(NetworkClientConfig::default())?.with_http3(true);
+    {
+        let mut alt_svc = ssrf_client
+            .alt_svc_store()
+            .lock()
+            .map_err(|_| "alt_svc mutex poisoned".to_owned())?;
+        alt_svc.record_header(
+            "",
+            &ssrf_origin,
+            &format!(r#"h3=":{ssrf_port}"; ma=3600"#),
+            Instant::now(),
+        );
+    }
+
+    let ssrf_err = ssrf_client.get(&format!("{ssrf_origin}/secret")).await;
+    assert!(matches!(ssrf_err, Err(NetError::SsrfBlocked { .. })));
+
+    let mut udp_buf = [0u8; 64];
+    let recv_res =
+        tokio::time::timeout(Duration::from_millis(50), ssrf_udp.recv_from(&mut udp_buf)).await;
+    assert!(recv_res.is_err(), "SSRF-blocked request must not dial UDP");
+
+    // Silent UDP socket stalls QUIC; client must fall back to TCP after ~250ms.
+    let silent_udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let silent_udp_port = silent_udp.local_addr()?.port();
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let tcp_port = tcp_listener.local_addr()?.port();
+    let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = Arc::clone(&accepted);
+    let srv = tokio::spawn(async move {
+        if let Ok((sock, _)) = tcp_listener.accept().await {
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = accept_tx.send(Instant::now());
+            drop(sock);
+        }
+    });
+
+    let origin = format!("https://127.0.0.1:{tcp_port}");
+    let fallback_client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        connect_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_secs(3),
+        ..NetworkClientConfig::default()
+    })?
+    .with_http3(true);
+    {
+        let mut alt_svc = fallback_client
+            .alt_svc_store()
+            .lock()
+            .map_err(|_| "alt_svc mutex poisoned".to_owned())?;
+        alt_svc.record_header(
+            "",
+            &origin,
+            &format!(r#"h3=":{silent_udp_port}"; ma=3600"#),
+            Instant::now(),
+        );
+    }
+
+    let start = Instant::now();
+    let fallback_err = fallback_client.get(&format!("{origin}/probe")).await;
+    let accepted_at = accept_rx.await?;
+    let accept_elapsed = accepted_at.duration_since(start);
+
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert!(fallback_err.is_err());
+    assert!(
+        accept_elapsed >= DEFAULT_H3_FALLBACK_DELAY.saturating_sub(Duration::from_millis(50)),
+        "expected TCP fallback after H3 delay (~250ms), got {accept_elapsed:?}"
+    );
+    assert!(
+        accept_elapsed < Duration::from_millis(1500),
+        "expected TCP fallback well before connect_timeout (2s), got {accept_elapsed:?}"
+    );
+
+    srv.abort();
+    Ok(())
+}

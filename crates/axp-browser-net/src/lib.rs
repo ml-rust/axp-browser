@@ -15,6 +15,7 @@ mod cors;
 mod error;
 mod filter;
 mod hsts;
+mod http3;
 mod http_cache;
 mod indexed_db;
 mod loopback;
@@ -48,6 +49,9 @@ pub use hsts::HstsStore;
 pub use http_cache::{
     CacheControl, CacheLookup, CachedResponse, HttpCache, HttpCacheKey, RevalidationHeaders,
     is_cacheable_status, parse_http_date, vary_matches,
+};
+pub use http3::{
+    AltSvcStore, DEFAULT_H3_FALLBACK_DELAY, H3Client, MAX_ALT_SVC_MAX_AGE_SECS, race_h3_and_tcp,
 };
 pub use indexed_db::IndexedDbStore;
 pub use loopback::{HttpResponse, LoopbackHttpClient, MAX_HTTP_BODY_BYTES};

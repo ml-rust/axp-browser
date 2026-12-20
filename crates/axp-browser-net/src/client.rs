@@ -31,6 +31,10 @@ use crate::error::NetError;
 use crate::filter::FilterEngine;
 use crate::hsts::HstsStore;
 use crate::http_cache::HttpCache;
+use crate::http3::{
+    AltSvcStore, DEFAULT_H3_FALLBACK_DELAY, H3Client, lookup_alt_svc_port, race_h3_and_tcp,
+    update_alt_svc_from_response,
+};
 use crate::loopback::MAX_HTTP_BODY_BYTES;
 use crate::singleflight::{SingleFlight, SingleFlightKey};
 use crate::ssrf::{IpFilterPolicy, resolve_and_filter_host};
@@ -131,12 +135,16 @@ pub struct NetworkResponse {
 #[derive(Debug, Clone)]
 pub struct NetworkClient {
     config: NetworkClientConfig,
+    root_store: Arc<RootCertStore>,
     tls_config: Arc<rustls::ClientConfig>,
     cookie_jar: Option<Arc<Mutex<CookieJar>>>,
     shield_mode: ShieldMode,
     filter_engine: Option<Arc<FilterEngine>>,
     hsts_store: Option<Arc<Mutex<HstsStore>>>,
     http_cache: Option<Arc<Mutex<HttpCache>>>,
+    http3_enabled: bool,
+    alt_svc: Arc<Mutex<AltSvcStore>>,
+    h3_client: Option<Arc<H3Client>>,
     singleflight: Arc<SingleFlight<NetworkResponse>>,
 }
 
@@ -153,23 +161,28 @@ impl NetworkClient {
         config: NetworkClientConfig,
         root_store: RootCertStore,
     ) -> Result<Self, NetError> {
+        let root_store = Arc::new(root_store);
         // `ring` is retained to avoid a CMake build dependency until `aws-lc-rs` is enabled.
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|err| NetError::Http(format!("TLS protocol setup failed: {err}")))?
-            .with_root_certificates(root_store)
+            .with_root_certificates(Arc::clone(&root_store))
             .with_no_client_auth();
         tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(Self {
             config,
+            root_store,
             tls_config: Arc::new(tls_config),
             cookie_jar: None,
             shield_mode: ShieldMode::Standard,
             filter_engine: None,
             hsts_store: None,
             http_cache: None,
+            http3_enabled: false,
+            alt_svc: Arc::new(Mutex::new(AltSvcStore::new())),
+            h3_client: None,
             singleflight: Arc::new(SingleFlight::new()),
         })
     }
@@ -207,6 +220,26 @@ impl NetworkClient {
     pub fn with_http_cache(mut self, cache: Arc<Mutex<HttpCache>>) -> Self {
         self.http_cache = Some(cache);
         self
+    }
+
+    /// Enable or disable HTTP/3 (`QUIC`) racing using the client's [`AltSvcStore`].
+    #[must_use]
+    pub fn with_http3(mut self, enabled: bool) -> Self {
+        self.http3_enabled = enabled;
+        self.h3_client = if enabled {
+            H3Client::new(Arc::clone(&self.root_store))
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
+        self
+    }
+
+    /// Return the shared [`AltSvcStore`] tracking advertised HTTP/3 ports.
+    #[must_use]
+    pub const fn alt_svc_store(&self) -> &Arc<Mutex<AltSvcStore>> {
+        &self.alt_svc
     }
 
     /// Return the persistent profile ID attached to the configured [`CookieJar`], if any.
@@ -303,6 +336,7 @@ impl NetworkClient {
                     &hop_headers,
                     body.as_deref(),
                     max_body_bytes,
+                    cookie_context.as_ref().map(|(p, _)| p.as_str()),
                 )
                 .await?;
 
@@ -372,6 +406,14 @@ impl NetworkClient {
             self.cookie_jar.as_ref(),
             self.hsts_store.as_ref(),
         );
+        update_alt_svc_from_response(
+            &self.alt_svc,
+            target.is_tls,
+            cookie_context.map(|(p, _)| p.as_str()),
+            &target.origin,
+            resp_headers,
+            clear_site_data.as_ref(),
+        );
         let cors_strip_set_cookie = apply_cors_set_cookie_policy(
             cors_request_origin,
             target.url.scheme(),
@@ -437,10 +479,62 @@ impl NetworkClient {
         headers: &[(String, String)],
         body: Option<&[u8]>,
         max_body_bytes: usize,
+        profile_id: Option<&str>,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
         let checked_addrs =
             resolve_and_filter_host(&target.host, target.port, self.config.ip_policy).await?;
-        let tcp = connect_checked_tcp(&checked_addrs, self.config.connect_timeout).await?;
+        let tcp_hop = || {
+            self.execute_tcp_hop(
+                &checked_addrs,
+                target,
+                method,
+                headers,
+                body,
+                max_body_bytes,
+            )
+        };
+        let Some(h3_client) = self
+            .h3_client
+            .as_ref()
+            .filter(|_| self.http3_enabled && target.is_tls)
+        else {
+            return tcp_hop().await;
+        };
+        let Some(port) = lookup_alt_svc_port(&self.alt_svc, profile_id, &target.origin) else {
+            return tcp_hop().await;
+        };
+        let (parts, _) =
+            build_request(target, method, headers, None, &self.config.user_agent, true)?
+                .into_parts();
+        let h3_req =
+            Request::from_parts(parts, body.map(Bytes::copy_from_slice).unwrap_or_default());
+        let h3_fut = async {
+            let r = h3_client
+                .send(
+                    &checked_addrs,
+                    port,
+                    &target.host,
+                    is_hsts_host(self.hsts_store.as_ref(), &target.host),
+                    h3_req,
+                    self.config.connect_timeout,
+                    max_body_bytes,
+                )
+                .await?;
+            Ok((r.status, r.headers, r.body, r.tls_summary))
+        };
+        race_h3_and_tcp(h3_fut, tcp_hop, DEFAULT_H3_FALLBACK_DELAY).await
+    }
+
+    async fn execute_tcp_hop(
+        &self,
+        checked_addrs: &[SocketAddr],
+        target: &TargetUrl,
+        method: &Method,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        max_body_bytes: usize,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
+        let tcp = connect_checked_tcp(checked_addrs, self.config.connect_timeout).await?;
 
         if target.is_tls {
             let server_name =
