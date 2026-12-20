@@ -34,7 +34,10 @@ pub use images::{
     DEFAULT_IMAGE_CACHE_BYTES, DecodedImage, DecodedImageCache, ImageDimensions, MAX_IMAGE_DIM,
     decode_image_rgba, probe_image_dimensions,
 };
-pub use js::{JsLimits, JsPendingFetch, JsRunOutcome, execute_document_scripts};
+pub use js::{
+    FarblingSeed, FrameJsRealm, JsLimits, JsPendingFetch, JsRunOutcome, RafMode, WatchdogTimer,
+    execute_document_scripts,
+};
 pub use layout::{HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout};
 pub use project::{
     FindPage, FindQuery, NodeSlotRef, find_nodes, find_wire_refs, find_wire_refs_with_layout,

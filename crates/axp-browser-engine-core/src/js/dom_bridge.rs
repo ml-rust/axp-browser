@@ -16,9 +16,9 @@ use url::Url;
 
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, SlabDom};
+use crate::js::backend::{JsFetchResponse, JsLimits};
 use crate::js::element::{ElementHandle, make_element_object, set_text_content};
 use crate::js::observer::install_mutation_observer;
-use crate::js::runtime::{JsFetchResponse, JsLimits};
 use crate::js::web_apis::{
     document_query_selector_all, find_all_matching, find_first_matching, install_window_web_apis,
     make_dom_exception_error,

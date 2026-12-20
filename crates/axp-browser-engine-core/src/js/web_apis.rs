@@ -13,10 +13,12 @@ use url::Url;
 
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
+use crate::error::CoreEngineError;
+use crate::js::backend::WatchdogTimer;
 use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, with_bridge};
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
+use crate::js::fetch_api::global_fetch;
 use crate::js::observer::{drain_mutation_observers, record_attribute_mutation};
-use crate::js::runtime::global_fetch;
 use crate::js::xhr::install_xml_http_request;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
@@ -653,16 +655,25 @@ fn global_clear_timeout(
 /// (so delayed timers such as `setTimeout(fn, 100)` do not fire prematurely at `t = 0`
 /// during initial document load). Drops every borrow of `TimerStore` and `DomBridgeState`
 /// before invoking JS callbacks.
-pub(crate) fn drain_timers(context: &mut Context, max_delay_ms: Option<u64>) -> JsResult<()> {
-    let max_drains = with_bridge(context, |state| state.limits.max_timer_drains)?;
+pub(crate) fn drain_timers(
+    context: &mut Context,
+    max_delay_ms: Option<u64>,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    let max_drains = with_bridge(context, |state| state.limits.max_timer_drains)
+        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
     for _ in 0..max_drains {
+        if let Some(wd) = watchdog {
+            wd.check()?;
+        }
         let next_callback = {
             let Some(store) = context.get_data::<TimerStore>() else {
                 return Ok(());
             };
-            let mut entries = store.entries.try_borrow_mut().map_err(|_| {
-                JsNativeError::error().with_message("timer store re-entrancy error")
-            })?;
+            let mut entries = store
+                .entries
+                .try_borrow_mut()
+                .map_err(|_| CoreEngineError::Script("timer store re-entrancy error".to_owned()))?;
             let Some((best_idx, _)) = entries
                 .iter()
                 .enumerate()
@@ -673,8 +684,10 @@ pub(crate) fn drain_timers(context: &mut Context, max_delay_ms: Option<u64>) -> 
             };
             entries.remove(best_idx).callback.clone()
         };
-        next_callback.call(&JsValue::undefined(), &[], context)?;
-        drain_mutation_observers(context)?;
+        next_callback
+            .call(&JsValue::undefined(), &[], context)
+            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+        drain_mutation_observers(context, watchdog)?;
     }
     Ok(())
 }

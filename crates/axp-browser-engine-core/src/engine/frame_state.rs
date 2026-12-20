@@ -11,7 +11,9 @@ use url::Url;
 
 use crate::css::{StyleMap, compute_styles};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
-use crate::js::{JsLimits, JsPendingFetch, execute_document_scripts_with_partial};
+use crate::js::{
+    FarblingSeed, JsLimits, JsPendingFetch, RafMode, execute_document_scripts_with_partial,
+};
 use crate::layout::{LayoutTree, Viewport, compute_layout};
 
 /// Canonical IME or input trace event recorded during `InputText`.
@@ -48,6 +50,15 @@ pub(super) struct FrameState {
     pub(super) replay_local_storage: Option<HashMap<String, String>>,
     pub(super) replay_session_storage: Option<HashMap<String, String>>,
     pub(super) session_storage: HashMap<String, String>,
+    pub(super) js_raf_mode: RafMode,
+    pub(super) js_farbling_seed: Option<FarblingSeed>,
+    pub(super) js_epoch: u64,
+}
+
+impl FrameState {
+    pub(super) fn reset_js_realm(&mut self) {
+        self.js_epoch = self.document_epoch;
+    }
 }
 
 pub(super) fn normalized_origin(url: &str) -> String {

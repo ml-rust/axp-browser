@@ -10,6 +10,8 @@ use boa_engine::{
 use boa_gc::GcRefCell;
 
 use crate::dom::{NO_NODE, NodeKind};
+use crate::error::CoreEngineError;
+use crate::js::backend::WatchdogTimer;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::element::{
     ElementHandle, dispatch_event_on_handle, is_ancestor_or_too_deep, make_element_object,
@@ -331,15 +333,22 @@ fn build_record_array(
 /// Drain pending `MutationObserver` records into registered callbacks up to `max_observer_drains`.
 ///
 /// Always drops every borrow of [`ObserverStore`] and `DomBridgeState` before calling JS.
-pub(crate) fn drain_mutation_observers(context: &mut Context) -> JsResult<()> {
-    let max_drains = with_bridge(context, |state| state.limits.max_observer_drains)?;
+pub(crate) fn drain_mutation_observers(
+    context: &mut Context,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    let max_drains = with_bridge(context, |state| state.limits.max_observer_drains)
+        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
     for _ in 0..max_drains {
+        if let Some(wd) = watchdog {
+            wd.check()?;
+        }
         let pending = {
             let Some(store) = context.get_data::<ObserverStore>() else {
                 return Ok(());
             };
             let mut entries = store.entries.try_borrow_mut().map_err(|_| {
-                JsNativeError::error().with_message("MutationObserver store re-entrancy error")
+                CoreEngineError::Script("MutationObserver store re-entrancy error".to_owned())
             })?;
             let Some(entry) = entries
                 .iter_mut()
@@ -351,9 +360,12 @@ pub(crate) fn drain_mutation_observers(context: &mut Context) -> JsResult<()> {
             (entry.id, entry.callback.clone(), records)
         };
         let (observer_id, callback, records) = pending;
-        let records_val = build_record_array(records, context)?;
+        let records_val = build_record_array(records, context)
+            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
         let observer_val: JsValue = build_observer_object(observer_id, context).into();
-        callback.call(&JsValue::undefined(), &[records_val, observer_val], context)?;
+        callback
+            .call(&JsValue::undefined(), &[records_val, observer_val], context)
+            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
     }
     Ok(())
 }

@@ -10,8 +10,8 @@ use boa_engine::{
     NativeFunction, Trace, js_string,
 };
 
+use crate::js::backend::JsFetchResponse;
 use crate::js::dom_bridge::make_accessor_fn;
-use crate::js::runtime::JsFetchResponse;
 
 #[derive(Clone, Trace, Finalize, JsData)]
 pub(crate) struct FetchHeadersData {

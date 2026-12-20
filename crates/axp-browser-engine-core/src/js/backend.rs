@@ -1,0 +1,292 @@
+//! Shared JS runtime types, cooperative watchdog, `rAF` mode, and farbling seed.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use boa_engine::Context;
+
+use crate::error::CoreEngineError;
+use crate::js::dom_bridge::JsPendingFetch;
+
+/// Default interactive cooperative slice budget in milliseconds.
+pub const DEFAULT_SLICE_INTERACTIVE_MS: u64 = 16;
+/// Default background cooperative slice budget in milliseconds.
+pub const DEFAULT_SLICE_BACKGROUND_MS: u64 = 50;
+/// Default hard wall-clock ceiling per JS turn in milliseconds.
+pub const DEFAULT_HARD_TURN_CEILING_MS: u64 = 5_000;
+
+const WATCHDOG_ERROR_MESSAGE: &str = "RangeError: script watchdog timeout";
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Mutable `(localStorage, sessionStorage)` map pair passed into JS execution.
+pub type StoragePair<'a> = (
+    &'a mut HashMap<String, String>,
+    &'a mut HashMap<String, String>,
+);
+
+/// Safety limits applied to every embedded JavaScript execution context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsLimits {
+    /// Maximum number of loop iterations before aborting script execution.
+    pub max_loop_iterations: u64,
+    /// Maximum JavaScript call recursion depth.
+    pub max_recursion_depth: usize,
+    /// Maximum VM value stack size.
+    pub max_stack_size: usize,
+    /// Maximum number of `console.log` entries recorded per execution.
+    pub max_console_logs: usize,
+    /// Maximum number of DOM elements created via `document.createElement`.
+    pub max_created_elements: usize,
+    /// Maximum byte length allowed for strings passed into DOM mutators or `console.log`.
+    pub max_string_bytes: usize,
+    /// Maximum total event listeners registered across a script context.
+    pub max_event_listeners: usize,
+    /// Maximum event listeners registered on a single DOM element.
+    pub max_event_listeners_per_element: usize,
+    /// Maximum nested `dispatchEvent` / `click` re-entrancy depth.
+    pub max_event_dispatch_depth: usize,
+    /// Maximum history entries recorded via `history.pushState` / `history.replaceState`.
+    pub max_history_entries: usize,
+    /// Maximum pending timers registered via `setTimeout`.
+    pub max_timers: usize,
+    /// Maximum timer callbacks drained after script execution.
+    pub max_timer_drains: usize,
+    /// Maximum `MutationObserver` instances registered per script context.
+    pub max_observers: usize,
+    /// Maximum pending mutation records buffered per `MutationObserver`.
+    pub max_mutation_records: usize,
+    /// Maximum `MutationObserver` drain iterations after scripts or timers.
+    pub max_observer_drains: usize,
+    /// Cooperative slice budget for interactive turns in milliseconds.
+    pub slice_interactive_ms: u64,
+    /// Cooperative slice budget for background turns in milliseconds.
+    pub slice_background_ms: u64,
+    /// Hard wall-clock turn ceiling in milliseconds before aborting with a watchdog error.
+    pub hard_turn_ceiling_ms: u64,
+}
+
+impl Default for JsLimits {
+    fn default() -> Self {
+        Self {
+            max_loop_iterations: 100_000,
+            max_recursion_depth: 128,
+            max_stack_size: 10_000,
+            max_console_logs: 256,
+            max_created_elements: 4_096,
+            max_string_bytes: 65_536,
+            max_event_listeners: 1_024,
+            max_event_listeners_per_element: 32,
+            max_event_dispatch_depth: 16,
+            max_history_entries: 64,
+            max_timers: 64,
+            max_timer_drains: 64,
+            max_observers: 32,
+            max_mutation_records: 256,
+            max_observer_drains: 32,
+            slice_interactive_ms: DEFAULT_SLICE_INTERACTIVE_MS,
+            slice_background_ms: DEFAULT_SLICE_BACKGROUND_MS,
+            hard_turn_ceiling_ms: DEFAULT_HARD_TURN_CEILING_MS,
+        }
+    }
+}
+
+/// Pre-fetched HTTP response exposed to in-page `fetch(url)` calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsFetchResponse {
+    /// HTTP status code (e.g. `200`, `404`).
+    pub status: u16,
+    /// Final resolved URL for the response.
+    pub url: String,
+    /// Response headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Exact raw response body bytes without UTF-8 loss.
+    pub body_bytes: Vec<u8>,
+    /// Whether the underlying request timed out before completing.
+    pub timed_out: bool,
+}
+
+impl JsFetchResponse {
+    /// Decode `body_bytes` as lossy UTF-8 text without retaining a duplicate string buffer.
+    #[must_use]
+    pub fn body_text(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.body_bytes)
+    }
+}
+
+/// Summary returned after evaluating inline document scripts or ad-hoc JavaScript.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JsRunOutcome {
+    /// Number of script blocks evaluated.
+    pub scripts_executed: usize,
+    /// Whether any script mutated the DOM tree, attributes, or control state.
+    pub dom_mutated: bool,
+    /// Messages emitted via `console.log(...)`.
+    pub console_logs: Vec<String>,
+    /// Target scroll position recorded via `window.scrollTo(x, y)`.
+    pub scroll_to: Option<(f32, f32)>,
+    /// Most recent URL recorded via `history.pushState` or `history.replaceState`.
+    pub last_url: Option<String>,
+    /// Ordered history URLs recorded via `history.pushState` / `history.replaceState`.
+    pub history_entries: Vec<String>,
+    /// Form ids (or `slot:<n>`) submitted via `form.submit()`.
+    pub submitted_forms: Vec<String>,
+    /// Requests emitted via `fetch(...)` that were not present in the prefetched response cache.
+    pub pending_fetches: Vec<JsPendingFetch>,
+}
+
+/// Scheduling mode for draining `requestAnimationFrame` callbacks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum RafMode {
+    /// Drain queued and chained frame callbacks within bounded limits.
+    Faithful,
+    /// Drain at most one virtual animation tick per turn (headless default).
+    #[default]
+    Efficient,
+    /// Skip draining animation frame callbacks completely.
+    Suspended,
+}
+
+/// Cooperative turn watchdog enforcing the hard wall-clock ceiling from [`JsLimits`].
+#[derive(Debug, Clone, Copy)]
+pub struct WatchdogTimer {
+    started_at: Instant,
+    hard_ceiling_ms: u64,
+    slice_interactive_ms: u64,
+    slice_background_ms: u64,
+}
+
+impl WatchdogTimer {
+    /// Start a new watchdog timer using slice and ceiling budgets from `limits`.
+    #[must_use]
+    pub fn new(limits: JsLimits) -> Self {
+        Self {
+            started_at: Instant::now(),
+            hard_ceiling_ms: limits.hard_turn_ceiling_ms,
+            slice_interactive_ms: limits.slice_interactive_ms,
+            slice_background_ms: limits.slice_background_ms,
+        }
+    }
+
+    /// Return elapsed wall-clock time since this watchdog started.
+    #[must_use]
+    pub fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
+    /// Return the configured interactive cooperative slice budget.
+    #[must_use]
+    pub fn slice_interactive(&self) -> Duration {
+        Duration::from_millis(self.slice_interactive_ms)
+    }
+
+    /// Return the configured background cooperative slice budget.
+    #[must_use]
+    pub fn slice_background(&self) -> Duration {
+        Duration::from_millis(self.slice_background_ms)
+    }
+
+    /// Check whether the hard turn ceiling has been exceeded.
+    pub fn check(&self) -> Result<(), CoreEngineError> {
+        if self.hard_ceiling_ms == 0
+            || self.started_at.elapsed() >= Duration::from_millis(self.hard_ceiling_ms)
+        {
+            return Err(CoreEngineError::Script(WATCHDOG_ERROR_MESSAGE.to_owned()));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic per-`(profile_id, eTLD+1)` seed for canvas, audio, and font farbling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FarblingSeed(u64);
+
+impl FarblingSeed {
+    /// Derive a stable farbling seed from `profile_id` and ASCII-lowercased `etld_plus_one`.
+    ///
+    /// Uses length-prefixed 64-bit FNV-1a finalized with SplitMix64 (zero `RandomState`).
+    #[must_use]
+    pub fn derive(profile_id: &str, etld_plus_one: &str) -> Self {
+        let mut hash = FNV1A_OFFSET_BASIS;
+        fnv1a_update(&mut hash, &(profile_id.len() as u64).to_le_bytes());
+        fnv1a_update(&mut hash, profile_id.as_bytes());
+        fnv1a_update(&mut hash, &(etld_plus_one.len() as u64).to_le_bytes());
+        for byte in etld_plus_one.bytes() {
+            hash ^= u64::from(byte.to_ascii_lowercase());
+            hash = hash.wrapping_mul(FNV1A_PRIME);
+        }
+        Self(splitmix64(hash))
+    }
+
+    /// Return the raw 64-bit seed value.
+    #[must_use]
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Return a deterministic floating-point sample in `[0.0, 1.0)`.
+    #[must_use]
+    pub fn unit_f64(self, domain_tag: u64, index: u64) -> f64 {
+        let mixed = splitmix64(self.0 ^ splitmix64(domain_tag) ^ splitmix64(index));
+        let top53 = mixed >> 11;
+        (top53 as f64) / ((1u64 << 53) as f64)
+    }
+}
+
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+}
+
+fn splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+/// Apply loop, recursion, and stack limits to a `boa_engine::Context`.
+pub(crate) fn configure_context_limits(context: &mut Context, limits: JsLimits) {
+    let runtime_limits = context.runtime_limits_mut();
+    runtime_limits.set_loop_iteration_limit(limits.max_loop_iterations);
+    runtime_limits.set_recursion_limit(limits.max_recursion_depth);
+    runtime_limits.set_stack_size_limit(limits.max_stack_size);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_zero_ceiling_times_out_immediately() {
+        let limits = JsLimits {
+            hard_turn_ceiling_ms: 0,
+            ..JsLimits::default()
+        };
+        let timer = WatchdogTimer::new(limits);
+        assert!(matches!(
+            timer.check(),
+            Err(CoreEngineError::Script(ref msg)) if msg == "RangeError: script watchdog timeout"
+        ));
+    }
+
+    #[test]
+    fn farbling_seed_is_deterministic_distinct_and_case_insensitive() {
+        let a = FarblingSeed::derive("profile-a", "Example.COM");
+        let b = FarblingSeed::derive("profile-a", "example.com");
+        let other_site = FarblingSeed::derive("profile-a", "other.com");
+        let other_profile = FarblingSeed::derive("profile-b", "example.com");
+
+        assert_eq!(a, b);
+        assert_eq!(a.as_u64(), b.as_u64());
+        assert_ne!(a, other_site);
+        assert_ne!(a, other_profile);
+
+        let sample = a.unit_f64(1, 42);
+        assert!((0.0..1.0).contains(&sample));
+        assert_eq!(sample.to_bits(), b.unit_f64(1, 42).to_bits());
+    }
+}

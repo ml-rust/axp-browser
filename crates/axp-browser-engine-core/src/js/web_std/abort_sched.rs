@@ -10,6 +10,8 @@ use boa_engine::{
 };
 use boa_gc::GcRefCell;
 
+use crate::error::CoreEngineError;
+use crate::js::backend::{RafMode, WatchdogTimer};
 use crate::js::observer::drain_mutation_observers;
 
 use super::helpers::{make_fn, read_str_arg, register_ctor, register_fn};
@@ -127,21 +129,29 @@ pub(super) fn install_abort_and_sched(
 }
 
 /// Drain queued `queueMicrotask` callbacks in FIFO order up to [`MAX_MICROTASKS`].
-pub(crate) fn drain_microtasks(context: &mut Context) -> JsResult<()> {
+pub(crate) fn drain_microtasks(
+    context: &mut Context,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
     for _ in 0..MAX_MICROTASKS {
+        if let Some(wd) = watchdog {
+            wd.check()?;
+        }
         let next_cb = {
             let Some(store) = context.get_data::<MicrotaskStore>() else {
                 return Ok(());
             };
             let mut entries = store.entries.try_borrow_mut().map_err(|_| {
-                JsNativeError::error().with_message("microtask queue re-entrancy error")
+                CoreEngineError::Script("microtask queue re-entrancy error".to_owned())
             })?;
             if entries.is_empty() {
                 return Ok(());
             }
             entries.remove(0)
         };
-        next_cb.call(&JsValue::undefined(), &[], context)?;
+        next_cb
+            .call(&JsValue::undefined(), &[], context)
+            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
     }
     Ok(())
 }
@@ -149,26 +159,52 @@ pub(crate) fn drain_microtasks(context: &mut Context) -> JsResult<()> {
 /// Drain one bounded tick of `requestAnimationFrame` callbacks with timestamp `16.0` ms.
 ///
 /// Callbacks queued inside a frame callback remain pending for the next tick.
-pub(crate) fn drain_animation_frames(context: &mut Context) -> JsResult<()> {
-    let batch: Vec<JsObject> = {
-        let Some(store) = context.get_data::<RafStore>() else {
-            return Ok(());
-        };
-        let mut entries = store
-            .entries
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("rAF store re-entrancy error"))?;
-        entries.drain(..).map(|e| e.callback.clone()).collect()
+pub(crate) fn drain_animation_frames(
+    context: &mut Context,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    drain_animation_frames_with_mode(context, RafMode::Efficient, watchdog)
+}
+
+/// Drain `requestAnimationFrame` callbacks according to `raf_mode`.
+pub(crate) fn drain_animation_frames_with_mode(
+    context: &mut Context,
+    raf_mode: RafMode,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    let max_batches = match raf_mode {
+        RafMode::Suspended => return Ok(()),
+        RafMode::Efficient => 1,
+        RafMode::Faithful => MAX_RAF_CALLBACKS,
     };
-    if batch.is_empty() {
-        return Ok(());
-    }
     let ts = JsValue::from(RAF_TICK_MS);
-    for cb in batch {
-        cb.call(&JsValue::undefined(), std::slice::from_ref(&ts), context)?;
-        drain_microtasks(context)?;
+    for _ in 0..max_batches {
+        if let Some(wd) = watchdog {
+            wd.check()?;
+        }
+        let batch: Vec<JsObject> = {
+            let Some(store) = context.get_data::<RafStore>() else {
+                return Ok(());
+            };
+            let mut entries = store
+                .entries
+                .try_borrow_mut()
+                .map_err(|_| CoreEngineError::Script("rAF store re-entrancy error".to_owned()))?;
+            entries.drain(..).map(|e| e.callback.clone()).collect()
+        };
+        if batch.is_empty() {
+            return Ok(());
+        }
+        for cb in batch {
+            if let Some(wd) = watchdog {
+                wd.check()?;
+            }
+            cb.call(&JsValue::undefined(), std::slice::from_ref(&ts), context)
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            drain_microtasks(context, watchdog)?;
+        }
+        drain_mutation_observers(context, watchdog)?;
     }
-    drain_mutation_observers(context)?;
     Ok(())
 }
 

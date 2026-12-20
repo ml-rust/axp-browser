@@ -1,130 +1,23 @@
-//! Bounded `boa_engine` script execution over [`SlabDom`].
+//! Bounded `boa_engine` script execution entrypoints over [`SlabDom`].
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use axp_browser_ipc::WireCredentialsMode;
-use boa_engine::object::builtins::{JsArray, JsPromise};
-use boa_engine::property::PropertyKey;
-use boa_engine::{Context, JsArgs, JsObject, JsResult, JsValue, Source, js_string};
+use boa_engine::{Context, Source};
 
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
-pub use crate::js::dom_bridge::JsPendingFetch;
+pub use crate::js::backend::{JsFetchResponse, JsLimits, JsRunOutcome, StoragePair};
+use crate::js::backend::{WatchdogTimer, configure_context_limits};
 use crate::js::dom_bridge::{
-    DomBridgeState, FetchCacheKey, check_string_limit, decode_data_url, dispatch_lifecycle_event,
-    install_dom_globals, parse_fetch_method, validate_fetch_header_name, with_bridge,
+    DomBridgeState, FetchCacheKey, dispatch_lifecycle_event, install_dom_globals,
 };
-use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object, reject_type_error};
 use crate::js::observer::drain_mutation_observers;
-use crate::js::web_apis::{drain_timers, make_dom_exception_error};
+use crate::js::web_apis::drain_timers;
 use crate::js::web_std::{drain_animation_frames, drain_microtasks};
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
-const MAX_FETCH_HEADERS: usize = 64;
-
-/// Safety limits applied to every embedded JavaScript execution context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JsLimits {
-    /// Maximum number of loop iterations before aborting script execution.
-    pub max_loop_iterations: u64,
-    /// Maximum JavaScript call recursion depth.
-    pub max_recursion_depth: usize,
-    /// Maximum VM value stack size.
-    pub max_stack_size: usize,
-    /// Maximum number of `console.log` entries recorded per execution.
-    pub max_console_logs: usize,
-    /// Maximum number of DOM elements created via `document.createElement`.
-    pub max_created_elements: usize,
-    /// Maximum byte length allowed for strings passed into DOM mutators or `console.log`.
-    pub max_string_bytes: usize,
-    /// Maximum total event listeners registered across a script context.
-    pub max_event_listeners: usize,
-    /// Maximum event listeners registered on a single DOM element.
-    pub max_event_listeners_per_element: usize,
-    /// Maximum nested `dispatchEvent` / `click` re-entrancy depth.
-    pub max_event_dispatch_depth: usize,
-    /// Maximum history entries recorded via `history.pushState` / `history.replaceState`.
-    pub max_history_entries: usize,
-    /// Maximum pending timers registered via `setTimeout`.
-    pub max_timers: usize,
-    /// Maximum timer callbacks drained after script execution.
-    pub max_timer_drains: usize,
-    /// Maximum `MutationObserver` instances registered per script context.
-    pub max_observers: usize,
-    /// Maximum pending mutation records buffered per `MutationObserver`.
-    pub max_mutation_records: usize,
-    /// Maximum `MutationObserver` drain iterations after scripts or timers.
-    pub max_observer_drains: usize,
-}
-
-impl Default for JsLimits {
-    fn default() -> Self {
-        Self {
-            max_loop_iterations: 100_000,
-            max_recursion_depth: 128,
-            max_stack_size: 10_000,
-            max_console_logs: 256,
-            max_created_elements: 4_096,
-            max_string_bytes: 65_536,
-            max_event_listeners: 1_024,
-            max_event_listeners_per_element: 32,
-            max_event_dispatch_depth: 16,
-            max_history_entries: 64,
-            max_timers: 64,
-            max_timer_drains: 64,
-            max_observers: 32,
-            max_mutation_records: 256,
-            max_observer_drains: 32,
-        }
-    }
-}
-
-/// Pre-fetched HTTP response exposed to in-page `fetch(url)` calls.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JsFetchResponse {
-    /// HTTP status code (e.g. `200`, `404`).
-    pub status: u16,
-    /// Final resolved URL for the response.
-    pub url: String,
-    /// Response headers as `(name, value)` pairs.
-    pub headers: Vec<(String, String)>,
-    /// Exact raw response body bytes without UTF-8 loss.
-    pub body_bytes: Vec<u8>,
-    /// Whether the underlying request timed out before completing.
-    pub timed_out: bool,
-}
-
-impl JsFetchResponse {
-    /// Decode `body_bytes` as lossy UTF-8 text without retaining a duplicate string buffer.
-    #[must_use]
-    pub fn body_text(&self) -> Cow<'_, str> {
-        String::from_utf8_lossy(&self.body_bytes)
-    }
-}
-
-/// Summary returned after evaluating inline document scripts or ad-hoc JavaScript.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct JsRunOutcome {
-    /// Number of script blocks evaluated.
-    pub scripts_executed: usize,
-    /// Whether any script mutated the DOM tree, attributes, or control state.
-    pub dom_mutated: bool,
-    /// Messages emitted via `console.log(...)`.
-    pub console_logs: Vec<String>,
-    /// Target scroll position recorded via `window.scrollTo(x, y)`.
-    pub scroll_to: Option<(f32, f32)>,
-    /// Most recent URL recorded via `history.pushState` or `history.replaceState`.
-    pub last_url: Option<String>,
-    /// Ordered history URLs recorded via `history.pushState` / `history.replaceState`.
-    pub history_entries: Vec<String>,
-    /// Form ids (or `slot:<n>`) submitted via `form.submit()`.
-    pub submitted_forms: Vec<String>,
-    /// Requests emitted via `fetch(...)` that were not present in the prefetched response cache.
-    pub pending_fetches: Vec<JsPendingFetch>,
-}
 
 /// Execute all inline JavaScript `<script>` elements in document order against `dom`.
 ///
@@ -140,12 +33,6 @@ pub fn execute_document_scripts(
         None => Ok(outcome),
     }
 }
-
-/// Mutable `(localStorage, sessionStorage)` map pair passed into JS execution.
-pub(crate) type StoragePair<'a> = (
-    &'a mut HashMap<String, String>,
-    &'a mut HashMap<String, String>,
-);
 
 /// Execute inline document scripts and return both any partial outcome and an optional error.
 pub(crate) fn execute_document_scripts_with_partial(
@@ -172,6 +59,7 @@ pub(crate) fn execute_document_scripts_with_partial(
 }
 
 /// Evaluate a single JavaScript snippet with a pre-fetched response cache for `fetch(...)`.
+#[cfg(test)]
 pub(crate) fn eval_script_on_dom_with_fetch(
     dom: &mut SlabDom,
     source: &str,
@@ -190,12 +78,27 @@ pub(crate) fn eval_script_on_dom_with_fetch(
     )
 }
 
-fn drain_all_microtasks(context: &mut Context) -> JsResult<()> {
+/// Drain pending JS promise jobs and `queueMicrotask` callbacks in bounded rounds.
+pub(crate) fn drain_all_microtasks_watched(
+    _state: &Rc<RefCell<DomBridgeState>>,
+    context: &mut Context,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
     for _ in 0..8 {
-        context.run_jobs()?;
-        drain_microtasks(context)?;
+        if let Some(wd) = watchdog {
+            wd.check()?;
+        }
+        context
+            .run_jobs()
+            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+        drain_microtasks(context, watchdog)?;
     }
-    context.run_jobs()?;
+    if let Some(wd) = watchdog {
+        wd.check()?;
+    }
+    context
+        .run_jobs()
+        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
     Ok(())
 }
 
@@ -207,6 +110,10 @@ fn run_scripts_with_partial(
     fetch_cache: Option<&HashMap<FetchCacheKey, JsFetchResponse>>,
     mut storage: Option<StoragePair<'_>>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
+    let watchdog = WatchdogTimer::new(limits);
+    if let Err(err) = watchdog.check() {
+        return (JsRunOutcome::default(), Some(err));
+    }
     let owned_dom = std::mem::take(dom);
     let owned_cache = fetch_cache.cloned().unwrap_or_default();
     let (owned_local, owned_session) = match storage.as_mut() {
@@ -222,29 +129,40 @@ fn run_scripts_with_partial(
         owned_session,
     )));
     let mut context = Context::default();
-    configure_limits(&mut context, limits);
+    configure_context_limits(&mut context, limits);
 
     let mut scripts_executed = 0usize;
-    let eval_res = install_dom_globals(&mut context, Rc::clone(&shared)).and_then(|()| {
-        for source in scripts {
-            context.eval(Source::from_bytes(*source))?;
-            scripts_executed = scripts_executed.saturating_add(1);
-            drain_all_microtasks(&mut context)?;
-        }
-        if dispatch_dom_content_loaded {
-            dispatch_lifecycle_event(&mut context, "DOMContentLoaded")?;
-            drain_all_microtasks(&mut context)?;
-        }
-        drain_mutation_observers(&mut context)?;
-        drain_all_microtasks(&mut context)?;
-        drain_animation_frames(&mut context)?;
-        drain_all_microtasks(&mut context)?;
-        drain_timers(&mut context, max_timer_delay_ms)?;
-        drain_all_microtasks(&mut context)?;
-        drain_mutation_observers(&mut context)?;
-        drain_all_microtasks(&mut context)?;
-        Ok(())
-    });
+    let eval_res = install_dom_globals(&mut context, Rc::clone(&shared))
+        .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
+        .and_then(|()| {
+            for source in scripts {
+                watchdog.check()?;
+                context
+                    .eval(Source::from_bytes(*source))
+                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                scripts_executed = scripts_executed.saturating_add(1);
+                drain_all_microtasks_watched(&shared, &mut context, Some(&watchdog))?;
+            }
+            if dispatch_dom_content_loaded {
+                watchdog.check()?;
+                dispatch_lifecycle_event(&mut context, "DOMContentLoaded")
+                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                drain_all_microtasks_watched(&shared, &mut context, Some(&watchdog))?;
+            }
+            watchdog.check()?;
+            drain_mutation_observers(&mut context, Some(&watchdog))?;
+            drain_all_microtasks_watched(&shared, &mut context, Some(&watchdog))?;
+            watchdog.check()?;
+            drain_animation_frames(&mut context, Some(&watchdog))?;
+            drain_all_microtasks_watched(&shared, &mut context, Some(&watchdog))?;
+            watchdog.check()?;
+            drain_timers(&mut context, max_timer_delay_ms, Some(&watchdog))?;
+            drain_all_microtasks_watched(&shared, &mut context, Some(&watchdog))?;
+            watchdog.check()?;
+            drain_mutation_observers(&mut context, Some(&watchdog))?;
+            drain_all_microtasks_watched(&shared, &mut context, Some(&watchdog))?;
+            Ok(())
+        });
 
     // Drop the context before extracting the DOM so no Rc clones remain in host data.
     drop(context);
@@ -280,17 +198,8 @@ fn run_scripts_with_partial(
         }
     };
 
-    let err = eval_res
-        .err()
-        .map(|js_err| CoreEngineError::Script(js_err.to_string()));
+    let err = eval_res.err().or_else(|| watchdog.check().err());
     (outcome, err)
-}
-
-fn configure_limits(context: &mut Context, limits: JsLimits) {
-    let runtime_limits = context.runtime_limits_mut();
-    runtime_limits.set_loop_iteration_limit(limits.max_loop_iterations);
-    runtime_limits.set_recursion_limit(limits.max_recursion_depth);
-    runtime_limits.set_stack_size_limit(limits.max_stack_size);
 }
 
 fn collect_inline_scripts(dom: &SlabDom) -> Vec<String> {
@@ -337,265 +246,12 @@ fn is_js_script_type(raw_type: Option<&str>) -> bool {
         .is_none_or(|t| JS_TYPES.iter().any(|k| t.eq_ignore_ascii_case(k)))
 }
 
-struct ParsedFetchInit {
-    method: String,
-    headers: Vec<(String, String)>,
-    body: Option<String>,
-    aborted: bool,
-    credentials: WireCredentialsMode,
-    timeout_ms: Option<u32>,
-}
-
-type HeaderList = Vec<(String, String)>;
-
-fn js_str(val: &JsValue, ctx: &mut Context) -> JsResult<String> {
-    Ok(val.to_string(ctx)?.to_std_string_escaped())
-}
-
-fn opt_js_str(val: &JsValue, ctx: &mut Context) -> JsResult<Option<String>> {
-    if val.is_undefined() || val.is_null() {
-        return Ok(None);
-    }
-    js_str(val, ctx).map(Some)
-}
-
-/// Host-brokered `fetch(input, init?)` returning a settled `Promise<Response>`.
-pub(crate) fn global_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let raw_url = extract_fetch_url(args.get_or_undefined(0), ctx)?;
-    let max_bytes = with_bridge(ctx, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&raw_url, max_bytes, "fetch URL")?;
-
-    let ParsedFetchInit {
-        method,
-        headers: request_headers,
-        body: request_body,
-        aborted,
-        credentials,
-        timeout_ms,
-    } = match parse_fetch_init(args.get_or_undefined(1), max_bytes, ctx)? {
-        Ok(parsed) => parsed,
-        Err(msg) => return Ok(reject_type_error(msg, ctx)),
-    };
-
-    if aborted {
-        let err = make_dom_exception_error(ctx, "The operation was aborted.", "AbortError");
-        return Ok(JsPromise::reject(err, ctx).into());
-    }
-
-    if raw_url
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
-    {
-        return match decode_data_url(&raw_url, max_bytes) {
-            Some(mut resp) => {
-                if method == "HEAD" {
-                    resp.body_bytes.clear();
-                }
-                Ok(JsPromise::resolve(build_fetch_response_object(resp, ctx), ctx).into())
-            }
-            None => Ok(reject_type_error("invalid data URL in fetch", ctx)),
-        };
-    }
-
-    let cached = with_bridge(ctx, |state| {
-        state.lookup_or_record_fetch(
-            &raw_url,
-            &method,
-            request_headers,
-            request_body.map(String::into_bytes),
-            credentials,
-            timeout_ms,
-        )
-    })?;
-    match cached {
-        Some(resp) if resp.timed_out => {
-            let err = make_dom_exception_error(ctx, "The operation timed out.", "TimeoutError");
-            Ok(JsPromise::reject(err, ctx).into())
-        }
-        Some(resp) if resp.status == 0 => Ok(reject_type_error("fetch network error", ctx)),
-        Some(mut resp) => {
-            if method == "HEAD" {
-                resp.body_bytes.clear();
-            }
-            Ok(JsPromise::resolve(build_fetch_response_object(resp, ctx), ctx).into())
-        }
-        None => Ok(reject_type_error("fetch target not prefetched", ctx)),
-    }
-}
-
-fn parse_fetch_init(
-    init_val: &JsValue,
-    max_bytes: usize,
-    ctx: &mut Context,
-) -> JsResult<Result<ParsedFetchInit, &'static str>> {
-    if init_val.is_undefined() || init_val.is_null() {
-        return Ok(Ok(ParsedFetchInit {
-            method: "GET".to_owned(),
-            headers: Vec::new(),
-            body: None,
-            aborted: false,
-            credentials: WireCredentialsMode::SameOrigin,
-            timeout_ms: None,
-        }));
-    }
-    let Some(init_obj) = init_val.as_object() else {
-        return Ok(Err("fetch init must be an object"));
-    };
-
-    let (aborted, timeout_ms) = parse_fetch_signal(&init_obj, ctx)?;
-
-    let credentials = match opt_js_str(&init_obj.get(js_string!("credentials"), ctx)?, ctx)? {
-        None => WireCredentialsMode::SameOrigin,
-        Some(raw) => match raw.as_str() {
-            "omit" => WireCredentialsMode::Omit,
-            "same-origin" => WireCredentialsMode::SameOrigin,
-            "include" => WireCredentialsMode::Include,
-            _ => return Ok(Err("invalid fetch credentials mode")),
-        },
-    };
-
-    let method = match opt_js_str(&init_obj.get(js_string!("method"), ctx)?, ctx)? {
-        None => "GET".to_owned(),
-        Some(raw_method) => {
-            check_string_limit(&raw_method, max_bytes, "fetch method")?;
-            match parse_fetch_method(&raw_method) {
-                Ok(normalized) => normalized,
-                Err(msg) => return Ok(Err(msg)),
-            }
-        }
-    };
-
-    let headers_val = init_obj.get(js_string!("headers"), ctx)?;
-    let headers = match parse_fetch_headers(&headers_val, max_bytes, ctx)? {
-        Ok(parsed) => parsed,
-        Err(msg) => return Ok(Err(msg)),
-    };
-
-    let body = opt_js_str(&init_obj.get(js_string!("body"), ctx)?, ctx)?;
-    if let Some(ref body_str) = body {
-        check_string_limit(body_str, max_bytes, "fetch body")?;
-    }
-
-    Ok(Ok(ParsedFetchInit {
-        method,
-        headers,
-        body,
-        aborted,
-        credentials,
-        timeout_ms,
-    }))
-}
-
-fn parse_fetch_signal(init_obj: &JsObject, context: &mut Context) -> JsResult<(bool, Option<u32>)> {
-    let Some(sig) = init_obj.get(js_string!("signal"), context)?.as_object() else {
-        return Ok((false, None));
-    };
-    let aborted = sig.get(js_string!("aborted"), context)?.to_boolean();
-    let raw_timeout = sig.get(js_string!("__axp_timeout_ms"), context)?;
-    let timeout_ms = if raw_timeout.is_undefined() || raw_timeout.is_null() {
-        None
-    } else {
-        let ms = raw_timeout.to_number(context)?;
-        (ms.is_finite() && ms > 0.0).then_some(ms.clamp(1.0, 30_000.0) as u32)
-    };
-    Ok((aborted, timeout_ms))
-}
-
-fn parse_fetch_headers(
-    val: &JsValue,
-    max: usize,
-    ctx: &mut Context,
-) -> JsResult<Result<HeaderList, &'static str>> {
-    if val.is_undefined() || val.is_null() {
-        return Ok(Ok(Vec::new()));
-    }
-    let Some(obj) = val.as_object() else {
-        return Ok(Err("fetch headers must be an object"));
-    };
-    if let Some(data) = obj.downcast_ref::<FetchHeadersData>() {
-        return Ok(Ok(data.headers.clone()));
-    }
-    if obj.is_array() {
-        return parse_fetch_header_pairs(&obj, max, ctx);
-    }
-    parse_fetch_header_record(&obj, max, ctx)
-}
-
-fn push_fetch_header(
-    out: &mut HeaderList,
-    name: String,
-    val: String,
-    max: usize,
-) -> JsResult<Result<(), &'static str>> {
-    check_string_limit(&name, max, "fetch header name")?;
-    check_string_limit(&val, max, "fetch header value")?;
-    if let Err(msg) = validate_fetch_header_name(&name) {
-        return Ok(Err(msg));
-    }
-    out.push((name, val));
-    Ok(Ok(()))
-}
-
-fn parse_fetch_header_pairs(
-    obj: &JsObject,
-    max: usize,
-    ctx: &mut Context,
-) -> JsResult<Result<HeaderList, &'static str>> {
-    let arr = JsArray::from_object(obj.clone())?;
-    let count = u32::try_from(arr.length(ctx)?)
-        .unwrap_or(MAX_FETCH_HEADERS as u32)
-        .min(MAX_FETCH_HEADERS as u32);
-    let mut out = Vec::with_capacity(count as usize);
-    for idx in 0..count {
-        let Some(pair) = arr.get(idx, ctx)?.as_object() else {
-            return Ok(Err("fetch header entry must be a [name, value] pair"));
-        };
-        let name = js_str(&pair.get(0u32, ctx)?, ctx)?;
-        let val = js_str(&pair.get(1u32, ctx)?, ctx)?;
-        if let Err(msg) = push_fetch_header(&mut out, name, val, max)? {
-            return Ok(Err(msg));
-        }
-    }
-    Ok(Ok(out))
-}
-
-fn parse_fetch_header_record(
-    obj: &JsObject,
-    max: usize,
-    ctx: &mut Context,
-) -> JsResult<Result<HeaderList, &'static str>> {
-    let mut out = Vec::new();
-    for key in obj
-        .own_property_keys(ctx)?
-        .into_iter()
-        .take(MAX_FETCH_HEADERS)
-    {
-        let name = match &key {
-            PropertyKey::String(s) => s.to_std_string_escaped(),
-            PropertyKey::Index(i) => i.get().to_string(),
-            PropertyKey::Symbol(_) => continue,
-        };
-        let val = js_str(&obj.get(key, ctx)?, ctx)?;
-        if let Err(msg) = push_fetch_header(&mut out, name, val, max)? {
-            return Ok(Err(msg));
-        }
-    }
-    Ok(Ok(out))
-}
-
-fn extract_fetch_url(input: &JsValue, ctx: &mut Context) -> JsResult<String> {
-    if let Some(obj) = input.as_object()
-        && let Some(url) = opt_js_str(&obj.get(js_string!("url"), ctx)?, ctx)?
-    {
-        return Ok(url);
-    }
-    js_str(input, ctx)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dom::parse_html_chunked;
+    use crate::js::dom_bridge::JsPendingFetch;
+    use axp_browser_ipc::WireCredentialsMode;
 
     fn text_by_id(dom: &SlabDom, id: &str) -> String {
         let slot = dom

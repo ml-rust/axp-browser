@@ -12,7 +12,7 @@ use crate::fonts::canonical_generic_orlo_family;
 use crate::fonts::resolve_bundled_orlo_font;
 use crate::images::DecodedImageCache;
 use crate::js::{
-    JsFetchResponse, JsLimits, JsRunOutcome, eval_script_on_dom_with_fetch,
+    FrameJsRealm, JsFetchResponse, JsLimits, JsRunOutcome, RafMode,
     execute_document_scripts_with_partial,
 };
 use crate::layout::{LayoutTree, compute_layout};
@@ -302,6 +302,9 @@ impl CoreRenderer {
             replay_local_storage,
             replay_session_storage,
             session_storage,
+            js_raf_mode: RafMode::default(),
+            js_farbling_seed: None,
+            js_epoch: 1,
         };
         self.frames.insert(frame_id, frame);
         self.last_active_frame_id = Some(frame_id);
@@ -370,6 +373,7 @@ impl CoreRenderer {
         frame.tab_id = tab_id;
         frame.origin_id = origin_id;
         frame.document_epoch = frame.document_epoch.saturating_add(1);
+        frame.reset_js_realm();
         frame.url = url.to_owned();
         frame.mutation_seq = 1;
         frame.cursor = frame.cursor.saturating_add(1);
@@ -743,20 +747,32 @@ fn find_font_in_slab<'a>(
     None
 }
 
+// Builds a per-turn realm so `CoreRenderer` stays `Send` (`FrameState` keeps `Send` config, not `!Send` `boa_engine::Context`).
 fn apply_script_to_frame(
     frame: &mut FrameState,
     source: &str,
     fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
     local_storage: &mut HashMap<String, String>,
 ) -> Result<JsRunOutcome, CoreEngineError> {
-    let (outcome, err) = eval_script_on_dom_with_fetch(
+    let mut realm = FrameJsRealm::new(frame.document_epoch);
+    realm.set_raf_mode(frame.js_raf_mode);
+    if let Some(seed) = frame.js_farbling_seed {
+        realm.set_farbling_seed(seed);
+    }
+    let outcome = match realm.eval_script(
         &mut frame.dom,
         source,
-        Some(frame.url.as_str()),
         JsLimits::default(),
-        fetch_cache,
+        Some(frame.url.as_str()),
         Some((local_storage, &mut frame.session_storage)),
-    );
+        fetch_cache,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            frame.last_script_error = Some(error.to_string());
+            return Err(error);
+        }
+    };
     if let Some((x, y)) = outcome.scroll_to {
         frame.viewport.scroll_x = x.max(0.0);
         frame.viewport.scroll_y = y.max(0.0);
@@ -766,10 +782,6 @@ fn apply_script_to_frame(
         frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
-    }
-    if let Some(error) = err {
-        frame.last_script_error = Some(error.to_string());
-        return Err(error);
     }
     Ok(outcome)
 }

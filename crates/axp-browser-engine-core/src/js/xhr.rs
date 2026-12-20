@@ -14,11 +14,11 @@ use boa_engine::{
 };
 use boa_gc::GcRefCell;
 
+use crate::js::backend::JsFetchResponse;
 use crate::js::dom_bridge::{
     check_string_limit, decode_data_url, make_accessor_fn, parse_fetch_method, read_str_arg,
     validate_fetch_header_name, with_bridge,
 };
-use crate::js::runtime::JsFetchResponse;
 use crate::js::web_apis::make_dom_exception_error;
 
 const MAX_XHR_HEADERS: usize = 64;
