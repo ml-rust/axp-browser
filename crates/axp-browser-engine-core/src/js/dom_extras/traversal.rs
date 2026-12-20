@@ -23,19 +23,11 @@ pub(super) fn el_noop(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) ->
     Ok(JsValue::undefined())
 }
 
-pub(super) fn el_get_scroll_top(
-    _this: &JsValue,
-    _args: &[JsValue],
-    _ctx: &mut Context,
-) -> JsResult<JsValue> {
+pub(super) fn el_get_scroll_top(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::from(0.0))
 }
 
-pub(super) fn el_set_scroll_top(
-    _this: &JsValue,
-    _args: &[JsValue],
-    _ctx: &mut Context,
-) -> JsResult<JsValue> {
+pub(super) fn el_set_scroll_top(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::undefined())
 }
 
@@ -240,7 +232,12 @@ pub(super) fn el_insert_cell(
     el_insert_row_or_cell(this, "td", ctx)
 }
 
-fn el_sibling_step(this: &JsValue, forward: bool, ctx: &mut Context) -> JsResult<JsValue> {
+fn el_sibling_step(
+    this: &JsValue,
+    forward: bool,
+    elements_only: bool,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
     let handle = require_live_handle(this, ctx)?;
     let found = with_doc_dom(ctx, handle.doc_id, |st| {
         let node = st.dom.get_checked(handle.slot, handle.generation)?;
@@ -258,7 +255,7 @@ fn el_sibling_step(this: &JsValue, forward: bool, ctx: &mut Context) -> JsResult
         };
         for &idx in iter {
             if let Some(s) = st.dom.get(idx)
-                && matches!(s.kind, NodeKind::Element { .. })
+                && (!elements_only || matches!(s.kind, NodeKind::Element { .. }))
             {
                 return Some(ElementHandle {
                     slot: s.slot_index,
@@ -274,18 +271,53 @@ fn el_sibling_step(this: &JsValue, forward: bool, ctx: &mut Context) -> JsResult
 
 pub(super) fn el_get_next_el_sib(
     this: &JsValue,
-    _args: &[JsValue],
+    _a: &[JsValue],
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
-    el_sibling_step(this, true, ctx)
+    el_sibling_step(this, true, true, ctx)
 }
 
 pub(super) fn el_get_prev_el_sib(
     this: &JsValue,
-    _args: &[JsValue],
+    _a: &[JsValue],
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
-    el_sibling_step(this, false, ctx)
+    el_sibling_step(this, false, true, ctx)
+}
+
+pub(super) fn el_get_next_sib(
+    this: &JsValue,
+    _a: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    el_sibling_step(this, true, false, ctx)
+}
+
+pub(super) fn el_get_prev_sib(
+    this: &JsValue,
+    _a: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    el_sibling_step(this, false, false, ctx)
+}
+
+pub(super) fn el_get_last_child(
+    this: &JsValue,
+    _a: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, ctx)?;
+    let found = with_doc_dom(ctx, handle.doc_id, |st| {
+        let node = st.dom.get_checked(handle.slot, handle.generation)?;
+        let &idx = node.children.last()?;
+        let s = st.dom.get(idx)?;
+        Some(ElementHandle {
+            slot: s.slot_index,
+            generation: s.generation,
+            doc_id: handle.doc_id,
+        })
+    })?;
+    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, ctx).into()))
 }
 
 pub(super) fn el_get_last_el_child(
@@ -392,6 +424,27 @@ pub(super) fn el_get_owner_doc(
     }
     ctx.global_object()
         .get(boa_engine::js_string!("document"), ctx)
+}
+
+pub(super) fn el_get_parent_node(
+    this: &JsValue,
+    _a: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, ctx)?;
+    let found = with_doc_dom(ctx, handle.doc_id, |st| {
+        let node = st.dom.get_checked(handle.slot, handle.generation)?;
+        if node.parent == NO_NODE {
+            return None;
+        }
+        let parent = st.dom.get(node.parent)?;
+        Some(ElementHandle {
+            slot: parent.slot_index,
+            generation: parent.generation,
+            doc_id: handle.doc_id,
+        })
+    })?;
+    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, ctx).into()))
 }
 
 pub(super) fn el_get_parent_element(

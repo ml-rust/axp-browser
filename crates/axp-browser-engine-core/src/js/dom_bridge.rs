@@ -382,6 +382,11 @@ fn attach_document_methods(builder: &mut ObjectInitializer<'_>) {
             1,
         )
         .function(
+            NativeFunction::from_fn_ptr(document_create_comment),
+            js_string!("createComment"),
+            1,
+        )
+        .function(
             NativeFunction::from_fn_ptr(document_create_event),
             js_string!("createEvent"),
             1,
@@ -602,6 +607,23 @@ fn document_create_text_node(
         doc_id,
         NodeKind::Text(text),
         "createTextNode limit exceeded",
+    )
+}
+
+fn document_create_comment(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let doc_id = read_doc_id(this);
+    let text = read_str_arg(args, 0, context)?;
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&text, max_bytes, "comment node")?;
+    alloc_dom_node(
+        context,
+        doc_id,
+        NodeKind::Comment(text),
+        "createComment limit exceeded",
     )
 }
 

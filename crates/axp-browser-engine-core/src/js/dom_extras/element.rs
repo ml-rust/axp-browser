@@ -19,11 +19,12 @@ use crate::js::iframe::with_doc_dom;
 use super::style::element_get_style;
 use super::traversal::{
     el_get_checked, el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name,
-    el_get_elements_by_tag_name, el_get_last_el_child, el_get_next_el_sib, el_get_node_name,
-    el_get_node_type, el_get_owner_doc, el_get_parent_element, el_get_prev_el_sib,
-    el_get_scroll_top, el_get_tbodies, el_has_attribute, el_insert_adjacent_html, el_insert_cell,
-    el_insert_row, el_noop, el_query_selector, el_query_selector_all, el_replace_child,
-    el_replace_children, el_set_checked, el_set_scroll_top,
+    el_get_elements_by_tag_name, el_get_last_child, el_get_last_el_child, el_get_next_el_sib,
+    el_get_next_sib, el_get_node_name, el_get_node_type, el_get_owner_doc, el_get_parent_element,
+    el_get_parent_node, el_get_prev_el_sib, el_get_prev_sib, el_get_scroll_top, el_get_tbodies,
+    el_has_attribute, el_insert_adjacent_html, el_insert_cell, el_insert_row, el_noop,
+    el_query_selector, el_query_selector_all, el_replace_child, el_replace_children,
+    el_set_checked, el_set_scroll_top,
 };
 use super::window::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
 
@@ -62,6 +63,9 @@ pub(crate) struct ExtraElementAccessors {
     tbodies_g: boa_engine::object::builtins::JsFunction,
     next_el_g: boa_engine::object::builtins::JsFunction,
     prev_el_g: boa_engine::object::builtins::JsFunction,
+    next_sib_g: boa_engine::object::builtins::JsFunction,
+    prev_sib_g: boa_engine::object::builtins::JsFunction,
+    last_child_g: boa_engine::object::builtins::JsFunction,
     last_el_g: boa_engine::object::builtins::JsFunction,
     child_nodes_g: boa_engine::object::builtins::JsFunction,
     node_type_g: boa_engine::object::builtins::JsFunction,
@@ -69,6 +73,7 @@ pub(crate) struct ExtraElementAccessors {
     node_value_g: boa_engine::object::builtins::JsFunction,
     node_value_s: boa_engine::object::builtins::JsFunction,
     owner_doc_g: boa_engine::object::builtins::JsFunction,
+    parent_node_g: boa_engine::object::builtins::JsFunction,
     parent_el_g: boa_engine::object::builtins::JsFunction,
 }
 
@@ -95,6 +100,9 @@ pub(crate) fn build_extra_element_accessors(context: &mut Context) -> ExtraEleme
         tbodies_g: build_fn(context, "get tBodies", 0, el_get_tbodies),
         next_el_g: build_fn(context, "get nextElementSibling", 0, el_get_next_el_sib),
         prev_el_g: build_fn(context, "get previousElementSibling", 0, el_get_prev_el_sib),
+        next_sib_g: build_fn(context, "get nextSibling", 0, el_get_next_sib),
+        prev_sib_g: build_fn(context, "get previousSibling", 0, el_get_prev_sib),
+        last_child_g: build_fn(context, "get lastChild", 0, el_get_last_child),
         last_el_g: build_fn(context, "get lastElementChild", 0, el_get_last_el_child),
         child_nodes_g: build_fn(context, "get childNodes", 0, el_get_child_nodes),
         node_type_g: build_fn(context, "get nodeType", 0, el_get_node_type),
@@ -102,6 +110,7 @@ pub(crate) fn build_extra_element_accessors(context: &mut Context) -> ExtraEleme
         node_value_g: build_fn(context, "get nodeValue", 0, element_get_node_value),
         node_value_s: build_fn(context, "set nodeValue", 1, element_set_node_value),
         owner_doc_g: build_fn(context, "get ownerDocument", 0, el_get_owner_doc),
+        parent_node_g: build_fn(context, "get parentNode", 0, el_get_parent_node),
         parent_el_g: build_fn(context, "get parentElement", 0, el_get_parent_element),
     }
 }
@@ -192,14 +201,18 @@ pub(crate) fn attach_extra_element_apis(
         );
     attach_node_relation_accessors(
         builder,
-        [
+        &[
             ("nextElementSibling", acc.next_el_g),
             ("previousElementSibling", acc.prev_el_g),
+            ("nextSibling", acc.next_sib_g),
+            ("previousSibling", acc.prev_sib_g),
+            ("lastChild", acc.last_child_g),
             ("lastElementChild", acc.last_el_g),
             ("childNodes", acc.child_nodes_g),
             ("nodeType", acc.node_type_g),
             ("nodeName", acc.node_name_g),
             ("ownerDocument", acc.owner_doc_g),
+            ("parentNode", acc.parent_node_g),
             ("parentElement", acc.parent_el_g),
         ],
         attrs,
@@ -209,11 +222,11 @@ pub(crate) fn attach_extra_element_apis(
 
 fn attach_node_relation_accessors(
     builder: &mut ObjectInitializer<'_>,
-    entries: [(&str, boa_engine::object::builtins::JsFunction); 8],
+    entries: &[(&str, boa_engine::object::builtins::JsFunction)],
     attrs: Attribute,
 ) {
     for (name, getter) in entries {
-        builder.accessor(JsString::from(name), Some(getter), None, attrs);
+        builder.accessor(JsString::from(*name), Some(getter.clone()), None, attrs);
     }
 }
 
