@@ -6,6 +6,7 @@ mod adapter;
 mod backend_router;
 mod batch;
 mod cache;
+mod cli_bridge;
 mod control;
 mod error;
 mod frame_tree;
@@ -48,6 +49,11 @@ pub use cache::{
     CachedObservation, DEFAULT_CONFIRM_REVISION_TIMEOUT, DEFAULT_SETTLE_MAX_WAIT_MS,
     DEFAULT_SETTLE_QUIET_WINDOW_MS, MAX_SETTLE_MAX_WAIT_MS, MAX_SETTLE_QUIET_WINDOW_MS,
     ObservationCache, ObserveConsistency,
+};
+pub use cli_bridge::{
+    AiStatusReport, ExtCliSummary, ExtMatchedScript, ExtUrlCheckReport, SyncBackendChoice,
+    SyncRunReport, SyncStatusReport, ai_frame_content, ai_status, ext_check_url, ext_install_mv3,
+    ext_list, ext_uninstall, sync_init, sync_pull, sync_push, sync_status,
 };
 pub use control::{
     ControlArbiter, DEFAULT_TAKEOVER_DRAIN_MS, InFlightGuard, InFlightOp, TabInFlightTracker,

@@ -249,6 +249,12 @@ pub enum Command {
         #[arg(long)]
         allow_loopback: bool,
     },
+    /// Manage account-free encrypted profile sync.
+    Sync(crate::sync_cli::SyncArgs),
+    /// Manage installed MV3 extensions and evaluate DNR/content-script rules.
+    Ext(crate::ext_cli::ExtArgs),
+    /// Inspect opt-in AI posture or frame untrusted web content.
+    Ai(crate::ai_cli::AiArgs),
     /// Print browser and AXP protocol version details.
     Version,
 }
@@ -409,6 +415,9 @@ fn dispatch_media(command: Command) -> ExitCode {
             fps,
             allow_loopback,
         } => crate::media_cli::run_stream(url, video, audio, max_frames, fps, allow_loopback),
+        Command::Sync(args) => crate::sync_cli::run_sync(args),
+        Command::Ext(args) => crate::ext_cli::run_ext(args),
+        Command::Ai(args) => crate::ai_cli::run_ai(args),
         _ => ExitCode::from(2),
     }
 }
