@@ -50,4 +50,12 @@ pub enum ProtoError {
     /// Extension capability action failed validation.
     #[error("invalid extension capability action: {0}")]
     InvalidCapabilityAction(String),
+
+    /// Filesystem operation on settings storage failed.
+    #[error("settings I/O error: {0}")]
+    Io(String),
+
+    /// Settings directory or file path is a symlink and was rejected.
+    #[error("refusing to access symlink path: {0}")]
+    SymlinkRejected(String),
 }

@@ -11,6 +11,7 @@ mod lifecycle;
 mod opaque_ref;
 mod permissions;
 mod privacy;
+mod settings;
 mod shell_control;
 
 pub use ai::{AiCapabilityKind, AiMode, AiProviderKind};
@@ -31,6 +32,11 @@ pub use lifecycle::{DiscardBlocker, DiscardBlockers, TabLifecycleState};
 pub use opaque_ref::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
 pub use permissions::{AgentGrantScope, ModalityKind, PermissionDecision, PermissionKind};
 pub use privacy::{ShieldMode, ThirdPartyCookiePolicy, TlsCertSummary};
+pub use settings::{
+    ACCENT_SWATCHES, BrowserSettings, ContentBlockingSettings, FilterListKind, LayoutPreference,
+    SETTINGS_URL, SearchEngine, SettingsCategory, ThemePreference, WELCOME_URL, load_settings,
+    save_settings,
+};
 pub use shell_control::{
     ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth, ShellControlCommand,
     ShellControlRequest, ShellControlResponse, decode_control_frame, decode_control_request,

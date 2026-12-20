@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axp_browser_proto::ShieldMode;
+use axp_browser_proto::{BrowserSettings, ShieldMode};
 use serde_json::Value;
 use url::Url;
 
@@ -58,6 +58,28 @@ impl FilterEngine {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.snapshot.is_none()
+    }
+
+    /// Compile filter rules from persisted [`BrowserSettings`].
+    ///
+    /// Returns [`FilterEngine::empty`] when `shield_mode` is [`ShieldMode::Off`].
+    #[must_use]
+    pub fn from_settings(settings: &BrowserSettings) -> Self {
+        let cb = &settings.content_blocking;
+        if cb.shield_mode == ShieldMode::Off {
+            return Self::empty();
+        }
+        let mut combined = String::new();
+        for list in &cb.enabled_lists {
+            combined.push_str(list.builtin_rules());
+            combined.push('\n');
+        }
+        let custom = cb.combined_custom_easylist();
+        if !custom.is_empty() {
+            combined.push_str(&custom);
+            combined.push('\n');
+        }
+        Self::from_easylist(&combined)
     }
 
     /// Compile EasyList/EasyPrivacy/uBlock rule lines (network + cosmetic) into a new engine.
@@ -626,6 +648,75 @@ mod tests {
         let query_miss = Url::parse("https://evil-example.com/?a=1")?;
         assert_eq!(
             engine.check(&req(&query_miss, None, true), ShieldMode::Standard),
+            FilterDecision::Allow
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn from_settings_off_mode_allows_all() -> Result<(), url::ParseError> {
+        let mut settings = BrowserSettings::default();
+        settings.content_blocking.shield_mode = ShieldMode::Off;
+        let engine = FilterEngine::from_settings(&settings);
+        assert!(engine.is_empty());
+
+        let ad = Url::parse("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js")?;
+        assert_eq!(
+            engine.check(
+                &req(&ad, Some("https://news.example"), true),
+                settings.content_blocking.shield_mode
+            ),
+            FilterDecision::Allow
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn from_settings_applies_enabled_lists_and_custom_rules() -> Result<(), url::ParseError> {
+        use axp_browser_proto::FilterListKind;
+
+        let mut settings = BrowserSettings::default();
+        settings.content_blocking.enabled_lists = vec![FilterListKind::EasyPrivacy];
+        settings.content_blocking.custom_rules = vec![
+            "||custom-block.example^".to_owned(),
+            "@@||ok.custom-block.example^".to_owned(),
+        ];
+
+        let engine = FilterEngine::from_settings(&settings);
+        let tracker = Url::parse("https://www.google-analytics.com/analytics.js")?;
+        assert!(matches!(
+            engine.check(
+                &req(&tracker, Some("https://site.example"), true),
+                ShieldMode::Standard
+            ),
+            FilterDecision::Block { .. }
+        ));
+
+        // EasyList is disabled in this config so doubleclick is not blocked by built-in rules.
+        let ad = Url::parse("https://securepubads.g.doubleclick.net/tag/js/gpt.js")?;
+        assert_eq!(
+            engine.check(
+                &req(&ad, Some("https://site.example"), true),
+                ShieldMode::Standard
+            ),
+            FilterDecision::Allow
+        );
+
+        let custom_blocked = Url::parse("https://cdn.custom-block.example/t.js")?;
+        assert!(matches!(
+            engine.check(
+                &req(&custom_blocked, Some("https://site.example"), true),
+                ShieldMode::Standard
+            ),
+            FilterDecision::Block { .. }
+        ));
+
+        let custom_allowed = Url::parse("https://ok.custom-block.example/t.js")?;
+        assert_eq!(
+            engine.check(
+                &req(&custom_allowed, Some("https://site.example"), true),
+                ShieldMode::Standard
+            ),
             FilterDecision::Allow
         );
         Ok(())
