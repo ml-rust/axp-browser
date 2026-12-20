@@ -25,8 +25,9 @@ use crate::js::dom_constructors::{
 };
 pub(crate) use crate::js::dom_constructors::{dispatch_lifecycle_event, dispatch_window_event};
 use crate::js::dom_extras::{
-    document_create_element_ns, document_get_document_element, install_console_extras,
-    install_window_extras,
+    document_create_element_ns, document_create_html_document, document_get_document_element,
+    document_get_elements_by_class_name, document_get_elements_by_tag_name, document_get_head,
+    install_console_extras, install_window_extras,
 };
 use crate::js::element::{ElementHandle, make_element_object, set_text_content};
 use crate::js::events::{ListenerStore, document_create_event, install_event_constructors};
@@ -292,6 +293,8 @@ fn build_document_object(context: &mut Context) -> JsObject {
 /// Construct a JS `document` object bound to `doc_id` (`None` = main document, `Some(slot)` = iframe).
 pub(crate) fn build_document_object_for(context: &mut Context, doc_id: Option<u32>) -> JsObject {
     let body_getter = make_accessor_fn(context, "get body", 0, document_get_body);
+    let head_getter = make_accessor_fn(context, "get head", 0, document_get_head);
+    let active_el_getter = make_accessor_fn(context, "get activeElement", 0, document_get_body);
     let doc_el_getter = make_accessor_fn(
         context,
         "get documentElement",
@@ -304,12 +307,31 @@ pub(crate) fn build_document_object_for(context: &mut Context, doc_id: Option<u3
     let base_uri_getter = make_accessor_fn(context, "get baseURI", 0, document_get_base_uri);
     let view_getter = make_accessor_fn(context, "get defaultView", 0, document_get_default_view);
     let location_getter = make_accessor_fn(context, "get location", 0, document_get_location);
+    let impl_obj = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(document_create_html_document),
+            js_string!("createHTMLDocument"),
+            1,
+        )
+        .build();
 
+    let ro_attrs = Attribute::READONLY | Attribute::ENUMERABLE;
     let accessor_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
     let mut builder = ObjectInitializer::with_native_data(DocumentHandle { doc_id }, context);
     attach_document_methods(&mut builder);
     builder
+        .property(js_string!("nodeType"), 9, ro_attrs)
+        .property(js_string!("nodeName"), js_string!("#document"), ro_attrs)
+        .property(js_string!("compatMode"), js_string!("CSS1Compat"), ro_attrs)
+        .property(js_string!("implementation"), impl_obj, ro_attrs)
+        .accessor(js_string!("head"), Some(head_getter), None, accessor_attrs)
         .accessor(js_string!("body"), Some(body_getter), None, accessor_attrs)
+        .accessor(
+            js_string!("activeElement"),
+            Some(active_el_getter),
+            None,
+            accessor_attrs,
+        )
         .accessor(
             js_string!("documentElement"),
             Some(doc_el_getter),
@@ -354,6 +376,16 @@ fn attach_document_methods(builder: &mut ObjectInitializer<'_>) {
         .function(
             NativeFunction::from_fn_ptr(document_get_element_by_id),
             js_string!("getElementById"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_get_elements_by_tag_name),
+            js_string!("getElementsByTagName"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(document_get_elements_by_class_name),
+            js_string!("getElementsByClassName"),
             1,
         )
         .function(

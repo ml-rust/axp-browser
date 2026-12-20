@@ -16,6 +16,7 @@ use crate::js::element::{
 };
 use crate::js::iframe::with_doc_dom;
 
+use super::node_ops::{el_clone_node, el_compare_document_position, el_contains};
 use super::style::element_get_style;
 use super::traversal::{
     el_get_checked, el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name,
@@ -308,6 +309,21 @@ fn attach_extra_element_methods(builder: &mut ObjectInitializer<'_>) {
             NativeFunction::from_fn_ptr(el_insert_adjacent_html),
             js_string!("insertAdjacentHTML"),
             2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_clone_node),
+            js_string!("cloneNode"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_contains),
+            js_string!("contains"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(el_compare_document_position),
+            js_string!("compareDocumentPosition"),
+            1,
         );
 }
 

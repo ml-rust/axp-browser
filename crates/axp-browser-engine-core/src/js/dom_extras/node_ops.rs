@@ -1,0 +1,423 @@
+//! Additional Document and Node/Element DOM APIs required by jQuery, Sizzle,
+//! Backbone, Vue, Angular, Lit, Preact, and CodeMirror.
+
+use boa_engine::object::builtins::JsArray;
+use boa_engine::{Context, JsArgs, JsNativeError, JsResult, JsValue};
+
+use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
+use crate::js::dom_bridge::{
+    build_document_object_for, check_string_limit, read_str_arg, with_bridge,
+};
+use crate::js::element::{
+    ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
+};
+use crate::js::iframe::{ChildFrameDoc, read_doc_id, with_doc_dom};
+use crate::js::web_apis::{find_all_matching, find_first_matching};
+
+const MAX_QUERY_RESULTS: usize = 4_096;
+const MAX_CLONE_DEPTH: usize = 64;
+const MAX_ANCESTOR_STEPS: usize = 65_536;
+const SYNTHETIC_DOC_ID_BASE: u32 = 0xC000_0000;
+
+const DOCUMENT_POSITION_DISCONNECTED: u32 = 1;
+const DOCUMENT_POSITION_PRECEDING: u32 = 2;
+const DOCUMENT_POSITION_FOLLOWING: u32 = 4;
+const DOCUMENT_POSITION_CONTAINS: u32 = 8;
+const DOCUMENT_POSITION_CONTAINED_BY: u32 = 16;
+
+fn handles_to_js_array(handles: Vec<ElementHandle>, context: &mut Context) -> JsResult<JsValue> {
+    let array = JsArray::new(context);
+    for handle in handles {
+        array.push(make_element_object(handle, context), context)?;
+    }
+    Ok(array.into())
+}
+
+/// Implementation of the `document.head` getter.
+pub(crate) fn document_get_head(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let doc_id = read_doc_id(this);
+    let found = with_doc_dom(context, doc_id, |state| {
+        find_first_matching(&state.dom, |slot| {
+            slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("head"))
+        })
+        .map(|mut h| {
+            h.doc_id = doc_id;
+            h
+        })
+    })?;
+    Ok(found.map_or_else(JsValue::null, |handle| {
+        make_element_object(handle, context).into()
+    }))
+}
+
+/// Implementation of `document.getElementsByTagName(tag)`.
+pub(crate) fn document_get_elements_by_tag_name(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let doc_id = read_doc_id(this);
+    let tag = read_str_arg(args, 0, context)?;
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&tag, max_bytes, "tag name")?;
+    let match_all = tag == "*";
+    let handles = with_doc_dom(context, doc_id, |state| {
+        find_all_matching(
+            &state.dom,
+            |slot| match_all || slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(&tag)),
+            MAX_QUERY_RESULTS,
+        )
+        .into_iter()
+        .map(|mut h| {
+            h.doc_id = doc_id;
+            h
+        })
+        .collect::<Vec<_>>()
+    })?;
+    handles_to_js_array(handles, context)
+}
+
+/// Implementation of `document.getElementsByClassName(names)`.
+pub(crate) fn document_get_elements_by_class_name(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let doc_id = read_doc_id(this);
+    let raw = read_str_arg(args, 0, context)?;
+    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&raw, max_bytes, "class name")?;
+    let wanted: Vec<&str> = raw.split_ascii_whitespace().collect();
+    if wanted.is_empty() {
+        return Ok(JsArray::new(context).into());
+    }
+    let handles = with_doc_dom(context, doc_id, |state| {
+        find_all_matching(
+            &state.dom,
+            |slot| {
+                slot.attr("class").is_some_and(|cls| {
+                    wanted
+                        .iter()
+                        .all(|w| cls.split_ascii_whitespace().any(|c| c == *w))
+                })
+            },
+            MAX_QUERY_RESULTS,
+        )
+        .into_iter()
+        .map(|mut h| {
+            h.doc_id = doc_id;
+            h
+        })
+        .collect::<Vec<_>>()
+    })?;
+    handles_to_js_array(handles, context)
+}
+
+/// Implementation of `document.implementation.createHTMLDocument(title?)`.
+pub(crate) fn document_create_html_document(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let title = match args.first() {
+        Some(v) if !v.is_undefined() => {
+            let s = v.to_string(context)?.to_std_string_escaped();
+            let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+            check_string_limit(&s, max_bytes, "document title")?;
+            Some(s)
+        }
+        _ => None,
+    };
+    let new_doc_id = with_bridge(context, |state| {
+        let mut id = SYNTHETIC_DOC_ID_BASE;
+        while state.child_frames.contains_key(&id) {
+            id = id.wrapping_add(1).max(SYNTHETIC_DOC_ID_BASE);
+        }
+        let mut dom = parse_html_chunked(
+            "<!doctype html><html><head><title></title></head><body></body></html>",
+        );
+        let title_slot = dom
+            .iter_slots()
+            .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("title")))
+            .map(|s| s.slot_index);
+        if let Some(title_text) = title
+            && !title_text.is_empty()
+            && let Some(slot) = title_slot
+        {
+            let txt = dom.alloc_slot(NodeKind::Text(title_text), Vec::new());
+            dom.append_child(slot, txt);
+        }
+        state.child_frames.insert(
+            id,
+            ChildFrameDoc {
+                dom,
+                url: "about:blank".to_owned(),
+                generation: 0,
+                loaded: true,
+                write_buf: String::new(),
+            },
+        );
+        id
+    })?;
+    Ok(build_document_object_for(context, Some(new_doc_id)).into())
+}
+
+fn clone_node_same_dom(
+    dom: &mut SlabDom,
+    src_idx: u32,
+    deep: bool,
+    depth: usize,
+    remaining: &mut usize,
+) -> Option<u32> {
+    if depth > MAX_CLONE_DEPTH || *remaining == 0 {
+        return None;
+    }
+    let (kind, attrs, children) = {
+        let node = dom.get(src_idx)?;
+        let cloned_kind = match &node.kind {
+            NodeKind::Element { tag } => NodeKind::Element { tag: tag.clone() },
+            NodeKind::Text(text) => NodeKind::Text(text.clone()),
+            NodeKind::Comment(text) => NodeKind::Comment(text.clone()),
+            _ => return None,
+        };
+        let cloned_children = if deep {
+            node.children.clone()
+        } else {
+            Vec::new()
+        };
+        (cloned_kind, node.attrs.clone(), cloned_children)
+    };
+    *remaining = remaining.saturating_sub(1);
+    let new_slot = dom.alloc_slot(kind, attrs);
+    for child in children {
+        if let Some(child_clone) =
+            clone_node_same_dom(dom, child, true, depth.saturating_add(1), remaining)
+        {
+            dom.append_child(new_slot, child_clone);
+        }
+    }
+    Some(new_slot)
+}
+
+/// Implementation of `node.cloneNode(deep?)`.
+pub(super) fn el_clone_node(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let deep = args.get_or_undefined(0).to_boolean();
+    let cloned = with_doc_dom(context, handle.doc_id, |state| {
+        state.dom.get_checked(handle.slot, handle.generation)?;
+        let budget = state
+            .limits
+            .max_created_elements
+            .saturating_sub(state.created_elements);
+        if budget == 0 {
+            return None;
+        }
+        let mut remaining = budget;
+        let new_slot = clone_node_same_dom(&mut state.dom, handle.slot, deep, 0, &mut remaining)?;
+        state.created_elements = state
+            .created_elements
+            .saturating_add(budget.saturating_sub(remaining));
+        let generation = state.dom.get(new_slot).map_or(0, |n| n.generation);
+        state.dom_mutated = true;
+        Some(ElementHandle {
+            slot: new_slot,
+            generation,
+            doc_id: handle.doc_id,
+        })
+    })?
+    .ok_or_else(|| JsNativeError::range().with_message("cloneNode failed or limit exceeded"))?;
+    Ok(make_element_object(cloned, context).into())
+}
+
+/// Implementation of `node.contains(other)`.
+pub(super) fn el_contains(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let Some(other) = read_handle_from_value(args.get_or_undefined(0)) else {
+        return Ok(JsValue::from(false));
+    };
+    if handle.doc_id != other.doc_id {
+        return Ok(JsValue::from(false));
+    }
+    if handle.slot == other.slot && handle.generation == other.generation {
+        return Ok(JsValue::from(true));
+    }
+    let contains = with_doc_dom(context, handle.doc_id, |state| {
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_none()
+            || state
+                .dom
+                .get_checked(other.slot, other.generation)
+                .is_none()
+        {
+            return false;
+        }
+        let mut cur = other.slot;
+        for _ in 0..MAX_ANCESTOR_STEPS {
+            let Some(node) = state.dom.get(cur) else {
+                return false;
+            };
+            if node.parent == NO_NODE {
+                return false;
+            }
+            if node.parent == handle.slot {
+                return true;
+            }
+            cur = node.parent;
+        }
+        false
+    })?;
+    Ok(JsValue::from(contains))
+}
+
+fn root_to_node_chain(dom: &SlabDom, slot: u32) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut cur = slot;
+    for _ in 0..MAX_ANCESTOR_STEPS {
+        chain.push(cur);
+        let Some(node) = dom.get(cur) else {
+            break;
+        };
+        if node.parent == NO_NODE {
+            break;
+        }
+        cur = node.parent;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Implementation of `node.compareDocumentPosition(other)`.
+pub(super) fn el_compare_document_position(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let handle = require_live_handle(this, context)?;
+    let Some(other) = read_handle_from_value(args.get_or_undefined(0)) else {
+        return Ok(JsValue::from(DOCUMENT_POSITION_DISCONNECTED));
+    };
+    if handle.doc_id != other.doc_id {
+        return Ok(JsValue::from(DOCUMENT_POSITION_DISCONNECTED));
+    }
+    if handle.slot == other.slot && handle.generation == other.generation {
+        return Ok(JsValue::from(0u32));
+    }
+    let mask = with_doc_dom(context, handle.doc_id, |state| {
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_none()
+            || state
+                .dom
+                .get_checked(other.slot, other.generation)
+                .is_none()
+        {
+            return DOCUMENT_POSITION_DISCONNECTED;
+        }
+        let a_chain = root_to_node_chain(&state.dom, handle.slot);
+        let b_chain = root_to_node_chain(&state.dom, other.slot);
+        if a_chain.first() != b_chain.first() {
+            return DOCUMENT_POSITION_DISCONNECTED;
+        }
+        let min_len = a_chain.len().min(b_chain.len());
+        let mut diverge = min_len;
+        for i in 0..min_len {
+            if a_chain[i] != b_chain[i] {
+                diverge = i;
+                break;
+            }
+        }
+        if diverge == a_chain.len() {
+            return DOCUMENT_POSITION_CONTAINED_BY | DOCUMENT_POSITION_FOLLOWING;
+        }
+        if diverge == b_chain.len() {
+            return DOCUMENT_POSITION_CONTAINS | DOCUMENT_POSITION_PRECEDING;
+        }
+        let Some(parent) = state.dom.get(a_chain[diverge - 1]) else {
+            return DOCUMENT_POSITION_DISCONNECTED;
+        };
+        let pos_a = parent.children.iter().position(|&c| c == a_chain[diverge]);
+        let pos_b = parent.children.iter().position(|&c| c == b_chain[diverge]);
+        match (pos_a, pos_b) {
+            (Some(pa), Some(pb)) if pa < pb => DOCUMENT_POSITION_FOLLOWING,
+            (Some(pa), Some(pb)) if pb < pa => DOCUMENT_POSITION_PRECEDING,
+            _ => DOCUMENT_POSITION_DISCONNECTED,
+        }
+    })?;
+    Ok(JsValue::from(mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::realm::FrameJsRealm;
+
+    #[test]
+    fn document_and_element_node_ops_support_sizzle_and_jquery_checks() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><head><title>T</title></head><body><div id="a" class="x y"><span id="b" class="x">hi</span></div><p id="c"></p><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var docMeta = [document.nodeType, document.nodeName, document.compatMode, !!document.head, document.activeElement.nodeName === "BODY"].join(",");
+                var byTag = document.getElementsByTagName("span").length;
+                var byAll = document.getElementsByTagName("*").length > 3;
+                var byCls = document.getElementsByClassName("x").length;
+                var byMulti = document.getElementsByClassName("y x").length;
+                var sub = document.implementation.createHTMLDocument("Sub");
+                var subOk = sub.nodeType === 9 && sub.title === "Sub" && !!sub.head && !!sub.body && sub.getElementsByTagName("span").length === 0;
+                var a = document.getElementById("a");
+                var b = document.getElementById("b");
+                var c = document.getElementById("c");
+                var detached = document.createElement("div");
+                var shallow = a.cloneNode(false);
+                var deep = a.cloneNode(true);
+                var cloneOk = shallow.id === "a" && shallow.childNodes.length === 0 && deep.childNodes.length === 1 && deep.firstChild.textContent === "hi";
+                var containsOk = a.contains(a) && a.contains(b) && !a.contains(c) && !a.contains(detached) && !a.contains(null);
+                var cmp = [
+                    a.compareDocumentPosition(a),
+                    a.compareDocumentPosition(b),
+                    b.compareDocumentPosition(a),
+                    a.compareDocumentPosition(c),
+                    c.compareDocumentPosition(a),
+                    a.compareDocumentPosition(detached)
+                ].join(",");
+                document.getElementById("out").textContent = [docMeta, byTag, byAll, byCls, byMulti, subOk, cloneOk, containsOk, cmp].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval document and node ops");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "9,#document,CSS1Compat,true,true|1|true|2|1|true|true|true|0,20,10,4,2,1"
+        );
+    }
+}

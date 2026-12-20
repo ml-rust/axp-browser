@@ -4,11 +4,16 @@
 //! `console` methods).
 
 mod element;
+mod node_ops;
 mod style;
 mod traversal;
 mod window;
 
 pub(crate) use element::{attach_extra_element_apis, build_extra_element_accessors};
+pub(crate) use node_ops::{
+    document_create_html_document, document_get_elements_by_class_name,
+    document_get_elements_by_tag_name, document_get_head,
+};
 pub(crate) use window::{
     document_create_element_ns, document_get_document_element, install_console_extras,
     install_window_extras,
