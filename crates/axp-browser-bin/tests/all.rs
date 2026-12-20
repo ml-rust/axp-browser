@@ -2260,7 +2260,7 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
     let mut renderer = CoreRenderer::new();
     renderer.set_font_slab(slab);
 
-    let html = "<!doctype html><html><head><style>.bold-cls { font-weight: 700; }</style></head><body><div class=\"bold-cls\">Hi</div><strong>Yo</strong></body></html>";
+    let html = "<!doctype html><html><head><style>.bold-cls { font-weight: 700; font-family: \"NonExistentFont\", \"DejaVu Sans\"; }</style></head><body><div class=\"bold-cls\">Hi</div><strong>Yo</strong></body></html>";
     assert!(!html.contains("style="));
 
     let RendererToHost::Navigated { frame_id, .. } =
@@ -2278,11 +2278,13 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
         .styles(frame_id)
         .ok_or("missing computed StyleMap for frame")?;
     let mut bold_div_weight = None;
+    let mut bold_div_family = None;
     let mut strong_weight = None;
     for (&slot_idx, style) in styles {
         if let Some(node) = dom.get(slot_idx) {
             if node.tag() == Some("div") && node.attr("class") == Some("bold-cls") {
                 bold_div_weight = Some(style.font_weight);
+                bold_div_family.clone_from(&style.font_family);
             } else if node.tag() == Some("strong") {
                 strong_weight = Some(style.font_weight);
             }
@@ -2292,6 +2294,11 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
         bold_div_weight,
         Some(700),
         "expected .bold-cls font-weight 700 in computed StyleMap"
+    );
+    assert_eq!(
+        bold_div_family.as_deref(),
+        Some("NonExistentFont, DejaVu Sans"),
+        "expected comma-separated font-family fallback list in computed StyleMap"
     );
     assert_eq!(
         strong_weight,
@@ -2318,6 +2325,167 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
         has_non_white_pixels(&rgba),
         "expected non-white rasterized glyph pixels from computed StyleMap and SharedFontSlab"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+struct ServerTaskGuard {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl ServerTaskGuard {
+    fn new(shutdown_tx: oneshot::Sender<()>, task: JoinHandle<()>) -> Self {
+        Self {
+            shutdown_tx: Some(shutdown_tx),
+            task: Some(task),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ServerTaskGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn spawn_fetch_fixture_server() -> TestResult<(String, ServerTaskGuard)> {
+    let html = r#"<!doctype html><html><body><div id="result">loading</div><script>fetch('/api/part').then(function(r){ return r.json(); }).then(function(d){ document.getElementById('result').textContent = d.sku + ':' + d.status; });</script></body></html>"#;
+    let json_body = r#"{"sku":"P-104","status":"approved"}"#;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let html_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        let json_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+            json_body.len()
+        );
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_line = std::str::from_utf8(&buf[..n])
+                        .ok()
+                        .and_then(|s| s.lines().next())
+                        .unwrap_or("");
+                    let payload = if req_line.starts_with("GET /api/part ") {
+                        json_resp.as_bytes()
+                    } else {
+                        html_resp.as_bytes()
+                    };
+                    let _ = stream.write_all(payload).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+    Ok((
+        format!("http://{addr}/"),
+        ServerTaskGuard::new(shutdown_tx, task),
+    ))
+}
+
+#[cfg(unix)]
+async fn open_live_fetch_engine(
+    url: &str,
+) -> TestResult<(
+    axp_browser_host::MultiProcessEngine,
+    axp_browser_host::NavigatedState,
+)> {
+    use axp_browser_host::{ChildRendererConfig, EngineAdapter, MultiProcessEngine};
+
+    #[cfg(target_os = "linux")]
+    {
+        let sandboxed = MultiProcessEngine::new(ChildRendererConfig {
+            binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+            sandbox: true,
+            open_timeout: Duration::from_secs(10),
+            allow_loopback: true,
+        });
+        match sandboxed.open_url(1, url).await {
+            Ok(nav) => return Ok((sandboxed, nav)),
+            Err(err) if is_explicit_userns_eperm(&err) => {
+                eprintln!(
+                    "falling back to unsandboxed MultiProcessEngine in \
+                     multiprocess_live_js_fetch_over_ipc_e2e: \
+                     kernel blocks unprivileged user namespaces (EPERM): {err}"
+                );
+                drop(sandboxed);
+            }
+            Err(err) => {
+                drop(sandboxed);
+                return Err(err.into());
+            }
+        }
+    }
+
+    let unsandboxed = MultiProcessEngine::new(ChildRendererConfig {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: false,
+        open_timeout: Duration::from_secs(10),
+        allow_loopback: true,
+    });
+    let nav = unsandboxed.open_url(1, url).await?;
+    Ok((unsandboxed, nav))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn multiprocess_live_js_fetch_over_ipc_e2e() -> TestResult {
+    use axp_browser_host::EngineAdapter;
+    use axp_browser_ipc::WireObservation;
+
+    let (url, server_guard) = spawn_fetch_fixture_server().await?;
+    let (engine, nav) = open_live_fetch_engine(&url).await?;
+    let child_pid = engine
+        .process_pid_for_frame(nav.frame_id)
+        .await
+        .ok_or("missing child pid for live fetch frame")?;
+    assert_ne!(
+        child_pid,
+        std::process::id(),
+        "live fetch renderer must run out-of-process"
+    );
+
+    let WireObservation::Patch(patch) = engine.observe(nav.frame_id, None, 64).await? else {
+        return Err("expected projection patch observation after live JS fetch".into());
+    };
+    assert!(
+        patch
+            .nodes
+            .iter()
+            .any(|node| node.label.contains("P-104:approved")),
+        "expected live IPC fetch('/api/part') DOM update \"P-104:approved\" in observed nodes: {:?}",
+        patch.nodes
+    );
+
+    let _ = engine.close(1).await;
+    drop(engine);
+    server_guard.shutdown().await;
     Ok(())
 }
 

@@ -1,22 +1,26 @@
 //! `CoreRenderer` frame management, script evaluation, observation, and capture.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use axp_browser_ipc::{RendererToHost, WireObservation};
+use axp_browser_ipc::{RendererToHost, WireObservation, WireSubresourceKind};
 
 use crate::css::{StyleMap, compute_styles};
-use crate::dom::SlabDom;
+use crate::dom::{SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
 use crate::images::DecodedImageCache;
-use crate::js::{JsFetchResponse, JsLimits, JsRunOutcome, eval_script_on_dom_with_fetch};
+use crate::js::{
+    JsFetchResponse, JsLimits, JsRunOutcome, eval_script_on_dom_with_fetch,
+    execute_document_scripts_with_partial,
+};
 use crate::layout::{LayoutTree, compute_layout};
 use crate::project::{find_wire_refs_with_layout, project_snapshot_with_layout};
 use crate::raster::{PaintContext, render_rgba_with_font_resolver};
 use crate::subresource::{CompletedSubresource, SubresourceBuffer};
 
 use super::frame_state::{
-    FrameState, ImeTraceEvent, append_external_stylesheet, build_document_state,
-    discover_subresource_hints, primary_document_font_style, record_ime_cancel,
+    FrameState, ImeTraceEvent, append_external_stylesheet, append_pending_fetch_hints,
+    build_document_state, discover_subresource_hints, primary_document_font_style,
+    record_ime_cancel,
 };
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
@@ -90,10 +94,10 @@ impl CoreRenderer {
         self.font_slab = Some(slab);
     }
 
-    /// Resolve active font bytes for an optional CSS font family, weight, and italic style.
+    /// Resolve active font bytes for an optional CSS font family list, weight, and italic style.
     ///
-    /// On Linux, queries the attached `SharedFontSlab` for `(family, weight, italic)` when
-    /// `family` is provided, falling back to slot `0` of the slab or raw `font_bytes`.
+    /// On Linux, splits comma-separated `family` candidates and returns the first match in the
+    /// attached `SharedFontSlab`, falling back to slot `0` of the slab or raw `font_bytes`.
     #[must_use]
     pub fn active_font_for_style(
         &self,
@@ -103,10 +107,25 @@ impl CoreRenderer {
     ) -> Option<&[u8]> {
         #[cfg(target_os = "linux")]
         if let Some(slab) = self.font_slab.as_ref() {
-            if let Some(name) = family
-                && let Some(bytes) = slab.find_font(name, weight, italic)
-            {
-                return Some(bytes);
+            if let Some(family_list) = family {
+                for raw_candidate in family_list.split(',') {
+                    let trimmed = raw_candidate.trim();
+                    let candidate = trimmed
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| {
+                            trimmed
+                                .strip_prefix('\'')
+                                .and_then(|s| s.strip_suffix('\''))
+                        })
+                        .unwrap_or(trimmed)
+                        .trim();
+                    if !candidate.is_empty()
+                        && let Some(bytes) = slab.find_font(candidate, weight, italic)
+                    {
+                        return Some(bytes);
+                    }
+                }
             }
             if let Some(bytes) = slab.font_bytes(0) {
                 return Some(bytes);
@@ -218,8 +237,15 @@ impl CoreRenderer {
         self.subresources.clear();
         self.image_cache.evict_all();
         self.fetch_cache.clear();
-        let (dom, viewport, styles, layout, last_script_error) = build_document_state(url, html);
-        let subresources = discover_subresource_hints(&dom);
+        let built = build_document_state(url, html);
+        let mut subresources = discover_subresource_hints(&built.dom);
+        append_pending_fetch_hints(&mut subresources, &built.pending_fetches);
+        let pending_fetch_urls: HashSet<String> = subresources
+            .iter()
+            .filter(|hint| hint.kind == WireSubresourceKind::Fetch)
+            .map(|hint| hint.raw_url.clone())
+            .collect();
+        let initial_html = (!pending_fetch_urls.is_empty()).then(|| html.to_owned());
         self.next_frame_id = self.next_frame_id.saturating_add(1);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let frame_id = self.next_frame_id;
@@ -232,14 +258,16 @@ impl CoreRenderer {
             url: url.to_owned(),
             mutation_seq: 1,
             cursor: 1,
-            dom,
-            styles,
-            layout,
-            viewport,
+            dom: built.dom,
+            styles: built.styles,
+            layout: built.layout,
+            viewport: built.viewport,
             ime_events: Vec::new(),
             ime_seq: 0,
             ime_cancelled: false,
-            last_script_error,
+            last_script_error: built.last_script_error,
+            pending_fetch_urls,
+            initial_html,
         };
         self.frames.insert(frame_id, frame);
         self.last_active_frame_id = Some(frame_id);
@@ -270,8 +298,15 @@ impl CoreRenderer {
         self.subresources.clear();
         self.image_cache.evict_all();
         self.fetch_cache.clear();
-        let (dom, viewport, styles, layout, last_script_error) = build_document_state(url, html);
-        let subresources = discover_subresource_hints(&dom);
+        let built = build_document_state(url, html);
+        let mut subresources = discover_subresource_hints(&built.dom);
+        append_pending_fetch_hints(&mut subresources, &built.pending_fetches);
+        let pending_fetch_urls: HashSet<String> = subresources
+            .iter()
+            .filter(|hint| hint.kind == WireSubresourceKind::Fetch)
+            .map(|hint| hint.raw_url.clone())
+            .collect();
+        let initial_html = (!pending_fetch_urls.is_empty()).then(|| html.to_owned());
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let origin_id = self.next_origin_id;
         let frame = self
@@ -284,14 +319,16 @@ impl CoreRenderer {
         frame.url = url.to_owned();
         frame.mutation_seq = 1;
         frame.cursor = frame.cursor.saturating_add(1);
-        frame.dom = dom;
-        frame.styles = styles;
-        frame.layout = layout;
-        frame.viewport = viewport;
+        frame.dom = built.dom;
+        frame.styles = built.styles;
+        frame.layout = built.layout;
+        frame.viewport = built.viewport;
         frame.ime_events.clear();
         frame.ime_seq = 0;
         frame.ime_cancelled = false;
-        frame.last_script_error = last_script_error;
+        frame.last_script_error = built.last_script_error;
+        frame.pending_fetch_urls = pending_fetch_urls;
+        frame.initial_html = initial_html;
         self.last_active_frame_id = Some(frame_id);
         Ok(RendererToHost::Navigated {
             tab_id: frame.tab_id,
@@ -448,7 +485,40 @@ impl CoreRenderer {
             return;
         };
         let body = String::from_utf8_lossy(&completed.body).into_owned();
-        self.register_fetch_response(url, completed.status, completed.headers.clone(), body);
+        self.register_fetch_response(
+            url.clone(),
+            completed.status,
+            completed.headers.clone(),
+            body,
+        );
+        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
+            return;
+        };
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        frame.pending_fetch_urls.remove(&url);
+        if frame.pending_fetch_urls.is_empty()
+            && let Some(html) = frame.initial_html.take()
+        {
+            let mut dom = parse_html_chunked(&html);
+            let (outcome, err) = execute_document_scripts_with_partial(
+                &mut dom,
+                Some(frame.url.as_str()),
+                Some(&self.fetch_cache),
+                JsLimits::default(),
+            );
+            if let Some((x, y)) = outcome.scroll_to {
+                frame.viewport.scroll_x = x.max(0.0);
+                frame.viewport.scroll_y = y.max(0.0);
+            }
+            frame.last_script_error = err.map(|e| e.to_string());
+            frame.dom = dom;
+            frame.styles = compute_styles(&frame.dom);
+            frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+            frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+            frame.cursor = frame.cursor.saturating_add(1);
+        }
     }
 
     fn ingest_image_subresource(&mut self, completed: &CompletedSubresource) {
@@ -1357,6 +1427,134 @@ mod tests {
         assert_eq!(
             after_nav.pending_fetches,
             vec!["https://example.test/api/sub".to_owned()]
+        );
+    }
+
+    #[test]
+    fn pending_fetches_emit_fetch_hint_and_re_evaluate_dom_on_ingest() {
+        use axp_browser_ipc::{HostToRenderer, WireSubresourceHint, WireSubresourceKind};
+
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="status">loading</div>
+            <script>
+                fetch('/api/items')
+                    .then(function(r) { return r.json(); })
+                    .then(function(d) {
+                        document.getElementById('status').textContent = d.label;
+                    })
+                    .catch(function() {});
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            frame_id,
+            subresources,
+            ..
+        } = renderer
+            .open_url(1, "https://example.test/page", Some(html))
+            .expect("open doc with pending fetch")
+        else {
+            panic!("expected Navigated");
+        };
+
+        assert_eq!(
+            subresources,
+            vec![WireSubresourceHint {
+                kind: WireSubresourceKind::Fetch,
+                raw_url: "https://example.test/api/items".to_owned(),
+            }]
+        );
+        let status_slot = renderer
+            .dom(frame_id)
+            .expect("dom")
+            .iter_slots()
+            .find(|slot| slot.attr("id") == Some("status"))
+            .expect("status slot")
+            .slot_index;
+        assert_eq!(
+            renderer
+                .dom(frame_id)
+                .expect("dom")
+                .text_content(status_slot),
+            "loading"
+        );
+
+        let body = br#"{"label":"loaded"}"#.to_vec();
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
+            stream_id: 31,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/api/items".to_owned(),
+                ),
+                ("content-type".to_owned(), "application/json".to_owned()),
+            ],
+            total_len: Some(body.len() as u64),
+        });
+        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
+            stream_id: 31,
+            seq: 0,
+            bytes: body,
+            eof: true,
+        });
+
+        let updated_slot = renderer
+            .dom(frame_id)
+            .expect("dom after fetch ingest")
+            .iter_slots()
+            .find(|slot| slot.attr("id") == Some("status"))
+            .expect("updated status slot")
+            .slot_index;
+        assert_eq!(
+            renderer
+                .dom(frame_id)
+                .expect("dom after fetch ingest")
+                .text_content(updated_slot),
+            "loaded"
+        );
+        let RendererToHost::Watermark {
+            mutation_seq,
+            cursor,
+            ..
+        } = renderer.watermark(frame_id).expect("watermark after fetch")
+        else {
+            panic!("expected Watermark");
+        };
+        assert_eq!(mutation_seq, 2);
+        assert_eq!(cursor, 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn active_font_for_style_matches_comma_separated_fallback_list() {
+        use axp_browser_ipc::{SharedFontSlab, SharedFontSlabBuilder};
+
+        let mut builder = SharedFontSlabBuilder::new();
+        builder
+            .add_font("DejaVu Sans", 400, false, b"DEJAVU-BYTES")
+            .expect("add DejaVu Sans");
+        builder
+            .add_font("Liberation Sans", 400, false, b"LIBERATION-BYTES")
+            .expect("add Liberation Sans");
+        let fd = builder.seal_to_memfd().expect("seal font slab");
+        let slab = SharedFontSlab::from_fd(fd).expect("map font slab");
+
+        let mut renderer = CoreRenderer::new();
+        renderer.set_font_slab(slab);
+
+        assert_eq!(
+            renderer.active_font_for_style(
+                Some("Missing Font, 'Liberation Sans', sans-serif"),
+                400,
+                false,
+            ),
+            Some(b"LIBERATION-BYTES".as_slice())
+        );
+        assert_eq!(
+            renderer.active_font_for_style(Some("\"Missing One\", 'Missing Two'"), 400, false,),
+            Some(b"DEJAVU-BYTES".as_slice())
         );
     }
 }

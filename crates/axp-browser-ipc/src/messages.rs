@@ -33,6 +33,8 @@ pub enum WireSubresourceKind {
     Stylesheet,
     /// Script subresource referenced by the document.
     Script,
+    /// Programmatic JavaScript `fetch()` network request.
+    Fetch,
 }
 
 /// Hint for a subresource referenced by a navigated document.
@@ -721,6 +723,31 @@ mod tests {
             .expect("encode navigated without subresources");
         let decoded =
             WireResponse::decode_checked(&encoded).expect("decode navigated without subresources");
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn navigated_with_fetch_subresource_hint_round_trips() {
+        let response = WireResponse {
+            request_id: 99,
+            reply: RendererToHost::Navigated {
+                tab_id: 1,
+                frame_id: 2,
+                origin_id: 3,
+                document_epoch: 5,
+                url: "https://example.test/app".to_owned(),
+                subresources: vec![WireSubresourceHint {
+                    kind: WireSubresourceKind::Fetch,
+                    raw_url: "/api/part".to_owned(),
+                }],
+            },
+        };
+
+        let encoded = response
+            .encode_checked()
+            .expect("encode navigated with fetch subresource");
+        let decoded = WireResponse::decode_checked(&encoded)
+            .expect("decode navigated with fetch subresource");
         assert_eq!(decoded, response);
     }
 }

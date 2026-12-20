@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::JsPromise;
-use boa_engine::property::Attribute;
+use boa_engine::object::builtins::{JsArray, JsPromise};
+use boa_engine::property::{Attribute, PropertyKey};
 use boa_engine::{
     Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
     NativeFunction, Source, Trace, js_string,
@@ -24,6 +24,7 @@ use crate::js::web_std::{drain_animation_frames, drain_microtasks};
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_PENDING_FETCHES: usize = 16;
+const MAX_FETCH_HEADERS: usize = 64;
 
 /// Safety limits applied to every embedded JavaScript execution context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +125,7 @@ pub fn execute_document_scripts(
     dom: &mut SlabDom,
     limits: JsLimits,
 ) -> Result<JsRunOutcome, CoreEngineError> {
-    let (outcome, err) = execute_document_scripts_with_partial(dom, None, limits);
+    let (outcome, err) = execute_document_scripts_with_partial(dom, None, None, limits);
     match err {
         Some(error) => Err(error),
         None => Ok(outcome),
@@ -135,6 +136,7 @@ pub fn execute_document_scripts(
 pub(crate) fn execute_document_scripts_with_partial(
     dom: &mut SlabDom,
     base_url: Option<&str>,
+    fetch_cache: Option<&HashMap<String, JsFetchResponse>>,
     limits: JsLimits,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     let scripts = collect_inline_scripts(dom);
@@ -142,7 +144,7 @@ pub(crate) fn execute_document_scripts_with_partial(
         return (JsRunOutcome::default(), None);
     }
     let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
-    run_scripts_with_partial(dom, &refs, base_url, limits, true, None)
+    run_scripts_with_partial(dom, &refs, base_url, limits, true, fetch_cache)
 }
 
 /// Evaluate a single JavaScript snippet with a pre-fetched response cache for `fetch(...)`.
@@ -303,6 +305,12 @@ struct FetchResponseData {
     body: String,
 }
 
+struct ParsedFetchInit {
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+}
+
 /// Host-brokered `fetch(input, init?)` returning a settled `Promise<Response>`.
 pub(crate) fn global_fetch(
     _this: &JsValue,
@@ -313,12 +321,26 @@ pub(crate) fn global_fetch(
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&raw_url, max_bytes, "fetch URL")?;
 
+    let ParsedFetchInit {
+        method,
+        headers: _request_headers,
+        body: _request_body,
+    } = match parse_fetch_init(args.get_or_undefined(1), max_bytes, context)? {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            return Ok(JsPromise::reject(JsNativeError::typ().with_message(msg), context).into());
+        }
+    };
+
     if raw_url
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
     {
         return match decode_data_url(&raw_url, max_bytes) {
-            Some(resp) => {
+            Some(mut resp) => {
+                if method == "HEAD" {
+                    resp.body.clear();
+                }
                 let obj = build_fetch_response_object(resp, context);
                 Ok(JsPromise::resolve(obj, context).into())
             }
@@ -332,7 +354,10 @@ pub(crate) fn global_fetch(
 
     let cached = with_bridge(context, |state| lookup_or_record_fetch(state, &raw_url))?;
     match cached {
-        Some(resp) => {
+        Some(mut resp) => {
+            if method == "HEAD" {
+                resp.body.clear();
+            }
             let obj = build_fetch_response_object(resp, context);
             Ok(JsPromise::resolve(obj, context).into())
         }
@@ -342,6 +367,165 @@ pub(crate) fn global_fetch(
         )
         .into()),
     }
+}
+
+fn parse_fetch_init(
+    init_val: &JsValue,
+    max_bytes: usize,
+    context: &mut Context,
+) -> JsResult<Result<ParsedFetchInit, &'static str>> {
+    if init_val.is_undefined() || init_val.is_null() {
+        return Ok(Ok(ParsedFetchInit {
+            method: "GET".to_owned(),
+            headers: Vec::new(),
+            body: None,
+        }));
+    }
+    let Some(init_obj) = init_val.as_object() else {
+        return Ok(Err("fetch init must be an object"));
+    };
+
+    let method_val = init_obj.get(js_string!("method"), context)?;
+    let method = if method_val.is_undefined() || method_val.is_null() {
+        "GET".to_owned()
+    } else {
+        let raw_method = method_val.to_string(context)?.to_std_string_escaped();
+        check_string_limit(&raw_method, max_bytes, "fetch method")?;
+        match parse_fetch_method(&raw_method) {
+            Ok(normalized) => normalized,
+            Err(msg) => return Ok(Err(msg)),
+        }
+    };
+
+    let headers_val = init_obj.get(js_string!("headers"), context)?;
+    let headers = match parse_fetch_headers(&headers_val, max_bytes, context)? {
+        Ok(parsed) => parsed,
+        Err(msg) => return Ok(Err(msg)),
+    };
+
+    let body_val = init_obj.get(js_string!("body"), context)?;
+    let body = if body_val.is_undefined() || body_val.is_null() {
+        None
+    } else {
+        let body_str = body_val.to_string(context)?.to_std_string_escaped();
+        check_string_limit(&body_str, max_bytes, "fetch body")?;
+        Some(body_str)
+    };
+
+    Ok(Ok(ParsedFetchInit {
+        method,
+        headers,
+        body,
+    }))
+}
+
+fn parse_fetch_method(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("invalid fetch method");
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    match upper.as_str() {
+        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH" => Ok(upper),
+        _ => Err("unsupported or forbidden fetch method"),
+    }
+}
+
+fn parse_fetch_headers(
+    headers_val: &JsValue,
+    max_bytes: usize,
+    context: &mut Context,
+) -> JsResult<Result<Vec<(String, String)>, &'static str>> {
+    if headers_val.is_undefined() || headers_val.is_null() {
+        return Ok(Ok(Vec::new()));
+    }
+    let Some(headers_obj) = headers_val.as_object() else {
+        return Ok(Err("fetch headers must be an object"));
+    };
+    if let Some(data) = headers_obj.downcast_ref::<FetchHeadersData>() {
+        return Ok(Ok(data.headers.clone()));
+    }
+    if headers_obj.is_array() {
+        return parse_fetch_header_pairs(&headers_obj, max_bytes, context);
+    }
+    parse_fetch_header_record(&headers_obj, max_bytes, context)
+}
+
+fn parse_fetch_header_pairs(
+    headers_obj: &JsObject,
+    max_bytes: usize,
+    context: &mut Context,
+) -> JsResult<Result<Vec<(String, String)>, &'static str>> {
+    let arr = JsArray::from_object(headers_obj.clone())?;
+    let len = arr.length(context)?;
+    let count = u32::try_from(len)
+        .unwrap_or(MAX_FETCH_HEADERS as u32)
+        .min(MAX_FETCH_HEADERS as u32);
+    let mut out = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let entry = arr.get(idx, context)?;
+        let Some(pair) = entry.as_object() else {
+            return Ok(Err("fetch header entry must be a [name, value] pair"));
+        };
+        let name = pair
+            .get(0u32, context)?
+            .to_string(context)?
+            .to_std_string_escaped();
+        let val = pair
+            .get(1u32, context)?
+            .to_string(context)?
+            .to_std_string_escaped();
+        check_string_limit(&name, max_bytes, "fetch header name")?;
+        check_string_limit(&val, max_bytes, "fetch header value")?;
+        if let Err(msg) = validate_fetch_header_name(&name) {
+            return Ok(Err(msg));
+        }
+        out.push((name, val));
+    }
+    Ok(Ok(out))
+}
+
+fn parse_fetch_header_record(
+    headers_obj: &JsObject,
+    max_bytes: usize,
+    context: &mut Context,
+) -> JsResult<Result<Vec<(String, String)>, &'static str>> {
+    let keys = headers_obj.own_property_keys(context)?;
+    let mut out = Vec::new();
+    for key in keys.into_iter().take(MAX_FETCH_HEADERS) {
+        let name = match &key {
+            PropertyKey::String(s) => s.to_std_string_escaped(),
+            PropertyKey::Index(i) => i.get().to_string(),
+            PropertyKey::Symbol(_) => continue,
+        };
+        let val = headers_obj
+            .get(key, context)?
+            .to_string(context)?
+            .to_std_string_escaped();
+        check_string_limit(&name, max_bytes, "fetch header name")?;
+        check_string_limit(&val, max_bytes, "fetch header value")?;
+        if let Err(msg) = validate_fetch_header_name(&name) {
+            return Ok(Err(msg));
+        }
+        out.push((name, val));
+    }
+    Ok(Ok(out))
+}
+
+fn validate_fetch_header_name(name: &str) -> Result<(), &'static str> {
+    const SEPARATORS: &[u8] = b":()<>@,;\\\"/[]?={}";
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !SEPARATORS.contains(&b))
+    {
+        return Err("invalid fetch header name");
+    }
+    Ok(())
 }
 
 fn extract_fetch_url(input: &JsValue, context: &mut Context) -> JsResult<String> {
@@ -689,5 +873,70 @@ mod tests {
             vec!["https://example.test/api/missing".to_owned()]
         );
         assert_eq!(text_by_id(&dom, "err"), "fetch target not prefetched");
+    }
+
+    #[test]
+    fn fetch_init_parses_method_headers_body_and_rejects_forbidden_methods() {
+        let html = r#"<!doctype html><html><body>
+            <div id="post-out">pending</div>
+            <div id="head-out">pending</div>
+            <div id="bad-method">pending</div>
+            <div id="control-method">pending</div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let mut cache = HashMap::new();
+        cache.insert(
+            "https://example.test/api/submit".to_owned(),
+            JsFetchResponse {
+                status: 201,
+                url: "https://example.test/api/submit".to_owned(),
+                headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                body: r#"{"saved":true}"#.to_owned(),
+            },
+        );
+        let script = r#"
+            fetch('/api/submit', {
+                method: 'post',
+                headers: { 'Content-Type': 'application/json', 'X-Custom': '1' },
+                body: JSON.stringify({ name: 'test' })
+            })
+                .then(function(r) { return r.json(); })
+                .then(function(d) {
+                    document.getElementById('post-out').textContent = String(d.saved);
+                });
+
+            fetch('/api/submit', {
+                method: 'head',
+                headers: [['Accept', 'application/json']]
+            })
+                .then(function(r) { return r.text(); })
+                .then(function(t) {
+                    document.getElementById('head-out').textContent = 'len:' + t.length;
+                });
+
+            fetch('/api/submit', { method: 'BOGUS' })
+                .catch(function(e) {
+                    document.getElementById('bad-method').textContent = e.name;
+                });
+
+            fetch('/api/submit', { method: 'TRACE' })
+                .catch(function(e) {
+                    document.getElementById('control-method').textContent = e.name;
+                });
+        "#;
+        let (outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &cache,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert!(outcome.dom_mutated);
+        assert!(outcome.pending_fetches.is_empty());
+        assert_eq!(text_by_id(&dom, "post-out"), "true");
+        assert_eq!(text_by_id(&dom, "head-out"), "len:0");
+        assert_eq!(text_by_id(&dom, "bad-method"), "TypeError");
+        assert_eq!(text_by_id(&dom, "control-method"), "TypeError");
     }
 }

@@ -304,6 +304,9 @@ pub(crate) async fn fetch_page_subresources(
     let mut failures = 0u64;
 
     for (idx, hint) in hints.into_iter().enumerate() {
+        if is_data_url(&hint.raw_url) {
+            continue;
+        }
         let Some(resolved) = resolve_subresource_url(base_url, &hint.raw_url) else {
             failures = failures.saturating_add(1);
             continue;
@@ -349,6 +352,13 @@ pub(crate) async fn fetch_page_subresources(
     (ordered.into_iter().flatten().collect(), failures)
 }
 
+fn is_data_url(raw_url: &str) -> bool {
+    raw_url
+        .trim()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+}
+
 pub(crate) fn build_subresource_headers(
     item: &FetchedSubresource,
     frame_id: u64,
@@ -357,6 +367,7 @@ pub(crate) fn build_subresource_headers(
         WireSubresourceKind::Image => "image",
         WireSubresourceKind::Stylesheet => "stylesheet",
         WireSubresourceKind::Script => "script",
+        WireSubresourceKind::Fetch => "fetch",
     };
     let mut headers = Vec::with_capacity(4);
     headers.push(("x-axp-url".to_owned(), item.raw_url.clone()));
@@ -651,10 +662,25 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{
-        OriginTuple, build_loopback_network_client, build_loopback_network_client_with_jar,
-        execute_host_post, fetch_document_html, fetch_page_subresources, parse_origin,
-        resolve_subresource_url,
+        FetchedSubresource, OriginTuple, build_loopback_network_client,
+        build_loopback_network_client_with_jar, build_subresource_headers, execute_host_post,
+        fetch_document_html, fetch_page_subresources, parse_origin, resolve_subresource_url,
     };
+
+    #[test]
+    fn build_subresource_headers_emits_fetch_kind() {
+        let item = FetchedSubresource {
+            kind: WireSubresourceKind::Fetch,
+            raw_url: "/api/items.json".to_owned(),
+            content_type: Some("application/json".to_owned()),
+            body: br#"{"items":[]}"#.to_vec(),
+        };
+        let headers = build_subresource_headers(&item, 42);
+        assert!(headers.contains(&("x-axp-kind".to_owned(), "fetch".to_owned())));
+        assert!(headers.contains(&("x-axp-url".to_owned(), "/api/items.json".to_owned())));
+        assert!(headers.contains(&("x-axp-frame-id".to_owned(), "42".to_owned())));
+        assert!(headers.contains(&("content-type".to_owned(), "application/json".to_owned())));
+    }
 
     #[test]
     fn resolve_subresource_url_resolves_absolute_protocol_root_and_relative() {
@@ -858,15 +884,39 @@ mod tests {
                 kind: WireSubresourceKind::Image,
                 raw_url: "data:image/png;base64,AA".to_owned(),
             },
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Stylesheet,
+                raw_url: "  DATA:text/css,body{}".to_owned(),
+            },
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Script,
+                raw_url: "javascript:void(0)".to_owned(),
+            },
         ];
 
         let (fetched, failures) =
             fetch_page_subresources(&client, &base_url, hints, false, "default").await;
-        server.abort();
 
         assert_eq!(fetched.len(), 1);
         assert_eq!(fetched[0].raw_url, "/ok");
         assert_eq!(failures, 3);
+
+        let data_only = vec![
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Image,
+                raw_url: "data:image/png;base64,AA".to_owned(),
+            },
+            WireSubresourceHint {
+                kind: WireSubresourceKind::Image,
+                raw_url: "  DATA:image/svg+xml,<svg/>".to_owned(),
+            },
+        ];
+        let (data_fetched, data_failures) =
+            fetch_page_subresources(&client, &base_url, data_only, false, "default").await;
+        server.abort();
+
+        assert!(data_fetched.is_empty());
+        assert_eq!(data_failures, 0);
     }
 
     #[tokio::test]

@@ -229,7 +229,7 @@ fn apply_cascaded_declaration(
 ) {
     match property {
         "font-family" => {
-            if let Some(family) = parse_primary_font_family(value) {
+            if let Some(family) = parse_font_family_list(value) {
                 style.font_family = Some(family);
             }
         }
@@ -247,16 +247,25 @@ fn apply_cascaded_declaration(
     }
 }
 
-fn parse_primary_font_family(raw_val: &str) -> Option<String> {
-    let trimmed = raw_val.trim();
-    let unquoted = if let Some(rest) = trimmed.strip_prefix('"') {
-        rest.split('"').next()?.trim()
-    } else if let Some(rest) = trimmed.strip_prefix('\'') {
-        rest.split('\'').next()?.trim()
-    } else {
-        trimmed.split(',').next()?.trim()
-    };
-    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+fn parse_font_family_list(raw_val: &str) -> Option<String> {
+    let mut families = Vec::new();
+    for raw_part in raw_val.split(',') {
+        let trimmed = raw_part.trim();
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(trimmed)
+            .trim();
+        if !unquoted.is_empty() {
+            families.push(unquoted);
+        }
+    }
+    (!families.is_empty()).then(|| families.join(", "))
 }
 
 fn parse_font_weight(raw_val: &str) -> Option<u16> {
@@ -450,13 +459,19 @@ mod tests {
         let promo_text = first_text_child(&dom, promo_child);
         for slot in [find_slot_by_id(&dom, "promo"), promo_child, promo_text] {
             let st = &styles[&slot];
-            assert_eq!(st.font_family.as_deref(), Some("Liberation Sans"));
+            assert_eq!(
+                st.font_family.as_deref(),
+                Some("Liberation Sans, sans-serif")
+            );
             assert_eq!(st.font_weight, 700);
             assert!(st.font_italic);
         }
 
         let child_inline = &styles[&find_slot_by_id(&dom, "child-inline")];
-        assert_eq!(child_inline.font_family.as_deref(), Some("DejaVu Sans"));
+        assert_eq!(
+            child_inline.font_family.as_deref(),
+            Some("DejaVu Sans, serif")
+        );
         assert_eq!(child_inline.font_weight, 700);
         assert!(!child_inline.font_italic);
 
@@ -473,5 +488,31 @@ mod tests {
         let override_em = &styles[&find_slot_by_id(&dom, "override-em")];
         assert!(!override_em.font_italic);
         assert_eq!(override_em.font_weight, 600);
+    }
+
+    #[test]
+    fn font_family_fallback_list_preserves_and_normalizes_candidates() {
+        let html = r#"<!doctype html><html><head><style>
+            #multi { font-family: "Missing Font", 'Liberation Sans', DejaVu Sans , sans-serif; }
+            #single { font-family: 'Noto Sans'; }
+        </style></head><body>
+            <div id="multi">Multi</div>
+            <div id="single">Single</div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+
+        assert_eq!(
+            styles[&find_slot_by_id(&dom, "multi")]
+                .font_family
+                .as_deref(),
+            Some("Missing Font, Liberation Sans, DejaVu Sans, sans-serif")
+        );
+        assert_eq!(
+            styles[&find_slot_by_id(&dom, "single")]
+                .font_family
+                .as_deref(),
+            Some("Noto Sans")
+        );
     }
 }

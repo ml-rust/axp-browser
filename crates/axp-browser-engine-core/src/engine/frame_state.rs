@@ -1,5 +1,7 @@
 //! Per-frame document, layout, and IME trace state for [`super::CoreRenderer`].
 
+use std::collections::HashSet;
+
 use axp_browser_ipc::{MAX_SUBRESOURCE_HINTS, WireSubresourceHint, WireSubresourceKind};
 use serde::{Deserialize, Serialize};
 
@@ -37,16 +39,24 @@ pub(super) struct FrameState {
     pub(super) ime_seq: u64,
     pub(super) ime_cancelled: bool,
     pub(super) last_script_error: Option<String>,
+    pub(super) pending_fetch_urls: HashSet<String>,
+    pub(super) initial_html: Option<String>,
 }
 
-pub(super) fn build_document_state(
-    url: &str,
-    html: &str,
-) -> (SlabDom, Viewport, StyleMap, LayoutTree, Option<String>) {
+pub(super) struct BuiltDocumentState {
+    pub(super) dom: SlabDom,
+    pub(super) viewport: Viewport,
+    pub(super) styles: StyleMap,
+    pub(super) layout: LayoutTree,
+    pub(super) last_script_error: Option<String>,
+    pub(super) pending_fetches: Vec<String>,
+}
+
+pub(super) fn build_document_state(url: &str, html: &str) -> BuiltDocumentState {
     let mut dom = parse_html_chunked(html);
     let mut viewport = Viewport::default();
     let (outcome, err) =
-        execute_document_scripts_with_partial(&mut dom, Some(url), JsLimits::default());
+        execute_document_scripts_with_partial(&mut dom, Some(url), None, JsLimits::default());
     if let Some((x, y)) = outcome.scroll_to {
         viewport.scroll_x = x.max(0.0);
         viewport.scroll_y = y.max(0.0);
@@ -54,7 +64,14 @@ pub(super) fn build_document_state(
     let last_script_error = err.map(|e| e.to_string());
     let styles = compute_styles(&dom);
     let layout = compute_layout(&dom, &styles, viewport);
-    (dom, viewport, styles, layout, last_script_error)
+    BuiltDocumentState {
+        dom,
+        viewport,
+        styles,
+        layout,
+        last_script_error,
+        pending_fetches: outcome.pending_fetches,
+    }
 }
 
 pub(super) fn record_ime_sequence(frame: &mut FrameState, text: &str) {
@@ -113,6 +130,31 @@ pub(super) fn discover_subresource_hints(dom: &SlabDom) -> Vec<WireSubresourceHi
         }
     }
     hints
+}
+
+pub(super) fn append_pending_fetch_hints(
+    hints: &mut Vec<WireSubresourceHint>,
+    pending_fetches: &[String],
+) {
+    for raw_url in pending_fetches {
+        if hints.len() >= MAX_SUBRESOURCE_HINTS {
+            break;
+        }
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() || is_data_url(trimmed) {
+            continue;
+        }
+        if hints
+            .iter()
+            .any(|hint| hint.kind == WireSubresourceKind::Fetch && hint.raw_url == trimmed)
+        {
+            continue;
+        }
+        hints.push(WireSubresourceHint {
+            kind: WireSubresourceKind::Fetch,
+            raw_url: trimmed.to_owned(),
+        });
+    }
 }
 
 fn slot_subresource_hint(slot: &NodeSlot) -> Option<(WireSubresourceKind, &str)> {

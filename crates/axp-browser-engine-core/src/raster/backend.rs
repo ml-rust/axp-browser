@@ -481,7 +481,7 @@ mod tests {
             vec![
                 (Some("DejaVu Sans".to_owned()), 400, false),
                 (Some("DejaVu Sans".to_owned()), 700, false),
-                (Some("Liberation Sans".to_owned()), 600, true),
+                (Some("Liberation Sans, sans-serif".to_owned()), 600, true),
             ]
         );
     }
