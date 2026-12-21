@@ -22,6 +22,17 @@ use crate::js::web_std::cancel_doc_raf_and_microtasks;
 const MAX_REMOVED_SCAN_NODES: usize = 65_536;
 const PRISTINE_PROTOTYPES_GLOBAL: &str = "__axp_pristine_prototypes";
 const PRISTINE_PROTO_CTORS: &[&str] = &[
+    "Object",
+    "Function",
+    "Array",
+    "String",
+    "Number",
+    "Boolean",
+    "Error",
+    "RegExp",
+    "Date",
+    "Map",
+    "Set",
     "EventTarget",
     "Node",
     "Element",
