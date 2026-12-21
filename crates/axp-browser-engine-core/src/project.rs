@@ -742,7 +742,7 @@ pub(super) fn accessible_label(
         return record_id.to_owned();
     }
     match &slot.kind {
-        NodeKind::Document => "document".to_owned(),
+        NodeKind::Document => document_title(dom).unwrap_or_else(|| "document".to_owned()),
         NodeKind::ShadowRoot(_) => String::new(),
         NodeKind::Text(text) => truncate_label(text.trim()),
         NodeKind::Comment(_) => String::new(),
@@ -772,6 +772,15 @@ pub(super) fn accessible_label(
             tag.clone()
         }
     }
+}
+
+fn document_title(dom: &SlabDom) -> Option<String> {
+    let slot = dom
+        .iter_slots()
+        .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("title")))?;
+    let text = dom.text_content(slot.slot_index);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| truncate_label(trimmed))
 }
 
 fn truncate_label(text: &str) -> String {
