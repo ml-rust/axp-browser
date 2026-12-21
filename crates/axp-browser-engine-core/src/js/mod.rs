@@ -21,6 +21,7 @@ mod fetch_response;
 mod focus_forms;
 mod history;
 mod iframe;
+pub(crate) mod iframe_globals;
 mod iframe_isolated;
 mod iframe_lifecycle;
 mod iframe_nav;

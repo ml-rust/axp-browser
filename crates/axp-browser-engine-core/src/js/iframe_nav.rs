@@ -372,6 +372,10 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     if !is_user_fn && !is_frame_method {
         return Ok(val);
     }
+    let same_frame = with_bridge(vm, |s| s.active_doc).ok() == Some(data.target_doc_id);
+    if same_frame && !is_frame_method {
+        return Ok(val);
+    }
     wrap_frame_fn_proxy(vm, val, data, is_timer)
 }
 
