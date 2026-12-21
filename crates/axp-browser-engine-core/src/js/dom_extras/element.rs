@@ -207,7 +207,7 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "insertAdjacentHTML",
         Box::new(el_insert_adjacent_html),
     )?;
-    define_method(vm, proto, "cloneNode", Box::new(el_clone_node))?;
+    define_stateless_method(vm, proto, "cloneNode", el_clone_node)?;
     define_method(vm, proto, "contains", Box::new(el_contains))?;
     define_method(
         vm,

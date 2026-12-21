@@ -14,8 +14,8 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Realm, Vm, VmConfig};
 use crate::dom::{SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{DomBridgeState, build_document_object_for, with_bridge};
 use crate::js::ecmar_rt::{
-    arg_str, define_accessor, define_method, get_prop, get_this_data, get_vm_data,
-    install_host_data_object, js_str, set_prop, set_vm_data, type_error,
+    arg_str, define_accessor, define_method, define_stateless_method, get_prop, get_this_data,
+    get_vm_data, install_host_data_object, js_str, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::iframe_lifecycle::{
@@ -389,11 +389,11 @@ pub(crate) fn get_or_create_child_document(
         return Ok(*obj);
     }
     let doc_obj = build_document_object_for(vm, Some(iframe_slot))?;
-    define_method(
+    define_stateless_method(
         vm,
         doc_obj,
         "importNode",
-        Box::new(crate::js::dom_ranges::document_import_node),
+        crate::js::dom_ranges::document_import_node,
     )?;
     define_method(vm, doc_obj, "open", Box::new(child_doc_open))?;
     define_method(vm, doc_obj, "write", Box::new(child_doc_write))?;
