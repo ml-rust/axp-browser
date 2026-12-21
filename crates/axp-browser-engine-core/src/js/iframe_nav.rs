@@ -11,8 +11,8 @@ use url::Url;
 use crate::dom::{SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
-    arg, arg_str, define_accessor, define_method, get_prop, get_this_data,
-    install_host_data_object, js_bool, js_str, js_undef, type_error,
+    arg, arg_str, define_accessor, define_method, get_prop, get_this_data, get_vm_data,
+    install_host_data_object, js_bool, js_str, js_undef, set_prop, set_vm_data, type_error,
 };
 use crate::js::iframe::{ChildWindowHandle, child_window_store_mut, ensure_child_frame_doc};
 use crate::js::iframe_lifecycle::{
@@ -194,6 +194,78 @@ fn child_loc_set_href(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     Ok(JsValue::undefined())
 }
 
+const FRAME_PROXY_FNS_GLOBAL: &str = "__axp_frame_proxy_fns";
+
+#[derive(Clone, Copy)]
+struct FrameProxyFnCacheRoot(Handle);
+
+#[derive(Clone, Copy)]
+struct FrameProxyFnCache {
+    win_get: JsValue,
+    win_set: JsValue,
+    fn_apply: JsValue,
+    timer_apply: JsValue,
+    fn_construct: JsValue,
+    inst_get: JsValue,
+    inst_set: JsValue,
+    inst_apply: JsValue,
+}
+
+impl HostData for FrameProxyFnCache {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(self.win_get);
+        visitor(self.win_set);
+        visitor(self.fn_apply);
+        visitor(self.timer_apply);
+        visitor(self.fn_construct);
+        visitor(self.inst_get);
+        visitor(self.inst_set);
+        visitor(self.inst_apply);
+    }
+}
+
+fn ensure_frame_proxy_fns(vm: &mut Vm) -> EcmaResult<FrameProxyFnCache> {
+    if let Some(root) = get_vm_data::<FrameProxyFnCacheRoot>(vm)
+        && let Some(cache) = vm.host_data::<FrameProxyFnCache>(root.0)
+    {
+        return Ok(*cache);
+    }
+    let holder = vm.heap.alloc_object(None)?;
+    vm.set_global(FRAME_PROXY_FNS_GLOBAL, JsValue::from_handle(holder));
+    define_method(vm, holder, "win_get", Box::new(frame_proxy_get))?;
+    define_method(vm, holder, "win_set", Box::new(frame_proxy_set))?;
+    define_method(vm, holder, "fn_apply", Box::new(frame_proxy_fn_apply))?;
+    define_method(vm, holder, "timer_apply", Box::new(frame_proxy_timer_apply))?;
+    define_method(
+        vm,
+        holder,
+        "fn_construct",
+        Box::new(frame_proxy_fn_construct),
+    )?;
+    define_method(vm, holder, "inst_get", Box::new(frame_instance_proxy_get))?;
+    define_method(vm, holder, "inst_set", Box::new(frame_instance_proxy_set))?;
+    define_method(vm, holder, "inst_apply", Box::new(frame_instance_fn_apply))?;
+    let cache = FrameProxyFnCache {
+        win_get: get_prop(vm, holder, "win_get")?,
+        win_set: get_prop(vm, holder, "win_set")?,
+        fn_apply: get_prop(vm, holder, "fn_apply")?,
+        timer_apply: get_prop(vm, holder, "timer_apply")?,
+        fn_construct: get_prop(vm, holder, "fn_construct")?,
+        inst_get: get_prop(vm, holder, "inst_get")?,
+        inst_set: get_prop(vm, holder, "inst_set")?,
+        inst_apply: get_prop(vm, holder, "inst_apply")?,
+    };
+    vm.set_host_data(holder, Box::new(cache))?;
+    set_vm_data(vm, FrameProxyFnCacheRoot(holder));
+    Ok(cache)
+}
+
 #[derive(Clone, Copy)]
 struct FrameProxyTarget {
     target_doc_id: Option<u32>,
@@ -218,13 +290,14 @@ pub(crate) fn wrap_frame_window_proxy(
     target_win: Handle,
     target_doc_id: Option<u32>,
 ) -> EcmaResult<JsValue> {
+    let fns = ensure_frame_proxy_fns(vm)?;
     let data = FrameProxyTarget {
         target_doc_id,
         target_win,
     };
     let handler = install_host_data_object(vm, vm.object_proto(), data)?;
-    define_method(vm, handler, "get", Box::new(frame_proxy_get))?;
-    define_method(vm, handler, "set", Box::new(frame_proxy_set))?;
+    set_prop(vm, handler, "get", fns.win_get)?;
+    set_prop(vm, handler, "set", fns.win_set)?;
     let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target_win),
         handler: JsValue::from_handle(handler),
@@ -254,18 +327,15 @@ fn wrap_frame_fn_proxy(
     data: FrameProxyTarget,
     is_timer: bool,
 ) -> EcmaResult<JsValue> {
+    let fns = ensure_frame_proxy_fns(vm)?;
     let fn_handler = install_host_data_object(vm, vm.object_proto(), data)?;
-    if is_timer {
-        define_method(vm, fn_handler, "apply", Box::new(frame_proxy_timer_apply))?;
+    let apply_fn = if is_timer {
+        fns.timer_apply
     } else {
-        define_method(vm, fn_handler, "apply", Box::new(frame_proxy_fn_apply))?;
-    }
-    define_method(
-        vm,
-        fn_handler,
-        "construct",
-        Box::new(frame_proxy_fn_construct),
-    )?;
+        fns.fn_apply
+    };
+    set_prop(vm, fn_handler, "apply", apply_fn)?;
+    set_prop(vm, fn_handler, "construct", fns.fn_construct)?;
     Ok(JsValue::from_handle(vm.heap.alloc(HeapObject::Proxy(
         JsProxy {
             target: target_fn,
@@ -379,6 +449,11 @@ fn frame_proxy_fn_construct(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     wrap_instance_if_object(vm, res?, data)
 }
 
+fn frame_instance_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    vm.set_property(arg(args, 0), &arg_str(vm, args, 1), arg(args, 2))?;
+    Ok(js_bool(true))
+}
+
 fn wrap_instance_if_object(
     vm: &mut Vm,
     val: JsValue,
@@ -390,17 +465,10 @@ fn wrap_instance_if_object(
     if !is_obj {
         return Ok(val);
     }
+    let fns = ensure_frame_proxy_fns(vm)?;
     let handler = install_host_data_object(vm, vm.object_proto(), data)?;
-    define_method(vm, handler, "get", Box::new(frame_instance_proxy_get))?;
-    define_method(
-        vm,
-        handler,
-        "set",
-        Box::new(|vm, _, a| {
-            vm.set_property(arg(a, 0), &arg_str(vm, a, 1), arg(a, 2))?;
-            Ok(js_bool(true))
-        }),
-    )?;
+    set_prop(vm, handler, "get", fns.inst_get)?;
+    set_prop(vm, handler, "set", fns.inst_set)?;
     Ok(JsValue::from_handle(vm.heap.alloc(HeapObject::Proxy(
         JsProxy {
             target: val,
@@ -418,14 +486,10 @@ fn frame_instance_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     if !is_callable(val) {
         return Ok(val);
     }
+    let fns = ensure_frame_proxy_fns(vm)?;
     let fn_handler = install_host_data_object(vm, vm.object_proto(), data)?;
-    define_method(vm, fn_handler, "apply", Box::new(frame_instance_fn_apply))?;
-    define_method(
-        vm,
-        fn_handler,
-        "construct",
-        Box::new(frame_proxy_fn_construct),
-    )?;
+    set_prop(vm, fn_handler, "apply", fns.inst_apply)?;
+    set_prop(vm, fn_handler, "construct", fns.fn_construct)?;
     Ok(JsValue::from_handle(vm.heap.alloc(HeapObject::Proxy(
         JsProxy {
             target: val,

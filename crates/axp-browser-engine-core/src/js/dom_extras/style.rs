@@ -1,14 +1,69 @@
 //! Live `CSSStyleDeclaration` proxy backed by an element's inline `style` attribute.
 
+use std::any::Any;
+
 use ecmar::heap::{HeapObject, JsProxy};
-use ecmar::{EcmaResult, Handle, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop,
-    install_host_data_object, js_bool, js_num, js_str, js_undef,
+    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop, get_vm_data,
+    install_host_data_object, js_bool, js_num, js_str, js_undef, set_vm_data,
 };
 use crate::js::element::{ElementHandle, read_handle_from_value, require_live_handle};
 use crate::js::iframe::with_doc_dom;
+
+const STYLE_SHARED_GLOBAL: &str = "__axp_style_shared";
+
+#[derive(Clone, Copy)]
+struct StyleSharedRoot(Handle);
+
+#[derive(Clone, Copy)]
+struct StyleShared {
+    proto: Handle,
+    handler: Handle,
+}
+
+impl HostData for StyleShared {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(JsValue::from_handle(self.proto));
+        visitor(JsValue::from_handle(self.handler));
+    }
+}
+
+fn ensure_style_shared(vm: &mut Vm) -> EcmaResult<StyleShared> {
+    if let Some(root) = get_vm_data::<StyleSharedRoot>(vm).copied()
+        && let Some(shared) = vm.host_data::<StyleShared>(root.0).copied()
+    {
+        return Ok(shared);
+    }
+    let proto = alloc_object(vm)?;
+    define_readonly_prop(vm, proto, "length", js_num(0.0))?;
+    define_method(
+        vm,
+        proto,
+        "getPropertyValue",
+        Box::new(style_get_property_value),
+    )?;
+    define_method(vm, proto, "setProperty", Box::new(style_set_property))?;
+    define_method(vm, proto, "removeProperty", Box::new(style_remove_property))?;
+    define_method(vm, proto, "item", Box::new(style_item))?;
+
+    let handler = alloc_object(vm)?;
+    define_method(vm, handler, "get", Box::new(style_proxy_get))?;
+    define_method(vm, handler, "set", Box::new(style_proxy_set))?;
+
+    let shared = StyleShared { proto, handler };
+    let holder = install_host_data_object(vm, None, shared)?;
+    vm.set_global(STYLE_SHARED_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, StyleSharedRoot(holder));
+    Ok(shared)
+}
 
 /// Property getter for `el.style`.
 pub(crate) fn element_get_style(
@@ -22,30 +77,11 @@ pub(crate) fn element_get_style(
 }
 
 pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> EcmaResult<Handle> {
-    let target = install_host_data_object(vm, vm.object_proto(), handle)?;
-    define_readonly_prop(vm, target, "length", js_num(0.0))?;
-    define_method(
-        vm,
-        target,
-        "getPropertyValue",
-        Box::new(style_get_property_value),
-    )?;
-    define_method(vm, target, "setProperty", Box::new(style_set_property))?;
-    define_method(
-        vm,
-        target,
-        "removeProperty",
-        Box::new(style_remove_property),
-    )?;
-    define_method(vm, target, "item", Box::new(style_item))?;
-
-    let handler = alloc_object(vm)?;
-    define_method(vm, handler, "get", Box::new(style_proxy_get))?;
-    define_method(vm, handler, "set", Box::new(style_proxy_set))?;
-
+    let shared = ensure_style_shared(vm)?;
+    let target = install_host_data_object(vm, Some(shared.proto), handle)?;
     vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),
-        handler: JsValue::from_handle(handler),
+        handler: JsValue::from_handle(shared.handler),
         revoked: false,
     }))
 }

@@ -17,7 +17,9 @@ use crate::js::event_ctors::{
     sync_source_event,
 };
 pub(crate) use crate::js::event_ctors::{document_create_event, install_event_constructors};
-use crate::js::iframe::with_doc_dom;
+use crate::js::iframe::{get_or_create_child_document, get_or_create_child_window, with_doc_dom};
+use crate::js::iframe_lifecycle::{restore_window_globals, swap_window_globals};
+use crate::js::iframe_nav::wrap_frame_window_proxy;
 use crate::js::observer::record_attribute_mutation;
 
 const MAX_PARENT_HOPS: usize = 512;
@@ -333,7 +335,31 @@ fn dispatch_three_phase(
         copy_custom_event_props(vm, src, event_obj)?;
     }
 
+    let current_active_doc = with_bridge(vm, |s| s.active_doc)?;
+    let saved = if let Some(doc_id) = handle.doc_id
+        && current_active_doc != Some(doc_id)
+    {
+        let frame_gen =
+            with_bridge(vm, |s| s.child_frames.get(&doc_id).map(|c| c.generation))?.unwrap_or(0);
+        let child_win = get_or_create_child_window(vm, doc_id, frame_gen)?;
+        let child_doc = get_or_create_child_document(vm, doc_id, frame_gen)?;
+        let child_loc = get_prop(vm, child_win, "location")?;
+        let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(doc_id))?;
+        Some(swap_window_globals(
+            vm,
+            Some(doc_id),
+            child_win_proxy,
+            JsValue::from_handle(child_doc),
+            child_loc,
+        )?)
+    } else {
+        None
+    };
+
     let result = run_three_phases(vm, &ancestors, &handle, event_type, bubbles, event_obj);
+    if let Some(prev) = saved {
+        restore_window_globals(vm, prev);
+    }
     set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
     sync_source_event(vm, source_obj, event_obj, target_obj);
     result

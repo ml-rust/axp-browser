@@ -210,12 +210,21 @@ async fn drive_bench_session(
         return Ok(st.report(&opts.url, "ok", None));
     };
 
+    let mut last_raf = Instant::now();
     loop {
         if let Some(text) = check_wait_selector(adapter, frame_id, wait_sel, opts.numeric).await? {
             return Ok(st.report(&opts.url, "ok", Some(text)));
         }
-        if Instant::now() >= st.deadline {
+        let now = Instant::now();
+        if now >= st.deadline {
             return Ok(st.report(&opts.url, "timeout", None));
+        }
+        if st.pending_raf > 0 {
+            let next_vsync = last_raf + Duration::from_millis(TICK_ADVANCE_MS);
+            if next_vsync > now {
+                tokio::time::sleep((next_vsync - now).min(st.deadline - now)).await;
+            }
+            last_raf = Instant::now();
         }
         step_tick(adapter, frame_id, &mut st).await?;
         tokio::task::yield_now().await;

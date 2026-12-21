@@ -447,18 +447,18 @@ fn install_geometry_apis(vm: &mut Vm, doc: Handle, el_proto: Handle) -> EcmaResu
 
 fn el_get_bcr(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    let env = current_media_env(vm);
     let (sx, sy) = with_bridge(vm, |s| s.scroll_to.unwrap_or((0.0, 0.0))).unwrap_or((0.0, 0.0));
-    let rect = compute_doc_layout(vm, handle.doc_id, |_, tree| {
-        tree.bounding_client_rect(handle.slot, sx, sy)
+    let (x, y, w, h) = compute_doc_layout(vm, handle.doc_id, |dom, tree| {
+        let (rx, ry, mut rw, mut rh) = tree
+            .bounding_client_rect(handle.slot, sx, sy)
+            .map_or((0.0, 0.0, 0.0, 0.0), |r| (r.x, r.y, r.width, r.height));
+        if let Some(node) = dom.get(handle.slot) {
+            rw = rw.max(fallback_dim(node, true, &env));
+            rh = rh.max(fallback_dim(node, false, &env));
+        }
+        (f64::from(rx), f64::from(ry), f64::from(rw), f64::from(rh))
     })?;
-    let (x, y, w, h) = rect.map_or((0.0, 0.0, 0.0, 0.0), |r| {
-        (
-            f64::from(r.x),
-            f64::from(r.y),
-            f64::from(r.width),
-            f64::from(r.height),
-        )
-    });
     let obj = alloc_object(vm)?;
     for (k, v) in [
         ("x", x),
@@ -475,21 +475,55 @@ fn el_get_bcr(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     Ok(JsValue::from_handle(obj))
 }
 
+fn is_root_box(node: &crate::dom::NodeSlot) -> bool {
+    node.tag()
+        .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("html"))
+}
+
+fn fallback_dim(node: &crate::dom::NodeSlot, is_width: bool, env: &crate::css::MediaEnv) -> f32 {
+    let attr_name = if is_width { "width" } else { "height" };
+    if let Some(attr_px) = node
+        .attr(attr_name)
+        .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok())
+        .filter(|&v| v > 0.0)
+    {
+        return attr_px;
+    }
+    if is_root_box(node) {
+        return if is_width {
+            env.viewport_width
+        } else {
+            env.viewport_height
+        };
+    }
+    0.0
+}
+
 fn el_metric(vm: &mut Vm, this: JsValue, kind: u8) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let val = compute_doc_layout(vm, handle.doc_id, |_, tree| match kind {
-        0 => tree.offset_metrics(handle.slot).map(|m| m.offset_top),
-        1 => tree.offset_metrics(handle.slot).map(|m| m.offset_left),
-        2 => tree.offset_metrics(handle.slot).map(|m| m.offset_width),
-        3 => tree.offset_metrics(handle.slot).map(|m| m.offset_height),
-        4 => tree.client_metrics(handle.slot).map(|m| m.client_top),
-        5 => tree.client_metrics(handle.slot).map(|m| m.client_left),
-        6 => tree.client_metrics(handle.slot).map(|m| m.client_width),
-        7 => tree.client_metrics(handle.slot).map(|m| m.client_height),
-        8 => tree.scroll_metrics(handle.slot).map(|m| m.scroll_width),
-        _ => tree.scroll_metrics(handle.slot).map(|m| m.scroll_height),
+    let env = current_media_env(vm);
+    let val = compute_doc_layout(vm, handle.doc_id, |dom, tree| {
+        let raw = match kind {
+            0 => tree.offset_metrics(handle.slot).map(|m| m.offset_top),
+            1 => tree.offset_metrics(handle.slot).map(|m| m.offset_left),
+            2 => tree.offset_metrics(handle.slot).map(|m| m.offset_width),
+            3 => tree.offset_metrics(handle.slot).map(|m| m.offset_height),
+            4 => tree.client_metrics(handle.slot).map(|m| m.client_top),
+            5 => tree.client_metrics(handle.slot).map(|m| m.client_left),
+            6 => tree.client_metrics(handle.slot).map(|m| m.client_width),
+            7 => tree.client_metrics(handle.slot).map(|m| m.client_height),
+            8 => tree.scroll_metrics(handle.slot).map(|m| m.scroll_width),
+            _ => tree.scroll_metrics(handle.slot).map(|m| m.scroll_height),
+        }
+        .unwrap_or(0.0);
+        if !matches!(kind, 2 | 3 | 6 | 7 | 8 | 9) {
+            return raw;
+        }
+        let is_width = matches!(kind, 2 | 6 | 8);
+        dom.get(handle.slot)
+            .map_or(raw, |node| raw.max(fallback_dim(node, is_width, &env)))
     })?;
-    Ok(js_num(f64::from(val.unwrap_or(0.0))))
+    Ok(js_num(f64::from(val)))
 }
 
 fn el_offset_parent(vm: &mut Vm, this: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
