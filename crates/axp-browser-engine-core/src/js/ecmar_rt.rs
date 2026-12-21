@@ -386,22 +386,39 @@ pub fn arg_bool(vm: &Vm, args: &[JsValue], idx: usize) -> bool {
     args.get(idx).copied().is_some_and(|val| vm.is_truthy(val))
 }
 
-/// Build a structured `DOMException`-shaped JS object with `.name`, `.message`, and `toString()`.
-pub fn make_dom_exception_obj(vm: &mut Vm, name: &str, msg: &str) -> EcmaResult<JsValue> {
-    let proto = vm
-        .get_global("DOMException")
-        .and_then(|v| v.as_handle())
-        .and_then(|ctor| get_prop(vm, ctor, "prototype").ok())
-        .and_then(|p| p.as_handle())
-        .filter(|h| h.kind() == ecmar::HeapKind::Object)
-        .or_else(|| vm.object_proto());
-    let obj = alloc_object_with_proto(vm, proto)?;
+/// Cached `DOMException.prototype` handle stored in VM host state.
+#[derive(Debug, Clone, Copy)]
+pub struct DomExceptionProto(pub Handle);
+
+/// Populate `.name`, `.message`, and `toString()` on an existing `DOMException` object.
+pub fn populate_dom_exception_obj(
+    vm: &mut Vm,
+    obj: Handle,
+    name: &str,
+    msg: &str,
+) -> EcmaResult<JsValue> {
     let name_val = js_str(vm, name)?;
     let msg_val = js_str(vm, msg)?;
     set_prop(vm, obj, "name", name_val)?;
     set_prop(vm, obj, "message", msg_val)?;
     define_method(vm, obj, "toString", Box::new(dom_exception_to_string))?;
     Ok(JsValue::from_handle(obj))
+}
+
+/// Build a structured `DOMException`-shaped JS object with `.name`, `.message`, and `toString()`.
+pub fn make_dom_exception_obj(vm: &mut Vm, name: &str, msg: &str) -> EcmaResult<JsValue> {
+    let proto = vm
+        .host_state::<DomExceptionProto>()
+        .map(|p| p.0)
+        .or_else(|| {
+            vm.get_global("DOMException")
+                .and_then(|v| vm.get_property(v, "prototype").ok())
+                .and_then(|p| p.as_handle())
+                .filter(|h| h.kind() == ecmar::HeapKind::Object)
+        })
+        .or_else(|| vm.object_proto());
+    let obj = alloc_object_with_proto(vm, proto)?;
+    populate_dom_exception_obj(vm, obj, name, msg)
 }
 
 fn dom_exception_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

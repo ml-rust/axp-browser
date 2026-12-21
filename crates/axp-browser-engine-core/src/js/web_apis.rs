@@ -746,14 +746,25 @@ pub(crate) fn drain_timers(
 }
 
 fn install_dom_exception(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
-    let (ctor_h, _proto) = vm.create_constructor(Box::new(dom_exception_ctor))?;
+    let (ctor_h, proto) = vm.create_constructor(Box::new(dom_exception_ctor))?;
+    if let Some(err_proto) = vm
+        .get_global("Error")
+        .and_then(|v| vm.get_property(v, "prototype").ok())
+        .and_then(|p| p.as_handle())
+        .filter(|h| h.kind() == ecmar::HeapKind::Object)
+        && let Some(ecmar::HeapObject::Object(o)) = vm.heap.get_mut(proto)
+    {
+        o.proto = Some(err_proto);
+    }
+    vm.set_host_state(crate::js::ecmar_rt::DomExceptionProto(proto));
     let ctor = JsValue::from_handle(ctor_h);
+    let _ = vm.set_property(ctor, "prototype", JsValue::from_handle(proto));
     set_prop(vm, window_obj, "DOMException", ctor)?;
     vm.set_global("DOMException", ctor);
     Ok(())
 }
 
-fn dom_exception_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+fn dom_exception_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let message = if arg(args, 0).is_undefined() {
         String::new()
@@ -769,5 +780,12 @@ fn dom_exception_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
         check_string_limit(&s, max_bytes, "DOMException name")?;
         s
     };
-    make_dom_exception_obj(vm, &name, &message)
+    if let Some(obj) = this
+        .as_handle()
+        .filter(|h| h.kind() == ecmar::HeapKind::Object)
+    {
+        crate::js::ecmar_rt::populate_dom_exception_obj(vm, obj, &name, &message)
+    } else {
+        make_dom_exception_obj(vm, &name, &message)
+    }
 }

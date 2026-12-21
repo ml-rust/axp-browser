@@ -10,7 +10,7 @@ use url::Url;
 use crate::js::backend::JsFetchResponse;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    arg, arg_opt_str, arg_str, get_prop, get_this_data, get_vm_data, js_str, make_pending_promise,
+    arg, arg_opt_str, arg_str, get_prop, get_this_data, get_vm_data, make_pending_promise,
     make_rejected_promise, make_resolved_promise, make_type_error_obj, set_vm_data, type_error,
 };
 use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object, reject_type_error};
@@ -109,7 +109,11 @@ pub(crate) fn global_fetch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
     };
 
     if aborted {
-        let reason = js_str(vm, "AbortError: The operation was aborted.")?;
+        let reason = crate::js::ecmar_rt::make_dom_exception_obj(
+            vm,
+            "AbortError",
+            "The operation was aborted.",
+        )?;
         return make_rejected_promise(vm, reason);
     }
 
@@ -138,7 +142,11 @@ pub(crate) fn global_fetch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
     })?;
     match cached {
         Some(resp) if resp.timed_out => {
-            let reason = js_str(vm, "TimeoutError: The operation timed out.")?;
+            let reason = crate::js::ecmar_rt::make_dom_exception_obj(
+                vm,
+                "TimeoutError",
+                "The operation timed out.",
+            )?;
             make_rejected_promise(vm, reason)
         }
         Some(resp) if resp.status == 0 => reject_type_error("fetch network error", vm),
@@ -306,7 +314,11 @@ pub(crate) fn resolve_pending_fetch_promises(vm: &mut Vm) -> EcmaResult<usize> {
     for (entry, mut resp) in ready {
         let _ = crate::js::iframe_lifecycle::with_child_frame_globals(vm, entry.doc_id, |vm| {
             if resp.timed_out {
-                let reason = js_str(vm, "TimeoutError: The operation timed out.")?;
+                let reason = crate::js::ecmar_rt::make_dom_exception_obj(
+                    vm,
+                    "TimeoutError",
+                    "The operation timed out.",
+                )?;
                 let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
             } else if resp.status == 0 {
                 let reason = make_type_error_obj(vm, "fetch network error")?;
