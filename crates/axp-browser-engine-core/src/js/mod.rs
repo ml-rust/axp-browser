@@ -18,7 +18,7 @@ mod event_ctors;
 mod events;
 mod fetch_api;
 mod fetch_response;
-mod focus_forms;
+pub(crate) mod focus_forms;
 mod history;
 mod iframe;
 mod iframe_isolated;

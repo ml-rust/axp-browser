@@ -547,6 +547,11 @@ impl FrameJsRealm {
         } else {
             HashMap::new()
         };
+        let dialogs = self
+            .realm
+            .as_mut()
+            .map(|r| crate::js::focus_forms::drain_vm_dialogs(r.vm_mut()))
+            .unwrap_or_default();
         let Some(shared) = self.bridge_state.as_ref() else {
             return Err(CoreEngineError::Script(
                 "JS realm bridge state missing after turn".to_owned(),
@@ -573,6 +578,7 @@ impl FrameJsRealm {
             pending_fetches: std::mem::take(&mut guard.pending_fetches),
             default_prevented,
             canvas_frames,
+            dialogs,
         })
     }
 }

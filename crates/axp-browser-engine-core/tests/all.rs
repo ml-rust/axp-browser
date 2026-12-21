@@ -3263,3 +3263,221 @@ async fn allow_jit_false_disables_wasm_lazily_with_security_error()
     );
     Ok(())
 }
+
+async fn open_test_page(
+    renderer: &mut CoreRenderer,
+    url: &str,
+    html: &str,
+) -> Result<(u64, u64, u64), Box<dyn std::error::Error>> {
+    let open = renderer
+        .handle_command(HostToRenderer::OpenUrl {
+            tab_id: 1,
+            url: url.to_owned(),
+            html: Some(html.to_owned()),
+            local_storage_seed: Vec::new(),
+        })
+        .await;
+    match open {
+        RendererToHost::Navigated {
+            frame_id,
+            origin_id,
+            document_epoch,
+            ..
+        } => Ok((frame_id, origin_id, document_epoch)),
+        other => Err(format!("unexpected OpenUrl reply: {other:?}").into()),
+    }
+}
+
+async fn find_node_ref(
+    renderer: &mut CoreRenderer,
+    frame_id: u64,
+    query: &str,
+) -> Result<(u32, u32), Box<dyn std::error::Error>> {
+    let found = renderer
+        .handle_command(HostToRenderer::Find {
+            frame_id,
+            query: query.to_owned(),
+            limit: 4,
+        })
+        .await;
+    match found {
+        RendererToHost::FindResult { matches, .. } => matches
+            .first()
+            .map(|m| (m.slot_index, m.slot_generation))
+            .ok_or_else(|| format!("node `{query}` not found").into()),
+        other => Err(format!("unexpected Find reply: {other:?}").into()),
+    }
+}
+
+async fn run_act(
+    renderer: &mut CoreRenderer,
+    ids: (u64, u64, u64),
+    target: (u32, u32),
+    op: axp_browser_ipc::WireActionOp,
+) -> RendererToHost {
+    renderer
+        .handle_command(HostToRenderer::Act {
+            frame_id: ids.0,
+            origin_id: ids.1,
+            document_epoch: ids.2,
+            control_generation: 0,
+            slot_index: target.0,
+            slot_generation: target.1,
+            op,
+        })
+        .await
+}
+
+#[tokio::test]
+async fn unit3_action_ops_interactability_and_scroll() -> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_ipc::WireActionOp;
+
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html><html><body>
+        <button id="btn">Click</button>
+        <input id="ro" readonly value="fixed">
+        <div inert><button id="inert-btn">Blocked</button></div>
+        <select id="sel"><option value="a">A</option><option value="b">B</option></select>
+    </body></html>"#;
+    let ids = open_test_page(&mut renderer, "https://example.test/u3", html).await?;
+
+    let btn = find_node_ref(&mut renderer, ids.0, "Click").await?;
+    let ro = find_node_ref(&mut renderer, ids.0, "fixed").await?;
+    let inert = find_node_ref(&mut renderer, ids.0, "Blocked").await?;
+    let sel = find_node_ref(&mut renderer, ids.0, "select").await?;
+
+    for op in [
+        WireActionOp::Hover,
+        WireActionOp::DoubleClick,
+        WireActionOp::RightClick,
+        WireActionOp::KeyDown {
+            key: "Enter".to_owned(),
+        },
+        WireActionOp::Scroll { dx: 0.0, dy: 40.0 },
+    ] {
+        let out = run_act(&mut renderer, ids, btn, op).await;
+        assert!(
+            matches!(out, RendererToHost::ActionOutcome { applied: true, .. }),
+            "expected applied:true, got {out:?}"
+        );
+    }
+
+    let sel_out = run_act(
+        &mut renderer,
+        ids,
+        sel,
+        WireActionOp::SelectOption {
+            value: "b".to_owned(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        sel_out,
+        RendererToHost::ActionOutcome { applied: true, .. }
+    ));
+
+    let bad_scroll = run_act(
+        &mut renderer,
+        ids,
+        btn,
+        WireActionOp::Scroll {
+            dx: f32::NAN,
+            dy: 0.0,
+        },
+    )
+    .await;
+    assert!(matches!(
+        bad_scroll,
+        RendererToHost::ActionOutcome { applied: false, .. }
+    ));
+
+    let ro_out = run_act(
+        &mut renderer,
+        ids,
+        ro,
+        WireActionOp::InputText {
+            text: "nope".to_owned(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        ro_out,
+        RendererToHost::ActionOutcome {
+            applied: false,
+            detail: Some(ref d),
+            ..
+        } if d.contains("readonly")
+    ));
+
+    let inert_out = run_act(&mut renderer, ids, inert, WireActionOp::Activate).await;
+    assert!(matches!(
+        inert_out,
+        RendererToHost::ActionOutcome {
+            applied: false,
+            detail: Some(ref d),
+            ..
+        } if d.contains("inert")
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unit3_js_dialogs_record_bounded_events_and_auto_dismiss()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_ipc::{WireActionOp, WireDialogKind};
+
+    let long_msg = "x".repeat(3_000);
+    let mut dom = axp_browser_engine_core::parse_html_chunked(&format!(
+        r#"<!doctype html><html><body><script>
+            alert("{long_msg}");
+            const c = confirm("sure?");
+            const p = prompt("name?", "anon");
+            console.log("c:" + c + "|p:" + p);
+        </script></body></html>"#
+    ));
+    let out = axp_browser_engine_core::execute_document_scripts(
+        &mut dom,
+        axp_browser_engine_core::JsLimits::default(),
+    )?;
+    assert_eq!(out.dialogs.len(), 3);
+    assert_eq!(out.dialogs[0].kind, WireDialogKind::Alert);
+    assert_eq!(out.dialogs[0].message.len(), 2_048);
+    assert!(out.dialogs[0].accepted);
+    assert_eq!(out.dialogs[1].kind, WireDialogKind::Confirm);
+    assert!(!out.dialogs[1].accepted);
+    assert_eq!(out.dialogs[2].kind, WireDialogKind::Prompt);
+    assert_eq!(out.dialogs[2].default_value.as_deref(), Some("anon"));
+    assert!(!out.dialogs[2].accepted);
+    assert!(out.console_logs.iter().any(|l| l == "c:false|p:null"));
+
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html><html><body>
+        <button id="d" onclick="alert('clicked!')">Trigger</button>
+    </body></html>"#;
+    let (fid, oid, epoch) = open_test_page(&mut renderer, "https://example.test/dlg", html).await?;
+    let (btn_s, btn_g) = find_node_ref(&mut renderer, fid, "Trigger").await?;
+    let reply = renderer
+        .handle_command(HostToRenderer::Act {
+            frame_id: fid,
+            origin_id: oid,
+            document_epoch: epoch,
+            control_generation: 0,
+            slot_index: btn_s,
+            slot_generation: btn_g,
+            op: WireActionOp::Activate,
+        })
+        .await;
+    match reply {
+        RendererToHost::ActionOutcome {
+            applied: true,
+            dialogs,
+            ..
+        } => {
+            assert_eq!(dialogs.len(), 1);
+            assert_eq!(dialogs[0].kind, WireDialogKind::Alert);
+            assert_eq!(dialogs[0].message, "clicked!");
+        }
+        other => return Err(format!("unexpected ActionOutcome: {other:?}").into()),
+    }
+    Ok(())
+}

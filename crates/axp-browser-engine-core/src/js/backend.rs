@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use axp_browser_ipc::WireDialogEvent;
 use ecmar::Vm;
 
 use crate::error::CoreEngineError;
@@ -171,6 +172,8 @@ pub struct JsRunOutcome {
     pub default_prevented: bool,
     /// Snapshot of allocated `<canvas>` 2D RGBA8 pixel buffers keyed by DOM slot index.
     pub canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
+    /// Recorded untrusted-web JS dialogs triggered during script or event execution.
+    pub dialogs: Vec<WireDialogEvent>,
 }
 
 /// Scheduling mode for draining `requestAnimationFrame` callbacks.

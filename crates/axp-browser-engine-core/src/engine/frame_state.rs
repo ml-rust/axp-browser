@@ -75,6 +75,7 @@ pub(super) struct FrameState {
     pub(super) js_epoch: u64,
     pub(super) js_actor: Option<JsRealmActor>,
     pub(super) allow_jit: bool,
+    pub(super) pending_dialogs: Vec<axp_browser_ipc::WireDialogEvent>,
     pub(super) cosmetic_selectors: Vec<String>,
 }
 
@@ -716,6 +717,15 @@ fn elapsed_us(start: std::time::Instant) -> u32 {
 const MAX_CONSOLE_LOGS: usize = 256;
 
 pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOutcome) {
+    if !outcome.dialogs.is_empty() {
+        frame
+            .pending_dialogs
+            .extend(outcome.dialogs.iter().cloned());
+        if frame.pending_dialogs.len() > crate::js::focus_forms::MAX_DIALOG_EVENTS {
+            let excess = frame.pending_dialogs.len() - crate::js::focus_forms::MAX_DIALOG_EVENTS;
+            frame.pending_dialogs.drain(..excess);
+        }
+    }
     if !outcome.console_logs.is_empty() {
         frame
             .console_logs

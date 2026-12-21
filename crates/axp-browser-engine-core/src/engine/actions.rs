@@ -51,30 +51,229 @@ impl CoreRenderer {
         match op {
             WireActionOp::InputText { text } => self.apply_input_text(frame_id, slot_index, text),
             WireActionOp::Activate => self.apply_activate(frame_id, slot_index, &frame_url),
-            WireActionOp::Focus => self.apply_focus(frame_id),
+            WireActionOp::Focus => self.apply_focus(frame_id, slot_index),
             WireActionOp::Scroll { dx, dy } => self.apply_scroll(frame_id, dx, dy),
+            WireActionOp::Hover => self.apply_pointer_event(frame_id, slot_index, "hover"),
+            WireActionOp::DoubleClick => self.apply_pointer_event(frame_id, slot_index, "dblclick"),
+            WireActionOp::RightClick => {
+                self.apply_pointer_event(frame_id, slot_index, "contextmenu")
+            }
+            WireActionOp::SelectOption { value } => {
+                self.apply_select_option(frame_id, slot_index, value)
+            }
+            WireActionOp::KeyDown { key } => self.apply_key_down(frame_id, slot_index, key),
         }
         .or_else(|err| match err {
             CoreEngineError::ActionRejected(msg) => Ok(RendererToHost::ActionOutcome {
                 applied: false,
                 mutation_seq,
                 detail: Some(msg),
+                dialogs: self.take_frame_dialogs(frame_id),
             }),
             other => Err(other),
         })
     }
 
-    fn apply_focus(&mut self, frame_id: u64) -> Result<RendererToHost, CoreEngineError> {
+    fn take_frame_dialogs(&mut self, frame_id: u64) -> Vec<axp_browser_ipc::WireDialogEvent> {
+        self.frames
+            .get_mut(&frame_id)
+            .map(|f| std::mem::take(&mut f.pending_dialogs))
+            .unwrap_or_default()
+    }
+
+    fn apply_focus(
+        &mut self,
+        frame_id: u64,
+        slot_index: u32,
+    ) -> Result<RendererToHost, CoreEngineError> {
         let frame = self
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let slot_gen = frame.dom.get(slot_index).map_or(0, |slot| slot.generation);
+        frame.focused_slot = Some((slot_index, slot_gen));
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let _ = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "focus",
+            false,
+            false,
+            None,
+            &self.fetch_cache,
+            local_storage,
+        );
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
         Ok(RendererToHost::ActionOutcome {
             applied: true,
             mutation_seq: frame.mutation_seq,
             detail: None,
+            dialogs: std::mem::take(&mut frame.pending_dialogs),
+        })
+    }
+
+    fn apply_pointer_event(
+        &mut self,
+        frame_id: u64,
+        slot_index: u32,
+        event_kind: &str,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        let slot_gen = {
+            let frame = self
+                .frames
+                .get(&frame_id)
+                .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+            check_activation_hit_test(frame, slot_index)?;
+            frame.dom.get(slot_index).map_or(0, |slot| slot.generation)
+        };
+        let frame = self
+            .frames
+            .get_mut(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        if event_kind == "hover" {
+            frame.hovered_slot = Some((slot_index, slot_gen));
+            let _ = dispatch_dom_event_to_frame(
+                frame,
+                slot_index,
+                slot_gen,
+                "mouseover",
+                true,
+                true,
+                None,
+                &self.fetch_cache,
+                local_storage,
+            );
+            let _ = dispatch_dom_event_to_frame(
+                frame,
+                slot_index,
+                slot_gen,
+                "mousemove",
+                true,
+                true,
+                None,
+                &self.fetch_cache,
+                local_storage,
+            );
+        } else {
+            let _ = dispatch_dom_event_to_frame(
+                frame,
+                slot_index,
+                slot_gen,
+                event_kind,
+                true,
+                true,
+                None,
+                &self.fetch_cache,
+                local_storage,
+            );
+        }
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
+        Ok(RendererToHost::ActionOutcome {
+            applied: true,
+            mutation_seq: frame.mutation_seq,
+            detail: None,
+            dialogs: std::mem::take(&mut frame.pending_dialogs),
+        })
+    }
+
+    fn apply_select_option(
+        &mut self,
+        frame_id: u64,
+        slot_index: u32,
+        value: String,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        let frame = self
+            .frames
+            .get_mut(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let Some(slot) = frame.dom.get(slot_index) else {
+            return Err(CoreEngineError::ActionRejected(
+                "target slot missing".to_owned(),
+            ));
+        };
+        if !matches!(&slot.kind, NodeKind::Element { tag } if tag == "select") {
+            return Err(CoreEngineError::ActionRejected(
+                "SelectOption requires a select element".to_owned(),
+            ));
+        }
+        let slot_gen = slot.generation;
+        frame.dom.set_value(slot_index, value);
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let _ = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "input",
+            true,
+            false,
+            None,
+            &self.fetch_cache,
+            local_storage,
+        );
+        let _ = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "change",
+            true,
+            false,
+            None,
+            &self.fetch_cache,
+            local_storage,
+        );
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
+        Ok(RendererToHost::ActionOutcome {
+            applied: true,
+            mutation_seq: frame.mutation_seq,
+            detail: None,
+            dialogs: std::mem::take(&mut frame.pending_dialogs),
+        })
+    }
+
+    fn apply_key_down(
+        &mut self,
+        frame_id: u64,
+        slot_index: u32,
+        key: String,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        if key.is_empty() || key.len() > 64 {
+            return Err(CoreEngineError::ActionRejected(
+                "KeyDown key must be 1..=64 bytes".to_owned(),
+            ));
+        }
+        let frame = self
+            .frames
+            .get_mut(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let slot_gen = frame.dom.get(slot_index).map_or(0, |slot| slot.generation);
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let _ = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "keydown",
+            true,
+            true,
+            Some(&key),
+            &self.fetch_cache,
+            local_storage,
+        );
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
+        Ok(RendererToHost::ActionOutcome {
+            applied: true,
+            mutation_seq: frame.mutation_seq,
+            detail: None,
+            dialogs: std::mem::take(&mut frame.pending_dialogs),
         })
     }
 
@@ -84,6 +283,11 @@ impl CoreRenderer {
         dx: f32,
         dy: f32,
     ) -> Result<RendererToHost, CoreEngineError> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Err(CoreEngineError::ActionRejected(
+                "scroll delta must be finite".to_owned(),
+            ));
+        }
         let frame = self
             .frames
             .get_mut(&frame_id)
@@ -97,6 +301,7 @@ impl CoreRenderer {
             applied: true,
             mutation_seq: frame.mutation_seq,
             detail: None,
+            dialogs: std::mem::take(&mut frame.pending_dialogs),
         })
     }
 
@@ -121,6 +326,11 @@ impl CoreRenderer {
         ) {
             return Err(CoreEngineError::ActionRejected(
                 "InputText requires an input or textarea node".to_owned(),
+            ));
+        }
+        if slot.disabled || slot.attr("readonly").is_some() {
+            return Err(CoreEngineError::ActionRejected(
+                "target node is disabled or readonly".to_owned(),
             ));
         }
 
@@ -157,6 +367,7 @@ impl CoreRenderer {
             applied: true,
             mutation_seq: frame.mutation_seq,
             detail: Some("input applied with IME sequence".to_owned()),
+            dialogs: std::mem::take(&mut frame.pending_dialogs),
         })
     }
 
@@ -221,6 +432,7 @@ impl CoreRenderer {
             applied: true,
             mutation_seq: frame.mutation_seq,
             detail: None,
+            dialogs: std::mem::take(&mut frame.pending_dialogs),
         })
     }
 }
@@ -237,6 +449,8 @@ fn validate_act_target(
     } else if let Some(slot) = frame.dom.get_checked(slot_index, slot_generation) {
         if slot.disabled {
             Some("target node is disabled")
+        } else if frame.dom.ancestor_with_attr(slot_index, "inert").is_some() {
+            Some("target node is inert")
         } else if !frame.layout.is_rendered(slot_index) {
             Some("target node is hidden or not rendered")
         } else {
@@ -249,6 +463,7 @@ fn validate_act_target(
         applied: false,
         mutation_seq: frame.mutation_seq,
         detail: Some(detail.to_owned()),
+        dialogs: Vec::new(),
     })
 }
 
@@ -265,16 +480,14 @@ fn check_activation_hit_test(frame: &FrameState, slot_index: u32) -> Result<(), 
             if hit == slot_index || is_descendant_of(&frame.dom, hit, slot_index) {
                 Ok(())
             } else {
-                Err(CoreEngineError::ActionRejected(format!(
-                    "target occluded by node {hit}"
-                )))
+                Err(CoreEngineError::ActionRejected(
+                    "target occluded by another element".to_owned(),
+                ))
             }
         }
-        HitTestOutcome::BlockedByInert {
-            slot_index: blocker,
-        } => Err(CoreEngineError::ActionRejected(format!(
-            "target blocked by inert or disabled node {blocker}"
-        ))),
+        HitTestOutcome::BlockedByInert { .. } => Err(CoreEngineError::ActionRejected(
+            "target blocked by inert or disabled element".to_owned(),
+        )),
         HitTestOutcome::Miss => Err(CoreEngineError::ActionRejected(
             "target hit test missed".to_owned(),
         )),

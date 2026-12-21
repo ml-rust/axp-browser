@@ -328,6 +328,7 @@ fn run_script_items_with_partial(
         });
 
     let canvas_frames = crate::js::web_std::snapshot_canvas_frames(realm.vm_mut());
+    let dialogs = crate::js::focus_forms::drain_vm_dialogs(realm.vm_mut());
 
     // Drop the realm before extracting the DOM so no Rc clones remain in host state.
     drop(realm);
@@ -340,9 +341,11 @@ fn run_script_items_with_partial(
         eval_res,
         &watchdog,
         canvas_frames,
+        dialogs,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_script_outcome(
     dom: &mut SlabDom,
     storage: Option<StoragePair<'_>>,
@@ -351,6 +354,7 @@ fn extract_script_outcome(
     eval_res: Result<(), CoreEngineError>,
     watchdog: &WatchdogTimer,
     canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
+    dialogs: Vec<axp_browser_ipc::WireDialogEvent>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     match shared.try_borrow_mut() {
         Ok(mut guard) => {
@@ -370,6 +374,7 @@ fn extract_script_outcome(
                 pending_fetches: std::mem::take(&mut guard.pending_fetches),
                 default_prevented: false,
                 canvas_frames,
+                dialogs,
             };
             let err = eval_res.err().or_else(|| watchdog.check().err());
             (outcome, err)

@@ -75,27 +75,7 @@ fn install_window_lifecycle_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> 
         "open",
         Box::new(|vm, args| window_open(vm, js_undef(), args)),
     )?;
-    define_method(
-        vm,
-        window,
-        "alert",
-        Box::new(|_vm, _this, _args| Ok(js_undef())),
-    )?;
-    vm.register_host_fn("alert", Box::new(|_vm, _args| Ok(js_undef())))?;
-    define_method(
-        vm,
-        window,
-        "confirm",
-        Box::new(|_vm, _this, _args| Ok(js_bool(false))),
-    )?;
-    vm.register_host_fn("confirm", Box::new(|_vm, _args| Ok(js_bool(false))))?;
-    define_method(
-        vm,
-        window,
-        "prompt",
-        Box::new(|_vm, _this, _args| Ok(js_null())),
-    )?;
-    vm.register_host_fn("prompt", Box::new(|_vm, _args| Ok(js_null())))?;
+    super::dialogs::install_dialog_handlers(vm, window)?;
     Ok(())
 }
 
