@@ -13,4 +13,5 @@ mod observe_cache;
 pub(crate) mod query;
 mod schemas;
 
+pub use challenge::{detect_challenge_interstitial, detect_challenge_interstitial_multi};
 pub use schemas::{BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider};

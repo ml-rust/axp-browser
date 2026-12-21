@@ -14,7 +14,10 @@ mod tab_history;
 mod transport;
 
 pub use options::BrowserServerOptions;
-pub use provider::{BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider};
+pub use provider::{
+    BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider,
+    detect_challenge_interstitial, detect_challenge_interstitial_multi,
+};
 #[cfg(target_os = "linux")]
 pub use sideband_loop::{
     DEFAULT_SIDEBAND_CAPTURE_HEIGHT, DEFAULT_SIDEBAND_CAPTURE_WIDTH, run_sideband_accept_loop,

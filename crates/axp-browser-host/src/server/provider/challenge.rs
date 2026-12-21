@@ -6,18 +6,16 @@ use axp_browser_ipc::WireNodeEntry;
 ///
 /// Requires compound vendor + challenge cues so normal pages, 403/404 responses, or articles
 /// merely mentioning `"captcha"` return `None`.
-#[cfg(test)]
-pub(super) fn detect_challenge_interstitial(
-    url: &str,
-    nodes: &[WireNodeEntry],
-) -> Option<&'static str> {
+#[must_use]
+pub fn detect_challenge_interstitial(url: &str, nodes: &[WireNodeEntry]) -> Option<&'static str> {
     detect_challenge_interstitial_multi(url, &[nodes])
 }
 
 /// Inspect root and child-frame semantic node slices and URL for explicit anti-bot interstitials.
 ///
 /// Pre-sizes a single lowercase buffer across all slices to avoid per-node allocations.
-pub(super) fn detect_challenge_interstitial_multi(
+#[must_use]
+pub fn detect_challenge_interstitial_multi(
     url: &str,
     node_slices: &[&[WireNodeEntry]],
 ) -> Option<&'static str> {
