@@ -1,7 +1,7 @@
 //! TLS client configuration and HTTP/2-to-HTTP/1.1 fallback helpers for [`crate::NetworkClient`].
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axp_browser_proto::TlsCertSummary;
@@ -13,8 +13,11 @@ use tokio_rustls::TlsConnector;
 
 use crate::client_http::{RequestOptions, TargetUrl, build_request, send_http1, send_http2};
 use crate::client_pool::H2Pool;
-use crate::client_proxy::connect_checked_tcp;
+use crate::client_proxy::{
+    ProxyConfig, connect_checked_tcp, dial_proxy_stream, establish_connect_tunnel,
+};
 use crate::error::NetError;
+use crate::ssrf::IpFilterPolicy;
 use crate::tls_info::extract_tls_summary;
 
 pub(crate) type HttpHopResponse = (u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>);
@@ -34,6 +37,27 @@ pub(crate) struct TlsRequestCtx<'a> {
     pub(crate) connect_timeout: Duration,
     pub(crate) max_body_bytes: usize,
     pub(crate) is_hsts: bool,
+}
+
+pub(crate) fn default_root_store() -> Arc<RootCertStore> {
+    static DEFAULT_ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    Arc::clone(DEFAULT_ROOTS.get_or_init(|| {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(root_store)
+    }))
+}
+
+pub(crate) fn default_tls_configs()
+-> Result<(Arc<rustls::ClientConfig>, Arc<rustls::ClientConfig>), NetError> {
+    static DEFAULT_CONFIGS: OnceLock<(Arc<rustls::ClientConfig>, Arc<rustls::ClientConfig>)> =
+        OnceLock::new();
+    if let Some(configs) = DEFAULT_CONFIGS.get() {
+        return Ok((Arc::clone(&configs.0), Arc::clone(&configs.1)));
+    }
+    let built = build_tls_configs(&default_root_store())?;
+    let cached = DEFAULT_CONFIGS.get_or_init(|| built);
+    Ok((Arc::clone(&cached.0), Arc::clone(&cached.1)))
 }
 
 pub(crate) fn build_tls_configs(
@@ -141,6 +165,43 @@ pub(crate) async fn execute_tls_once(
             resp_body,
             tls_summary,
         ))))
+    }
+}
+
+pub(crate) async fn execute_proxy_tls_hop(
+    tcp: TcpStream,
+    proxy: &ProxyConfig,
+    ip_policy: IpFilterPolicy,
+    tls_config: &Arc<rustls::ClientConfig>,
+    http1_only_tls_config: &Arc<rustls::ClientConfig>,
+    ctx: &TlsRequestCtx<'_>,
+) -> Result<HttpHopResponse, NetError> {
+    let mut tcp = tcp;
+    establish_connect_tunnel(
+        &mut tcp,
+        ctx.target,
+        proxy.auth_header.as_deref(),
+        ctx.connect_timeout,
+    )
+    .await?;
+    match execute_tls_once(tcp, tls_config, true, ctx, None).await? {
+        TlsHopOutcome::Completed(res) => Ok(*res),
+        TlsHopOutcome::RetryHttp1 => {
+            let mut fallback_tcp = dial_proxy_stream(proxy, ip_policy, ctx.connect_timeout).await?;
+            establish_connect_tunnel(
+                &mut fallback_tcp,
+                ctx.target,
+                proxy.auth_header.as_deref(),
+                ctx.connect_timeout,
+            )
+            .await?;
+            match execute_tls_once(fallback_tcp, http1_only_tls_config, false, ctx, None).await? {
+                TlsHopOutcome::Completed(res) => Ok(*res),
+                TlsHopOutcome::RetryHttp1 => Err(NetError::Http(
+                    "HTTP/1.1 fallback unexpectedly negotiated HTTP/2".to_owned(),
+                )),
+            }
+        }
     }
 }
 

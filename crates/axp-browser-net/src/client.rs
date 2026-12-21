@@ -21,11 +21,11 @@ use crate::client_privacy::{
     apply_redirect_method_rewrite, find_header_value, is_hsts_host,
 };
 use crate::client_proxy::{
-    ProxyConfig, connect_checked_tcp, dial_proxy_stream, establish_connect_tunnel, parse_proxy_url,
-    with_proxy_auth,
+    ProxyConfig, connect_checked_tcp, dial_proxy_stream, parse_proxy_url, with_proxy_auth,
 };
 use crate::client_tls::{
-    TlsHopOutcome, TlsRequestCtx, build_tls_configs, execute_direct_tls_hop, execute_tls_once,
+    TlsRequestCtx, build_tls_configs, default_root_store, default_tls_configs,
+    execute_direct_tls_hop, execute_proxy_tls_hop,
 };
 use crate::content_encoding::decode_response_headers_and_body;
 use crate::cookies::{ClearSiteDataDirective, Cookie, CookieJar};
@@ -161,9 +161,19 @@ pub struct NetworkClient {
 impl NetworkClient {
     /// Construct a client trusting Mozilla root certificates from `webpki-roots`.
     pub fn new(config: NetworkClientConfig) -> Result<Self, NetError> {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Self::with_custom_roots(config, root_store)
+        let proxy = match config.proxy_url.as_deref() {
+            Some(proxy_url) => Some(parse_proxy_url(proxy_url)?),
+            None => None,
+        };
+        let root_store = default_root_store();
+        let (tls_config, http1_only_tls_config) = default_tls_configs()?;
+        Ok(Self::from_parts(
+            config,
+            proxy,
+            root_store,
+            tls_config,
+            http1_only_tls_config,
+        ))
     }
 
     /// Construct a client with a custom TLS root store while keeping strict verification enabled.
@@ -177,7 +187,23 @@ impl NetworkClient {
         };
         let root_store = Arc::new(root_store);
         let (tls_config, http1_only_tls_config) = build_tls_configs(&root_store)?;
-        Ok(Self {
+        Ok(Self::from_parts(
+            config,
+            proxy,
+            root_store,
+            tls_config,
+            http1_only_tls_config,
+        ))
+    }
+
+    fn from_parts(
+        config: NetworkClientConfig,
+        proxy: Option<ProxyConfig>,
+        root_store: Arc<RootCertStore>,
+        tls_config: Arc<rustls::ClientConfig>,
+        http1_only_tls_config: Arc<rustls::ClientConfig>,
+    ) -> Self {
+        Self {
             config,
             proxy,
             root_store,
@@ -193,7 +219,7 @@ impl NetworkClient {
             h3_client: None,
             h2_pool: Arc::new(H2Pool::new()),
             singleflight: Arc::new(SingleFlight::new()),
-        })
+        }
     }
 
     /// Attach an origin-partitioned [`CookieJar`] used when requests supply `cookie_context`.
@@ -598,49 +624,19 @@ impl NetworkClient {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             let _ = crate::ssrf::check_ip_allowed(ip, self.config.ip_policy)?;
         }
-        let mut tcp =
+        let tcp =
             dial_proxy_stream(proxy, self.config.ip_policy, self.config.connect_timeout).await?;
         if target.is_tls {
-            establish_connect_tunnel(
-                &mut tcp,
-                target,
-                proxy.auth_header.as_deref(),
-                self.config.connect_timeout,
-            )
-            .await?;
             let ctx = self.tls_request_ctx(target, method, headers, body, max_body_bytes);
-            return match execute_tls_once(tcp, &self.tls_config, true, &ctx, None).await? {
-                TlsHopOutcome::Completed(res) => Ok(*res),
-                TlsHopOutcome::RetryHttp1 => {
-                    let mut fallback_tcp = dial_proxy_stream(
-                        proxy,
-                        self.config.ip_policy,
-                        self.config.connect_timeout,
-                    )
-                    .await?;
-                    establish_connect_tunnel(
-                        &mut fallback_tcp,
-                        target,
-                        proxy.auth_header.as_deref(),
-                        self.config.connect_timeout,
-                    )
-                    .await?;
-                    match execute_tls_once(
-                        fallback_tcp,
-                        &self.http1_only_tls_config,
-                        false,
-                        &ctx,
-                        None,
-                    )
-                    .await?
-                    {
-                        TlsHopOutcome::Completed(res) => Ok(*res),
-                        TlsHopOutcome::RetryHttp1 => Err(NetError::Http(
-                            "HTTP/1.1 fallback unexpectedly negotiated HTTP/2".to_owned(),
-                        )),
-                    }
-                }
-            };
+            return execute_proxy_tls_hop(
+                tcp,
+                proxy,
+                self.config.ip_policy,
+                &self.tls_config,
+                &self.http1_only_tls_config,
+                &ctx,
+            )
+            .await;
         }
         let proxy_headers = with_proxy_auth(headers, proxy.auth_header.as_deref());
         let req = build_request(
