@@ -210,7 +210,7 @@ pub(crate) fn execute_script_items(
         match item {
             ScriptItem::ImportMap(_) => {}
             ScriptItem::Classic(source) => {
-                vm.eval_source(source)
+                vm.eval_source(source.strip_prefix('\u{FEFF}').unwrap_or(source))
                     .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
                 *scripts_executed = scripts_executed.saturating_add(1);
                 drain_all_microtasks_watched(shared, vm, Some(watchdog))?;

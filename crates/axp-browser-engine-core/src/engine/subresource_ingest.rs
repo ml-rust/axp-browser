@@ -121,9 +121,10 @@ impl CoreRenderer {
     }
 
     fn ingest_stylesheet_subresource(&mut self, completed: &CompletedSubresource) {
-        let Ok(css) = std::str::from_utf8(&completed.body) else {
+        let Ok(raw) = std::str::from_utf8(&completed.body) else {
             return;
         };
+        let css = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
         if css.trim().is_empty() {
             return;
         }
@@ -152,9 +153,10 @@ impl CoreRenderer {
         &mut self,
         completed: &CompletedSubresource,
     ) -> Vec<(String, Option<String>)> {
-        let Ok(source) = std::str::from_utf8(&completed.body) else {
+        let Ok(raw) = std::str::from_utf8(&completed.body) else {
             return Vec::new();
         };
+        let source = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
         if source.trim().is_empty() {
             return Vec::new();
         }
@@ -234,9 +236,10 @@ impl CoreRenderer {
         &mut self,
         completed: &CompletedSubresource,
     ) -> Vec<(String, Option<String>)> {
-        let Ok(html) = std::str::from_utf8(&completed.body) else {
+        let Ok(raw) = std::str::from_utf8(&completed.body) else {
             return Vec::new();
         };
+        let html = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
         let max_hints = self.max_subresource_hints();
         let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
             return Vec::new();

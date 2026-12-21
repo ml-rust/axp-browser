@@ -640,7 +640,7 @@ fn run_turn_with_watchdog(
 ) -> Result<String, CoreEngineError> {
     watchdog.check()?;
     let value = vm
-        .eval_source(script)
+        .eval_source(script.strip_prefix('\u{FEFF}').unwrap_or(script))
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
     let rendered = vm.format_value(value);
     drain_queues(state, vm, raf_mode, None, watchdog)?;
