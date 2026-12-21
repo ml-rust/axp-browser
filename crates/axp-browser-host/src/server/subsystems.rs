@@ -1,7 +1,7 @@
 //! Aggregated optional and core host subsystems wired onto [`BrowserServerState`].
 
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use axp_browser_ai::AiRouter;
 use axp_browser_ext::ExtensionBroker;
@@ -14,6 +14,7 @@ use crate::error::HostError;
 use crate::link_router::LinkRouter;
 use crate::os_keyring::{FallbackVaultKeyring, KeyringManager};
 use crate::permissions::AgentGrantBroker;
+use crate::vault::CredentialVault;
 
 const KEYRING_SYNC_SERVICE: &str = "axp-browser-sync-root-key";
 const KEYRING_PASSWORD_SERVICE: &str = "axp-browser-passwords";
@@ -50,6 +51,7 @@ pub struct HostSubsystems {
     ai_router: StdMutex<AiRouter>,
     sync: StdMutex<Option<SyncEngine<LocalDirBackend>>>,
     keyring: StdMutex<KeyringManager>,
+    vault: StdMutex<Option<Arc<CredentialVault>>>,
 }
 
 impl HostSubsystems {
@@ -70,6 +72,7 @@ impl HostSubsystems {
             ai_router: StdMutex::new(AiRouter::new(AiMode::Disabled, None, None)),
             sync: StdMutex::new(None),
             keyring: StdMutex::new(KeyringManager::new(fallback)),
+            vault: StdMutex::new(None),
         })
     }
 
@@ -83,6 +86,25 @@ impl HostSubsystems {
     /// Enable or disable live [`AgentGrantBroker`] enforcement on provider handlers.
     pub fn set_enforce_agent_grants(&self, enabled: bool) {
         self.enforce_agent_grants.store(enabled, Ordering::Release);
+    }
+
+    /// Attach or detach the optional unlocked [`CredentialVault`].
+    pub fn set_vault(&self, vault: Option<Arc<CredentialVault>>) -> Result<(), HostError> {
+        let mut guard = self
+            .vault
+            .lock()
+            .map_err(|_| HostError::Server("vault lock poisoned".to_owned()))?;
+        *guard = vault;
+        Ok(())
+    }
+
+    /// Return the active unlocked [`CredentialVault`], if attached.
+    pub fn vault(&self) -> Result<Option<Arc<CredentialVault>>, HostError> {
+        let guard = self
+            .vault
+            .lock()
+            .map_err(|_| HostError::Server("vault lock poisoned".to_owned()))?;
+        Ok(guard.clone())
     }
 
     /// Return `true` when live [`AgentGrantBroker`] enforcement is enabled.

@@ -6567,3 +6567,465 @@ async fn unit5_navigate_and_tabs_list() -> TestResult {
 
     shutdown_test_unix_server(srv).await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cookies_set_get_and_clear_origin_scoped() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let set_a = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.cookies",
+        json!({
+            "action": "set",
+            "url": "https://a.test/login",
+            "name": "session",
+            "value": "alpha-123",
+            "secure": true,
+            "http_only": true,
+            "same_site": "strict"
+        }),
+    )
+    .await?;
+    assert_eq!(set_a["status"], "exited", "set_a failed: {set_a}");
+
+    let get_a = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.cookies",
+        json!({ "action": "get", "url": "https://a.test/" }),
+    )
+    .await?;
+    assert_eq!(get_a["status"], "exited");
+    let cookies_a = get_a["result"]["cookies"]
+        .as_array()
+        .ok_or("missing cookies array")?;
+    assert_eq!(cookies_a.len(), 1);
+    assert_eq!(cookies_a[0]["name"], "session");
+    assert_eq!(cookies_a[0]["value"], "alpha-123");
+    assert_eq!(cookies_a[0]["same_site"], "strict");
+
+    let get_b = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.cookies",
+        json!({ "action": "get", "url": "https://b.test/" }),
+    )
+    .await?;
+    assert_eq!(get_b["status"], "exited");
+    assert_eq!(
+        get_b["result"]["cookies"]
+            .as_array()
+            .ok_or("missing cookies array")?
+            .len(),
+        0
+    );
+
+    let cleared = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.cookies",
+        json!({ "action": "clear", "url": "https://a.test/" }),
+    )
+    .await?;
+    assert_eq!(cleared["status"], "exited");
+    assert_eq!(cleared["result"]["removed"], 1);
+
+    let get_after = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.cookies",
+        json!({ "action": "get", "url": "https://a.test/" }),
+    )
+    .await?;
+    assert_eq!(
+        get_after["result"]["cookies"]
+            .as_array()
+            .ok_or("missing cookies array")?
+            .len(),
+        0
+    );
+
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cookies_rejects_missing_grant_and_invalid_scheme() -> TestResult {
+    use axp_browser_host::BrowserServerOptions;
+    use serde_json::json;
+
+    let (srv, _state) = spawn_test_unix_server_with_options(BrowserServerOptions {
+        enforce_agent_grants: true,
+        ..BrowserServerOptions::default()
+    })
+    .await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let denied = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.cookies",
+        json!({ "action": "get", "url": "https://a.test/" }),
+    )
+    .await?;
+    assert_eq!(
+        denied["status"], "failed",
+        "expected grant denial: {denied}"
+    );
+    shutdown_test_unix_server(srv).await?;
+
+    let srv2 = spawn_test_unix_server().await?;
+    let (sid2, token2) = open_v1_session(&srv2.socket_path).await?;
+    for bad_url in ["file:///etc/passwd", "javascript:alert(1)"] {
+        let res = run_cap_job(
+            &srv2.socket_path,
+            &sid2,
+            &token2,
+            "browser.cookies",
+            json!({ "action": "get", "url": bad_url }),
+        )
+        .await?;
+        assert_eq!(
+            res["status"], "failed",
+            "expected reject for {bad_url}: {res}"
+        );
+    }
+    shutdown_test_unix_server(srv2).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_drag_and_drop_same_frame_and_cross_origin_rejection() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let tab_a = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://a.test/dnd" }),
+    )
+    .await?;
+    let tab_a_id = tab_a["result"]["tab_id"].as_u64().ok_or("missing tab_a")?;
+    let obs_a = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_a_id }),
+    )
+    .await?;
+    let ref_a1 = obs_a["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing ref_a1")?
+        .to_owned();
+
+    let tab_b = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://b.test/dnd" }),
+    )
+    .await?;
+    let tab_b_id = tab_b["result"]["tab_id"].as_u64().ok_or("missing tab_b")?;
+    let obs_b = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_b_id }),
+    )
+    .await?;
+    let ref_b1 = obs_b["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing ref_b1")?
+        .to_owned();
+
+    let cross = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": ref_a1,
+            "target_opaque_ref": ref_b1,
+            "action": "drag_and_drop"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        cross["status"], "failed",
+        "cross-origin/cross-tab drag_and_drop must fail: {cross}"
+    );
+
+    let same = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": ref_a1,
+            "target_opaque_ref": ref_a1,
+            "action": "drag_and_drop"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        same["status"], "exited",
+        "same-frame drag_and_drop failed: {same}"
+    );
+    assert_eq!(same["result"]["applied"], true);
+
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_secret_injects_value_and_redacts_response_and_receipt() -> TestResult {
+    use std::sync::Arc;
+
+    use axp_browser_host::{BrowserServerOptions, CredentialVault};
+    use serde_json::json;
+    use zeroize::Zeroizing;
+
+    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let vault = Arc::new(CredentialVault::in_memory(Zeroizing::new([0x42u8; 32]))?);
+    let secret_pw = "super-secret-password-98765!";
+    vault.put(
+        state.default_profile_id(),
+        "https://login.test",
+        "entry-1",
+        "alice",
+        secret_pw,
+    )?;
+    state.subsystems().set_vault(Some(vault))?;
+
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://login.test/signin" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let obs = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let elem_ref = obs["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let filled = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "fill_secret",
+            "vault_entry_id": "entry-1",
+            "op_id": "op-secret-1",
+            "op_seq": 1
+        }),
+    )
+    .await?;
+    assert_eq!(filled["status"], "exited", "fill_secret failed: {filled}");
+    assert_eq!(filled["result"]["applied"], true);
+    assert_eq!(filled["result"]["detail"], "secret filled");
+    assert_eq!(filled["result"]["receipt"]["reason"], "secret filled");
+
+    let serialized = filled.to_string();
+    assert!(
+        !serialized.contains(secret_pw),
+        "plaintext secret leaked in response: {serialized}"
+    );
+    let stored = state
+        .receipts()
+        .get("op-secret-1")?
+        .ok_or("missing stored receipt")?;
+    assert_eq!(stored.reason.as_deref(), Some("secret filled"));
+
+    shutdown_test_unix_server(srv).await
+}
+
+async fn open_and_observe_first_ref(
+    socket_path: &std::path::Path,
+    sid: &str,
+    token: &str,
+    url: &str,
+) -> TestResult<String> {
+    use serde_json::json;
+
+    let opened = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.open",
+        json!({ "url": url }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let obs = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.observe",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    obs["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "missing opaque_ref".into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_secret_fails_closed_on_locked_vault_and_missing_entry() -> TestResult {
+    use std::sync::Arc;
+
+    use axp_browser_host::{BrowserServerOptions, CredentialVault};
+    use serde_json::json;
+    use zeroize::Zeroizing;
+
+    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let ref_https =
+        open_and_observe_first_ref(&srv.socket_path, &sid, &token, "https://login.test/signin")
+            .await?;
+
+    let locked = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": ref_https,
+            "action": "fill_secret",
+            "vault_entry_id": "entry-1"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        locked["status"], "failed",
+        "locked vault must fail: {locked}"
+    );
+
+    let vault = Arc::new(CredentialVault::in_memory(Zeroizing::new([0x55u8; 32]))?);
+    vault.put(
+        state.default_profile_id(),
+        "https://login.test",
+        "entry-1",
+        "alice",
+        "pw",
+    )?;
+    state.subsystems().set_vault(Some(vault))?;
+
+    let missing = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": ref_https,
+            "action": "fill_secret",
+            "vault_entry_id": "no-such-entry"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        missing["status"], "failed",
+        "missing entry must fail: {missing}"
+    );
+
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_secret_fails_closed_on_http_and_origin_mismatch() -> TestResult {
+    use std::sync::Arc;
+
+    use axp_browser_host::{BrowserServerOptions, CredentialVault};
+    use serde_json::json;
+    use zeroize::Zeroizing;
+
+    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let vault = Arc::new(CredentialVault::in_memory(Zeroizing::new([0x55u8; 32]))?);
+    vault.put(
+        state.default_profile_id(),
+        "https://login.test",
+        "entry-1",
+        "alice",
+        "pw",
+    )?;
+    state.subsystems().set_vault(Some(vault))?;
+
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let ref_sub = open_and_observe_first_ref(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "https://sub.login.test/signin",
+    )
+    .await?;
+    let mismatch = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": ref_sub,
+            "action": "fill_secret",
+            "vault_entry_id": "entry-1"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        mismatch["status"], "failed",
+        "subdomain mismatch must fail: {mismatch}"
+    );
+
+    let ref_http =
+        open_and_observe_first_ref(&srv.socket_path, &sid, &token, "http://login.test/signin")
+            .await?;
+    let http_res = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": ref_http,
+            "action": "fill_secret",
+            "vault_entry_id": "entry-1"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        http_res["status"], "failed",
+        "http origin must fail: {http_res}"
+    );
+
+    shutdown_test_unix_server(srv).await
+}

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use axp_browser_net::{TransferBroker, TransferLimits};
+use axp_browser_net::{CookieJar, TransferBroker, TransferLimits};
 use axp_browser_proto::{
     DiscardBlockers, OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey, TabLifecycleState,
 };
@@ -137,6 +137,7 @@ pub(crate) use crate::server::options::BrowserServerOptions;
 pub struct BrowserServerState<A: EngineAdapter + 'static> {
     adapter: Arc<A>,
     receipts: Arc<ReceiptLedger>,
+    cookie_jar: Arc<StdMutex<CookieJar>>,
     default_profile_id: String,
     profile_registry: Option<Arc<ProfileRegistry>>,
     sandbox_report: Option<SandboxReport>,
@@ -213,6 +214,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         Ok(Self {
             adapter,
             receipts,
+            cookie_jar: Arc::new(StdMutex::new(CookieJar::new())),
             default_profile_id: options.default_profile_id,
             profile_registry: options.profile_registry,
             sandbox_report: options.sandbox_report,
@@ -276,6 +278,20 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         match &self.profile_registry {
             Some(registry) => Ok(Arc::clone(&registry.get_or_open(profile_id)?.receipts)),
             None => Ok(Arc::clone(&self.receipts)),
+        }
+    }
+
+    /// Resolve the isolated [`CookieJar`] for `profile_id`.
+    ///
+    /// When a [`ProfileRegistry`] is configured, delegates to `get_or_open(profile_id)` so
+    /// profiles remain strictly isolated.
+    pub fn cookie_jar_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Arc<StdMutex<CookieJar>>, HostError> {
+        match &self.profile_registry {
+            Some(registry) => Ok(Arc::clone(&registry.get_or_open(profile_id)?.cookie_jar)),
+            None => Ok(Arc::clone(&self.cookie_jar)),
         }
     }
 

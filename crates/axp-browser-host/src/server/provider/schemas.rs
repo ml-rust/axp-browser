@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use axp_browser_net::NetError;
 use axp_browser_proto::{
-    BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND,
-    BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TABS, BROWSER_TRANSFER,
-    BROWSER_WAIT,
+    BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_COOKIES,
+    BROWSER_FIND, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TABS,
+    BROWSER_TRANSFER, BROWSER_WAIT,
 };
 use axp_core::{Error as AxpError, InProcessProvider, InProcessProviderBuilder};
 use serde_json::{Value, json};
@@ -17,6 +17,7 @@ use crate::error::HostError;
 use crate::server::provider::batch::handle_batch;
 use crate::server::provider::capture::handle_capture;
 use crate::server::provider::control_transfer::{handle_control, handle_transfer};
+use crate::server::provider::cookies::handle_cookies;
 use crate::server::provider::handlers::{
     handle_act, handle_close, handle_find, handle_observe, handle_open, handle_wait,
 };
@@ -49,6 +50,7 @@ pub const BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_CAPTURE,
     BROWSER_NAVIGATE,
     BROWSER_TABS,
+    BROWSER_COOKIES,
 ];
 
 /// Build the in-process `"browser"` provider wired to `state`.
@@ -68,7 +70,8 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
     let builder = register_transfer(builder, Arc::clone(&state));
     let builder = register_capture(builder, Arc::clone(&state));
     let builder = register_navigate(builder, Arc::clone(&state));
-    let builder = register_tabs(builder, state);
+    let builder = register_tabs(builder, Arc::clone(&state));
+    let builder = register_cookies(builder, state);
     builder
         .build()
         .map_err(|err| HostError::Server(err.to_string()))
@@ -222,12 +225,16 @@ fn register_act<A: EngineAdapter + 'static>(
                     "double_click",
                     "right_click",
                     "select_option",
-                    "key_down"
+                    "key_down",
+                    "drag_and_drop",
+                    "fill_secret"
                 ]
             },
             "text": { "type": "string" },
             "value": { "type": "string" },
             "key": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "target_opaque_ref": { "type": "string" },
+            "vault_entry_id": { "type": "string", "minLength": 1, "maxLength": 256 },
             "dx": { "type": "number" },
             "dy": { "type": "number" },
             "expected_control_generation": { "type": "integer", "minimum": 0 },
@@ -507,6 +514,41 @@ fn register_tabs<A: EngineAdapter + 'static>(
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_tabs(&state, params).await })
+        },
+    )
+}
+
+fn register_cookies<A: EngineAdapter + 'static>(
+    builder: InProcessProviderBuilder,
+    state: Arc<BrowserServerState<A>>,
+) -> InProcessProviderBuilder {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": ["get", "set", "clear"] },
+            "tab_id": { "type": "integer", "minimum": 1 },
+            "url": { "type": "string" },
+            "profile_id": { "type": "string" },
+            "name": { "type": "string" },
+            "value": { "type": "string" },
+            "path": { "type": "string" },
+            "domain": { "type": "string" },
+            "secure": { "type": "boolean" },
+            "http_only": { "type": "boolean" },
+            "same_site": { "type": "string", "enum": ["strict", "lax", "none"] },
+            "max_age_secs": { "type": "integer" }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+    });
+    builder.capability(
+        BROWSER_COOKIES,
+        "Get, set, or clear origin-scoped cookies for a profile or tab.",
+        "browser.cookies(action: string, tab_id?: integer, url?: string, profile_id?: string, name?: string, value?: string): object",
+        schema,
+        move |params, _ctx| {
+            let state = Arc::clone(&state);
+            Box::pin(async move { handle_cookies(&state, params).await })
         },
     )
 }

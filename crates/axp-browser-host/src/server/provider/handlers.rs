@@ -20,7 +20,9 @@ use crate::control::{ControlArbiter, InFlightGuard, InFlightOp, TabInFlightTrack
 use crate::error::HostError;
 use crate::profile_registry::validate_profile_id_or_ephemeral;
 use crate::receipts::{DispatchDecision, OutcomeWrite};
-use crate::server::provider::action_parse::parse_action_op;
+use crate::server::provider::fill_secret::{
+    REDACTED_SECRET_DETAIL, REDACTED_SECRET_FAILED_DETAIL, resolve_act_op,
+};
 use crate::server::provider::observe_cache::{
     apply_head_tail_budget, cache_if_patch, fetch_cached_observation, fetch_consistent_observation,
     invalidate_frame_cache,
@@ -430,7 +432,6 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     let ref_hex = require_str(params, "opaque_ref")?;
-    let op = parse_action_op(params)?;
     let expected_control_gen = optional_u64(params, "expected_control_generation")?;
     let op_id = optional_str(params, "op_id")?;
     let op_seq = optional_u64(params, "op_seq")?.unwrap_or(0);
@@ -468,6 +469,7 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
         .check_tab_subtree_frame_isolation(tab.tab_id, tab.root_frame_id, payload.frame_id)
         .map_err(map_host_err)?;
     check_cap(state, &tab.profile_id, BROWSER_ACT)?;
+    let (op, is_secret_fill) = resolve_act_op(state, &tab, &payload, params)?;
 
     let request = ActRequest {
         frame_id: payload.frame_id,
@@ -480,7 +482,16 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
     };
 
     if let Some(op_id) = op_id {
-        return execute_act_with_receipt(state, &tab, request, op_id, op_seq, guard).await;
+        return execute_act_with_receipt(
+            state,
+            &tab,
+            request,
+            op_id,
+            op_seq,
+            is_secret_fill,
+            guard,
+        )
+        .await;
     }
     state
         .subsystems()
@@ -495,10 +506,20 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
     state
         .update_tab_watermark(tab.tab_id, tab.document_epoch, outcome.mutation_seq, None)
         .await;
+    let detail = if is_secret_fill {
+        let redacted = if outcome.applied {
+            REDACTED_SECRET_DETAIL
+        } else {
+            REDACTED_SECRET_FAILED_DETAIL
+        };
+        Some(redacted.to_owned())
+    } else {
+        outcome.detail
+    };
     let mut payload = json!({
         "applied": outcome.applied,
         "mutation_seq": outcome.mutation_seq,
-        "detail": outcome.detail,
+        "detail": detail,
     });
     crate::server::provider::action_parse::attach_dialogs_json(&mut payload, &outcome.dialogs);
     InProcessOutput::json(&payload)
@@ -510,6 +531,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
     request: ActRequest,
     op_id: &str,
     op_seq: u64,
+    is_secret_fill: bool,
     guard: InFlightGuard,
 ) -> Result<InProcessOutput, AxpError> {
     let receipts = state
@@ -558,13 +580,23 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
             } else {
                 ActionStatus::Failed
             };
-            let receipt = make_receipt(status, outcome.detail.clone());
+            let detail = if is_secret_fill {
+                let redacted = if outcome.applied {
+                    REDACTED_SECRET_DETAIL
+                } else {
+                    REDACTED_SECRET_FAILED_DETAIL
+                };
+                Some(redacted.to_owned())
+            } else {
+                outcome.detail
+            };
+            let receipt = make_receipt(status, detail.clone());
             record_and_format_receipt(
                 &receipts,
                 tab.mutation_seq,
                 outcome.applied,
                 outcome.mutation_seq,
-                outcome.detail,
+                detail,
                 &outcome.dialogs,
                 receipt,
             )

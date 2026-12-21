@@ -4,6 +4,8 @@ mod action_parse;
 mod batch;
 pub(crate) mod capture;
 pub(crate) mod control_transfer;
+mod cookies;
+mod fill_secret;
 pub(crate) mod handlers;
 mod nav_tabs;
 mod observe_cache;
