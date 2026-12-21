@@ -200,16 +200,52 @@ pub fn parse_viewer_input_str(raw: &str) -> Result<Vec<ViewerInputEvent>, String
 
 /// Read and parse a size-bounded JSON/JSONL file of [`ViewerInputEvent`] values.
 pub fn parse_viewer_input_file(path: &Path) -> Result<Vec<ViewerInputEvent>, String> {
-    let meta = std::fs::metadata(path)
+    use std::io::Read;
+
+    let sym_meta = std::fs::symlink_metadata(path)
         .map_err(|err| format!("failed to stat viewer input file {}: {err}", path.display()))?;
+    if !sym_meta.file_type().is_file() {
+        return Err(format!(
+            "viewer input path {} must be a regular file",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("failed to open viewer input file {}: {err}", path.display()))?;
+    let meta = file.metadata().map_err(|err| {
+        format!(
+            "failed to stat opened viewer input file {}: {err}",
+            path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "viewer input path {} must be a regular file",
+            path.display()
+        ));
+    }
     if meta.len() > MAX_VIEWER_INPUT_FILE_BYTES {
         return Err(format!(
             "viewer input file {} exceeds {MAX_VIEWER_INPUT_FILE_BYTES} bytes",
             path.display()
         ));
     }
-    let content = std::fs::read_to_string(path)
+    let mut bytes = Vec::new();
+    file.take(MAX_VIEWER_INPUT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|err| format!("failed to read viewer input file {}: {err}", path.display()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_VIEWER_INPUT_FILE_BYTES {
+        return Err(format!(
+            "viewer input file {} exceeds {MAX_VIEWER_INPUT_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let content = String::from_utf8(bytes).map_err(|err| {
+        format!(
+            "viewer input file {} is not valid UTF-8: {err}",
+            path.display()
+        )
+    })?;
     parse_viewer_input_str(&content)
 }
 
