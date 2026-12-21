@@ -15,6 +15,7 @@ use crate::client_cache::{
     cache_key_for_request, finalize_cache_response, pre_check_cache, unix_now_secs,
 };
 use crate::client_http::{RequestOptions, TargetUrl, build_request, parse_target_url, send_http1};
+use crate::client_pool::H2Pool;
 use crate::client_privacy::{
     apply_cors_set_cookie_policy, apply_post_response_privacy, apply_pre_resolve_privacy,
     apply_redirect_method_rewrite, find_header_value, is_hsts_host,
@@ -23,7 +24,9 @@ use crate::client_proxy::{
     ProxyConfig, connect_checked_tcp, dial_proxy_stream, establish_connect_tunnel, parse_proxy_url,
     with_proxy_auth,
 };
-use crate::client_tls::{TlsHopOutcome, TlsRequestCtx, build_tls_configs, execute_tls_once};
+use crate::client_tls::{
+    TlsHopOutcome, TlsRequestCtx, build_tls_configs, execute_direct_tls_hop, execute_tls_once,
+};
 use crate::content_encoding::decode_response_headers_and_body;
 use crate::cookies::{ClearSiteDataDirective, Cookie, CookieJar};
 use crate::error::NetError;
@@ -151,6 +154,7 @@ pub struct NetworkClient {
     http3_enabled: bool,
     alt_svc: Arc<Mutex<AltSvcStore>>,
     h3_client: Option<Arc<H3Client>>,
+    h2_pool: Arc<H2Pool>,
     singleflight: Arc<SingleFlight<NetworkResponse>>,
 }
 
@@ -187,6 +191,7 @@ impl NetworkClient {
             http3_enabled: false,
             alt_svc: Arc::new(Mutex::new(AltSvcStore::new())),
             h3_client: None,
+            h2_pool: Arc::new(H2Pool::new()),
             singleflight: Arc::new(SingleFlight::new()),
         })
     }
@@ -604,7 +609,7 @@ impl NetworkClient {
             )
             .await?;
             let ctx = self.tls_request_ctx(target, method, headers, body, max_body_bytes);
-            return match execute_tls_once(tcp, &self.tls_config, true, &ctx).await? {
+            return match execute_tls_once(tcp, &self.tls_config, true, &ctx, None).await? {
                 TlsHopOutcome::Completed(res) => Ok(*res),
                 TlsHopOutcome::RetryHttp1 => {
                     let mut fallback_tcp = dial_proxy_stream(
@@ -620,8 +625,14 @@ impl NetworkClient {
                         self.config.connect_timeout,
                     )
                     .await?;
-                    match execute_tls_once(fallback_tcp, &self.http1_only_tls_config, false, &ctx)
-                        .await?
+                    match execute_tls_once(
+                        fallback_tcp,
+                        &self.http1_only_tls_config,
+                        false,
+                        &ctx,
+                        None,
+                    )
+                    .await?
                     {
                         TlsHopOutcome::Completed(res) => Ok(*res),
                         TlsHopOutcome::RetryHttp1 => Err(NetError::Http(
@@ -652,25 +663,18 @@ impl NetworkClient {
         body: Option<&[u8]>,
         max_body_bytes: usize,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
-        let tcp = connect_checked_tcp(checked_addrs, self.config.connect_timeout).await?;
         if target.is_tls {
             let ctx = self.tls_request_ctx(target, method, headers, body, max_body_bytes);
-            return match execute_tls_once(tcp, &self.tls_config, true, &ctx).await? {
-                TlsHopOutcome::Completed(res) => Ok(*res),
-                TlsHopOutcome::RetryHttp1 => {
-                    let fallback_tcp =
-                        connect_checked_tcp(checked_addrs, self.config.connect_timeout).await?;
-                    match execute_tls_once(fallback_tcp, &self.http1_only_tls_config, false, &ctx)
-                        .await?
-                    {
-                        TlsHopOutcome::Completed(res) => Ok(*res),
-                        TlsHopOutcome::RetryHttp1 => Err(NetError::Http(
-                            "HTTP/1.1 fallback unexpectedly negotiated HTTP/2".to_owned(),
-                        )),
-                    }
-                }
-            };
+            return execute_direct_tls_hop(
+                checked_addrs,
+                &self.tls_config,
+                &self.http1_only_tls_config,
+                &ctx,
+                &self.h2_pool,
+            )
+            .await;
         }
+        let tcp = connect_checked_tcp(checked_addrs, self.config.connect_timeout).await?;
         let req = build_request(
             target,
             method,

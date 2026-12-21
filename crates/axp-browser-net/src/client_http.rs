@@ -20,6 +20,11 @@ pub(crate) const BROWSER_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 pub(crate) const BROWSER_SEC_CH_UA: &str = "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"";
 pub(crate) const BROWSER_SEC_CH_UA_MOBILE: &str = "?0";
 pub(crate) const BROWSER_SEC_CH_UA_PLATFORM: &str = "\"Linux\"";
+pub(crate) const BROWSER_SEC_FETCH_DEST: &str = "document";
+pub(crate) const BROWSER_SEC_FETCH_MODE: &str = "navigate";
+pub(crate) const BROWSER_SEC_FETCH_SITE: &str = "none";
+pub(crate) const BROWSER_SEC_FETCH_USER: &str = "?1";
+pub(crate) const BROWSER_UPGRADE_INSECURE_REQUESTS: &str = "1";
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RequestOptions<'a> {
@@ -38,6 +43,11 @@ struct PresentHeaders {
     sec_ch_ua: bool,
     sec_ch_ua_mobile: bool,
     sec_ch_ua_platform: bool,
+    sec_fetch_dest: bool,
+    sec_fetch_mode: bool,
+    sec_fetch_site: bool,
+    sec_fetch_user: bool,
+    upgrade_insecure_requests: bool,
 }
 
 impl PresentHeaders {
@@ -50,6 +60,11 @@ impl PresentHeaders {
             "sec-ch-ua" => self.sec_ch_ua = true,
             "sec-ch-ua-mobile" => self.sec_ch_ua_mobile = true,
             "sec-ch-ua-platform" => self.sec_ch_ua_platform = true,
+            "sec-fetch-dest" => self.sec_fetch_dest = true,
+            "sec-fetch-mode" => self.sec_fetch_mode = true,
+            "sec-fetch-site" => self.sec_fetch_site = true,
+            "sec-fetch-user" => self.sec_fetch_user = true,
+            "upgrade-insecure-requests" => self.upgrade_insecure_requests = true,
             _ => {}
         }
     }
@@ -210,6 +225,24 @@ fn append_browser_defaults(
     if !present.sec_ch_ua_platform {
         builder = builder.header("sec-ch-ua-platform", BROWSER_SEC_CH_UA_PLATFORM);
     }
+    if !present.sec_fetch_dest {
+        builder = builder.header("sec-fetch-dest", BROWSER_SEC_FETCH_DEST);
+    }
+    if !present.sec_fetch_mode {
+        builder = builder.header("sec-fetch-mode", BROWSER_SEC_FETCH_MODE);
+    }
+    if !present.sec_fetch_site {
+        builder = builder.header("sec-fetch-site", BROWSER_SEC_FETCH_SITE);
+    }
+    if !present.sec_fetch_user {
+        builder = builder.header("sec-fetch-user", BROWSER_SEC_FETCH_USER);
+    }
+    if !present.upgrade_insecure_requests {
+        builder = builder.header(
+            "upgrade-insecure-requests",
+            BROWSER_UPGRADE_INSECURE_REQUESTS,
+        );
+    }
     builder
 }
 
@@ -237,11 +270,38 @@ where
     Ok((status, headers, body))
 }
 
+pub(crate) async fn send_on_h2_sender(
+    sender: &mut http2::SendRequest<Full<Bytes>>,
+    request: Request<Full<Bytes>>,
+    max_body_bytes: usize,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetError> {
+    sender
+        .ready()
+        .await
+        .map_err(|err| NetError::Http(format!("HTTP/2 connection not ready: {err}")))?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|err| NetError::Http(format!("HTTP/2 request failed: {err}")))?;
+    let status = response.status().as_u16();
+    let headers = collect_response_headers(response.headers());
+    let body = read_bounded_body(response.into_body(), max_body_bytes).await?;
+    Ok((status, headers, body))
+}
+
 pub(crate) async fn send_http2<S>(
     stream: S,
     request: Request<Full<Bytes>>,
     max_body_bytes: usize,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetError>
+) -> Result<
+    (
+        u16,
+        Vec<(String, String)>,
+        Vec<u8>,
+        http2::SendRequest<Full<Bytes>>,
+    ),
+    NetError,
+>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -251,14 +311,8 @@ where
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|err| NetError::Http(format!("HTTP/2 request failed: {err}")))?;
-    let status = response.status().as_u16();
-    let headers = collect_response_headers(response.headers());
-    let body = read_bounded_body(response.into_body(), max_body_bytes).await?;
-    Ok((status, headers, body))
+    let (status, headers, body) = send_on_h2_sender(&mut sender, request, max_body_bytes).await?;
+    Ok((status, headers, body, sender))
 }
 
 fn collect_response_headers(map: &HeaderMap) -> Vec<(String, String)> {
@@ -350,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_headers_emit_defaults_without_clobbering_overrides() -> Result<(), NetError> {
+    fn browser_headers_emit_defaults() -> Result<(), NetError> {
         let target = parse_target_url("https://example.test/page")?;
         let req = build_request(&target, &Method::GET, &[], None, opts(false, true, false))?;
         assert_eq!(
@@ -387,11 +441,48 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(BROWSER_SEC_CH_UA_PLATFORM)
         );
+        assert_eq!(
+            req.headers()
+                .get("sec-fetch-dest")
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_SEC_FETCH_DEST)
+        );
+        assert_eq!(
+            req.headers()
+                .get("sec-fetch-mode")
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_SEC_FETCH_MODE)
+        );
+        assert_eq!(
+            req.headers()
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_SEC_FETCH_SITE)
+        );
+        assert_eq!(
+            req.headers()
+                .get("sec-fetch-user")
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_SEC_FETCH_USER)
+        );
+        assert_eq!(
+            req.headers()
+                .get("upgrade-insecure-requests")
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_UPGRADE_INSECURE_REQUESTS)
+        );
+        Ok(())
+    }
 
+    #[test]
+    fn browser_headers_preserve_caller_overrides() -> Result<(), NetError> {
+        let target = parse_target_url("https://example.test/page")?;
         let caller_headers = vec![
             ("User-Agent".to_owned(), "custom-agent/2.0".to_owned()),
             ("Accept".to_owned(), "application/json".to_owned()),
             ("sec-ch-ua-platform".to_owned(), "\"macOS\"".to_owned()),
+            ("sec-fetch-dest".to_owned(), "empty".to_owned()),
+            ("sec-fetch-mode".to_owned(), "cors".to_owned()),
         ];
         let custom_req = build_request(
             &target,
@@ -427,6 +518,27 @@ mod tests {
                 .get(header::ACCEPT_LANGUAGE)
                 .and_then(|v| v.to_str().ok()),
             Some(BROWSER_ACCEPT_LANGUAGE)
+        );
+        assert_eq!(
+            custom_req
+                .headers()
+                .get("sec-fetch-dest")
+                .and_then(|v| v.to_str().ok()),
+            Some("empty")
+        );
+        assert_eq!(
+            custom_req
+                .headers()
+                .get("sec-fetch-mode")
+                .and_then(|v| v.to_str().ok()),
+            Some("cors")
+        );
+        assert_eq!(
+            custom_req
+                .headers()
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_SEC_FETCH_SITE)
         );
 
         let custom_cfg_ua = RequestOptions {

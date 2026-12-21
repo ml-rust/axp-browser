@@ -1,5 +1,6 @@
 //! TLS client configuration and HTTP/2-to-HTTP/1.1 fallback helpers for [`crate::NetworkClient`].
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +12,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::client_http::{RequestOptions, TargetUrl, build_request, send_http1, send_http2};
+use crate::client_pool::H2Pool;
+use crate::client_proxy::connect_checked_tcp;
 use crate::error::NetError;
 use crate::tls_info::extract_tls_summary;
 
@@ -70,6 +73,7 @@ pub(crate) async fn execute_tls_once(
     tls_config: &Arc<rustls::ClientConfig>,
     allow_h2_retry: bool,
     ctx: &TlsRequestCtx<'_>,
+    h2_pool: Option<&H2Pool>,
 ) -> Result<TlsHopOutcome, NetError> {
     let server_name =
         ServerName::try_from(ctx.target.host.clone()).map_err(|err| NetError::InvalidUrl {
@@ -107,12 +111,22 @@ pub(crate) async fn execute_tls_once(
     )?;
     if is_h2 {
         match send_http2(tls_stream, req, ctx.max_body_bytes).await {
-            Ok((status, resp_headers, resp_body)) => Ok(TlsHopOutcome::Completed(Box::new((
-                status,
-                resp_headers,
-                resp_body,
-                tls_summary,
-            )))),
+            Ok((status, resp_headers, resp_body, sender)) => {
+                if let Some(pool) = h2_pool {
+                    pool.insert(
+                        ctx.target.host.clone(),
+                        ctx.target.port,
+                        sender,
+                        tls_summary.clone(),
+                    );
+                }
+                Ok(TlsHopOutcome::Completed(Box::new((
+                    status,
+                    resp_headers,
+                    resp_body,
+                    tls_summary,
+                ))))
+            }
             Err(err) if allow_h2_retry && can_retry_h2_as_h1(ctx.method, ctx.body, &err) => {
                 Ok(TlsHopOutcome::RetryHttp1)
             }
@@ -127,6 +141,56 @@ pub(crate) async fn execute_tls_once(
             resp_body,
             tls_summary,
         ))))
+    }
+}
+
+pub(crate) async fn execute_direct_tls_hop(
+    checked_addrs: &[SocketAddr],
+    tls_config: &Arc<rustls::ClientConfig>,
+    http1_only_tls_config: &Arc<rustls::ClientConfig>,
+    ctx: &TlsRequestCtx<'_>,
+    h2_pool: &H2Pool,
+) -> Result<HttpHopResponse, NetError> {
+    if let Some((sender, tls_summary)) = h2_pool.try_get(&ctx.target.host, ctx.target.port) {
+        let req = build_request(
+            ctx.target,
+            ctx.method,
+            ctx.headers,
+            ctx.body,
+            RequestOptions {
+                default_user_agent: ctx.default_user_agent,
+                is_http2: true,
+                browser_headers: ctx.browser_headers,
+                use_absolute_uri: false,
+            },
+        )?;
+        if let Some((status, resp_headers, resp_body)) = h2_pool
+            .send_on_pooled_h2(
+                &ctx.target.host,
+                ctx.target.port,
+                sender,
+                ctx.method,
+                ctx.body,
+                req,
+                ctx.max_body_bytes,
+            )
+            .await?
+        {
+            return Ok((status, resp_headers, resp_body, tls_summary));
+        }
+    }
+    let tcp = connect_checked_tcp(checked_addrs, ctx.connect_timeout).await?;
+    match execute_tls_once(tcp, tls_config, true, ctx, Some(h2_pool)).await? {
+        TlsHopOutcome::Completed(res) => Ok(*res),
+        TlsHopOutcome::RetryHttp1 => {
+            let fallback_tcp = connect_checked_tcp(checked_addrs, ctx.connect_timeout).await?;
+            match execute_tls_once(fallback_tcp, http1_only_tls_config, false, ctx, None).await? {
+                TlsHopOutcome::Completed(res) => Ok(*res),
+                TlsHopOutcome::RetryHttp1 => Err(NetError::Http(
+                    "HTTP/1.1 fallback unexpectedly negotiated HTTP/2".to_owned(),
+                )),
+            }
+        }
     }
 }
 
