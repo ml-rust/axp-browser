@@ -85,8 +85,8 @@ pub use transport_hints::{
     validate_pna_preflight,
 };
 pub use websocket::{
-    WebSocketBroker, WsConnectionId, WsConnectionTicket, WsFrame, WsOpcode, base64_encode,
-    build_upgrade_request, compute_accept_key, decode_server_frame, encode_client_frame,
-    encode_client_frame_random, generate_client_key, generate_mask_key, sha1,
+    WebSocketBroker, WsConnectionId, WsConnectionTicket, WsFrame, WsOpcode, base64_decode,
+    base64_encode, build_upgrade_request, compute_accept_key, decode_server_frame,
+    encode_client_frame, encode_client_frame_random, generate_client_key, generate_mask_key, sha1,
     validate_upgrade_response,
 };

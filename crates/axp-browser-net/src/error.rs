@@ -179,4 +179,11 @@ pub enum NetError {
         /// Reason the header was rejected.
         reason: String,
     },
+
+    /// Malformed or non-canonical RFC 4648 base64 payload.
+    #[error("invalid base64 payload: {reason}")]
+    InvalidBase64 {
+        /// Reason decoding failed.
+        reason: String,
+    },
 }

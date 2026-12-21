@@ -101,6 +101,78 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Decode standard RFC 4648 base64 with `=` padding, rejecting invalid characters,
+/// non-multiple-of-4 lengths, misplaced `=`, or non-canonical trailing bits.
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, NetError> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(NetError::InvalidBase64 {
+            reason: "length must be a multiple of 4".to_owned(),
+        });
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let num_chunks = bytes.len() / 4;
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == num_chunks;
+        let pad = match (chunk[2] == b'=', chunk[3] == b'=') {
+            (false, false) => 0,
+            (false, true) if is_last => 1,
+            (true, true) if is_last => 2,
+            _ => {
+                return Err(NetError::InvalidBase64 {
+                    reason: "invalid padding".to_owned(),
+                });
+            }
+        };
+        let a = decode_b64_char(chunk[0])?;
+        let b = decode_b64_char(chunk[1])?;
+        let c = if pad >= 2 {
+            0
+        } else {
+            decode_b64_char(chunk[2])?
+        };
+        let d = if pad >= 1 {
+            0
+        } else {
+            decode_b64_char(chunk[3])?
+        };
+        if pad == 2 && (b & 0x0F) != 0 {
+            return Err(NetError::InvalidBase64 {
+                reason: "non-canonical padding".to_owned(),
+            });
+        }
+        if pad == 1 && (c & 0x03) != 0 {
+            return Err(NetError::InvalidBase64 {
+                reason: "non-canonical padding".to_owned(),
+            });
+        }
+        out.push((a << 2) | (b >> 4));
+        if pad < 2 {
+            out.push(((b & 0x0F) << 4) | (c >> 2));
+        }
+        if pad == 0 {
+            out.push(((c & 0x03) << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_b64_char(byte: u8) -> Result<u8, NetError> {
+    match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(NetError::InvalidBase64 {
+            reason: format!("invalid character 0x{byte:02x}"),
+        }),
+    }
+}
+
 /// Compute the RFC 6455 `Sec-WebSocket-Accept` header value from `client_key`.
 #[must_use]
 pub fn compute_accept_key(client_key: &str) -> String {
@@ -141,6 +213,27 @@ mod tests {
         let key = generate_client_key()?;
         assert_eq!(key.len(), 24);
         assert_eq!(generate_mask_key()?.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn base64_decode_round_trips_and_rejects_invalid_inputs() -> Result<(), NetError> {
+        assert_eq!(base64_decode("")?, Vec::<u8>::new());
+        for sample in [
+            b"".as_slice(),
+            b"a".as_slice(),
+            b"ab".as_slice(),
+            b"abc".as_slice(),
+            &[0x00, 0xFF, 0x80, 0x7F, 0x18, 0x89, 0x50, 0x4E],
+        ] {
+            let encoded = base64_encode(sample);
+            assert_eq!(base64_decode(&encoded)?, sample);
+        }
+        assert!(base64_decode("abc").is_err());
+        assert!(base64_decode("ab!d").is_err());
+        assert!(base64_decode("a=cd").is_err());
+        assert!(base64_decode("AB==").is_err());
+        assert!(base64_decode("AAB=").is_err());
         Ok(())
     }
 }
