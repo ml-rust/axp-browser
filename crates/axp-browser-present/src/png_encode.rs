@@ -3,6 +3,7 @@
 //! Contains zero image decoding/parsing logic and zero `unsafe` code so it can
 //! safely run inside the host process after mandatory `mask_rgba_for_agent` redaction.
 
+use std::borrow::Cow;
 use std::io::Write;
 
 use flate2::Compression;
@@ -20,6 +21,24 @@ pub const MAX_ENCODED_CAPTURE_BYTES: usize = 1_536 * 1_024;
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const CRC32_POLY: u32 = 0xEDB8_8320;
+const CRC32_TABLE: [u32; 256] = build_crc32_table();
+
+const fn build_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (CRC32_POLY & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
 
 fn check_rgba_len(width: u32, height: u32, rgba: &[u8]) -> Result<usize, PresentError> {
     let expected = (width as usize)
@@ -92,16 +111,17 @@ pub fn crop_rgba(
     Ok((region.width, region.height, out))
 }
 
-/// Deterministically downscale an RGBA8 buffer so neither side exceeds `max_side`.
+/// Deterministically downscale an RGBA8 buffer so neither side exceeds `max_side`,
+/// borrowing the input slice without copying when it already fits within `max_side`.
 ///
 /// Preserves aspect ratio using nearest-neighbor sampling and guarantees output
 /// dimensions are at least `1x1`.
-pub fn downscale_rgba_max_side(
+pub fn downscale_rgba_max_side_cow<'a>(
     width: u32,
     height: u32,
-    rgba: &[u8],
+    rgba: &'a [u8],
     max_side: u32,
-) -> Result<(u32, u32, Vec<u8>), PresentError> {
+) -> Result<(u32, u32, Cow<'a, [u8]>), PresentError> {
     let _ = check_rgba_len(width, height, rgba)?;
     if width == 0 || height == 0 {
         return Err(PresentError::InvalidRegion {
@@ -115,7 +135,7 @@ pub fn downscale_rgba_max_side(
     }
     let largest = width.max(height);
     if largest <= max_side {
-        return Ok((width, height, rgba.to_vec()));
+        return Ok((width, height, Cow::Borrowed(rgba)));
     }
 
     let dst_w = ((u64::from(width) * u64::from(max_side)) / u64::from(largest)).max(1) as u32;
@@ -137,7 +157,21 @@ pub fn downscale_rgba_max_side(
             out.extend_from_slice(px);
         }
     }
-    Ok((dst_w, dst_h, out))
+    Ok((dst_w, dst_h, Cow::Owned(out)))
+}
+
+/// Deterministically downscale an RGBA8 buffer so neither side exceeds `max_side`.
+///
+/// Preserves aspect ratio using nearest-neighbor sampling and guarantees output
+/// dimensions are at least `1x1`.
+pub fn downscale_rgba_max_side(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_side: u32,
+) -> Result<(u32, u32, Vec<u8>), PresentError> {
+    let (w, h, out) = downscale_rgba_max_side_cow(width, height, rgba, max_side)?;
+    Ok((w, h, out.into_owned()))
 }
 
 /// Encode an RGBA8 buffer as a standard non-interlaced 8-bit PNG (`IHDR` + `IDAT` + `IEND`).
@@ -220,11 +254,33 @@ fn write_png_chunk(
 fn crc32_chunk(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
     for &byte in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (CRC32_POLY & mask);
-        }
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downscale_cow_borrows_when_within_max_side_and_owns_when_scaled() -> Result<(), PresentError>
+    {
+        let rgba = vec![0xAAu8; 4 * 4 * 4];
+        let (w1, h1, same) = downscale_rgba_max_side_cow(4, 4, &rgba, 8)?;
+        assert_eq!((w1, h1), (4, 4));
+        assert!(matches!(same, Cow::Borrowed(_)));
+
+        let (w2, h2, shrunk) = downscale_rgba_max_side_cow(4, 4, &rgba, 2)?;
+        assert_eq!((w2, h2), (2, 2));
+        assert!(matches!(shrunk, Cow::Owned(_)));
+        assert_eq!(shrunk.len(), 2 * 2 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn crc32_table_matches_ieee_test_vector() {
+        assert_eq!(crc32_chunk(b"1234", b"56789"), 0xCBF4_3926);
+    }
 }

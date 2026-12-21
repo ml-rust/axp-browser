@@ -6,7 +6,7 @@ use axp_browser_net::{base64_encode, sha256_hex};
 use axp_browser_present::{
     CaptureBarrier, DEFAULT_CAPTURE_MAX_SIDE, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH,
     DamageRect, HARD_CAPTURE_MAX_SIDE, MAX_CANVAS_DIM, MAX_ENCODED_CAPTURE_BYTES, SensitiveReason,
-    SensitiveRect, crop_rgba, downscale_rgba_max_side, encode_rgba_png, mask_rgba_for_agent,
+    SensitiveRect, crop_rgba, downscale_rgba_max_side_cow, encode_rgba_png, mask_rgba_for_agent,
     validate_canvas_budget,
 };
 use axp_browser_proto::{BROWSER_CAPTURE, ModalityKind};
@@ -117,12 +117,11 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
     }
 
     let (dw, dh, scaled) =
-        downscale_rgba_max_side(width, height, &rgba, req.max_side).map_err(exec_failed)?;
+        downscale_rgba_max_side_cow(width, height, &rgba, req.max_side).map_err(exec_failed)?;
     width = dw;
     height = dh;
-    rgba = scaled;
 
-    let digest_hex = sha256_hex(&rgba);
+    let digest_hex = sha256_hex(scaled.as_ref());
     let mut payload = json!({
         "tab_id": req.tab_id,
         "frame_id": tab.root_frame_id,
@@ -134,7 +133,7 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
         "redacted_regions": redacted_regions,
     });
     if req.include_bytes {
-        let png = encode_rgba_png(width, height, &rgba, MAX_ENCODED_CAPTURE_BYTES)
+        let png = encode_rgba_png(width, height, scaled.as_ref(), MAX_ENCODED_CAPTURE_BYTES)
             .map_err(exec_failed)?;
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("mime_type".to_owned(), json!("image/png"));
