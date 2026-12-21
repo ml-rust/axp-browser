@@ -11,7 +11,8 @@ use crate::js::ecmar_rt::{
     make_resolved_promise, type_error,
 };
 use crate::js::fetch_response::{
-    FetchHeadersData, alloc_array_buffer, alloc_uint8_array, json_value_to_js, reject_type_error,
+    FetchHeadersData, alloc_array_buffer, alloc_uint8_array, attach_fetch_headers_iterators,
+    json_value_to_js, reject_type_error,
 };
 use crate::js::streams::make_byte_readable_stream;
 
@@ -171,6 +172,7 @@ fn build_request_object(vm: &mut Vm, data: RequestData) -> EcmaResult<Handle> {
             ))
         }),
     )?;
+    attach_fetch_headers_iterators(vm, hdrs)?;
     let body_val = if data.body_bytes.is_empty() {
         js_null()
     } else {

@@ -256,7 +256,12 @@ impl CoreRenderer {
                     return None;
                 }
                 let src = slot.attr("src")?.trim();
-                if src.is_empty() || src.eq_ignore_ascii_case("about:blank") {
+                if src.is_empty()
+                    || src.eq_ignore_ascii_case("about:blank")
+                    || src
+                        .get(..5)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
+                {
                     return None;
                 }
                 let slot_resolved = resolve_url_against_base(&frame.url, src);

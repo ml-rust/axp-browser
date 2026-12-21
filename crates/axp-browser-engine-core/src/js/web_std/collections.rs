@@ -7,8 +7,9 @@ use std::rc::Rc;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
-    alloc_array, arg, define_method, get_this_data, install_host_data_object, js_bool, js_null,
-    js_str, js_undef, range_error, type_error,
+    PairIterKind, SYMBOL_ITERATOR_KEY, alloc_array, arg, build_pair_iterator, define_method,
+    get_this_data, install_host_data_object, js_bool, js_null, js_str, js_undef, range_error,
+    type_error,
 };
 
 use super::helpers::{
@@ -118,6 +119,10 @@ fn headers_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     define_method(vm, obj, "has", Box::new(hdr_has))?;
     define_method(vm, obj, "delete", Box::new(hdr_delete))?;
     define_method(vm, obj, "forEach", Box::new(hdr_for_each))?;
+    define_method(vm, obj, "entries", Box::new(hdr_entries))?;
+    define_method(vm, obj, "keys", Box::new(hdr_keys))?;
+    define_method(vm, obj, "values", Box::new(hdr_values))?;
+    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(hdr_entries))?;
     Ok(JsValue::from_handle(obj))
 }
 
@@ -200,12 +205,8 @@ fn hdr_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     Ok(js_undef())
 }
 
-fn hdr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let cb = arg(args, 0);
-    if !is_callable(vm, cb) {
-        return Err(type_error("forEach requires a callable"));
-    }
-    let pairs = with_headers(vm, this, |entries| {
+fn headers_snapshot(vm: &Vm, this: JsValue) -> EcmaResult<Vec<(String, String)>> {
+    with_headers(vm, this, |entries| {
         let mut keys: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
         keys.sort();
         keys.dedup();
@@ -220,13 +221,36 @@ fn hdr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                 (k, vals.join(", "))
             })
             .collect::<Vec<_>>())
-    })?;
+    })
+}
+
+fn hdr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let cb = arg(args, 0);
+    if !is_callable(vm, cb) {
+        return Err(type_error("forEach requires a callable"));
+    }
+    let pairs = headers_snapshot(vm, this)?;
     for (k, v) in pairs {
         let v_js = js_str(vm, &v)?;
         let k_js = js_str(vm, &k)?;
         let _ = vm.call_value(cb, js_undef(), &[v_js, k_js, this])?;
     }
     Ok(js_undef())
+}
+
+fn hdr_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let pairs = headers_snapshot(vm, this)?;
+    build_pair_iterator(vm, pairs, PairIterKind::Entries)
+}
+
+fn hdr_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let pairs = headers_snapshot(vm, this)?;
+    build_pair_iterator(vm, pairs, PairIterKind::Keys)
+}
+
+fn hdr_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let pairs = headers_snapshot(vm, this)?;
+    build_pair_iterator(vm, pairs, PairIterKind::Values)
 }
 
 fn form_data_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -238,6 +262,10 @@ fn form_data_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<
     define_method(vm, obj, "has", Box::new(fd_has))?;
     define_method(vm, obj, "delete", Box::new(fd_delete))?;
     define_method(vm, obj, "forEach", Box::new(fd_for_each))?;
+    define_method(vm, obj, "entries", Box::new(fd_entries))?;
+    define_method(vm, obj, "keys", Box::new(fd_keys))?;
+    define_method(vm, obj, "values", Box::new(fd_values))?;
+    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(fd_entries))?;
     Ok(JsValue::from_handle(obj))
 }
 
@@ -356,4 +384,19 @@ fn fd_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         let _ = vm.call_value(cb, js_undef(), &[v_js, k_js, this])?;
     }
     Ok(js_undef())
+}
+
+fn fd_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let snapshot = with_form_data(vm, this, |entries| Ok(entries.clone()))?;
+    build_pair_iterator(vm, snapshot, PairIterKind::Entries)
+}
+
+fn fd_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let snapshot = with_form_data(vm, this, |entries| Ok(entries.clone()))?;
+    build_pair_iterator(vm, snapshot, PairIterKind::Keys)
+}
+
+fn fd_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let snapshot = with_form_data(vm, this, |entries| Ok(entries.clone()))?;
+    build_pair_iterator(vm, snapshot, PairIterKind::Values)
 }

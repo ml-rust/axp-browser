@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use axp_browser_ipc::{
     HostToRenderer, MAX_BENCH_SUBRESOURCE_HINTS, MAX_SUBRESOURCE_HINTS, RendererToHost,
-    WireSubresourceHint,
+    WireSubresourceHint, WireSubresourceKind,
 };
 
 use super::adapter::SocketPairAdapter;
@@ -187,17 +187,22 @@ impl SocketPairAdapter {
                 queue = tick.pending_subresources;
             }
             let max_hints = self.max_subresource_hints();
-            let batch: Vec<WireSubresourceHint> = queue
-                .drain(..)
-                .filter(|hint| {
-                    let method = hint.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
-                    let resolved =
-                        super::net_bridge::resolve_subresource_url(&base_url, &hint.raw_url)
-                            .unwrap_or_else(|| hint.raw_url.clone());
-                    seen.insert((method, resolved))
-                })
-                .take(max_hints)
-                .collect();
+            let mut batch = Vec::new();
+            let mut remaining = Vec::new();
+            for hint in queue.drain(..) {
+                if batch.len() >= max_hints {
+                    remaining.push(hint);
+                    continue;
+                }
+                let is_doc = matches!(hint.kind, WireSubresourceKind::Document);
+                let method = hint.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+                let resolved = super::net_bridge::resolve_subresource_url(&base_url, &hint.raw_url)
+                    .unwrap_or_else(|| hint.raw_url.clone());
+                if is_doc || seen.insert((method, resolved)) {
+                    batch.push(hint);
+                }
+            }
+            queue = remaining;
             if batch.is_empty() {
                 break;
             }
@@ -233,10 +238,10 @@ impl SocketPairAdapter {
                 }
             }
             let tick = self.tick_frame(frame_id, 0).await?;
-            if tick.pending_subresources.is_empty() {
+            queue.extend(tick.pending_subresources);
+            if queue.is_empty() {
                 break;
             }
-            queue = tick.pending_subresources;
         }
         Ok(total_pushed)
     }

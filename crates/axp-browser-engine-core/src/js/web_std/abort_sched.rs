@@ -9,8 +9,8 @@ use crate::js::backend::{RafMode, WatchdogTimer};
 use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_f64, define_accessor, define_method, define_readonly_prop, get_prop,
-    get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_null,
-    js_num, js_str, js_undef, range_error, set_prop, set_vm_data, type_error,
+    get_this_data, get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str,
+    js_undef, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::iframe::{
     get_or_create_child_document, get_or_create_child_window, swap_active_doc,
@@ -27,6 +27,18 @@ const MAX_RAF_CALLBACKS: usize = 64;
 const RAF_TICK_MS: f64 = 16.0;
 const MIN_ABORT_TIMEOUT_MS: f64 = 1.0;
 const MAX_ABORT_TIMEOUT_MS: f64 = 30_000.0;
+const ABORT_SIGNAL_STORE_GLOBAL: &str = "__axp_abort_signal_store";
+const MICROTASK_STORE_GLOBAL: &str = "__axp_microtask_store";
+const RAF_STORE_GLOBAL: &str = "__axp_raf_store";
+
+#[derive(Clone, Copy)]
+struct AbortSignalStoreRoot(Handle);
+
+#[derive(Clone, Copy)]
+struct MicrotaskStoreRoot(Handle);
+
+#[derive(Clone, Copy)]
+struct RafStoreRoot(Handle);
 
 #[derive(Clone)]
 struct AbortSignalEntry {
@@ -41,6 +53,28 @@ struct AbortSignalEntry {
 struct AbortSignalStore {
     entries: Vec<AbortSignalEntry>,
     next_id: u64,
+}
+
+impl HostData for AbortSignalStore {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for entry in &self.entries {
+            visitor(entry.reason);
+            if let Some(cb) = entry.onabort {
+                visitor(cb);
+            }
+            for &listener in &entry.listeners {
+                visitor(listener);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -63,6 +97,22 @@ struct MicrotaskStore {
     entries: Vec<JsValue>,
 }
 
+impl HostData for MicrotaskStore {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for &entry in &self.entries {
+            visitor(entry);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RafEntry {
     id: u64,
@@ -76,10 +126,81 @@ struct RafStore {
     next_id: u64,
 }
 
+impl HostData for RafStore {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for entry in &self.entries {
+            visitor(entry.callback);
+        }
+    }
+}
+
+fn ensure_abort_signal_store(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<AbortSignalStoreRoot>(vm) {
+        return Ok(root.0);
+    }
+    let holder = install_host_data_object(vm, None, AbortSignalStore::default())?;
+    vm.set_global(ABORT_SIGNAL_STORE_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, AbortSignalStoreRoot(holder));
+    Ok(holder)
+}
+
+fn ensure_microtask_store(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<MicrotaskStoreRoot>(vm) {
+        return Ok(root.0);
+    }
+    let holder = install_host_data_object(vm, None, MicrotaskStore::default())?;
+    vm.set_global(MICROTASK_STORE_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, MicrotaskStoreRoot(holder));
+    Ok(holder)
+}
+
+fn ensure_raf_store(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<RafStoreRoot>(vm) {
+        return Ok(root.0);
+    }
+    let holder = install_host_data_object(vm, None, RafStore::default())?;
+    vm.set_global(RAF_STORE_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, RafStoreRoot(holder));
+    Ok(holder)
+}
+
+fn abort_signal_store(vm: &Vm) -> Option<&AbortSignalStore> {
+    let root = get_vm_data::<AbortSignalStoreRoot>(vm)?;
+    vm.host_data::<AbortSignalStore>(root.0)
+}
+
+fn abort_signal_store_mut(vm: &mut Vm) -> Option<&mut AbortSignalStore> {
+    let root = get_vm_data::<AbortSignalStoreRoot>(vm).map(|r| r.0)?;
+    vm.host_data_mut::<AbortSignalStore>(root)
+}
+
+fn microtask_store_mut(vm: &mut Vm) -> Option<&mut MicrotaskStore> {
+    let root = get_vm_data::<MicrotaskStoreRoot>(vm).map(|r| r.0)?;
+    vm.host_data_mut::<MicrotaskStore>(root)
+}
+
+fn raf_store(vm: &Vm) -> Option<&RafStore> {
+    let root = get_vm_data::<RafStoreRoot>(vm)?;
+    vm.host_data::<RafStore>(root.0)
+}
+
+fn raf_store_mut(vm: &mut Vm) -> Option<&mut RafStore> {
+    let root = get_vm_data::<RafStoreRoot>(vm).map(|r| r.0)?;
+    vm.host_data_mut::<RafStore>(root)
+}
+
 pub(super) fn install_abort_and_sched(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    set_vm_data(vm, AbortSignalStore::default());
-    set_vm_data(vm, MicrotaskStore::default());
-    set_vm_data(vm, RafStore::default());
+    let _ = ensure_abort_signal_store(vm)?;
+    let _ = ensure_microtask_store(vm)?;
+    let _ = ensure_raf_store(vm)?;
 
     register_ctor(
         vm,
@@ -142,7 +263,7 @@ pub(crate) fn drain_microtasks(
         if let Some(wd) = watchdog {
             wd.check()?;
         }
-        let next_cb = match get_vm_data_mut::<MicrotaskStore>(vm) {
+        let next_cb = match microtask_store_mut(vm) {
             Some(store) if !store.entries.is_empty() => store.entries.remove(0),
             _ => return Ok(()),
         };
@@ -165,7 +286,7 @@ pub(crate) fn drain_animation_frames(
 /// Return the number of currently queued `requestAnimationFrame` callbacks.
 #[must_use]
 pub(crate) fn pending_raf_count(vm: &Vm) -> u32 {
-    get_vm_data::<RafStore>(vm)
+    raf_store(vm)
         .and_then(|s| u32::try_from(s.entries.len()).ok())
         .unwrap_or(0)
 }
@@ -230,7 +351,7 @@ pub(crate) fn drain_one_raf_wave(
     if let Some(wd) = watchdog {
         wd.check()?;
     }
-    let batch: Vec<RafEntry> = match get_vm_data_mut::<RafStore>(vm) {
+    let batch: Vec<RafEntry> = match raf_store_mut(vm) {
         Some(store) => std::mem::take(&mut store.entries),
         None => return Ok(()),
     };
@@ -264,7 +385,7 @@ pub(crate) fn drain_animation_frames_with_mode(
         if let Some(wd) = watchdog {
             wd.check()?;
         }
-        let batch: Vec<RafEntry> = match get_vm_data_mut::<RafStore>(vm) {
+        let batch: Vec<RafEntry> = match raf_store_mut(vm) {
             Some(store) => std::mem::take(&mut store.entries),
             None => return Ok(()),
         };
@@ -286,7 +407,7 @@ pub(crate) fn drain_animation_frames_with_mode(
 }
 
 fn alloc_abort_entry(vm: &mut Vm, aborted: bool, reason: JsValue) -> EcmaResult<u64> {
-    let store = get_vm_data_mut::<AbortSignalStore>(vm)
+    let store = abort_signal_store_mut(vm)
         .ok_or_else(|| type_error("AbortSignal store not initialized"))?;
     if store.entries.len() >= MAX_ABORT_CONTROLLERS {
         return Err(range_error("maximum AbortController instances exceeded"));
@@ -395,8 +516,8 @@ fn controller_abort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         default_abort_reason(vm)?
     };
     let callbacks: Vec<JsValue> = {
-        let store = get_vm_data_mut::<AbortSignalStore>(vm)
-            .ok_or_else(|| type_error("AbortSignal store missing"))?;
+        let store =
+            abort_signal_store_mut(vm).ok_or_else(|| type_error("AbortSignal store missing"))?;
         let Some(entry) = store.entries.iter_mut().find(|e| e.id == id) else {
             return Ok(js_undef());
         };
@@ -440,14 +561,14 @@ fn controller_abort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 
 fn signal_get_aborted(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let id = read_abort_id(vm, this)?;
-    let aborted = get_vm_data::<AbortSignalStore>(vm)
-        .is_some_and(|s| s.entries.iter().any(|e| e.id == id && e.aborted));
+    let aborted =
+        abort_signal_store(vm).is_some_and(|s| s.entries.iter().any(|e| e.id == id && e.aborted));
     Ok(js_bool(aborted))
 }
 
 fn signal_get_reason(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let id = read_abort_id(vm, this)?;
-    let reason = get_vm_data::<AbortSignalStore>(vm)
+    let reason = abort_signal_store(vm)
         .and_then(|s| s.entries.iter().find(|e| e.id == id).map(|e| e.reason))
         .unwrap_or_else(js_undef);
     Ok(reason)
@@ -455,7 +576,7 @@ fn signal_get_reason(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
 
 fn signal_get_onabort(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let id = read_abort_id(vm, this)?;
-    let cb = get_vm_data::<AbortSignalStore>(vm)
+    let cb = abort_signal_store(vm)
         .and_then(|s| {
             s.entries
                 .iter()
@@ -470,7 +591,7 @@ fn signal_set_onabort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     let id = read_abort_id(vm, this)?;
     let raw = arg(args, 0);
     let cb = is_callable(vm, raw).then_some(raw);
-    if let Some(store) = get_vm_data_mut::<AbortSignalStore>(vm)
+    if let Some(store) = abort_signal_store_mut(vm)
         && let Some(entry) = store.entries.iter_mut().find(|e| e.id == id)
     {
         entry.onabort = cb;
@@ -488,8 +609,8 @@ fn signal_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     if !is_callable(vm, cb) {
         return Err(type_error("addEventListener requires a callable listener"));
     }
-    let store = get_vm_data_mut::<AbortSignalStore>(vm)
-        .ok_or_else(|| type_error("AbortSignal store missing"))?;
+    let store =
+        abort_signal_store_mut(vm).ok_or_else(|| type_error("AbortSignal store missing"))?;
     if let Some(entry) = store.entries.iter_mut().find(|e| e.id == id) {
         if entry.listeners.len() >= MAX_ABORT_LISTENERS {
             return Err(range_error("maximum AbortSignal listeners exceeded"));
@@ -501,7 +622,7 @@ fn signal_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
 
 fn signal_throw_if_aborted(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let id = read_abort_id(vm, this)?;
-    let reason = get_vm_data::<AbortSignalStore>(vm).and_then(|s| {
+    let reason = abort_signal_store(vm).and_then(|s| {
         s.entries
             .iter()
             .find(|e| e.id == id && e.aborted)
@@ -515,8 +636,8 @@ fn signal_throw_if_aborted(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
 
 /// Queue a callback onto the realm's microtask store.
 pub(crate) fn enqueue_microtask(vm: &mut Vm, cb: JsValue) -> EcmaResult<()> {
-    let store = get_vm_data_mut::<MicrotaskStore>(vm)
-        .ok_or_else(|| type_error("microtask store not initialized"))?;
+    let store =
+        microtask_store_mut(vm).ok_or_else(|| type_error("microtask store not initialized"))?;
     if store.entries.len() >= MAX_MICROTASKS {
         return Err(range_error("maximum queued microtasks exceeded"));
     }
@@ -543,8 +664,7 @@ fn global_request_animation_frame(
         return Err(type_error("requestAnimationFrame requires a callable"));
     }
     let doc_id = with_bridge(vm, |state| state.active_doc).ok().flatten();
-    let store =
-        get_vm_data_mut::<RafStore>(vm).ok_or_else(|| type_error("rAF store not initialized"))?;
+    let store = raf_store_mut(vm).ok_or_else(|| type_error("rAF store not initialized"))?;
     if store.entries.len() >= MAX_RAF_CALLBACKS {
         return Err(range_error(
             "maximum requestAnimationFrame callbacks exceeded",
@@ -570,7 +690,7 @@ fn global_cancel_animation_frame(
         return Ok(js_undef());
     }
     let target = raw_id as u64;
-    if let Some(store) = get_vm_data_mut::<RafStore>(vm) {
+    if let Some(store) = raf_store_mut(vm) {
         store.entries.retain(|e| e.id != target);
     }
     Ok(js_undef())

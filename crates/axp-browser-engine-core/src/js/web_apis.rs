@@ -286,6 +286,15 @@ pub(crate) fn element_get_class_list(
     define_method(vm, obj, "remove", Box::new(class_list_remove))?;
     define_method(vm, obj, "toggle", Box::new(class_list_toggle))?;
     define_method(vm, obj, "contains", Box::new(class_list_contains))?;
+    define_method(vm, obj, "entries", Box::new(class_list_entries))?;
+    define_method(vm, obj, "keys", Box::new(class_list_keys))?;
+    define_method(vm, obj, "values", Box::new(class_list_values))?;
+    define_method(
+        vm,
+        obj,
+        crate::js::ecmar_rt::SYMBOL_ITERATOR_KEY,
+        Box::new(class_list_values),
+    )?;
     Ok(JsValue::from_handle(obj))
 }
 
@@ -487,6 +496,40 @@ fn class_list_contains(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             .is_some_and(|classes| classes.split_ascii_whitespace().any(|tok| tok == token))
     })?;
     Ok(js_bool(contains))
+}
+
+fn class_list_snapshot(vm: &Vm, this: JsValue) -> EcmaResult<Vec<String>> {
+    let handle = require_live_handle(vm, this)?;
+    with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .map(read_class_tokens)
+            .unwrap_or_default()
+    })
+}
+
+fn class_list_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let tokens = class_list_snapshot(vm, this)?;
+    crate::js::ecmar_rt::build_value_iterator(
+        vm,
+        tokens,
+        crate::js::ecmar_rt::ValueIterKind::Entries,
+    )
+}
+
+fn class_list_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let tokens = class_list_snapshot(vm, this)?;
+    crate::js::ecmar_rt::build_value_iterator(vm, tokens, crate::js::ecmar_rt::ValueIterKind::Keys)
+}
+
+fn class_list_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let tokens = class_list_snapshot(vm, this)?;
+    crate::js::ecmar_rt::build_value_iterator(
+        vm,
+        tokens,
+        crate::js::ecmar_rt::ValueIterKind::Values,
+    )
 }
 
 fn schedule_timer(

@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use ecmar::heap::{HeapObject, PromiseState};
@@ -465,7 +466,7 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
     let watchdog_fn =
         watchdog.map(|timer| -> Box<dyn Fn() -> bool> { Box::new(move || timer.check().is_err()) });
     let max_heap_bytes = if limits.max_loop_iterations > JsLimits::default().max_loop_iterations {
-        256 * 1024 * 1024
+        512 * 1024 * 1024
     } else {
         64 * 1024 * 1024
     };
@@ -476,6 +477,161 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
         watchdog: watchdog_fn,
         ..VmConfig::default()
     }
+}
+
+/// Property key string used by `ecmar` for computed `[Symbol.iterator]` access.
+pub const SYMBOL_ITERATOR_KEY: &str = "Symbol(Symbol.iterator)";
+
+/// Projection mode for key/value pair iterators (`entries`, `keys`, `values`).
+#[derive(Clone, Copy)]
+pub enum PairIterKind {
+    /// Yield `[key, value]` arrays.
+    Entries,
+    /// Yield `key` strings.
+    Keys,
+    /// Yield `value` strings.
+    Values,
+}
+
+struct PairIterState {
+    items: Vec<(String, String)>,
+    index: Cell<usize>,
+    kind: PairIterKind,
+}
+
+impl HostData for PairIterState {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Projection mode for ordered value iterators (`DOMTokenList`, etc.).
+#[derive(Clone, Copy)]
+pub enum ValueIterKind {
+    /// Yield `[index, value]` arrays.
+    Entries,
+    /// Yield numeric indices.
+    Keys,
+    /// Yield `value` strings.
+    Values,
+}
+
+struct ValueIterState {
+    items: Vec<String>,
+    index: Cell<usize>,
+    kind: ValueIterKind,
+}
+
+impl HostData for ValueIterState {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn iter_return_this(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(this)
+}
+
+fn make_iter_result(vm: &mut Vm, value: JsValue, done: bool) -> EcmaResult<JsValue> {
+    let next_obj = alloc_object(vm)?;
+    set_prop(vm, next_obj, "value", value)?;
+    set_prop(vm, next_obj, "done", js_bool(done))?;
+    Ok(JsValue::from_handle(next_obj))
+}
+
+/// Build an iterable iterator object (`next()` and `[Symbol.iterator]()`) over string pairs.
+pub fn build_pair_iterator(
+    vm: &mut Vm,
+    items: Vec<(String, String)>,
+    kind: PairIterKind,
+) -> EcmaResult<JsValue> {
+    let state = PairIterState {
+        items,
+        index: Cell::new(0),
+        kind,
+    };
+    let obj = install_host_data_object(vm, vm.object_proto(), state)?;
+    define_method(vm, obj, "next", Box::new(pair_iter_next))?;
+    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(iter_return_this))?;
+    Ok(JsValue::from_handle(obj))
+}
+
+fn pair_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (kind, pair) = {
+        let state = get_this_data::<PairIterState>(vm, this)
+            .ok_or_else(|| type_error("invalid iterator receiver"))?;
+        let idx = state.index.get();
+        if idx >= state.items.len() {
+            (state.kind, None)
+        } else {
+            state.index.set(idx + 1);
+            (state.kind, Some(state.items[idx].clone()))
+        }
+    };
+    let Some((k, v)) = pair else {
+        return make_iter_result(vm, js_undef(), true);
+    };
+    let val = match kind {
+        PairIterKind::Entries => {
+            let k_js = js_str(vm, &k)?;
+            let v_js = js_str(vm, &v)?;
+            JsValue::from_handle(alloc_array(vm, vec![k_js, v_js])?)
+        }
+        PairIterKind::Keys => js_str(vm, &k)?,
+        PairIterKind::Values => js_str(vm, &v)?,
+    };
+    make_iter_result(vm, val, false)
+}
+
+/// Build an iterable iterator object (`next()` and `[Symbol.iterator]()`) over ordered strings.
+pub fn build_value_iterator(
+    vm: &mut Vm,
+    items: Vec<String>,
+    kind: ValueIterKind,
+) -> EcmaResult<JsValue> {
+    let state = ValueIterState {
+        items,
+        index: Cell::new(0),
+        kind,
+    };
+    let obj = install_host_data_object(vm, vm.object_proto(), state)?;
+    define_method(vm, obj, "next", Box::new(value_iter_next))?;
+    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(iter_return_this))?;
+    Ok(JsValue::from_handle(obj))
+}
+
+fn value_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (kind, entry) = {
+        let state = get_this_data::<ValueIterState>(vm, this)
+            .ok_or_else(|| type_error("invalid iterator receiver"))?;
+        let idx = state.index.get();
+        if idx >= state.items.len() {
+            (state.kind, None)
+        } else {
+            state.index.set(idx + 1);
+            (state.kind, Some((idx, state.items[idx].clone())))
+        }
+    };
+    let Some((idx, v)) = entry else {
+        return make_iter_result(vm, js_undef(), true);
+    };
+    let val = match kind {
+        ValueIterKind::Entries => {
+            let v_js = js_str(vm, &v)?;
+            JsValue::from_handle(alloc_array(vm, vec![js_num(idx as f64), v_js])?)
+        }
+        ValueIterKind::Keys => js_num(idx as f64),
+        ValueIterKind::Values => js_str(vm, &v)?,
+    };
+    make_iter_result(vm, val, false)
 }
 
 /// Update fuel and call-depth limits on an existing `ecmar` [`Vm`].

@@ -7,10 +7,10 @@ use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
-    get_vm_data, get_vm_data_mut, js_str, js_undef, set_prop, set_vm_data,
+    get_vm_data_mut, js_str, js_undef, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, make_element_object};
-use crate::js::iframe::{ChildWindowStore, read_doc_id, with_doc_dom};
+use crate::js::iframe::{child_window_store, read_doc_id, with_doc_dom};
 
 /// Register `location` on `window` and global scope.
 pub(crate) fn install_location_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
@@ -202,8 +202,7 @@ pub(crate) fn document_get_location(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let child_win = read_doc_id(vm, this).and_then(|doc_id| {
-        get_vm_data::<ChildWindowStore>(vm)
-            .and_then(|store| store.windows.get(&doc_id).map(|(_, w)| *w))
+        child_window_store(vm).and_then(|store| store.windows.get(&doc_id).map(|(_, w)| *w))
     });
     if let Some(win_handle) = child_win {
         return get_prop(vm, win_handle, "location");

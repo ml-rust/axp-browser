@@ -172,6 +172,62 @@ pub(super) fn is_tracked_script_url(frame: &FrameState, raw_or_resolved: &str) -
     })
 }
 
+fn should_skip_subresource_src(src: &str, is_iframe: bool) -> bool {
+    let is_data = src
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
+    let is_blob = src
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("blob:"));
+    is_data || (is_iframe && (is_blob || src.eq_ignore_ascii_case("about:blank")))
+}
+
+fn has_document_hint(
+    hints: &[WireSubresourceHint],
+    base_url: &str,
+    src: &str,
+    resolved: &str,
+) -> bool {
+    hints.iter().any(|h| {
+        h.kind == WireSubresourceKind::Document
+            && (h.raw_url == src || resolve_url_against_base(base_url, &h.raw_url) == resolved)
+    })
+}
+
+fn collect_nested_iframe_hints(frame: &FrameState, newly_found: &mut Vec<WireSubresourceHint>) {
+    for child in frame.child_frames.values() {
+        for slot in child.dom.iter_slots() {
+            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")) {
+                continue;
+            }
+            let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if should_skip_subresource_src(src, true) {
+                continue;
+            }
+            let resolved = resolve_url_against_base(&child.url, src);
+            let already_loaded = frame
+                .child_frames
+                .values()
+                .any(|c| c.loaded && c.url == resolved);
+            let already_pending = frame
+                .pending_iframes
+                .values()
+                .any(|p| p.resolved_url == resolved);
+            let already_queued =
+                has_document_hint(&frame.pending_tick_subresources, &frame.url, src, &resolved)
+                    || has_document_hint(newly_found, &frame.url, src, &resolved);
+            if !already_loaded && !already_pending && !already_queued {
+                newly_found.push(WireSubresourceHint::get(
+                    WireSubresourceKind::Document,
+                    resolved,
+                ));
+            }
+        }
+    }
+}
+
 /// Scan the DOM for any newly added `<script src>` or `<iframe src>` elements not yet seen.
 fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hints: usize) {
     let mut newly_found = Vec::new();
@@ -187,23 +243,36 @@ fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hints: usize) {
         let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        if src
-            .get(..5)
-            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
-            || (is_iframe && src.eq_ignore_ascii_case("about:blank"))
-        {
+        if should_skip_subresource_src(src, is_iframe) {
             continue;
         }
         let resolved = resolve_url_against_base(&frame.url, src);
-        if frame.seen_subresource_urls.insert(resolved) {
-            let kind = if is_iframe {
-                WireSubresourceKind::Document
-            } else {
-                WireSubresourceKind::Script
-            };
-            newly_found.push(WireSubresourceHint::get(kind, src.to_owned()));
+        if is_iframe {
+            let already_loaded = frame
+                .child_frames
+                .get(&slot.slot_index)
+                .is_some_and(|c| c.generation == slot.generation && c.loaded && c.url == resolved);
+            let already_pending = frame
+                .pending_iframes
+                .get(&slot.slot_index)
+                .is_some_and(|p| p.generation == slot.generation && p.resolved_url == resolved);
+            let already_queued =
+                has_document_hint(&frame.pending_tick_subresources, &frame.url, src, &resolved)
+                    || has_document_hint(&newly_found, &frame.url, src, &resolved);
+            if !already_loaded && !already_pending && !already_queued {
+                newly_found.push(WireSubresourceHint::get(
+                    WireSubresourceKind::Document,
+                    src.to_owned(),
+                ));
+            }
+        } else if frame.seen_subresource_urls.insert(resolved) {
+            newly_found.push(WireSubresourceHint::get(
+                WireSubresourceKind::Script,
+                src.to_owned(),
+            ));
         }
     }
+    collect_nested_iframe_hints(frame, &mut newly_found);
     for hint in newly_found {
         if frame.pending_tick_subresources.len() >= max_hints {
             break;

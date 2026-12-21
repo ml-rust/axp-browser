@@ -23,6 +23,7 @@ mod history;
 mod iframe;
 mod iframe_isolated;
 mod iframe_lifecycle;
+mod iframe_nav;
 mod indexed_db;
 mod isolated_world;
 mod location;

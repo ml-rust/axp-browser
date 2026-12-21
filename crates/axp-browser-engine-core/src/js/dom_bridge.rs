@@ -35,7 +35,7 @@ use crate::js::element::{
 };
 use crate::js::events::{ListenerStore, document_create_event, install_event_constructors};
 use crate::js::iframe::{
-    ChildFrameDoc, ChildRealmStore, ChildWindowStore, DocumentHandle, read_doc_id, with_doc_dom,
+    ChildFrameDoc, ChildRealmStore, DocumentHandle, read_doc_id, with_doc_dom,
 };
 use crate::js::location::{
     document_get_base_uri, document_get_default_view, document_get_location,
@@ -272,7 +272,7 @@ pub(crate) fn install_dom_globals(
     set_vm_data(vm, BridgeData::new(state));
     set_vm_data(vm, ListenerStore::default());
     set_vm_data(vm, LifecycleListenerStore::default());
-    set_vm_data(vm, ChildWindowStore::default());
+    let _ = crate::js::iframe::ensure_child_window_store_root(vm);
     set_vm_data(vm, ChildRealmStore::default());
     let _ = install_dom_prototypes(vm)?;
 

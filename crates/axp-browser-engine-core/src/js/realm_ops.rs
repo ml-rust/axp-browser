@@ -80,11 +80,16 @@ impl FrameJsRealm {
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             drain_mutation_observers(vm, Some(&watchdog))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            if let Some(reason) = vm.take_unhandled_rejections().into_iter().next() {
+                return Err(CoreEngineError::Script(format!(
+                    "UnhandledPromiseRejection: {reason}"
+                )));
+            }
             Ok(())
         })();
         let pending_timers = pending_timer_count(vm);
         let pending_raf = pending_raf_count(vm);
-        if realm.live_bytes().saturating_mul(2) >= realm.max_heap_bytes() {
+        if realm.live_bytes().saturating_mul(4) >= realm.max_heap_bytes() {
             let _ = realm.collect_garbage();
         }
         match self.take_turn_outcome_no_canvas(dom, &mut storage, 0, false) {
@@ -299,6 +304,11 @@ impl FrameJsRealm {
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             drain_mutation_observers(vm, Some(&watchdog))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            if let Some(reason) = vm.take_unhandled_rejections().into_iter().next() {
+                return Err(CoreEngineError::Script(format!(
+                    "UnhandledPromiseRejection: {reason}"
+                )));
+            }
             Ok(())
         })();
         match self.take_turn_outcome(dom, &mut storage, 0, false) {
@@ -380,6 +390,11 @@ impl FrameJsRealm {
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             drain_mutation_observers(vm, Some(&watchdog))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            if let Some(reason) = vm.take_unhandled_rejections().into_iter().next() {
+                return Err(CoreEngineError::Script(format!(
+                    "UnhandledPromiseRejection: {reason}"
+                )));
+            }
             Ok(())
         })();
         match self.take_turn_outcome(dom, &mut storage, scripts_executed, false) {

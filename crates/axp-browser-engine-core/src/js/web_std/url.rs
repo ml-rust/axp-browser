@@ -1,7 +1,7 @@
 //! `URL` and `URLSearchParams` Web API bindings for `ecmar`.
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
@@ -9,9 +9,9 @@ use url::{Url, form_urlencoded};
 
 use crate::js::dom_bridge::check_string_limit;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, define_accessor, define_method, get_this_data,
-    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, range_error, set_prop,
-    type_error,
+    PairIterKind, SYMBOL_ITERATOR_KEY, alloc_array, arg, build_pair_iterator, define_accessor,
+    define_method, get_this_data, install_host_data_object, js_bool, js_null, js_num, js_str,
+    js_undef, range_error, type_error,
 };
 use crate::js::media_mse::{url_create_object_url, url_revoke_object_url};
 
@@ -322,6 +322,7 @@ fn build_search_params_object(
     define_method(vm, obj, "entries", Box::new(sp_entries))?;
     define_method(vm, obj, "keys", Box::new(sp_keys))?;
     define_method(vm, obj, "values", Box::new(sp_values))?;
+    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(sp_entries))?;
     define_accessor(vm, obj, "size", Some(Box::new(sp_size)), None)?;
     Ok(obj)
 }
@@ -489,86 +490,17 @@ fn sp_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     Ok(js_undef())
 }
 
-#[derive(Clone, Copy)]
-enum SpIterKind {
-    Entries,
-    Keys,
-    Values,
-}
-
-struct SpIterState {
-    items: Vec<(String, String)>,
-    index: Cell<usize>,
-    kind: SpIterKind,
-}
-
-impl HostData for SpIterState {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-fn build_sp_iterator(vm: &mut Vm, this: JsValue, kind: SpIterKind) -> EcmaResult<JsValue> {
-    let snapshot = with_sp(vm, this, false, |entries| Ok(entries.clone()))?;
-    let state = SpIterState {
-        items: snapshot,
-        index: Cell::new(0),
-        kind,
-    };
-    let obj = install_host_data_object(vm, vm.object_proto(), state)?;
-    define_method(vm, obj, "next", Box::new(sp_iter_next))?;
-    Ok(JsValue::from_handle(obj))
-}
-
-fn sp_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (done, kind, pair) = {
-        let state = get_this_data::<SpIterState>(vm, this)
-            .ok_or_else(|| type_error("invalid iterator receiver"))?;
-        let idx = state.index.get();
-        if idx >= state.items.len() {
-            (true, state.kind, None)
-        } else {
-            state.index.set(idx + 1);
-            (false, state.kind, Some(state.items[idx].clone()))
-        }
-    };
-    let next_obj = alloc_object(vm)?;
-    if done {
-        set_prop(vm, next_obj, "value", js_undef())?;
-        set_prop(vm, next_obj, "done", js_bool(true))?;
-        return Ok(JsValue::from_handle(next_obj));
-    }
-    let Some((k, v)) = pair else {
-        set_prop(vm, next_obj, "value", js_undef())?;
-        set_prop(vm, next_obj, "done", js_bool(true))?;
-        return Ok(JsValue::from_handle(next_obj));
-    };
-    let val = match kind {
-        SpIterKind::Entries => {
-            let k_js = js_str(vm, &k)?;
-            let v_js = js_str(vm, &v)?;
-            JsValue::from_handle(alloc_array(vm, vec![k_js, v_js])?)
-        }
-        SpIterKind::Keys => js_str(vm, &k)?,
-        SpIterKind::Values => js_str(vm, &v)?,
-    };
-    set_prop(vm, next_obj, "value", val)?;
-    set_prop(vm, next_obj, "done", js_bool(false))?;
-    Ok(JsValue::from_handle(next_obj))
-}
-
 fn sp_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    build_sp_iterator(vm, this, SpIterKind::Entries)
+    let snapshot = with_sp(vm, this, false, |entries| Ok(entries.clone()))?;
+    build_pair_iterator(vm, snapshot, PairIterKind::Entries)
 }
 
 fn sp_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    build_sp_iterator(vm, this, SpIterKind::Keys)
+    let snapshot = with_sp(vm, this, false, |entries| Ok(entries.clone()))?;
+    build_pair_iterator(vm, snapshot, PairIterKind::Keys)
 }
 
 fn sp_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    build_sp_iterator(vm, this, SpIterKind::Values)
+    let snapshot = with_sp(vm, this, false, |entries| Ok(entries.clone()))?;
+    build_pair_iterator(vm, snapshot, PairIterKind::Values)
 }

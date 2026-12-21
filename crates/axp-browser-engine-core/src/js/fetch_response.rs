@@ -8,10 +8,10 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::backend::JsFetchResponse;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_f64, arg_str, define_accessor, define_method,
-    define_readonly_prop, get_this_data, install_host_data_object, js_bool, js_null, js_num,
-    js_str, make_rejected_promise, make_resolved_promise, make_type_error_obj, set_prop,
-    type_error,
+    PairIterKind, SYMBOL_ITERATOR_KEY, alloc_array, alloc_object, arg, arg_f64, arg_str,
+    build_pair_iterator, define_accessor, define_method, define_readonly_prop, get_this_data,
+    install_host_data_object, js_bool, js_null, js_num, js_str, make_rejected_promise,
+    make_resolved_promise, make_type_error_obj, set_prop, type_error,
 };
 
 /// Header list attached to a `Response.headers` object.
@@ -130,6 +130,7 @@ pub(crate) fn build_fetch_response_object(
     )?;
     define_method(vm, headers_obj, "get", Box::new(fetch_headers_get))?;
     define_method(vm, headers_obj, "has", Box::new(fetch_headers_has))?;
+    attach_fetch_headers_iterators(vm, headers_obj)?;
 
     let ok = (200..300).contains(&resp.status);
     let url_str = resp.url.clone();
@@ -198,6 +199,45 @@ fn fetch_headers_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case(&name)),
     ))
+}
+
+/// Attach `entries`, `keys`, `values`, and `[Symbol.iterator]` to a `FetchHeadersData` object.
+pub(crate) fn attach_fetch_headers_iterators(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
+    define_method(vm, obj, "entries", Box::new(fetch_headers_entries))?;
+    define_method(vm, obj, "keys", Box::new(fetch_headers_keys))?;
+    define_method(vm, obj, "values", Box::new(fetch_headers_values))?;
+    define_method(
+        vm,
+        obj,
+        SYMBOL_ITERATOR_KEY,
+        Box::new(fetch_headers_entries),
+    )?;
+    Ok(())
+}
+
+fn fetch_headers_snapshot(vm: &Vm, this: JsValue) -> EcmaResult<Vec<(String, String)>> {
+    let data = get_this_data::<FetchHeadersData>(vm, this)
+        .ok_or_else(|| type_error("invalid Response.headers receiver"))?;
+    Ok(data
+        .headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect())
+}
+
+fn fetch_headers_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let pairs = fetch_headers_snapshot(vm, this)?;
+    build_pair_iterator(vm, pairs, PairIterKind::Entries)
+}
+
+fn fetch_headers_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let pairs = fetch_headers_snapshot(vm, this)?;
+    build_pair_iterator(vm, pairs, PairIterKind::Keys)
+}
+
+fn fetch_headers_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let pairs = fetch_headers_snapshot(vm, this)?;
+    build_pair_iterator(vm, pairs, PairIterKind::Values)
 }
 
 fn consume_response_body(vm: &Vm, this: JsValue) -> EcmaResult<Option<Vec<u8>>> {
