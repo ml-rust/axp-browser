@@ -2,15 +2,14 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
-    MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_object, arg, arg_str, define_method,
-    define_readonly_prop, get_prop, get_vm_data, install_host_data_object, js_bool, js_num, js_str,
-    js_undef, set_vm_data,
+    EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_object, arg, arg_str,
+    define_method, define_readonly_prop, get_prop, get_vm_data, install_host_data_object, js_bool,
+    js_num, js_str, js_undef, set_vm_data,
 };
 use crate::js::element::{ElementHandle, read_handle_from_value, require_live_handle};
 use crate::js::iframe::with_doc_dom;
@@ -24,33 +23,12 @@ struct StyleSharedRoot(Handle);
 #[derive(Clone, Copy)]
 struct StyleProxyCacheRoot(Handle);
 
-#[derive(Default)]
-struct StyleProxyCache {
-    entries: HashMap<WrapperCacheKey, Handle>,
-}
-
-impl HostData for StyleProxyCache {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &handle in self.entries.values() {
-            visitor(JsValue::from_handle(handle));
-        }
-    }
-}
-
 fn ensure_style_proxy_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = get_vm_data::<StyleProxyCacheRoot>(vm).copied() {
         return Ok(root.0);
     }
     let holder = vm.heap.alloc_object(None)?;
-    vm.set_host_data(holder, Box::new(StyleProxyCache::default()))?;
+    vm.set_host_data(holder, Box::new(EcmarWrapperCache::new()))?;
     vm.set_global(STYLE_PROXY_CACHE_GLOBAL, JsValue::from_handle(holder));
     set_vm_data(vm, StyleProxyCacheRoot(holder));
     Ok(holder)
@@ -118,8 +96,8 @@ pub(crate) fn element_get_style(
 pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> EcmaResult<Handle> {
     let key: WrapperCacheKey = (handle.doc_id, handle.slot, handle.generation);
     if let Some(root) = get_vm_data::<StyleProxyCacheRoot>(vm).copied()
-        && let Some(cache) = vm.host_data::<StyleProxyCache>(root.0)
-        && let Some(&cached) = cache.entries.get(&key)
+        && let Some(cache) = vm.host_data::<EcmarWrapperCache>(root.0)
+        && let Some(cached) = cache.get(&key)
     {
         return Ok(cached);
     }
@@ -131,10 +109,10 @@ pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> E
         revoked: false,
     }))?;
     let root = ensure_style_proxy_cache(vm)?;
-    if let Some(cache) = vm.host_data_mut::<StyleProxyCache>(root)
-        && (cache.entries.len() < MAX_ELEMENT_WRAPPERS || cache.entries.contains_key(&key))
+    if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root)
+        && (cache.len() < MAX_ELEMENT_WRAPPERS || cache.get(&key).is_some())
     {
-        cache.entries.insert(key, proxy);
+        cache.insert(key, proxy);
     }
     Ok(proxy)
 }

@@ -1,16 +1,13 @@
 //! Shared `DOMTokenList.prototype` and `element.classList` backing methods.
 
-use std::any::Any;
-use std::collections::HashMap;
-
-use ecmar::{EcmaError, EcmaResult, Handle, HostData, JsValue, Vm};
+use ecmar::{EcmaError, EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::NodeSlot;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    MAX_ELEMENT_WRAPPERS, StatelessMethodFn, WrapperCacheKey, alloc_object_with_proto, arg,
-    arg_bool, arg_str, define_stateless_method, dom_exception, get_vm_data,
-    install_host_data_object, js_bool, js_undef, range_error, set_prop, set_vm_data,
+    EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, StatelessMethodFn, WrapperCacheKey,
+    alloc_object_with_proto, arg, arg_bool, arg_str, define_stateless_method, dom_exception,
+    get_vm_data, install_host_data_object, js_bool, js_undef, range_error, set_prop, set_vm_data,
 };
 use crate::js::element::require_live_handle;
 use crate::js::iframe::with_doc_dom;
@@ -25,33 +22,12 @@ struct DomTokenListProto(Handle);
 #[derive(Clone, Copy)]
 struct ClassListCacheRoot(Handle);
 
-#[derive(Default)]
-struct ClassListCache {
-    entries: HashMap<WrapperCacheKey, Handle>,
-}
-
-impl HostData for ClassListCache {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &handle in self.entries.values() {
-            visitor(JsValue::from_handle(handle));
-        }
-    }
-}
-
 fn ensure_class_list_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = get_vm_data::<ClassListCacheRoot>(vm).copied() {
         return Ok(root.0);
     }
     let holder = vm.heap.alloc_object(None)?;
-    vm.set_host_data(holder, Box::new(ClassListCache::default()))?;
+    vm.set_host_data(holder, Box::new(EcmarWrapperCache::new()))?;
     vm.set_global(CLASS_LIST_CACHE_GLOBAL, JsValue::from_handle(holder));
     set_vm_data(vm, ClassListCacheRoot(holder));
     Ok(holder)
@@ -111,18 +87,18 @@ pub(crate) fn element_get_class_list(
     let handle = require_live_handle(vm, this)?;
     let key: WrapperCacheKey = (handle.doc_id, handle.slot, handle.generation);
     if let Some(root) = get_vm_data::<ClassListCacheRoot>(vm).copied()
-        && let Some(cache) = vm.host_data::<ClassListCache>(root.0)
-        && let Some(&cached) = cache.entries.get(&key)
+        && let Some(cache) = vm.host_data::<EcmarWrapperCache>(root.0)
+        && let Some(cached) = cache.get(&key)
     {
         return Ok(JsValue::from_handle(cached));
     }
     let proto = ensure_dom_token_list_proto(vm)?;
     let obj = install_host_data_object(vm, Some(proto), handle)?;
     let root = ensure_class_list_cache(vm)?;
-    if let Some(cache) = vm.host_data_mut::<ClassListCache>(root)
-        && (cache.entries.len() < MAX_ELEMENT_WRAPPERS || cache.entries.contains_key(&key))
+    if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root)
+        && (cache.len() < MAX_ELEMENT_WRAPPERS || cache.get(&key).is_some())
     {
-        cache.entries.insert(key, obj);
+        cache.insert(key, obj);
     }
     Ok(JsValue::from_handle(obj))
 }
