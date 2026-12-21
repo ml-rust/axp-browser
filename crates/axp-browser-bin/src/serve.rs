@@ -357,6 +357,11 @@ async fn serve_in_process(
                 return Err(err.to_string());
             }
         };
+    if let Err(err) = attach_credential_vault(&server_state, layout.as_ref(), &profile) {
+        renderer_task.abort();
+        let _ = renderer_task.await;
+        return Err(err);
+    }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let sideband = match start_sideband_server(
@@ -482,6 +487,7 @@ async fn serve_multiprocess(
     let (app_state, server_state) =
         build_browser_app_state_and_state_with_options(Arc::clone(&engine), server_options)
             .map_err(|err| err.to_string())?;
+    attach_credential_vault(&server_state, layout.as_ref(), &profile)?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let sideband = start_sideband_server(
@@ -519,6 +525,22 @@ async fn serve_multiprocess(
     _mcp_bootstrap_token: Option<String>,
 ) -> Result<(), String> {
     Err("--multiprocess is only supported on Unix platforms".to_owned())
+}
+
+fn attach_credential_vault<A: axp_browser_host::EngineAdapter + 'static>(
+    server_state: &axp_browser_host::BrowserServerState<A>,
+    layout: Option<&ProfileStorageLayout>,
+    profile: &str,
+) -> Result<(), String> {
+    let vault_path = layout.map(|l| l.profile_dir.join("vault.redb"));
+    let vault = server_state
+        .subsystems()
+        .open_or_create_vault(vault_path.as_deref(), profile)
+        .map_err(|err| format!("failed to open credential vault: {err}"))?;
+    server_state
+        .subsystems()
+        .set_vault(Some(vault))
+        .map_err(|err| format!("failed to attach credential vault: {err}"))
 }
 
 async fn wait_for_shutdown(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {

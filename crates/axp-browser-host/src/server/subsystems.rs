@@ -1,5 +1,6 @@
 //! Aggregated optional and core host subsystems wired onto [`BrowserServerState`].
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -23,6 +24,8 @@ use crate::vault::CredentialVault;
 #[cfg(feature = "sync")]
 const KEYRING_SYNC_SERVICE: &str = "axp-browser-sync-root-key";
 const KEYRING_PASSWORD_SERVICE: &str = "axp-browser-passwords";
+const KEYRING_VAULT_SERVICE: &str = "axp-browser-vault-master-key";
+const VAULT_KEY_LEN: usize = 32;
 const MAX_CREDENTIAL_ACCOUNT_BYTES: usize = 512;
 const MAX_CREDENTIAL_SECRET_BYTES: usize = 16 * 1024;
 
@@ -117,6 +120,83 @@ impl HostSubsystems {
             .lock()
             .map_err(|_| HostError::Server("vault lock poisoned".to_owned()))?;
         Ok(guard.clone())
+    }
+
+    /// Open a persistent [`CredentialVault`] at `vault_path` (using a keyring-backed 32-byte
+    /// master key for `profile_id`), or create an ephemeral in-memory vault when `vault_path` is
+    /// `None`.
+    pub fn open_or_create_vault(
+        &self,
+        vault_path: Option<&Path>,
+        profile_id: &str,
+    ) -> Result<Arc<CredentialVault>, HostError> {
+        let Some(path) = vault_path else {
+            let mut raw = Zeroizing::new([0u8; VAULT_KEY_LEN]);
+            getrandom::fill(&mut *raw)
+                .map_err(|err| HostError::Entropy(format!("generate vault master key: {err}")))?;
+            return Ok(Arc::new(CredentialVault::in_memory(raw)?));
+        };
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(HostError::Storage(format!(
+                        "refusing to open symlink credential vault: {}",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)
+                        .map_err(|create_err| {
+                            HostError::Storage(format!("create credential vault: {create_err}"))
+                        })?;
+                }
+            }
+            Err(err) => {
+                return Err(HostError::Storage(format!("stat credential vault: {err}")));
+            }
+        }
+        let master_key = self.load_or_create_vault_master_key(profile_id)?;
+        let vault = CredentialVault::open(path, master_key)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| HostError::Storage(format!("chmod credential vault: {err}")))?;
+        }
+        Ok(Arc::new(vault))
+    }
+
+    fn load_or_create_vault_master_key(
+        &self,
+        profile_id: &str,
+    ) -> Result<Zeroizing<[u8; VAULT_KEY_LEN]>, HostError> {
+        let guard = self
+            .keyring
+            .lock()
+            .map_err(|_| HostError::Server("keyring lock poisoned".to_owned()))?;
+        if let Some(existing) = guard.load_secret(KEYRING_VAULT_SERVICE, profile_id)? {
+            if existing.len() != VAULT_KEY_LEN {
+                return Err(HostError::Storage(format!(
+                    "invalid stored vault master key length for profile `{profile_id}` (expected {VAULT_KEY_LEN} bytes)"
+                )));
+            }
+            let mut raw = Zeroizing::new([0u8; VAULT_KEY_LEN]);
+            raw.copy_from_slice(existing.as_slice());
+            return Ok(raw);
+        }
+        let mut raw = Zeroizing::new([0u8; VAULT_KEY_LEN]);
+        getrandom::fill(&mut *raw)
+            .map_err(|err| HostError::Entropy(format!("generate vault master key: {err}")))?;
+        guard.store_secret(KEYRING_VAULT_SERVICE, profile_id, &*raw)?;
+        Ok(raw)
     }
 
     /// Return `true` when live [`AgentGrantBroker`] enforcement is enabled.
