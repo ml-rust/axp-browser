@@ -9,17 +9,12 @@ use axp_browser_proto::{ShieldMode, TlsCertSummary};
 use bytes::Bytes;
 use http::{Method, Request};
 use rustls::RootCertStore;
-use rustls_pki_types::ServerName;
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 
 use crate::broker::sanitize_redirect_headers;
 use crate::client_cache::{
     cache_key_for_request, finalize_cache_response, pre_check_cache, unix_now_secs,
 };
-use crate::client_http::{
-    RequestOptions, TargetUrl, build_request, parse_target_url, send_http1, send_http2,
-};
+use crate::client_http::{RequestOptions, TargetUrl, build_request, parse_target_url, send_http1};
 use crate::client_privacy::{
     apply_cors_set_cookie_policy, apply_post_response_privacy, apply_pre_resolve_privacy,
     apply_redirect_method_rewrite, find_header_value, is_hsts_host,
@@ -28,6 +23,7 @@ use crate::client_proxy::{
     ProxyConfig, connect_checked_tcp, dial_proxy_stream, establish_connect_tunnel, parse_proxy_url,
     with_proxy_auth,
 };
+use crate::client_tls::{TlsHopOutcome, TlsRequestCtx, build_tls_configs, execute_tls_once};
 use crate::content_encoding::decode_response_headers_and_body;
 use crate::cookies::{ClearSiteDataDirective, Cookie, CookieJar};
 use crate::error::NetError;
@@ -41,7 +37,6 @@ use crate::http3::{
 use crate::loopback::MAX_HTTP_BODY_BYTES;
 use crate::singleflight::{SingleFlight, SingleFlightKey};
 use crate::ssrf::{IpFilterPolicy, resolve_and_filter_host};
-use crate::tls_info::extract_tls_summary;
 
 /// Default generic `User-Agent` header sent by [`NetworkClient`].
 pub const DEFAULT_USER_AGENT: &str = "axp-browser/0.1";
@@ -147,6 +142,7 @@ pub struct NetworkClient {
     proxy: Option<ProxyConfig>,
     root_store: Arc<RootCertStore>,
     tls_config: Arc<rustls::ClientConfig>,
+    http1_only_tls_config: Arc<rustls::ClientConfig>,
     cookie_jar: Option<Arc<Mutex<CookieJar>>>,
     shield_mode: ShieldMode,
     filter_engine: Option<Arc<FilterEngine>>,
@@ -176,20 +172,13 @@ impl NetworkClient {
             None => None,
         };
         let root_store = Arc::new(root_store);
-        // `ring` is retained to avoid a CMake build dependency until `aws-lc-rs` is enabled.
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|err| NetError::Http(format!("TLS protocol setup failed: {err}")))?
-            .with_root_certificates(Arc::clone(&root_store))
-            .with_no_client_auth();
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let (tls_config, http1_only_tls_config) = build_tls_configs(&root_store)?;
         Ok(Self {
             config,
             proxy,
             root_store,
-            tls_config: Arc::new(tls_config),
+            tls_config,
+            http1_only_tls_config,
             cookie_jar: None,
             shield_mode: ShieldMode::Standard,
             filter_engine: None,
@@ -566,6 +555,27 @@ impl NetworkClient {
         race_h3_and_tcp(h3_fut, tcp_hop, DEFAULT_H3_FALLBACK_DELAY).await
     }
 
+    fn tls_request_ctx<'a>(
+        &'a self,
+        target: &'a TargetUrl,
+        method: &'a Method,
+        headers: &'a [(String, String)],
+        body: Option<&'a [u8]>,
+        max_body_bytes: usize,
+    ) -> TlsRequestCtx<'a> {
+        TlsRequestCtx {
+            target,
+            method,
+            headers,
+            body,
+            default_user_agent: &self.config.user_agent,
+            browser_headers: self.config.browser_headers,
+            connect_timeout: self.config.connect_timeout,
+            max_body_bytes,
+            is_hsts: is_hsts_host(self.hsts_store.as_ref(), &target.host),
+        }
+    }
+
     async fn execute_proxy_hop(
         &self,
         proxy: &ProxyConfig,
@@ -593,9 +603,33 @@ impl NetworkClient {
                 self.config.connect_timeout,
             )
             .await?;
-            return self
-                .execute_tls_stream(tcp, target, method, headers, body, max_body_bytes)
-                .await;
+            let ctx = self.tls_request_ctx(target, method, headers, body, max_body_bytes);
+            return match execute_tls_once(tcp, &self.tls_config, true, &ctx).await? {
+                TlsHopOutcome::Completed(res) => Ok(*res),
+                TlsHopOutcome::RetryHttp1 => {
+                    let mut fallback_tcp = dial_proxy_stream(
+                        proxy,
+                        self.config.ip_policy,
+                        self.config.connect_timeout,
+                    )
+                    .await?;
+                    establish_connect_tunnel(
+                        &mut fallback_tcp,
+                        target,
+                        proxy.auth_header.as_deref(),
+                        self.config.connect_timeout,
+                    )
+                    .await?;
+                    match execute_tls_once(fallback_tcp, &self.http1_only_tls_config, false, &ctx)
+                        .await?
+                    {
+                        TlsHopOutcome::Completed(res) => Ok(*res),
+                        TlsHopOutcome::RetryHttp1 => Err(NetError::Http(
+                            "HTTP/1.1 fallback unexpectedly negotiated HTTP/2".to_owned(),
+                        )),
+                    }
+                }
+            };
         }
         let proxy_headers = with_proxy_auth(headers, proxy.auth_header.as_deref());
         let req = build_request(
@@ -620,9 +654,22 @@ impl NetworkClient {
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
         let tcp = connect_checked_tcp(checked_addrs, self.config.connect_timeout).await?;
         if target.is_tls {
-            return self
-                .execute_tls_stream(tcp, target, method, headers, body, max_body_bytes)
-                .await;
+            let ctx = self.tls_request_ctx(target, method, headers, body, max_body_bytes);
+            return match execute_tls_once(tcp, &self.tls_config, true, &ctx).await? {
+                TlsHopOutcome::Completed(res) => Ok(*res),
+                TlsHopOutcome::RetryHttp1 => {
+                    let fallback_tcp =
+                        connect_checked_tcp(checked_addrs, self.config.connect_timeout).await?;
+                    match execute_tls_once(fallback_tcp, &self.http1_only_tls_config, false, &ctx)
+                        .await?
+                    {
+                        TlsHopOutcome::Completed(res) => Ok(*res),
+                        TlsHopOutcome::RetryHttp1 => Err(NetError::Http(
+                            "HTTP/1.1 fallback unexpectedly negotiated HTTP/2".to_owned(),
+                        )),
+                    }
+                }
+            };
         }
         let req = build_request(
             target,
@@ -633,55 +680,6 @@ impl NetworkClient {
         )?;
         let (status, resp_headers, resp_body) = send_http1(tcp, req, max_body_bytes).await?;
         Ok((status, resp_headers, resp_body, None))
-    }
-
-    async fn execute_tls_stream(
-        &self,
-        tcp: TcpStream,
-        target: &TargetUrl,
-        method: &Method,
-        headers: &[(String, String)],
-        body: Option<&[u8]>,
-        max_body_bytes: usize,
-    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
-        let server_name =
-            ServerName::try_from(target.host.clone()).map_err(|err| NetError::InvalidUrl {
-                url: target.url.to_string(),
-                reason: format!("invalid TLS server name: {err}"),
-            })?;
-        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
-        let tls_stream = tokio::time::timeout(
-            self.config.connect_timeout,
-            connector.connect(server_name, tcp),
-        )
-        .await
-        .map_err(|_| NetError::Http("TLS handshake timed out".to_owned()))?
-        .map_err(|err| {
-            let message = format!("TLS handshake failed: {err}");
-            if is_hsts_host(self.hsts_store.as_ref(), &target.host) {
-                NetError::HstsTlsError {
-                    host: target.host.clone(),
-                    message,
-                }
-            } else {
-                NetError::Http(message)
-            }
-        })?;
-        let tls_summary = extract_tls_summary(tls_stream.get_ref().1);
-        let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
-        let req = build_request(
-            target,
-            method,
-            headers,
-            body,
-            self.request_options(is_h2, false),
-        )?;
-        let (status, resp_headers, resp_body) = if is_h2 {
-            send_http2(tls_stream, req, max_body_bytes).await?
-        } else {
-            send_http1(tls_stream, req, max_body_bytes).await?
-        };
-        Ok((status, resp_headers, resp_body, tls_summary))
     }
 
     fn headers_with_jar_cookies(
