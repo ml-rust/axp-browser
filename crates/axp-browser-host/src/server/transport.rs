@@ -6,6 +6,10 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
+use axp_browser_proto::{
+    BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND,
+    BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TABS, BROWSER_WAIT,
+};
 use axp_core::{AxpRuntime, ProviderRegistry};
 use axp_proto::EnforcementTier;
 use axp_transport::{AppState, ServerPolicy};
@@ -15,6 +19,24 @@ use crate::error::HostError;
 use crate::server::provider::{BROWSER_CAPABILITIES, build_browser_provider};
 use crate::server::state::{BrowserServerOptions, BrowserServerState};
 use crate::server::state_provider::BrowserStateProvider;
+
+/// Least-privilege capability list granted by default to MCP edge auto-sessions.
+///
+/// Omits `browser.cookies` and `browser.transfer` unless granted explicitly.
+pub const MCP_DEFAULT_BROWSER_CAPABILITIES: &[&str] = &[
+    BROWSER_OPEN,
+    BROWSER_NAVIGATE,
+    BROWSER_TABS,
+    BROWSER_OBSERVE,
+    BROWSER_FIND,
+    BROWSER_QUERY,
+    BROWSER_ACT,
+    BROWSER_BATCH,
+    BROWSER_WAIT,
+    BROWSER_CAPTURE,
+    BROWSER_CONTROL,
+    BROWSER_CLOSE,
+];
 
 /// Build an [`AxpRuntime`] populated with the in-process `browser.*` provider and state views.
 pub fn build_browser_runtime<A: EngineAdapter + 'static>(
@@ -76,7 +98,12 @@ pub fn build_browser_app_state_with_options<A: EngineAdapter + 'static>(
     };
 
     let (runtime, _state) = build_browser_runtime_with_options(adapter, options)?;
-    let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
+    let cap_names = if mcp_edge {
+        MCP_DEFAULT_BROWSER_CAPABILITIES
+    } else {
+        BROWSER_CAPABILITIES
+    };
+    let default_caps: Vec<axp_proto::Capability> = cap_names
         .iter()
         .map(|cap| axp_proto::Capability(format!("tool:{cap}")))
         .collect();

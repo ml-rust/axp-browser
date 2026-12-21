@@ -103,10 +103,11 @@ pub use receipts::{DispatchDecision, HOT_RECEIPT_CAPACITY, OutcomeWrite, Receipt
 pub use security_policy::{ChildProcessSecurityPolicy, PostMessageRequest, StampedPostMessage};
 pub use server::{
     BROWSER_CAPABILITIES, BrowserServerOptions, BrowserServerState, BrowserStateProvider,
-    HostSubsystems, M1_BROWSER_CAPABILITIES, NavigationPlan, TabRecord, TabSnapshot,
-    build_browser_app_state, build_browser_app_state_with_options, build_browser_provider,
-    build_browser_runtime, build_browser_runtime_with_options, decode_hex_opaque_ref, encode_hex,
-    mint_surface_token, serve_browser_unix, serve_browser_unix_with_shutdown, validate_profile_id,
+    HostSubsystems, M1_BROWSER_CAPABILITIES, MCP_DEFAULT_BROWSER_CAPABILITIES, NavigationPlan,
+    TabRecord, TabSnapshot, build_browser_app_state, build_browser_app_state_with_options,
+    build_browser_provider, build_browser_runtime, build_browser_runtime_with_options,
+    decode_hex_opaque_ref, encode_hex, mint_surface_token, serve_browser_unix,
+    serve_browser_unix_with_shutdown, validate_profile_id,
 };
 #[cfg(target_os = "linux")]
 pub use shell_control::{SHELL_CONTROL_IO_TIMEOUT, ShellControlServer, send_shell_control_request};

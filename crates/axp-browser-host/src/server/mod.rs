@@ -20,6 +20,7 @@ pub use state_provider::BrowserStateProvider;
 pub use subsystem_hooks::NavigationPlan;
 pub use subsystems::HostSubsystems;
 pub use transport::{
-    build_browser_app_state, build_browser_app_state_with_options, build_browser_runtime,
+    MCP_DEFAULT_BROWSER_CAPABILITIES, build_browser_app_state,
+    build_browser_app_state_with_options, build_browser_runtime,
     build_browser_runtime_with_options, serve_browser_unix, serve_browser_unix_with_shutdown,
 };

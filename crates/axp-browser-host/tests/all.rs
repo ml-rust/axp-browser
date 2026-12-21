@@ -6446,6 +6446,14 @@ fn unit5_mcp_edge_requires_bootstrap_token_fail_closed() {
         },
     );
     assert!(ok.is_ok(), "mcp_edge with valid token must succeed");
+    assert!(
+        !axp_browser_host::MCP_DEFAULT_BROWSER_CAPABILITIES.contains(&"browser.cookies"),
+        "MCP default capabilities must omit browser.cookies"
+    );
+    assert!(
+        !axp_browser_host::MCP_DEFAULT_BROWSER_CAPABILITIES.contains(&"browser.transfer"),
+        "MCP default capabilities must omit browser.transfer"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6568,30 +6576,61 @@ async fn unit5_navigate_and_tabs_list() -> TestResult {
     shutdown_test_unix_server(srv).await
 }
 
+async fn set_test_cookie(
+    socket_path: &std::path::Path,
+    sid: &str,
+    token: &str,
+    name: &str,
+    value: &str,
+    http_only: bool,
+    same_site: &str,
+) -> TestResult {
+    let res = run_cap_job(
+        socket_path,
+        sid,
+        token,
+        "browser.cookies",
+        serde_json::json!({
+            "action": "set",
+            "url": "https://a.test/login",
+            "name": name,
+            "value": value,
+            "secure": true,
+            "http_only": http_only,
+            "same_site": same_site
+        }),
+    )
+    .await?;
+    assert_eq!(res["status"], "exited", "set cookie {name} failed: {res}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cookies_set_get_and_clear_origin_scoped() -> TestResult {
     use serde_json::json;
 
     let srv = spawn_test_unix_server().await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
-
-    let set_a = run_cap_job(
+    set_test_cookie(
         &srv.socket_path,
         &sid,
         &token,
-        "browser.cookies",
-        json!({
-            "action": "set",
-            "url": "https://a.test/login",
-            "name": "session",
-            "value": "alpha-123",
-            "secure": true,
-            "http_only": true,
-            "same_site": "strict"
-        }),
+        "session",
+        "alpha-123",
+        true,
+        "strict",
     )
     .await?;
-    assert_eq!(set_a["status"], "exited", "set_a failed: {set_a}");
+    set_test_cookie(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "theme",
+        "dark",
+        false,
+        "lax",
+    )
+    .await?;
 
     let get_a = run_cap_job(
         &srv.socket_path,
@@ -6605,10 +6644,20 @@ async fn cookies_set_get_and_clear_origin_scoped() -> TestResult {
     let cookies_a = get_a["result"]["cookies"]
         .as_array()
         .ok_or("missing cookies array")?;
-    assert_eq!(cookies_a.len(), 1);
-    assert_eq!(cookies_a[0]["name"], "session");
-    assert_eq!(cookies_a[0]["value"], "alpha-123");
-    assert_eq!(cookies_a[0]["same_site"], "strict");
+    assert_eq!(cookies_a.len(), 2);
+    let session_cookie = cookies_a
+        .iter()
+        .find(|c| c["name"] == "session")
+        .ok_or("missing session cookie")?;
+    assert_eq!(session_cookie["value"], "[REDACTED]");
+    assert_eq!(session_cookie["redacted"], true);
+    assert_eq!(session_cookie["same_site"], "strict");
+    let theme_cookie = cookies_a
+        .iter()
+        .find(|c| c["name"] == "theme")
+        .ok_or("missing theme cookie")?;
+    assert_eq!(theme_cookie["value"], "dark");
+    assert_eq!(theme_cookie["redacted"], false);
 
     let get_b = run_cap_job(
         &srv.socket_path,
@@ -6636,7 +6685,7 @@ async fn cookies_set_get_and_clear_origin_scoped() -> TestResult {
     )
     .await?;
     assert_eq!(cleared["status"], "exited");
-    assert_eq!(cleared["result"]["removed"], 1);
+    assert_eq!(cleared["result"]["removed"], 2);
 
     let get_after = run_cap_job(
         &srv.socket_path,
