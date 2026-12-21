@@ -7,7 +7,7 @@ use crate::error::CoreEngineError;
 /// Selectable JavaScript execution engine for core renderer evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JsEngineKind {
-    /// Default backend with full DOM bridge.
+    /// Legacy alias for the default `ecmar` DOM-bridged runtime.
     #[default]
     Boa,
     /// Standalone pure-Rust `ecmar` VM with hidden classes, inline caches, and Tier-1 optimizer.

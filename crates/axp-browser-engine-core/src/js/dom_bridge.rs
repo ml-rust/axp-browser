@@ -565,13 +565,13 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         vm,
         doc_obj,
         "createTextNode",
-        Box::new(document_create_text_node),
+        Box::new(|vm, this, args| create_data_node(vm, this, args, false)),
     )?;
     define_method(
         vm,
         doc_obj,
         "createComment",
-        Box::new(document_create_comment),
+        Box::new(|vm, this, args| create_data_node(vm, this, args, true)),
     )?;
     define_method(vm, doc_obj, "createEvent", Box::new(document_create_event))?;
     define_method(
@@ -729,30 +729,23 @@ fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     )
 }
 
-fn document_create_text_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+fn create_data_node(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    comment: bool,
+) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
     let text = read_str_arg(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&text, max_bytes, "text node")?;
-    alloc_dom_node(
-        vm,
-        doc_id,
-        NodeKind::Text(text),
-        "createTextNode limit exceeded",
-    )
-}
-
-fn document_create_comment(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let text = read_str_arg(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&text, max_bytes, "comment node")?;
-    alloc_dom_node(
-        vm,
-        doc_id,
-        NodeKind::Comment(text),
-        "createComment limit exceeded",
-    )
+    let label = if comment { "comment node" } else { "text node" };
+    check_string_limit(&text, max_bytes, label)?;
+    let (kind, msg) = if comment {
+        (NodeKind::Comment(text), "createComment limit exceeded")
+    } else {
+        (NodeKind::Text(text), "createTextNode limit exceeded")
+    };
+    alloc_dom_node(vm, doc_id, kind, msg)
 }
 
 fn document_get_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
