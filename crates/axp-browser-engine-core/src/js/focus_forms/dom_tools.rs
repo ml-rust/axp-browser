@@ -18,7 +18,7 @@ use crate::js::ecmar_rt::{
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
-use crate::js::iframe::with_doc_dom;
+use crate::js::iframe::{DocumentHandle, with_doc_dom};
 
 const MAX_WALKER_STEPS: usize = 65_536;
 const MAX_SERIALIZE_DEPTH: usize = 128;
@@ -141,8 +141,31 @@ fn walker_get_current(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
     }
 }
 
+fn read_node_or_doc_handle(vm: &Vm, val: JsValue) -> Option<ElementHandle> {
+    if let Some(h) = read_handle_from_value(vm, val) {
+        return Some(h);
+    }
+    let doc_id = get_this_data::<DocumentHandle>(vm, val)?.doc_id;
+    with_doc_dom(vm, doc_id, |state| {
+        let slot = state.dom.document_slot();
+        let generation = state.dom.get(slot).map_or(0, |n| n.generation);
+        ElementHandle {
+            slot,
+            generation,
+            doc_id,
+        }
+    })
+    .ok()
+}
+
 fn walker_set_current(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, arg(args, 0))?;
+    let val = arg(args, 0);
+    let handle = if get_this_data::<DocumentHandle>(vm, val).is_some() {
+        read_node_or_doc_handle(vm, val)
+            .ok_or_else(|| type_error("TreeWalker.currentNode requires a live DOM node"))?
+    } else {
+        require_live_handle(vm, val)?
+    };
     set_walker_current(vm, this, handle)?;
     Ok(js_undef())
 }
@@ -406,7 +429,7 @@ pub(crate) fn document_create_tree_walker(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let root_val = arg(args, 0);
-    let root_handle = read_handle_from_value(vm, root_val);
+    let root_handle = read_node_or_doc_handle(vm, root_val);
     let what_to_show = args
         .get(1)
         .copied()
@@ -757,18 +780,7 @@ pub(crate) fn install_dom_ranges_globals(
         "getSelection",
         Box::new(|vm, a| get_selection(vm, js_undef(), a)),
     )?;
-    define_method(
-        vm,
-        doc,
-        "createRange",
-        Box::new(|vm, this, args| {
-            let val = document_create_range(vm, this, args)?;
-            if let Some(obj) = val.as_handle() {
-                attach_range_rect_methods(vm, obj)?;
-            }
-            Ok(val)
-        }),
-    )?;
+    define_method(vm, doc, "createRange", Box::new(document_create_range))?;
     define_method(
         vm,
         doc,

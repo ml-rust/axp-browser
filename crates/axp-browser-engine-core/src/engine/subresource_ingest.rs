@@ -17,9 +17,10 @@ use super::bench::{
     PendingScriptEntry, collect_ordered_scripts, is_tracked_script_url, queue_module_static_imports,
 };
 use super::frame_state::{
-    PendingIframeLoad, SubresourceKind, append_external_stylesheet, apply_script_to_frame,
-    apply_turn_side_effects, classify_subresource, diff_local_storage, is_module_script_url,
-    normalized_origin, parse_fetch_subresource_meta, replay_document_scripts, target_frame_id,
+    PendingIframeLoad, SubresourceKind, append_external_stylesheet, append_pending_fetch_hints,
+    apply_script_to_frame, apply_turn_side_effects, classify_subresource, diff_local_storage,
+    is_module_script_url, normalized_origin, parse_fetch_subresource_meta, replay_document_scripts,
+    target_frame_id,
 };
 use super::renderer::CoreRenderer;
 
@@ -313,6 +314,7 @@ impl CoreRenderer {
 
     fn try_finalize_pending_iframes(&mut self, frame_id: u64) -> Vec<(String, Option<String>)> {
         let limits = self.active_js_limits();
+        let max_hints = self.max_subresource_hints();
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
@@ -341,7 +343,6 @@ impl CoreRenderer {
                 child.url = pending.resolved_url;
             }
             let epoch = frame.document_epoch;
-            let url = frame.url.clone();
             let raf_mode = frame.js_raf_mode;
             let farbling_seed = frame.js_farbling_seed;
             let module_sources = frame.module_sources.clone();
@@ -365,7 +366,7 @@ impl CoreRenderer {
                 classic_scripts,
                 module_entries,
                 limits,
-                Some(url),
+                Some(iframe_url),
                 fetch_cache.clone(),
                 module_sources,
                 raf_mode,
@@ -379,6 +380,11 @@ impl CoreRenderer {
                 frame.last_script_error = Some(error.to_string());
             }
             apply_turn_side_effects(frame, &outcome);
+            append_pending_fetch_hints(
+                &mut frame.pending_tick_subresources,
+                &outcome.pending_fetches,
+                max_hints,
+            );
         }
         diff_local_storage(&before_storage, local_storage)
     }

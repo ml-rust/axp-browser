@@ -18,16 +18,18 @@ use crate::js::element::{
 use crate::js::iframe::with_doc_dom;
 use crate::js::iframe_lifecycle::is_callable;
 
-use super::node_ops::{el_clone_node, el_compare_document_position, el_contains};
+use super::node_ops::{
+    el_clone_node, el_compare_document_position, el_contains, el_insert_adjacent_html,
+};
 use super::style::element_get_style;
 use super::traversal::{
     el_get_checked, el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name,
-    el_get_elements_by_tag_name, el_get_last_child, el_get_last_el_child, el_get_next_el_sib,
-    el_get_next_sib, el_get_node_name, el_get_node_type, el_get_owner_doc, el_get_parent_element,
-    el_get_parent_node, el_get_prev_el_sib, el_get_prev_sib, el_get_scroll_top, el_get_tbodies,
-    el_has_attribute, el_insert_adjacent_html, el_insert_cell, el_insert_row, el_noop,
-    el_query_selector, el_query_selector_all, el_replace_child, el_replace_children,
-    el_set_checked, el_set_scroll_top,
+    el_get_elements_by_tag_name, el_get_is_connected, el_get_last_child, el_get_last_el_child,
+    el_get_namespace_uri, el_get_next_el_sib, el_get_next_sib, el_get_node_name, el_get_node_type,
+    el_get_owner_doc, el_get_parent_element, el_get_parent_node, el_get_prev_el_sib,
+    el_get_prev_sib, el_get_scroll_top, el_get_tbodies, el_has_attribute, el_insert_cell,
+    el_insert_row, el_noop, el_query_selector, el_query_selector_all, el_replace_child,
+    el_replace_children, el_set_checked, el_set_scroll_top,
 };
 use super::window::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
 
@@ -133,6 +135,8 @@ fn attach_layout_and_relation_accessors(vm: &mut Vm, proto: Handle) -> EcmaResul
     for (name, getter) in getters {
         define_accessor(vm, proto, name, Some(Box::new(getter)), None)?;
     }
+    define_stateless_accessor(vm, proto, "isConnected", Some(el_get_is_connected), None)?;
+    define_stateless_accessor(vm, proto, "namespaceURI", Some(el_get_namespace_uri), None)?;
     Ok(())
 }
 
@@ -765,5 +769,60 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out_slot.slot_index), "true|true|2|1");
+    }
+
+    #[test]
+    fn is_connected_and_namespace_uri() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var host = document.getElementById("host");
+                var detached = document.createElement("div");
+                var sr = host.attachShadow({ mode: "open" });
+                var inShadow = document.createElement("span");
+                sr.appendChild(inShadow);
+                var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+                var g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+                svg.appendChild(g);
+                var fo = document.createElementNS("http://www.w3.org/2000/svg", "foreignObject");
+                var foDiv = document.createElement("div");
+                fo.appendChild(foDiv);
+                svg.appendChild(fo);
+                var math = document.createElementNS("http://www.w3.org/1998/Math/MathML", "math");
+                var txt = document.createTextNode("hi");
+                var frag = document.createDocumentFragment();
+                document.getElementById("out").textContent = [
+                    host.isConnected,
+                    detached.isConnected,
+                    inShadow.isConnected,
+                    host.namespaceURI,
+                    svg.namespaceURI,
+                    g.namespaceURI,
+                    foDiv.namespaceURI,
+                    math.namespaceURI,
+                    txt.namespaceURI === null,
+                    frag.namespaceURI === null,
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval isConnected and namespaceURI");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|false|true|http://www.w3.org/1999/xhtml|http://www.w3.org/2000/svg|http://www.w3.org/2000/svg|http://www.w3.org/1999/xhtml|http://www.w3.org/1998/Math/MathML|true|true"
+        );
     }
 }

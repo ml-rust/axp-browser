@@ -9,9 +9,9 @@ use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{cache_element_wrapper, evict_element_wrappers};
 use crate::js::dom_constructors::notify_custom_elements_connected;
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_bool, arg_f64, define_accessor, define_method, define_readonly_prop,
-    get_this_data, install_host_data_object, js_bool, js_null, js_num, js_undef, range_error,
-    type_error,
+    alloc_array, alloc_object, arg, arg_bool, arg_f64, define_accessor, define_method,
+    define_readonly_prop, get_this_data, install_host_data_object, js_bool, js_null, js_num,
+    js_undef, range_error, type_error,
 };
 use crate::js::element::{
     ElementHandle, collect_subtree_handles, is_ancestor_or_too_deep, make_element_object,
@@ -550,6 +550,7 @@ pub(crate) fn make_range_object(vm: &mut Vm, inner: RangeInner) -> EcmaResult<Ha
         "getBoundingClientRect",
         Box::new(range_get_client_rect),
     )?;
+    define_method(vm, obj, "getClientRects", Box::new(range_get_client_rects))?;
     define_method(vm, obj, "toString", Box::new(range_to_string))?;
     Ok(obj)
 }
@@ -727,6 +728,11 @@ fn range_get_client_rect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
         build_dom_rect(vm, 0.0, 0.0, 100.0, 16.0)?
     };
     Ok(JsValue::from_handle(rect))
+}
+
+fn range_get_client_rects(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let rect = range_get_client_rect(vm, this, args)?;
+    Ok(JsValue::from_handle(alloc_array(vm, vec![rect])?))
 }
 
 /// Native `document.createRange()` returning a Range backed by live DOM state.

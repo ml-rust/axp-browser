@@ -3,13 +3,14 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use ecmar::heap::{HeapObject, JsArrayBuffer};
 use ecmar::{EcmaError, EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
 use wasmtime::{
-    Config, Engine, Func, Global, GlobalType, Memory, MemoryType, Module, Mutability, Ref, RefType,
-    Store, StoreLimits, StoreLimitsBuilder, Table, TableType, Val, ValType,
+    AsContext, AsContextMut, Config, Engine, Func, Global, GlobalType, Memory, MemoryType, Module,
+    Mutability, Ref, RefType, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder, Table,
+    TableType, Val, ValType,
 };
 
 use crate::js::ecmar_rt::{
@@ -77,18 +78,37 @@ impl HostArg {
     }
 }
 
+pub(super) type StoreOpFn = Box<dyn FnOnce(StoreContextMut<'_, WasmStoreState>) + Send>;
+
+pub(super) enum HostMsg {
+    Reply(Result<Vec<HostArg>, String>),
+    Reenter {
+        func: Func,
+        args: Vec<Val>,
+        result_tys: Vec<ValType>,
+    },
+    StoreOp(StoreOpFn),
+}
+
 pub(super) enum WorkerMsg {
     Call {
         cb_id: usize,
         args: Vec<HostArg>,
         result_tys: Vec<ValType>,
     },
+    ReenterDone(Result<Vec<Val>, String>),
+    StoreOpDone,
     Done,
 }
 
 pub(super) struct HostChannel {
     pub(super) req_tx: mpsc::Sender<WorkerMsg>,
-    pub(super) resp_rx: Mutex<mpsc::Receiver<Result<Vec<HostArg>, String>>>,
+    pub(super) resp_rx: Arc<Mutex<mpsc::Receiver<HostMsg>>>,
+}
+
+pub(super) struct ActiveHost {
+    pub(super) req_rx: mpsc::Receiver<WorkerMsg>,
+    pub(super) resp_tx: mpsc::Sender<HostMsg>,
 }
 
 pub(super) struct WasmStoreState {
@@ -100,6 +120,7 @@ pub(super) struct WasmStoreState {
 pub(super) struct WasmRuntimeData {
     pub(super) engine: Engine,
     pub(super) store: Rc<RefCell<Option<Store<WasmStoreState>>>>,
+    pub(super) active_host: Rc<RefCell<Option<ActiveHost>>>,
     pub(super) memory_proto: Handle,
     pub(super) table_proto: Handle,
     pub(super) global_proto: Handle,
@@ -233,6 +254,7 @@ pub(crate) fn install_wasm_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
         WasmRuntimeData {
             engine,
             store: Rc::new(RefCell::new(Some(store))),
+            active_host: Rc::new(RefCell::new(None)),
             memory_proto,
             table_proto,
             global_proto,
@@ -279,6 +301,49 @@ pub(super) fn with_store<R>(
         .as_mut()
         .ok_or_else(|| type_error("WebAssembly store busy"))?;
     f(store)
+}
+
+pub(super) fn has_active_host(vm: &Vm) -> bool {
+    get_vm_data::<WasmRuntimeData>(vm)
+        .and_then(|rt| rt.active_host.try_borrow().ok().map(|g| g.is_some()))
+        .unwrap_or(false)
+}
+
+pub(super) fn with_store_ctx<R: Send + 'static>(
+    vm: &Vm,
+    f: impl FnOnce(StoreContextMut<'_, WasmStoreState>) -> R + Send + 'static,
+) -> EcmaResult<R> {
+    let rt = get_vm_data::<WasmRuntimeData>(vm)
+        .ok_or_else(|| type_error("WebAssembly not initialized"))?
+        .clone();
+    let mut slot = rt
+        .store
+        .try_borrow_mut()
+        .map_err(|_| type_error("WebAssembly store re-entrancy"))?;
+    if let Some(store) = slot.as_mut() {
+        return Ok(f(store.as_context_mut()));
+    }
+    drop(slot);
+    let host = rt
+        .active_host
+        .try_borrow()
+        .map_err(|_| type_error("WebAssembly store re-entrancy"))?;
+    let Some(active) = host.as_ref() else {
+        return Err(type_error("WebAssembly store busy"));
+    };
+    let (tx, rx) = mpsc::channel();
+    active
+        .resp_tx
+        .send(HostMsg::StoreOp(Box::new(move |ctx| {
+            let _ = tx.send(f(ctx));
+        })))
+        .map_err(|_| type_error("WebAssembly worker closed"))?;
+    match active.req_rx.recv() {
+        Ok(WorkerMsg::StoreOpDone) => rx
+            .recv()
+            .map_err(|_| type_error("WebAssembly worker reply closed")),
+        _ => Err(type_error("WebAssembly worker protocol error")),
+    }
 }
 
 pub(super) fn extract_wasm_bytes(vm: &Vm, val: JsValue) -> EcmaResult<Vec<u8>> {
@@ -373,7 +438,7 @@ pub(super) fn refresh_js_memory_buffer(vm: &mut Vm, mem_obj: Handle) -> EcmaResu
             .ok_or_else(|| type_error("invalid WebAssembly.Memory"))?;
         (d.memory, d.cached_buffer.try_borrow().ok().and_then(|g| *g))
     };
-    let bytes = with_store(vm, |store| Ok(memory.data(store).to_vec()))?;
+    let bytes = with_store_ctx(vm, move |store| memory.data(store.as_context()).to_vec())?;
     if let Some(existing) = cached
         && let Some(dst) = vm.heap.buffer_bytes_mut(existing)
         && dst.len() == bytes.len()
@@ -406,11 +471,10 @@ pub(super) fn sync_js_to_wasm_memory(vm: &Vm, mem_obj: Handle) -> EcmaResult<()>
     let Some(src) = vm.heap.buffer_bytes(existing).map(<[u8]>::to_vec) else {
         return Ok(());
     };
-    with_store(vm, |store| {
-        if src.len() == memory.data(&*store).len() {
+    with_store_ctx(vm, move |store| {
+        if src.len() == memory.data_size(store.as_context()) {
             let _ = memory.write(store, 0, &src);
         }
-        Ok(())
     })
 }
 
@@ -434,11 +498,11 @@ fn wasm_memory_grow(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         return Err(range_error("Memory.grow delta out of range"));
     }
     sync_js_to_wasm_memory(vm, obj)?;
-    let prev = with_store(vm, |store| {
-        memory
-            .grow(store, delta as u64)
-            .map_err(|e| range_error(&format!("Memory.grow error: {e}")))
-    })?;
+    let delta_u64 = delta as u64;
+    let prev = with_store_ctx(vm, move |store| {
+        memory.grow(store, delta_u64).map_err(|e| e.to_string())
+    })?
+    .map_err(|e| range_error(&format!("Memory.grow error: {e}")))?;
     if let Some(d) = vm.host_data::<WasmMemoryData>(obj)
         && let Ok(mut slot) = d.cached_buffer.try_borrow_mut()
     {
@@ -499,7 +563,7 @@ fn table_from_this(vm: &Vm, this: JsValue) -> EcmaResult<Table> {
 
 fn wasm_table_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let table = table_from_this(vm, this)?;
-    let len = with_store(vm, |store| Ok(table.size(store)))?;
+    let len = with_store_ctx(vm, move |store| table.size(store.as_context()))?;
     Ok(js_num(len as f64))
 }
 
@@ -514,17 +578,19 @@ fn require_table_u32_arg(vm: &Vm, val: JsValue, label: &str) -> EcmaResult<u64> 
 fn wasm_table_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let table = table_from_this(vm, this)?;
     let idx = require_table_u32_arg(vm, arg(args, 0), "Table.get index")?;
-    let entry = with_store(vm, |store| {
-        table
-            .get(store, idx)
-            .ok_or_else(|| range_error("Table.get index out of bounds"))
-    })?;
+    let entry = with_store_ctx(vm, move |store| {
+        table.get(store, idx).map(|r| match r {
+            Ref::Func(Some(f)) => Some(f),
+            _ => None,
+        })
+    })?
+    .ok_or_else(|| range_error("Table.get index out of bounds"))?;
     match entry {
-        Ref::Func(Some(f)) => {
+        Some(f) => {
             let (val, _) = build_wasm_func_object(vm, f, Vec::new(), Vec::new())?;
             Ok(val)
         }
-        _ => Ok(js_null()),
+        None => Ok(js_null()),
     }
 }
 
@@ -532,39 +598,39 @@ fn wasm_table_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let table = table_from_this(vm, this)?;
     let idx = require_table_u32_arg(vm, arg(args, 0), "Table.set index")?;
     let val = arg(args, 1);
-    let r = if val.is_nullish() {
-        Ref::Func(None)
+    let func_opt = if val.is_nullish() {
+        None
     } else if let Some(f) = super::instance::read_wasm_func_from_value(vm, val) {
-        Ref::Func(Some(f))
+        Some(f)
     } else {
         return Err(type_error(
             "Table.set requires null or exported WebAssembly function",
         ));
     };
-    with_store(vm, |store| {
+    with_store_ctx(vm, move |store| {
         table
-            .set(store, idx, r)
-            .map_err(|e| range_error(&format!("Table.set error: {e}")))
-    })?;
+            .set(store, idx, Ref::Func(func_opt))
+            .map_err(|e| e.to_string())
+    })?
+    .map_err(|e| range_error(&format!("Table.set error: {e}")))?;
     Ok(js_undef())
 }
 
 fn wasm_table_grow(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let table = table_from_this(vm, this)?;
     let delta = require_table_u32_arg(vm, arg(args, 0), "Table.grow delta")?;
-    let prev = with_store(vm, |store| {
+    let prev = with_store_ctx(vm, move |store| {
         let init = if matches!(
-            table.ty(&*store).element().heap_type(),
+            table.ty(store.as_context()).element().heap_type(),
             wasmtime::HeapType::Func
         ) {
             Ref::Func(None)
         } else {
             Ref::Extern(None)
         };
-        table
-            .grow(store, delta, init)
-            .map_err(|e| range_error(&format!("Table.grow error: {e}")))
-    })?;
+        table.grow(store, delta, init).map_err(|e| e.to_string())
+    })?
+    .map_err(|e| range_error(&format!("Table.grow error: {e}")))?;
     Ok(js_num(prev as f64))
 }
 
@@ -617,7 +683,7 @@ fn wasm_global_get_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
     let global = get_this_data::<WasmGlobalData>(vm, this)
         .map(|d| d.global)
         .ok_or_else(|| type_error("invalid WebAssembly.Global"))?;
-    let val = with_store(vm, |store| Ok(global.get(store)))?;
+    let val = with_store_ctx(vm, move |store| global.get(store))?;
     Ok(wasm_val_to_js(&val))
 }
 
@@ -625,13 +691,14 @@ fn wasm_global_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     let global = get_this_data::<WasmGlobalData>(vm, this)
         .map(|d| d.global)
         .ok_or_else(|| type_error("invalid WebAssembly.Global"))?;
-    let ty = with_store(vm, |store| Ok(global.ty(store).content().clone()))?;
-    let val = js_to_wasm_val(vm, arg(args, 0), &ty);
-    with_store(vm, |store| {
-        global
-            .set(store, val)
-            .map_err(|e| type_error(&format!("Global.set error: {e}")))
+    let ty = with_store_ctx(vm, move |store| {
+        global.ty(store.as_context()).content().clone()
     })?;
+    let val = js_to_wasm_val(vm, arg(args, 0), &ty);
+    with_store_ctx(vm, move |store| {
+        global.set(store, val).map_err(|e| e.to_string())
+    })?
+    .map_err(|e| type_error(&format!("Global.set error: {e}")))?;
     Ok(js_undef())
 }
 

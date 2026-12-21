@@ -441,6 +441,7 @@ fn is_fixed_child_prop(k: &str) -> bool {
 
 pub(crate) struct SavedWindowGlobals {
     prev_doc_id: Option<u32>,
+    prev_base_url: Option<String>,
     fixed: [(&'static str, Option<JsValue>); 5],
 }
 
@@ -451,13 +452,22 @@ pub(crate) fn swap_window_globals(
     target_doc: JsValue,
     target_loc: JsValue,
 ) -> EcmaResult<SavedWindowGlobals> {
-    let prev_doc_id = with_bridge(vm, |state| {
-        if let Some(id) = target_doc_id
-            && let Some(g) = state.child_frames.get(&id).map(|c| c.generation)
-        {
-            ensure_child_frame_doc(state, id, g);
+    let (prev_doc_id, prev_base_url) = with_bridge(vm, |state| {
+        let prev_base_url = state.base_url.clone();
+        if let Some(id) = target_doc_id {
+            if let Some(g) = state.child_frames.get(&id).map(|c| c.generation) {
+                ensure_child_frame_doc(state, id, g);
+            }
+            if let Some(child_url) = state
+                .child_frames
+                .get(&id)
+                .map(|c| c.url.as_str())
+                .filter(|u| !u.is_empty())
+            {
+                state.base_url = Some(child_url.to_owned());
+            }
         }
-        swap_active_doc(state, target_doc_id)
+        (swap_active_doc(state, target_doc_id), prev_base_url)
     })?;
     let fixed =
         ["document", "location", "window", "self", "globalThis"].map(|k| (k, vm.get_global(k)));
@@ -470,7 +480,11 @@ pub(crate) fn swap_window_globals(
     ] {
         vm.set_global(k, v);
     }
-    Ok(SavedWindowGlobals { prev_doc_id, fixed })
+    Ok(SavedWindowGlobals {
+        prev_doc_id,
+        prev_base_url,
+        fixed,
+    })
 }
 
 pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
@@ -481,6 +495,7 @@ pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
     }
     let _ = with_bridge(vm, |state| {
         let _ = swap_active_doc(state, saved.prev_doc_id);
+        state.base_url = saved.prev_base_url;
     });
 }
 

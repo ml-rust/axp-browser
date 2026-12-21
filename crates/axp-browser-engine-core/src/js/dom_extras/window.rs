@@ -233,11 +233,17 @@ fn lookup_computed_prop(vm: &Vm, target: JsValue, raw_name: &str) -> String {
 fn resolve_computed_style_data(vm: &Vm, handle: &ElementHandle) -> ComputedStyleData {
     let env = current_media_env(vm);
     let resolved = with_adopted_dom(vm, handle.doc_id, |dom, adopted| {
-        dom.get_checked(handle.slot, handle.generation)?;
+        let node = dom.get_checked(handle.slot, handle.generation)?;
         let styles = compute_styles_with_media(dom, &env);
         let style = styles.get(&handle.slot)?.clone();
+        let resolved_w =
+            resolve_axis_length(style.width, node.attr("width"), DEFAULT_VIEWPORT_WIDTH);
+        let resolved_h =
+            resolve_axis_length(style.height, node.attr("height"), DEFAULT_VIEWPORT_HEIGHT);
         Some(serialize_computed_style(
             &style,
+            resolved_w,
+            resolved_h,
             collect_custom_props(dom, handle.slot, adopted),
         ))
     });
@@ -323,14 +329,19 @@ fn extract_custom_decls(body: &str, out: &mut HashMap<String, String>) {
     }
 }
 
-fn serialize_computed_style(s: &ComputedStyle, custom: Vec<(String, String)>) -> ComputedStyleData {
+fn serialize_computed_style(
+    s: &ComputedStyle,
+    resolved_width: String,
+    resolved_height: String,
+    custom: Vec<(String, String)>,
+) -> ComputedStyleData {
     let mut props = HashMap::new();
     let mut ordered_keys = Vec::new();
     let mut push = |k: &str, v: String| {
         ordered_keys.push(k.to_owned());
         props.insert(k.to_owned(), v);
     };
-    lookup_box_style_prop(s, &mut push);
+    lookup_box_style_prop(s, resolved_width, resolved_height, &mut push);
     for (k, v) in [
         ("margin-top", s.margin.top),
         ("margin-right", s.margin.right),
@@ -341,6 +352,10 @@ fn serialize_computed_style(s: &ComputedStyle, custom: Vec<(String, String)>) ->
         ("padding-bottom", s.padding.bottom),
         ("padding-left", s.padding.left),
         ("border-width", s.border_width),
+        ("border-top-width", s.border_width),
+        ("border-right-width", s.border_width),
+        ("border-bottom-width", s.border_width),
+        ("border-left-width", s.border_width),
         ("border-radius", s.border_radius),
         ("gap", s.gap),
         ("row-gap", s.row_gap),
@@ -358,7 +373,12 @@ fn serialize_computed_style(s: &ComputedStyle, custom: Vec<(String, String)>) ->
     }
 }
 
-fn lookup_box_style_prop(s: &ComputedStyle, push: &mut impl FnMut(&str, String)) {
+fn lookup_box_style_prop(
+    s: &ComputedStyle,
+    resolved_width: String,
+    resolved_height: String,
+    push: &mut impl FnMut(&str, String),
+) {
     push(
         "display",
         match s.display {
@@ -409,8 +429,11 @@ fn lookup_box_style_prop(s: &ComputedStyle, push: &mut impl FnMut(&str, String))
         s.background
             .map_or_else(|| "rgba(0, 0, 0, 0)".to_owned(), format_color),
     );
-    push("width", format_length(s.width));
-    push("height", format_length(s.height));
+    push("width", resolved_width);
+    push("height", resolved_height);
+    push("max-width", format_max_length(s.max_width));
+    push("max-height", format_max_length(s.max_height));
+    push("box-sizing", "content-box".to_owned());
     push("top", format_length(s.top));
     push("left", format_length(s.left));
     push("font-size", format_px(s.font_size));
@@ -498,6 +521,26 @@ fn format_color(c: Color) -> String {
             c.b,
             format_num(f32::from(c.a) / 255.0)
         )
+    }
+}
+
+fn resolve_axis_length(len: Length, attr_val: Option<&str>, default_px: f64) -> String {
+    match len {
+        Length::Auto => {
+            let px = attr_val
+                .and_then(|raw| raw.trim().trim_end_matches("px").trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(default_px as f32);
+            format_px(px)
+        }
+        other => format_length(other),
+    }
+}
+
+fn format_max_length(l: Length) -> String {
+    match l {
+        Length::Auto => "none".to_owned(),
+        other => format_length(other),
     }
 }
 

@@ -2,13 +2,13 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use ecmar::value::HeapKind;
 use ecmar::{EcmaError, EcmaResult, Handle, JsValue, PropertyAttributes, Vm};
 use wasmtime::{
-    Caller, Extern, ExternType, Func, FuncType, Global, Instance, Memory, Module, Ref, Table, Val,
-    ValType,
+    AsContextMut, Caller, Extern, ExternType, Func, FuncType, Global, Instance, Memory, Module,
+    Ref, Table, Val, ValType,
 };
 
 use crate::js::ecmar_rt::{
@@ -17,10 +17,10 @@ use crate::js::ecmar_rt::{
 };
 
 use super::install::{
-    HostArg, HostChannel, WASM_FUEL_BUDGET, WasmFuncData, WasmGlobalData, WasmMemoryData,
-    WasmRuntimeData, WasmStoreState, WasmTableData, WorkerMsg, build_global_object,
-    build_memory_object, build_table_object, create_configured_store, refresh_js_memory_buffer,
-    sync_js_to_wasm_memory, with_store,
+    ActiveHost, HostArg, HostChannel, HostMsg, WASM_FUEL_BUDGET, WasmFuncData, WasmGlobalData,
+    WasmMemoryData, WasmRuntimeData, WasmStoreState, WasmTableData, WorkerMsg, build_global_object,
+    build_memory_object, build_table_object, create_configured_store, has_active_host,
+    refresh_js_memory_buffer, sync_js_to_wasm_memory, with_store, with_store_ctx,
 };
 
 fn is_callable(val: JsValue) -> bool {
@@ -230,31 +230,19 @@ fn bind_import_func(
             Ok(Func::new(
                 store,
                 ft,
-                move |caller: Caller<'_, WasmStoreState>, params, results| {
-                    let Some(host) = caller.data().host.as_ref() else {
+                move |mut caller: Caller<'_, WasmStoreState>, params, results| {
+                    let Some(req_tx) = caller.data().host.as_ref().map(|h| h.req_tx.clone()) else {
                         return Ok(());
                     };
                     let args = params.iter().map(HostArg::from_val).collect();
-                    host.req_tx
+                    req_tx
                         .send(WorkerMsg::Call {
                             cb_id,
                             args,
                             result_tys: result_tys.clone(),
                         })
                         .map_err(|_| wasmtime::Error::msg("host channel closed"))?;
-                    let reply = host
-                        .resp_rx
-                        .lock()
-                        .map_err(|_| wasmtime::Error::msg("host channel poisoned"))?
-                        .recv()
-                        .map_err(|_| wasmtime::Error::msg("host reply closed"))?
-                        .map_err(wasmtime::Error::msg)?;
-                    for (i, dst) in results.iter_mut().enumerate() {
-                        if let (Some(a), Some(ty)) = (reply.get(i), result_tys.get(i)) {
-                            *dst = a.to_val(ty);
-                        }
-                    }
-                    Ok(())
+                    wait_for_host_reply(&mut caller, &result_tys, results)
                 },
             ))
         });
@@ -389,6 +377,55 @@ pub(super) fn wasm_val_to_js(val: &Val) -> JsValue {
     }
 }
 
+fn wait_for_host_reply(
+    caller: &mut Caller<'_, WasmStoreState>,
+    result_tys: &[ValType],
+    results: &mut [Val],
+) -> Result<(), wasmtime::Error> {
+    let (req_tx, resp_rx) = match caller.data().host.as_ref() {
+        Some(h) => (h.req_tx.clone(), Arc::clone(&h.resp_rx)),
+        None => return Ok(()),
+    };
+    loop {
+        let msg = resp_rx
+            .lock()
+            .map_err(|_| wasmtime::Error::msg("host channel poisoned"))?
+            .recv()
+            .map_err(|_| wasmtime::Error::msg("host reply closed"))?;
+        match msg {
+            HostMsg::Reply(reply) => {
+                let reply = reply.map_err(wasmtime::Error::msg)?;
+                for (i, dst) in results.iter_mut().enumerate() {
+                    if let (Some(a), Some(ty)) = (reply.get(i), result_tys.get(i)) {
+                        *dst = a.to_val(ty);
+                    }
+                }
+                return Ok(());
+            }
+            HostMsg::Reenter {
+                func,
+                args,
+                result_tys: reenter_tys,
+            } => {
+                let mut out: Vec<Val> = reenter_tys.iter().map(default_val).collect();
+                let r = func
+                    .call(caller.as_context_mut(), &args, &mut out)
+                    .map(|()| out)
+                    .map_err(|e| format!("RuntimeError: {e}"));
+                req_tx
+                    .send(WorkerMsg::ReenterDone(r))
+                    .map_err(|_| wasmtime::Error::msg("host channel closed"))?;
+            }
+            HostMsg::StoreOp(op) => {
+                op(caller.as_context_mut());
+                req_tx
+                    .send(WorkerMsg::StoreOpDone)
+                    .map_err(|_| wasmtime::Error::msg("host channel closed"))?;
+            }
+        }
+    }
+}
+
 fn invoke_wasm_func(vm: &mut Vm, fd: &WasmFuncData, args: &[JsValue]) -> EcmaResult<JsValue> {
     let memories: Vec<Handle> = fd
         .memories
@@ -403,21 +440,26 @@ fn invoke_wasm_func(vm: &mut Vm, fd: &WasmFuncData, args: &[JsValue]) -> EcmaRes
     for &mem in &memories {
         sync_js_to_wasm_memory(vm, mem)?;
     }
-    let ft = with_store(vm, |s| Ok(fd.func.ty(s)))?;
+    let func = fd.func;
+    let ft = with_store_ctx(vm, move |s| func.ty(s))?;
     let mut w_args = Vec::new();
     for (i, ty) in ft.params().enumerate() {
         w_args.push(js_to_wasm_val(vm, arg(args, i), &ty));
     }
-    let mut w_res: Vec<Val> = ft.results().map(|t| default_val(&t)).collect();
-    let func = fd.func;
-    let res = if callbacks.is_empty() {
+    let result_tys: Vec<ValType> = ft.results().collect();
+    let mut w_res: Vec<Val> = result_tys.iter().map(default_val).collect();
+    let res = if has_active_host(vm) {
+        invoke_reentrant(
+            vm, func, w_args, &mut w_res, result_tys, &callbacks, &memories,
+        )
+    } else if callbacks.is_empty() {
         with_store(vm, |store| {
             let _ = store.set_fuel(WASM_FUEL_BUDGET);
             func.call(store, &w_args, &mut w_res)
                 .map_err(|e| EcmaError::Thrown(format!("RuntimeError: {e}")))
         })
     } else {
-        invoke_with_callbacks(vm, func, w_args, &mut w_res, &callbacks)
+        invoke_with_callbacks(vm, func, w_args, &mut w_res, &callbacks, &memories)
     };
     for &mem in &memories {
         let _ = refresh_js_memory_buffer(vm, mem);
@@ -456,12 +498,119 @@ fn marshal_js_callback_reply(
     }
 }
 
+fn recv_worker_msg(rt: &WasmRuntimeData) -> Option<WorkerMsg> {
+    rt.active_host
+        .try_borrow()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|h| h.req_rx.recv().ok()))
+}
+
+fn send_host_msg(rt: &WasmRuntimeData, msg: HostMsg) -> bool {
+    rt.active_host
+        .try_borrow()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.resp_tx.send(msg).is_ok()))
+        .unwrap_or(false)
+}
+
+fn dispatch_host_call(
+    vm: &mut Vm,
+    callbacks: &[JsValue],
+    memories: &[Handle],
+    cb_id: usize,
+    args: &[HostArg],
+    result_tys: &[ValType],
+) -> Result<Vec<HostArg>, String> {
+    for &mem in memories {
+        let _ = refresh_js_memory_buffer(vm, mem);
+    }
+    let reply = match callbacks.get(cb_id) {
+        Some(&cb) => {
+            let js_args: Vec<JsValue> = args.iter().map(|a| a.to_js()).collect();
+            match vm.call_value(cb, js_undef(), &js_args) {
+                Ok(v) => marshal_js_callback_reply(vm, v, result_tys),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        None => Err("invalid callback id".to_owned()),
+    };
+    for &mem in memories {
+        let _ = sync_js_to_wasm_memory(vm, mem);
+    }
+    reply
+}
+
+fn drive_host_until(
+    vm: &mut Vm,
+    rt: &WasmRuntimeData,
+    callbacks: &[JsValue],
+    memories: &[Handle],
+    reentrant: bool,
+) -> EcmaResult<Vec<Val>> {
+    while let Some(msg) = recv_worker_msg(rt) {
+        match msg {
+            WorkerMsg::Done => return Ok(Vec::new()),
+            WorkerMsg::ReenterDone(res) => {
+                return res.map_err(EcmaError::Thrown);
+            }
+            WorkerMsg::Call {
+                cb_id,
+                args,
+                result_tys,
+            } => {
+                let reply = dispatch_host_call(vm, callbacks, memories, cb_id, &args, &result_tys);
+                if !send_host_msg(rt, HostMsg::Reply(reply)) {
+                    break;
+                }
+            }
+            WorkerMsg::StoreOpDone => {
+                return Err(type_error("unexpected WebAssembly StoreOpDone"));
+            }
+        }
+    }
+    if reentrant {
+        Err(type_error("WebAssembly worker closed during re-entry"))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn invoke_reentrant(
+    vm: &mut Vm,
+    func: Func,
+    w_args: Vec<Val>,
+    w_res: &mut [Val],
+    result_tys: Vec<ValType>,
+    callbacks: &[JsValue],
+    memories: &[Handle],
+) -> EcmaResult<()> {
+    let rt = get_vm_data::<WasmRuntimeData>(vm)
+        .ok_or_else(|| type_error("WebAssembly not initialized"))?
+        .clone();
+    if !send_host_msg(
+        &rt,
+        HostMsg::Reenter {
+            func,
+            args: w_args,
+            result_tys,
+        },
+    ) {
+        return Err(type_error("WebAssembly worker closed"));
+    }
+    let out = drive_host_until(vm, &rt, callbacks, memories, true)?;
+    if out.len() == w_res.len() {
+        w_res.copy_from_slice(&out);
+    }
+    Ok(())
+}
+
 fn invoke_with_callbacks(
     vm: &mut Vm,
     func: Func,
     w_args: Vec<Val>,
     w_res: &mut [Val],
     callbacks: &[JsValue],
+    memories: &[Handle],
 ) -> EcmaResult<()> {
     let rt = get_vm_data::<WasmRuntimeData>(vm)
         .ok_or_else(|| type_error("WebAssembly not initialized"))?
@@ -476,9 +625,12 @@ fn invoke_with_callbacks(
     let (resp_tx, resp_rx) = mpsc::channel();
     store.data_mut().host = Some(HostChannel {
         req_tx: req_tx.clone(),
-        resp_rx: Mutex::new(resp_rx),
+        resp_rx: Arc::new(Mutex::new(resp_rx)),
     });
     let _ = store.set_fuel(WASM_FUEL_BUDGET);
+    if let Ok(mut slot) = rt.active_host.try_borrow_mut() {
+        *slot = Some(ActiveHost { req_rx, resp_tx });
+    }
 
     let out_init = w_res.to_vec();
     let (returned_store, call_res) = std::thread::scope(|s| {
@@ -488,30 +640,7 @@ fn invoke_with_callbacks(
             let _ = req_tx.send(WorkerMsg::Done);
             (store, out, r)
         });
-        while let Ok(msg) = req_rx.recv() {
-            match msg {
-                WorkerMsg::Done => break,
-                WorkerMsg::Call {
-                    cb_id,
-                    args,
-                    result_tys,
-                } => {
-                    let reply = match callbacks.get(cb_id) {
-                        Some(&cb) => {
-                            let js_args: Vec<JsValue> = args.iter().map(|a| a.to_js()).collect();
-                            match vm.call_value(cb, js_undef(), &js_args) {
-                                Ok(v) => marshal_js_callback_reply(vm, v, &result_tys),
-                                Err(e) => Err(e.to_string()),
-                            }
-                        }
-                        None => Err("invalid callback id".to_owned()),
-                    };
-                    if resp_tx.send(reply).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
+        let _ = drive_host_until(vm, &rt, callbacks, memories, false);
         match handle.join() {
             Ok((st, out, r)) => {
                 w_res.copy_from_slice(&out);
@@ -523,6 +652,9 @@ fn invoke_with_callbacks(
             Err(_) => (None, Err(EcmaError::Thrown("wasm worker panicked".into()))),
         }
     });
+    if let Ok(mut slot) = rt.active_host.try_borrow_mut() {
+        *slot = None;
+    }
     let mut restored_store = returned_store.unwrap_or_else(|| create_configured_store(&rt.engine));
     restored_store.data_mut().host = None;
     if let Ok(mut slot) = rt.store.try_borrow_mut() {

@@ -7,7 +7,10 @@ use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{
     build_document_object_for, check_string_limit, read_str_arg, with_bridge,
 };
-use crate::js::ecmar_rt::{alloc_array, arg, arg_bool, js_bool, js_null, js_num, range_error};
+use crate::js::ecmar_rt::{
+    alloc_array, arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_num, js_undef,
+    range_error,
+};
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
@@ -353,6 +356,91 @@ pub(super) fn el_compare_document_position(
         }
     })?;
     Ok(js_num(mask))
+}
+
+fn insert_cloned_children(
+    parsed: &SlabDom,
+    top_children: &[u32],
+    dom: &mut SlabDom,
+    target_parent: u32,
+    before: Option<u32>,
+) {
+    for &src_idx in top_children {
+        let prev_len = dom.get(target_parent).map_or(0, |n| n.children.len());
+        super::element::clone_subtree_into(parsed, src_idx, dom, target_parent, 0);
+        if let Some(anchor) = before
+            && let Some(new_slot) = dom
+                .get(target_parent)
+                .and_then(|n| n.children.get(prev_len).copied())
+        {
+            dom.insert_before(target_parent, new_slot, anchor);
+        }
+    }
+}
+
+pub(super) fn el_insert_adjacent_html(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let position = arg_str(vm, args, 0).to_ascii_lowercase();
+    if !matches!(
+        position.as_str(),
+        "beforebegin" | "afterbegin" | "beforeend" | "afterend"
+    ) {
+        return Err(dom_exception(
+            "SyntaxError",
+            "invalid insertAdjacentHTML position",
+        ));
+    }
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let html = arg_str(vm, args, 1);
+    check_string_limit(&html, max_bytes, "insertAdjacentHTML")?;
+    with_doc_dom(vm, handle.doc_id, |st| {
+        let Some(node) = st.dom.get_checked(handle.slot, handle.generation) else {
+            return;
+        };
+        let parent_slot = node.parent;
+        if matches!(position.as_str(), "beforebegin" | "afterend") && parent_slot == NO_NODE {
+            return;
+        }
+        let parsed =
+            parse_html_chunked(&format!("<!doctype html><html><body>{html}</body></html>"));
+        let Some(body_slot) = parsed
+            .iter_slots()
+            .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
+            .map(|s| s.slot_index)
+        else {
+            return;
+        };
+        let top = parsed
+            .get(body_slot)
+            .map_or_else(Vec::new, |b| b.children.clone());
+        match position.as_str() {
+            "beforeend" => insert_cloned_children(&parsed, &top, &mut st.dom, handle.slot, None),
+            "afterbegin" => {
+                let first = st
+                    .dom
+                    .get(handle.slot)
+                    .and_then(|n| n.children.first().copied());
+                insert_cloned_children(&parsed, &top, &mut st.dom, handle.slot, first);
+            }
+            "beforebegin" => {
+                insert_cloned_children(&parsed, &top, &mut st.dom, parent_slot, Some(handle.slot));
+            }
+            "afterend" => {
+                let next = st.dom.get(parent_slot).and_then(|p| {
+                    let pos = p.children.iter().position(|&c| c == handle.slot)?;
+                    p.children.get(pos + 1).copied()
+                });
+                insert_cloned_children(&parsed, &top, &mut st.dom, parent_slot, next);
+            }
+            _ => return,
+        }
+        st.dom_mutated = true;
+    })?;
+    Ok(js_undef())
 }
 
 #[cfg(test)]
