@@ -406,6 +406,14 @@ pub struct WireNodeEntry {
     pub value: Option<String>,
     /// Bounding rectangle `[x, y, width, height]` in frame coordinates.
     pub bounds: [f32; 4],
+    /// Whether the node is interactable (`Some(false)` when disabled or `aria-disabled`).
+    pub enabled: Option<bool>,
+    /// Whether the node currently holds focus, when known.
+    pub focused: Option<bool>,
+    /// Whether the node is selected or checked (`selected`/`checked`/`aria-selected`).
+    pub selected: Option<bool>,
+    /// Whether the node is expanded (`aria-expanded`), when declared.
+    pub expanded: Option<bool>,
 }
 
 /// Lightweight geometry and scroll offset delta for an existing node slot.

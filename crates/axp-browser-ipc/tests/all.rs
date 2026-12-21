@@ -89,6 +89,10 @@ fn oversized_and_too_deep_patches_rejected() {
             label: String::new(),
             value: None,
             bounds: [0.0, 0.0, 1.0, 1.0],
+            enabled: None,
+            focused: None,
+            selected: None,
+            expanded: None,
         })
         .collect();
     let patch = WireProjectionPatch {
@@ -120,6 +124,10 @@ fn oversized_and_too_deep_patches_rejected() {
             label: String::new(),
             value: None,
             bounds: [0.0, 0.0, 1.0, 1.0],
+            enabled: None,
+            focused: None,
+            selected: None,
+            expanded: None,
         })
         .collect();
     let deep_patch = WireProjectionPatch {
@@ -153,6 +161,10 @@ fn oversized_and_too_deep_patches_rejected() {
             label: "Home".to_string(),
             value: None,
             bounds: [0.0, 0.0, 800.0, 600.0],
+            enabled: Some(true),
+            focused: None,
+            selected: None,
+            expanded: None,
         }],
         removed_slots: Vec::new(),
         geometry_scroll_deltas: Vec::new(),
