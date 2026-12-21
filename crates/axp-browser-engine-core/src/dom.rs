@@ -60,6 +60,10 @@ pub struct NodeSlot {
     pub generation: u32,
     /// Parent slot index, or `NO_NODE` for the document root or detached nodes.
     pub parent: u32,
+    /// Previous sibling slot index, or `NO_NODE` if first child or detached.
+    pub prev_sibling: u32,
+    /// Next sibling slot index, or `NO_NODE` if last child or detached.
+    pub next_sibling: u32,
     /// Ordered child slot indices.
     pub children: Vec<u32>,
     /// Node kind and payload.
@@ -227,6 +231,8 @@ impl SlabDom {
             slot_index,
             generation,
             parent: NO_NODE,
+            prev_sibling: NO_NODE,
+            next_sibling: NO_NODE,
             children: Vec::new(),
             kind,
             attrs,
@@ -242,12 +248,10 @@ impl SlabDom {
     /// Append `child` as the last child of `parent`, detaching from any previous parent.
     pub fn append_child(&mut self, parent: u32, child: u32) {
         self.detach(child);
-        if let Some(child_slot) = self.get_mut(child) {
-            child_slot.parent = parent;
+        if self.get(child).is_none() || self.get(parent).is_none() {
+            return;
         }
-        if let Some(parent_slot) = self.get_mut(parent) {
-            parent_slot.children.push(child);
-        }
+        self.insert_child_at(parent, child, usize::MAX);
     }
 
     /// Insert `child` immediately before direct child `before` under `parent`.
@@ -274,19 +278,61 @@ impl SlabDom {
         else {
             return false;
         };
+        self.insert_child_at(parent, child, pos);
+        true
+    }
+
+    fn insert_child_at(&mut self, parent: u32, child: u32, pos: usize) {
+        let (prev, next) = {
+            let Some(parent_slot) = self.get_mut(parent) else {
+                return;
+            };
+            let clamped = pos.min(parent_slot.children.len());
+            let prev = clamped
+                .checked_sub(1)
+                .and_then(|i| parent_slot.children.get(i).copied())
+                .unwrap_or(NO_NODE);
+            let next = parent_slot
+                .children
+                .get(clamped)
+                .copied()
+                .unwrap_or(NO_NODE);
+            parent_slot.children.insert(clamped, child);
+            (prev, next)
+        };
+        if prev != NO_NODE
+            && let Some(prev_slot) = self.get_mut(prev)
+        {
+            prev_slot.next_sibling = child;
+        }
+        if next != NO_NODE
+            && let Some(next_slot) = self.get_mut(next)
+        {
+            next_slot.prev_sibling = child;
+        }
         if let Some(child_slot) = self.get_mut(child) {
             child_slot.parent = parent;
+            child_slot.prev_sibling = prev;
+            child_slot.next_sibling = next;
         }
-        if let Some(parent_slot) = self.get_mut(parent) {
-            let clamped = pos.min(parent_slot.children.len());
-            parent_slot.children.insert(clamped, child);
-        }
-        true
     }
 
     /// Detach `child` from its current parent without freeing it.
     pub fn detach(&mut self, child: u32) {
-        let parent = self.get(child).map_or(NO_NODE, |slot| slot.parent);
+        let Some(slot) = self.get(child) else {
+            return;
+        };
+        let (parent, prev, next) = (slot.parent, slot.prev_sibling, slot.next_sibling);
+        if prev != NO_NODE
+            && let Some(prev_slot) = self.get_mut(prev)
+        {
+            prev_slot.next_sibling = next;
+        }
+        if next != NO_NODE
+            && let Some(next_slot) = self.get_mut(next)
+        {
+            next_slot.prev_sibling = prev;
+        }
         if parent != NO_NODE
             && let Some(parent_slot) = self.get_mut(parent)
         {
@@ -294,6 +340,8 @@ impl SlabDom {
         }
         if let Some(child_slot) = self.get_mut(child) {
             child_slot.parent = NO_NODE;
+            child_slot.prev_sibling = NO_NODE;
+            child_slot.next_sibling = NO_NODE;
         }
     }
 
@@ -490,20 +538,20 @@ impl SlabDom {
                 (handle.slot, pos)
             }
             NodeOrText::AppendText(tendril) => {
-                let Some(pos) = self
-                    .get(parent)
-                    .and_then(|p| p.children.iter().position(|&c| c == sibling))
-                else {
-                    return;
-                };
-                if pos > 0
-                    && let Some(prev_idx) = self.get(parent).map(|p| p.children[pos - 1])
+                let prev_idx = self.get(sibling).map_or(NO_NODE, |s| s.prev_sibling);
+                if prev_idx != NO_NODE
                     && let Some(prev_slot) = self.get_mut(prev_idx)
                     && let NodeKind::Text(existing) = &mut prev_slot.kind
                 {
                     existing.push_str(&tendril);
                     return;
                 }
+                let Some(pos) = self
+                    .get(parent)
+                    .and_then(|p| p.children.iter().position(|&c| c == sibling))
+                else {
+                    return;
+                };
                 (
                     self.alloc_slot(NodeKind::Text(tendril.to_string()), Vec::new()),
                     pos,
@@ -511,13 +559,7 @@ impl SlabDom {
             }
         };
 
-        if let Some(slot) = self.get_mut(child_slot) {
-            slot.parent = parent;
-        }
-        if let Some(parent_slot) = self.get_mut(parent) {
-            let clamped = insert_at.min(parent_slot.children.len());
-            parent_slot.children.insert(clamped, child_slot);
-        }
+        self.insert_child_at(parent, child_slot, insert_at);
     }
 }
 
@@ -748,5 +790,119 @@ impl TreeSink for SlabTreeSink {
         for child in children {
             dom.append_child(new_parent.slot, child);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_siblings_consistent(dom: &SlabDom, parent: u32) {
+        let children = dom.get(parent).expect("parent exists").children.clone();
+        for (idx, &child) in children.iter().enumerate() {
+            let node = dom.get(child).expect("child exists");
+            assert_eq!(node.parent, parent, "parent mismatch for slot {child}");
+            let expected_prev = idx.checked_sub(1).map_or(NO_NODE, |i| children[i]);
+            let expected_next = children.get(idx + 1).copied().unwrap_or(NO_NODE);
+            assert_eq!(
+                node.prev_sibling, expected_prev,
+                "prev_sibling mismatch for slot {child} under parent {parent}"
+            );
+            assert_eq!(
+                node.next_sibling, expected_next,
+                "next_sibling mismatch for slot {child} under parent {parent}"
+            );
+        }
+    }
+
+    fn assert_tree_consistent(dom: &SlabDom) {
+        for slot in dom.iter_slots() {
+            assert_siblings_consistent(dom, slot.slot_index);
+        }
+    }
+
+    fn alloc_el(dom: &mut SlabDom, tag: &str) -> u32 {
+        dom.alloc_slot(
+            NodeKind::Element {
+                tag: tag.to_string(),
+            },
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn sibling_links_append_and_insert_before() {
+        let mut dom = SlabDom::new();
+        let parent = alloc_el(&mut dom, "div");
+        let a = alloc_el(&mut dom, "a");
+        let b = alloc_el(&mut dom, "b");
+        let c = alloc_el(&mut dom, "c");
+        let d = alloc_el(&mut dom, "d");
+        let e = alloc_el(&mut dom, "e");
+
+        dom.append_child(parent, b);
+        assert_siblings_consistent(&dom, parent);
+        dom.append_child(parent, d);
+        assert_siblings_consistent(&dom, parent);
+
+        assert!(dom.insert_before(parent, a, b));
+        assert!(dom.insert_before(parent, c, d));
+        assert!(dom.insert_before(parent, e, a));
+        dom.append_child(parent, e);
+
+        assert_eq!(
+            dom.get(parent).expect("parent").children,
+            vec![a, b, c, d, e]
+        );
+        assert_siblings_consistent(&dom, parent);
+    }
+
+    #[test]
+    fn sibling_links_detach_remove_and_reparent() {
+        let mut dom = SlabDom::new();
+        let p1 = alloc_el(&mut dom, "div");
+        let p2 = alloc_el(&mut dom, "section");
+        let a = alloc_el(&mut dom, "a");
+        let b = alloc_el(&mut dom, "b");
+        let c = alloc_el(&mut dom, "c");
+        let d = alloc_el(&mut dom, "d");
+
+        for &node in &[a, b, c, d] {
+            dom.append_child(p1, node);
+        }
+
+        // Remove middle (b), start (a), end (d).
+        dom.detach(b);
+        assert_eq!(dom.get(b).expect("b").prev_sibling, NO_NODE);
+        assert_eq!(dom.get(b).expect("b").next_sibling, NO_NODE);
+        assert_eq!(dom.get(b).expect("b").parent, NO_NODE);
+        assert_siblings_consistent(&dom, p1);
+
+        dom.detach(a);
+        assert_eq!(dom.get(a).expect("a").next_sibling, NO_NODE);
+        assert_siblings_consistent(&dom, p1);
+
+        dom.remove_subtree(d);
+        assert_siblings_consistent(&dom, p1);
+
+        // Re-parent remaining child (c) and re-insert detached nodes into p2.
+        dom.append_child(p2, a);
+        dom.append_child(p2, c);
+        assert!(dom.insert_before(p2, b, c));
+        assert_eq!(dom.get(p1).expect("p1").children, Vec::<u32>::new());
+        assert_eq!(dom.get(p2).expect("p2").children, vec![a, b, c]);
+        assert_tree_consistent(&dom);
+
+        // Re-parenting a node from middle to end of same parent.
+        dom.append_child(p2, b);
+        assert_eq!(dom.get(p2).expect("p2").children, vec![a, c, b]);
+        assert_siblings_consistent(&dom, p2);
+    }
+
+    #[test]
+    fn sibling_links_after_parse_html_chunked() {
+        let html = "<!doctype html><html><body><div><p>one<span>two</span>three</p><!--c--><ul><li>1</li><li>2</li><li>3</li></ul><table><tr><td>cell</td></tr><p>fostered</p></table></div></body></html>";
+        let dom = parse_html_chunked(html);
+        assert_tree_consistent(&dom);
     }
 }

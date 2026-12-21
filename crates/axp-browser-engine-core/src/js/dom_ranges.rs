@@ -11,9 +11,10 @@ use crate::js::dom_constructors::{
     notify_custom_elements_connected, upgrade_custom_elements_in_subtree,
 };
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_bool, arg_f64, define_accessor, define_method,
-    define_readonly_prop, get_this_data, install_host_data_object, js_bool, js_null, js_num,
-    js_undef, range_error, type_error,
+    StatelessMethodFn, alloc_array, alloc_object, alloc_object_with_proto, arg, arg_bool, arg_f64,
+    define_readonly_prop, define_stateless_accessor, define_stateless_method, get_this_data,
+    get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_undef, range_error,
+    set_vm_data, type_error,
 };
 use crate::js::element::{
     ElementHandle, collect_subtree_handles, is_ancestor_or_too_deep, make_element_object,
@@ -507,75 +508,54 @@ pub(crate) fn common_ancestor(dom: &SlabDom, a: u32, b: u32) -> Option<ElementHa
     None
 }
 
+const RANGE_PROTO_GLOBAL: &str = "__axp_proto_range";
+
+#[derive(Clone, Copy)]
+struct RangeProto(Handle);
+
+fn ensure_range_proto(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(proto) = get_vm_data::<RangeProto>(vm) {
+        return Ok(proto.0);
+    }
+    let proto = alloc_object_with_proto(vm, vm.object_proto())?;
+    vm.set_global(RANGE_PROTO_GLOBAL, JsValue::from_handle(proto));
+    set_vm_data(vm, RangeProto(proto));
+    let getters: &[(&str, StatelessMethodFn)] = &[
+        ("collapsed", range_get_collapsed),
+        ("startContainer", range_get_start_container),
+        ("startOffset", range_get_start_offset),
+        ("endContainer", range_get_end_container),
+        ("endOffset", range_get_end_offset),
+        ("commonAncestorContainer", range_get_common_ancestor),
+    ];
+    for &(name, getter) in getters {
+        define_stateless_accessor(vm, proto, name, Some(getter), None)?;
+    }
+    let methods: &[(&str, StatelessMethodFn)] = &[
+        ("setStart", range_set_start),
+        ("setEnd", range_set_end),
+        ("selectNode", range_select_node),
+        ("selectNodeContents", range_select_node_contents),
+        ("collapse", range_collapse),
+        ("cloneContents", range_clone_contents),
+        ("extractContents", range_extract_contents),
+        ("deleteContents", range_delete_contents),
+        ("insertNode", range_insert_node),
+        ("cloneRange", range_clone_range),
+        ("getBoundingClientRect", range_get_client_rect),
+        ("getClientRects", range_get_client_rects),
+        ("toString", range_to_string),
+    ];
+    for &(name, method) in methods {
+        define_stateless_method(vm, proto, name, method)?;
+    }
+    Ok(proto)
+}
+
 /// Allocate a JS `Range` object backed by `inner`.
 pub(crate) fn make_range_object(vm: &mut Vm, inner: RangeInner) -> EcmaResult<Handle> {
-    let obj = install_host_data_object(vm, vm.object_proto(), RangeState(RefCell::new(inner)))?;
-    define_accessor(
-        vm,
-        obj,
-        "collapsed",
-        Some(Box::new(range_get_collapsed)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        obj,
-        "startContainer",
-        Some(Box::new(range_get_start_container)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        obj,
-        "startOffset",
-        Some(Box::new(range_get_start_offset)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        obj,
-        "endContainer",
-        Some(Box::new(range_get_end_container)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        obj,
-        "endOffset",
-        Some(Box::new(range_get_end_offset)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        obj,
-        "commonAncestorContainer",
-        Some(Box::new(range_get_common_ancestor)),
-        None,
-    )?;
-    define_method(vm, obj, "setStart", Box::new(range_set_start))?;
-    define_method(vm, obj, "setEnd", Box::new(range_set_end))?;
-    define_method(vm, obj, "selectNode", Box::new(range_select_node))?;
-    define_method(
-        vm,
-        obj,
-        "selectNodeContents",
-        Box::new(range_select_node_contents),
-    )?;
-    define_method(vm, obj, "collapse", Box::new(range_collapse))?;
-    define_method(vm, obj, "cloneContents", Box::new(range_clone_contents))?;
-    define_method(vm, obj, "extractContents", Box::new(range_extract_contents))?;
-    define_method(vm, obj, "deleteContents", Box::new(range_delete_contents))?;
-    define_method(vm, obj, "insertNode", Box::new(range_insert_node))?;
-    define_method(vm, obj, "cloneRange", Box::new(range_clone_range))?;
-    define_method(
-        vm,
-        obj,
-        "getBoundingClientRect",
-        Box::new(range_get_client_rect),
-    )?;
-    define_method(vm, obj, "getClientRects", Box::new(range_get_client_rects))?;
-    define_method(vm, obj, "toString", Box::new(range_to_string))?;
-    Ok(obj)
+    let proto = ensure_range_proto(vm)?;
+    install_host_data_object(vm, Some(proto), RangeState(RefCell::new(inner)))
 }
 
 pub(crate) fn read_range(vm: &Vm, this: JsValue) -> EcmaResult<RangeInner> {

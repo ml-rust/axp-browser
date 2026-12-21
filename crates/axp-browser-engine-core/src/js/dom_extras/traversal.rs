@@ -276,23 +276,27 @@ fn el_sibling_step(
     let handle = require_live_handle(vm, this)?;
     let found = with_doc_dom(vm, handle.doc_id, |st| {
         let node = st.dom.get_checked(handle.slot, handle.generation)?;
-        let parent = st.dom.get(node.parent)?;
-        let pos = parent.children.iter().position(|&c| c == handle.slot)?;
-        let pick = |&idx: &u32| {
-            let s = st.dom.get(idx)?;
-            (!elements_only || matches!(s.kind, NodeKind::Element { .. })).then_some(
-                ElementHandle {
+        let mut cur = if forward {
+            node.next_sibling
+        } else {
+            node.prev_sibling
+        };
+        while cur != NO_NODE {
+            let s = st.dom.get(cur)?;
+            if !elements_only || matches!(s.kind, NodeKind::Element { .. }) {
+                return Some(ElementHandle {
                     slot: s.slot_index,
                     generation: s.generation,
                     doc_id: handle.doc_id,
-                },
-            )
-        };
-        if forward {
-            parent.children[pos + 1..].iter().find_map(pick)
-        } else {
-            parent.children[..pos].iter().rev().find_map(pick)
+                });
+            }
+            cur = if forward {
+                s.next_sibling
+            } else {
+                s.prev_sibling
+            };
         }
+        None
     })?;
     handle_to_js_or_null(vm, found)
 }

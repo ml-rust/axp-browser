@@ -1,0 +1,310 @@
+//! Shared `DOMTokenList.prototype` and `element.classList` backing methods.
+
+use ecmar::{EcmaError, EcmaResult, Handle, JsValue, Vm};
+
+use crate::dom::NodeSlot;
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::ecmar_rt::{
+    StatelessMethodFn, alloc_object_with_proto, arg, arg_bool, arg_str, define_stateless_method,
+    dom_exception, get_vm_data, install_host_data_object, js_bool, js_undef, range_error, set_prop,
+    set_vm_data,
+};
+use crate::js::element::require_live_handle;
+use crate::js::iframe::with_doc_dom;
+use crate::js::observer::record_attribute_mutation;
+
+const DOM_TOKEN_LIST_PROTO_GLOBAL: &str = "__axp_proto_dom_token_list";
+
+#[derive(Clone, Copy)]
+struct DomTokenListProto(Handle);
+
+fn define_stateless_symbol_iterator(
+    vm: &mut Vm,
+    obj: Handle,
+    f: StatelessMethodFn,
+) -> EcmaResult<()> {
+    let fn_val = vm.alloc_stateless_method(f)?;
+    if let Some(sym_ctor) = vm.get_global("Symbol")
+        && let Ok(sym_iter) = vm.get_property(sym_ctor, "iterator")
+        && !sym_iter.is_undefined()
+        && let Some(reflect) = vm.get_global("Reflect")
+        && let Ok(set_fn) = vm.get_property(reflect, "set")
+    {
+        let _ = vm.call_value(
+            set_fn,
+            reflect,
+            &[JsValue::from_handle(obj), sym_iter, fn_val],
+        )?;
+        return Ok(());
+    }
+    set_prop(vm, obj, "Symbol(Symbol.iterator)", fn_val)
+}
+
+fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(proto) = get_vm_data::<DomTokenListProto>(vm) {
+        return Ok(proto.0);
+    }
+    let proto = alloc_object_with_proto(vm, vm.object_proto())?;
+    vm.set_global(DOM_TOKEN_LIST_PROTO_GLOBAL, JsValue::from_handle(proto));
+    set_vm_data(vm, DomTokenListProto(proto));
+    let methods: &[(&str, StatelessMethodFn)] = &[
+        ("add", class_list_add),
+        ("remove", class_list_remove),
+        ("toggle", class_list_toggle),
+        ("contains", class_list_contains),
+        ("entries", class_list_entries),
+        ("keys", class_list_keys),
+        ("values", class_list_values),
+    ];
+    for &(name, method) in methods {
+        define_stateless_method(vm, proto, name, method)?;
+    }
+    define_stateless_symbol_iterator(vm, proto, class_list_values)?;
+    Ok(proto)
+}
+
+/// Getter returning an unforgeable `classList` helper backed by `this` element handle.
+pub(crate) fn element_get_class_list(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let proto = ensure_dom_token_list_proto(vm)?;
+    let obj = install_host_data_object(vm, Some(proto), handle)?;
+    Ok(JsValue::from_handle(obj))
+}
+
+fn validate_class_token(token: &str, max_bytes: usize) -> EcmaResult<()> {
+    check_string_limit(token, max_bytes, "class token")?;
+    if token.is_empty() || token.chars().any(|ch| ch.is_ascii_whitespace()) {
+        return Err(dom_exception(
+            "SyntaxError",
+            "classList token must be non-empty without whitespace",
+        ));
+    }
+    Ok(())
+}
+
+fn read_class_tokens(node: &NodeSlot) -> Vec<String> {
+    node.attr("class")
+        .map(|raw| {
+            raw.split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+enum ClassListError {
+    Hierarchy(&'static str),
+    Range(&'static str),
+}
+
+impl From<ClassListError> for EcmaError {
+    fn from(err: ClassListError) -> Self {
+        match err {
+            ClassListError::Hierarchy(msg) => dom_exception("HierarchyRequestError", msg),
+            ClassListError::Range(msg) => range_error(msg),
+        }
+    }
+}
+
+fn write_class_tokens(
+    node: &mut NodeSlot,
+    tokens: &[String],
+    max_bytes: usize,
+) -> Result<(), ClassListError> {
+    if tokens.is_empty() {
+        let _ = node.remove_attr("class");
+        return Ok(());
+    }
+    let joined = tokens.join(" ");
+    if joined.len() > max_bytes {
+        return Err(ClassListError::Range(
+            "class attribute exceeded maximum length",
+        ));
+    }
+    node.set_attr("class", joined);
+    Ok(())
+}
+
+fn class_list_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let mut additions = Vec::with_capacity(args.len());
+    let mut total_bytes = 0usize;
+    for (idx, _) in args.iter().enumerate() {
+        let token = arg_str(vm, args, idx);
+        validate_class_token(&token, max_bytes)?;
+        total_bytes = total_bytes.saturating_add(token.len()).saturating_add(1);
+        if total_bytes > max_bytes {
+            return Err(range_error("class attribute exceeded maximum length"));
+        }
+        additions.push(token);
+    }
+    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
+        if handle.slot == state.dom.document_slot() {
+            return Err(ClassListError::Hierarchy(
+                "cannot mutate classList on document node",
+            ));
+        }
+        let Some(node) = state.dom.get_mut(handle.slot) else {
+            return Ok(false);
+        };
+        if node.generation != handle.generation {
+            return Ok(false);
+        }
+        let mut tokens = read_class_tokens(node);
+        let mut changed = false;
+        for token in additions {
+            if !tokens.iter().any(|existing| existing == &token) {
+                tokens.push(token);
+                changed = true;
+            }
+        }
+        if changed {
+            write_class_tokens(node, &tokens, max_bytes)?;
+            state.dom_mutated = true;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    if outcome? {
+        record_attribute_mutation(vm, handle, "class");
+    }
+    Ok(js_undef())
+}
+
+fn class_list_remove(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let mut removals = Vec::with_capacity(args.len());
+    for (idx, _) in args.iter().enumerate() {
+        let token = arg_str(vm, args, idx);
+        validate_class_token(&token, max_bytes)?;
+        removals.push(token);
+    }
+    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
+        if handle.slot == state.dom.document_slot() {
+            return Err(ClassListError::Hierarchy(
+                "cannot mutate classList on document node",
+            ));
+        }
+        let Some(node) = state.dom.get_mut(handle.slot) else {
+            return Ok(false);
+        };
+        if node.generation != handle.generation {
+            return Ok(false);
+        }
+        let mut tokens = read_class_tokens(node);
+        let before = tokens.len();
+        tokens.retain(|existing| !removals.iter().any(|r| r == existing));
+        if tokens.len() != before {
+            write_class_tokens(node, &tokens, max_bytes)?;
+            state.dom_mutated = true;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    if outcome? {
+        record_attribute_mutation(vm, handle, "class");
+    }
+    Ok(js_undef())
+}
+
+fn class_list_toggle(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let token = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    validate_class_token(&token, max_bytes)?;
+    let force = if arg(args, 1).is_undefined() {
+        None
+    } else {
+        Some(arg_bool(vm, args, 1))
+    };
+
+    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
+        if handle.slot == state.dom.document_slot() {
+            return Err(ClassListError::Hierarchy(
+                "cannot mutate classList on document node",
+            ));
+        }
+        let Some(node) = state.dom.get_mut(handle.slot) else {
+            return Ok((false, false));
+        };
+        if node.generation != handle.generation {
+            return Ok((false, false));
+        }
+        let mut tokens = read_class_tokens(node);
+        let present = tokens.iter().any(|existing| existing == &token);
+        let should_add = force.unwrap_or(!present);
+        let mut changed = false;
+        if should_add && !present {
+            tokens.push(token);
+            write_class_tokens(node, &tokens, max_bytes)?;
+            state.dom_mutated = true;
+            changed = true;
+        } else if !should_add && present {
+            tokens.retain(|existing| existing != &token);
+            write_class_tokens(node, &tokens, max_bytes)?;
+            state.dom_mutated = true;
+            changed = true;
+        }
+        Ok((should_add, changed))
+    })?;
+    let (present, changed) = outcome?;
+    if changed {
+        record_attribute_mutation(vm, handle, "class");
+    }
+    Ok(js_bool(present))
+}
+
+fn class_list_contains(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let token = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&token, max_bytes, "class token")?;
+    let contains = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|node| node.attr("class"))
+            .is_some_and(|classes| classes.split_ascii_whitespace().any(|tok| tok == token))
+    })?;
+    Ok(js_bool(contains))
+}
+
+fn class_list_snapshot(vm: &Vm, this: JsValue) -> EcmaResult<Vec<String>> {
+    let handle = require_live_handle(vm, this)?;
+    with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .map(read_class_tokens)
+            .unwrap_or_default()
+    })
+}
+
+fn class_list_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let tokens = class_list_snapshot(vm, this)?;
+    crate::js::ecmar_rt::build_value_iterator(
+        vm,
+        tokens,
+        crate::js::ecmar_rt::ValueIterKind::Entries,
+    )
+}
+
+fn class_list_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let tokens = class_list_snapshot(vm, this)?;
+    crate::js::ecmar_rt::build_value_iterator(vm, tokens, crate::js::ecmar_rt::ValueIterKind::Keys)
+}
+
+fn class_list_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let tokens = class_list_snapshot(vm, this)?;
+    crate::js::ecmar_rt::build_value_iterator(
+        vm,
+        tokens,
+        crate::js::ecmar_rt::ValueIterKind::Values,
+    )
+}

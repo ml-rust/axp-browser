@@ -2,20 +2,22 @@
 //! `history`, `location`, and bounded `setTimeout`/`clearTimeout`) for `ecmar`.
 
 use std::any::Any;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use ecmar::heap::HeapObject;
-use ecmar::{EcmaError, EcmaResult, Handle, HostData, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
-use crate::css::{parse_selector_list_strict, selector_list_matches};
+use crate::css::{SelectorList, parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::error::CoreEngineError;
 use crate::js::backend::WatchdogTimer;
+pub(crate) use crate::js::class_list::element_get_class_list;
 use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_bool, arg_f64, arg_str, define_method,
-    define_readonly_prop, dom_exception, get_vm_data, js_bool, js_num, js_str, js_undef,
-    make_dom_exception_obj, range_error, set_prop, set_vm_data, type_error,
+    alloc_array, alloc_object, arg, arg_f64, arg_str, define_method, define_readonly_prop,
+    dom_exception, get_vm_data, js_num, js_str, js_undef, make_dom_exception_obj, range_error,
+    set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::fetch_api::global_fetch;
@@ -31,7 +33,28 @@ use crate::js::xhr::install_xml_http_request;
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
 const MAX_TIMER_DELAY_MS: u64 = 3_600_000;
+const MAX_SELECTOR_CACHE_ENTRIES: usize = 256;
 const TIMER_STORE_GLOBAL: &str = "__axp_timer_store";
+
+thread_local! {
+    static SELECTOR_CACHE: RefCell<HashMap<String, SelectorList>> = RefCell::new(HashMap::new());
+}
+
+/// Parse a CSS selector list strictly using a bounded thread-local cache.
+pub(crate) fn parse_selector_cached(selector: &str) -> Result<SelectorList, ()> {
+    if let Some(cached) = SELECTOR_CACHE.with(|cache| cache.borrow().get(selector).cloned()) {
+        return Ok(cached);
+    }
+    let parsed = parse_selector_list_strict(selector)?;
+    SELECTOR_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_SELECTOR_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(selector.to_owned(), parsed.clone());
+    });
+    Ok(parsed)
+}
 
 /// One pending timer registered via `setTimeout` or `setInterval`.
 #[derive(Clone)]
@@ -224,7 +247,7 @@ pub(crate) fn document_query_selector_all(
     let selector = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
-    let list = parse_selector_list_strict(&selector)
+    let list = parse_selector_cached(&selector)
         .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
     let handles = with_doc_dom(vm, doc_id, |state| {
         find_all_matching(
@@ -273,260 +296,6 @@ pub(crate) fn element_remove_attribute(
         record_attribute_mutation(vm, handle, &name);
     }
     Ok(js_undef())
-}
-
-/// Getter returning an unforgeable `classList` helper backed by `this` element handle.
-pub(crate) fn element_get_class_list(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let obj = alloc_object(vm)?;
-    vm.set_host_data(obj, Box::new(handle))?;
-    define_method(vm, obj, "add", Box::new(class_list_add))?;
-    define_method(vm, obj, "remove", Box::new(class_list_remove))?;
-    define_method(vm, obj, "toggle", Box::new(class_list_toggle))?;
-    define_method(vm, obj, "contains", Box::new(class_list_contains))?;
-    define_method(vm, obj, "entries", Box::new(class_list_entries))?;
-    define_method(vm, obj, "keys", Box::new(class_list_keys))?;
-    define_method(vm, obj, "values", Box::new(class_list_values))?;
-    crate::js::ecmar_rt::define_symbol_iterator(vm, obj, Box::new(class_list_values))?;
-    Ok(JsValue::from_handle(obj))
-}
-
-fn validate_class_token(token: &str, max_bytes: usize) -> EcmaResult<()> {
-    check_string_limit(token, max_bytes, "class token")?;
-    if token.is_empty() || token.chars().any(|ch| ch.is_ascii_whitespace()) {
-        return Err(dom_exception(
-            "SyntaxError",
-            "classList token must be non-empty without whitespace",
-        ));
-    }
-    Ok(())
-}
-
-fn read_class_tokens(node: &NodeSlot) -> Vec<String> {
-    node.attr("class")
-        .map(|raw| {
-            raw.split_ascii_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
-}
-
-enum ClassListError {
-    Hierarchy(&'static str),
-    Range(&'static str),
-}
-
-impl From<ClassListError> for EcmaError {
-    fn from(err: ClassListError) -> Self {
-        match err {
-            ClassListError::Hierarchy(msg) => dom_exception("HierarchyRequestError", msg),
-            ClassListError::Range(msg) => range_error(msg),
-        }
-    }
-}
-
-fn write_class_tokens(
-    node: &mut NodeSlot,
-    tokens: &[String],
-    max_bytes: usize,
-) -> Result<(), ClassListError> {
-    if tokens.is_empty() {
-        let _ = node.remove_attr("class");
-        return Ok(());
-    }
-    let joined = tokens.join(" ");
-    if joined.len() > max_bytes {
-        return Err(ClassListError::Range(
-            "class attribute exceeded maximum length",
-        ));
-    }
-    node.set_attr("class", joined);
-    Ok(())
-}
-
-fn class_list_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let mut additions = Vec::with_capacity(args.len());
-    let mut total_bytes = 0usize;
-    for (idx, _) in args.iter().enumerate() {
-        let token = arg_str(vm, args, idx);
-        validate_class_token(&token, max_bytes)?;
-        total_bytes = total_bytes.saturating_add(token.len()).saturating_add(1);
-        if total_bytes > max_bytes {
-            return Err(range_error("class attribute exceeded maximum length"));
-        }
-        additions.push(token);
-    }
-    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
-        if handle.slot == state.dom.document_slot() {
-            return Err(ClassListError::Hierarchy(
-                "cannot mutate classList on document node",
-            ));
-        }
-        let Some(node) = state.dom.get_mut(handle.slot) else {
-            return Ok(false);
-        };
-        if node.generation != handle.generation {
-            return Ok(false);
-        }
-        let mut tokens = read_class_tokens(node);
-        let mut changed = false;
-        for token in additions {
-            if !tokens.iter().any(|existing| existing == &token) {
-                tokens.push(token);
-                changed = true;
-            }
-        }
-        if changed {
-            write_class_tokens(node, &tokens, max_bytes)?;
-            state.dom_mutated = true;
-            return Ok(true);
-        }
-        Ok(false)
-    })?;
-    if outcome? {
-        record_attribute_mutation(vm, handle, "class");
-    }
-    Ok(js_undef())
-}
-
-fn class_list_remove(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let mut removals = Vec::with_capacity(args.len());
-    for (idx, _) in args.iter().enumerate() {
-        let token = arg_str(vm, args, idx);
-        validate_class_token(&token, max_bytes)?;
-        removals.push(token);
-    }
-    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
-        if handle.slot == state.dom.document_slot() {
-            return Err(ClassListError::Hierarchy(
-                "cannot mutate classList on document node",
-            ));
-        }
-        let Some(node) = state.dom.get_mut(handle.slot) else {
-            return Ok(false);
-        };
-        if node.generation != handle.generation {
-            return Ok(false);
-        }
-        let mut tokens = read_class_tokens(node);
-        let before = tokens.len();
-        tokens.retain(|existing| !removals.iter().any(|r| r == existing));
-        if tokens.len() != before {
-            write_class_tokens(node, &tokens, max_bytes)?;
-            state.dom_mutated = true;
-            return Ok(true);
-        }
-        Ok(false)
-    })?;
-    if outcome? {
-        record_attribute_mutation(vm, handle, "class");
-    }
-    Ok(js_undef())
-}
-
-fn class_list_toggle(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let token = arg_str(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    validate_class_token(&token, max_bytes)?;
-    let force = if arg(args, 1).is_undefined() {
-        None
-    } else {
-        Some(arg_bool(vm, args, 1))
-    };
-
-    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
-        if handle.slot == state.dom.document_slot() {
-            return Err(ClassListError::Hierarchy(
-                "cannot mutate classList on document node",
-            ));
-        }
-        let Some(node) = state.dom.get_mut(handle.slot) else {
-            return Ok((false, false));
-        };
-        if node.generation != handle.generation {
-            return Ok((false, false));
-        }
-        let mut tokens = read_class_tokens(node);
-        let present = tokens.iter().any(|existing| existing == &token);
-        let should_add = force.unwrap_or(!present);
-        let mut changed = false;
-        if should_add && !present {
-            tokens.push(token);
-            write_class_tokens(node, &tokens, max_bytes)?;
-            state.dom_mutated = true;
-            changed = true;
-        } else if !should_add && present {
-            tokens.retain(|existing| existing != &token);
-            write_class_tokens(node, &tokens, max_bytes)?;
-            state.dom_mutated = true;
-            changed = true;
-        }
-        Ok((should_add, changed))
-    })?;
-    let (present, changed) = outcome?;
-    if changed {
-        record_attribute_mutation(vm, handle, "class");
-    }
-    Ok(js_bool(present))
-}
-
-fn class_list_contains(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let token = arg_str(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&token, max_bytes, "class token")?;
-    let contains = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.attr("class"))
-            .is_some_and(|classes| classes.split_ascii_whitespace().any(|tok| tok == token))
-    })?;
-    Ok(js_bool(contains))
-}
-
-fn class_list_snapshot(vm: &Vm, this: JsValue) -> EcmaResult<Vec<String>> {
-    let handle = require_live_handle(vm, this)?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .map(read_class_tokens)
-            .unwrap_or_default()
-    })
-}
-
-fn class_list_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let tokens = class_list_snapshot(vm, this)?;
-    crate::js::ecmar_rt::build_value_iterator(
-        vm,
-        tokens,
-        crate::js::ecmar_rt::ValueIterKind::Entries,
-    )
-}
-
-fn class_list_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let tokens = class_list_snapshot(vm, this)?;
-    crate::js::ecmar_rt::build_value_iterator(vm, tokens, crate::js::ecmar_rt::ValueIterKind::Keys)
-}
-
-fn class_list_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let tokens = class_list_snapshot(vm, this)?;
-    crate::js::ecmar_rt::build_value_iterator(
-        vm,
-        tokens,
-        crate::js::ecmar_rt::ValueIterKind::Values,
-    )
 }
 
 fn schedule_timer(
