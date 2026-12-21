@@ -84,7 +84,7 @@ pub(crate) fn snapshot_canvas_frames(vm: &mut Vm) -> HashMap<u32, (u32, u32, Vec
     let mut frames = HashMap::new();
     if let Some(store) = get_vm_data_mut::<CanvasStore>(vm) {
         for (&(slot, _gen), canvas) in &mut store.surfaces {
-            if let Some(frame) = canvas.snapshot_rgba() {
+            if let Some(frame) = canvas.take_snapshot_if_dirty() {
                 frames.insert(slot, frame);
             }
         }

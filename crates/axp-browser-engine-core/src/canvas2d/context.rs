@@ -4,7 +4,7 @@ use vello_cpu::kurbo::BezPath;
 
 use crate::error::CoreEngineError;
 
-use super::color::{encode_rgba_png_data_url, format_css_color, parse_css_color};
+use super::color::{encode_rgba_png_data_url, format_css_color};
 use super::helpers::{
     append_arc_subpath, checked_canvas_bytes, copy_region_rgba, normalize_rect,
     normalize_signed_span,
@@ -18,7 +18,7 @@ use super::types::{
     CanvasCompositeOp, CanvasGradient, CanvasImageData, CanvasPaintStyle, CanvasPattern,
     CanvasPatternRepeat, CanvasState, CanvasTextMetrics, ClipRect, IDENTITY_TRANSFORM,
     MAX_CANVAS_DIM, MAX_CLIP_PATHS, MAX_LINE_DASH_LEN, MAX_PATH_ELEMENTS, MAX_PENDING_OPS,
-    MAX_SHADOW_BLUR, MAX_STATE_STACK_DEPTH,
+    MAX_SHADOW_BLUR, MAX_STATE_STACK_DEPTH, resolve_css_color,
 };
 
 /// Bounded offscreen HTML5 Canvas 2D state and software rasterization surface.
@@ -35,6 +35,7 @@ pub struct Canvas2D {
     current_path: BezPath,
     pending_ops: Vec<DrawOp>,
     pixels: Option<Vec<u8>>,
+    dirty_since_snapshot: bool,
     scratch: CanvasScratch,
 }
 
@@ -53,6 +54,7 @@ impl Canvas2D {
             current_path: BezPath::new(),
             pending_ops: Vec::new(),
             pixels: None,
+            dirty_since_snapshot: false,
             scratch: CanvasScratch::default(),
         })
     }
@@ -158,11 +160,7 @@ impl Canvas2D {
         if self.current_path.elements().is_empty() {
             return;
         }
-        let transformed = if self.state.transform == IDENTITY_TRANSFORM {
-            self.current_path.clone()
-        } else {
-            transform_path(&self.current_path, self.state.transform)
-        };
+        let transformed = self.apply_transform(&self.current_path);
         if let Some(rect) = as_axis_aligned_rect(&transformed) {
             self.state.clip_rect = self.state.clip_rect.intersect(rect);
             return;
@@ -188,12 +186,12 @@ impl Canvas2D {
 
     /// Update `fillStyle` from a CSS color string. Ignores invalid values per spec.
     pub fn set_fill_style(&mut self, css: &str) -> bool {
-        if let Some(rgba) = parse_css_color(css) {
-            self.state.fill_paint = CanvasPaintStyle::Solid(rgba);
-            self.state.fill_style_str = format_css_color(rgba);
-            return true;
-        }
-        false
+        let Some(rgba) = resolve_css_color(css) else {
+            return false;
+        };
+        self.state.fill_paint = CanvasPaintStyle::Solid(rgba);
+        self.state.fill_style_str = format_css_color(rgba);
+        true
     }
 
     /// Set a gradient or pattern as the active `fillStyle`.
@@ -215,12 +213,12 @@ impl Canvas2D {
 
     /// Update `strokeStyle` from a CSS color string. Ignores invalid values per spec.
     pub fn set_stroke_style(&mut self, css: &str) -> bool {
-        if let Some(rgba) = parse_css_color(css) {
-            self.state.stroke_paint = CanvasPaintStyle::Solid(rgba);
-            self.state.stroke_style_str = format_css_color(rgba);
-            return true;
-        }
-        false
+        let Some(rgba) = resolve_css_color(css) else {
+            return false;
+        };
+        self.state.stroke_paint = CanvasPaintStyle::Solid(rgba);
+        self.state.stroke_style_str = format_css_color(rgba);
+        true
     }
 
     /// Set a gradient or pattern as the active `strokeStyle`.
@@ -347,12 +345,12 @@ impl Canvas2D {
 
     /// Update `shadowColor` from a CSS color string.
     pub fn set_shadow_color(&mut self, css: &str) -> bool {
-        if let Some(rgba) = parse_css_color(css) {
-            self.state.shadow_color = rgba;
-            self.state.shadow_color_str = format_css_color(rgba);
-            return true;
-        }
-        false
+        let Some(rgba) = resolve_css_color(css) else {
+            return false;
+        };
+        self.state.shadow_color = rgba;
+        self.state.shadow_color_str = format_css_color(rgba);
+        true
     }
 
     /// Return the current `shadowBlur` radius.
@@ -401,11 +399,7 @@ impl Canvas2D {
         if raw_path.elements().is_empty() {
             return;
         }
-        let path = if self.state.transform == IDENTITY_TRANSFORM {
-            raw_path
-        } else {
-            transform_path(&raw_path, self.state.transform)
-        };
+        let path = self.apply_transform(&raw_path);
         let op = self.build_draw_op(DrawGeometry::FillPath(path), self.state.fill_paint.clone());
         self.push_draw_op(op);
     }
@@ -416,20 +410,7 @@ impl Canvas2D {
         if raw_path.elements().is_empty() {
             return;
         }
-        let transformed = if self.state.transform == IDENTITY_TRANSFORM {
-            raw_path
-        } else {
-            transform_path(&raw_path, self.state.transform)
-        };
-        let path = if self.state.line_dash.is_empty() {
-            transformed
-        } else {
-            apply_line_dash(
-                &transformed,
-                &self.state.line_dash,
-                self.state.line_dash_offset,
-            )
-        };
+        let path = self.prepare_stroke_path(&raw_path);
         let op = self.build_draw_op(
             DrawGeometry::StrokePath {
                 path,
@@ -502,6 +483,7 @@ impl Canvas2D {
             self.pending_ops.clear();
             if let Some(pixels) = self.pixels.as_mut() {
                 pixels.fill(0);
+                self.dirty_since_snapshot = true;
             }
             return;
         }
@@ -523,6 +505,7 @@ impl Canvas2D {
             &self.state.clip_paths,
             &mut self.scratch,
         );
+        self.dirty_since_snapshot = true;
     }
 
     /// Reset the current sub-path list.
@@ -590,11 +573,7 @@ impl Canvas2D {
         if self.current_path.elements().is_empty() {
             return;
         }
-        let path = if self.state.transform == IDENTITY_TRANSFORM {
-            self.current_path.clone()
-        } else {
-            transform_path(&self.current_path, self.state.transform)
-        };
+        let path = self.apply_transform(&self.current_path);
         let op = self.build_draw_op(DrawGeometry::FillPath(path), self.state.fill_paint.clone());
         self.push_draw_op(op);
     }
@@ -604,20 +583,7 @@ impl Canvas2D {
         if self.current_path.elements().is_empty() {
             return;
         }
-        let transformed = if self.state.transform == IDENTITY_TRANSFORM {
-            self.current_path.clone()
-        } else {
-            transform_path(&self.current_path, self.state.transform)
-        };
-        let path = if self.state.line_dash.is_empty() {
-            transformed
-        } else {
-            apply_line_dash(
-                &transformed,
-                &self.state.line_dash,
-                self.state.line_dash_offset,
-            )
-        };
+        let path = self.prepare_stroke_path(&self.current_path);
         let op = self.build_draw_op(
             DrawGeometry::StrokePath {
                 path,
@@ -667,6 +633,7 @@ impl Canvas2D {
                 d_row.copy_from_slice(s_row);
             }
         }
+        self.dirty_since_snapshot = true;
     }
 
     /// Flush pending draw ops and clone the allocated RGBA8 backing buffer for compositing.
@@ -677,13 +644,18 @@ impl Canvas2D {
             .map(|px| (self.width, self.height, px.clone()))
     }
 
+    /// Flush and clone the RGBA8 buffer only if modified since the last snapshot.
+    pub fn take_snapshot_if_dirty(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        if !self.dirty_since_snapshot {
+            return None;
+        }
+        self.dirty_since_snapshot = false;
+        self.snapshot_rgba()
+    }
+
     /// Encode the current canvas RGBA8 pixels to a `data:image/png;base64,...` data URL.
     pub fn to_data_url(&mut self, mime_type: &str) -> Result<String, CoreEngineError> {
-        if !self.origin_clean {
-            return Err(CoreEngineError::ActionRejected(
-                "SecurityError: canvas is tainted by cross-origin data".to_owned(),
-            ));
-        }
+        self.require_origin_clean()?;
         self.flush_pending();
         self.ensure_pixel_buffer();
         let Some(pixels) = self.pixels.as_deref() else {
@@ -702,11 +674,7 @@ impl Canvas2D {
         sw: i32,
         sh: i32,
     ) -> Result<CanvasImageData, CoreEngineError> {
-        if !self.origin_clean {
-            return Err(CoreEngineError::ActionRejected(
-                "SecurityError: canvas is tainted by cross-origin data".to_owned(),
-            ));
-        }
+        self.require_origin_clean()?;
         if sw == 0 || sh == 0 {
             return Err(CoreEngineError::Paint(
                 "IndexSizeError: getImageData width and height must be non-zero".to_owned(),
@@ -759,7 +727,39 @@ impl Canvas2D {
         }
     }
 
+    fn apply_transform(&self, path: &BezPath) -> BezPath {
+        if self.state.transform == IDENTITY_TRANSFORM {
+            path.clone()
+        } else {
+            transform_path(path, self.state.transform)
+        }
+    }
+
+    fn prepare_stroke_path(&self, raw: &BezPath) -> BezPath {
+        let transformed = self.apply_transform(raw);
+        if self.state.line_dash.is_empty() {
+            transformed
+        } else {
+            apply_line_dash(
+                &transformed,
+                &self.state.line_dash,
+                self.state.line_dash_offset,
+            )
+        }
+    }
+
+    fn require_origin_clean(&self) -> Result<(), CoreEngineError> {
+        if self.origin_clean {
+            Ok(())
+        } else {
+            Err(CoreEngineError::ActionRejected(
+                "SecurityError: canvas is tainted by cross-origin data".to_owned(),
+            ))
+        }
+    }
+
     fn push_draw_op(&mut self, op: DrawOp) {
+        self.dirty_since_snapshot = true;
         self.pending_ops.push(op);
         if self.pending_ops.len() >= MAX_PENDING_OPS {
             self.flush_pending();
@@ -976,5 +976,38 @@ mod tests {
             assert!(s.starts_with("data:image/png;base64,"));
         }
         assert!(canvas.to_data_url("image/unsupported").is_err());
+    }
+
+    #[test]
+    fn dirty_snapshot_and_fast_color_parsing() {
+        let Ok(mut canvas) = Canvas2D::new(16, 16) else {
+            return;
+        };
+        assert!(canvas.take_snapshot_if_dirty().is_none());
+        assert!(canvas.set_fill_style("#0f8"));
+        assert_eq!(canvas.fill_style(), "#00ff88");
+        assert!(canvas.set_fill_style("RGB(10, 20, 30)"));
+        assert_eq!(canvas.fill_style(), "#0a141e");
+        assert!(canvas.set_fill_style("rgba(255, 0, 128, 0.5)"));
+        assert!(canvas.set_fill_style("red"));
+        assert_eq!(canvas.fill_style(), "#ff0000");
+        assert!(!canvas.set_fill_style("#12"));
+        assert!(canvas.take_snapshot_if_dirty().is_none());
+
+        canvas.fill_rect(0.0, 0.0, 4.0, 4.0);
+        assert!(canvas.take_snapshot_if_dirty().is_some());
+        assert!(canvas.take_snapshot_if_dirty().is_none());
+
+        canvas.clear_rect(0.0, 0.0, 16.0, 16.0);
+        let cleared = canvas.take_snapshot_if_dirty();
+        assert!(cleared.is_some());
+        if let Some((_, _, px)) = cleared {
+            assert!(px.iter().all(|&b| b == 0));
+        }
+        assert!(canvas.take_snapshot_if_dirty().is_none());
+
+        canvas.put_image_data(1, 1, &[1, 2, 3, 255], 0, 0);
+        assert!(canvas.take_snapshot_if_dirty().is_some());
+        assert!(canvas.take_snapshot_if_dirty().is_none());
     }
 }
