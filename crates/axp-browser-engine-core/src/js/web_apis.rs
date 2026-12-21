@@ -158,9 +158,7 @@ impl DomLookupIndex {
             if let NodeKind::Element { tag } = &slot.kind {
                 self.index_element(idx, tag, slot);
             }
-            for &child in slot.children.iter().rev() {
-                stack.push(child);
-            }
+            stack.extend(slot.children.iter().rev().copied());
         }
         self.by_id.retain(|_, v| !v.is_empty());
         self.by_tag.retain(|_, v| !v.is_empty());
@@ -175,18 +173,15 @@ impl DomLookupIndex {
     #[must_use]
     pub(crate) fn all_simple(&self, simple: SimpleSelector<'_>, limit: usize) -> &[u32] {
         let slice = match simple {
-            SimpleSelector::Id(id) => self.by_id.get(id).map(Vec::as_slice).unwrap_or(&[]),
-            SimpleSelector::Class(cls) => self.by_class.get(cls).map(Vec::as_slice).unwrap_or(&[]),
+            SimpleSelector::Id(id) => self.by_id.get(id).map_or(&[][..], Vec::as_slice),
+            SimpleSelector::Class(cls) => self.by_class.get(cls).map_or(&[][..], Vec::as_slice),
             SimpleSelector::Tag(tag) => {
                 let key = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
                     Cow::Owned(tag.to_ascii_lowercase())
                 } else {
                     Cow::Borrowed(tag)
                 };
-                self.by_tag
-                    .get(key.as_ref())
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[])
+                self.by_tag.get(key.as_ref()).map_or(&[][..], Vec::as_slice)
             }
         };
         &slice[..slice.len().min(limit)]
@@ -254,14 +249,29 @@ pub(crate) struct TimerEntry {
     pub(crate) id: u64,
     pub(crate) delay_ms: u64,
     pub(crate) interval_ms: Option<u64>,
+    pub(crate) nesting_level: u32,
     pub(crate) doc_id: Option<u32>,
     pub(crate) callback: JsValue,
+}
+
+impl TimerEntry {
+    fn rescheduled(&self, delay_ms: u64) -> Option<Self> {
+        self.interval_ms.map(|interval| Self {
+            id: self.id,
+            delay_ms,
+            interval_ms: Some(interval),
+            nesting_level: self.nesting_level,
+            doc_id: self.doc_id,
+            callback: self.callback,
+        })
+    }
 }
 
 /// GC-traced pending timer queue stored on a rooted global object.
 #[derive(Default)]
 pub(crate) struct TimerStore {
     pub(crate) entries: Vec<TimerEntry>,
+    pub(crate) nesting_level: u32,
 }
 
 impl HostData for TimerStore {
@@ -376,9 +386,7 @@ pub(crate) fn find_all_matching(
     mut predicate: impl FnMut(&NodeSlot) -> bool,
     limit: usize,
 ) -> Vec<ElementHandle> {
-    let mut results = Vec::new();
-    let mut stack = vec![dom.document_slot()];
-    let mut visited = 0usize;
+    let (mut results, mut stack, mut visited) = (Vec::new(), vec![dom.document_slot()], 0usize);
     while let Some(idx) = stack.pop() {
         if visited >= MAX_TRAVERSAL_NODES || results.len() >= limit {
             break;
@@ -400,9 +408,7 @@ pub(crate) fn find_all_matching(
                 break;
             }
         }
-        for &child in slot.children.iter().rev() {
-            stack.push(child);
-        }
+        stack.extend(slot.children.iter().rev().copied());
     }
     results
 }
@@ -458,17 +464,13 @@ pub(crate) fn document_query_selector_all(
         let list = parse_selector_cached(&selector)
             .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
         with_doc_dom(vm, doc_id, |state| {
-            find_all_matching(
+            let mut out = find_all_matching(
                 &state.dom,
                 |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
                 MAX_QUERY_RESULTS,
-            )
-            .into_iter()
-            .map(|mut h| {
-                h.doc_id = doc_id;
-                h
-            })
-            .collect::<Vec<_>>()
+            );
+            out.iter_mut().for_each(|h| h.doc_id = doc_id);
+            out
         })?
     };
     let mut elements = Vec::with_capacity(handles.len());
@@ -532,10 +534,17 @@ fn schedule_timer(
     if store.entries.len() >= max_timers {
         return Err(range_error("maximum pending timers exceeded"));
     }
+    let next_nesting = store.nesting_level.saturating_add(1);
+    let delay_ms = if next_nesting > 5 && delay_ms < 4 {
+        4
+    } else {
+        delay_ms
+    };
     store.entries.push(TimerEntry {
         id,
         delay_ms,
         interval_ms: repeating.then_some(delay_ms),
+        nesting_level: next_nesting,
         doc_id,
         callback,
     });
@@ -573,13 +582,37 @@ pub(crate) fn cancel_doc_timers(vm: &mut Vm, doc_id: u32) {
 
 /// Return the number of currently queued timers (`setTimeout` / `setInterval`).
 pub(crate) fn pending_timer_count(vm: &Vm) -> u32 {
-    let Some(root) = get_vm_data::<TimerStoreRoot>(vm) else {
-        return 0;
-    };
-    let Some(store) = vm.host_data::<TimerStore>(root.0) else {
-        return 0;
-    };
-    u32::try_from(store.entries.len()).unwrap_or(u32::MAX)
+    get_vm_data::<TimerStoreRoot>(vm)
+        .and_then(|r| vm.host_data::<TimerStore>(r.0))
+        .map_or(0, |s| u32::try_from(s.entries.len()).unwrap_or(u32::MAX))
+}
+
+fn max_timer_drains(vm: &mut Vm) -> Result<usize, CoreEngineError> {
+    with_bridge(vm, |s| s.limits.max_timer_drains)
+        .map_err(|e| CoreEngineError::Script(e.to_string()))
+}
+
+fn check_watchdog(wd: Option<&WatchdogTimer>) -> Result<(), CoreEngineError> {
+    wd.map_or(Ok(()), WatchdogTimer::check)
+}
+
+fn invoke_timer_callback(
+    vm: &mut Vm,
+    entry: &TimerEntry,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    let prev = timer_store_mut(vm).map_or(0, |s| {
+        std::mem::replace(&mut s.nesting_level, entry.nesting_level)
+    });
+    let res = with_child_frame_globals(vm, entry.doc_id, |vm| {
+        vm.call_value(entry.callback, js_undef(), &[])
+    })
+    .map_err(|e| CoreEngineError::Script(e.to_string()));
+    if let Ok(store) = timer_store_mut(vm) {
+        store.nesting_level = prev;
+    }
+    let _ = res?;
+    drain_mutation_observers(vm, watchdog)
 }
 
 /// Advance queued timers by `advance_ms`, firing every due timer once (and zero-delay
@@ -589,27 +622,19 @@ pub(crate) fn drain_due_timers(
     advance_ms: u64,
     watchdog: Option<&WatchdogTimer>,
 ) -> Result<(), CoreEngineError> {
-    let max_drains = with_bridge(vm, |state| state.limits.max_timer_drains)
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-
+    let max_drains = max_timer_drains(vm)?;
     let mut fired_ids = HashSet::new();
-    let mut ready: Vec<(u64, u64, Option<u32>, JsValue)> = Vec::new();
+    let mut ready = Vec::new();
     if let Ok(store) = timer_store_mut(vm) {
         let old = std::mem::take(&mut store.entries);
         let mut remaining = Vec::with_capacity(old.len());
         for mut entry in old {
             if entry.delay_ms <= advance_ms {
                 fired_ids.insert(entry.id);
-                if let Some(interval) = entry.interval_ms {
-                    remaining.push(TimerEntry {
-                        id: entry.id,
-                        delay_ms: interval,
-                        interval_ms: Some(interval),
-                        doc_id: entry.doc_id,
-                        callback: entry.callback,
-                    });
+                if let Some(next) = entry.interval_ms.and_then(|iv| entry.rescheduled(iv)) {
+                    remaining.push(next);
                 }
-                ready.push((entry.delay_ms, entry.id, entry.doc_id, entry.callback));
+                ready.push(entry);
             } else {
                 entry.delay_ms -= advance_ms;
                 remaining.push(entry);
@@ -617,22 +642,16 @@ pub(crate) fn drain_due_timers(
         }
         store.entries = remaining;
     }
-
-    ready.sort_by_key(|(delay, id, _, _)| (*delay, *id));
+    ready.sort_by_key(|e| (e.delay_ms, e.id));
     let mut drains = 0usize;
-    for (_, _, doc_id, callback) in ready {
+    for entry in ready {
         if drains >= max_drains {
             return Ok(());
         }
-        if let Some(wd) = watchdog {
-            wd.check()?;
-        }
+        check_watchdog(watchdog)?;
         drains = drains.saturating_add(1);
-        let _ = with_child_frame_globals(vm, doc_id, |vm| vm.call_value(callback, js_undef(), &[]))
-            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-        drain_mutation_observers(vm, watchdog)?;
+        invoke_timer_callback(vm, &entry, watchdog)?;
     }
-
     drain_zero_delay_timers(vm, &mut fired_ids, &mut drains, max_drains, watchdog)
 }
 
@@ -644,10 +663,8 @@ fn drain_zero_delay_timers(
     watchdog: Option<&WatchdogTimer>,
 ) -> Result<(), CoreEngineError> {
     while *drains < max_drains {
-        if let Some(wd) = watchdog {
-            wd.check()?;
-        }
-        let (doc_id, next_zero) = {
+        check_watchdog(watchdog)?;
+        let entry = {
             let Ok(store) = timer_store_mut(vm) else {
                 return Ok(());
             };
@@ -662,22 +679,13 @@ fn drain_zero_delay_timers(
             };
             let entry = store.entries.remove(idx);
             fired_ids.insert(entry.id);
-            if let Some(interval) = entry.interval_ms {
-                store.entries.push(TimerEntry {
-                    id: entry.id,
-                    delay_ms: interval,
-                    interval_ms: Some(interval),
-                    doc_id: entry.doc_id,
-                    callback: entry.callback,
-                });
+            if let Some(next) = entry.interval_ms.and_then(|iv| entry.rescheduled(iv)) {
+                store.entries.push(next);
             }
-            (entry.doc_id, entry.callback)
+            entry
         };
         *drains = drains.saturating_add(1);
-        let _ =
-            with_child_frame_globals(vm, doc_id, |vm| vm.call_value(next_zero, js_undef(), &[]))
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-        drain_mutation_observers(vm, watchdog)?;
+        invoke_timer_callback(vm, &entry, watchdog)?;
     }
     Ok(())
 }
@@ -692,13 +700,10 @@ pub(crate) fn drain_timers(
     max_delay_ms: Option<u64>,
     watchdog: Option<&WatchdogTimer>,
 ) -> Result<(), CoreEngineError> {
-    let max_drains = with_bridge(vm, |state| state.limits.max_timer_drains)
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    let max_drains = max_timer_drains(vm)?;
     for _ in 0..max_drains {
-        if let Some(wd) = watchdog {
-            wd.check()?;
-        }
-        let (doc_id, next_callback) = {
+        check_watchdog(watchdog)?;
+        let entry = {
             let Ok(store) = timer_store_mut(vm) else {
                 return Ok(());
             };
@@ -706,28 +711,21 @@ pub(crate) fn drain_timers(
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| max_delay_ms.is_none_or(|cap| entry.delay_ms <= cap))
-                .min_by_key(|(_, entry)| (entry.delay_ms, entry.id))
+                .filter(|(_, e)| max_delay_ms.is_none_or(|cap| e.delay_ms <= cap))
+                .min_by_key(|(_, e)| (e.delay_ms, e.id))
             else {
                 return Ok(());
             };
             let entry = store.entries.remove(best_idx);
-            if let Some(interval) = entry.interval_ms {
-                store.entries.push(TimerEntry {
-                    id: entry.id,
-                    delay_ms: entry.delay_ms.saturating_add(interval),
-                    interval_ms: Some(interval),
-                    doc_id: entry.doc_id,
-                    callback: entry.callback,
-                });
+            if let Some(next) = entry
+                .interval_ms
+                .and_then(|iv| entry.rescheduled(entry.delay_ms.saturating_add(iv)))
+            {
+                store.entries.push(next);
             }
-            (entry.doc_id, entry.callback)
+            entry
         };
-        let _ = with_child_frame_globals(vm, doc_id, |vm| {
-            vm.call_value(next_callback, js_undef(), &[])
-        })
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-        drain_mutation_observers(vm, watchdog)?;
+        invoke_timer_callback(vm, &entry, watchdog)?;
     }
     Ok(())
 }
@@ -753,20 +751,16 @@ fn install_dom_exception(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
 
 fn dom_exception_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let message = if arg(args, 0).is_undefined() {
-        String::new()
-    } else {
-        let s = arg_str(vm, args, 0);
-        check_string_limit(&s, max_bytes, "DOMException message")?;
-        s
+    let read_opt = |idx: usize, fallback: &str, label: &str| -> EcmaResult<String> {
+        if arg(args, idx).is_undefined() {
+            return Ok(fallback.to_owned());
+        }
+        let s = arg_str(vm, args, idx);
+        check_string_limit(&s, max_bytes, label)?;
+        Ok(s)
     };
-    let name = if arg(args, 1).is_undefined() {
-        "Error".to_owned()
-    } else {
-        let s = arg_str(vm, args, 1);
-        check_string_limit(&s, max_bytes, "DOMException name")?;
-        s
-    };
+    let message = read_opt(0, "", "DOMException message")?;
+    let name = read_opt(1, "Error", "DOMException name")?;
     if let Some(obj) = this
         .as_handle()
         .filter(|h| h.kind() == ecmar::HeapKind::Object)
@@ -774,5 +768,61 @@ fn dom_exception_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
         populate_dom_exception_obj(vm, obj, &name, &message)
     } else {
         make_dom_exception_obj(vm, &name, &message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use ecmar::Realm;
+
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::dom_bridge::{DomBridgeState, install_dom_globals};
+    use crate::js::ecmar_rt::make_vm_config;
+
+    use super::*;
+
+    #[test]
+    fn nested_zero_delay_timers_clamp_to_four_ms_after_level_five() {
+        let dom = parse_html_chunked("<!doctype html><html><body></body></html>");
+        let state = Rc::new(RefCell::new(DomBridgeState::new(
+            dom,
+            JsLimits::default(),
+            Some("http://127.0.0.1:8080/".to_owned()),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        )));
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None)).unwrap();
+        let _ = install_dom_globals(realm.vm_mut(), Rc::clone(&state)).unwrap();
+        realm
+            .eval(
+                r#"
+                var count = 0;
+                function tick() {
+                    count++;
+                    if (count < 20) {
+                        setTimeout(tick, 0);
+                    }
+                }
+                setTimeout(tick, 0);
+                "#,
+            )
+            .unwrap();
+        drain_due_timers(realm.vm_mut(), 0, None).unwrap();
+        let count_val = realm.eval("count").unwrap();
+        let after_zero = realm.format_value(count_val);
+        assert_eq!(after_zero, "5");
+        let queued = pending_timer_count(realm.vm_mut());
+        assert_eq!(queued, 1);
+        let root = get_vm_data::<TimerStoreRoot>(realm.vm_mut()).unwrap().0;
+        let store = realm.vm_mut().host_data::<TimerStore>(root).unwrap();
+        assert_eq!(store.entries[0].delay_ms, 4);
+        assert_eq!(store.entries[0].nesting_level, 6);
+        assert_eq!(store.nesting_level, 0);
     }
 }
