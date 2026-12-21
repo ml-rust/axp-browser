@@ -36,6 +36,7 @@ async fn socketpair_handshake_and_request_response_round_trip() -> Result<(), Ip
                 applied: true,
                 mutation_seq: 7,
                 detail: None,
+                dialogs: Vec::new(),
             },
         };
         renderer.send_response(&resp).await?;
@@ -67,6 +68,7 @@ async fn socketpair_handshake_and_request_response_round_trip() -> Result<(), Ip
                 applied: true,
                 mutation_seq: 7,
                 detail: None,
+                dialogs: Vec::new(),
             },
         }
     );
@@ -422,5 +424,73 @@ async fn shared_font_slab_seals_transfers_over_scm_rights_and_maps_read_only()
         .err()
         .ok_or_else(|| IpcError::Io("expected unsealed memfd rejection".to_owned()))?;
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    Ok(())
+}
+
+#[test]
+fn unit3_action_ops_and_dialog_events_round_trip() -> Result<(), IpcError> {
+    use axp_browser_ipc::{
+        WireDialogEvent, WireDialogKind, decode_checked_request, decode_checked_response,
+        encode_checked_request, encode_checked_response,
+    };
+
+    let ops = [
+        WireActionOp::Hover,
+        WireActionOp::DoubleClick,
+        WireActionOp::RightClick,
+        WireActionOp::SelectOption {
+            value: "opt-2".to_owned(),
+        },
+        WireActionOp::KeyDown {
+            key: "Enter".to_owned(),
+        },
+        WireActionOp::Scroll {
+            dx: 10.0,
+            dy: -25.5,
+        },
+    ];
+    for (i, op) in ops.into_iter().enumerate() {
+        let req = WireRequest {
+            request_id: i as u64 + 100,
+            command: HostToRenderer::Act {
+                frame_id: 1,
+                origin_id: 2,
+                document_epoch: 3,
+                control_generation: 4,
+                slot_index: 5,
+                slot_generation: 6,
+                op,
+            },
+        };
+        let encoded = encode_checked_request(&req)?;
+        let decoded = decode_checked_request(&encoded)?;
+        assert_eq!(decoded, req);
+    }
+
+    let resp = WireResponse {
+        request_id: 200,
+        reply: RendererToHost::ActionOutcome {
+            applied: true,
+            mutation_seq: 9,
+            detail: None,
+            dialogs: vec![
+                WireDialogEvent {
+                    kind: WireDialogKind::Alert,
+                    message: "hi".to_owned(),
+                    default_value: None,
+                    accepted: true,
+                },
+                WireDialogEvent {
+                    kind: WireDialogKind::Prompt,
+                    message: "name?".to_owned(),
+                    default_value: Some("anon".to_owned()),
+                    accepted: false,
+                },
+            ],
+        },
+    };
+    let enc_resp = encode_checked_response(&resp)?;
+    let dec_resp = decode_checked_response(&enc_resp)?;
+    assert_eq!(dec_resp, resp);
     Ok(())
 }

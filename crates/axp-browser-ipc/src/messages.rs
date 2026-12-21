@@ -137,6 +137,36 @@ impl WireSubresourceHint {
     }
 }
 
+/// Kind of synchronous browser JavaScript dialog intercepted inside a renderer.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum WireDialogKind {
+    /// `window.alert(message)`.
+    Alert,
+    /// `window.confirm(message)`.
+    Confirm,
+    /// `window.prompt(message, defaultValue)`.
+    Prompt,
+}
+
+/// Recorded untrusted-web JavaScript dialog event emitted during an action turn.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WireDialogEvent {
+    /// Dialog kind (`alert`, `confirm`, or `prompt`).
+    pub kind: WireDialogKind,
+    /// Untrusted dialog message text (bounded and truncated by the renderer).
+    pub message: String,
+    /// Optional default text supplied to `window.prompt`.
+    pub default_value: Option<String>,
+    /// Whether the active dialog policy accepted the dialog.
+    pub accepted: bool,
+}
+
 /// Action operation dispatched from the host to a renderer target node.
 // SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
 // all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
@@ -158,6 +188,22 @@ pub enum WireActionOp {
         dx: f32,
         /// Vertical scroll delta.
         dy: f32,
+    },
+    /// Move the pointer over the target semantic node.
+    Hover,
+    /// Double-click the target semantic node.
+    DoubleClick,
+    /// Right-click (open context menu on) the target semantic node.
+    RightClick,
+    /// Select an option value on a `<select>` element.
+    SelectOption {
+        /// Option value string to select.
+        value: String,
+    },
+    /// Dispatch a keyboard `keydown` event on the target node.
+    KeyDown {
+        /// KeyboardEvent `key` value (e.g. `"Enter"`, `"Escape"`).
+        key: String,
     },
 }
 
@@ -543,6 +589,8 @@ pub enum RendererToHost {
         mutation_seq: u64,
         /// Optional diagnostic detail when rejected or noteworthy.
         detail: Option<String>,
+        /// Recorded untrusted-web JS dialogs triggered during the action turn.
+        dialogs: Vec<WireDialogEvent>,
     },
     /// Result of `InputEvent`.
     InputOutcome(WireInputOutcome),

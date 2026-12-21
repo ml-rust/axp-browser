@@ -48,14 +48,15 @@ pub use limits::{
 };
 pub use messages::{
     ArchivedHostToRenderer, ArchivedRendererToHost, ArchivedWireActionOp,
-    ArchivedWireCredentialsMode, ArchivedWireGeometryScrollDelta, ArchivedWireNodeEntry,
-    ArchivedWireNodeRef, ArchivedWireObservation, ArchivedWireProjectionPatch, ArchivedWireRect,
-    ArchivedWireRequest, ArchivedWireResponse, ArchivedWireSubresourceHint,
-    ArchivedWireSubresourceKind, HostToRenderer, MAX_LOCAL_STORAGE_WRITES,
-    MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_CREDITS, MAX_SUBRESOURCE_HINTS, NO_PARENT_SLOT,
-    RendererToHost, WireActionOp, WireCredentialsMode, WireGeometryScrollDelta, WireNodeEntry,
-    WireNodeRef, WireObservation, WireProjectionPatch, WireRect, WireRequest, WireResponse,
-    WireSubresourceHint, WireSubresourceKind, fnv1a_64_hex,
+    ArchivedWireCredentialsMode, ArchivedWireDialogEvent, ArchivedWireDialogKind,
+    ArchivedWireGeometryScrollDelta, ArchivedWireNodeEntry, ArchivedWireNodeRef,
+    ArchivedWireObservation, ArchivedWireProjectionPatch, ArchivedWireRect, ArchivedWireRequest,
+    ArchivedWireResponse, ArchivedWireSubresourceHint, ArchivedWireSubresourceKind, HostToRenderer,
+    MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_CREDITS,
+    MAX_SUBRESOURCE_HINTS, NO_PARENT_SLOT, RendererToHost, WireActionOp, WireCredentialsMode,
+    WireDialogEvent, WireDialogKind, WireGeometryScrollDelta, WireNodeEntry, WireNodeRef,
+    WireObservation, WireProjectionPatch, WireRect, WireRequest, WireResponse, WireSubresourceHint,
+    WireSubresourceKind, fnv1a_64_hex,
 };
 pub use patch_limits::check_patch_limits;
 #[cfg(unix)]
