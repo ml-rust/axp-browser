@@ -451,15 +451,25 @@ pub(super) fn el_insert_adjacent_html(
             st.dom_mutated = true;
             return;
         }
-        let context_tag = st
-            .dom
-            .get(target_parent)
-            .and_then(|n| n.tag())
-            .unwrap_or("div")
-            .to_owned();
+        let mut tag_buf = [0u8; 32];
+        let mut tag_owned = String::new();
+        let context_tag = {
+            let raw = st
+                .dom
+                .get(target_parent)
+                .and_then(|n| n.tag())
+                .unwrap_or("div");
+            if let Some(dst) = tag_buf.get_mut(..raw.len()) {
+                dst.copy_from_slice(raw.as_bytes());
+                std::str::from_utf8(dst).unwrap_or("div")
+            } else {
+                tag_owned.push_str(raw);
+                tag_owned.as_str()
+            }
+        };
         let parsed = st
             .dom
-            .parse_html_fragment_into(NO_NODE, &context_tag, html.as_ref());
+            .parse_html_fragment_into(NO_NODE, context_tag, html.as_ref());
         match before {
             Some(anchor) => {
                 for slot in parsed {

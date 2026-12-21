@@ -456,15 +456,25 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                 .alloc_slot(NodeKind::Text(html.into_owned()), Vec::new());
             state.dom.append_child(handle.slot, txt_slot);
         } else if !is_empty {
-            let context_tag = state
-                .dom
-                .get(handle.slot)
-                .and_then(NodeSlot::tag)
-                .unwrap_or("div")
-                .to_owned();
+            let mut tag_buf = [0u8; 32];
+            let mut tag_owned = String::new();
+            let context_tag = {
+                let raw = state
+                    .dom
+                    .get(handle.slot)
+                    .and_then(NodeSlot::tag)
+                    .unwrap_or("div");
+                if let Some(dst) = tag_buf.get_mut(..raw.len()) {
+                    dst.copy_from_slice(raw.as_bytes());
+                    std::str::from_utf8(dst).unwrap_or("div")
+                } else {
+                    tag_owned.push_str(raw);
+                    tag_owned.as_str()
+                }
+            };
             state
                 .dom
-                .parse_html_fragment_into(handle.slot, &context_tag, html.as_ref());
+                .parse_html_fragment_into(handle.slot, context_tag, html.as_ref());
         }
         state.dom_mutated = true;
         iframes
