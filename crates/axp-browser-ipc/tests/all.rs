@@ -456,6 +456,10 @@ fn unit3_action_ops_and_dialog_events_round_trip() -> Result<(), IpcError> {
         WireActionOp::KeyDown {
             key: "Enter".to_owned(),
         },
+        WireActionOp::DragAndDrop {
+            target_slot_index: 9,
+            target_slot_generation: 2,
+        },
         WireActionOp::Scroll {
             dx: 10.0,
             dy: -25.5,

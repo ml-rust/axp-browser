@@ -205,6 +205,13 @@ pub enum WireActionOp {
         /// KeyboardEvent `key` value (e.g. `"Enter"`, `"Escape"`).
         key: String,
     },
+    /// Drag the source semantic node and drop it onto a target slot in the same frame.
+    DragAndDrop {
+        /// Target semantic node slot index inside the same frame.
+        target_slot_index: u32,
+        /// Target semantic node generation counter for ABA protection.
+        target_slot_generation: u32,
+    },
 }
 
 /// Correlated host-to-renderer IPC request envelope.
