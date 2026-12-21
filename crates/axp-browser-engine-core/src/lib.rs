@@ -12,13 +12,16 @@ mod images;
 mod js;
 mod layout;
 mod line_break;
+mod multipart;
 mod pdf_viewer;
 mod project;
 mod raster;
 mod shaping_metrics;
+mod storage_engine;
 mod subresource;
 mod svg;
 mod text_shaping;
+mod url_pattern;
 mod webgl2;
 mod webgl2_raster;
 
@@ -69,6 +72,9 @@ pub use layout::{
     wrap_text_lines, wrap_text_lines_with_mode,
 };
 pub use line_break::{BreakOpportunity, WhiteSpaceMode, find_line_breaks, wrap_with_uax14};
+pub use multipart::{
+    MultipartPart, MultipartPayload, encode_multipart, escape_header_param, generate_boundary,
+};
 pub use pdf_viewer::{
     MAX_PDF_BYTES, MAX_PDF_PAGES, PdfDocumentSummary, PdfPageSummary, is_pdf_bytes,
     parse_pdf_document, render_pdf_viewer_html,
@@ -83,6 +89,11 @@ pub use raster::{
 pub use shaping_metrics::{
     ShapedCluster, VariableAxisConfig, measure_shaped_width, shape_clusters,
 };
+pub use storage_engine::{
+    DEFAULT_IDB_QUOTA_BYTES, DEFAULT_OPFS_QUOTA_BYTES, IdbCursorDirection, IdbCursorEntry,
+    IdbIndexSpec, IdbKey, IdbKeyRange, IdbRecord, IndexedDbEngine, OpfsDirectory, OpfsRoot,
+    OpfsSyncAccessHandle, StorageError,
+};
 pub use svg::{
     build_svg_display_list, compute_svg_bbox, compute_viewbox_transform, parse_svg_path,
     parse_svg_transform, parse_viewbox, rasterize_svg_display_list_cpu,
@@ -90,6 +101,9 @@ pub use svg::{
 pub use text_shaping::{
     ScriptKind, ShapedRun, TextDirection, detect_base_direction, mirror_paired_bracket,
     needs_shaping, shape_paragraph,
+};
+pub use url_pattern::{
+    UrlPattern, UrlPatternComponentResult, UrlPatternError, UrlPatternInit, UrlPatternResult,
 };
 pub use webgl2::{
     ARRAY_BUFFER, COLOR_BUFFER_BIT, COMPILE_STATUS, DEPTH_BUFFER_BIT, DYNAMIC_DRAW,
