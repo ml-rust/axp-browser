@@ -27,6 +27,7 @@ use crate::app_windows::{
 use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
 use crate::chrome_icons::build_browsr_window_icon;
 use crate::chrome_paint::render_browser_frame_with_interaction;
+use crate::chrome_vector::blit_web_pane;
 use crate::control::{ControlEndpoint, ControlSender};
 use crate::error::ShellError;
 use crate::file_dialog::{
@@ -85,6 +86,7 @@ pub struct ShellApp {
     transform: ViewportTransform,
     last_pointer_phys: (f64, f64),
     latest_web_frame: Option<(u32, u32, Vec<u8>)>,
+    cached_chrome: Option<(u32, u32, Vec<u8>)>,
     web_pane_generation: u64,
     last_uploaded_generation: Option<u64>,
     last_layout: Option<ChromeLayout>,
@@ -127,6 +129,7 @@ impl ShellApp {
             transform,
             last_pointer_phys: (0.0, 0.0),
             latest_web_frame: None,
+            cached_chrome: None,
             web_pane_generation: 0,
             last_uploaded_generation: None,
             last_layout: None,
@@ -196,13 +199,28 @@ impl ShellApp {
             .latest_web_frame
             .as_ref()
             .map(|(pw, ph, rgba)| (*pw, *ph, rgba.as_slice()));
-        let (layout, rgba) = render_browser_frame_with_interaction(
-            &self.state,
-            &self.interaction,
-            width,
-            height,
-            web_pane,
-        )?;
+        let (layout, rgba) = if web_pane_only
+            && let Some(layout) = self.last_layout.clone()
+            && let Some((cw, ch, cached)) = self.cached_chrome.as_ref()
+            && *cw == width
+            && *ch == height
+        {
+            let mut frame = cached.clone();
+            if let Some((pw, ph, src)) = web_pane {
+                blit_web_pane(&mut frame, width, height, layout.content, pw, ph, src);
+            }
+            (layout, frame)
+        } else {
+            let (layout, frame) = render_browser_frame_with_interaction(
+                &self.state,
+                &self.interaction,
+                width,
+                height,
+                web_pane,
+            )?;
+            self.cached_chrome = Some((width, height, frame.clone()));
+            (layout, frame)
+        };
         let tokens = tokens_for_theme(self.state.theme_mode);
         let rc = match self.rendr_compositor.as_mut() {
             Some(existing) => existing,
@@ -632,9 +650,12 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
             } => {
                 self.latest_web_frame = Some((width, height, rgba));
                 self.web_pane_generation = self.web_pane_generation.wrapping_add(1);
-                self.chrome_dirty = true;
+                let dt_open = self.state.devtools.open;
                 if let Some(snapshot) = devtools {
                     self.state.devtools.apply_snapshot(*snapshot);
+                }
+                if self.last_layout.is_none() || dt_open {
+                    self.chrome_dirty = true;
                 }
                 if let Err(err) = self.composite_and_upload() {
                     self.init_error = Some(err);

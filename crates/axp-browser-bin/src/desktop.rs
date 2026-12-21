@@ -2,8 +2,6 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -25,7 +23,6 @@ use crate::desktop_transport::{
 
 const DESKTOP_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
 const DESKTOP_TAB_ID: u64 = 1;
-const HOST_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Run the `axp-browser desktop` command.
 pub fn run_desktop(
@@ -69,13 +66,13 @@ pub fn run_desktop(
 
 struct HostSessionGuard {
     dir: Option<PathBuf>,
-    shutdown: Arc<AtomicBool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for HostSessionGuard {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -98,10 +95,9 @@ fn run_desktop_with_transport(
         return ExitCode::from(2);
     }
 
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<DesktopLaunchEndpoints, String>>();
     let host_url = target_url.clone();
-    let host_shutdown = Arc::clone(&shutdown);
 
     let thread = match std::thread::Builder::new()
         .name("axp-desktop-host".to_owned())
@@ -112,7 +108,7 @@ fn run_desktop_with_transport(
                 width,
                 height,
                 allow_loopback,
-                host_shutdown,
+                shutdown_rx,
                 ready_tx,
             );
         }) {
@@ -139,7 +135,7 @@ fn run_desktop_with_transport(
 
     let _guard = HostSessionGuard {
         dir: endpoints.temp_dir.clone(),
-        shutdown,
+        shutdown_tx,
         thread: Some(thread),
     };
 
@@ -170,7 +166,7 @@ fn run_host_thread(
     width: u32,
     height: u32,
     allow_loopback: bool,
-    shutdown: Arc<AtomicBool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
     ready_tx: std::sync::mpsc::Sender<Result<DesktopLaunchEndpoints, String>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -424,7 +420,7 @@ async fn host_session_loop(
     width: u32,
     height: u32,
     allow_loopback: bool,
-    shutdown: Arc<AtomicBool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
     ready_tx: std::sync::mpsc::Sender<Result<DesktopLaunchEndpoints, String>>,
 ) -> Result<(), String> {
     let (listener, control_server, endpoints) = match bind_desktop_endpoints(transport).await {
@@ -488,7 +484,7 @@ async fn host_session_loop(
         nav.url,
         width,
         height,
-        &shutdown,
+        shutdown,
     )
     .await;
 
@@ -500,26 +496,34 @@ async fn host_session_loop(
     res
 }
 
+async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    let _ = shutdown.changed().await;
+}
+
 async fn accept_viewer(
     listener: BoundSidebandListener,
     surface_token: &str,
-    shutdown: &AtomicBool,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<Option<DesktopSidebandSession>, String> {
+    if *shutdown.borrow() {
+        return Ok(None);
+    }
     match listener {
         #[cfg(target_os = "linux")]
         BoundSidebandListener::Unix {
             listener,
             expected_uid,
         } => {
-            let stream = loop {
-                if shutdown.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                match tokio::time::timeout(HOST_POLL_TIMEOUT, listener.accept()).await {
-                    Ok(Ok((s, _))) => break s,
-                    Ok(Err(err)) => return Err(format!("sideband accept failed: {err}")),
-                    Err(_) => continue,
-                }
+            let stream = tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown) => return Ok(None),
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(err) => return Err(format!("sideband accept failed: {err}")),
+                },
             };
             let server = axp_browser_present::SidebandServer::authenticate_viewer(
                 stream,
@@ -531,20 +535,13 @@ async fn accept_viewer(
             Ok(Some(DesktopSidebandSession::Unix(server)))
         }
         BoundSidebandListener::Tcp(server) => {
-            let session = loop {
-                if shutdown.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                match tokio::time::timeout(
-                    HOST_POLL_TIMEOUT,
-                    server.accept_authenticated(surface_token),
-                )
-                .await
-                {
-                    Ok(Ok(s)) => break s,
-                    Ok(Err(err)) => return Err(format!("tcp sideband auth failed: {err}")),
-                    Err(_) => continue,
-                }
+            let session = tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown) => return Ok(None),
+                res = server.accept_authenticated(surface_token) => match res {
+                    Ok(s) => s,
+                    Err(err) => return Err(format!("tcp sideband auth failed: {err}")),
+                },
             };
             Ok(Some(DesktopSidebandSession::Tcp(session)))
         }
@@ -561,9 +558,9 @@ async fn stream_frames_to_viewer(
     initial_url: String,
     width: u32,
     height: u32,
-    shutdown: &AtomicBool,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let Some(mut server) = accept_viewer(listener, surface_token, shutdown).await? else {
+    let Some(mut server) = accept_viewer(listener, surface_token, &mut shutdown).await? else {
         return Ok(());
     };
 
@@ -582,15 +579,16 @@ async fn stream_frames_to_viewer(
     )
     .await?;
 
-    while !shutdown.load(Ordering::Acquire) {
+    while !*shutdown.borrow() {
         tokio::select! {
-            input_res = tokio::time::timeout(HOST_POLL_TIMEOUT, server.recv_input()) => {
+            biased;
+            () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+            input_res = server.recv_input() => {
                 match input_res {
-                    Ok(Ok(event)) => {
+                    Ok(event) => {
                         handle_viewer_input(&mut server, adapter, &mut nav_state, event, (width, height), &mut frame_seq).await?;
                     }
-                    Ok(Err(_)) => return Ok(()),
-                    Err(_) => {}
+                    Err(_) => return Ok(()),
                 }
             }
             ctrl_cmd = ctrl_rx.recv() => {
@@ -709,9 +707,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn loopback_tcp_transport_streams_live_devtools_and_control() {
         let (addr, http_task) = spawn_fixture_server().await;
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let host_shutdown = Arc::clone(&shutdown);
         let start_url = format!("http://{addr}/start");
 
         let host_thread = std::thread::spawn(move || {
@@ -721,7 +718,7 @@ mod tests {
                 320,
                 200,
                 true,
-                host_shutdown,
+                shutdown_rx,
                 ready_tx,
             );
         });
@@ -757,7 +754,7 @@ mod tests {
         assert_eq!(dt2.title, "Next Page");
         assert!(dt2.perf.dom_nodes > 0);
 
-        shutdown.store(true, Ordering::Release);
+        let _ = shutdown_tx.send(true);
         drop(client);
         let _ = host_thread.join();
         http_task.abort();
@@ -804,9 +801,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn desktop_sideband_and_control_forward_input_and_history() {
         let (addr, http_task) = spawn_fixture_server().await;
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let host_shutdown = Arc::clone(&shutdown);
         let start_url = format!("http://{addr}/start");
 
         let host_thread = std::thread::spawn(move || {
@@ -816,7 +812,7 @@ mod tests {
                 320,
                 200,
                 true,
-                host_shutdown,
+                shutdown_rx,
                 ready_tx,
             );
         });
@@ -878,7 +874,7 @@ mod tests {
         )
         .await;
 
-        shutdown.store(true, Ordering::Release);
+        let _ = shutdown_tx.send(true);
         drop(client);
         let _ = host_thread.join();
         http_task.abort();
