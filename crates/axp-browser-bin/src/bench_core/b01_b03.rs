@@ -11,7 +11,7 @@ use axp_browser_ipc::{
 use axp_browser_net::LoopbackHttpClient;
 use serde::Serialize;
 
-use super::b04_b12;
+use super::{b04_b12, b13_b15};
 
 const BENCH_BUILD_ID: &str = "axp-browser-core-bench";
 const B01_TARGET_SKU: &str = "P-104";
@@ -20,7 +20,7 @@ const B03_EXPECTED_MALAY: &str =
     "Pembekal Ketepatan — Kualiti Tinggi (Shah Alam, 40000) • 100% lulus";
 const B03_EXPECTED_ENGLISH: &str = "Precision Bracket — Anodized Aluminum 6061-T6";
 
-/// Supported deterministic benchmark fixture identifiers (`B01`-`B12`).
+/// Supported deterministic benchmark fixture identifiers (`B01`-`B15`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BenchFixture {
     /// Large catalog pagination and bounded observation (`B01`).
@@ -47,10 +47,16 @@ pub enum BenchFixture {
     B11,
     /// Dropped reply idempotency and single-commit reconciliation (`B12`).
     B12,
+    /// Secret fill redaction and masked pixel capture (`B13`).
+    B13,
+    /// Stalled iframe fan-out with per-frame timeout and deterministic BFS (`B14`).
+    B14,
+    /// Challenge interstitial escalation vs plain 403 error (`B15`).
+    B15,
 }
 
 impl BenchFixture {
-    /// Return the canonical uppercase fixture code (`B01`-`B12`).
+    /// Return the canonical uppercase fixture code (`B01`-`B15`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -66,6 +72,9 @@ impl BenchFixture {
             Self::B10 => "B10",
             Self::B11 => "B11",
             Self::B12 => "B12",
+            Self::B13 => "B13",
+            Self::B14 => "B14",
+            Self::B15 => "B15",
         }
     }
 }
@@ -85,8 +94,11 @@ pub fn parse_fixture(raw: &str) -> Result<BenchFixture, String> {
         "B10" => Ok(BenchFixture::B10),
         "B11" => Ok(BenchFixture::B11),
         "B12" => Ok(BenchFixture::B12),
+        "B13" => Ok(BenchFixture::B13),
+        "B14" => Ok(BenchFixture::B14),
+        "B15" => Ok(BenchFixture::B15),
         other => Err(format!(
-            "unsupported fixture `{other}` (expected B01 through B12)"
+            "unsupported fixture `{other}` (expected B01 through B15)"
         )),
     }
 }
@@ -94,7 +106,7 @@ pub fn parse_fixture(raw: &str) -> Result<BenchFixture, String> {
 /// JSON report emitted on stdout by `axp-browser bench-core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BenchSummary {
-    /// Fixture identifier (`B01`-`B12`).
+    /// Fixture identifier (`B01`-`B15`).
     pub fixture: String,
     /// Whether the fixture met all client-side checks.
     pub ok: bool,
@@ -204,6 +216,9 @@ async fn dispatch_fixture(
         BenchFixture::B10 => b04_b12::run_b10(adapter, portal).await,
         BenchFixture::B11 => b04_b12::run_b11(adapter, portal).await,
         BenchFixture::B12 => b04_b12::run_b12(adapter, portal).await,
+        BenchFixture::B13 => b13_b15::run_b13(adapter, portal).await,
+        BenchFixture::B14 => b13_b15::run_b14(adapter, portal).await,
+        BenchFixture::B15 => b13_b15::run_b15(adapter, portal).await,
     }
 }
 

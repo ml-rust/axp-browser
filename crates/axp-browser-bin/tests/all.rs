@@ -63,7 +63,7 @@ fn version_command_exits_zero() {
 }
 
 #[test]
-fn bench_core_parses_all_b01_through_b12_and_rejects_unknown() {
+fn bench_core_parses_all_b01_through_b15_and_rejects_unknown() {
     use axp_browser_bin::{BenchFixture, parse_fixture};
 
     let expected = [
@@ -79,13 +79,16 @@ fn bench_core_parses_all_b01_through_b12_and_rejects_unknown() {
         ("B10", BenchFixture::B10),
         ("b11", BenchFixture::B11),
         ("B12", BenchFixture::B12),
+        ("B13", BenchFixture::B13),
+        ("b14", BenchFixture::B14),
+        ("B15", BenchFixture::B15),
     ];
     for (raw, fixture) in expected {
         assert_eq!(parse_fixture(raw), Ok(fixture));
         assert_eq!(fixture.as_str(), raw.to_ascii_uppercase());
     }
     assert!(parse_fixture("B00").is_err());
-    assert!(parse_fixture("B13").is_err());
+    assert!(parse_fixture("B16").is_err());
     assert!(parse_fixture("unknown").is_err());
 }
 

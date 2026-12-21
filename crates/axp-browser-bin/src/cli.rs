@@ -83,7 +83,7 @@ pub enum Command {
         /// Loopback portal base URL (e.g. `http://127.0.0.1:8080`).
         #[arg(long)]
         portal: String,
-        /// Fixture identifier (`B01` through `B12`).
+        /// Fixture identifier (`B01` through `B15`).
         #[arg(long)]
         fixture: String,
     },
