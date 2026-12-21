@@ -128,7 +128,7 @@ pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> Ecm
 
 fn attach_shadow_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
     type ShadowMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, ShadowMethod); 13] = [
+    let methods: [(&str, ShadowMethod); 14] = [
         ("appendChild", element_append_child),
         ("append", crate::js::dom_extras::element_append),
         ("removeChild", crate::js::dom_extras::element_remove_child),
@@ -140,6 +140,7 @@ fn attach_shadow_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
         ("contains", shadow_contains),
         ("cloneNode", shadow_clone_node),
         ("getSelection", shadow_get_selection),
+        ("getElementById", shadow_get_element_by_id),
         (
             "addEventListener",
             crate::js::events::element_add_event_listener,
@@ -430,6 +431,29 @@ fn shadow_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     }
     upgrade_custom_elements_in_subtree(vm, handle)?;
     Ok(js_undef())
+}
+
+fn shadow_get_element_by_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_shadow_handle(vm, this)?;
+    let id = arg_str(vm, args, 0);
+    if id.is_empty() {
+        return Ok(js_null());
+    }
+    let found = with_doc_dom(vm, handle.doc_id, |state| {
+        find_in_subtree(
+            &state.dom,
+            handle.slot,
+            handle.doc_id,
+            |slot| slot.attr("id") == Some(id.as_str()),
+            1,
+        )
+        .into_iter()
+        .next()
+    })?;
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
 fn shadow_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
