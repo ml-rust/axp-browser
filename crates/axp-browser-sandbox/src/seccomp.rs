@@ -70,6 +70,31 @@ fn allow_non_exec_prot_rule() -> Result<SeccompRule, SandboxError> {
     SeccompRule::new(vec![cond]).map_err(|err| SandboxError::Seccomp(err.to_string()))
 }
 
+/// Build two OR-ed `seccomp-bpf` rules enforcing W^X on `mmap`/`mprotect` arg 2 (`prot`).
+///
+/// Permits mappings when either `PROT_WRITE` is clear or `PROT_EXEC` is clear, so RW and RX
+/// transitions succeed while simultaneous `PROT_WRITE | PROT_EXEC` returns `EPERM`.
+fn allow_wx_prot_rules() -> Result<Vec<SeccompRule>, SandboxError> {
+    let no_write = SeccompCondition::new(
+        2,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::MaskedEq(libc::PROT_WRITE as u64),
+        0,
+    )
+    .map_err(|err| SandboxError::Seccomp(err.to_string()))?;
+    let no_exec = SeccompCondition::new(
+        2,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::MaskedEq(libc::PROT_EXEC as u64),
+        0,
+    )
+    .map_err(|err| SandboxError::Seccomp(err.to_string()))?;
+    Ok(vec![
+        SeccompRule::new(vec![no_write]).map_err(|err| SandboxError::Seccomp(err.to_string()))?,
+        SeccompRule::new(vec![no_exec]).map_err(|err| SandboxError::Seccomp(err.to_string()))?,
+    ])
+}
+
 /// Compile a default-deny `seccomp-bpf` filter for the supplied renderer profile.
 ///
 /// Checks `profile` invariants before compiling so `AF_UNIX` socket creation is
@@ -77,16 +102,19 @@ fn allow_non_exec_prot_rule() -> Result<SeccompRule, SandboxError> {
 ///
 /// Under the default interpreter-only profile (`allow_jit == false`), `mmap` and
 /// `mprotect` reject calls with `PROT_EXEC` set. Setting `allow_jit == true`
-/// permits `PROT_EXEC` mappings for JIT engines and widens the attack surface.
+/// permits separate RW and RX mappings for JIT engines while still rejecting
+/// simultaneous `PROT_WRITE | PROT_EXEC` via strict W^X rules.
 pub fn build_renderer_seccomp_filter(profile: &SandboxProfile) -> Result<BpfProgram, SandboxError> {
     profile.check()?;
 
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     for &syscall_nr in ALLOWED_SYSCALLS {
-        let syscall_rules = if !profile.allow_jit
-            && (syscall_nr == libc::SYS_mmap || syscall_nr == libc::SYS_mprotect)
-        {
-            vec![allow_non_exec_prot_rule()?]
+        let syscall_rules = if syscall_nr == libc::SYS_mmap || syscall_nr == libc::SYS_mprotect {
+            if profile.allow_jit {
+                allow_wx_prot_rules()?
+            } else {
+                vec![allow_non_exec_prot_rule()?]
+            }
         } else {
             Vec::new()
         };

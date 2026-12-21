@@ -43,8 +43,21 @@ fn seccomp_filter_compiles_for_strict_profile_and_rejects_unix_sockets() {
     let jit_program = axp_browser_sandbox::build_renderer_seccomp_filter(&jit_profile)
         .expect("jit profile must compile a seccomp-bpf program");
     assert!(!jit_program.is_empty());
-    // Default interpreter-only profile compiles extra BPF instructions restricting PROT_EXEC.
-    assert!(program.len() > jit_program.len());
+    // JIT profile compiles two OR-ed W^X rules on mmap and mprotect, so it is larger
+    // than the single PROT_EXEC==0 rule used in interpreter-only mode.
+    assert!(jit_program.len() > program.len());
+
+    // Confirm W^X masks (PROT_WRITE and PROT_EXEC) appear as BPF_ALU|BPF_AND immediates
+    // in the JIT filter, while only PROT_EXEC appears in the interpreter-only filter.
+    let bpf_and_k: u16 = 0x54;
+    let has_mask = |prog: &seccompiler::BpfProgram, mask: u32| {
+        prog.iter()
+            .any(|insn| insn.code == bpf_and_k && insn.k == mask)
+    };
+    assert!(has_mask(&program, libc::PROT_EXEC as u32));
+    assert!(!has_mask(&program, libc::PROT_WRITE as u32));
+    assert!(has_mask(&jit_program, libc::PROT_EXEC as u32));
+    assert!(has_mask(&jit_program, libc::PROT_WRITE as u32));
 }
 
 #[test]
