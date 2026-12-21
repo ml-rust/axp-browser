@@ -9,15 +9,15 @@ use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 use crate::dom::NO_NODE;
 use crate::js::dom_bridge::{check_string_limit, get_cached_element_wrapper, with_bridge};
 use crate::js::ecmar_rt::{
-    arg, arg_str, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_undef, range_error,
+    arg, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_undef, range_error,
     type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_element_handle, require_live_handle,
 };
 use crate::js::event_ctors::{
-    EVENT_PHASE_NONE, build_event_object, build_event_object_with_proto, copy_custom_event_props,
-    event_flags, set_event_cursor, sync_source_event,
+    EVENT_PHASE_NONE, build_dispatched_event_object, event_flags, finalize_in_place_event,
+    has_event_state, prepare_in_place_event, set_event_cursor, sync_source_event,
 };
 pub(crate) use crate::js::event_ctors::{document_create_event, install_event_constructors};
 use crate::js::events_plain::{
@@ -26,6 +26,7 @@ use crate::js::events_plain::{
 use crate::js::iframe::{get_or_create_child_document, get_or_create_child_window, with_doc_dom};
 use crate::js::iframe_lifecycle::{restore_window_globals, swap_window_globals};
 use crate::js::iframe_nav::wrap_frame_window_proxy;
+use crate::js::web_apis::arg_str_cow;
 
 const MAX_PARENT_HOPS: usize = 512;
 const EVENT_PHASE_CAPTURING: u8 = 1;
@@ -79,6 +80,7 @@ pub(crate) struct ListenerStore {
     by_handle: HashMap<HandleKey, Vec<ListenerEntry>>,
     id_to_handle: HashMap<u64, HandleKey>,
     total_count: usize,
+    capture_count: usize,
     gc_root: Option<Handle>,
 }
 
@@ -133,40 +135,6 @@ pub(super) fn parse_dispatch_event_args(
     Ok((event_type, bubbles, cancelable, composed, source_obj))
 }
 
-pub(super) fn build_dispatched_event_object(
-    vm: &mut Vm,
-    event_type: &str,
-    bubbles: bool,
-    cancelable: bool,
-    key: Option<&str>,
-    target_obj: JsValue,
-    source_obj: Option<Handle>,
-) -> EcmaResult<Handle> {
-    let custom_proto = source_obj
-        .and_then(|s| match vm.heap.get(s) {
-            Some(ecmar::HeapObject::Object(o)) => o.proto,
-            _ => None,
-        })
-        .filter(|&p| Some(p) != vm.object_proto());
-    let event_obj = if let Some(p) = custom_proto {
-        build_event_object_with_proto(
-            vm,
-            Some(p),
-            event_type,
-            bubbles,
-            cancelable,
-            key,
-            target_obj,
-        )
-    } else {
-        build_event_object(vm, event_type, bubbles, cancelable, key, target_obj)
-    }?;
-    if let Some(src) = source_obj {
-        copy_custom_event_props(vm, src, event_obj)?;
-    }
-    Ok(event_obj)
-}
-
 pub(super) fn enter_dispatch(vm: &mut Vm) -> EcmaResult<()> {
     let entered = with_bridge(vm, |state| {
         if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
@@ -194,8 +162,11 @@ pub(crate) fn remove_doc_listeners(vm: &mut Vm, doc_id: u32) {
             return;
         };
         let mut ids = Vec::new();
+        let mut removed_capture = 0usize;
         store.by_handle.retain(|key, list| {
             if key.0 == Some(doc_id) {
+                removed_capture =
+                    removed_capture.saturating_add(list.iter().filter(|e| e.capture).count());
                 ids.extend(list.iter().map(|e| e.id));
                 false
             } else {
@@ -206,6 +177,7 @@ pub(crate) fn remove_doc_listeners(vm: &mut Vm, doc_id: u32) {
             store.id_to_handle.remove(&id);
         }
         store.total_count = store.total_count.saturating_sub(ids.len());
+        store.capture_count = store.capture_count.saturating_sub(removed_capture);
         (ids, store.gc_root)
     };
     if let Some(root) = root
@@ -224,7 +196,6 @@ pub(crate) fn add_handle_listener(
     handle: ElementHandle,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let event_type = arg_str(vm, args, 0);
     let (max_string, max_total, max_per_el) = with_bridge(vm, |state| {
         (
             state.limits.max_string_bytes,
@@ -232,6 +203,7 @@ pub(crate) fn add_handle_listener(
             state.limits.max_event_listeners_per_element,
         )
     })?;
+    let event_type = arg_str_cow(vm, args, 0);
     check_string_limit(&event_type, max_string, "event type")?;
     let callback = arg(args, 1);
     if callback.is_nullish() {
@@ -240,6 +212,7 @@ pub(crate) fn add_handle_listener(
     if !is_valid_listener(callback) {
         return Err(type_error("addEventListener requires a callable listener"));
     }
+    let event_type = event_type.into_owned();
     let (capture, once) = parse_listener_options(vm, arg(args, 2));
     let root = ensure_listener_gc_root(vm)?;
     let store =
@@ -263,6 +236,9 @@ pub(crate) fn add_handle_listener(
     });
     store.id_to_handle.insert(id, key);
     store.total_count = store.total_count.saturating_add(1);
+    if capture {
+        store.capture_count = store.capture_count.saturating_add(1);
+    }
     if let Some(roots) = vm.host_data_mut::<ListenerGcRoots>(root) {
         roots.callbacks.insert(id, callback);
     }
@@ -275,13 +251,26 @@ pub(crate) fn remove_handle_listener(
     handle: ElementHandle,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let event_type = arg_str(vm, args, 0);
     let callback = arg(args, 1);
     if callback.as_handle().is_none() {
         return Ok(js_undef());
     }
     let (capture, _) = parse_listener_options(vm, arg(args, 2));
     let key = handle_key(&handle);
+    let removal = {
+        let event_type = arg_str_cow(vm, args, 0);
+        get_vm_data::<ListenerStore>(vm).and_then(|store| {
+            let list = store.by_handle.get(&key)?;
+            list.iter().position(|e| {
+                e.event_type == event_type.as_ref()
+                    && e.capture == capture
+                    && e.callback == callback
+            })
+        })
+    };
+    let Some(pos) = removal else {
+        return Ok(js_undef());
+    };
     let (removed_id, root) = {
         let Some(store) = get_vm_data_mut::<ListenerStore>(vm) else {
             return Ok(js_undef());
@@ -289,22 +278,23 @@ pub(crate) fn remove_handle_listener(
         let mut removed = None;
         let mut remove_bucket = false;
         if let Some(list) = store.by_handle.get_mut(&key)
-            && let Some(pos) = list.iter().position(|e| {
-                e.event_type == event_type && e.capture == capture && e.callback == callback
-            })
+            && pos < list.len()
         {
-            let id = list.remove(pos).id;
-            removed = Some(id);
+            let entry = list.remove(pos);
+            removed = Some((entry.id, entry.capture));
             remove_bucket = list.is_empty();
         }
         if remove_bucket {
             store.by_handle.remove(&key);
         }
-        if let Some(id) = removed {
+        if let Some((id, was_capture)) = removed {
             store.id_to_handle.remove(&id);
             store.total_count = store.total_count.saturating_sub(1);
+            if was_capture {
+                store.capture_count = store.capture_count.saturating_sub(1);
+            }
         }
-        (removed, store.gc_root)
+        (removed.map(|(id, _)| id), store.gc_root)
     };
     if let (Some(id), Some(root)) = (removed_id, root)
         && let Some(roots) = vm.host_data_mut::<ListenerGcRoots>(root)
@@ -342,9 +332,15 @@ pub(crate) fn element_remove_event_listener(
 
 fn collect_ancestors_root_to_parent(
     handle: ElementHandle,
+    bubbles: bool,
     composed: bool,
     vm: &Vm,
 ) -> EcmaResult<Vec<ElementHandle>> {
+    if get_vm_data::<ListenerStore>(vm)
+        .is_none_or(|store| store.total_count == 0 || (!bubbles && store.capture_count == 0))
+    {
+        return Ok(Vec::new());
+    }
     let next_parent = |parent: u32, shadow_host: Option<u32>| {
         if parent != NO_NODE {
             parent
@@ -469,8 +465,11 @@ fn remove_listener_by_id(id: u64, vm: &mut Vm) {
             if let Some(list) = store.by_handle.get_mut(&key)
                 && let Some(pos) = list.iter().position(|e| e.id == id)
             {
-                list.remove(pos);
+                let entry = list.remove(pos);
                 store.total_count = store.total_count.saturating_sub(1);
+                if entry.capture {
+                    store.capture_count = store.capture_count.saturating_sub(1);
+                }
                 remove_bucket = list.is_empty();
             }
             if remove_bucket {
@@ -517,16 +516,7 @@ fn invoke_node_listeners(
     vm: &mut Vm,
 ) -> EcmaResult<()> {
     let listeners = snapshot_listeners(node_handle, event_type, capture_filter, vm);
-    let is_iframe_managed = matches!(event_type, "load" | "error")
-        && with_doc_dom(vm, node_handle.doc_id, |state| {
-            state
-                .dom
-                .get_checked(node_handle.slot, node_handle.generation)
-                .is_some_and(|node| node.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")))
-        })
-        .unwrap_or(false);
-    let inline_handler = if capture_filter != Some(true)
-        && !is_iframe_managed
+    let mut inline_handler = if capture_filter != Some(true)
         && let Some(cached) = get_cached_element_wrapper(
             vm,
             node_handle.doc_id,
@@ -539,6 +529,18 @@ fn invoke_node_listeners(
     } else {
         None
     };
+    if inline_handler.is_some()
+        && matches!(event_type, "load" | "error")
+        && with_doc_dom(vm, node_handle.doc_id, |state| {
+            state
+                .dom
+                .get_checked(node_handle.slot, node_handle.generation)
+                .is_some_and(|node| node.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")))
+        })
+        .unwrap_or(false)
+    {
+        inline_handler = None;
+    }
     if listeners.is_empty() && inline_handler.is_none() {
         return Ok(());
     }
@@ -614,11 +616,20 @@ fn dispatch_three_phase(
     source_obj: Option<Handle>,
     vm: &mut Vm,
 ) -> EcmaResult<bool> {
-    let ancestors = collect_ancestors_root_to_parent(handle.clone(), composed, vm)?;
+    let ancestors = collect_ancestors_root_to_parent(handle.clone(), bubbles, composed, vm)?;
     let target_obj = JsValue::from_handle(make_element_object(handle.clone(), vm)?);
-    let event_obj = build_dispatched_event_object(
-        vm, event_type, bubbles, cancelable, key, target_obj, source_obj,
-    )?;
+    let (event_obj, in_place) = match source_obj.filter(|&s| has_event_state(vm, s)) {
+        Some(src) => {
+            prepare_in_place_event(vm, src, target_obj, cancelable);
+            (src, true)
+        }
+        None => (
+            build_dispatched_event_object(
+                vm, event_type, bubbles, cancelable, key, target_obj, source_obj,
+            )?,
+            false,
+        ),
+    };
 
     let current_active_doc = with_bridge(vm, |s| s.active_doc)?;
     let saved = if let Some(doc_id) = handle.doc_id
@@ -646,8 +657,12 @@ fn dispatch_three_phase(
         let _ = vm.drain_microtasks();
         restore_window_globals(vm, prev);
     }
-    set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
-    sync_source_event(vm, source_obj, event_obj, target_obj);
+    if in_place {
+        finalize_in_place_event(vm, event_obj);
+    } else {
+        set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
+        sync_source_event(vm, source_obj, event_obj, target_obj);
+    }
     result
 }
 

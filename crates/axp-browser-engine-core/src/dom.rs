@@ -116,7 +116,12 @@ impl NodeSlot {
         {
             *existing = value;
         } else {
-            self.attrs.push((name.to_ascii_lowercase(), value));
+            let key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_owned()
+            };
+            self.attrs.push((key, value));
         }
     }
 
@@ -280,21 +285,31 @@ impl SlabDom {
         let Some(child_parent) = self.get(child).map(|c| c.parent) else {
             return false;
         };
-        let Some(mut pos) = self
-            .get(parent)
-            .and_then(|p| p.children.iter().position(|&c| c == before))
-        else {
+        let Some(parent_slot) = self.get(parent) else {
+            return false;
+        };
+        let mut before_pos = None;
+        let mut child_pos = None;
+        for (idx, &c) in parent_slot.children.iter().enumerate() {
+            if c == before {
+                before_pos = Some(idx);
+                if child_parent != parent || child_pos.is_some() {
+                    break;
+                }
+            } else if child_parent == parent && c == child {
+                child_pos = Some(idx);
+                if before_pos.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some(mut pos) = before_pos else {
             return false;
         };
         if child == before {
             return true;
         }
-        if child_parent == parent
-            && self
-                .get(parent)
-                .and_then(|p| p.children.iter().position(|&c| c == child))
-                .is_some_and(|cp| cp < pos)
-        {
+        if child_pos.is_some_and(|cp| cp < pos) {
             pos = pos.saturating_sub(1);
         }
         self.detach(child);
@@ -471,7 +486,8 @@ impl SlabDom {
 /// Parse an HTML document in `64 KiB` UTF-8 boundary-aligned chunks into a `SlabDom`.
 #[must_use]
 pub fn parse_html_chunked(html: &str) -> SlabDom {
-    let sink = SlabTreeSink::new();
+    let mut dom = SlabDom::new();
+    let sink = SlabDomSink::for_document(&mut dom);
     let mut parser = parse_document(sink, html5ever::ParseOpts::default());
     let mut start = 0usize;
     while start < html.len() {
@@ -485,34 +501,47 @@ pub fn parse_html_chunked(html: &str) -> SlabDom {
         parser.process(StrTendril::from(&html[start..end]));
         start = end;
     }
-    parser.finish()
+    parser.finish();
+    dom
 }
 
 #[derive(Clone, Debug)]
-struct DomHandle {
-    slot: u32,
+pub(crate) struct DomHandle {
+    pub(crate) slot: u32,
     qual_name: QualName,
+}
+
+impl DomHandle {
+    pub(crate) fn new(slot: u32, qual_name: QualName) -> Self {
+        Self { slot, qual_name }
+    }
 }
 
 fn empty_qual_name() -> QualName {
     QualName::new(None, Namespace::default(), LocalName::from(""))
 }
 
-struct SlabTreeSink {
-    dom: RefCell<SlabDom>,
+pub(crate) struct SlabDomSink<'a> {
+    dom: RefCell<&'a mut SlabDom>,
     document: DomHandle,
+    is_fragment: bool,
 }
 
-impl SlabTreeSink {
-    fn new() -> Self {
-        let dom = SlabDom::new();
-        let document = DomHandle {
-            slot: dom.document_slot(),
-            qual_name: empty_qual_name(),
-        };
+impl<'a> SlabDomSink<'a> {
+    pub(crate) fn for_document(dom: &'a mut SlabDom) -> Self {
+        let doc_slot = dom.document_slot();
         Self {
             dom: RefCell::new(dom),
-            document,
+            document: DomHandle::new(doc_slot, empty_qual_name()),
+            is_fragment: false,
+        }
+    }
+
+    pub(crate) fn for_fragment(dom: &'a mut SlabDom, frag_root: u32) -> Self {
+        Self {
+            dom: RefCell::new(dom),
+            document: DomHandle::new(frag_root, empty_qual_name()),
+            is_fragment: true,
         }
     }
 }
@@ -529,14 +558,15 @@ fn convert_attrs(attrs: Vec<Attribute>) -> Vec<(String, String)> {
         .collect()
 }
 
-impl TreeSink for SlabTreeSink {
+impl TreeSink for SlabDomSink<'_> {
     type Handle = DomHandle;
-    type Output = SlabDom;
-    type ElemName<'a> = &'a QualName;
+    type Output = ();
+    type ElemName<'b>
+        = &'b QualName
+    where
+        Self: 'b;
 
-    fn finish(self) -> Self::Output {
-        self.dom.into_inner()
-    }
+    fn finish(self) -> Self::Output {}
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
 
@@ -642,6 +672,9 @@ impl TreeSink for SlabTreeSink {
     }
 
     fn set_quirks_mode(&self, mode: QuirksMode) {
+        if self.is_fragment {
+            return;
+        }
         let mut dom = self.dom.borrow_mut();
         dom.quirks_mode = mode;
         dom.bump_mutation_epoch();

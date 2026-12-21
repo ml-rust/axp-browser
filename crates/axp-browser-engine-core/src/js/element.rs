@@ -2,18 +2,19 @@
 
 use std::any::Any;
 
-use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use crate::css::selector_list_matches;
-use crate::dom::{NO_NODE, NodeKind, SlabDom};
+use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::js::dom_bridge::{
-    cache_element_wrapper, check_string_limit, get_cached_element_wrapper, with_bridge,
+    DomBridgeState, cache_element_wrapper, check_string_limit, get_cached_element_wrapper,
+    with_bridge,
 };
 use crate::js::dom_extras::attach_extra_element_apis;
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
 use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object_with_proto, arg_bool, arg_f64, arg_str, define_accessor,
+    alloc_array, alloc_object_with_proto, arg_bool, arg_f64, arg_str, define_stateless_accessor,
     define_stateless_method, dom_exception, get_this_data, get_vm_data, js_bool, js_num, js_str,
     set_prop, set_vm_data, type_error,
 };
@@ -26,8 +27,8 @@ use crate::js::iframe::{attach_iframe_accessors, is_iframe_tag, with_doc_dom};
 use crate::js::media_api::{attach_media_element_api, is_media_tag};
 use crate::js::observer::{
     element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
-    element_get_tag_name, element_set_id, element_submit, record_attribute_mutation,
-    record_child_list_mutation,
+    element_get_tag_name, element_set_id, element_submit, has_active_child_list_observer,
+    record_attribute_mutation, record_child_list_mutation,
 };
 use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
 use crate::js::web_apis::{
@@ -116,19 +117,19 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
     // Node.prototype
     define_stateless_method(vm, node_proto, "appendChild", element_append_child)?;
     define_stateless_method(vm, node_proto, "insertBefore", element_insert_before_impl)?;
-    define_accessor(
+    define_stateless_accessor(
         vm,
         node_proto,
         "parentNode",
-        Some(Box::new(element_get_parent_node)),
+        Some(element_get_parent_node),
         None,
     )?;
-    define_accessor(
+    define_stateless_accessor(
         vm,
         node_proto,
         "textContent",
-        Some(Box::new(element_get_text)),
-        Some(Box::new(element_set_text)),
+        Some(element_get_text),
+        Some(element_set_text),
     )?;
 
     // Element.prototype
@@ -216,27 +217,16 @@ fn attach_element_proto_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> 
             element_get_selected_index,
             Some(element_set_selected_index),
         ),
+        ("multiple", element_get_multiple, Some(element_set_multiple)),
+        ("selected", element_get_selected, Some(element_set_selected)),
+        (
+            "defaultSelected",
+            element_get_selected,
+            Some(element_set_selected),
+        ),
     ];
     for &(name, get, set) in accessors {
-        let setter = set.map(|f| Box::new(f) as ecmar::HostMethodFn);
-        define_accessor(vm, proto, name, Some(Box::new(get)), setter)?;
-    }
-    for (name, tag, attr) in [
-        ("multiple", "select", "multiple"),
-        ("selected", "option", "selected"),
-        ("defaultSelected", "option", "selected"),
-    ] {
-        define_accessor(
-            vm,
-            proto,
-            name,
-            Some(Box::new(move |vm, this, _| {
-                get_bool_attr(vm, this, tag, attr)
-            })),
-            Some(Box::new(move |vm, this, args| {
-                set_bool_attr(vm, this, args, tag, attr)
-            })),
-        )?;
+        define_stateless_accessor(vm, proto, name, Some(get), set)?;
     }
     Ok(())
 }
@@ -288,6 +278,12 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
 /// Read an [`ElementHandle`] (or `DocumentHandle`) attached to `this` via [`HostData`].
 #[must_use]
 pub(crate) fn read_element_handle(vm: &Vm, this: JsValue) -> Option<ElementHandle> {
+    if let Some(h) = this.as_handle()
+        && h.kind() == HeapKind::Object
+        && let Some(eh) = vm.host_data::<ElementHandle>(h)
+    {
+        return Some(eh.clone());
+    }
     get_this_data::<ElementHandle>(vm, this)
         .cloned()
         .or_else(|| crate::js::iframe::document_element_handle(vm, this))
@@ -301,18 +297,37 @@ pub(crate) fn read_handle_from_value(vm: &Vm, value: JsValue) -> Option<ElementH
 
 /// Return a verified live [`ElementHandle`] from `this` or raise a `TypeError`.
 pub(crate) fn require_live_handle(vm: &Vm, this: JsValue) -> EcmaResult<ElementHandle> {
+    with_live_handle(vm, this, |_state, handle, _node| handle)
+}
+
+/// Execute `f` against a verified live [`NodeSlot`] in a single DOM borrow.
+pub(crate) fn with_live_handle<R>(
+    vm: &Vm,
+    this: JsValue,
+    f: impl FnOnce(&DomBridgeState, ElementHandle, &NodeSlot) -> R,
+) -> EcmaResult<R> {
     let handle =
         read_element_handle(vm, this).ok_or_else(|| type_error("invalid DOM element handle"))?;
-    let is_live = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .is_some()
-    })?;
-    if !is_live {
-        return Err(type_error("stale or removed DOM element handle"));
-    }
-    Ok(handle)
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        Some(f(state, handle, node))
+    })?
+    .ok_or_else(|| type_error("stale or removed DOM element handle"))
+}
+
+/// Execute `f` with mutable [`DomBridgeState`] access after verifying `this` is live.
+pub(crate) fn with_live_handle_mut<R>(
+    vm: &Vm,
+    this: JsValue,
+    f: impl FnOnce(&mut DomBridgeState, ElementHandle) -> R,
+) -> EcmaResult<R> {
+    let handle =
+        read_element_handle(vm, this).ok_or_else(|| type_error("invalid DOM element handle"))?;
+    with_doc_dom(vm, handle.doc_id, |state| {
+        state.dom.get_checked(handle.slot, handle.generation)?;
+        Some(f(state, handle))
+    })?
+    .ok_or_else(|| type_error("stale or removed DOM element handle"))
 }
 
 /// Replace all children of an element node with a single text node.
@@ -380,13 +395,8 @@ pub(crate) fn collect_subtree_handles(dom: &SlabDom, root: u32) -> Vec<(u32, u32
 }
 
 fn element_get_attribute_names(vm: &mut Vm, this: JsValue, _: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let names: Vec<String> = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .map(|node| node.attrs.iter().map(|(k, _)| k.clone()).collect())
-            .unwrap_or_default()
+    let names: Vec<String> = with_live_handle(vm, this, |_, _, n| {
+        n.attrs.iter().map(|(k, _)| k.clone()).collect()
     })?;
     let mut vals = Vec::with_capacity(names.len());
     for name in names {
@@ -399,25 +409,17 @@ fn element_has_attributes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
     let Some(handle) = read_element_handle(vm, this) else {
         return Ok(js_bool(false));
     };
-    let has = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
+    let has = with_doc_dom(vm, handle.doc_id, |s| {
+        s.dom
             .get_checked(handle.slot, handle.generation)
-            .is_some_and(|node| !node.attrs.is_empty())
+            .is_some_and(|n| !n.attrs.is_empty())
     })?;
     Ok(js_bool(has))
 }
 
 fn element_get_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
     let name = arg_str_cow(vm, args, 0);
-    let value = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.attr(&name))
-            .map(str::to_owned)
-    })?;
+    let value = with_live_handle(vm, this, |_, _, n| n.attr(&name).map(str::to_owned))?;
     match value {
         Some(v) => js_str(vm, &v),
         None => Ok(JsValue::null()),
@@ -425,42 +427,43 @@ fn element_get_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
 }
 
 fn element_set_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let (name, value) = (arg_str_cow(vm, args, 0), arg_str_cow(vm, args, 1));
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&name, max_bytes, "attribute name")?;
-    check_string_limit(&value, max_bytes, "attribute value")?;
-    let changed_name = with_doc_dom(vm, handle.doc_id, |state| {
-        let node = state.dom.get_mut(handle.slot)?;
-        if node.generation != handle.generation || node.attr(&name) == Some(value.as_ref()) {
-            return None;
-        }
-        node.set_attr(&name, value.into_owned());
-        state.dom_mutated = true;
-        Some(name.into_owned())
-    })?;
-    if let Some(attr_name) = changed_name {
+    let changed = {
+        let (name, value) = (arg_str_cow(vm, args, 0), arg_str_cow(vm, args, 1));
+        with_live_handle_mut(vm, this, |state, handle| {
+            check_string_limit(&name, state.limits.max_string_bytes, "attribute name")?;
+            check_string_limit(&value, state.limits.max_string_bytes, "attribute value")?;
+            let Some(node) = state.dom.get_mut(handle.slot) else {
+                return EcmaResult::Ok(None);
+            };
+            if node.generation != handle.generation || node.attr(&name) == Some(value.as_ref()) {
+                return EcmaResult::Ok(None);
+            }
+            node.set_attr(&name, value.into_owned());
+            state.dom_mutated = true;
+            EcmaResult::Ok(Some(handle))
+        })??
+        .map(|h| (h, name.into_owned()))
+    };
+    if let Some((handle, attr_name)) = changed {
         record_attribute_mutation(vm, handle, &attr_name);
     }
     Ok(JsValue::undefined())
 }
 
 fn element_toggle_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
     let name = arg_str(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&name, max_bytes, "attribute name")?;
     let force = args
         .get(1)
         .filter(|v| !v.is_undefined())
         .map(|v| vm.is_truthy(*v));
-    let (present, changed) = with_doc_dom(vm, handle.doc_id, |state| {
+    let (present, changed) = with_live_handle_mut(vm, this, |state, handle| {
+        check_string_limit(&name, state.limits.max_string_bytes, "attribute name")?;
         let Some(node) = state
             .dom
             .get_mut(handle.slot)
             .filter(|n| n.generation == handle.generation)
         else {
-            return (false, false);
+            return EcmaResult::Ok((false, None));
         };
         let has = node.attr(&name).is_some();
         let add = force.unwrap_or(!has);
@@ -475,28 +478,26 @@ fn element_toggle_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
         if changed {
             state.dom_mutated = true;
         }
-        (add, changed)
-    })?;
-    if changed {
+        EcmaResult::Ok((add, changed.then_some(handle)))
+    })??;
+    if let Some(handle) = changed {
         record_attribute_mutation(vm, handle, &name);
     }
     Ok(js_bool(present))
 }
 
 fn element_get_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let text = with_doc_dom(vm, handle.doc_id, |state| {
-        state.dom.text_content(handle.slot)
-    })?;
+    let text = with_live_handle(vm, this, |s, h, _| s.dom.text_content(h.slot))?;
     js_str(vm, &text)
 }
 
 fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
     let text = arg_str(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&text, max_bytes, "textContent")?;
-    if with_bridge(vm, |state| !state.child_frames.is_empty())? {
+    let (handle, has_frames) = with_live_handle_mut(vm, this, |state, handle| {
+        check_string_limit(&text, state.limits.max_string_bytes, "textContent")?;
+        EcmaResult::Ok((handle, !state.child_frames.is_empty()))
+    })??;
+    if has_frames {
         crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
     }
     with_doc_dom(vm, handle.doc_id, |state| {
@@ -508,12 +509,10 @@ fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn element_get_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let value = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.value.as_deref().or_else(|| node.attr("value")))
+    let value = with_live_handle(vm, this, |_, _, n| {
+        n.value
+            .as_deref()
+            .or_else(|| n.attr("value"))
             .unwrap_or_default()
             .to_owned()
     })?;
@@ -521,38 +520,25 @@ fn element_get_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
 }
 
 fn element_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
     let value = arg_str(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&value, max_bytes, "value")?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .is_some()
-            && state.dom.set_value(handle.slot, value)
-        {
+    with_live_handle_mut(vm, this, |state, handle| {
+        check_string_limit(&value, state.limits.max_string_bytes, "value")?;
+        if state.dom.set_value(handle.slot, value) {
             state.dom_mutated = true;
         }
-    })?;
+        EcmaResult::Ok(())
+    })??;
     Ok(JsValue::undefined())
 }
 
 fn element_is_disabled(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let disabled = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .is_some_and(|node| node.disabled)
-    })?;
+    let disabled = with_live_handle(vm, this, |_state, _handle, node| node.disabled)?;
     Ok(js_bool(disabled))
 }
 
 fn element_set_disabled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
     let disabled = arg_bool(vm, args, 0);
-    with_doc_dom(vm, handle.doc_id, |state| {
+    with_live_handle_mut(vm, this, |state, handle| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
@@ -564,8 +550,7 @@ fn element_set_disabled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 }
 
 fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
+    let outcome = with_live_handle_mut(vm, this, |state, handle| {
         if handle.slot == state.dom.document_slot() {
             return Err("cannot remove document node");
         }
@@ -587,9 +572,9 @@ fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<J
             state.dom.detach(handle.slot);
             state.dom_mutated = true;
         }
-        Ok((parent_handle, !state.child_frames.is_empty()))
+        Ok((handle, parent_handle, !state.child_frames.is_empty()))
     })?;
-    let (parent_handle, has_child_frames) =
+    let (handle, parent_handle, has_child_frames) =
         outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))?;
     if let Some(parent) = parent_handle {
         if has_child_frames {
@@ -599,20 +584,20 @@ fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<J
                 &[handle.slot],
             );
         }
-        record_child_list_mutation(vm, parent, Vec::new(), vec![handle]);
+        if has_active_child_list_observer(vm) {
+            record_child_list_mutation(vm, parent, Vec::new(), vec![handle]);
+        }
     }
     Ok(JsValue::undefined())
 }
 
 fn element_click(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let onclick_src = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.attr("onclick"))
+    let (handle, onclick_src) = with_live_handle(vm, this, |_state, handle, node| {
+        let src = node
+            .attr("onclick")
             .map(str::to_owned)
-            .filter(|src| !src.trim().is_empty())
+            .filter(|s| !s.trim().is_empty());
+        (handle, src)
     })?;
     if let Some(src) = onclick_src {
         let _ = vm.eval_source(&src)?;
@@ -628,18 +613,15 @@ fn parse_element_selector(vm: &Vm, args: &[JsValue]) -> EcmaResult<crate::css::S
 }
 
 fn element_matches(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
     let list = parse_element_selector(vm, args)?;
-    let matched = with_doc_dom(vm, handle.doc_id, |state| {
-        selector_list_matches(&state.dom, handle.slot, &list)
-    })?;
-    Ok(js_bool(matched))
+    Ok(js_bool(with_live_handle(vm, this, |s, h, _| {
+        selector_list_matches(&s.dom, h.slot, &list)
+    })?))
 }
 
 fn element_closest(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
     let list = parse_element_selector(vm, args)?;
-    let found = with_doc_dom(vm, handle.doc_id, |state| {
+    let found = with_live_handle(vm, this, |state, handle, _node| {
         let mut cur = handle.slot;
         let mut hops = 0usize;
         while cur != NO_NODE && hops < MAX_PARENT_HOPS {
@@ -688,9 +670,7 @@ fn collect_select_options(dom: &SlabDom, root: u32, doc_id: Option<u32>) -> Vec<
 }
 
 fn select_state(vm: &mut Vm, this: JsValue) -> EcmaResult<Option<(Vec<ElementHandle>, i32)>> {
-    let handle = require_live_handle(vm, this)?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+    with_live_handle(vm, this, |state, handle, node| {
         if !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("select")) {
             return None;
         }
@@ -731,10 +711,9 @@ fn element_get_selected_index(vm: &mut Vm, this: JsValue, _a: &[JsValue]) -> Ecm
 }
 
 fn element_set_selected_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
     let raw = arg_f64(vm, args, 0).unwrap_or(-1.0);
     let target = (raw.is_finite() && raw >= 0.0).then_some(raw.trunc() as usize);
-    with_doc_dom(vm, handle.doc_id, |state| {
+    with_live_handle_mut(vm, this, |state, handle| {
         let is_select = state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -762,14 +741,22 @@ fn element_set_selected_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
     Ok(JsValue::undefined())
 }
 
+fn element_get_multiple(vm: &mut Vm, this: JsValue, _: &[JsValue]) -> EcmaResult<JsValue> {
+    get_bool_attr(vm, this, "select", "multiple")
+}
+fn element_set_multiple(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    set_bool_attr(vm, this, args, "select", "multiple")
+}
+fn element_get_selected(vm: &mut Vm, this: JsValue, _: &[JsValue]) -> EcmaResult<JsValue> {
+    get_bool_attr(vm, this, "option", "selected")
+}
+fn element_set_selected(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    set_bool_attr(vm, this, args, "option", "selected")
+}
+
 fn get_bool_attr(vm: &mut Vm, this: JsValue, tag: &str, attr: &str) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let val = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .filter(|n| n.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)))
-            .is_some_and(|n| n.attr(attr).is_some())
+    let val = with_live_handle(vm, this, |_state, _handle, n| {
+        n.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)) && n.attr(attr).is_some()
     })?;
     Ok(js_bool(val))
 }
@@ -781,9 +768,8 @@ fn set_bool_attr(
     tag: &str,
     attr: &str,
 ) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
     let on = arg_bool(vm, args, 0);
-    with_doc_dom(vm, handle.doc_id, |state| {
+    with_live_handle_mut(vm, this, |state, handle| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
             && node.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag))

@@ -1,6 +1,11 @@
 //! Read, ancestor-traversal, shadow-root, and text-extraction helpers for [`SlabDom`].
 
-use crate::dom::{NO_NODE, NodeKind, ShadowMode, SlabDom};
+use html5ever::ParseOpts;
+use html5ever::driver::parse_fragment_for_element;
+use html5ever::tendril::TendrilSink;
+use markup5ever::{LocalName, Namespace, QualName};
+
+use crate::dom::{DomHandle, NO_NODE, NodeKind, ShadowMode, SlabDom, SlabDomSink};
 
 impl SlabDom {
     /// Return the value of attribute `name` on `slot_index`.
@@ -106,9 +111,77 @@ impl SlabDom {
         false
     }
 
+    /// Parse an HTML fragment directly into this `SlabDom` using `context_tag`.
+    ///
+    /// When `parent_slot` is not [`NO_NODE`], top-level parsed nodes are appended to
+    /// `parent_slot`. When `parent_slot` is [`NO_NODE`], they are returned detached.
+    pub fn parse_html_fragment_into(
+        &mut self,
+        parent_slot: u32,
+        context_tag: &str,
+        html: &str,
+    ) -> Vec<u32> {
+        let frag_root = self.alloc_slot(NodeKind::Document, Vec::new());
+        let local = if context_tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            LocalName::from(context_tag.to_ascii_lowercase())
+        } else {
+            LocalName::from(context_tag)
+        };
+        let context_name =
+            QualName::new(None, Namespace::from("http://www.w3.org/1999/xhtml"), local);
+        let context_elem = DomHandle::new(NO_NODE, context_name);
+        {
+            let sink = SlabDomSink::for_fragment(self, frag_root);
+            let parser =
+                parse_fragment_for_element(sink, ParseOpts::default(), context_elem, false, None);
+            parser.one(html);
+        }
+        let root_children = self.clear_children(frag_root);
+        let mut nodes = Vec::new();
+        for child in root_children {
+            let is_html = self
+                .get(child)
+                .and_then(|s| s.tag())
+                .is_some_and(|t| t.eq_ignore_ascii_case("html"));
+            if is_html {
+                nodes.extend(self.clear_children(child));
+                self.remove_subtree(child);
+            } else {
+                nodes.push(child);
+            }
+        }
+        self.remove_subtree(frag_root);
+        if parent_slot != NO_NODE {
+            for &node in &nodes {
+                self.append_child(parent_slot, node);
+            }
+        }
+        nodes
+    }
+
     /// Collect concatenated descendant text content for `slot_index`.
     #[must_use]
     pub fn text_content(&self, slot_index: u32) -> String {
+        let Some(root) = self.get(slot_index) else {
+            return String::new();
+        };
+        match &root.kind {
+            NodeKind::Text(text) => return text.clone(),
+            NodeKind::Comment(_) => return String::new(),
+            NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
+                match root.children.as_slice() {
+                    [] => return String::new(),
+                    [only] => {
+                        if let Some(child) = self.get(*only)
+                            && let NodeKind::Text(text) = &child.kind
+                        {
+                            return text.clone();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut out = String::new();
         let mut stack = vec![slot_index];
         let mut visited = 0usize;

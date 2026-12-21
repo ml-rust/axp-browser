@@ -5,12 +5,16 @@ use std::any::Any;
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
-use crate::js::ecmar_rt::{arg, arg_str, js_bool, js_null, js_undef, range_error, type_error};
-use crate::js::event_ctors::{EVENT_PHASE_NONE, event_flags, set_event_cursor, sync_source_event};
-use crate::js::events::{
-    EVENT_PHASE_AT_TARGET, build_dispatched_event_object, enter_dispatch, exit_dispatch,
-    is_valid_listener, parse_dispatch_event_args, parse_listener_options,
+use crate::js::ecmar_rt::{arg, js_bool, js_null, js_undef, range_error, type_error};
+use crate::js::event_ctors::{
+    EVENT_PHASE_NONE, build_dispatched_event_object, event_flags, finalize_in_place_event,
+    has_event_state, prepare_in_place_event, set_event_cursor, sync_source_event,
 };
+use crate::js::events::{
+    EVENT_PHASE_AT_TARGET, enter_dispatch, exit_dispatch, is_valid_listener,
+    parse_dispatch_event_args, parse_listener_options,
+};
+use crate::js::web_apis::arg_str_cow;
 
 #[derive(Default)]
 struct PlainEventTargetListeners {
@@ -37,6 +41,34 @@ fn plain_target_handle(this: JsValue) -> Option<Handle> {
     this.as_handle().filter(|h| h.kind() == HeapKind::Object)
 }
 
+enum PlainListenerSnapshot {
+    Empty,
+    One((bool, bool, JsValue)),
+    Many(Vec<(bool, bool, JsValue)>),
+}
+
+fn snapshot_plain_listeners(vm: &Vm, target: Handle, event_type: &str) -> PlainListenerSnapshot {
+    let Some(data) = vm.host_data::<PlainEventTargetListeners>(target) else {
+        return PlainListenerSnapshot::Empty;
+    };
+    let mut out = PlainListenerSnapshot::Empty;
+    for (t, capture, once, cb) in &data.entries {
+        if t != event_type {
+            continue;
+        }
+        let item = (*capture, *once, *cb);
+        out = match out {
+            PlainListenerSnapshot::Empty => PlainListenerSnapshot::One(item),
+            PlainListenerSnapshot::One(first) => PlainListenerSnapshot::Many(vec![first, item]),
+            PlainListenerSnapshot::Many(mut vec) => {
+                vec.push(item);
+                PlainListenerSnapshot::Many(vec)
+            }
+        };
+    }
+    out
+}
+
 pub(crate) fn plain_add_event_listener(
     vm: &mut Vm,
     this: JsValue,
@@ -44,13 +76,13 @@ pub(crate) fn plain_add_event_listener(
 ) -> EcmaResult<JsValue> {
     let target =
         plain_target_handle(this).ok_or_else(|| type_error("invalid EventTarget object"))?;
-    let event_type = arg_str(vm, args, 0);
     let (max_string, max_per_el) = with_bridge(vm, |state| {
         (
             state.limits.max_string_bytes,
             state.limits.max_event_listeners_per_element,
         )
     })?;
+    let event_type = arg_str_cow(vm, args, 0);
     check_string_limit(&event_type, max_string, "event type")?;
     let callback = arg(args, 1);
     if callback.is_nullish() {
@@ -59,6 +91,7 @@ pub(crate) fn plain_add_event_listener(
     if !is_valid_listener(callback) {
         return Err(type_error("addEventListener requires a callable listener"));
     }
+    let event_type = event_type.into_owned();
     let (capture, once) = parse_listener_options(vm, arg(args, 2));
     if vm
         .host_data_mut::<PlainEventTargetListeners>(target)
@@ -83,21 +116,53 @@ pub(crate) fn plain_remove_event_listener(
 ) -> EcmaResult<JsValue> {
     let target =
         plain_target_handle(this).ok_or_else(|| type_error("invalid EventTarget object"))?;
-    let event_type = arg_str(vm, args, 0);
     let callback = arg(args, 1);
     if callback.as_handle().is_none() {
         return Ok(js_undef());
     }
     let (capture, _) = parse_listener_options(vm, arg(args, 2));
-    if let Some(data) = vm.host_data_mut::<PlainEventTargetListeners>(target)
-        && let Some(pos) = data
-            .entries
-            .iter()
-            .position(|(t, c, _, cb)| *t == event_type && *c == capture && *cb == callback)
+    let pos = {
+        let event_type = arg_str_cow(vm, args, 0);
+        vm.host_data::<PlainEventTargetListeners>(target)
+            .and_then(|data| {
+                data.entries.iter().position(|(t, c, _, cb)| {
+                    t == event_type.as_ref() && *c == capture && *cb == callback
+                })
+            })
+    };
+    if let Some(pos) = pos
+        && let Some(data) = vm.host_data_mut::<PlainEventTargetListeners>(target)
+        && pos < data.entries.len()
     {
         data.entries.remove(pos);
     }
     Ok(js_undef())
+}
+
+fn invoke_plain_entry(
+    vm: &mut Vm,
+    target: Handle,
+    this: JsValue,
+    event_type: &str,
+    event_obj: Handle,
+    event_val: JsValue,
+    entry: (bool, bool, JsValue),
+) -> EcmaResult<bool> {
+    if event_flags(vm, event_obj).1 {
+        return Ok(false);
+    }
+    let (capture, once, callback) = entry;
+    if once
+        && let Some(data) = vm.host_data_mut::<PlainEventTargetListeners>(target)
+        && let Some(pos) = data
+            .entries
+            .iter()
+            .position(|(t, c, o, cb)| *t == event_type && *c == capture && *o && *cb == callback)
+    {
+        data.entries.remove(pos);
+    }
+    vm.call_value(callback, this, &[event_val])?;
+    Ok(true)
 }
 
 pub(crate) fn plain_dispatch_event(
@@ -109,49 +174,57 @@ pub(crate) fn plain_dispatch_event(
         plain_target_handle(this).ok_or_else(|| type_error("invalid EventTarget object"))?;
     let (event_type, bubbles, cancelable, _composed, source_obj) =
         parse_dispatch_event_args(vm, args)?;
-    let listeners: Vec<(bool, bool, JsValue)> = vm
-        .host_data_mut::<PlainEventTargetListeners>(target)
-        .map(|data| {
-            data.entries
-                .iter()
-                .filter(|(t, _, _, _)| *t == event_type)
-                .map(|(_, capture, once, cb)| (*capture, *once, *cb))
-                .collect()
-        })
-        .unwrap_or_default();
-    let event_obj = build_dispatched_event_object(
-        vm,
-        &event_type,
-        bubbles,
-        cancelable,
-        None,
-        this,
-        source_obj,
-    )?;
+    let listeners = snapshot_plain_listeners(vm, target, &event_type);
+    let (event_obj, in_place) = match source_obj.filter(|&s| has_event_state(vm, s)) {
+        Some(src) => {
+            prepare_in_place_event(vm, src, this, cancelable);
+            (src, true)
+        }
+        None => (
+            build_dispatched_event_object(
+                vm,
+                &event_type,
+                bubbles,
+                cancelable,
+                None,
+                this,
+                source_obj,
+            )?,
+            false,
+        ),
+    };
     enter_dispatch(vm)?;
     let event_val = JsValue::from_handle(event_obj);
     set_event_cursor(vm, event_obj, EVENT_PHASE_AT_TARGET, this);
-    let mut call_result = Ok(());
-    for (capture, once, callback) in listeners {
-        if event_flags(vm, event_obj).1 {
-            break;
+    let call_result = match listeners {
+        PlainListenerSnapshot::Empty => Ok(()),
+        PlainListenerSnapshot::One(entry) => {
+            invoke_plain_entry(vm, target, this, &event_type, event_obj, event_val, entry)
+                .map(|_| ())
         }
-        if once
-            && let Some(data) = vm.host_data_mut::<PlainEventTargetListeners>(target)
-            && let Some(pos) = data.entries.iter().position(|(t, c, o, cb)| {
-                *t == event_type && *c == capture && *o && *cb == callback
-            })
-        {
-            data.entries.remove(pos);
+        PlainListenerSnapshot::Many(list) => {
+            let mut res = Ok(());
+            for entry in list {
+                match invoke_plain_entry(vm, target, this, &event_type, event_obj, event_val, entry)
+                {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(err) => {
+                        res = Err(err);
+                        break;
+                    }
+                }
+            }
+            res
         }
-        if let Err(err) = vm.call_value(callback, this, &[event_val]) {
-            call_result = Err(err);
-            break;
-        }
-    }
+    };
     let prevented = event_flags(vm, event_obj).2;
-    set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
-    sync_source_event(vm, source_obj, event_obj, this);
+    if in_place {
+        finalize_in_place_event(vm, event_obj);
+    } else {
+        set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
+        sync_source_event(vm, source_obj, event_obj, this);
+    }
     exit_dispatch(vm);
     call_result?;
     Ok(js_bool(!prevented))

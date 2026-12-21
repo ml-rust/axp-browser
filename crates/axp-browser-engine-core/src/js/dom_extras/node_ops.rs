@@ -14,7 +14,9 @@ use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
 use crate::js::iframe::{ChildFrameDoc, read_doc_id, with_doc_dom};
-use crate::js::web_apis::{arg_str_cow, find_all_matching, find_first_matching};
+use crate::js::web_apis::{
+    SimpleSelector, arg_str_cow, find_all_matching, find_first_matching, slot_to_handle,
+};
 
 const MAX_QUERY_RESULTS: usize = 4_096;
 const MAX_CLONE_DEPTH: usize = 64;
@@ -69,6 +71,17 @@ pub(crate) fn document_get_elements_by_tag_name(
     check_string_limit(&tag, max_bytes, "tag name")?;
     let match_all = tag == "*";
     let handles = with_doc_dom(vm, doc_id, |state| {
+        if !match_all
+            && let Some(indexed) = state.with_dom_index_if_ready(doc_id, |dom, index| {
+                index
+                    .all_simple(SimpleSelector::Tag(tag.as_ref()), MAX_QUERY_RESULTS)
+                    .iter()
+                    .filter_map(|&slot| slot_to_handle(dom, slot, doc_id))
+                    .collect::<Vec<_>>()
+            })
+        {
+            return indexed;
+        }
         find_all_matching(
             &state.dom,
             |slot| match_all || slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(&tag)),
@@ -99,6 +112,17 @@ pub(crate) fn document_get_elements_by_class_name(
         return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
     }
     let handles = with_doc_dom(vm, doc_id, |state| {
+        if let [single] = wanted.as_slice()
+            && let Some(indexed) = state.with_dom_index_if_ready(doc_id, |dom, index| {
+                index
+                    .all_simple(SimpleSelector::Class(single), MAX_QUERY_RESULTS)
+                    .iter()
+                    .filter_map(|&slot| slot_to_handle(dom, slot, doc_id))
+                    .collect::<Vec<_>>()
+            })
+        {
+            return indexed;
+        }
         find_all_matching(
             &state.dom,
             |slot| {
@@ -358,26 +382,6 @@ pub(super) fn el_compare_document_position(
     Ok(js_num(mask))
 }
 
-fn insert_cloned_children(
-    parsed: &SlabDom,
-    top_children: &[u32],
-    dom: &mut SlabDom,
-    target_parent: u32,
-    before: Option<u32>,
-) {
-    for &src_idx in top_children {
-        let prev_len = dom.get(target_parent).map_or(0, |n| n.children.len());
-        super::element::clone_subtree_into(parsed, src_idx, dom, target_parent, 0);
-        if let Some(anchor) = before
-            && let Some(new_slot) = dom
-                .get(target_parent)
-                .and_then(|n| n.children.get(prev_len).copied())
-        {
-            dom.insert_before(target_parent, new_slot, anchor);
-        }
-    }
-}
-
 fn adjacent_insert_target(
     dom: &SlabDom,
     slot: u32,
@@ -447,15 +451,27 @@ pub(super) fn el_insert_adjacent_html(
             st.dom_mutated = true;
             return;
         }
-        let parsed =
-            parse_html_chunked(&format!("<!doctype html><html><body>{html}</body></html>"));
-        let Some(body_slot) = super::element::find_body_slot(&parsed) else {
-            return;
-        };
-        let top = parsed
-            .get(body_slot)
-            .map_or_else(Vec::new, |b| b.children.clone());
-        insert_cloned_children(&parsed, &top, &mut st.dom, target_parent, before);
+        let context_tag = st
+            .dom
+            .get(target_parent)
+            .and_then(|n| n.tag())
+            .unwrap_or("div")
+            .to_owned();
+        let parsed = st
+            .dom
+            .parse_html_fragment_into(NO_NODE, &context_tag, html.as_ref());
+        match before {
+            Some(anchor) => {
+                for slot in parsed {
+                    st.dom.insert_before(target_parent, slot, anchor);
+                }
+            }
+            None => {
+                for slot in parsed {
+                    st.dom.append_child(target_parent, slot);
+                }
+            }
+        }
         st.dom_mutated = true;
     })?;
     Ok(js_undef())

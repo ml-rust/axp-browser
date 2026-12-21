@@ -197,7 +197,7 @@ fn validate_child_insert(
     if child_slot == dom.document_slot() {
         return Err("HierarchyRequestError: cannot insert the document node");
     }
-    if is_ancestor_or_too_deep(dom, child_slot, parent_slot) {
+    if !node.children.is_empty() && is_ancestor_or_too_deep(dom, child_slot, parent_slot) {
         return Err("HierarchyRequestError: cyclic DOM insertion rejected");
     }
     Ok(())

@@ -7,8 +7,9 @@ use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
 
 use crate::js::ecmar_rt::{
-    arg, arg_bool, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
-    get_this_data, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, set_prop,
+    arg, arg_bool, arg_str, define_readonly_prop, define_stateless_accessor,
+    define_stateless_method, get_prop, get_this_data, get_vm_data, install_host_data_object,
+    js_bool, js_null, js_num, js_str, js_undef, set_prop, set_vm_data,
 };
 
 pub(crate) const EVENT_PHASE_NONE: u8 = 0;
@@ -80,6 +81,30 @@ const EVENT_CTORS: &[&str] = &[
     "PopStateEvent",
 ];
 
+const EVENT_PROTOS_GLOBAL: &str = "__axp_event_protos";
+
+struct EventProtosRoot(Handle);
+
+struct EventProtos {
+    protos: [Option<Handle>; EVENT_CTORS.len()],
+}
+
+impl HostData for EventProtos {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for proto in self.protos.into_iter().flatten() {
+            visitor(JsValue::from_handle(proto));
+        }
+    }
+}
+
 struct EventDispatchState {
     cancelable: Cell<bool>,
     stop_propagation: Cell<bool>,
@@ -105,17 +130,47 @@ impl HostData for EventDispatchState {
     }
 }
 
+fn install_event_proto_members(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    define_stateless_accessor(
+        vm,
+        proto,
+        "defaultPrevented",
+        Some(event_get_default_prevented),
+        None,
+    )?;
+    define_stateless_accessor(vm, proto, "eventPhase", Some(event_get_phase), None)?;
+    define_stateless_accessor(
+        vm,
+        proto,
+        "currentTarget",
+        Some(event_get_current_target),
+        None,
+    )?;
+    define_stateless_method(vm, proto, "stopPropagation", event_stop_propagation)?;
+    define_stateless_method(
+        vm,
+        proto,
+        "stopImmediatePropagation",
+        event_stop_immediate_propagation,
+    )?;
+    define_stateless_method(vm, proto, "preventDefault", event_prevent_default)?;
+    define_stateless_method(vm, proto, "initEvent", event_init_event)?;
+    define_stateless_method(vm, proto, "initCustomEvent", event_init_custom_event)?;
+    Ok(())
+}
+
 /// Register global `Event` and standard DOM event subclass constructors
 /// inheriting from `Event.prototype`.
 pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let mut event_proto: Option<Handle> = None;
-    for &name in EVENT_CTORS {
+    let mut protos = [None; EVENT_CTORS.len()];
+    for (idx, &name) in EVENT_CTORS.iter().enumerate() {
         let (ctor_handle, proto) = vm.create_constructor(Box::new(move |vm, this, args| {
             let proto_opt = this.as_handle().and_then(|h| match vm.heap.get(h) {
                 Some(HeapObject::Object(o)) => o.proto,
                 _ => None,
             });
-            construct_event(vm, name, proto_opt, args)
+            construct_event(vm, name, idx, proto_opt, args)
         }))?;
         let ctor_val = JsValue::from_handle(ctor_handle);
         let _ = set_prop(vm, proto, "constructor", ctor_val);
@@ -125,15 +180,34 @@ pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaRes
                 obj.proto = Some(base_proto);
             }
         } else {
+            install_event_proto_members(vm, proto)?;
             event_proto = Some(proto);
         }
+        protos[idx] = Some(proto);
         set_prop(vm, window, name, ctor_val)?;
         vm.set_global(name, ctor_val);
     }
+    let holder = install_host_data_object(vm, None, EventProtos { protos })?;
+    vm.set_global(EVENT_PROTOS_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, EventProtosRoot(holder));
     Ok(())
 }
 
+fn lookup_cached_proto(vm: &Vm, idx: usize) -> Option<Handle> {
+    let root = get_vm_data::<EventProtosRoot>(vm)?;
+    vm.host_data::<EventProtos>(root.0)?
+        .protos
+        .get(idx)
+        .copied()
+        .flatten()
+}
+
 fn lookup_event_proto(vm: &mut Vm, ctor_name: &str) -> Option<Handle> {
+    if let Some(idx) = EVENT_CTORS.iter().position(|&n| n == ctor_name)
+        && let Some(h) = lookup_cached_proto(vm, idx)
+    {
+        return Some(h);
+    }
     vm.get_global(ctor_name)
         .and_then(|v| v.as_handle())
         .and_then(|ctor| get_prop(vm, ctor, "prototype").ok())
@@ -144,6 +218,7 @@ fn lookup_event_proto(vm: &mut Vm, ctor_name: &str) -> Option<Handle> {
 fn construct_event(
     vm: &mut Vm,
     ctor_name: &str,
+    ctor_idx: usize,
     proto_opt: Option<Handle>,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
@@ -158,6 +233,7 @@ fn construct_event(
         None => (false, false),
     };
     let proto = proto_opt
+        .or_else(|| lookup_cached_proto(vm, ctor_idx))
         .or_else(|| lookup_event_proto(vm, ctor_name))
         .or_else(|| vm.object_proto());
     let ev = build_event_object_with_proto(
@@ -331,7 +407,9 @@ pub(crate) fn build_event_object(
     key: Option<&str>,
     target_obj: JsValue,
 ) -> EcmaResult<Handle> {
-    let proto = lookup_event_proto(vm, "Event").or_else(|| vm.object_proto());
+    let proto = lookup_cached_proto(vm, 0)
+        .or_else(|| lookup_event_proto(vm, "Event"))
+        .or_else(|| vm.object_proto());
     build_event_object_with_proto(vm, proto, event_type, bubbles, cancelable, key, target_obj)
 }
 
@@ -363,32 +441,80 @@ pub(crate) fn build_event_object_with_proto(
         let key_val = js_str(vm, key_name)?;
         define_readonly_prop(vm, ev, "key", key_val)?;
     }
-    define_accessor(
-        vm,
-        ev,
-        "defaultPrevented",
-        Some(Box::new(event_get_default_prevented)),
-        None,
-    )?;
-    define_accessor(vm, ev, "eventPhase", Some(Box::new(event_get_phase)), None)?;
-    define_accessor(
-        vm,
-        ev,
-        "currentTarget",
-        Some(Box::new(event_get_current_target)),
-        None,
-    )?;
-    define_method(vm, ev, "stopPropagation", Box::new(event_stop_propagation))?;
-    define_method(
-        vm,
-        ev,
-        "stopImmediatePropagation",
-        Box::new(event_stop_immediate_propagation),
-    )?;
-    define_method(vm, ev, "preventDefault", Box::new(event_prevent_default))?;
-    define_method(vm, ev, "initEvent", Box::new(event_init_event))?;
-    define_method(vm, ev, "initCustomEvent", Box::new(event_init_custom_event))?;
     Ok(ev)
+}
+
+/// Return `true` when `obj` already carries native `EventDispatchState`.
+#[must_use]
+pub(crate) fn has_event_state(vm: &Vm, obj: Handle) -> bool {
+    vm.host_data::<EventDispatchState>(obj).is_some()
+}
+
+/// Reset transient dispatch fields and set `target` for in-place dispatch on `event_obj`.
+pub(crate) fn prepare_in_place_event(
+    vm: &mut Vm,
+    event_obj: Handle,
+    target_obj: JsValue,
+    cancelable: bool,
+) {
+    if let Some(state) = vm.host_data::<EventDispatchState>(event_obj) {
+        state.cancelable.set(cancelable);
+        state.stop_propagation.set(false);
+        state.stop_immediate_propagation.set(false);
+        state.event_phase.set(EVENT_PHASE_NONE);
+        if let Ok(mut slot) = state.current_target.try_borrow_mut() {
+            *slot = js_null();
+        }
+    }
+    let ro = PropertyAttributes::new(false, true, true);
+    let _ = vm.define_property(event_obj, "target", target_obj, ro);
+}
+
+/// Reset transient dispatch fields after in-place dispatch finishes.
+pub(crate) fn finalize_in_place_event(vm: &mut Vm, event_obj: Handle) {
+    if let Some(state) = vm.host_data::<EventDispatchState>(event_obj) {
+        state.stop_propagation.set(false);
+        state.stop_immediate_propagation.set(false);
+        state.event_phase.set(EVENT_PHASE_NONE);
+        if let Ok(mut slot) = state.current_target.try_borrow_mut() {
+            *slot = js_null();
+        }
+    }
+}
+
+/// Build a fresh dispatch event object (preserving non-Object custom prototype and own properties).
+pub(crate) fn build_dispatched_event_object(
+    vm: &mut Vm,
+    event_type: &str,
+    bubbles: bool,
+    cancelable: bool,
+    key: Option<&str>,
+    target_obj: JsValue,
+    source_obj: Option<Handle>,
+) -> EcmaResult<Handle> {
+    let custom_proto = source_obj
+        .and_then(|s| match vm.heap.get(s) {
+            Some(HeapObject::Object(o)) => o.proto,
+            _ => None,
+        })
+        .filter(|&p| Some(p) != vm.object_proto());
+    let event_obj = if let Some(p) = custom_proto {
+        build_event_object_with_proto(
+            vm,
+            Some(p),
+            event_type,
+            bubbles,
+            cancelable,
+            key,
+            target_obj,
+        )
+    } else {
+        build_event_object(vm, event_type, bubbles, cancelable, key, target_obj)
+    }?;
+    if let Some(src) = source_obj {
+        copy_custom_event_props(vm, src, event_obj)?;
+    }
+    Ok(event_obj)
 }
 
 /// Update `eventPhase` and `currentTarget` on a native-backed `Event` object.
