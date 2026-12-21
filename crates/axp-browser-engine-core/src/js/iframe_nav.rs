@@ -433,6 +433,10 @@ fn call_in_frame_context(
         target_loc,
     )?;
     let res = vm.call_value(arg(args, 0), effective_this, &call_args);
+    if data.target_doc_id.is_some() {
+        crate::js::iframe_globals::sync_window_globals_to_child(vm, &saved);
+        let _ = vm.drain_microtasks();
+    }
     restore_window_globals(vm, saved);
     res
 }
