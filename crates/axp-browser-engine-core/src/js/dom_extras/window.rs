@@ -107,12 +107,35 @@ fn console_warn(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     record_console_entry(vm, "warn", args)
 }
 
+fn format_console_arg(vm: &mut Vm, val: JsValue) -> String {
+    if let Some(h) = val.as_handle()
+        && let Ok(msg) = crate::js::ecmar_rt::get_prop(vm, h, "message")
+        && !msg.is_nullish()
+    {
+        let name = crate::js::ecmar_rt::get_prop(vm, h, "name")
+            .ok()
+            .filter(|v| !v.is_nullish())
+            .map_or_else(|| "Error".to_owned(), |v| vm.format_value(v));
+        let stack = crate::js::ecmar_rt::get_prop(vm, h, "stack")
+            .ok()
+            .filter(|v| !v.is_nullish())
+            .map(|v| vm.format_value(v));
+        let mut out = format!("{name}: {}", vm.format_value(msg));
+        if let Some(st) = stack {
+            out.push_str(" | ");
+            out.push_str(&st);
+        }
+        return out;
+    }
+    vm.format_value(val)
+}
+
 fn record_console_entry(vm: &mut Vm, level: &str, args: &[JsValue]) -> EcmaResult<JsValue> {
     let max_string_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let mut parts = Vec::with_capacity(args.len());
     let mut total_bytes = level.len().saturating_add(3);
     for arg in args {
-        let part = vm.format_value(*arg);
+        let part = format_console_arg(vm, *arg);
         total_bytes = total_bytes.saturating_add(part.len()).saturating_add(1);
         if total_bytes > max_string_bytes {
             break;
@@ -120,6 +143,9 @@ fn record_console_entry(vm: &mut Vm, level: &str, args: &[JsValue]) -> EcmaResul
         parts.push(part);
     }
     let line = format!("[{level}] {}", parts.join(" "));
+    if std::env::var_os("AXP_TRACE_CONSOLE").is_some() {
+        eprintln!("[AXP_CONSOLE] {line}");
+    }
     with_bridge(vm, |state| {
         if state.console_logs.len() < state.limits.max_console_logs {
             state.console_logs.push(line);

@@ -429,6 +429,10 @@ pub(super) fn clone_subtree_into(
             let slot = dst_dom.alloc_slot(NodeKind::Text(text.clone()), Vec::new());
             dst_dom.append_child(dst_parent, slot);
         }
+        NodeKind::Comment(text) => {
+            let slot = dst_dom.alloc_slot(NodeKind::Comment(text.clone()), Vec::new());
+            dst_dom.append_child(dst_parent, slot);
+        }
         NodeKind::Element { tag, .. } => {
             let slot =
                 dst_dom.alloc_slot(NodeKind::Element { tag: tag.clone() }, node.attrs.clone());

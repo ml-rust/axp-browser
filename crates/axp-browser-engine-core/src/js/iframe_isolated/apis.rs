@@ -66,8 +66,9 @@ pub(super) fn install_isolated_globals(vm: &mut Vm) -> EcmaResult<()> {
     define_method(vm, perf, "now", Box::new(iso_perf_now))?;
 
     let console = alloc_object(vm)?;
-    for k in ["log", "warn", "error"] {
-        define_method(vm, console, k, Box::new(iso_noop))?;
+    define_method(vm, console, "log", Box::new(iso_noop))?;
+    for k in ["warn", "error"] {
+        define_method(vm, console, k, Box::new(iso_console_err))?;
     }
 
     let body = alloc_object(vm)?;
@@ -146,6 +147,14 @@ fn install_browser_env_globals(vm: &mut Vm, _window: Handle) -> EcmaResult<()> {
 }
 
 fn iso_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_undef())
+}
+
+fn iso_console_err(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if std::env::var_os("AXP_TRACE_CONSOLE").is_some() {
+        let msg: Vec<String> = args.iter().map(|a| vm.format_value(*a)).collect();
+        eprintln!("[AXP_ISO_CONSOLE] {}", msg.join(" "));
+    }
     Ok(js_undef())
 }
 

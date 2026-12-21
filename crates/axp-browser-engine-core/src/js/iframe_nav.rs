@@ -353,6 +353,25 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         key.as_str(),
         "requestAnimationFrame" | "setTimeout" | "setInterval"
     );
+    let is_user_fn = val
+        .as_handle()
+        .is_some_and(|h| h.kind() == ecmar::HeapKind::Function);
+    let is_frame_method = is_timer
+        || matches!(
+            key.as_str(),
+            "queueMicrotask"
+                | "fetch"
+                | "getComputedStyle"
+                | "getSelection"
+                | "addEventListener"
+                | "removeEventListener"
+                | "dispatchEvent"
+                | "postMessage"
+                | "matchMedia"
+        );
+    if !is_user_fn && !is_frame_method {
+        return Ok(val);
+    }
     wrap_frame_fn_proxy(vm, val, data, is_timer)
 }
 

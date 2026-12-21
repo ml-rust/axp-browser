@@ -79,9 +79,28 @@ fn install_window_lifecycle_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> 
         vm,
         window,
         "alert",
-        Box::new(|_vm, _this, _args| Ok(js_undef())),
+        Box::new(|vm, _this, args| {
+            if std::env::var_os("AXP_TRACE_CONSOLE").is_some() {
+                let msg = args
+                    .first()
+                    .map_or_else(String::new, |v| vm.format_value(*v));
+                eprintln!("[AXP_ALERT] {msg}");
+            }
+            Ok(js_undef())
+        }),
     )?;
-    vm.register_host_fn("alert", Box::new(|_vm, _args| Ok(js_undef())))?;
+    vm.register_host_fn(
+        "alert",
+        Box::new(|vm, args| {
+            if std::env::var_os("AXP_TRACE_CONSOLE").is_some() {
+                let msg = args
+                    .first()
+                    .map_or_else(String::new, |v| vm.format_value(*v));
+                eprintln!("[AXP_ALERT] {msg}");
+            }
+            Ok(js_undef())
+        }),
+    )?;
     define_method(
         vm,
         window,
