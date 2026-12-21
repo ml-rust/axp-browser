@@ -1,6 +1,7 @@
 //! Benchmark-mode limits, spec-ordered external/defer/module script execution,
 //! event-loop ticking, CSS-selector clicking, and text querying for [`CoreRenderer`].
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use axp_browser_ipc::{
@@ -8,9 +9,10 @@ use axp_browser_ipc::{
     WireSubresourceKind,
 };
 
-use crate::css::{parse_selector_list_strict, selector_list_matches};
+use crate::css::selector_list_matches;
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
+use crate::js::parse_selector_cached;
 use crate::js::{
     ImportMap, JsFetchResponse, JsLimits, JsRealmActor, TurnState, parse_static_module_imports,
 };
@@ -354,39 +356,50 @@ impl CoreRenderer {
             .frames
             .get(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let Ok(list) = parse_selector_list_strict(selector) else {
+        let frame_addr = std::ptr::from_ref(frame) as usize;
+        let doc_epoch = frame.document_epoch;
+        let root_epoch = frame.dom.mutation_epoch();
+        if let Some(hit) = QUERY_TEXT_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .get(&(frame_id, selector.to_owned()))
+                .filter(|entry| {
+                    entry.frame_addr == frame_addr
+                        && entry.document_epoch == doc_epoch
+                        && entry.root_epoch == root_epoch
+                })
+                .map(|entry| (entry.found, entry.text.clone()))
+        }) {
+            return Ok(RendererToHost::QuerySelectorTextResult {
+                found: hit.0,
+                text: hit.1,
+            });
+        }
+        let Ok(list) = parse_selector_cached(selector) else {
             return Ok(RendererToHost::QuerySelectorTextResult {
                 found: false,
                 text: None,
             });
         };
-        let mut stack = vec![frame.dom.document_slot()];
-        let mut visited = 0usize;
-        while let Some(idx) = stack.pop() {
-            if visited >= 65_536 {
-                break;
+        let (found, text) = find_selector_text(&frame.dom, &list);
+        QUERY_TEXT_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            let key = (frame_id, selector.to_owned());
+            if map.len() >= MAX_QUERY_TEXT_CACHE_ENTRIES && !map.contains_key(&key) {
+                map.clear();
             }
-            let Some(slot) = frame.dom.get(idx) else {
-                continue;
-            };
-            visited = visited.saturating_add(1);
-            if matches!(slot.kind, NodeKind::Element { .. })
-                && selector_list_matches(&frame.dom, slot.slot_index, &list)
-            {
-                let text = frame.dom.text_content(slot.slot_index).trim().to_owned();
-                return Ok(RendererToHost::QuerySelectorTextResult {
-                    found: true,
-                    text: Some(text),
-                });
-            }
-            for &child in slot.children.iter().rev() {
-                stack.push(child);
-            }
-        }
-        Ok(RendererToHost::QuerySelectorTextResult {
-            found: false,
-            text: None,
-        })
+            map.insert(
+                key,
+                QueryTextCacheEntry {
+                    frame_addr,
+                    document_epoch: doc_epoch,
+                    root_epoch,
+                    found,
+                    text: text.clone(),
+                },
+            );
+        });
+        Ok(RendererToHost::QuerySelectorTextResult { found, text })
     }
 
     /// Execute all pending scripts in spec order once every external script and static
@@ -636,6 +649,45 @@ fn restore_turn_state(
     *local_storage = returned.local_storage;
     frame.session_storage = returned.session_storage;
     frame.child_frames = returned.child_frames;
+}
+
+const MAX_QUERY_TEXT_CACHE_ENTRIES: usize = 64;
+
+struct QueryTextCacheEntry {
+    frame_addr: usize,
+    document_epoch: u64,
+    root_epoch: u64,
+    found: bool,
+    text: Option<String>,
+}
+
+thread_local! {
+    static QUERY_TEXT_CACHE: RefCell<HashMap<(u64, String), QueryTextCacheEntry>> =
+        RefCell::new(HashMap::new());
+}
+
+fn find_selector_text(dom: &SlabDom, list: &crate::css::SelectorList) -> (bool, Option<String>) {
+    let mut stack = vec![dom.document_slot()];
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= 65_536 {
+            break;
+        }
+        let Some(slot) = dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if matches!(slot.kind, NodeKind::Element { .. })
+            && selector_list_matches(dom, slot.slot_index, list)
+        {
+            let text = dom.text_content(slot.slot_index).trim().to_owned();
+            return (true, Some(text));
+        }
+        for &child in slot.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    (false, None)
 }
 
 fn finish_turn_outcome(
