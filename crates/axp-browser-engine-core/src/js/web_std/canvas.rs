@@ -1,82 +1,82 @@
-//! Lazy `<canvas>.getContext('2d')` JS bindings backed by [`Canvas2D`].
+//! Lazy `<canvas>.getContext('2d')` JS bindings backed by [`Canvas2D`] for `ecmar`.
 
-use std::cell::RefCell;
+use std::any::Any;
 use std::collections::HashMap;
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::JsUint8ClampedArray;
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
-};
+use ecmar::heap::TypedArrayKind;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use url::Url;
 
 use crate::canvas2d::{Canvas2D, MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES};
 use crate::js::dom_bridge::with_bridge;
+use crate::js::ecmar_rt::{
+    alloc_object, arg, arg_bool, arg_f64, arg_str, define_accessor, define_method,
+    define_readonly_prop, get_prop, get_this_data, get_vm_data, get_vm_data_mut,
+    install_host_data_object, js_null, js_num, js_str, js_undef, range_error, set_prop,
+    set_vm_data, type_error,
+};
 use crate::js::element::{read_handle_from_value, require_live_handle};
 use crate::js::iframe::with_doc_dom;
 
-use super::helpers::{make_fn, read_str_arg};
+use super::helpers::{alloc_typed_array, read_str_arg};
 
 const MAX_CANVAS_SURFACES: usize = 32;
 const DEFAULT_CANVAS_WIDTH: u32 = 300;
 const DEFAULT_CANVAS_HEIGHT: u32 = 150;
 
-#[derive(Default, Trace, Finalize, JsData)]
+#[derive(Default)]
 struct CanvasStore {
-    #[unsafe_ignore_trace]
-    surfaces: RefCell<HashMap<(u32, u32), Canvas2D>>,
+    surfaces: HashMap<(u32, u32), Canvas2D>,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone)]
 struct CanvasCtxHandle {
-    #[unsafe_ignore_trace]
     slot: u32,
-    #[unsafe_ignore_trace]
     generation: u32,
 }
 
-pub(super) fn install_canvas_store(context: &mut Context) {
-    context.insert_data(CanvasStore::default());
-    super::webgl2::install_webgl2_store(context);
+impl HostData for CanvasCtxHandle {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(super) fn install_canvas_store(vm: &mut Vm) {
+    set_vm_data(vm, CanvasStore::default());
+    super::webgl2::install_webgl2_store(vm);
 }
 
 /// Snapshot all allocated `<canvas>` 2D and WebGL2 RGBA8 buffers keyed by DOM slot index.
-pub(crate) fn snapshot_canvas_frames(context: &mut Context) -> HashMap<u32, (u32, u32, Vec<u8>)> {
+pub(crate) fn snapshot_canvas_frames(vm: &mut Vm) -> HashMap<u32, (u32, u32, Vec<u8>)> {
     let mut frames = HashMap::new();
-    if let Some(store) = context.get_data::<CanvasStore>()
-        && let Ok(mut map) = store.surfaces.try_borrow_mut()
-    {
-        for (&(slot, _gen), canvas) in map.iter_mut() {
+    if let Some(store) = get_vm_data_mut::<CanvasStore>(vm) {
+        for (&(slot, _gen), canvas) in &mut store.surfaces {
             if let Some(frame) = canvas.snapshot_rgba() {
                 frames.insert(slot, frame);
             }
         }
     }
-    frames.extend(super::webgl2::snapshot_webgl2_frames(context));
+    frames.extend(super::webgl2::snapshot_webgl2_frames(vm));
     frames
 }
 
 /// Implementation of `canvas.getContext(contextId)` wired on `ElementHandle`.
-///
-/// Allocates the offscreen [`Canvas2D`] or [`crate::webgl2::WebGl2Context`] surface lazily
-/// for live `<canvas>` elements.
 pub(crate) fn element_get_context(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let kind = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let kind = arg_str(vm, args, 0);
     let is_webgl = kind == "webgl2" || kind == "webgl";
     if kind != "2d" && !is_webgl {
-        return Ok(JsValue::null());
+        return Ok(js_null());
     }
-    let dims = with_doc_dom(context, handle.doc_id, |state| {
+    let dims = with_doc_dom(vm, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         if !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("canvas")) {
             return None;
@@ -86,63 +86,49 @@ pub(crate) fn element_get_context(
         Some((width, height))
     })?;
     let Some((width, height)) = dims else {
-        return Ok(JsValue::null());
+        return Ok(js_null());
     };
     let key = (handle.slot, handle.generation);
     if is_webgl {
-        let has_2d = context
-            .get_data::<CanvasStore>()
-            .and_then(|s| s.surfaces.try_borrow().ok())
-            .is_some_and(|map| map.contains_key(&key));
+        let has_2d = get_vm_data::<CanvasStore>(vm).is_some_and(|s| s.surfaces.contains_key(&key));
         if has_2d {
-            return Ok(JsValue::null());
+            return Ok(js_null());
         }
         return super::webgl2::get_webgl2_context(
+            vm,
             handle.slot,
             handle.generation,
             width,
             height,
-            context,
         );
     }
-    if super::webgl2::has_webgl2_context(handle.slot, handle.generation, context) {
-        return Ok(JsValue::null());
+    if super::webgl2::has_webgl2_context(vm, handle.slot, handle.generation) {
+        return Ok(js_null());
     }
-    {
-        let store = context
-            .get_data::<CanvasStore>()
-            .ok_or_else(|| JsNativeError::error().with_message("canvas store not initialized"))?;
-        let mut map = store
-            .surfaces
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("canvas store re-entrancy error"))?;
-        if !map.contains_key(&key) {
-            if map.len() >= MAX_CANVAS_SURFACES {
-                return Err(JsNativeError::range()
-                    .with_message("maximum active canvas surfaces exceeded")
-                    .into());
-            }
-            let surface = Canvas2D::new(width, height)
-                .map_err(|e| JsNativeError::range().with_message(e.to_string()))?;
-            let total_bytes: usize = map
-                .values()
-                .fold(0usize, |acc, c| acc.saturating_add(c.byte_len()));
-            if total_bytes.saturating_add(surface.byte_len()) > MAX_TOTAL_CANVAS_BYTES {
-                return Err(JsNativeError::range()
-                    .with_message("maximum total canvas byte budget exceeded")
-                    .into());
-            }
-            map.insert(key, surface);
+    let store = get_vm_data_mut::<CanvasStore>(vm)
+        .ok_or_else(|| type_error("canvas store not initialized"))?;
+    if !store.surfaces.contains_key(&key) {
+        if store.surfaces.len() >= MAX_CANVAS_SURFACES {
+            return Err(range_error("maximum active canvas surfaces exceeded"));
         }
+        let surface = Canvas2D::new(width, height).map_err(|e| range_error(&e.to_string()))?;
+        let total_bytes = store
+            .surfaces
+            .values()
+            .fold(0usize, |acc, c| acc.saturating_add(c.byte_len()));
+        if total_bytes.saturating_add(surface.byte_len()) > MAX_TOTAL_CANVAS_BYTES {
+            return Err(range_error("maximum total canvas byte budget exceeded"));
+        }
+        store.surfaces.insert(key, surface);
     }
-    Ok(build_canvas_ctx_object(
+    let obj = build_canvas_ctx_object(
+        vm,
         CanvasCtxHandle {
             slot: handle.slot,
             generation: handle.generation,
         },
-        context,
-    )
-    .into())
+    )?;
+    Ok(JsValue::from_handle(obj))
 }
 
 fn parse_canvas_dim(raw: Option<&str>, default: u32) -> u32 {
@@ -150,279 +136,197 @@ fn parse_canvas_dim(raw: Option<&str>, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
-fn build_canvas_ctx_object(handle: CanvasCtxHandle, ctx: &mut Context) -> JsObject {
-    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let fill_g = make_fn(ctx, "get fillStyle", 0, c2d_get_fill_style);
-    let fill_s = make_fn(ctx, "set fillStyle", 1, c2d_set_fill_style);
-    let stroke_g = make_fn(ctx, "get strokeStyle", 0, c2d_get_stroke_style);
-    let stroke_s = make_fn(ctx, "set strokeStyle", 1, c2d_set_stroke_style);
-    let lw_g = make_fn(ctx, "get lineWidth", 0, c2d_get_line_width);
-    let lw_s = make_fn(ctx, "set lineWidth", 1, c2d_set_line_width);
-    let ga_g = make_fn(ctx, "get globalAlpha", 0, c2d_get_global_alpha);
-    let ga_s = make_fn(ctx, "set globalAlpha", 1, c2d_set_global_alpha);
-    let mut init = ObjectInitializer::with_native_data(handle, ctx);
-    init.accessor(js_string!("fillStyle"), Some(fill_g), Some(fill_s), attrs)
-        .accessor(
-            js_string!("strokeStyle"),
-            Some(stroke_g),
-            Some(stroke_s),
-            attrs,
-        )
-        .accessor(js_string!("lineWidth"), Some(lw_g), Some(lw_s), attrs)
-        .accessor(js_string!("globalAlpha"), Some(ga_g), Some(ga_s), attrs)
-        .function(
-            NativeFunction::from_fn_ptr(c2d_fill_rect),
-            js_string!("fillRect"),
-            4,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(c2d_stroke_rect),
-            js_string!("strokeRect"),
-            4,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(c2d_clear_rect),
-            js_string!("clearRect"),
-            4,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(c2d_begin_path),
-            js_string!("beginPath"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(c2d_move_to),
-            js_string!("moveTo"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(c2d_line_to),
-            js_string!("lineTo"),
-            2,
-        )
-        .function(NativeFunction::from_fn_ptr(c2d_arc), js_string!("arc"), 5);
-    attach_canvas_state_and_curves(&mut init);
-    init.function(
-        NativeFunction::from_fn_ptr(c2d_close_path),
-        js_string!("closePath"),
-        0,
-    )
-    .function(NativeFunction::from_fn_ptr(c2d_fill), js_string!("fill"), 0)
-    .function(
-        NativeFunction::from_fn_ptr(c2d_stroke),
-        js_string!("stroke"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(c2d_get_image_data),
-        js_string!("getImageData"),
-        4,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(c2d_put_image_data),
-        js_string!("putImageData"),
-        3,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(c2d_draw_image),
-        js_string!("drawImage"),
-        3,
-    )
-    .build()
+fn build_canvas_ctx_object(vm: &mut Vm, handle: CanvasCtxHandle) -> EcmaResult<Handle> {
+    let obj = install_host_data_object(vm, vm.object_proto(), handle)?;
+    define_accessor(
+        vm,
+        obj,
+        "fillStyle",
+        Some(Box::new(c2d_get_fill_style)),
+        Some(Box::new(c2d_set_fill_style)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "strokeStyle",
+        Some(Box::new(c2d_get_stroke_style)),
+        Some(Box::new(c2d_set_stroke_style)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "lineWidth",
+        Some(Box::new(c2d_get_line_width)),
+        Some(Box::new(c2d_set_line_width)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "globalAlpha",
+        Some(Box::new(c2d_get_global_alpha)),
+        Some(Box::new(c2d_set_global_alpha)),
+    )?;
+    attach_canvas_methods(vm, obj)?;
+    let butt = js_str(vm, "butt")?;
+    let miter = js_str(vm, "miter")?;
+    set_prop(vm, obj, "lineCap", butt)?;
+    set_prop(vm, obj, "lineJoin", miter)?;
+    set_prop(vm, obj, "lineDashOffset", js_num(0.0))?;
+    Ok(obj)
 }
 
-fn attach_canvas_state_and_curves(init: &mut ObjectInitializer<'_>) {
-    init.function(
-        NativeFunction::from_fn_ptr(c2d_quadratic_curve_to),
-        js_string!("quadraticCurveTo"),
-        4,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(c2d_bezier_curve_to),
-        js_string!("bezierCurveTo"),
-        6,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(c2d_create_linear_gradient),
-        js_string!("createLinearGradient"),
-        4,
-    )
-    .function(NativeFunction::from_fn_ptr(c2d_noop), js_string!("save"), 0)
-    .function(
-        NativeFunction::from_fn_ptr(c2d_noop),
-        js_string!("restore"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(c2d_noop),
-        js_string!("translate"),
-        2,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(c2d_noop),
-        js_string!("rotate"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(c2d_noop),
-        js_string!("scale"),
-        2,
-    )
-    .function(NativeFunction::from_fn_ptr(c2d_noop), js_string!("clip"), 0)
-    .function(
-        NativeFunction::from_fn_ptr(c2d_noop),
-        js_string!("setLineDash"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(c2d_arc_to),
-        js_string!("arcTo"),
-        5,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(c2d_ellipse),
-        js_string!("ellipse"),
-        7,
-    )
-    .function(NativeFunction::from_fn_ptr(c2d_rect), js_string!("rect"), 4)
-    .property(js_string!("lineCap"), js_string!("butt"), Attribute::all())
-    .property(
-        js_string!("lineJoin"),
-        js_string!("miter"),
-        Attribute::all(),
-    )
-    .property(
-        js_string!("lineDashOffset"),
-        JsValue::from(0.0),
-        Attribute::all(),
-    );
+fn attach_canvas_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
+    define_method(vm, obj, "fillRect", Box::new(c2d_fill_rect))?;
+    define_method(vm, obj, "strokeRect", Box::new(c2d_stroke_rect))?;
+    define_method(vm, obj, "clearRect", Box::new(c2d_clear_rect))?;
+    define_method(vm, obj, "beginPath", Box::new(c2d_begin_path))?;
+    define_method(vm, obj, "moveTo", Box::new(c2d_move_to))?;
+    define_method(vm, obj, "lineTo", Box::new(c2d_line_to))?;
+    define_method(vm, obj, "arc", Box::new(c2d_arc))?;
+    define_method(
+        vm,
+        obj,
+        "quadraticCurveTo",
+        Box::new(c2d_quadratic_curve_to),
+    )?;
+    define_method(vm, obj, "bezierCurveTo", Box::new(c2d_bezier_curve_to))?;
+    define_method(
+        vm,
+        obj,
+        "createLinearGradient",
+        Box::new(c2d_create_linear_gradient),
+    )?;
+    define_method(vm, obj, "save", Box::new(c2d_noop))?;
+    define_method(vm, obj, "restore", Box::new(c2d_noop))?;
+    define_method(vm, obj, "translate", Box::new(c2d_noop))?;
+    define_method(vm, obj, "rotate", Box::new(c2d_noop))?;
+    define_method(vm, obj, "scale", Box::new(c2d_noop))?;
+    define_method(vm, obj, "clip", Box::new(c2d_noop))?;
+    define_method(vm, obj, "setLineDash", Box::new(c2d_noop))?;
+    define_method(vm, obj, "arcTo", Box::new(c2d_arc_to))?;
+    define_method(vm, obj, "ellipse", Box::new(c2d_ellipse))?;
+    define_method(vm, obj, "rect", Box::new(c2d_rect))?;
+    define_method(vm, obj, "closePath", Box::new(c2d_close_path))?;
+    define_method(vm, obj, "fill", Box::new(c2d_fill))?;
+    define_method(vm, obj, "stroke", Box::new(c2d_stroke))?;
+    define_method(vm, obj, "getImageData", Box::new(c2d_get_image_data))?;
+    define_method(vm, obj, "putImageData", Box::new(c2d_put_image_data))?;
+    define_method(vm, obj, "drawImage", Box::new(c2d_draw_image))?;
+    Ok(())
 }
 
 fn with_canvas_mut<R>(
-    this: &JsValue,
-    ctx: &Context,
-    f: impl FnOnce(&mut Canvas2D) -> JsResult<R>,
-) -> JsResult<R> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid CanvasRenderingContext2D"))?;
-    let handle = obj
-        .downcast_ref::<CanvasCtxHandle>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid CanvasRenderingContext2D"))?;
+    vm: &mut Vm,
+    this: JsValue,
+    f: impl FnOnce(&mut Canvas2D) -> EcmaResult<R>,
+) -> EcmaResult<R> {
+    let handle = get_this_data::<CanvasCtxHandle>(vm, this)
+        .ok_or_else(|| type_error("invalid CanvasRenderingContext2D"))?;
     let key = (handle.slot, handle.generation);
-    let store = ctx
-        .get_data::<CanvasStore>()
-        .ok_or_else(|| JsNativeError::error().with_message("canvas store not initialized"))?;
-    let mut map = store
+    let store = get_vm_data_mut::<CanvasStore>(vm)
+        .ok_or_else(|| type_error("canvas store not initialized"))?;
+    let canvas = store
         .surfaces
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("canvas store re-entrancy error"))?;
-    let canvas = map
         .get_mut(&key)
-        .ok_or_else(|| JsNativeError::error().with_message("canvas surface not found"))?;
+        .ok_or_else(|| type_error("canvas surface not found"))?;
     f(canvas)
 }
 
-fn c2d_get_fill_style(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let s = with_canvas_mut(this, ctx, |c| Ok(c.fill_style().to_owned()))?;
-    Ok(JsString::from(s).into())
-}
-
-fn read_paint_style(args: &[JsValue], label: &str, ctx: &mut Context) -> JsResult<String> {
-    let val = args.get_or_undefined(0);
-    if let Some(obj) = val.as_object()
-        && let Ok(stop) = obj.get(js_string!("__axp_last_color"), ctx)
-        && stop.is_string()
-    {
-        return Ok(stop.to_string(ctx)?.to_std_string_escaped());
+fn read_paint_style(vm: &mut Vm, args: &[JsValue], label: &str) -> EcmaResult<String> {
+    if let Some(obj) = arg(args, 0).as_handle() {
+        let stop = get_prop(vm, obj, "__axp_last_color")?;
+        if stop.is_string() {
+            return Ok(vm.format_value(stop));
+        }
     }
-    read_str_arg(args, 0, label, ctx)
+    read_str_arg(vm, args, 0, label)
 }
 
-fn c2d_set_fill_style(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let s = read_paint_style(args, "fillStyle", ctx)?;
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_get_fill_style(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = with_canvas_mut(vm, this, |c| Ok(c.fill_style().to_owned()))?;
+    js_str(vm, &s)
+}
+
+fn c2d_set_fill_style(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = read_paint_style(vm, args, "fillStyle")?;
+    with_canvas_mut(vm, this, |c| {
         c.set_fill_style(&s);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_get_stroke_style(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let s = with_canvas_mut(this, ctx, |c| Ok(c.stroke_style().to_owned()))?;
-    Ok(JsString::from(s).into())
+fn c2d_get_stroke_style(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = with_canvas_mut(vm, this, |c| Ok(c.stroke_style().to_owned()))?;
+    js_str(vm, &s)
 }
 
-fn c2d_set_stroke_style(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let s = read_paint_style(args, "strokeStyle", ctx)?;
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_set_stroke_style(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = read_paint_style(vm, args, "strokeStyle")?;
+    with_canvas_mut(vm, this, |c| {
         c.set_stroke_style(&s);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_noop(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::undefined())
+fn c2d_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_undef())
 }
 
-fn c2d_quadratic_curve_to(
-    this: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let x = args.get_or_undefined(2).to_number(ctx).unwrap_or(0.0);
-    let y = args.get_or_undefined(3).to_number(ctx).unwrap_or(0.0);
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_quadratic_curve_to(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let x = arg_f64(vm, args, 2).unwrap_or(0.0);
+    let y = arg_f64(vm, args, 3).unwrap_or(0.0);
+    with_canvas_mut(vm, this, |c| {
         c.line_to(x, y);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_bezier_curve_to(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let x = args.get_or_undefined(4).to_number(ctx).unwrap_or(0.0);
-    let y = args.get_or_undefined(5).to_number(ctx).unwrap_or(0.0);
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_bezier_curve_to(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let x = arg_f64(vm, args, 4).unwrap_or(0.0);
+    let y = arg_f64(vm, args, 5).unwrap_or(0.0);
+    with_canvas_mut(vm, this, |c| {
         c.line_to(x, y);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_arc_to(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let x2 = args.get_or_undefined(2).to_number(ctx).unwrap_or(0.0);
-    let y2 = args.get_or_undefined(3).to_number(ctx).unwrap_or(0.0);
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_arc_to(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let x2 = arg_f64(vm, args, 2).unwrap_or(0.0);
+    let y2 = arg_f64(vm, args, 3).unwrap_or(0.0);
+    with_canvas_mut(vm, this, |c| {
         c.line_to(x2, y2);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_ellipse(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let x = args.get_or_undefined(0).to_number(ctx)?;
-    let y = args.get_or_undefined(1).to_number(ctx)?;
-    let rx = args.get_or_undefined(2).to_number(ctx)?;
-    let ry = args.get_or_undefined(3).to_number(ctx)?;
-    let start = args.get_or_undefined(5).to_number(ctx)?;
-    let end = args.get_or_undefined(6).to_number(ctx)?;
-    let anticlockwise = args.get_or_undefined(7).to_boolean();
+fn c2d_ellipse(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let x = arg_f64(vm, args, 0).unwrap_or(f64::NAN);
+    let y = arg_f64(vm, args, 1).unwrap_or(f64::NAN);
+    let rx = arg_f64(vm, args, 2).unwrap_or(f64::NAN);
+    let ry = arg_f64(vm, args, 3).unwrap_or(f64::NAN);
+    let start = arg_f64(vm, args, 5).unwrap_or(f64::NAN);
+    let end = arg_f64(vm, args, 6).unwrap_or(f64::NAN);
+    let anticlockwise = arg_bool(vm, args, 7);
     let r = if rx.is_finite() && ry.is_finite() {
         rx.max(ry)
     } else {
         rx
     };
-    with_canvas_mut(this, ctx, |c| {
+    with_canvas_mut(vm, this, |c| {
         c.arc(x, y, r, start, end, anticlockwise);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_rect(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let (x, y, w, h) = read_rect_args(args, ctx)?;
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_rect(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (x, y, w, h) = read_rect_args(vm, args);
+    with_canvas_mut(vm, this, |c| {
         c.move_to(x, y);
         c.line_to(x + w, y);
         c.line_to(x + w, y + h);
@@ -430,283 +334,264 @@ fn c2d_rect(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         c.close_path();
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
 fn c2d_create_linear_gradient(
-    _this: &JsValue,
+    vm: &mut Vm,
+    _this: JsValue,
     _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let grad = ObjectInitializer::new(ctx)
-        .property(
-            js_string!("__axp_last_color"),
-            js_string!("#000"),
-            Attribute::all(),
-        )
-        .function(
-            NativeFunction::from_fn_ptr(grad_add_color_stop),
-            js_string!("addColorStop"),
-            2,
-        )
-        .build();
-    Ok(grad.into())
+) -> EcmaResult<JsValue> {
+    let grad = alloc_object(vm)?;
+    let black = js_str(vm, "#000")?;
+    set_prop(vm, grad, "__axp_last_color", black)?;
+    define_method(vm, grad, "addColorStop", Box::new(grad_add_color_stop))?;
+    Ok(JsValue::from_handle(grad))
 }
 
-fn grad_add_color_stop(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    if let Some(obj) = this.as_object() {
-        let color = args.get_or_undefined(1).to_string(ctx)?;
-        let _ = obj.set(js_string!("__axp_last_color"), color, false, ctx);
+fn grad_add_color_stop(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(obj) = this.as_handle() {
+        let color = js_str(vm, &arg_str(vm, args, 1))?;
+        set_prop(vm, obj, "__axp_last_color", color)?;
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_get_line_width(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let w = with_canvas_mut(this, ctx, |c| Ok(c.line_width()))?;
-    Ok(JsValue::from(w))
+fn c2d_get_line_width(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let w = with_canvas_mut(vm, this, |c| Ok(c.line_width()))?;
+    Ok(js_num(w))
 }
 
-fn c2d_set_line_width(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let w = args.get_or_undefined(0).to_number(ctx)?;
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_set_line_width(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let w = arg_f64(vm, args, 0).unwrap_or(f64::NAN);
+    with_canvas_mut(vm, this, |c| {
         c.set_line_width(w);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_get_global_alpha(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let a = with_canvas_mut(this, ctx, |c| Ok(c.global_alpha()))?;
-    Ok(JsValue::from(a))
+fn c2d_get_global_alpha(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let a = with_canvas_mut(vm, this, |c| Ok(c.global_alpha()))?;
+    Ok(js_num(a))
 }
 
-fn c2d_set_global_alpha(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let a = args.get_or_undefined(0).to_number(ctx)?;
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_set_global_alpha(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let a = arg_f64(vm, args, 0).unwrap_or(f64::NAN);
+    with_canvas_mut(vm, this, |c| {
         c.set_global_alpha(a);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_arc(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let x = args.get_or_undefined(0).to_number(ctx)?;
-    let y = args.get_or_undefined(1).to_number(ctx)?;
-    let r = args.get_or_undefined(2).to_number(ctx)?;
-    let start = args.get_or_undefined(3).to_number(ctx)?;
-    let end = args.get_or_undefined(4).to_number(ctx)?;
-    let anticlockwise = args.get_or_undefined(5).to_boolean();
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_arc(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let x = arg_f64(vm, args, 0).unwrap_or(f64::NAN);
+    let y = arg_f64(vm, args, 1).unwrap_or(f64::NAN);
+    let r = arg_f64(vm, args, 2).unwrap_or(f64::NAN);
+    let start = arg_f64(vm, args, 3).unwrap_or(f64::NAN);
+    let end = arg_f64(vm, args, 4).unwrap_or(f64::NAN);
+    let anticlockwise = arg_bool(vm, args, 5);
+    with_canvas_mut(vm, this, |c| {
         c.arc(x, y, r, start, end, anticlockwise);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_put_image_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let img_obj = args
-        .get_or_undefined(0)
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("putImageData expects ImageData"))?;
-    let dx = args.get_or_undefined(1).to_i32(ctx)?;
-    let dy = args.get_or_undefined(2).to_i32(ctx)?;
-    let w = img_obj.get(js_string!("width"), ctx)?.to_u32(ctx)?;
-    let h = img_obj.get(js_string!("height"), ctx)?.to_u32(ctx)?;
+fn c2d_put_image_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let img_obj = arg(args, 0)
+        .as_handle()
+        .ok_or_else(|| type_error("putImageData expects ImageData"))?;
+    let dx = arg_f64(vm, args, 1).unwrap_or(0.0) as i32;
+    let dy = arg_f64(vm, args, 2).unwrap_or(0.0) as i32;
+    let w_val = get_prop(vm, img_obj, "width")?;
+    let h_val = get_prop(vm, img_obj, "height")?;
+    let w = vm.to_number(w_val).max(0.0) as u32;
+    let h = vm.to_number(h_val).max(0.0) as u32;
     if w == 0 || h == 0 {
-        return Err(JsNativeError::range()
-            .with_message("ImageData width and height must be non-zero")
-            .into());
+        return Err(range_error("ImageData width and height must be non-zero"));
     }
     if w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM {
-        return Err(JsNativeError::range()
-            .with_message("ImageData dimensions exceed maximum")
-            .into());
+        return Err(range_error("ImageData dimensions exceed maximum"));
     }
     let expected = w
         .checked_mul(h)
         .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| JsNativeError::range().with_message("ImageData size overflow"))?;
+        .ok_or_else(|| range_error("ImageData size overflow"))?;
     if (expected as usize) > MAX_CANVAS_BYTES {
-        return Err(JsNativeError::range()
-            .with_message("ImageData byte size exceeds maximum")
-            .into());
+        return Err(range_error("ImageData byte size exceeds maximum"));
     }
-    let data_val = img_obj.get(js_string!("data"), ctx)?;
-    let data_obj = data_val
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("ImageData.data must be array-like"))?;
-    let len = data_obj.get(js_string!("length"), ctx)?.to_u32(ctx)?;
+    let data_obj = get_prop(vm, img_obj, "data")?
+        .as_handle()
+        .ok_or_else(|| type_error("ImageData.data must be array-like"))?;
+    let len_val = get_prop(vm, data_obj, "length")?;
+    let len = vm.to_number(len_val).max(0.0) as u32;
     if len < expected {
-        return Err(JsNativeError::range()
-            .with_message("ImageData.data length too short")
-            .into());
+        return Err(range_error("ImageData.data length too short"));
     }
     let mut bytes = Vec::with_capacity(expected as usize);
     for idx in 0..expected {
-        let v = data_obj.get(idx, ctx)?.to_u32(ctx)?;
-        bytes.push(v.min(255) as u8);
+        let v = get_prop(vm, data_obj, &idx.to_string())?;
+        bytes.push(vm.to_number(v).clamp(0.0, 255.0) as u8);
     }
-    with_canvas_mut(this, ctx, |c| {
+    with_canvas_mut(vm, this, |c| {
         c.put_image_data(w, h, &bytes, dx, dy);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn read_rect_args(args: &[JsValue], ctx: &mut Context) -> JsResult<(f64, f64, f64, f64)> {
-    Ok((
-        args.get_or_undefined(0).to_number(ctx)?,
-        args.get_or_undefined(1).to_number(ctx)?,
-        args.get_or_undefined(2).to_number(ctx)?,
-        args.get_or_undefined(3).to_number(ctx)?,
-    ))
+fn read_rect_args(vm: &Vm, args: &[JsValue]) -> (f64, f64, f64, f64) {
+    (
+        arg_f64(vm, args, 0).unwrap_or(f64::NAN),
+        arg_f64(vm, args, 1).unwrap_or(f64::NAN),
+        arg_f64(vm, args, 2).unwrap_or(f64::NAN),
+        arg_f64(vm, args, 3).unwrap_or(f64::NAN),
+    )
 }
 
-fn c2d_fill_rect(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let (x, y, w, h) = read_rect_args(args, ctx)?;
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_fill_rect(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (x, y, w, h) = read_rect_args(vm, args);
+    with_canvas_mut(vm, this, |c| {
         c.fill_rect(x, y, w, h);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_stroke_rect(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let (x, y, w, h) = read_rect_args(args, ctx)?;
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_stroke_rect(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (x, y, w, h) = read_rect_args(vm, args);
+    with_canvas_mut(vm, this, |c| {
         c.stroke_rect(x, y, w, h);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_clear_rect(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let (x, y, w, h) = read_rect_args(args, ctx)?;
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_clear_rect(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (x, y, w, h) = read_rect_args(vm, args);
+    with_canvas_mut(vm, this, |c| {
         c.clear_rect(x, y, w, h);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_begin_path(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_begin_path(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    with_canvas_mut(vm, this, |c| {
         c.begin_path();
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_move_to(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let x = args.get_or_undefined(0).to_number(ctx)?;
-    let y = args.get_or_undefined(1).to_number(ctx)?;
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_move_to(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let x = arg_f64(vm, args, 0).unwrap_or(f64::NAN);
+    let y = arg_f64(vm, args, 1).unwrap_or(f64::NAN);
+    with_canvas_mut(vm, this, |c| {
         c.move_to(x, y);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_line_to(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let x = args.get_or_undefined(0).to_number(ctx)?;
-    let y = args.get_or_undefined(1).to_number(ctx)?;
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_line_to(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let x = arg_f64(vm, args, 0).unwrap_or(f64::NAN);
+    let y = arg_f64(vm, args, 1).unwrap_or(f64::NAN);
+    with_canvas_mut(vm, this, |c| {
         c.line_to(x, y);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_close_path(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_close_path(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    with_canvas_mut(vm, this, |c| {
         c.close_path();
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_fill(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_fill(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    with_canvas_mut(vm, this, |c| {
         c.fill();
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_stroke(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    with_canvas_mut(this, ctx, |c| {
+fn c2d_stroke(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    with_canvas_mut(vm, this, |c| {
         c.stroke();
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn c2d_get_image_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let sx = args.get_or_undefined(0).to_i32(ctx)?;
-    let sy = args.get_or_undefined(1).to_i32(ctx)?;
-    let sw = args.get_or_undefined(2).to_i32(ctx)?;
-    let sh = args.get_or_undefined(3).to_i32(ctx)?;
-    let img = with_canvas_mut(this, ctx, |c| {
-        c.get_image_data(sx, sy, sw, sh)
-            .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
-    })?;
-    let data_arr = JsUint8ClampedArray::from_iter(img.data, ctx)?;
-    Ok(ObjectInitializer::new(ctx)
-        .property(
-            js_string!("width"),
-            JsValue::from(img.width),
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .property(
-            js_string!("height"),
-            JsValue::from(img.height),
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .property(
-            js_string!("data"),
-            data_arr,
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .build()
-        .into())
+fn c2d_get_image_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let sx = arg_f64(vm, args, 0).unwrap_or(0.0) as i32;
+    let sy = arg_f64(vm, args, 1).unwrap_or(0.0) as i32;
+    let sw = arg_f64(vm, args, 2).unwrap_or(0.0) as i32;
+    let sh = arg_f64(vm, args, 3).unwrap_or(0.0) as i32;
+    let img_res = with_canvas_mut(vm, this, |c| Ok(c.get_image_data(sx, sy, sw, sh)))?;
+    let img = match img_res {
+        Ok(img) => img,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("tainted") || msg.contains("SecurityError") {
+                return Err(crate::js::ecmar_rt::throw_dom_exception(
+                    vm,
+                    "SecurityError",
+                    &msg,
+                ));
+            }
+            return Err(type_error(&msg));
+        }
+    };
+    let data_arr = alloc_typed_array(vm, TypedArrayKind::Uint8Clamped, img.data)?;
+    let obj = alloc_object(vm)?;
+    define_readonly_prop(vm, obj, "width", js_num(f64::from(img.width)))?;
+    define_readonly_prop(vm, obj, "height", js_num(f64::from(img.height)))?;
+    define_readonly_prop(vm, obj, "data", JsValue::from_handle(data_arr))?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn c2d_draw_image(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let img_arg = args.get_or_undefined(0);
-    if let Some(src) = extract_image_src(img_arg, ctx)?
-        && is_cross_origin_src(&src, ctx)?
+fn c2d_draw_image(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(src) = extract_image_src(vm, arg(args, 0))?
+        && is_cross_origin_src(vm, &src)?
     {
-        with_canvas_mut(this, ctx, |c| {
+        with_canvas_mut(vm, this, |c| {
             c.mark_tainted();
             Ok(())
         })?;
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn extract_image_src(val: &JsValue, ctx: &mut Context) -> JsResult<Option<String>> {
-    if let Some(handle) = read_handle_from_value(val) {
-        return with_doc_dom(ctx, handle.doc_id, |state| {
+fn extract_image_src(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<String>> {
+    if let Some(handle) = read_handle_from_value(vm, val) {
+        return with_doc_dom(vm, handle.doc_id, |state| {
             let node = state.dom.get_checked(handle.slot, handle.generation)?;
             node.attr("src").map(str::to_owned)
         });
     }
-    if let Some(obj) = val.as_object() {
-        let src_val = obj.get(js_string!("src"), ctx)?;
-        if !src_val.is_undefined() && !src_val.is_null() {
-            let src = src_val.to_string(ctx)?.to_std_string_escaped();
-            return Ok(Some(src));
+    if let Some(obj) = val.as_handle() {
+        let src_val = get_prop(vm, obj, "src")?;
+        if !src_val.is_nullish() {
+            return Ok(Some(vm.format_value(src_val)));
         }
     }
     Ok(None)
 }
 
-fn is_cross_origin_src(src: &str, ctx: &Context) -> JsResult<bool> {
+fn is_cross_origin_src(vm: &Vm, src: &str) -> EcmaResult<bool> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
-    let base = with_bridge(ctx, |state| state.base_url.clone())?;
+    let base = with_bridge(vm, |state| state.base_url.clone())?;
     let base_parsed = base.as_deref().and_then(|b| Url::parse(b).ok());
     let parsed = match Url::parse(trimmed) {
         Ok(url) => url,

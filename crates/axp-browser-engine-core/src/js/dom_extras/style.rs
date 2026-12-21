@@ -1,173 +1,153 @@
 //! Live `CSSStyleDeclaration` proxy backed by an element's inline `style` attribute.
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::JsProxy;
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, JsArgs, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
-};
+use ecmar::heap::{HeapObject, JsProxy};
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
+use crate::js::ecmar_rt::{
+    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop,
+    install_host_data_object, js_bool, js_num, js_str, js_undef,
+};
 use crate::js::element::{ElementHandle, read_handle_from_value, require_live_handle};
 use crate::js::iframe::with_doc_dom;
 
 /// Property getter for `el.style`.
 pub(crate) fn element_get_style(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    Ok(build_element_style_proxy(handle, context).into())
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let proxy = build_element_style_proxy(vm, handle)?;
+    Ok(JsValue::from_handle(proxy))
 }
 
-pub(super) fn build_element_style_proxy(handle: ElementHandle, context: &mut Context) -> JsObject {
-    let target = ObjectInitializer::with_native_data(handle, context)
-        .property(js_string!("length"), 0, Attribute::all())
-        .function(
-            NativeFunction::from_fn_ptr(style_get_property_value),
-            js_string!("getPropertyValue"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(style_set_property),
-            js_string!("setProperty"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(style_remove_property),
-            js_string!("removeProperty"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(style_item),
-            js_string!("item"),
-            1,
-        )
-        .build();
+pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> EcmaResult<Handle> {
+    let target = install_host_data_object(vm, vm.object_proto(), handle)?;
+    define_readonly_prop(vm, target, "length", js_num(0.0))?;
+    define_method(
+        vm,
+        target,
+        "getPropertyValue",
+        Box::new(style_get_property_value),
+    )?;
+    define_method(vm, target, "setProperty", Box::new(style_set_property))?;
+    define_method(
+        vm,
+        target,
+        "removeProperty",
+        Box::new(style_remove_property),
+    )?;
+    define_method(vm, target, "item", Box::new(style_item))?;
 
-    let proxy = JsProxy::builder(target)
-        .get(style_proxy_get)
-        .set(style_proxy_set)
-        .build(context);
-    JsObject::from(proxy)
+    let handler = alloc_object(vm)?;
+    define_method(vm, handler, "get", Box::new(style_proxy_get))?;
+    define_method(vm, handler, "set", Box::new(style_proxy_set))?;
+
+    vm.heap.alloc(HeapObject::Proxy(JsProxy {
+        target: JsValue::from_handle(target),
+        handler: JsValue::from_handle(handler),
+        revoked: false,
+    }))
 }
 
-fn style_proxy_get(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let target = args.get_or_undefined(0);
-    let prop = args.get_or_undefined(1);
-    let Some(target_obj) = target.as_object() else {
-        return Ok(JsValue::undefined());
+fn style_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let Some(target_obj) = target.as_handle() else {
+        return Ok(js_undef());
     };
-    let prop_str = prop.to_string(context)?.to_std_string_escaped();
+    let prop_str = arg_str(vm, args, 1);
     if matches!(
         prop_str.as_str(),
         "getPropertyValue" | "setProperty" | "removeProperty" | "item" | "length"
     ) {
-        return target_obj.get(JsString::from(prop_str), context);
+        return get_prop(vm, target_obj, &prop_str);
     }
-    let Some(handle) = read_handle_from_value(target) else {
-        return Ok(JsValue::undefined());
+    let Some(handle) = read_handle_from_value(vm, target) else {
+        return Ok(js_undef());
     };
     if prop_str == "cssText" {
-        let css = read_style_attr(&handle, context);
-        return Ok(JsString::from(css).into());
+        let css = read_style_attr(vm, &handle);
+        return js_str(vm, &css);
     }
     let kebab = camel_to_kebab(&prop_str);
-    let val = get_style_prop(&handle, &kebab, context);
+    let val = get_style_prop(vm, &handle, &kebab);
     let val = if val.is_empty() && kebab.starts_with("padding") {
         "0px".to_owned()
     } else {
         val
     };
-    Ok(JsString::from(val).into())
+    js_str(vm, &val)
 }
 
-fn style_proxy_set(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let target = args.get_or_undefined(0);
-    let prop = args.get_or_undefined(1);
-    let val = args.get_or_undefined(2);
-    let Some(handle) = read_handle_from_value(target) else {
-        return Ok(JsValue::from(false));
+fn style_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let Some(handle) = read_handle_from_value(vm, target) else {
+        return Ok(js_bool(false));
     };
-    let prop_str = prop.to_string(context)?.to_std_string_escaped();
-    let val_str = val.to_string(context)?.to_std_string_escaped();
+    let prop_str = arg_str(vm, args, 1);
+    let val_str = arg_str(vm, args, 2);
     if prop_str == "cssText" {
-        write_style_attr(&handle, val_str, context);
-        return Ok(JsValue::from(true));
+        write_style_attr(vm, &handle, val_str);
+        return Ok(js_bool(true));
     }
     let kebab = camel_to_kebab(&prop_str);
-    set_style_prop(&handle, &kebab, &val_str, context);
-    Ok(JsValue::from(true))
+    set_style_prop(vm, &handle, &kebab, &val_str);
+    Ok(js_bool(true))
 }
 
-fn style_get_property_value(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let Some(handle) = read_handle_from_value(this) else {
-        return Ok(JsString::from("").into());
+fn style_get_property_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(handle) = read_handle_from_value(vm, this) else {
+        return js_str(vm, "");
     };
-    let name = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    Ok(JsString::from(get_style_prop(&handle, &name, context)).into())
+    let name = arg_str(vm, args, 0);
+    let val = get_style_prop(vm, &handle, &name);
+    js_str(vm, &val)
 }
 
-fn style_set_property(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let Some(handle) = read_handle_from_value(this) else {
-        return Ok(JsValue::undefined());
+fn style_set_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(handle) = read_handle_from_value(vm, this) else {
+        return Ok(js_undef());
     };
-    let name = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let value = args
-        .get_or_undefined(1)
-        .to_string(context)?
-        .to_std_string_escaped();
-    set_style_prop(&handle, &name, &value, context);
-    Ok(JsValue::undefined())
+    let name = arg_str(vm, args, 0);
+    let value = arg_str(vm, args, 1);
+    set_style_prop(vm, &handle, &name, &value);
+    Ok(js_undef())
 }
 
-fn style_remove_property(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let Some(handle) = read_handle_from_value(this) else {
-        return Ok(JsString::from("").into());
+fn style_remove_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(handle) = read_handle_from_value(vm, this) else {
+        return js_str(vm, "");
     };
-    let name = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let old = get_style_prop(&handle, &name, context);
-    set_style_prop(&handle, &name, "", context);
-    Ok(JsString::from(old).into())
+    let name = arg_str(vm, args, 0);
+    let old = get_style_prop(vm, &handle, &name);
+    set_style_prop(vm, &handle, &name, "");
+    js_str(vm, &old)
 }
 
-fn style_item(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let Some(handle) = read_handle_from_value(this) else {
-        return Ok(JsString::from("").into());
+fn style_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(handle) = read_handle_from_value(vm, this) else {
+        return js_str(vm, "");
     };
-    let index = args.get_or_undefined(0).to_u32(context).unwrap_or(u32::MAX) as usize;
-    let css = read_style_attr(&handle, context);
+    let raw_idx = arg(args, 0);
+    let index = {
+        let n = vm.to_number(raw_idx);
+        if n.is_finite() && n >= 0.0 {
+            n as usize
+        } else {
+            usize::MAX
+        }
+    };
+    let css = read_style_attr(vm, &handle);
     let key = parse_declarations(&css)
         .into_iter()
         .nth(index)
         .map(|(k, _)| k)
         .unwrap_or_default();
-    Ok(JsString::from(key).into())
+    js_str(vm, &key)
 }
 
-fn read_style_attr(handle: &ElementHandle, context: &Context) -> String {
-    with_doc_dom(context, handle.doc_id, |state| {
+fn read_style_attr(vm: &Vm, handle: &ElementHandle) -> String {
+    with_doc_dom(vm, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -178,8 +158,8 @@ fn read_style_attr(handle: &ElementHandle, context: &Context) -> String {
     .unwrap_or_default()
 }
 
-fn write_style_attr(handle: &ElementHandle, css: String, context: &Context) {
-    let _ = with_doc_dom(context, handle.doc_id, |state| {
+fn write_style_attr(vm: &Vm, handle: &ElementHandle, css: String) {
+    let _ = with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
@@ -205,9 +185,9 @@ fn parse_declarations(css: &str) -> Vec<(String, String)> {
     out
 }
 
-fn get_style_prop(handle: &ElementHandle, name: &str, context: &Context) -> String {
+fn get_style_prop(vm: &Vm, handle: &ElementHandle, name: &str) -> String {
     let key = name.trim().to_ascii_lowercase();
-    let css = read_style_attr(handle, context);
+    let css = read_style_attr(vm, handle);
     parse_declarations(&css)
         .into_iter()
         .rev()
@@ -216,9 +196,9 @@ fn get_style_prop(handle: &ElementHandle, name: &str, context: &Context) -> Stri
         .unwrap_or_default()
 }
 
-fn set_style_prop(handle: &ElementHandle, name: &str, value: &str, context: &Context) {
+fn set_style_prop(vm: &Vm, handle: &ElementHandle, name: &str, value: &str) {
     let key = name.trim().to_ascii_lowercase();
-    let css = read_style_attr(handle, context);
+    let css = read_style_attr(vm, handle);
     let mut decls: Vec<(String, String)> = parse_declarations(&css)
         .into_iter()
         .filter(|(k, _)| k != &key)
@@ -231,7 +211,7 @@ fn set_style_prop(handle: &ElementHandle, name: &str, value: &str, context: &Con
         .map(|(k, v)| format!("{k}: {v}"))
         .collect::<Vec<_>>()
         .join("; ");
-    write_style_attr(handle, next, context);
+    write_style_attr(vm, handle, next);
 }
 
 fn camel_to_kebab(name: &str) -> String {

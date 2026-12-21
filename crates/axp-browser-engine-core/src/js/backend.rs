@@ -4,10 +4,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use boa_engine::Context;
+use ecmar::Vm;
 
 use crate::error::CoreEngineError;
 use crate::js::dom_bridge::JsPendingFetch;
+use crate::js::ecmar_rt::configure_vm_limits;
 
 /// Default interactive cooperative slice budget in milliseconds.
 pub const DEFAULT_SLICE_INTERACTIVE_MS: u64 = 16;
@@ -281,12 +282,9 @@ fn splitmix64(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-/// Apply loop, recursion, and stack limits to a `boa_engine::Context`.
-pub(crate) fn configure_context_limits(context: &mut Context, limits: JsLimits) {
-    let runtime_limits = context.runtime_limits_mut();
-    runtime_limits.set_loop_iteration_limit(limits.max_loop_iterations);
-    runtime_limits.set_recursion_limit(limits.max_recursion_depth);
-    runtime_limits.set_stack_size_limit(limits.max_stack_size);
+/// Apply loop and recursion limits to an `ecmar::Vm`.
+pub(crate) fn configure_realm_limits(vm: &mut Vm, limits: JsLimits) {
+    configure_vm_limits(vm, limits);
 }
 
 #[cfg(test)]

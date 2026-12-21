@@ -1,21 +1,18 @@
-//! Global `Blob` constructor and bounded `blob:` object URL store.
+//! Global `Blob` constructor and bounded `blob:` object URL store for `ecmar`.
 
-use std::cell::{Cell, RefCell};
+use std::any::Any;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use boa_engine::object::builtins::{
-    AlignedVec, JsArrayBuffer, JsPromise, JsTypedArray, JsUint8Array,
-};
-use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
-};
+use ecmar::heap::{HeapObject, JsArrayBuffer, JsTypedArray, TypedArrayKind};
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
+use crate::js::ecmar_rt::{
+    arg, arg_str, define_method, define_readonly_prop, dom_exception, get_prop, get_this_data,
+    get_vm_data, get_vm_data_mut, install_host_data_object, js_num, js_str, make_resolved_promise,
+    set_prop, set_vm_data, type_error,
+};
 use crate::js::fetch_response::ResponseBlobData;
-use crate::js::web_apis::make_dom_exception_error;
 
 /// Maximum number of live `blob:` object URLs stored in one realm.
 const MAX_BLOB_URLS: usize = 1_024;
@@ -24,272 +21,243 @@ const MAX_BLOB_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum byte size assembled inside a single `Blob` constructor call (`16 MiB`).
 const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Trace, Finalize, JsData)]
-struct BlobData {
-    #[unsafe_ignore_trace]
-    bytes: Rc<Vec<u8>>,
-    #[unsafe_ignore_trace]
-    mime_type: String,
+/// Opaque backing storage attached to JS `Blob` objects.
+#[derive(Clone, Debug)]
+pub(crate) struct BlobData {
+    pub(crate) bytes: Rc<Vec<u8>>,
+    pub(crate) mime_type: String,
 }
 
-#[derive(Default, Trace, Finalize, JsData)]
+impl HostData for BlobData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Default)]
 struct BlobStore {
-    #[unsafe_ignore_trace]
-    blobs: RefCell<HashMap<String, (Vec<u8>, String)>>,
-    #[unsafe_ignore_trace]
-    total_bytes: Cell<usize>,
-    #[unsafe_ignore_trace]
-    next_id: Cell<u64>,
+    blobs: HashMap<String, (Vec<u8>, String)>,
+    total_bytes: usize,
+    next_id: u64,
 }
 
 /// Look up a `blob:` URL created via `URL.createObjectURL(blob)`.
-pub(crate) fn lookup_blob(context: &Context, url: &str) -> Option<(Vec<u8>, String)> {
-    context
-        .get_data::<BlobStore>()?
-        .blobs
-        .try_borrow()
-        .ok()?
-        .get(url)
-        .cloned()
+#[must_use]
+pub(crate) fn lookup_blob(vm: &Vm, url: &str) -> Option<(Vec<u8>, String)> {
+    get_vm_data::<BlobStore>(vm)?.blobs.get(url).cloned()
 }
 
-/// Return a cloned snapshot of all live `blob:` URLs registered in `context`.
-pub(crate) fn snapshot_blobs(context: &Context) -> HashMap<String, (Vec<u8>, String)> {
-    context
-        .get_data::<BlobStore>()
-        .and_then(|store| store.blobs.try_borrow().ok())
-        .map(|map| map.clone())
+/// Return a cloned snapshot of all live `blob:` URLs registered in `vm`.
+#[must_use]
+pub(crate) fn snapshot_blobs(vm: &Vm) -> HashMap<String, (Vec<u8>, String)> {
+    get_vm_data::<BlobStore>(vm)
+        .map(|store| store.blobs.clone())
         .unwrap_or_default()
 }
 
 /// Register the global `Blob` constructor.
-pub(crate) fn install_blob_api(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
-    context.insert_data(BlobStore::default());
-    let ctor = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(blob_ctor))
-        .name(js_string!("Blob"))
-        .length(0)
-        .constructor(true)
-        .build();
-    window_obj.set(js_string!("Blob"), ctor.clone(), false, context)?;
-    context.register_global_property(js_string!("Blob"), ctor, Attribute::all())?;
+pub(crate) fn install_blob_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    set_vm_data(vm, BlobStore::default());
+    let (ctor_handle, _proto) = vm.create_constructor(Box::new(blob_ctor))?;
+    let ctor_val = JsValue::from_handle(ctor_handle);
+    set_prop(vm, window, "Blob", ctor_val)?;
+    vm.set_global("Blob", ctor_val);
     Ok(())
+}
+
+/// Alias for [`install_blob_api`].
+#[allow(dead_code)]
+pub(crate) fn install_blob_constructor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    install_blob_api(vm, window)
 }
 
 /// Register a `Blob` or `ResponseBlobData` object as a `blob:` URL if `obj` matches.
 ///
 /// Returns `Ok(None)` when `obj` is not a blob-backed object.
-pub(crate) fn register_blob_url(obj: &JsObject, context: &mut Context) -> JsResult<Option<String>> {
-    let blob_entry = obj
-        .downcast_ref::<BlobData>()
+pub(crate) fn register_blob_url(vm: &mut Vm, obj: Handle) -> EcmaResult<Option<String>> {
+    let entry = vm
+        .host_data::<BlobData>(obj)
         .map(|b| (b.bytes.as_ref().clone(), b.mime_type.clone()))
         .or_else(|| {
-            obj.downcast_ref::<ResponseBlobData>()
+            vm.host_data::<ResponseBlobData>(obj)
                 .map(|b| (b.bytes.clone(), b.content_type.clone()))
         });
-    let Some(entry) = blob_entry else {
+    let Some(entry) = entry else {
         return Ok(None);
     };
     let added = entry.0.len();
-    let url = {
-        let store = context
-            .get_data::<BlobStore>()
-            .ok_or_else(|| JsNativeError::error().with_message("blob store not initialized"))?;
-        let mut map = store
-            .blobs
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("blob store re-entrancy error"))?;
-        let next_total = store.total_bytes.get().saturating_add(added);
-        if map.len() >= MAX_BLOB_URLS || next_total > MAX_BLOB_TOTAL_BYTES {
-            None
-        } else {
-            let id = store.next_id.get().wrapping_add(1);
-            store.next_id.set(id);
-            let url = format!("blob:axp://{id}");
-            store.total_bytes.set(next_total);
-            map.insert(url.clone(), entry);
-            Some(url)
-        }
-    };
-    let Some(url) = url else {
-        return Err(make_dom_exception_error(
-            context,
-            "Blob object URL quota exceeded",
+    let store =
+        get_vm_data_mut::<BlobStore>(vm).ok_or_else(|| type_error("blob store not initialized"))?;
+    let next_total = store.total_bytes.saturating_add(added);
+    if store.blobs.len() >= MAX_BLOB_URLS || next_total > MAX_BLOB_TOTAL_BYTES {
+        return Err(dom_exception(
             "QuotaExceededError",
+            "Blob object URL quota exceeded",
         ));
-    };
+    }
+    store.next_id = store.next_id.wrapping_add(1);
+    let url = format!("blob:axp://{}", store.next_id);
+    store.total_bytes = next_total;
+    store.blobs.insert(url.clone(), entry);
     Ok(Some(url))
 }
 
 /// Revoke a `blob:` URL previously registered via [`register_blob_url`].
-pub(crate) fn revoke_blob_url(context: &Context, url: &str) {
-    if let Some(store) = context.get_data::<BlobStore>()
-        && let Ok(mut map) = store.blobs.try_borrow_mut()
-        && let Some((bytes, _)) = map.remove(url)
+pub(crate) fn revoke_blob_url(vm: &mut Vm, url: &str) {
+    if let Some(store) = get_vm_data_mut::<BlobStore>(vm)
+        && let Some((bytes, _)) = store.blobs.remove(url)
     {
-        store
-            .total_bytes
-            .set(store.total_bytes.get().saturating_sub(bytes.len()));
+        store.total_bytes = store.total_bytes.saturating_sub(bytes.len());
     }
 }
 
-fn build_blob_object(bytes: Vec<u8>, mime_type: String, context: &mut Context) -> JsObject {
+/// Construct a JS `Blob` object backed by `bytes` and `mime_type`.
+pub(crate) fn make_blob_object(
+    bytes: Vec<u8>,
+    mime_type: String,
+    vm: &mut Vm,
+) -> EcmaResult<Handle> {
     let size = bytes.len() as f64;
-    let mime_val = JsString::from(mime_type.as_str());
-    let attrs = Attribute::READONLY | Attribute::ENUMERABLE;
-    ObjectInitializer::with_native_data(
+    let obj = install_host_data_object(
+        vm,
+        vm.object_proto(),
         BlobData {
             bytes: Rc::new(bytes),
-            mime_type,
+            mime_type: mime_type.clone(),
         },
-        context,
-    )
-    .property(js_string!("size"), size, attrs)
-    .property(js_string!("type"), mime_val, attrs)
-    .function(
-        NativeFunction::from_fn_ptr(blob_text),
-        js_string!("text"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(blob_array_buffer),
-        js_string!("arrayBuffer"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(blob_bytes),
-        js_string!("bytes"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(blob_slice),
-        js_string!("slice"),
-        2,
-    )
-    .build()
+    )?;
+    let mime_val = js_str(vm, &mime_type)?;
+    define_readonly_prop(vm, obj, "size", js_num(size))?;
+    define_readonly_prop(vm, obj, "type", mime_val)?;
+    define_method(vm, obj, "text", Box::new(blob_text))?;
+    define_method(vm, obj, "arrayBuffer", Box::new(blob_array_buffer))?;
+    define_method(vm, obj, "bytes", Box::new(blob_bytes))?;
+    define_method(vm, obj, "slice", Box::new(blob_slice))?;
+    Ok(obj)
 }
 
-fn append_blob_part(val: &JsValue, out: &mut Vec<u8>, context: &mut Context) -> JsResult<()> {
-    if let Some(obj) = val.as_object() {
-        if let Some(blob) = obj.downcast_ref::<BlobData>() {
+fn append_blob_part(val: JsValue, out: &mut Vec<u8>, vm: &Vm) {
+    if let Some(handle) = val.as_handle() {
+        if let Some(blob) = vm.host_data::<BlobData>(handle) {
             out.extend_from_slice(&blob.bytes);
-            return Ok(());
+            return;
         }
-        if let Ok(ab) = JsArrayBuffer::from_object(obj.clone()) {
-            if let Some(data) = ab.data() {
-                out.extend_from_slice(&data);
+        match vm.heap.get(handle) {
+            Some(HeapObject::ArrayBuffer(ab)) => {
+                out.extend_from_slice(&ab.data);
+                return;
             }
-            return Ok(());
-        }
-        if let Ok(typed) = JsTypedArray::from_object(obj.clone()) {
-            let (len, offset) = (typed.byte_length(context)?, typed.byte_offset(context)?);
-            if let Some(buf_obj) = typed.buffer(context)?.as_object()
-                && let Ok(ab) = JsArrayBuffer::from_object(buf_obj)
-                && let Some(data) = ab.data()
-                && let Some(end) = offset.checked_add(len)
-                && let Some(slice) = data.get(offset..end)
-            {
-                out.extend_from_slice(slice);
+            Some(HeapObject::TypedArray(ta)) => {
+                let byte_len = ta.length.saturating_mul(ta.kind.byte_width());
+                if let Some(data) = vm.heap.buffer_bytes(ta.buffer)
+                    && let Some(end) = ta.byte_offset.checked_add(byte_len)
+                    && let Some(slice) = data.get(ta.byte_offset..end)
+                {
+                    out.extend_from_slice(slice);
+                }
+                return;
             }
-            return Ok(());
+            _ => {}
         }
     }
-    out.extend_from_slice(val.to_string(context)?.to_std_string_escaped().as_bytes());
-    Ok(())
+    out.extend_from_slice(vm.format_value(val).as_bytes());
 }
 
-fn blob_ctor(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+fn blob_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let mut bytes = Vec::new();
-    if let Some(parts_obj) = args.first().and_then(JsValue::as_object) {
-        let len = parts_obj
-            .get(js_string!("length"), context)?
-            .to_u32(context)? as usize;
+    if let Some(parts_handle) = arg(args, 0).as_handle() {
+        let len_val = get_prop(vm, parts_handle, "length")?;
+        let len = vm.to_number(len_val).max(0.0) as usize;
         for idx in 0..len {
-            append_blob_part(&parts_obj.get(idx, context)?, &mut bytes, context)?;
+            let item = get_prop(vm, parts_handle, &idx.to_string())?;
+            append_blob_part(item, &mut bytes, vm);
             if bytes.len() > MAX_BLOB_BYTES {
-                return Err(make_dom_exception_error(
-                    context,
-                    "Blob byte quota (16 MiB) exceeded",
+                return Err(dom_exception(
                     "QuotaExceededError",
+                    "Blob byte quota (16 MiB) exceeded",
                 ));
             }
         }
     }
-    let mime_type = match args.get(1).and_then(JsValue::as_object) {
+    let mime_type = match arg(args, 1).as_handle() {
         Some(opts) => {
-            let t = opts.get(js_string!("type"), context)?;
+            let t = get_prop(vm, opts, "type")?;
             if t.is_undefined() {
                 String::new()
             } else {
-                t.to_string(context)?
-                    .to_std_string_escaped()
-                    .to_ascii_lowercase()
+                vm.format_value(t).to_ascii_lowercase()
             }
         }
         None => String::new(),
     };
-    Ok(build_blob_object(bytes, mime_type, context).into())
+    let obj = make_blob_object(bytes, mime_type, vm)?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn read_blob_data(this: &JsValue) -> JsResult<(Vec<u8>, String)> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid Blob receiver"))?;
-    let data = obj
-        .downcast_ref::<BlobData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid Blob receiver"))?;
+fn read_blob_data(vm: &Vm, this: JsValue) -> EcmaResult<(Vec<u8>, String)> {
+    let data =
+        get_this_data::<BlobData>(vm, this).ok_or_else(|| type_error("invalid Blob receiver"))?;
     Ok((data.bytes.as_ref().clone(), data.mime_type.clone()))
 }
 
-fn blob_text(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (bytes, _) = read_blob_data(this)?;
-    Ok(JsPromise::resolve(
-        JsString::from(String::from_utf8_lossy(&bytes).into_owned()),
-        context,
-    )
-    .into())
+fn blob_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (bytes, _) = read_blob_data(vm, this)?;
+    let text = js_str(vm, &String::from_utf8_lossy(&bytes))?;
+    make_resolved_promise(vm, text)
 }
 
-fn blob_array_buffer(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let (bytes, _) = read_blob_data(this)?;
-    let ab = JsArrayBuffer::from_byte_block(AlignedVec::from_iter(0, bytes), context)?;
-    Ok(JsPromise::resolve(ab, context).into())
+fn blob_array_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (bytes, _) = read_blob_data(vm, this)?;
+    let ab = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
+        data: bytes,
+        max_byte_length: None,
+    }))?;
+    make_resolved_promise(vm, JsValue::from_handle(ab))
 }
 
-fn blob_bytes(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (bytes, _) = read_blob_data(this)?;
-    Ok(JsPromise::resolve(JsUint8Array::from_iter(bytes, context)?, context).into())
+fn blob_bytes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (bytes, _) = read_blob_data(vm, this)?;
+    let length = bytes.len();
+    let buffer = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
+        data: bytes,
+        max_byte_length: None,
+    }))?;
+    let ta = vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
+        kind: TypedArrayKind::Uint8,
+        buffer,
+        byte_offset: 0,
+        length,
+    }))?;
+    make_resolved_promise(vm, JsValue::from_handle(ta))
 }
 
-fn blob_slice(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (bytes, orig_mime) = read_blob_data(this)?;
+fn blob_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (bytes, orig_mime) = read_blob_data(vm, this)?;
     let len = bytes.len() as i64;
-    let mut idx = |v: &JsValue, def: i64| -> i64 {
+    let resolve_idx = |v: JsValue, def: i64| -> i64 {
         if v.is_undefined() {
             return def;
         }
-        let n = v.to_number(context).unwrap_or(def as f64);
+        let n = vm.to_number(v);
         let i = if n.is_finite() { n as i64 } else { def };
         if i < 0 { (len + i).max(0) } else { i.min(len) }
     };
-    let (start, end) = (
-        idx(args.get_or_undefined(0), 0) as usize,
-        idx(args.get_or_undefined(1), len) as usize,
-    );
+    let start = resolve_idx(arg(args, 0), 0) as usize;
+    let end = resolve_idx(arg(args, 1), len) as usize;
     let sliced = if start < end {
         bytes[start..end].to_vec()
     } else {
         Vec::new()
     };
-    let mime = match args.get(2).filter(|v| !v.is_undefined()) {
-        Some(v) => v
-            .to_string(context)?
-            .to_std_string_escaped()
-            .to_ascii_lowercase(),
-        None => orig_mime,
+    let mime = if !arg(args, 2).is_undefined() {
+        arg_str(vm, args, 2).to_ascii_lowercase()
+    } else {
+        orig_mime
     };
-    Ok(build_blob_object(sliced, mime, context).into())
+    let obj = make_blob_object(sliced, mime, vm)?;
+    Ok(JsValue::from_handle(obj))
 }

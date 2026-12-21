@@ -1,273 +1,291 @@
-//! `URL` and `URLSearchParams` Web API bindings for `boa_engine`.
+//! `URL` and `URLSearchParams` Web API bindings for `ecmar`.
 
-use std::cell::RefCell;
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::JsArray;
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
-};
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use url::{Url, form_urlencoded};
 
 use crate::js::dom_bridge::check_string_limit;
+use crate::js::ecmar_rt::{
+    alloc_array, alloc_object, arg, define_accessor, define_method, get_this_data,
+    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, range_error, set_prop,
+    type_error,
+};
 use crate::js::media_mse::{url_create_object_url, url_revoke_object_url};
 
 use super::helpers::{
-    MAX_COLLECTION_ENTRIES, collect_pairs_from_object, make_fn, max_str_bytes, read_str_arg,
+    MAX_COLLECTION_ENTRIES, collect_pairs_from_object, is_callable, max_str_bytes, read_str_arg,
     register_ctor,
 };
 
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone)]
 struct UrlData {
-    #[unsafe_ignore_trace]
     url: Rc<RefCell<Url>>,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+impl HostData for UrlData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone)]
 struct SearchParamsData {
-    #[unsafe_ignore_trace]
     entries: Rc<RefCell<Vec<(String, String)>>>,
-    #[unsafe_ignore_trace]
     parent_url: Option<Rc<RefCell<Url>>>,
 }
 
-pub(super) fn install_url_apis(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
-    register_ctor(context, window_obj, "URL", 1, url_ctor)?;
-    if let Some(url_ctor_obj) = window_obj.get(js_string!("URL"), context)?.as_object() {
-        let create_fn = make_fn(context, "createObjectURL", 1, url_create_object_url);
-        let revoke_fn = make_fn(context, "revokeObjectURL", 1, url_revoke_object_url);
-        url_ctor_obj.set(js_string!("createObjectURL"), create_fn, false, context)?;
-        url_ctor_obj.set(js_string!("revokeObjectURL"), revoke_fn, false, context)?;
+impl HostData for SearchParamsData {
+    fn as_any(&self) -> &dyn Any {
+        self
     }
-    register_ctor(
-        context,
-        window_obj,
-        "URLSearchParams",
-        0,
-        search_params_ctor,
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(super) fn install_url_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    let (url_ctor_handle, _proto) = register_ctor(vm, window, "URL", Box::new(url_ctor))?;
+    define_method(
+        vm,
+        url_ctor_handle,
+        "createObjectURL",
+        Box::new(url_create_object_url),
     )?;
+    define_method(
+        vm,
+        url_ctor_handle,
+        "revokeObjectURL",
+        Box::new(url_revoke_object_url),
+    )?;
+    let _ = register_ctor(vm, window, "URLSearchParams", Box::new(search_params_ctor))?;
     Ok(())
 }
 
-fn url_ctor(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let input = read_str_arg(args, 0, "URL", context)?;
-    let parsed = if let Some(base_val) = args.get(1).filter(|v| !v.is_undefined()) {
-        let base_str = base_val.to_string(context)?.to_std_string_escaped();
-        check_string_limit(&base_str, max_str_bytes(context)?, "URL base")?;
-        let base = Url::parse(&base_str)
-            .map_err(|_| JsNativeError::typ().with_message("Invalid base URL"))?;
-        base.join(&input)
-            .map_err(|_| JsNativeError::typ().with_message("Invalid URL"))?
+fn url_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let input = read_str_arg(vm, args, 0, "URL")?;
+    let base_arg = arg(args, 1);
+    let parsed = if !base_arg.is_undefined() {
+        let base_str = vm.format_value(base_arg);
+        check_string_limit(&base_str, max_str_bytes(vm)?, "URL base")?;
+        let base = Url::parse(&base_str).map_err(|_| type_error("Invalid base URL"))?;
+        base.join(&input).map_err(|_| type_error("Invalid URL"))?
     } else {
-        Url::parse(&input).map_err(|_| JsNativeError::typ().with_message("Invalid URL"))?
+        Url::parse(&input).map_err(|_| type_error("Invalid URL"))?
     };
-    Ok(build_url_object(Rc::new(RefCell::new(parsed)), context).into())
+    let obj = build_url_object(vm, Rc::new(RefCell::new(parsed)))?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn build_url_object(url: Rc<RefCell<Url>>, context: &mut Context) -> JsObject {
-    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let href_g = make_fn(context, "get href", 0, url_get_href);
-    let href_s = make_fn(context, "set href", 1, url_set_href);
-    let origin_g = make_fn(context, "get origin", 0, url_get_origin);
-    let proto_g = make_fn(context, "get protocol", 0, url_get_protocol);
-    let host_g = make_fn(context, "get host", 0, url_get_host);
-    let hostname_g = make_fn(context, "get hostname", 0, url_get_hostname);
-    let port_g = make_fn(context, "get port", 0, url_get_port);
-    let path_g = make_fn(context, "get pathname", 0, url_get_pathname);
-    let path_s = make_fn(context, "set pathname", 1, url_set_pathname);
-    let search_g = make_fn(context, "get search", 0, url_get_search);
-    let search_s = make_fn(context, "set search", 1, url_set_search);
-    let hash_g = make_fn(context, "get hash", 0, url_get_hash);
-    let hash_s = make_fn(context, "set hash", 1, url_set_hash);
-    let params_g = make_fn(context, "get searchParams", 0, url_get_search_params);
-
-    ObjectInitializer::with_native_data(UrlData { url }, context)
-        .accessor(js_string!("href"), Some(href_g), Some(href_s), attrs)
-        .accessor(js_string!("origin"), Some(origin_g), None, attrs)
-        .accessor(js_string!("protocol"), Some(proto_g), None, attrs)
-        .accessor(js_string!("host"), Some(host_g), None, attrs)
-        .accessor(js_string!("hostname"), Some(hostname_g), None, attrs)
-        .accessor(js_string!("port"), Some(port_g), None, attrs)
-        .accessor(js_string!("pathname"), Some(path_g), Some(path_s), attrs)
-        .accessor(js_string!("search"), Some(search_g), Some(search_s), attrs)
-        .accessor(js_string!("hash"), Some(hash_g), Some(hash_s), attrs)
-        .accessor(js_string!("searchParams"), Some(params_g), None, attrs)
-        .function(
-            NativeFunction::from_fn_ptr(url_get_href),
-            js_string!("toString"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(url_get_href),
-            js_string!("toJSON"),
-            0,
-        )
-        .build()
+fn build_url_object(vm: &mut Vm, url: Rc<RefCell<Url>>) -> EcmaResult<Handle> {
+    let obj = install_host_data_object(vm, vm.object_proto(), UrlData { url })?;
+    define_accessor(
+        vm,
+        obj,
+        "href",
+        Some(Box::new(url_get_href)),
+        Some(Box::new(url_set_href)),
+    )?;
+    define_accessor(vm, obj, "origin", Some(Box::new(url_get_origin)), None)?;
+    define_accessor(vm, obj, "protocol", Some(Box::new(url_get_protocol)), None)?;
+    define_accessor(vm, obj, "host", Some(Box::new(url_get_host)), None)?;
+    define_accessor(vm, obj, "hostname", Some(Box::new(url_get_hostname)), None)?;
+    define_accessor(vm, obj, "port", Some(Box::new(url_get_port)), None)?;
+    define_accessor(
+        vm,
+        obj,
+        "pathname",
+        Some(Box::new(url_get_pathname)),
+        Some(Box::new(url_set_pathname)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "search",
+        Some(Box::new(url_get_search)),
+        Some(Box::new(url_set_search)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "hash",
+        Some(Box::new(url_get_hash)),
+        Some(Box::new(url_set_hash)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "searchParams",
+        Some(Box::new(url_get_search_params)),
+        None,
+    )?;
+    define_method(vm, obj, "toString", Box::new(url_get_href))?;
+    define_method(vm, obj, "toJSON", Box::new(url_get_href))?;
+    Ok(obj)
 }
 
-fn with_url<R>(this: &JsValue, f: impl FnOnce(&Url) -> R) -> JsResult<R> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid URL receiver"))?;
-    let data = obj
-        .downcast_ref::<UrlData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid URL receiver"))?;
+fn with_url<R>(vm: &Vm, this: JsValue, f: impl FnOnce(&Url) -> R) -> EcmaResult<R> {
+    let data =
+        get_this_data::<UrlData>(vm, this).ok_or_else(|| type_error("invalid URL receiver"))?;
     let guard = data
         .url
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("URL re-entrancy error"))?;
+        .map_err(|_| type_error("URL re-entrancy error"))?;
     Ok(f(&guard))
 }
 
-fn with_url_mut<R>(this: &JsValue, f: impl FnOnce(&mut Url) -> JsResult<R>) -> JsResult<R> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid URL receiver"))?;
-    let data = obj
-        .downcast_ref::<UrlData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid URL receiver"))?;
+fn with_url_mut<R>(
+    vm: &Vm,
+    this: JsValue,
+    f: impl FnOnce(&mut Url) -> EcmaResult<R>,
+) -> EcmaResult<R> {
+    let data =
+        get_this_data::<UrlData>(vm, this).ok_or_else(|| type_error("invalid URL receiver"))?;
     let mut guard = data
         .url
         .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("URL re-entrancy error"))?;
+        .map_err(|_| type_error("URL re-entrancy error"))?;
     f(&mut guard)
 }
 
-fn url_get_href(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsString::from(with_url(this, |u| u.as_str().to_owned())?).into())
+fn url_get_href(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = with_url(vm, this, |u| u.as_str().to_owned())?;
+    js_str(vm, &s)
 }
 
-fn url_set_href(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let next = read_str_arg(args, 0, "URL.href", ctx)?;
-    let parsed = Url::parse(&next).map_err(|_| JsNativeError::typ().with_message("Invalid URL"))?;
-    with_url_mut(this, |u| {
+fn url_set_href(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let next = read_str_arg(vm, args, 0, "URL.href")?;
+    let parsed = Url::parse(&next).map_err(|_| type_error("Invalid URL"))?;
+    with_url_mut(vm, this, |u| {
         *u = parsed;
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn url_get_origin(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsString::from(with_url(this, |u| u.origin().ascii_serialization())?).into())
+fn url_get_origin(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = with_url(vm, this, |u| u.origin().ascii_serialization())?;
+    js_str(vm, &s)
 }
 
-fn url_get_protocol(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsString::from(with_url(this, |u| format!("{}:", u.scheme()))?).into())
+fn url_get_protocol(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = with_url(vm, this, |u| format!("{}:", u.scheme()))?;
+    js_str(vm, &s)
 }
 
-fn url_get_host(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    let host = with_url(this, |u| match (u.host_str(), u.port()) {
+fn url_get_host(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = with_url(vm, this, |u| match (u.host_str(), u.port()) {
         (Some(h), Some(p)) => format!("{h}:{p}"),
         (Some(h), None) => h.to_owned(),
         (None, _) => String::new(),
     })?;
-    Ok(JsString::from(host).into())
+    js_str(vm, &s)
 }
 
-fn url_get_hostname(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsString::from(with_url(this, |u| u.host_str().unwrap_or("").to_owned())?).into())
+fn url_get_hostname(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = with_url(vm, this, |u| u.host_str().unwrap_or("").to_owned())?;
+    js_str(vm, &s)
 }
 
-fn url_get_port(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsString::from(with_url(this, |u| {
+fn url_get_port(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = with_url(vm, this, |u| {
         u.port().map(|p| p.to_string()).unwrap_or_default()
-    })?)
-    .into())
+    })?;
+    js_str(vm, &s)
 }
 
-fn url_get_pathname(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsString::from(with_url(this, |u| u.path().to_owned())?).into())
+fn url_get_pathname(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = with_url(vm, this, |u| u.path().to_owned())?;
+    js_str(vm, &s)
 }
 
-fn url_set_pathname(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let path = read_str_arg(args, 0, "URL.pathname", ctx)?;
-    with_url_mut(this, |u| {
+fn url_set_pathname(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let path = read_str_arg(vm, args, 0, "URL.pathname")?;
+    with_url_mut(vm, this, |u| {
         u.set_path(&path);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn url_get_search(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    let s = with_url(this, |u| match u.query() {
+fn url_get_search(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = with_url(vm, this, |u| match u.query() {
         Some(q) if !q.is_empty() => format!("?{q}"),
         _ => String::new(),
     })?;
-    Ok(JsString::from(s).into())
+    js_str(vm, &s)
 }
 
-fn url_set_search(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let raw = read_str_arg(args, 0, "URL.search", ctx)?;
+fn url_set_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let raw = read_str_arg(vm, args, 0, "URL.search")?;
     let trimmed = raw.strip_prefix('?').unwrap_or(&raw);
-    with_url_mut(this, |u| {
+    with_url_mut(vm, this, |u| {
         u.set_query((!trimmed.is_empty()).then_some(trimmed));
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn url_get_hash(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    let h = with_url(this, |u| match u.fragment() {
+fn url_get_hash(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let s = with_url(vm, this, |u| match u.fragment() {
         Some(f) if !f.is_empty() => format!("#{f}"),
         _ => String::new(),
     })?;
-    Ok(JsString::from(h).into())
+    js_str(vm, &s)
 }
 
-fn url_set_hash(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let raw = read_str_arg(args, 0, "URL.hash", ctx)?;
+fn url_set_hash(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let raw = read_str_arg(vm, args, 0, "URL.hash")?;
     let trimmed = raw.strip_prefix('#').unwrap_or(&raw);
-    with_url_mut(this, |u| {
+    with_url_mut(vm, this, |u| {
         u.set_fragment((!trimmed.is_empty()).then_some(trimmed));
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn url_get_search_params(
-    this: &JsValue,
-    _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid URL receiver"))?;
-    let url_rc = obj
-        .downcast_ref::<UrlData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid URL receiver"))?
+fn url_get_search_params(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let url_rc = get_this_data::<UrlData>(vm, this)
+        .ok_or_else(|| type_error("invalid URL receiver"))?
         .url
         .clone();
-    let entries = {
-        let guard = url_rc
-            .try_borrow()
-            .map_err(|_| JsNativeError::error().with_message("URL re-entrancy error"))?;
-        guard
-            .query_pairs()
-            .take(MAX_COLLECTION_ENTRIES)
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect::<Vec<_>>()
-    };
-    Ok(build_search_params_object(entries, Some(url_rc), ctx).into())
+    let entries = url_rc
+        .try_borrow()
+        .map_err(|_| type_error("URL re-entrancy error"))?
+        .query_pairs()
+        .take(MAX_COLLECTION_ENTRIES)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect::<Vec<_>>();
+    let obj = build_search_params_object(vm, entries, Some(url_rc))?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn search_params_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+fn search_params_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let mut entries = Vec::new();
-    let max_bytes = max_str_bytes(ctx)?;
-    if let Some(init) = args.first().filter(|v| !v.is_undefined() && !v.is_null()) {
-        if let Some(obj) = init.as_object() {
-            if let Some(existing) = obj.downcast_ref::<SearchParamsData>() {
-                let guard = existing.entries.try_borrow().map_err(|_| {
-                    JsNativeError::error().with_message("URLSearchParams re-entrancy error")
-                })?;
+    let max_bytes = max_str_bytes(vm)?;
+    let init = arg(args, 0);
+    if !init.is_nullish() {
+        if let Some(obj) = init.as_handle()
+            && obj.kind() == ecmar::HeapKind::Object
+        {
+            if let Some(existing) = vm.host_data::<SearchParamsData>(obj) {
+                let guard = existing
+                    .entries
+                    .try_borrow()
+                    .map_err(|_| type_error("URLSearchParams re-entrancy error"))?;
                 entries.clone_from(&guard);
             } else {
-                collect_pairs_from_object(&obj, &mut entries, max_bytes, ctx)?;
+                collect_pairs_from_object(vm, obj, &mut entries, max_bytes)?;
             }
         } else {
-            let raw = init.to_string(ctx)?.to_std_string_escaped();
+            let raw = vm.format_value(init);
             check_string_limit(&raw, max_bytes, "URLSearchParams")?;
             let stripped = raw.strip_prefix('?').unwrap_or(&raw);
             for (k, v) in form_urlencoded::parse(stripped.as_bytes()).take(MAX_COLLECTION_ENTRIES) {
@@ -275,74 +293,37 @@ fn search_params_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
             }
         }
     }
-    Ok(build_search_params_object(entries, None, ctx).into())
+    let obj = build_search_params_object(vm, entries, None)?;
+    Ok(JsValue::from_handle(obj))
 }
 
 fn build_search_params_object(
+    vm: &mut Vm,
     entries: Vec<(String, String)>,
     parent_url: Option<Rc<RefCell<Url>>>,
-    ctx: &mut Context,
-) -> JsObject {
-    let size_getter = make_fn(ctx, "get size", 0, sp_size);
-    ObjectInitializer::with_native_data(
+) -> EcmaResult<Handle> {
+    let obj = install_host_data_object(
+        vm,
+        vm.object_proto(),
         SearchParamsData {
             entries: Rc::new(RefCell::new(entries)),
             parent_url,
         },
-        ctx,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(sp_append),
-        js_string!("append"),
-        2,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(sp_delete),
-        js_string!("delete"),
-        1,
-    )
-    .function(NativeFunction::from_fn_ptr(sp_get), js_string!("get"), 1)
-    .function(
-        NativeFunction::from_fn_ptr(sp_get_all),
-        js_string!("getAll"),
-        1,
-    )
-    .function(NativeFunction::from_fn_ptr(sp_has), js_string!("has"), 1)
-    .function(NativeFunction::from_fn_ptr(sp_set), js_string!("set"), 2)
-    .function(NativeFunction::from_fn_ptr(sp_sort), js_string!("sort"), 0)
-    .function(
-        NativeFunction::from_fn_ptr(sp_to_string),
-        js_string!("toString"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(sp_for_each),
-        js_string!("forEach"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(sp_entries),
-        js_string!("entries"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(sp_entries),
-        boa_engine::JsSymbol::iterator(),
-        0,
-    )
-    .function(NativeFunction::from_fn_ptr(sp_keys), js_string!("keys"), 0)
-    .function(
-        NativeFunction::from_fn_ptr(sp_values),
-        js_string!("values"),
-        0,
-    )
-    .accessor(
-        js_string!("size"),
-        Some(size_getter),
-        None,
-        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-    )
-    .build()
+    )?;
+    define_method(vm, obj, "append", Box::new(sp_append))?;
+    define_method(vm, obj, "delete", Box::new(sp_delete))?;
+    define_method(vm, obj, "get", Box::new(sp_get))?;
+    define_method(vm, obj, "getAll", Box::new(sp_get_all))?;
+    define_method(vm, obj, "has", Box::new(sp_has))?;
+    define_method(vm, obj, "set", Box::new(sp_set))?;
+    define_method(vm, obj, "sort", Box::new(sp_sort))?;
+    define_method(vm, obj, "toString", Box::new(sp_to_string))?;
+    define_method(vm, obj, "forEach", Box::new(sp_for_each))?;
+    define_method(vm, obj, "entries", Box::new(sp_entries))?;
+    define_method(vm, obj, "keys", Box::new(sp_keys))?;
+    define_method(vm, obj, "values", Box::new(sp_values))?;
+    define_accessor(vm, obj, "size", Some(Box::new(sp_size)), None)?;
+    Ok(obj)
 }
 
 fn sync_parent_url(data: &SearchParamsData, entries: &[(String, String)]) {
@@ -367,90 +348,89 @@ fn serialize_search_params(entries: &[(String, String)]) -> String {
 }
 
 fn with_sp<R>(
-    this: &JsValue,
+    vm: &Vm,
+    this: JsValue,
     mutate: bool,
-    f: impl FnOnce(&mut Vec<(String, String)>) -> JsResult<R>,
-) -> JsResult<R> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid URLSearchParams receiver"))?;
-    let data = obj
-        .downcast_ref::<SearchParamsData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid URLSearchParams receiver"))?;
+    f: impl FnOnce(&mut Vec<(String, String)>) -> EcmaResult<R>,
+) -> EcmaResult<R> {
+    let data = get_this_data::<SearchParamsData>(vm, this)
+        .ok_or_else(|| type_error("invalid URLSearchParams receiver"))?;
     let mut entries = data
         .entries
         .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("URLSearchParams re-entrancy error"))?;
+        .map_err(|_| type_error("URLSearchParams re-entrancy error"))?;
     let res = f(&mut entries)?;
     if mutate {
-        sync_parent_url(&data, &entries);
+        sync_parent_url(data, &entries);
     }
     Ok(res)
 }
 
-fn sp_append(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "param name", ctx)?;
-    let v = read_str_arg(args, 1, "param value", ctx)?;
-    with_sp(this, true, |entries| {
+fn sp_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "param name")?;
+    let v = read_str_arg(vm, args, 1, "param value")?;
+    with_sp(vm, this, true, |entries| {
         if entries.len() >= MAX_COLLECTION_ENTRIES {
-            return Err(JsNativeError::range()
-                .with_message("URLSearchParams entry limit exceeded")
-                .into());
+            return Err(range_error("URLSearchParams entry limit exceeded"));
         }
         entries.push((k, v));
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn sp_delete(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "param name", ctx)?;
-    with_sp(this, true, |entries| {
+fn sp_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "param name")?;
+    with_sp(vm, this, true, |entries| {
         entries.retain(|(ek, _)| ek != &k);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn sp_get(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "param name", ctx)?;
-    let found = with_sp(this, false, |entries| {
+fn sp_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "param name")?;
+    let found = with_sp(vm, this, false, |entries| {
         Ok(entries
             .iter()
             .find(|(ek, _)| ek == &k)
             .map(|(_, v)| v.clone()))
     })?;
-    Ok(found.map_or_else(JsValue::null, |v| JsString::from(v).into()))
+    match found {
+        Some(v) => js_str(vm, &v),
+        None => Ok(js_null()),
+    }
 }
 
-fn sp_get_all(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "param name", ctx)?;
-    let vals = with_sp(this, false, |entries| {
+fn sp_get_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "param name")?;
+    let vals = with_sp(vm, this, false, |entries| {
         Ok(entries
             .iter()
             .filter(|(ek, _)| ek == &k)
             .map(|(_, v)| v.clone())
             .collect::<Vec<_>>())
     })?;
-    let arr = JsArray::new(ctx);
+    let mut elems = Vec::with_capacity(vals.len());
     for v in vals {
-        arr.push(JsString::from(v), ctx)?;
+        elems.push(js_str(vm, &v)?);
     }
-    Ok(arr.into())
+    let arr = alloc_array(vm, elems)?;
+    Ok(JsValue::from_handle(arr))
 }
 
-fn sp_has(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "param name", ctx)?;
-    let found = with_sp(this, false, |entries| {
+fn sp_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "param name")?;
+    let found = with_sp(vm, this, false, |entries| {
         Ok(entries.iter().any(|(ek, _)| ek == &k))
     })?;
-    Ok(JsValue::from(found))
+    Ok(js_bool(found))
 }
 
-fn sp_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "param name", ctx)?;
-    let v = read_str_arg(args, 1, "param value", ctx)?;
-    with_sp(this, true, |entries| {
+fn sp_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "param name")?;
+    let v = read_str_arg(vm, args, 1, "param value")?;
+    with_sp(vm, this, true, |entries| {
         if let Some(pos) = entries.iter().position(|(ek, _)| ek == &k) {
             entries[pos].1 = v;
             let mut seen = false;
@@ -467,53 +447,46 @@ fn sp_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVal
             return Ok(());
         }
         if entries.len() >= MAX_COLLECTION_ENTRIES {
-            return Err(JsNativeError::range()
-                .with_message("URLSearchParams entry limit exceeded")
-                .into());
+            return Err(range_error("URLSearchParams entry limit exceeded"));
         }
         entries.push((k, v));
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn sp_sort(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    with_sp(this, true, |entries| {
+fn sp_sort(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    with_sp(vm, this, true, |entries| {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn sp_to_string(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    let out = with_sp(this, false, |entries| Ok(serialize_search_params(entries)))?;
-    Ok(JsString::from(out).into())
+fn sp_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let out = with_sp(vm, this, false, |entries| {
+        Ok(serialize_search_params(entries))
+    })?;
+    js_str(vm, &out)
 }
 
-fn sp_size(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    let len = with_sp(this, false, |entries| Ok(entries.len()))?;
-    Ok(JsValue::from(len as f64))
+fn sp_size(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let len = with_sp(vm, this, false, |entries| Ok(entries.len()))?;
+    Ok(js_num(len as f64))
 }
 
-fn sp_for_each(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let cb = args
-        .get_or_undefined(0)
-        .as_object()
-        .filter(|o| o.is_callable())
-        .ok_or_else(|| JsNativeError::typ().with_message("forEach requires a callable"))?;
-    let snapshot = with_sp(this, false, |entries| Ok(entries.clone()))?;
-    for (k, v) in snapshot {
-        cb.call(
-            &JsValue::undefined(),
-            &[
-                JsString::from(v).into(),
-                JsString::from(k).into(),
-                this.clone(),
-            ],
-            ctx,
-        )?;
+fn sp_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let cb = arg(args, 0);
+    if !is_callable(vm, cb) {
+        return Err(type_error("forEach requires a callable"));
     }
-    Ok(JsValue::undefined())
+    let snapshot = with_sp(vm, this, false, |entries| Ok(entries.clone()))?;
+    for (k, v) in snapshot {
+        let v_js = js_str(vm, &v)?;
+        let k_js = js_str(vm, &k)?;
+        let _ = vm.call_value(cb, js_undef(), &[v_js, k_js, this])?;
+    }
+    Ok(js_undef())
 }
 
 #[derive(Clone, Copy)]
@@ -523,82 +496,79 @@ enum SpIterKind {
     Values,
 }
 
-#[derive(Trace, Finalize, JsData)]
 struct SpIterState {
-    #[unsafe_ignore_trace]
     items: Vec<(String, String)>,
-    #[unsafe_ignore_trace]
-    index: std::cell::Cell<usize>,
-    #[unsafe_ignore_trace]
+    index: Cell<usize>,
     kind: SpIterKind,
 }
 
-fn build_sp_iterator(this: &JsValue, kind: SpIterKind, ctx: &mut Context) -> JsResult<JsValue> {
-    let snapshot = with_sp(this, false, |entries| Ok(entries.clone()))?;
+impl HostData for SpIterState {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn build_sp_iterator(vm: &mut Vm, this: JsValue, kind: SpIterKind) -> EcmaResult<JsValue> {
+    let snapshot = with_sp(vm, this, false, |entries| Ok(entries.clone()))?;
     let state = SpIterState {
         items: snapshot,
-        index: std::cell::Cell::new(0),
+        index: Cell::new(0),
         kind,
     };
-    let iter_symbol = boa_engine::JsSymbol::iterator();
-    let obj = ObjectInitializer::with_native_data(state, ctx)
-        .function(
-            NativeFunction::from_fn_ptr(sp_iter_next),
-            js_string!("next"),
-            0,
-        )
-        .function(NativeFunction::from_fn_ptr(sp_iter_self), iter_symbol, 0)
-        .build();
-    Ok(obj.into())
+    let obj = install_host_data_object(vm, vm.object_proto(), state)?;
+    define_method(vm, obj, "next", Box::new(sp_iter_next))?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn sp_iter_self(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(this.clone())
-}
-
-fn sp_iter_next(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid iterator receiver"))?;
-    let state = obj
-        .downcast_ref::<SpIterState>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid iterator receiver"))?;
-    let idx = state.index.get();
-    let result_attrs = Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    if idx >= state.items.len() {
-        let done_obj = ObjectInitializer::new(ctx)
-            .property(js_string!("value"), JsValue::undefined(), result_attrs)
-            .property(js_string!("done"), true, result_attrs)
-            .build();
-        return Ok(done_obj.into());
-    }
-    state.index.set(idx + 1);
-    let (ref k, ref v) = state.items[idx];
-    let val: JsValue = match state.kind {
-        SpIterKind::Entries => {
-            let pair = JsArray::new(ctx);
-            pair.push(JsString::from(k.as_str()), ctx)?;
-            pair.push(JsString::from(v.as_str()), ctx)?;
-            pair.into()
+fn sp_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (done, kind, pair) = {
+        let state = get_this_data::<SpIterState>(vm, this)
+            .ok_or_else(|| type_error("invalid iterator receiver"))?;
+        let idx = state.index.get();
+        if idx >= state.items.len() {
+            (true, state.kind, None)
+        } else {
+            state.index.set(idx + 1);
+            (false, state.kind, Some(state.items[idx].clone()))
         }
-        SpIterKind::Keys => JsString::from(k.as_str()).into(),
-        SpIterKind::Values => JsString::from(v.as_str()).into(),
     };
-    let next_obj = ObjectInitializer::new(ctx)
-        .property(js_string!("value"), val, result_attrs)
-        .property(js_string!("done"), false, result_attrs)
-        .build();
-    Ok(next_obj.into())
+    let next_obj = alloc_object(vm)?;
+    if done {
+        set_prop(vm, next_obj, "value", js_undef())?;
+        set_prop(vm, next_obj, "done", js_bool(true))?;
+        return Ok(JsValue::from_handle(next_obj));
+    }
+    let Some((k, v)) = pair else {
+        set_prop(vm, next_obj, "value", js_undef())?;
+        set_prop(vm, next_obj, "done", js_bool(true))?;
+        return Ok(JsValue::from_handle(next_obj));
+    };
+    let val = match kind {
+        SpIterKind::Entries => {
+            let k_js = js_str(vm, &k)?;
+            let v_js = js_str(vm, &v)?;
+            JsValue::from_handle(alloc_array(vm, vec![k_js, v_js])?)
+        }
+        SpIterKind::Keys => js_str(vm, &k)?,
+        SpIterKind::Values => js_str(vm, &v)?,
+    };
+    set_prop(vm, next_obj, "value", val)?;
+    set_prop(vm, next_obj, "done", js_bool(false))?;
+    Ok(JsValue::from_handle(next_obj))
 }
 
-fn sp_entries(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    build_sp_iterator(this, SpIterKind::Entries, ctx)
+fn sp_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    build_sp_iterator(vm, this, SpIterKind::Entries)
 }
 
-fn sp_keys(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    build_sp_iterator(this, SpIterKind::Keys, ctx)
+fn sp_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    build_sp_iterator(vm, this, SpIterKind::Keys)
 }
 
-fn sp_values(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    build_sp_iterator(this, SpIterKind::Values, ctx)
+fn sp_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    build_sp_iterator(vm, this, SpIterKind::Values)
 }

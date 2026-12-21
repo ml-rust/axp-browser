@@ -14,8 +14,6 @@ categories.workspace = true
 [dependencies]
 axp-browser-ipc = { workspace = true }
 axp-browser-proto = { workspace = true }
-boa_engine = { workspace = true }
-boa_gc = { workspace = true }
 cssparser = { workspace = true }
 ecmar = { workspace = true }
 getrandom = { workspace = true }

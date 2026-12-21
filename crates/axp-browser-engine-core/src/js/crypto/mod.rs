@@ -1,4 +1,4 @@
-//! Pure-Rust Web Crypto API (`crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle`).
+//! Pure-Rust Web Crypto API (`crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle`) for `ecmar`.
 
 mod aead_kdf;
 mod ecdsa;

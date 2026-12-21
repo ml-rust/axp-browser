@@ -1,4 +1,4 @@
-//! Dedicated persistent JS worker thread (`JsRealmActor`) keeping `boa_engine::Context` hot.
+//! Dedicated persistent JS worker thread (`JsRealmActor`) keeping `ecmar::Realm` hot.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

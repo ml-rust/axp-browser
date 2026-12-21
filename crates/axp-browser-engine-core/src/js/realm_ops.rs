@@ -1,16 +1,18 @@
 //! Event-loop ticking, selector clicking, module evaluation, and lifecycle helpers
 //! for [`FrameJsRealm`].
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use boa_engine::builtins::promise::PromiseState;
-use boa_engine::{JsError, Source};
+use ecmar::Vm;
 
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
 use crate::js::backend::{JsFetchResponse, JsLimits, JsRunOutcome, StoragePair, WatchdogTimer};
-use crate::js::dom_bridge::{FetchCacheKey, dispatch_lifecycle_event, with_bridge};
+use crate::js::dom_bridge::{DomBridgeState, FetchCacheKey, dispatch_lifecycle_event, with_bridge};
+use crate::js::ecmar_rt::rejected_promise_reason;
 use crate::js::events::dispatch_event_with_key;
 use crate::js::iframe::{dispatch_iframe_lifecycle_and_load, eval_child_script_in_context};
 use crate::js::iframe_lifecycle::eval_child_module_in_context;
@@ -44,7 +46,7 @@ impl FrameJsRealm {
         mut storage: Option<StoragePair<'_>>,
         fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
     ) -> (TickOutcome, Option<CoreEngineError>) {
-        if self.context.is_none() {
+        if self.realm.is_none() {
             return (TickOutcome::default(), None);
         }
         let watchdog = WatchdogTimer::new(limits);
@@ -54,34 +56,34 @@ impl FrameJsRealm {
         if let Err(err) = self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache) {
             return (TickOutcome::default(), Some(err));
         }
-        let (Some(shared), Some(context)) = (self.bridge_state.as_ref(), self.context.as_mut())
-        else {
+        let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
             self.restore_dom_and_storage(dom, &mut storage);
             return (
                 TickOutcome::default(),
                 Some(CoreEngineError::Script(
-                    "JS realm context failed to initialize".to_owned(),
+                    "JS realm failed to initialize".to_owned(),
                 )),
             );
         };
+        let vm = realm.vm_mut();
         let turn_res = (|| -> Result<(), CoreEngineError> {
-            let _ = crate::js::fetch_api::resolve_pending_fetch_promises(context)
+            let _ = crate::js::fetch_api::resolve_pending_fetch_promises(vm)
                 .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
-            drain_due_timers(context, advance_ms, Some(&watchdog))?;
-            let _ = crate::js::fetch_api::resolve_pending_fetch_promises(context)
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            drain_due_timers(vm, advance_ms, Some(&watchdog))?;
+            let _ = crate::js::fetch_api::resolve_pending_fetch_promises(vm)
                 .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
-            drain_mutation_observers(context, Some(&watchdog))?;
-            let ts_ms = with_bridge(context, |state| state.elapsed_ms()).unwrap_or(0.0);
-            drain_one_raf_wave(context, ts_ms, Some(&watchdog))?;
-            drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
-            drain_mutation_observers(context, Some(&watchdog))?;
-            drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            drain_mutation_observers(vm, Some(&watchdog))?;
+            let ts_ms = with_bridge(vm, |state| state.elapsed_ms()).unwrap_or(0.0);
+            drain_one_raf_wave(vm, ts_ms, Some(&watchdog))?;
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            drain_mutation_observers(vm, Some(&watchdog))?;
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             Ok(())
         })();
-        let pending_timers = pending_timer_count(context);
-        let pending_raf = pending_raf_count(context);
+        let pending_timers = pending_timer_count(vm);
+        let pending_raf = pending_raf_count(vm);
         match self.take_turn_outcome_no_canvas(dom, &mut storage, 0, false) {
             Ok(outcome) => (
                 TickOutcome {
@@ -143,7 +145,7 @@ impl FrameJsRealm {
                 extract_javascript_href(node.attr("href")?)
             });
 
-        if self.context.is_none() {
+        if self.realm.is_none() {
             if onclick_src.is_none() && js_href_src.is_none() {
                 return (JsRunOutcome::default(), true, None);
             }
@@ -156,21 +158,21 @@ impl FrameJsRealm {
         }
 
         let watchdog = WatchdogTimer::new(limits);
-        let (Some(shared), Some(context)) = (self.bridge_state.as_ref(), self.context.as_mut())
-        else {
+        let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
             self.restore_dom_and_storage(dom, &mut storage);
             return (
                 JsRunOutcome::default(),
                 true,
                 Some(CoreEngineError::Script(
-                    "JS realm context failed to initialize".to_owned(),
+                    "JS realm failed to initialize".to_owned(),
                 )),
             );
         };
+        let vm = realm.vm_mut();
 
         let mut error: Option<CoreEngineError> =
-            onclick_src.and_then(|src| run_onclick_handler(&src, shared, context, &watchdog));
-        let prevented = match dispatch_event_with_key(handle, "click", true, true, None, context) {
+            onclick_src.and_then(|src| run_onclick_handler(&src, shared, vm, &watchdog));
+        let prevented = match dispatch_event_with_key(handle, "click", true, true, None, vm) {
             Ok(p) => p,
             Err(err) => {
                 if error.is_none() {
@@ -181,17 +183,17 @@ impl FrameJsRealm {
         };
         if !prevented
             && let Some(href_src) = js_href_src
-            && let Some(href_err) = run_onclick_handler(&href_src, shared, context, &watchdog)
+            && let Some(href_err) = run_onclick_handler(&href_src, shared, vm, &watchdog)
             && error.is_none()
         {
             error = Some(href_err);
         }
-        if let Err(err) = drain_all_microtasks_watched(shared, context, Some(&watchdog))
+        if let Err(err) = drain_all_microtasks_watched(shared, vm, Some(&watchdog))
             && error.is_none()
         {
             error = Some(err);
         }
-        if let Err(err) = drain_mutation_observers(context, Some(&watchdog))
+        if let Err(err) = drain_mutation_observers(vm, Some(&watchdog))
             && error.is_none()
         {
             error = Some(err);
@@ -221,7 +223,7 @@ impl FrameJsRealm {
         if let Err(err) = watchdog.check() {
             return (JsRunOutcome::default(), Some(err));
         }
-        let init_res = if self.context.is_none() {
+        let init_res = if self.realm.is_none() {
             self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
         } else {
             self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)
@@ -229,16 +231,16 @@ impl FrameJsRealm {
         if let Err(err) = init_res {
             return (JsRunOutcome::default(), Some(err));
         }
-        let (Some(shared), Some(context), Some(loader)) = (
+        let (Some(shared), Some(realm), Some(loader)) = (
             self.bridge_state.as_ref(),
-            self.context.as_mut(),
+            self.realm.as_mut(),
             self.module_loader.as_ref(),
         ) else {
             self.restore_dom_and_storage(dom, &mut storage);
             return (
                 JsRunOutcome::default(),
                 Some(CoreEngineError::Script(
-                    "JS realm context failed to initialize".to_owned(),
+                    "JS realm failed to initialize".to_owned(),
                 )),
             );
         };
@@ -248,7 +250,7 @@ impl FrameJsRealm {
             Some(entry_url),
             Some(loader),
             shared,
-            context,
+            realm.vm_mut(),
             Some(&watchdog),
         );
         match self.take_turn_outcome(dom, &mut storage, usize::from(res.is_ok()), false) {
@@ -266,7 +268,7 @@ impl FrameJsRealm {
         mut storage: Option<StoragePair<'_>>,
         fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
     ) -> (JsRunOutcome, Option<CoreEngineError>) {
-        if self.context.is_none() {
+        if self.realm.is_none() {
             return (JsRunOutcome::default(), None);
         }
         let watchdog = WatchdogTimer::new(limits);
@@ -276,25 +278,24 @@ impl FrameJsRealm {
         if let Err(err) = self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache) {
             return (JsRunOutcome::default(), Some(err));
         }
-        let (Some(shared), Some(context)) = (self.bridge_state.as_ref(), self.context.as_mut())
-        else {
+        let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
             self.restore_dom_and_storage(dom, &mut storage);
             return (
                 JsRunOutcome::default(),
                 Some(CoreEngineError::Script(
-                    "JS realm context failed to initialize".to_owned(),
+                    "JS realm failed to initialize".to_owned(),
                 )),
             );
         };
+        let vm = realm.vm_mut();
         let res = (|| -> Result<(), CoreEngineError> {
-            dispatch_lifecycle_event(context, "DOMContentLoaded")
+            dispatch_lifecycle_event(vm, "DOMContentLoaded")
                 .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
-            dispatch_document_load_event(context)
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
-            drain_mutation_observers(context, Some(&watchdog))?;
-            drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            dispatch_document_load_event(vm).map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            drain_mutation_observers(vm, Some(&watchdog))?;
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             Ok(())
         })();
         match self.take_turn_outcome(dom, &mut storage, 0, false) {
@@ -303,7 +304,7 @@ impl FrameJsRealm {
         }
     }
 
-    /// Execute a same-origin child `<iframe>`'s scripts in the parent context,
+    /// Execute a same-origin child `<iframe>`'s scripts in the parent realm,
     /// then dispatch child `DOMContentLoaded` + `load` and parent `iframe.onload`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_child_iframe(
@@ -322,7 +323,7 @@ impl FrameJsRealm {
         if let Err(err) = watchdog.check() {
             return (JsRunOutcome::default(), Some(err));
         }
-        let init_res = if self.context.is_none() {
+        let init_res = if self.realm.is_none() {
             self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
         } else {
             self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)
@@ -330,13 +331,12 @@ impl FrameJsRealm {
         if let Err(err) = init_res {
             return (JsRunOutcome::default(), Some(err));
         }
-        let (Some(shared), Some(context)) = (self.bridge_state.as_ref(), self.context.as_mut())
-        else {
+        let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
             self.restore_dom_and_storage(dom, &mut storage);
             return (
                 JsRunOutcome::default(),
                 Some(CoreEngineError::Script(
-                    "JS realm context failed to initialize".to_owned(),
+                    "JS realm failed to initialize".to_owned(),
                 )),
             );
         };
@@ -346,19 +346,20 @@ impl FrameJsRealm {
         {
             ldr.register_sources_from_map(&self.module_sources);
         }
+        let vm = realm.vm_mut();
         let mut scripts_executed = 0usize;
         let res = (|| -> Result<(), CoreEngineError> {
             for src in classic_scripts {
                 watchdog.check()?;
-                eval_child_script_in_context(context, iframe_slot, generation, src)
+                eval_child_script_in_context(vm, iframe_slot, generation, src)
                     .map_err(|e| CoreEngineError::Script(e.to_string()))?;
                 scripts_executed = scripts_executed.saturating_add(1);
-                drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
+                drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             }
             for (entry_url, src) in module_entries {
                 watchdog.check()?;
                 eval_child_module_in_context(
-                    context,
+                    vm,
                     iframe_slot,
                     generation,
                     entry_url,
@@ -368,14 +369,14 @@ impl FrameJsRealm {
                     Some(&watchdog),
                 )?;
                 scripts_executed = scripts_executed.saturating_add(1);
-                drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
+                drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             }
             watchdog.check()?;
-            dispatch_iframe_lifecycle_and_load(context, iframe_slot, generation)
+            dispatch_iframe_lifecycle_and_load(vm, iframe_slot, generation)
                 .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
-            drain_mutation_observers(context, Some(&watchdog))?;
-            drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            drain_mutation_observers(vm, Some(&watchdog))?;
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             Ok(())
         })();
         match self.take_turn_outcome(dom, &mut storage, scripts_executed, false) {
@@ -429,33 +430,31 @@ fn percent_decode_utf8(input: &str) -> String {
 
 fn run_onclick_handler(
     src: &str,
-    shared: &std::rc::Rc<std::cell::RefCell<crate::js::dom_bridge::DomBridgeState>>,
-    context: &mut boa_engine::Context,
+    shared: &Rc<RefCell<DomBridgeState>>,
+    vm: &mut Vm,
     watchdog: &WatchdogTimer,
 ) -> Option<CoreEngineError> {
     let mut error = None;
-    let returned_promise = match context
-        .eval(Source::from_bytes(src))
+    let returned_val = match vm
+        .eval_source(src)
         .map_err(|e| CoreEngineError::Script(e.to_string()))
     {
-        Ok(val) => val.as_promise(),
+        Ok(val) => Some(val),
         Err(err) => {
             error = Some(err);
             None
         }
     };
-    if let Err(err) = drain_all_microtasks_watched(shared, context, Some(watchdog))
+    if let Err(err) = drain_all_microtasks_watched(shared, vm, Some(watchdog))
         && error.is_none()
     {
         error = Some(err);
     }
     if error.is_none()
-        && let Some(promise) = returned_promise
-        && let PromiseState::Rejected(reason) = promise.state()
+        && let Some(val) = returned_val
+        && let Some(reason) = rejected_promise_reason(vm, val)
     {
-        error = Some(CoreEngineError::Script(
-            JsError::from_opaque(reason).to_string(),
-        ));
+        error = Some(CoreEngineError::Script(reason));
     }
     error
 }

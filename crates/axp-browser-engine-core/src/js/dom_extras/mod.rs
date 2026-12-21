@@ -9,7 +9,7 @@ mod style;
 mod traversal;
 mod window;
 
-pub(crate) use element::{attach_extra_element_apis, build_extra_element_accessors};
+pub(crate) use element::attach_extra_element_apis;
 pub(crate) use node_ops::{
     document_create_html_document, document_get_elements_by_class_name,
     document_get_elements_by_tag_name, document_get_head,

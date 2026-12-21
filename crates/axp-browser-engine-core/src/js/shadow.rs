@@ -1,56 +1,47 @@
 //! Shadow DOM JS bridge (`attachShadow`, `shadowRoot`, `innerHTML`, and scoped queries).
 
-use boa_engine::object::builtins::JsArray;
-use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
-    js_string,
-};
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, evict_element_wrappers, with_bridge};
+pub(crate) use crate::js::dom_constructors::install_custom_elements_api;
+use crate::js::ecmar_rt::{
+    alloc_array, arg, arg_str, define_accessor, define_method, dom_exception, get_prop,
+    install_host_data_object, js_null, js_str, js_undef, range_error, set_prop, type_error,
+};
 use crate::js::element::{
     ElementHandle, collect_subtree_handles, element_append_child, make_element_object,
     require_live_handle,
 };
 use crate::js::iframe::with_doc_dom;
 use crate::js::observer::{element_get_children, element_insert_before};
-use crate::js::web_apis::make_dom_exception_error;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
 const MAX_SHADOW_FRAGMENT_DEPTH: usize = 64;
 
-pub(crate) use crate::js::dom_constructors::install_custom_elements_api;
-
 /// Implementation of `el.attachShadow(init)`.
 pub(crate) fn element_attach_shadow(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let host = require_live_handle(this, context)?;
-    let init = args
-        .get_or_undefined(0)
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("attachShadow requires an init object"))?;
-    let mode_str = init
-        .get(js_string!("mode"), context)?
-        .to_string(context)?
-        .to_std_string_escaped();
+) -> EcmaResult<JsValue> {
+    let host = require_live_handle(vm, this)?;
+    let init = arg(args, 0)
+        .as_handle()
+        .ok_or_else(|| type_error("attachShadow requires an init object"))?;
+    let mode_val = get_prop(vm, init, "mode")?;
+    let mode_str = vm.format_value(mode_val);
     let mode = match mode_str.as_str() {
         "open" => ShadowMode::Open,
         "closed" => ShadowMode::Closed,
         _ => {
-            return Err(JsNativeError::typ()
-                .with_message("attachShadow mode must be 'open' or 'closed'")
-                .into());
+            return Err(type_error("attachShadow mode must be 'open' or 'closed'"));
         }
     };
 
-    let root_handle = crate::js::iframe::with_doc_dom(context, host.doc_id, |state| {
+    let root_handle = with_doc_dom(vm, host.doc_id, |state| {
         state.dom.get_checked(host.slot, host.generation)?;
         let root_slot = state.dom.attach_shadow(host.slot, mode)?;
         let generation = state.dom.get(root_slot).map_or(0, |n| n.generation);
@@ -62,23 +53,28 @@ pub(crate) fn element_attach_shadow(
         })
     })?
     .ok_or_else(|| {
-        JsNativeError::error()
-            .with_message("NotSupportedError: shadow root cannot be attached to this host")
+        dom_exception(
+            "NotSupportedError",
+            "shadow root cannot be attached to this host",
+        )
     })?;
 
-    Ok(make_shadow_root_object(root_handle, context).into())
+    Ok(JsValue::from_handle(make_shadow_root_object(
+        root_handle,
+        vm,
+    )?))
 }
 
 /// Getter for `el.shadowRoot`.
 ///
 /// Returns the shadow root wrapper only when `mode == ShadowMode::Open`.
 pub(crate) fn element_get_shadow_root(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let host = require_live_handle(this, context)?;
-    let open_root = crate::js::iframe::with_doc_dom(context, host.doc_id, |state| {
+) -> EcmaResult<JsValue> {
+    let host = require_live_handle(vm, this)?;
+    let open_root = with_doc_dom(vm, host.doc_id, |state| {
         let (root_slot, mode) = state.dom.shadow_root(host.slot)?;
         if mode != ShadowMode::Open {
             return None;
@@ -90,110 +86,69 @@ pub(crate) fn element_get_shadow_root(
             doc_id: host.doc_id,
         })
     })?;
-    Ok(open_root.map_or_else(JsValue::null, |handle| {
-        make_shadow_root_object(handle, context).into()
-    }))
+    match open_root {
+        Some(handle) => Ok(JsValue::from_handle(make_shadow_root_object(handle, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
 /// Construct a JS `ShadowRoot` wrapper backed by unforgeable [`ElementHandle`] data.
-pub(crate) fn make_shadow_root_object(handle: ElementHandle, context: &mut Context) -> JsObject {
-    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let text_get = build_getter(context, "textContent", shadow_get_text);
-    let text_set = build_setter(context, "textContent", shadow_set_text);
-    let inner_get = build_getter(context, "innerHTML", shadow_get_inner_html);
-    let inner_set = build_setter(context, "innerHTML", shadow_set_inner_html);
-    let children_get = build_getter(context, "children", element_get_children);
-    let mode_get = build_getter(context, "mode", shadow_get_mode);
-    let host_get = build_getter(context, "host", shadow_get_host);
-    let adopted = JsArray::new(context);
-
-    ObjectInitializer::with_native_data(handle, context)
-        .function(
-            NativeFunction::from_fn_ptr(element_append_child),
-            js_string!("appendChild"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(element_insert_before),
-            js_string!("insertBefore"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(shadow_query_selector),
-            js_string!("querySelector"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(shadow_query_selector_all),
-            js_string!("querySelectorAll"),
-            1,
-        )
-        .accessor(
-            js_string!("textContent"),
-            Some(text_get),
-            Some(text_set),
-            attrs,
-        )
-        .accessor(
-            js_string!("innerHTML"),
-            Some(inner_get),
-            Some(inner_set),
-            attrs,
-        )
-        .accessor(js_string!("children"), Some(children_get), None, attrs)
-        .accessor(js_string!("mode"), Some(mode_get), None, attrs)
-        .accessor(js_string!("host"), Some(host_get), None, attrs)
-        .property(
-            js_string!("adoptedStyleSheets"),
-            adopted,
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .build()
+pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> EcmaResult<Handle> {
+    let adopted = alloc_array(vm, Vec::new())?;
+    let obj = install_host_data_object(vm, vm.object_proto(), handle)?;
+    define_method(vm, obj, "appendChild", Box::new(element_append_child))?;
+    define_method(vm, obj, "insertBefore", Box::new(element_insert_before))?;
+    define_method(vm, obj, "querySelector", Box::new(shadow_query_selector))?;
+    define_method(
+        vm,
+        obj,
+        "querySelectorAll",
+        Box::new(shadow_query_selector_all),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "textContent",
+        Some(Box::new(shadow_get_text)),
+        Some(Box::new(shadow_set_text)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "innerHTML",
+        Some(Box::new(shadow_get_inner_html)),
+        Some(Box::new(shadow_set_inner_html)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "children",
+        Some(Box::new(element_get_children)),
+        None,
+    )?;
+    define_accessor(vm, obj, "mode", Some(Box::new(shadow_get_mode)), None)?;
+    define_accessor(vm, obj, "host", Some(Box::new(shadow_get_host)), None)?;
+    set_prop(vm, obj, "adoptedStyleSheets", JsValue::from_handle(adopted))?;
+    Ok(obj)
 }
 
-fn build_getter(
-    context: &mut Context,
-    name: &str,
-    getter_fn: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
-) -> boa_engine::object::builtins::JsFunction {
-    FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(getter_fn))
-        .name(JsString::from(format!("get {name}")))
-        .length(0)
-        .constructor(false)
-        .build()
-}
-
-fn build_setter(
-    context: &mut Context,
-    name: &str,
-    setter_fn: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
-) -> boa_engine::object::builtins::JsFunction {
-    FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(setter_fn))
-        .name(JsString::from(format!("set {name}")))
-        .length(1)
-        .constructor(false)
-        .build()
-}
-
-fn require_shadow_handle(this: &JsValue, context: &Context) -> JsResult<ElementHandle> {
-    let handle = require_live_handle(this, context)?;
-    let is_shadow = with_doc_dom(context, handle.doc_id, |state| {
+fn require_shadow_handle(vm: &Vm, this: JsValue) -> EcmaResult<ElementHandle> {
+    let handle = require_live_handle(vm, this)?;
+    let is_shadow = with_doc_dom(vm, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
             .is_some_and(|node| matches!(node.kind, NodeKind::ShadowRoot(_)))
     })?;
     if !is_shadow {
-        return Err(JsNativeError::typ()
-            .with_message("invalid ShadowRoot handle")
-            .into());
+        return Err(type_error("invalid ShadowRoot handle"));
     }
     Ok(handle)
 }
 
-fn shadow_get_mode(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let handle = require_shadow_handle(this, context)?;
-    let mode = with_doc_dom(context, handle.doc_id, |state| {
+fn shadow_get_mode(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_shadow_handle(vm, this)?;
+    let mode = with_doc_dom(vm, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -204,12 +159,12 @@ fn shadow_get_mode(this: &JsValue, _args: &[JsValue], context: &mut Context) -> 
             })
     })?
     .unwrap_or("closed");
-    Ok(JsString::from(mode).into())
+    js_str(vm, mode)
 }
 
-fn shadow_get_host(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let handle = require_shadow_handle(this, context)?;
-    let host = with_doc_dom(context, handle.doc_id, |state| {
+fn shadow_get_host(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_shadow_handle(vm, this)?;
+    let host = with_doc_dom(vm, handle.doc_id, |state| {
         let root = state.dom.get_checked(handle.slot, handle.generation)?;
         let host_slot = root.shadow_host?;
         let host_node = state.dom.get(host_slot)?;
@@ -219,59 +174,48 @@ fn shadow_get_host(this: &JsValue, _args: &[JsValue], context: &mut Context) -> 
             doc_id: handle.doc_id,
         })
     })?;
-    Ok(host.map_or_else(JsValue::null, |h| make_element_object(h, context).into()))
+    match host {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
-fn shadow_get_text(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let handle = require_shadow_handle(this, context)?;
-    let text = with_doc_dom(context, handle.doc_id, |state| {
+fn shadow_get_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_shadow_handle(vm, this)?;
+    let text = with_doc_dom(vm, handle.doc_id, |state| {
         state.dom.text_content(handle.slot)
     })?;
-    Ok(JsString::from(text).into())
+    js_str(vm, &text)
 }
 
-fn shadow_set_text(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let handle = require_shadow_handle(this, context)?;
-    let text = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+fn shadow_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_shadow_handle(vm, this)?;
+    let text = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&text, max_bytes, "textContent")?;
-    let removed = with_doc_dom(context, handle.doc_id, |state| {
+    let removed = with_doc_dom(vm, handle.doc_id, |state| {
         let removed = clear_children(&mut state.dom, handle.slot);
         let text_slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
         state.dom.append_child(handle.slot, text_slot);
         state.dom_mutated = true;
         removed
     })?;
-    evict_element_wrappers(context, handle.doc_id, &removed);
-    Ok(JsValue::undefined())
+    evict_element_wrappers(vm, handle.doc_id, &removed);
+    Ok(js_undef())
 }
 
-fn shadow_get_inner_html(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_shadow_handle(this, context)?;
-    let html = with_doc_dom(context, handle.doc_id, |state| {
+fn shadow_get_inner_html(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_shadow_handle(vm, this)?;
+    let html = with_doc_dom(vm, handle.doc_id, |state| {
         serialize_children_html(&state.dom, handle.slot, state.limits.max_string_bytes)
     })?;
-    Ok(JsString::from(html).into())
+    js_str(vm, &html)
 }
 
-fn shadow_set_inner_html(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_shadow_handle(this, context)?;
-    let html = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+fn shadow_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_shadow_handle(vm, this)?;
+    let html = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&html, max_bytes, "innerHTML")?;
 
     let wrapped = format!("<!doctype html><html><body>{html}</body></html>");
@@ -279,11 +223,11 @@ fn shadow_set_inner_html(
     let body_children = find_body_children(&fragment);
 
     let Ok(total_nodes) = inspect_fragment(&fragment, &body_children) else {
-        return Err(JsNativeError::range()
-            .with_message("innerHTML exceeded maximum shadow fragment depth")
-            .into());
+        return Err(range_error(
+            "innerHTML exceeded maximum shadow fragment depth",
+        ));
     };
-    let outcome = with_doc_dom(context, handle.doc_id, |state| {
+    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
         let remaining = state
             .limits
             .max_created_elements
@@ -313,31 +257,24 @@ fn shadow_set_inner_html(
     let removed = match outcome {
         Ok(removed) => removed,
         Err(removed) => {
-            evict_element_wrappers(context, handle.doc_id, &removed);
-            return Err(JsNativeError::range()
-                .with_message("innerHTML exceeded max_created_elements budget")
-                .into());
+            evict_element_wrappers(vm, handle.doc_id, &removed);
+            return Err(range_error(
+                "innerHTML exceeded max_created_elements budget",
+            ));
         }
     };
-    evict_element_wrappers(context, handle.doc_id, &removed);
-    Ok(JsValue::undefined())
+    evict_element_wrappers(vm, handle.doc_id, &removed);
+    Ok(js_undef())
 }
 
-fn shadow_query_selector(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_shadow_handle(this, context)?;
-    let selector = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+fn shadow_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_shadow_handle(vm, this)?;
+    let selector = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
     let list = parse_selector_list_strict(&selector)
-        .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
-    let found = with_doc_dom(context, handle.doc_id, |state| {
+        .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+    let found = with_doc_dom(vm, handle.doc_id, |state| {
         find_in_subtree(
             &state.dom,
             handle.slot,
@@ -348,24 +285,20 @@ fn shadow_query_selector(
         .into_iter()
         .next()
     })?;
-    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, context).into()))
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
-fn shadow_query_selector_all(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_shadow_handle(this, context)?;
-    let selector = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+fn shadow_query_selector_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_shadow_handle(vm, this)?;
+    let selector = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
     let list = parse_selector_list_strict(&selector)
-        .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
-    let handles = with_doc_dom(context, handle.doc_id, |state| {
+        .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+    let handles = with_doc_dom(vm, handle.doc_id, |state| {
         find_in_subtree(
             &state.dom,
             handle.slot,
@@ -374,12 +307,11 @@ fn shadow_query_selector_all(
             MAX_QUERY_RESULTS,
         )
     })?;
-    let array = JsArray::new(context);
+    let mut vals = Vec::with_capacity(handles.len());
     for h in handles {
-        let obj: JsValue = make_element_object(h, context).into();
-        array.push(obj, context)?;
+        vals.push(JsValue::from_handle(make_element_object(h, vm)?));
     }
-    Ok(array.into())
+    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
 fn find_in_subtree(

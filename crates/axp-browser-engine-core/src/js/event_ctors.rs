@@ -1,16 +1,14 @@
 //! Global DOM `Event` constructors, `document.createEvent`, and `Event` object state.
 
-use std::cell::Cell;
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 
-use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsObject, JsResult, JsString, JsValue, NativeFunction,
-    Trace, js_string,
+use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
+
+use crate::js::ecmar_rt::{
+    arg, arg_bool, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
+    get_this_data, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, set_prop,
 };
-use boa_gc::GcRefCell;
-
-use crate::js::dom_bridge::make_accessor_fn;
 
 pub(crate) const EVENT_PHASE_NONE: u8 = 0;
 
@@ -53,296 +51,235 @@ const EVENT_PROTECTED_KEYS: &[&str] = &[
     "initEvent",
 ];
 
-#[derive(Clone, Trace, Finalize, JsData)]
+const EVENT_CTORS: &[&str] = &[
+    "Event",
+    "CustomEvent",
+    "KeyboardEvent",
+    "MouseEvent",
+    "InputEvent",
+    "WheelEvent",
+];
+
 struct EventDispatchState {
-    #[unsafe_ignore_trace]
     cancelable: Cell<bool>,
-    #[unsafe_ignore_trace]
     stop_propagation: Cell<bool>,
-    #[unsafe_ignore_trace]
     stop_immediate_propagation: Cell<bool>,
-    #[unsafe_ignore_trace]
     default_prevented: Cell<bool>,
-    #[unsafe_ignore_trace]
     event_phase: Cell<u8>,
-    current_target: GcRefCell<JsValue>,
+    current_target: RefCell<JsValue>,
+}
+
+impl HostData for EventDispatchState {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(val) = self.current_target.try_borrow() {
+            visitor(*val);
+        }
+    }
 }
 
 /// Register global `Event`, `CustomEvent`, `KeyboardEvent`, `MouseEvent`,
 /// `InputEvent`, and `WheelEvent` constructors.
-pub(crate) fn install_event_constructors(
-    context: &mut Context,
-    window_obj: &JsObject,
-) -> JsResult<()> {
-    for name in [
-        "Event",
-        "CustomEvent",
-        "KeyboardEvent",
-        "MouseEvent",
-        "InputEvent",
-        "WheelEvent",
-    ] {
-        let ctor =
-            FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(event_ctor))
-                .name(JsString::from(name))
-                .length(1)
-                .constructor(true)
-                .build();
-        window_obj.set(JsString::from(name), ctor.clone(), false, context)?;
-        context.register_global_property(JsString::from(name), ctor, Attribute::all())?;
+pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    for &name in EVENT_CTORS {
+        let (ctor_handle, _proto) = vm.create_constructor(Box::new(event_ctor))?;
+        let ctor_val = JsValue::from_handle(ctor_handle);
+        set_prop(vm, window, name, ctor_val)?;
+        vm.set_global(name, ctor_val);
     }
     Ok(())
 }
 
-fn event_ctor(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let event_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let init_obj = args.get_or_undefined(1).as_object();
-    let (bubbles, cancelable) = match &init_obj {
-        Some(obj) => (
-            obj.get(js_string!("bubbles"), context)?.to_boolean(),
-            obj.get(js_string!("cancelable"), context)?.to_boolean(),
-        ),
+fn event_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let event_type = arg_str(vm, args, 0);
+    let init_handle = arg(args, 1).as_handle();
+    let (bubbles, cancelable) = match init_handle {
+        Some(obj) => {
+            let b = get_prop(vm, obj, "bubbles").is_ok_and(|v| vm.is_truthy(v));
+            let c = get_prop(vm, obj, "cancelable").is_ok_and(|v| vm.is_truthy(v));
+            (b, c)
+        }
         None => (false, false),
     };
-    let ev = build_event_object(
-        &event_type,
-        bubbles,
-        cancelable,
-        None,
-        &JsValue::null(),
-        context,
-    );
-    if let Some(obj) = init_obj {
+    let ev = build_event_object(vm, &event_type, bubbles, cancelable, None, js_null())?;
+    if let Some(obj) = init_handle {
         for &field in EVENT_INIT_FIELDS {
-            let key = JsString::from(field);
-            if obj.has_own_property(key.clone(), context)? {
-                let val = obj.get(key.clone(), context)?;
-                ev.create_data_property_or_throw(key, val, context)?;
+            if let Some(val) = vm.heap.get_own_property(obj, field, &vm.shapes) {
+                set_prop(vm, ev, field, val)?;
             }
         }
     }
-    Ok(ev.into())
+    Ok(JsValue::from_handle(ev))
 }
 
 /// Native `document.createEvent(type)` returning a mutable Event object with `initEvent`.
 pub(crate) fn document_create_event(
-    _this: &JsValue,
+    vm: &mut Vm,
+    _this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let kind = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    Ok(build_event_object(&kind, false, false, None, &JsValue::null(), context).into())
+) -> EcmaResult<JsValue> {
+    let kind = arg_str(vm, args, 0);
+    let ev = build_event_object(vm, &kind, false, false, None, js_null())?;
+    Ok(JsValue::from_handle(ev))
 }
 
-fn event_init_event(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let Some(obj) = this.as_object() else {
-        return Ok(JsValue::undefined());
+fn event_init_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(obj) = this.as_handle() else {
+        return Ok(js_undef());
     };
-    let ev_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let bubbles = args.get_or_undefined(1).to_boolean();
-    let cancelable = args.get_or_undefined(2).to_boolean();
-    if let Some(state) = obj.downcast_ref::<EventDispatchState>() {
+    let ev_type = arg_str(vm, args, 0);
+    let bubbles = arg_bool(vm, args, 1);
+    let cancelable = arg_bool(vm, args, 2);
+    if let Some(state) = vm.host_data::<EventDispatchState>(obj) {
         state.cancelable.set(cancelable);
     }
-    for (k, v) in [
-        (js_string!("type"), JsValue::from(JsString::from(ev_type))),
-        (js_string!("bubbles"), JsValue::from(bubbles)),
-        (js_string!("cancelable"), JsValue::from(cancelable)),
-    ] {
-        let desc = boa_engine::property::PropertyDescriptor::builder()
-            .value(v)
-            .writable(false)
-            .enumerable(true)
-            .configurable(true)
-            .build();
-        let _ = obj.define_property_or_throw(k, desc, context);
-    }
-    Ok(JsValue::undefined())
+    let type_val = js_str(vm, &ev_type)?;
+    let ro = PropertyAttributes::new(false, true, true);
+    let _ = vm.define_property(obj, "type", type_val, ro);
+    let _ = vm.define_property(obj, "bubbles", js_bool(bubbles), ro);
+    let _ = vm.define_property(obj, "cancelable", js_bool(cancelable), ro);
+    Ok(js_undef())
 }
 
 /// Copy non-protected own properties from a caller-provided event object onto the dispatch clone.
 pub(crate) fn copy_custom_event_props(
-    source: &JsObject,
-    target: &JsObject,
-    context: &mut Context,
-) -> JsResult<()> {
-    for key in source.own_property_keys(context)? {
-        let name = key.to_string();
-        if EVENT_PROTECTED_KEYS.contains(&name.as_str()) {
+    vm: &mut Vm,
+    source: Handle,
+    target: Handle,
+) -> EcmaResult<()> {
+    let keys: Vec<String> = match vm.heap.get(source) {
+        Some(ecmar::HeapObject::Object(obj)) => vm
+            .shapes
+            .get(obj.shape)
+            .map(|s| s.keys().to_vec())
+            .unwrap_or_default(),
+        _ => return Ok(()),
+    };
+    for key in keys {
+        if EVENT_PROTECTED_KEYS.contains(&key.as_str()) {
             continue;
         }
-        let val = source.get(key.clone(), context)?;
-        let _ = target.create_data_property_or_throw(key, val, context);
+        let val = get_prop(vm, source, &key)?;
+        let _ = set_prop(vm, target, &key, val);
     }
     Ok(())
 }
 
-fn event_stop_propagation(
-    this: &JsValue,
-    _args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    if let Some(obj) = this.as_object()
-        && let Some(state) = obj.downcast_ref::<EventDispatchState>()
-    {
+fn event_stop_propagation(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(state) = get_this_data::<EventDispatchState>(vm, this) {
         state.stop_propagation.set(true);
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
 fn event_stop_immediate_propagation(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    if let Some(obj) = this.as_object()
-        && let Some(state) = obj.downcast_ref::<EventDispatchState>()
-    {
+) -> EcmaResult<JsValue> {
+    if let Some(state) = get_this_data::<EventDispatchState>(vm, this) {
         state.stop_propagation.set(true);
         state.stop_immediate_propagation.set(true);
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn event_prevent_default(
-    this: &JsValue,
-    _args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    if let Some(obj) = this.as_object()
-        && let Some(state) = obj.downcast_ref::<EventDispatchState>()
+fn event_prevent_default(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(state) = get_this_data::<EventDispatchState>(vm, this)
         && state.cancelable.get()
     {
         state.default_prevented.set(true);
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
 fn event_get_default_prevented(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    let prevented = this
-        .as_object()
-        .and_then(|obj| {
-            obj.downcast_ref::<EventDispatchState>()
-                .map(|s| s.default_prevented.get())
-        })
-        .unwrap_or(false);
-    Ok(JsValue::from(prevented))
+) -> EcmaResult<JsValue> {
+    let prevented =
+        get_this_data::<EventDispatchState>(vm, this).is_some_and(|s| s.default_prevented.get());
+    Ok(js_bool(prevented))
 }
 
-fn event_get_phase(this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    let phase = this
-        .as_object()
-        .and_then(|obj| {
-            obj.downcast_ref::<EventDispatchState>()
-                .map(|s| i32::from(s.event_phase.get()))
-        })
-        .unwrap_or(i32::from(EVENT_PHASE_NONE));
-    Ok(JsValue::from(phase))
+fn event_get_phase(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let phase = get_this_data::<EventDispatchState>(vm, this)
+        .map_or(EVENT_PHASE_NONE, |s| s.event_phase.get());
+    Ok(js_num(f64::from(phase)))
 }
 
-fn event_get_current_target(
-    this: &JsValue,
-    _args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    let current = this
-        .as_object()
-        .and_then(|obj| {
-            obj.downcast_ref::<EventDispatchState>()
-                .and_then(|s| s.current_target.try_borrow().ok().map(|v| v.clone()))
-        })
-        .unwrap_or_else(JsValue::null);
+fn event_get_current_target(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let current = get_this_data::<EventDispatchState>(vm, this)
+        .and_then(|s| s.current_target.try_borrow().ok().map(|v| *v))
+        .unwrap_or_else(js_null);
     Ok(current)
 }
 
 /// Build a JS DOM `Event` object backed by native dispatch state.
 pub(crate) fn build_event_object(
+    vm: &mut Vm,
     event_type: &str,
     bubbles: bool,
     cancelable: bool,
     key: Option<&str>,
-    target_obj: &JsValue,
-    context: &mut Context,
-) -> JsObject {
-    let default_prevented_get = make_accessor_fn(
-        context,
-        "get defaultPrevented",
-        0,
-        event_get_default_prevented,
-    );
-    let phase_get = make_accessor_fn(context, "get eventPhase", 0, event_get_phase);
-    let current_target_get =
-        make_accessor_fn(context, "get currentTarget", 0, event_get_current_target);
-    let attrs = Attribute::READONLY | Attribute::ENUMERABLE | Attribute::CONFIGURABLE;
-    let acc_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
+    target_obj: JsValue,
+) -> EcmaResult<Handle> {
     let state = EventDispatchState {
         cancelable: Cell::new(cancelable),
         stop_propagation: Cell::new(false),
         stop_immediate_propagation: Cell::new(false),
         default_prevented: Cell::new(false),
         event_phase: Cell::new(EVENT_PHASE_NONE),
-        current_target: GcRefCell::new(JsValue::null()),
+        current_target: RefCell::new(js_null()),
     };
-    let mut init = ObjectInitializer::with_native_data(state, context);
-    init.property(js_string!("type"), JsString::from(event_type), attrs)
-        .property(js_string!("bubbles"), JsValue::from(bubbles), attrs)
-        .property(js_string!("cancelable"), JsValue::from(cancelable), attrs)
-        .property(js_string!("target"), target_obj.clone(), attrs);
+    let ev = install_host_data_object(vm, vm.object_proto(), state)?;
+    let type_val = js_str(vm, event_type)?;
+    define_readonly_prop(vm, ev, "type", type_val)?;
+    define_readonly_prop(vm, ev, "bubbles", js_bool(bubbles))?;
+    define_readonly_prop(vm, ev, "cancelable", js_bool(cancelable))?;
+    define_readonly_prop(vm, ev, "target", target_obj)?;
     if let Some(key_name) = key {
-        init.property(js_string!("key"), JsString::from(key_name), attrs);
+        let key_val = js_str(vm, key_name)?;
+        define_readonly_prop(vm, ev, "key", key_val)?;
     }
-    init.accessor(
-        js_string!("defaultPrevented"),
-        Some(default_prevented_get),
+    define_accessor(
+        vm,
+        ev,
+        "defaultPrevented",
+        Some(Box::new(event_get_default_prevented)),
         None,
-        acc_attrs,
-    )
-    .accessor(js_string!("eventPhase"), Some(phase_get), None, acc_attrs)
-    .accessor(
-        js_string!("currentTarget"),
-        Some(current_target_get),
+    )?;
+    define_accessor(vm, ev, "eventPhase", Some(Box::new(event_get_phase)), None)?;
+    define_accessor(
+        vm,
+        ev,
+        "currentTarget",
+        Some(Box::new(event_get_current_target)),
         None,
-        acc_attrs,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(event_stop_propagation),
-        js_string!("stopPropagation"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(event_stop_immediate_propagation),
-        js_string!("stopImmediatePropagation"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(event_prevent_default),
-        js_string!("preventDefault"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(event_init_event),
-        js_string!("initEvent"),
-        3,
-    )
-    .build()
+    )?;
+    define_method(vm, ev, "stopPropagation", Box::new(event_stop_propagation))?;
+    define_method(
+        vm,
+        ev,
+        "stopImmediatePropagation",
+        Box::new(event_stop_immediate_propagation),
+    )?;
+    define_method(vm, ev, "preventDefault", Box::new(event_prevent_default))?;
+    define_method(vm, ev, "initEvent", Box::new(event_init_event))?;
+    Ok(ev)
 }
 
 /// Update `eventPhase` and `currentTarget` on a native-backed `Event` object.
-pub(crate) fn set_event_cursor(event_obj: &JsObject, phase: u8, current: JsValue) {
-    if let Some(state) = event_obj.downcast_ref::<EventDispatchState>() {
+pub(crate) fn set_event_cursor(vm: &mut Vm, event_obj: Handle, phase: u8, current: JsValue) {
+    if let Some(state) = vm.host_data::<EventDispatchState>(event_obj) {
         state.event_phase.set(phase);
         if let Ok(mut slot) = state.current_target.try_borrow_mut() {
             *slot = current;
@@ -352,51 +289,36 @@ pub(crate) fn set_event_cursor(event_obj: &JsObject, phase: u8, current: JsValue
 
 /// Copy final dispatch outcome (`defaultPrevented`, `eventPhase`, `currentTarget`, `target`) back.
 pub(crate) fn sync_source_event(
-    source_obj: Option<&JsObject>,
-    event_obj: &JsObject,
-    target_obj: &JsValue,
-    context: &mut Context,
+    vm: &mut Vm,
+    source_obj: Option<Handle>,
+    event_obj: Handle,
+    target_obj: JsValue,
 ) {
     let Some(src) = source_obj else {
         return;
     };
-    let (_, _, default_prevented) = event_flags(event_obj);
-    if let Some(state) = src.downcast_ref::<EventDispatchState>() {
+    let (_, _, default_prevented) = event_flags(vm, event_obj);
+    if let Some(state) = vm.host_data::<EventDispatchState>(src) {
         if default_prevented && state.cancelable.get() {
             state.default_prevented.set(true);
         }
         state.event_phase.set(EVENT_PHASE_NONE);
         if let Ok(mut slot) = state.current_target.try_borrow_mut() {
-            *slot = JsValue::null();
+            *slot = js_null();
         }
     } else {
-        let _ = src.set(
-            js_string!("defaultPrevented"),
-            JsValue::from(default_prevented),
-            false,
-            context,
-        );
-        let _ = src.set(
-            js_string!("eventPhase"),
-            JsValue::from(i32::from(EVENT_PHASE_NONE)),
-            false,
-            context,
-        );
-        let _ = src.set(js_string!("currentTarget"), JsValue::null(), false, context);
+        let _ = set_prop(vm, src, "defaultPrevented", js_bool(default_prevented));
+        let _ = set_prop(vm, src, "eventPhase", js_num(f64::from(EVENT_PHASE_NONE)));
+        let _ = set_prop(vm, src, "currentTarget", js_null());
     }
-    let desc = boa_engine::property::PropertyDescriptor::builder()
-        .value(target_obj.clone())
-        .writable(false)
-        .enumerable(true)
-        .configurable(true)
-        .build();
-    let _ = src.define_property_or_throw(js_string!("target"), desc, context);
+    let ro = PropertyAttributes::new(false, true, true);
+    let _ = vm.define_property(src, "target", target_obj, ro);
 }
 
 /// Read `(stop_propagation, stop_immediate_propagation, default_prevented)`.
-pub(crate) fn event_flags(event_obj: &JsObject) -> (bool, bool, bool) {
-    event_obj
-        .downcast_ref::<EventDispatchState>()
+#[must_use]
+pub(crate) fn event_flags(vm: &Vm, event_obj: Handle) -> (bool, bool, bool) {
+    vm.host_data::<EventDispatchState>(event_obj)
         .map_or((false, false, false), |s| {
             (
                 s.stop_propagation.get(),

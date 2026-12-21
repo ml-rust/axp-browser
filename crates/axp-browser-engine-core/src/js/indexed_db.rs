@@ -1,25 +1,26 @@
 //! In-realm asynchronous `window.indexedDB` backed by JSON-serialized records.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::JsArray;
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
-};
+use ecmar::heap::HeapObject;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
-use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, with_bridge};
-use crate::js::web_apis::make_dom_exception_error;
-use crate::js::web_std::enqueue_microtask;
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::ecmar_rt::{
+    alloc_array, alloc_object, arg, arg_f64, arg_str, define_accessor, define_method,
+    define_readonly_prop, dom_exception, get_prop, get_this_data, get_vm_data, get_vm_data_mut,
+    install_host_data_object, js_null, js_num, js_str, js_undef, range_error, set_prop,
+    set_vm_data, type_error,
+};
 
 const MAX_DATABASES: usize = 32;
 const MAX_STORES_PER_DB: usize = 64;
 const MAX_RECORDS_PER_STORE: usize = 2_048;
 const MAX_TOTAL_IDB_BYTES: usize = 16 * 1024 * 1024;
+const IDB_QUEUE_GLOBAL: &str = "__axp_idb_queue";
 
 #[derive(Debug, Default)]
 struct ObjectStoreState {
@@ -34,302 +35,273 @@ struct DatabaseState {
     stores: BTreeMap<String, ObjectStoreState>,
 }
 
-#[derive(Default, Trace, Finalize, JsData)]
+#[derive(Default)]
 struct IndexedDbStore {
-    #[unsafe_ignore_trace]
-    dbs: RefCell<BTreeMap<String, Rc<RefCell<DatabaseState>>>>,
-    #[unsafe_ignore_trace]
-    total_bytes: RefCell<usize>,
+    dbs: BTreeMap<String, Rc<RefCell<DatabaseState>>>,
+    total_bytes: usize,
+}
+
+#[derive(Clone)]
+struct PendingIdbResolution {
+    request: Handle,
+    result: JsValue,
+    error: JsValue,
+    is_upgrade: bool,
+    is_error: bool,
+}
+
+#[derive(Default)]
+struct IdbCallbackQueue {
+    entries: Vec<PendingIdbResolution>,
+}
+
+impl HostData for IdbCallbackQueue {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for item in &self.entries {
+            visitor(JsValue::from_handle(item.request));
+            visitor(item.result);
+            visitor(item.error);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IdbQueueRoot(Handle);
+
+fn ensure_idb_queue(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<IdbQueueRoot>(vm) {
+        return Ok(root.0);
+    }
+    let holder = vm.heap.alloc_object(None)?;
+    vm.set_host_data(holder, Box::new(IdbCallbackQueue::default()))?;
+    vm.set_global(IDB_QUEUE_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, IdbQueueRoot(holder));
+    Ok(holder)
 }
 
 fn entry_bytes(key: &str, json: &str) -> usize {
     key.len().saturating_add(json.len())
 }
 
-fn subtract_total_bytes(context: &mut Context, bytes: usize) {
+fn subtract_total_bytes(vm: &mut Vm, bytes: usize) {
     if bytes == 0 {
         return;
     }
-    if let Some(store) = context.get_data::<IndexedDbStore>()
-        && let Ok(mut total) = store.total_bytes.try_borrow_mut()
-    {
-        *total = total.saturating_sub(bytes);
+    if let Some(store) = get_vm_data_mut::<IndexedDbStore>(vm) {
+        store.total_bytes = store.total_bytes.saturating_sub(bytes);
     }
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone)]
 struct DbHandle {
-    #[unsafe_ignore_trace]
     db: Rc<RefCell<DatabaseState>>,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+impl HostData for DbHandle {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone)]
 struct ObjectStoreHandle {
-    #[unsafe_ignore_trace]
     db: Rc<RefCell<DatabaseState>>,
-    #[unsafe_ignore_trace]
     store_name: String,
-    #[unsafe_ignore_trace]
     readonly: bool,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
-struct RequestCallbackData {
-    request: JsObject,
-    result: JsValue,
-    error: JsValue,
-    #[unsafe_ignore_trace]
-    is_upgrade: bool,
-    #[unsafe_ignore_trace]
-    is_error: bool,
+impl HostData for ObjectStoreHandle {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn is_callable(vm: &Vm, val: JsValue) -> bool {
+    val.as_handle().is_some_and(|handle| {
+        matches!(
+            vm.heap.get(handle),
+            Some(HeapObject::Function(_) | HeapObject::NativeFn(_))
+        )
+    })
 }
 
 /// Register `window.indexedDB` and global `indexedDB`.
-pub(crate) fn install_indexed_db(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
-    context.insert_data(IndexedDbStore::default());
-    let factory = ObjectInitializer::new(context)
-        .function(NativeFunction::from_fn_ptr(idb_open), js_string!("open"), 2)
-        .function(
-            NativeFunction::from_fn_ptr(idb_delete_database),
-            js_string!("deleteDatabase"),
-            1,
-        )
-        .build();
-    let name = js_string!("indexedDB");
-    let val = JsValue::from(factory);
-    window_obj.set(name.clone(), val.clone(), false, context)?;
-    context.register_global_property(name, val, Attribute::all())?;
+pub(crate) fn install_indexed_db(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
+    set_vm_data(vm, IndexedDbStore::default());
+    let _ = ensure_idb_queue(vm)?;
+    let factory = alloc_object(vm)?;
+    define_method(vm, factory, "open", Box::new(idb_open))?;
+    define_method(vm, factory, "deleteDatabase", Box::new(idb_delete_database))?;
+    let val = JsValue::from_handle(factory);
+    set_prop(vm, window_obj, "indexedDB", val)?;
+    vm.set_global("indexedDB", val);
     Ok(())
 }
 
-fn build_request_object(context: &mut Context) -> JsObject {
-    ObjectInitializer::new(context)
-        .property(
-            js_string!("result"),
-            JsValue::undefined(),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .property(
-            js_string!("error"),
-            JsValue::null(),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .property(
-            js_string!("readyState"),
-            JsString::from("pending"),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .property(
-            js_string!("onsuccess"),
-            JsValue::null(),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .property(
-            js_string!("onerror"),
-            JsValue::null(),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .property(
-            js_string!("onupgradeneeded"),
-            JsValue::null(),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .build()
-}
-
-fn build_event_for_request(request: &JsObject, event_type: &str, context: &mut Context) -> JsValue {
-    ObjectInitializer::new(context)
-        .property(
-            js_string!("type"),
-            JsString::from(event_type),
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .property(
-            js_string!("target"),
-            request.clone(),
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .build()
-        .into()
+fn build_request_object(vm: &mut Vm) -> EcmaResult<Handle> {
+    let req = alloc_object(vm)?;
+    let pending = js_str(vm, "pending")?;
+    set_prop(vm, req, "result", js_undef())?;
+    set_prop(vm, req, "error", js_null())?;
+    set_prop(vm, req, "readyState", pending)?;
+    set_prop(vm, req, "onsuccess", js_null())?;
+    set_prop(vm, req, "onerror", js_null())?;
+    set_prop(vm, req, "onupgradeneeded", js_null())?;
+    Ok(req)
 }
 
 fn invoke_handler(
-    request: &JsObject,
+    vm: &mut Vm,
+    request: Handle,
     handler_prop: &str,
     event_type: &str,
-    context: &mut Context,
-) -> JsResult<()> {
-    let handler = request.get(JsString::from(handler_prop), context)?;
-    if let Some(cb) = handler.as_object().filter(|o| o.is_callable()) {
-        let ev = build_event_for_request(request, event_type, context);
-        cb.call(&JsValue::from(request.clone()), &[ev], context)?;
+) -> EcmaResult<()> {
+    let handler = get_prop(vm, request, handler_prop)?;
+    if !is_callable(vm, handler) {
+        return Ok(());
     }
+    let ev = alloc_object(vm)?;
+    let ev_type = js_str(vm, event_type)?;
+    define_readonly_prop(vm, ev, "type", ev_type)?;
+    define_readonly_prop(vm, ev, "target", JsValue::from_handle(request))?;
+    let _ = vm.call_value(
+        handler,
+        JsValue::from_handle(request),
+        &[JsValue::from_handle(ev)],
+    )?;
     Ok(())
 }
 
 fn schedule_request_resolution(
-    context: &mut Context,
-    request: &JsObject,
+    vm: &mut Vm,
+    request: Handle,
     result: JsValue,
     error: JsValue,
     is_upgrade: bool,
     is_error: bool,
-) -> JsResult<()> {
-    let data = RequestCallbackData {
-        request: request.clone(),
-        result,
-        error,
-        is_upgrade,
-        is_error,
-    };
-    let cb = boa_engine::object::FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(fire_request_callback),
-    )
-    .name(js_string!("idbResolve"))
-    .length(0)
-    .build();
-    let holder = ObjectInitializer::with_native_data(data, context).build();
-    let cb_obj: JsObject = cb.into();
-    let bind_fn = cb_obj.get(js_string!("bind"), context)?;
-    let bound_val = bind_fn
-        .as_object()
-        .filter(|o| o.is_callable())
-        .ok_or_else(|| JsNativeError::typ().with_message("Function.prototype.bind missing"))?
-        .call(&JsValue::from(cb_obj), &[holder.into()], context)?;
-    let bound_obj = bound_val
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("bound callback is not an object"))?;
-    enqueue_microtask(context, bound_obj)
+) -> EcmaResult<()> {
+    let root = ensure_idb_queue(vm)?;
+    if let Some(queue) = vm.host_data_mut::<IdbCallbackQueue>(root) {
+        queue.entries.push(PendingIdbResolution {
+            request,
+            result,
+            error,
+            is_upgrade,
+            is_error,
+        });
+    }
+    let cb = vm.alloc_host_method(Box::new(fire_next_idb_callback))?;
+    vm.enqueue_microtask(cb);
+    Ok(())
 }
 
-fn fire_request_callback(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let Some(holder) = this.as_object() else {
-        return Ok(JsValue::undefined());
+fn fire_next_idb_callback(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let root = match get_vm_data::<IdbQueueRoot>(vm) {
+        Some(r) => r.0,
+        None => return Ok(js_undef()),
     };
-    let Some(data) = holder.downcast_ref::<RequestCallbackData>() else {
-        return Ok(JsValue::undefined());
+    let next = vm.host_data_mut::<IdbCallbackQueue>(root).and_then(|q| {
+        if q.entries.is_empty() {
+            None
+        } else {
+            Some(q.entries.remove(0))
+        }
+    });
+    let Some(item) = next else {
+        return Ok(js_undef());
     };
-    let request = data.request.clone();
-    let result = data.result.clone();
-    let error = data.error.clone();
-    let is_upgrade = data.is_upgrade;
-    let is_error = data.is_error;
-
-    request.set(js_string!("result"), result, false, context)?;
-    request.set(js_string!("error"), error, false, context)?;
-    request.set(
-        js_string!("readyState"),
-        JsString::from("done"),
-        false,
-        context,
-    )?;
-
-    if is_error {
-        invoke_handler(&request, "onerror", "error", context)?;
-        return Ok(JsValue::undefined());
+    let done = js_str(vm, "done")?;
+    set_prop(vm, item.request, "result", item.result)?;
+    set_prop(vm, item.request, "error", item.error)?;
+    set_prop(vm, item.request, "readyState", done)?;
+    if item.is_error {
+        invoke_handler(vm, item.request, "onerror", "error")?;
+        return Ok(js_undef());
     }
-    if is_upgrade {
-        invoke_handler(&request, "onupgradeneeded", "upgradeneeded", context)?;
+    if item.is_upgrade {
+        invoke_handler(vm, item.request, "onupgradeneeded", "upgradeneeded")?;
     }
-    invoke_handler(&request, "onsuccess", "success", context)?;
-    Ok(JsValue::undefined())
+    invoke_handler(vm, item.request, "onsuccess", "success")?;
+    Ok(js_undef())
 }
 
-fn stringify_value(value: &JsValue, context: &mut Context) -> JsResult<String> {
-    let json_global = context.global_object().get(js_string!("JSON"), context)?;
-    let stringify = json_global
-        .as_object()
-        .ok_or_else(|| JsNativeError::error().with_message("JSON object missing"))?
-        .get(js_string!("stringify"), context)?;
-    let Some(stringify_fn) = stringify.as_object().filter(|o| o.is_callable()) else {
-        return Err(JsNativeError::error()
-            .with_message("JSON.stringify missing")
-            .into());
-    };
-    let encoded = stringify_fn.call(&json_global, std::slice::from_ref(value), context)?;
+fn stringify_value(vm: &mut Vm, value: JsValue) -> EcmaResult<String> {
+    let json_handle = vm
+        .get_global("JSON")
+        .and_then(|v| v.as_handle())
+        .ok_or_else(|| type_error("JSON object missing"))?;
+    let stringify_fn = get_prop(vm, json_handle, "stringify")?;
+    let encoded = vm.call_value(stringify_fn, JsValue::from_handle(json_handle), &[value])?;
     if encoded.is_undefined() {
         return Ok("null".to_owned());
     }
-    let text = encoded.to_string(context)?.to_std_string_escaped();
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    let text = vm.format_value(encoded);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&text, max_bytes, "indexedDB value")?;
     Ok(text)
 }
 
-fn parse_value(json: &str, context: &mut Context) -> JsResult<JsValue> {
-    let json_global = context.global_object().get(js_string!("JSON"), context)?;
-    let parse = json_global
-        .as_object()
-        .ok_or_else(|| JsNativeError::error().with_message("JSON object missing"))?
-        .get(js_string!("parse"), context)?;
-    let Some(parse_fn) = parse.as_object().filter(|o| o.is_callable()) else {
-        return Ok(JsValue::undefined());
+fn parse_value(vm: &mut Vm, json: &str) -> EcmaResult<JsValue> {
+    let Some(json_handle) = vm.get_global("JSON").and_then(|v| v.as_handle()) else {
+        return Ok(js_undef());
     };
-    parse_fn.call(&json_global, &[JsString::from(json).into()], context)
+    let parse_fn = get_prop(vm, json_handle, "parse")?;
+    let str_val = js_str(vm, json)?;
+    vm.call_value(parse_fn, JsValue::from_handle(json_handle), &[str_val])
 }
 
-fn build_db_object(db: Rc<RefCell<DatabaseState>>, context: &mut Context) -> JsObject {
-    let name_get = make_accessor_fn(context, "get name", 0, db_get_name);
-    let version_get = make_accessor_fn(context, "get version", 0, db_get_version);
-    let acc_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    ObjectInitializer::with_native_data(DbHandle { db }, context)
-        .accessor(js_string!("name"), Some(name_get), None, acc_attrs)
-        .accessor(js_string!("version"), Some(version_get), None, acc_attrs)
-        .function(
-            NativeFunction::from_fn_ptr(db_create_object_store),
-            js_string!("createObjectStore"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(db_transaction),
-            js_string!("transaction"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(db_close),
-            js_string!("close"),
-            0,
-        )
-        .build()
+fn build_db_object(vm: &mut Vm, db: Rc<RefCell<DatabaseState>>) -> EcmaResult<Handle> {
+    let obj = install_host_data_object(vm, vm.object_proto(), DbHandle { db })?;
+    define_accessor(vm, obj, "name", Some(Box::new(db_get_name)), None)?;
+    define_accessor(vm, obj, "version", Some(Box::new(db_get_version)), None)?;
+    define_method(
+        vm,
+        obj,
+        "createObjectStore",
+        Box::new(db_create_object_store),
+    )?;
+    define_method(vm, obj, "transaction", Box::new(db_transaction))?;
+    define_method(vm, obj, "close", Box::new(db_close))?;
+    Ok(obj)
 }
 
-fn idb_open(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let name = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let name = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "indexedDB name")?;
-    let requested_version = match args.get(1) {
-        Some(v) if !v.is_undefined() => {
-            let num = v.to_number(context)?;
-            if !num.is_finite() || num < 1.0 {
-                return Err(JsNativeError::typ()
-                    .with_message("indexedDB version must be a positive integer")
-                    .into());
-            }
-            num.trunc() as u64
+    let requested_version = if arg(args, 1).is_undefined() {
+        1
+    } else {
+        let num = arg_f64(vm, args, 1).unwrap_or(f64::NAN);
+        if !num.is_finite() || num < 1.0 {
+            return Err(type_error("indexedDB version must be a positive integer"));
         }
-        _ => 1,
+        num.trunc() as u64
     };
 
     let (db_rc, is_upgrade) = {
-        let store = context
-            .get_data::<IndexedDbStore>()
-            .ok_or_else(|| JsNativeError::error().with_message("indexedDB store missing"))?;
-        let mut dbs = store
-            .dbs
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?;
-        if let Some(existing) = dbs.get(&name).cloned() {
+        let store = get_vm_data_mut::<IndexedDbStore>(vm)
+            .ok_or_else(|| type_error("indexedDB store missing"))?;
+        if let Some(existing) = store.dbs.get(&name).cloned() {
             let mut guard = existing
                 .try_borrow_mut()
-                .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?;
+                .map_err(|_| type_error("indexedDB re-entrancy error"))?;
             let upgrade = requested_version > guard.version;
             if upgrade {
                 guard.version = requested_version;
@@ -337,47 +309,37 @@ fn idb_open(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
             drop(guard);
             (existing, upgrade)
         } else {
-            if dbs.len() >= MAX_DATABASES {
-                return Err(JsNativeError::range()
-                    .with_message("maximum indexedDB databases exceeded")
-                    .into());
+            if store.dbs.len() >= MAX_DATABASES {
+                return Err(range_error("maximum indexedDB databases exceeded"));
             }
             let created = Rc::new(RefCell::new(DatabaseState {
                 name: name.clone(),
                 version: requested_version,
                 stores: BTreeMap::new(),
             }));
-            dbs.insert(name, Rc::clone(&created));
+            store.dbs.insert(name, Rc::clone(&created));
             (created, true)
         }
     };
 
-    let request = build_request_object(context);
-    let db_obj = build_db_object(db_rc, context);
+    let request = build_request_object(vm)?;
+    let db_obj = build_db_object(vm, db_rc)?;
     schedule_request_resolution(
-        context,
-        &request,
-        db_obj.into(),
-        JsValue::null(),
+        vm,
+        request,
+        JsValue::from_handle(db_obj),
+        js_null(),
         is_upgrade,
         false,
     )?;
-    Ok(request.into())
+    Ok(JsValue::from_handle(request))
 }
 
-fn idb_delete_database(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let name = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+fn idb_delete_database(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let name = arg_str(vm, args, 0);
     let mut removed_bytes = 0usize;
-    if let Some(store) = context.get_data::<IndexedDbStore>()
-        && let Ok(mut dbs) = store.dbs.try_borrow_mut()
-        && let Some(removed_db) = dbs.remove(&name)
+    if let Some(store) = get_vm_data_mut::<IndexedDbStore>(vm)
+        && let Some(removed_db) = store.dbs.remove(&name)
         && let Ok(guard) = removed_db.try_borrow()
     {
         for os in guard.stores.values() {
@@ -386,56 +348,42 @@ fn idb_delete_database(
             }
         }
     }
-    subtract_total_bytes(context, removed_bytes);
-    let request = build_request_object(context);
-    schedule_request_resolution(
-        context,
-        &request,
-        JsValue::undefined(),
-        JsValue::null(),
-        false,
-        false,
-    )?;
-    Ok(request.into())
+    subtract_total_bytes(vm, removed_bytes);
+    let request = build_request_object(vm)?;
+    schedule_request_resolution(vm, request, js_undef(), js_null(), false, false)?;
+    Ok(JsValue::from_handle(request))
 }
 
-fn db_get_name(this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    let db = require_db(this)?;
+fn db_get_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let db = require_db(vm, this)?;
     let name = db
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?
+        .map_err(|_| type_error("indexedDB re-entrancy error"))?
         .name
         .clone();
-    Ok(JsString::from(name).into())
+    js_str(vm, &name)
 }
 
-fn db_get_version(this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    let db = require_db(this)?;
+fn db_get_version(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let db = require_db(vm, this)?;
     let version = db
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?
+        .map_err(|_| type_error("indexedDB re-entrancy error"))?
         .version;
-    Ok(JsValue::from(version as f64))
+    Ok(js_num(version as f64))
 }
 
-fn db_create_object_store(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let db = require_db(this)?;
-    let store_name = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+fn db_create_object_store(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let db = require_db(vm, this)?;
+    let store_name = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&store_name, max_bytes, "objectStore name")?;
-    let key_path = if let Some(opts) = args.get(1).and_then(JsValue::as_object) {
-        let kp = opts.get(js_string!("keyPath"), context)?;
-        if kp.is_undefined() || kp.is_null() {
+    let key_path = if let Some(opts) = arg(args, 1).as_handle() {
+        let kp = get_prop(vm, opts, "keyPath")?;
+        if kp.is_nullish() {
             None
         } else {
-            let s = kp.to_string(context)?.to_std_string_escaped();
+            let s = vm.format_value(kp);
             check_string_limit(&s, max_bytes, "indexedDB keyPath")?;
             Some(s)
         }
@@ -446,11 +394,9 @@ fn db_create_object_store(
     {
         let mut guard = db
             .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?;
+            .map_err(|_| type_error("indexedDB re-entrancy error"))?;
         if guard.stores.len() >= MAX_STORES_PER_DB && !guard.stores.contains_key(&store_name) {
-            return Err(JsNativeError::range()
-                .with_message("maximum indexedDB object stores exceeded")
-                .into());
+            return Err(range_error("maximum indexedDB object stores exceeded"));
         }
         guard
             .stores
@@ -460,146 +406,127 @@ fn db_create_object_store(
                 records: BTreeMap::new(),
             });
     }
-    Ok(build_object_store(db, store_name, false, context).into())
+    Ok(JsValue::from_handle(build_object_store(
+        vm, db, store_name, false,
+    )?))
 }
 
-fn db_transaction(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let db = require_db(this)?;
-    let mode = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map(|v| v.to_string(context).map(|s| s.to_std_string_escaped()))
-        .transpose()?
-        .unwrap_or_else(|| "readonly".to_owned());
-    let tx_obj = ObjectInitializer::with_native_data(DbHandle { db }, context)
-        .property(
-            js_string!("mode"),
-            JsString::from(mode),
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(tx_object_store),
-            js_string!("objectStore"),
-            1,
-        )
-        .build();
-    Ok(tx_obj.into())
+fn db_transaction(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let db = require_db(vm, this)?;
+    let mode = if arg(args, 1).is_undefined() {
+        "readonly".to_owned()
+    } else {
+        arg_str(vm, args, 1)
+    };
+    let tx_obj = install_host_data_object(vm, vm.object_proto(), DbHandle { db })?;
+    let mode_val = js_str(vm, &mode)?;
+    define_readonly_prop(vm, tx_obj, "mode", mode_val)?;
+    define_method(vm, tx_obj, "objectStore", Box::new(tx_object_store))?;
+    Ok(JsValue::from_handle(tx_obj))
 }
 
-fn db_close(_this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::undefined())
+fn db_close(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_undef())
 }
 
-fn tx_object_store(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let db = require_db(this)?;
-    let store_name = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+fn tx_object_store(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let db = require_db(vm, this)?;
+    let store_name = arg_str(vm, args, 0);
     let exists = db
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?
+        .map_err(|_| type_error("indexedDB re-entrancy error"))?
         .stores
         .contains_key(&store_name);
     if !exists {
-        return Err(JsNativeError::error()
-            .with_message(format!(
-                "NotFoundError: object store '{store_name}' not found"
-            ))
-            .into());
+        return Err(dom_exception(
+            "NotFoundError",
+            &format!("object store '{store_name}' not found"),
+        ));
     }
-    let mode = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid IDBTransaction receiver"))?
-        .get(js_string!("mode"), context)?
-        .to_string(context)?
-        .to_std_string_escaped();
-    let readonly = mode == "readonly";
-    Ok(build_object_store(db, store_name, readonly, context).into())
+    let this_handle = this
+        .as_handle()
+        .ok_or_else(|| type_error("invalid IDBTransaction receiver"))?;
+    let mode_val = get_prop(vm, this_handle, "mode")?;
+    let readonly = vm.format_value(mode_val) == "readonly";
+    Ok(JsValue::from_handle(build_object_store(
+        vm, db, store_name, readonly,
+    )?))
 }
 
 fn build_object_store(
+    vm: &mut Vm,
     db: Rc<RefCell<DatabaseState>>,
     store_name: String,
     readonly: bool,
-    context: &mut Context,
-) -> JsObject {
+) -> EcmaResult<Handle> {
     let name_prop = store_name.clone();
-    ObjectInitializer::with_native_data(
+    let obj = install_host_data_object(
+        vm,
+        vm.object_proto(),
         ObjectStoreHandle {
             db,
             store_name,
             readonly,
         },
-        context,
-    )
-    .property(
-        js_string!("name"),
-        JsString::from(name_prop),
-        Attribute::READONLY | Attribute::ENUMERABLE,
-    )
-    .function(NativeFunction::from_fn_ptr(store_put), js_string!("put"), 2)
-    .function(NativeFunction::from_fn_ptr(store_get), js_string!("get"), 1)
-    .function(
-        NativeFunction::from_fn_ptr(store_delete),
-        js_string!("delete"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(store_get_all),
-        js_string!("getAll"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(store_clear),
-        js_string!("clear"),
-        0,
-    )
-    .build()
+    )?;
+    let name_val = js_str(vm, &name_prop)?;
+    define_readonly_prop(vm, obj, "name", name_val)?;
+    define_method(vm, obj, "put", Box::new(store_put))?;
+    define_method(vm, obj, "get", Box::new(store_get))?;
+    define_method(vm, obj, "delete", Box::new(store_delete))?;
+    define_method(vm, obj, "getAll", Box::new(store_get_all))?;
+    define_method(vm, obj, "clear", Box::new(store_clear))?;
+    Ok(obj)
 }
 
-fn store_put(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (db, store_name, readonly) = require_store(this)?;
+fn resolve_put_key(
+    vm: &mut Vm,
+    val: JsValue,
+    explicit_key: JsValue,
+    key_path: Option<String>,
+) -> EcmaResult<String> {
+    if !explicit_key.is_undefined() {
+        return Ok(vm.format_value(explicit_key));
+    }
+    if let Some(kp) = key_path {
+        let obj = val
+            .as_handle()
+            .ok_or_else(|| type_error("indexedDB put requires object for keyPath"))?;
+        let key_val = get_prop(vm, obj, &kp)?;
+        return Ok(vm.format_value(key_val));
+    }
+    Err(type_error("indexedDB put requires a key or keyPath"))
+}
+
+fn store_put(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (db, store_name, readonly) = require_store(vm, this)?;
     if readonly {
-        return Err(make_dom_exception_error(
-            context,
-            "Failed to execute 'put' on 'IDBObjectStore': The transaction is read-only.",
+        return Err(dom_exception(
             "ReadOnlyError",
+            "Failed to execute 'put' on 'IDBObjectStore': The transaction is read-only.",
         ));
     }
-    let val = args.get_or_undefined(0);
-    let json = stringify_value(val, context)?;
+    let val = arg(args, 0);
+    let json = stringify_value(vm, val)?;
     let key_path = db
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?
+        .map_err(|_| type_error("indexedDB re-entrancy error"))?
         .stores
         .get(&store_name)
         .and_then(|s| s.key_path.clone());
-
-    let key = if let Some(explicit_key) = args.get(1).filter(|v| !v.is_undefined()) {
-        explicit_key.to_string(context)?.to_std_string_escaped()
-    } else if let Some(kp) = key_path {
-        let obj = val.as_object().ok_or_else(|| {
-            JsNativeError::typ().with_message("indexedDB put requires object for keyPath")
-        })?;
-        let key_val = obj.get(JsString::from(kp), context)?;
-        key_val.to_string(context)?.to_std_string_escaped()
-    } else {
-        return Err(JsNativeError::typ()
-            .with_message("indexedDB put requires a key or keyPath")
-            .into());
-    };
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    let key = resolve_put_key(vm, val, arg(args, 1), key_path)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&key, max_bytes, "indexedDB key")?;
 
     let new_bytes = entry_bytes(&key, &json);
     let (old_bytes, is_new_record, record_count) = {
         let guard = db
             .try_borrow()
-            .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?;
-        let store = guard.stores.get(&store_name).ok_or_else(|| {
-            JsNativeError::error().with_message("NotFoundError: object store missing")
-        })?;
+            .map_err(|_| type_error("indexedDB re-entrancy error"))?;
+        let store = guard
+            .stores
+            .get(&store_name)
+            .ok_or_else(|| dom_exception("NotFoundError", "object store missing"))?;
         let old = store
             .records
             .get(&key)
@@ -607,86 +534,66 @@ fn store_put(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
         (old, !store.records.contains_key(&key), store.records.len())
     };
     if is_new_record && record_count >= MAX_RECORDS_PER_STORE {
-        return Err(JsNativeError::range()
-            .with_message("maximum indexedDB records exceeded")
-            .into());
+        return Err(range_error("maximum indexedDB records exceeded"));
     }
-    let current_total = *context
-        .get_data::<IndexedDbStore>()
-        .ok_or_else(|| JsNativeError::error().with_message("indexedDB store missing"))?
-        .total_bytes
-        .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?;
+    let current_total = get_vm_data::<IndexedDbStore>(vm)
+        .ok_or_else(|| type_error("indexedDB store missing"))?
+        .total_bytes;
     let next_total = current_total
         .saturating_sub(old_bytes)
         .saturating_add(new_bytes);
     if next_total > MAX_TOTAL_IDB_BYTES {
-        return Err(make_dom_exception_error(
-            context,
-            "indexedDB storage quota exceeded",
+        return Err(dom_exception(
             "QuotaExceededError",
+            "indexedDB storage quota exceeded",
         ));
     }
     {
         let mut guard = db
             .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?;
-        let store = guard.stores.get_mut(&store_name).ok_or_else(|| {
-            JsNativeError::error().with_message("NotFoundError: object store missing")
-        })?;
+            .map_err(|_| type_error("indexedDB re-entrancy error"))?;
+        let store = guard
+            .stores
+            .get_mut(&store_name)
+            .ok_or_else(|| dom_exception("NotFoundError", "object store missing"))?;
         store.records.insert(key.clone(), json);
     }
-    if let Some(idb_store) = context.get_data::<IndexedDbStore>()
-        && let Ok(mut total) = idb_store.total_bytes.try_borrow_mut()
-    {
-        *total = next_total;
+    if let Some(idb_store) = get_vm_data_mut::<IndexedDbStore>(vm) {
+        idb_store.total_bytes = next_total;
     }
-    let request = build_request_object(context);
-    schedule_request_resolution(
-        context,
-        &request,
-        JsString::from(key).into(),
-        JsValue::null(),
-        false,
-        false,
-    )?;
-    Ok(request.into())
+    let request = build_request_object(vm)?;
+    let key_val = js_str(vm, &key)?;
+    schedule_request_resolution(vm, request, key_val, js_null(), false, false)?;
+    Ok(JsValue::from_handle(request))
 }
 
-fn store_get(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (db, store_name, _) = require_store(this)?;
-    let key = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+fn store_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (db, store_name, _) = require_store(vm, this)?;
+    let key = arg_str(vm, args, 0);
     let found = db
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?
+        .map_err(|_| type_error("indexedDB re-entrancy error"))?
         .stores
         .get(&store_name)
         .and_then(|s| s.records.get(&key).cloned());
     let result = match found {
-        Some(json) => parse_value(&json, context)?,
-        None => JsValue::undefined(),
+        Some(json) => parse_value(vm, &json)?,
+        None => js_undef(),
     };
-    let request = build_request_object(context);
-    schedule_request_resolution(context, &request, result, JsValue::null(), false, false)?;
-    Ok(request.into())
+    let request = build_request_object(vm)?;
+    schedule_request_resolution(vm, request, result, js_null(), false, false)?;
+    Ok(JsValue::from_handle(request))
 }
 
-fn store_delete(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (db, store_name, readonly) = require_store(this)?;
+fn store_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (db, store_name, readonly) = require_store(vm, this)?;
     if readonly {
-        return Err(make_dom_exception_error(
-            context,
-            "Failed to execute 'delete' on 'IDBObjectStore': The transaction is read-only.",
+        return Err(dom_exception(
             "ReadOnlyError",
+            "Failed to execute 'delete' on 'IDBObjectStore': The transaction is read-only.",
         ));
     }
-    let key = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+    let key = arg_str(vm, args, 0);
     let removed_bytes = if let Ok(mut guard) = db.try_borrow_mut()
         && let Some(store) = guard.stores.get_mut(&store_name)
     {
@@ -697,45 +604,44 @@ fn store_delete(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
     } else {
         0
     };
-    subtract_total_bytes(context, removed_bytes);
-    let request = build_request_object(context);
-    schedule_request_resolution(
-        context,
-        &request,
-        JsValue::undefined(),
-        JsValue::null(),
-        false,
-        false,
-    )?;
-    Ok(request.into())
+    subtract_total_bytes(vm, removed_bytes);
+    let request = build_request_object(vm)?;
+    schedule_request_resolution(vm, request, js_undef(), js_null(), false, false)?;
+    Ok(JsValue::from_handle(request))
 }
 
-fn store_get_all(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (db, store_name, _) = require_store(this)?;
+fn store_get_all(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (db, store_name, _) = require_store(vm, this)?;
     let snapshot: Vec<String> = db
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("indexedDB re-entrancy error"))?
+        .map_err(|_| type_error("indexedDB re-entrancy error"))?
         .stores
         .get(&store_name)
         .map(|s| s.records.values().cloned().collect())
         .unwrap_or_default();
-    let arr = JsArray::new(context);
+    let mut items = Vec::with_capacity(snapshot.len());
     for json in snapshot {
-        let val = parse_value(&json, context)?;
-        arr.push(val, context)?;
+        items.push(parse_value(vm, &json)?);
     }
-    let request = build_request_object(context);
-    schedule_request_resolution(context, &request, arr.into(), JsValue::null(), false, false)?;
-    Ok(request.into())
+    let arr = alloc_array(vm, items)?;
+    let request = build_request_object(vm)?;
+    schedule_request_resolution(
+        vm,
+        request,
+        JsValue::from_handle(arr),
+        js_null(),
+        false,
+        false,
+    )?;
+    Ok(JsValue::from_handle(request))
 }
 
-fn store_clear(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (db, store_name, readonly) = require_store(this)?;
+fn store_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (db, store_name, readonly) = require_store(vm, this)?;
     if readonly {
-        return Err(make_dom_exception_error(
-            context,
-            "Failed to execute 'clear' on 'IDBObjectStore': The transaction is read-only.",
+        return Err(dom_exception(
             "ReadOnlyError",
+            "Failed to execute 'clear' on 'IDBObjectStore': The transaction is read-only.",
         ));
     }
     let removed_bytes = if let Ok(mut guard) = db.try_borrow_mut()
@@ -747,36 +653,21 @@ fn store_clear(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsRe
     } else {
         0
     };
-    subtract_total_bytes(context, removed_bytes);
-    let request = build_request_object(context);
-    schedule_request_resolution(
-        context,
-        &request,
-        JsValue::undefined(),
-        JsValue::null(),
-        false,
-        false,
-    )?;
-    Ok(request.into())
+    subtract_total_bytes(vm, removed_bytes);
+    let request = build_request_object(vm)?;
+    schedule_request_resolution(vm, request, js_undef(), js_null(), false, false)?;
+    Ok(JsValue::from_handle(request))
 }
 
-fn require_db(this: &JsValue) -> JsResult<Rc<RefCell<DatabaseState>>> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid IDBDatabase receiver"))?;
-    let handle = obj
-        .downcast_ref::<DbHandle>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid IDBDatabase receiver"))?;
+fn require_db(vm: &Vm, this: JsValue) -> EcmaResult<Rc<RefCell<DatabaseState>>> {
+    let handle = get_this_data::<DbHandle>(vm, this)
+        .ok_or_else(|| type_error("invalid IDBDatabase receiver"))?;
     Ok(Rc::clone(&handle.db))
 }
 
-fn require_store(this: &JsValue) -> JsResult<(Rc<RefCell<DatabaseState>>, String, bool)> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid IDBObjectStore receiver"))?;
-    let handle = obj
-        .downcast_ref::<ObjectStoreHandle>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid IDBObjectStore receiver"))?;
+fn require_store(vm: &Vm, this: JsValue) -> EcmaResult<(Rc<RefCell<DatabaseState>>, String, bool)> {
+    let handle = get_this_data::<ObjectStoreHandle>(vm, this)
+        .ok_or_else(|| type_error("invalid IDBObjectStore receiver"))?;
     Ok((
         Rc::clone(&handle.db),
         handle.store_name.clone(),

@@ -1,13 +1,13 @@
 //! Additional Document and Node/Element DOM APIs required by jQuery, Sizzle,
 //! Backbone, Vue, Angular, Lit, Preact, and CodeMirror.
 
-use boa_engine::object::builtins::JsArray;
-use boa_engine::{Context, JsArgs, JsNativeError, JsResult, JsValue};
+use ecmar::{EcmaResult, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{
     build_document_object_for, check_string_limit, read_str_arg, with_bridge,
 };
+use crate::js::ecmar_rt::{alloc_array, arg, arg_bool, js_bool, js_null, js_num, range_error};
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
@@ -19,28 +19,28 @@ const MAX_CLONE_DEPTH: usize = 64;
 const MAX_ANCESTOR_STEPS: usize = 65_536;
 const SYNTHETIC_DOC_ID_BASE: u32 = 0xC000_0000;
 
-const DOCUMENT_POSITION_DISCONNECTED: u32 = 1;
-const DOCUMENT_POSITION_PRECEDING: u32 = 2;
-const DOCUMENT_POSITION_FOLLOWING: u32 = 4;
-const DOCUMENT_POSITION_CONTAINS: u32 = 8;
-const DOCUMENT_POSITION_CONTAINED_BY: u32 = 16;
+const DOCUMENT_POSITION_DISCONNECTED: f64 = 1.0;
+const DOCUMENT_POSITION_PRECEDING: f64 = 2.0;
+const DOCUMENT_POSITION_FOLLOWING: f64 = 4.0;
+const DOCUMENT_POSITION_CONTAINS: f64 = 8.0;
+const DOCUMENT_POSITION_CONTAINED_BY: f64 = 16.0;
 
-fn handles_to_js_array(handles: Vec<ElementHandle>, context: &mut Context) -> JsResult<JsValue> {
-    let array = JsArray::new(context);
+fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<JsValue> {
+    let mut vals = Vec::with_capacity(handles.len());
     for handle in handles {
-        array.push(make_element_object(handle, context), context)?;
+        vals.push(JsValue::from_handle(make_element_object(handle, vm)?));
     }
-    Ok(array.into())
+    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
 /// Implementation of the `document.head` getter.
 pub(crate) fn document_get_head(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let doc_id = read_doc_id(this);
-    let found = with_doc_dom(context, doc_id, |state| {
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let found = with_doc_dom(vm, doc_id, |state| {
         find_first_matching(&state.dom, |slot| {
             slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("head"))
         })
@@ -49,23 +49,24 @@ pub(crate) fn document_get_head(
             h
         })
     })?;
-    Ok(found.map_or_else(JsValue::null, |handle| {
-        make_element_object(handle, context).into()
-    }))
+    match found {
+        Some(handle) => Ok(JsValue::from_handle(make_element_object(handle, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
 /// Implementation of `document.getElementsByTagName(tag)`.
 pub(crate) fn document_get_elements_by_tag_name(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let doc_id = read_doc_id(this);
-    let tag = read_str_arg(args, 0, context)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let tag = read_str_arg(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&tag, max_bytes, "tag name")?;
     let match_all = tag == "*";
-    let handles = with_doc_dom(context, doc_id, |state| {
+    let handles = with_doc_dom(vm, doc_id, |state| {
         find_all_matching(
             &state.dom,
             |slot| match_all || slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(&tag)),
@@ -78,24 +79,24 @@ pub(crate) fn document_get_elements_by_tag_name(
         })
         .collect::<Vec<_>>()
     })?;
-    handles_to_js_array(handles, context)
+    handles_to_js_array(vm, handles)
 }
 
 /// Implementation of `document.getElementsByClassName(names)`.
 pub(crate) fn document_get_elements_by_class_name(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let doc_id = read_doc_id(this);
-    let raw = read_str_arg(args, 0, context)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let raw = read_str_arg(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&raw, max_bytes, "class name")?;
     let wanted: Vec<&str> = raw.split_ascii_whitespace().collect();
     if wanted.is_empty() {
-        return Ok(JsArray::new(context).into());
+        return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
     }
-    let handles = with_doc_dom(context, doc_id, |state| {
+    let handles = with_doc_dom(vm, doc_id, |state| {
         find_all_matching(
             &state.dom,
             |slot| {
@@ -114,25 +115,25 @@ pub(crate) fn document_get_elements_by_class_name(
         })
         .collect::<Vec<_>>()
     })?;
-    handles_to_js_array(handles, context)
+    handles_to_js_array(vm, handles)
 }
 
 /// Implementation of `document.implementation.createHTMLDocument(title?)`.
 pub(crate) fn document_create_html_document(
-    _this: &JsValue,
+    vm: &mut Vm,
+    _this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let title = match args.first() {
+) -> EcmaResult<JsValue> {
+    let title = match args.first().copied() {
         Some(v) if !v.is_undefined() => {
-            let s = v.to_string(context)?.to_std_string_escaped();
-            let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+            let s = vm.format_value(v);
+            let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
             check_string_limit(&s, max_bytes, "document title")?;
             Some(s)
         }
         _ => None,
     };
-    let new_doc_id = with_bridge(context, |state| {
+    let new_doc_id = with_bridge(vm, |state| {
         let mut id = SYNTHETIC_DOC_ID_BASE;
         while state.child_frames.contains_key(&id) {
             id = id.wrapping_add(1).max(SYNTHETIC_DOC_ID_BASE);
@@ -163,7 +164,8 @@ pub(crate) fn document_create_html_document(
         );
         id
     })?;
-    Ok(build_document_object_for(context, Some(new_doc_id)).into())
+    let doc = build_document_object_for(vm, Some(new_doc_id))?;
+    Ok(JsValue::from_handle(doc))
 }
 
 fn clone_node_same_dom(
@@ -204,14 +206,10 @@ fn clone_node_same_dom(
 }
 
 /// Implementation of `node.cloneNode(deep?)`.
-pub(super) fn el_clone_node(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let deep = args.get_or_undefined(0).to_boolean();
-    let cloned = with_doc_dom(context, handle.doc_id, |state| {
+pub(super) fn el_clone_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let deep = arg_bool(vm, args, 0);
+    let cloned = with_doc_dom(vm, handle.doc_id, |state| {
         state.dom.get_checked(handle.slot, handle.generation)?;
         let budget = state
             .limits
@@ -233,27 +231,23 @@ pub(super) fn el_clone_node(
             doc_id: handle.doc_id,
         })
     })?
-    .ok_or_else(|| JsNativeError::range().with_message("cloneNode failed or limit exceeded"))?;
-    Ok(make_element_object(cloned, context).into())
+    .ok_or_else(|| range_error("cloneNode failed or limit exceeded"))?;
+    Ok(JsValue::from_handle(make_element_object(cloned, vm)?))
 }
 
 /// Implementation of `node.contains(other)`.
-pub(super) fn el_contains(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let Some(other) = read_handle_from_value(args.get_or_undefined(0)) else {
-        return Ok(JsValue::from(false));
+pub(super) fn el_contains(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let Some(other) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_bool(false));
     };
     if handle.doc_id != other.doc_id {
-        return Ok(JsValue::from(false));
+        return Ok(js_bool(false));
     }
     if handle.slot == other.slot && handle.generation == other.generation {
-        return Ok(JsValue::from(true));
+        return Ok(js_bool(true));
     }
-    let contains = with_doc_dom(context, handle.doc_id, |state| {
+    let contains = with_doc_dom(vm, handle.doc_id, |state| {
         if state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -280,7 +274,7 @@ pub(super) fn el_contains(
         }
         false
     })?;
-    Ok(JsValue::from(contains))
+    Ok(js_bool(contains))
 }
 
 fn root_to_node_chain(dom: &SlabDom, slot: u32) -> Vec<u32> {
@@ -302,21 +296,21 @@ fn root_to_node_chain(dom: &SlabDom, slot: u32) -> Vec<u32> {
 
 /// Implementation of `node.compareDocumentPosition(other)`.
 pub(super) fn el_compare_document_position(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let Some(other) = read_handle_from_value(args.get_or_undefined(0)) else {
-        return Ok(JsValue::from(DOCUMENT_POSITION_DISCONNECTED));
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let Some(other) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_num(DOCUMENT_POSITION_DISCONNECTED));
     };
     if handle.doc_id != other.doc_id {
-        return Ok(JsValue::from(DOCUMENT_POSITION_DISCONNECTED));
+        return Ok(js_num(DOCUMENT_POSITION_DISCONNECTED));
     }
     if handle.slot == other.slot && handle.generation == other.generation {
-        return Ok(JsValue::from(0u32));
+        return Ok(js_num(0.0));
     }
-    let mask = with_doc_dom(context, handle.doc_id, |state| {
+    let mask = with_doc_dom(vm, handle.doc_id, |state| {
         if state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -342,10 +336,10 @@ pub(super) fn el_compare_document_position(
             }
         }
         if diverge == a_chain.len() {
-            return DOCUMENT_POSITION_CONTAINED_BY | DOCUMENT_POSITION_FOLLOWING;
+            return DOCUMENT_POSITION_CONTAINED_BY + DOCUMENT_POSITION_FOLLOWING;
         }
         if diverge == b_chain.len() {
-            return DOCUMENT_POSITION_CONTAINS | DOCUMENT_POSITION_PRECEDING;
+            return DOCUMENT_POSITION_CONTAINS + DOCUMENT_POSITION_PRECEDING;
         }
         let Some(parent) = state.dom.get(a_chain[diverge - 1]) else {
             return DOCUMENT_POSITION_DISCONNECTED;
@@ -358,7 +352,7 @@ pub(super) fn el_compare_document_position(
             _ => DOCUMENT_POSITION_DISCONNECTED,
         }
     })?;
-    Ok(JsValue::from(mask))
+    Ok(js_num(mask))
 }
 
 #[cfg(test)]

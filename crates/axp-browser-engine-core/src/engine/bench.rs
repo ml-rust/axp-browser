@@ -545,7 +545,7 @@ fn run_ordered_script_phases(
     let mut classic_scripts: Vec<String> = classic_phase.into_iter().chain(defer_phase).collect();
     if classic_scripts.len() > 1 {
         // Combine into one script unit so forward references to top-level `class` / `let` / `const`
-        // declarations across separate classic/defer scripts resolve in boa_engine 0.21.1.
+        // declarations across separate classic/defer scripts resolve in one script unit.
         // Do not re-run individual scripts on error, which would duplicate earlier side effects.
         let combined = classic_scripts.join("\n;\n");
         eval_classic_step(

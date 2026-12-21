@@ -1,20 +1,21 @@
 //! `WebAssembly` runtime initialization, `Memory`, `Table`, `Global`, `Module`, and `compile`/`instantiate`.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Mutex, mpsc};
 
-use boa_engine::object::builtins::{AlignedVec, JsArrayBuffer, JsPromise, JsTypedArray};
-use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Source, Trace, js_string,
-};
-use boa_gc::{Gc, GcRefCell};
+use ecmar::heap::{HeapObject, JsArrayBuffer};
+use ecmar::{EcmaError, EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
 use wasmtime::{
     Config, Engine, Func, Global, GlobalType, Memory, MemoryType, Module, Mutability, Ref, RefType,
     Store, StoreLimits, StoreLimitsBuilder, Table, TableType, Val, ValType,
+};
+
+use crate::js::ecmar_rt::{
+    alloc_object, alloc_object_with_proto, arg, define_accessor, define_method, get_this_data,
+    get_vm_data, js_null, js_num, js_str, js_undef, make_rejected_promise, make_resolved_promise,
+    range_error, set_prop, set_vm_data, type_error,
 };
 
 use super::instance::{build_wasm_func_object, instantiate_module, js_to_wasm_val, wasm_val_to_js};
@@ -46,11 +47,11 @@ impl HostArg {
 
     pub(super) fn to_js(self) -> JsValue {
         match self {
-            Self::I32(n) => JsValue::from(n),
-            Self::I64(n) => JsValue::from(n as f64),
-            Self::F32(bits) => JsValue::from(f64::from(f32::from_bits(bits))),
-            Self::F64(bits) => JsValue::from(f64::from_bits(bits)),
-            Self::Null => JsValue::null(),
+            Self::I32(n) => js_num(f64::from(n)),
+            Self::I64(n) => js_num(n as f64),
+            Self::F32(bits) => js_num(f64::from(f32::from_bits(bits))),
+            Self::F64(bits) => js_num(f64::from_bits(bits)),
+            Self::Null => js_null(),
         }
     }
 
@@ -95,45 +96,110 @@ pub(super) struct WasmStoreState {
     pub(super) host: Option<HostChannel>,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone)]
 pub(super) struct WasmRuntimeData {
-    #[unsafe_ignore_trace]
     pub(super) engine: Engine,
-    #[unsafe_ignore_trace]
     pub(super) store: Rc<RefCell<Option<Store<WasmStoreState>>>>,
+    pub(super) memory_proto: Handle,
+    pub(super) table_proto: Handle,
+    pub(super) global_proto: Handle,
+    pub(super) module_proto: Handle,
+    pub(super) instance_proto: Handle,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
 pub(super) struct WasmMemoryData {
-    #[unsafe_ignore_trace]
     pub(super) memory: Memory,
-    pub(super) cached_buffer: Gc<GcRefCell<Option<JsObject>>>,
+    pub(super) cached_buffer: Rc<RefCell<Option<Handle>>>,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+impl HostData for WasmMemoryData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(guard) = self.cached_buffer.try_borrow()
+            && let Some(h) = *guard
+        {
+            visitor(JsValue::from_handle(h));
+        }
+    }
+}
+
 pub(super) struct WasmTableData {
-    #[unsafe_ignore_trace]
     pub(super) table: Table,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+impl HostData for WasmTableData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 pub(super) struct WasmGlobalData {
-    #[unsafe_ignore_trace]
     pub(super) global: Global,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+impl HostData for WasmGlobalData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 pub(super) struct WasmModuleData {
-    #[unsafe_ignore_trace]
     pub(super) module: Module,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+impl HostData for WasmModuleData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct WasmFuncData {
-    #[unsafe_ignore_trace]
     pub(super) func: Func,
-    pub(super) memories: Gc<GcRefCell<Vec<JsObject>>>,
-    pub(super) callbacks: Gc<GcRefCell<Vec<JsObject>>>,
+    pub(super) memories: Rc<RefCell<Vec<Handle>>>,
+    pub(super) callbacks: Rc<RefCell<Vec<JsValue>>>,
+}
+
+impl HostData for WasmFuncData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(mems) = self.memories.try_borrow() {
+            for h in mems.iter() {
+                visitor(JsValue::from_handle(*h));
+            }
+        }
+        if let Ok(cbs) = self.callbacks.try_borrow() {
+            for cb in cbs.iter() {
+                visitor(*cb);
+            }
+        }
+    }
 }
 
 pub(super) fn create_configured_store(engine: &Engine) -> Store<WasmStoreState> {
@@ -148,259 +214,199 @@ pub(super) fn create_configured_store(engine: &Engine) -> Store<WasmStoreState> 
     store
 }
 
-/// Register the global `WebAssembly` object and constructors on `context`.
-pub(crate) fn install_wasm_api(context: &mut Context) -> JsResult<()> {
+/// Register the global `WebAssembly` object and constructors on `vm` and `window`.
+pub(crate) fn install_wasm_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let mut cfg = Config::new();
     cfg.consume_fuel(true);
-    let engine = Engine::new(&cfg)
-        .map_err(|e| JsNativeError::error().with_message(format!("wasmtime init error: {e}")))?;
+    let engine =
+        Engine::new(&cfg).map_err(|e| EcmaError::TypeError(format!("wasmtime init error: {e}")))?;
     let store = create_configured_store(&engine);
-    context.insert_data(WasmRuntimeData {
-        engine,
-        store: Rc::new(RefCell::new(Some(store))),
-    });
 
-    let mem_ctor = make_ctor(context, "Memory", 1, wasm_memory_ctor);
-    let tbl_ctor = make_ctor(context, "Table", 1, wasm_table_ctor);
-    let mod_ctor = make_ctor(context, "Module", 1, wasm_module_ctor);
-    let inst_ctor = make_ctor(context, "Instance", 1, wasm_instance_ctor);
-    let glb_ctor = make_ctor(context, "Global", 1, wasm_global_ctor);
+    let (mem_ctor, memory_proto) = vm.create_constructor(Box::new(wasm_memory_ctor))?;
+    let (tbl_ctor, table_proto) = vm.create_constructor(Box::new(wasm_table_ctor))?;
+    let (mod_ctor, module_proto) = vm.create_constructor(Box::new(wasm_module_ctor))?;
+    let (inst_ctor, instance_proto) = vm.create_constructor(Box::new(wasm_instance_ctor))?;
+    let (glb_ctor, global_proto) = vm.create_constructor(Box::new(wasm_global_ctor))?;
 
-    let wasm_obj = ObjectInitializer::new(context)
-        .property(js_string!("Memory"), mem_ctor, Attribute::all())
-        .property(js_string!("Table"), tbl_ctor, Attribute::all())
-        .property(js_string!("Module"), mod_ctor, Attribute::all())
-        .property(js_string!("Instance"), inst_ctor, Attribute::all())
-        .property(js_string!("Global"), glb_ctor, Attribute::all())
-        .function(
-            NativeFunction::from_fn_ptr(wasm_compile),
-            js_string!("compile"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(wasm_instantiate),
-            js_string!("instantiate"),
-            1,
-        )
-        .build();
+    set_vm_data(
+        vm,
+        WasmRuntimeData {
+            engine,
+            store: Rc::new(RefCell::new(Some(store))),
+            memory_proto,
+            table_proto,
+            global_proto,
+            module_proto,
+            instance_proto,
+        },
+    );
 
-    context.register_global_property(
-        js_string!("WebAssembly"),
-        wasm_obj.clone(),
-        Attribute::all(),
-    )?;
-    if let Ok(win_val) = context.global_object().get(js_string!("window"), context)
-        && let Some(win_obj) = win_val.as_object()
-    {
-        let _ = win_obj.set(js_string!("WebAssembly"), wasm_obj, false, context);
-    }
-    let _ = context.eval(Source::from_bytes(
+    let wasm_obj = alloc_object(vm)?;
+    set_prop(vm, wasm_obj, "Memory", JsValue::from_handle(mem_ctor))?;
+    set_prop(vm, wasm_obj, "Table", JsValue::from_handle(tbl_ctor))?;
+    set_prop(vm, wasm_obj, "Module", JsValue::from_handle(mod_ctor))?;
+    set_prop(vm, wasm_obj, "Instance", JsValue::from_handle(inst_ctor))?;
+    set_prop(vm, wasm_obj, "Global", JsValue::from_handle(glb_ctor))?;
+    define_method(vm, wasm_obj, "compile", Box::new(wasm_compile))?;
+    define_method(vm, wasm_obj, "instantiate", Box::new(wasm_instantiate))?;
+
+    let wasm_val = JsValue::from_handle(wasm_obj);
+    vm.set_global("WebAssembly", wasm_val);
+    set_prop(vm, window, "WebAssembly", wasm_val)?;
+
+    let _ = vm.eval_source(
         "WebAssembly.instantiateStreaming = function(source, imports) {\
             return Promise.resolve(source)\
                 .then(function(r) { return r.arrayBuffer(); })\
                 .then(function(b) { return WebAssembly.instantiate(b, imports); });\
         };",
-    ));
+    );
     Ok(())
 }
 
-fn make_ctor(
-    ctx: &mut Context,
-    name: &str,
-    len: usize,
-    func: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
-) -> JsObject {
-    FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(func))
-        .name(JsString::from(name))
-        .length(len)
-        .constructor(true)
-        .build()
-        .into()
-}
-
-fn make_fn(
-    ctx: &mut Context,
-    name: &str,
-    len: usize,
-    func: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
-) -> boa_engine::object::builtins::JsFunction {
-    FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(func))
-        .name(JsString::from(name))
-        .length(len)
-        .constructor(false)
-        .build()
-}
-
 pub(super) fn with_store<R>(
-    ctx: &Context,
-    f: impl FnOnce(&mut Store<WasmStoreState>) -> JsResult<R>,
-) -> JsResult<R> {
-    let rt = ctx
-        .get_data::<WasmRuntimeData>()
-        .ok_or_else(|| JsNativeError::error().with_message("WebAssembly not initialized"))?
+    vm: &Vm,
+    f: impl FnOnce(&mut Store<WasmStoreState>) -> EcmaResult<R>,
+) -> EcmaResult<R> {
+    let rt = get_vm_data::<WasmRuntimeData>(vm)
+        .ok_or_else(|| type_error("WebAssembly not initialized"))?
         .clone();
     let mut slot = rt
         .store
         .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("WebAssembly store re-entrancy"))?;
+        .map_err(|_| type_error("WebAssembly store re-entrancy"))?;
     let store = slot
         .as_mut()
-        .ok_or_else(|| JsNativeError::error().with_message("WebAssembly store busy"))?;
+        .ok_or_else(|| type_error("WebAssembly store busy"))?;
     f(store)
 }
 
-fn extract_wasm_bytes(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("expected BufferSource"))?;
-    if let Ok(ab) = JsArrayBuffer::from_object(obj.clone()) {
-        let data = ab
-            .data()
-            .ok_or_else(|| JsNativeError::typ().with_message("ArrayBuffer is detached"))?;
-        return Ok(data.to_vec());
+pub(super) fn extract_wasm_bytes(vm: &Vm, val: JsValue) -> EcmaResult<Vec<u8>> {
+    let handle = val
+        .as_handle()
+        .ok_or_else(|| type_error("expected BufferSource"))?;
+    if let Some(bytes) = vm.heap.buffer_bytes(handle) {
+        return Ok(bytes.to_vec());
     }
-    let typed = JsTypedArray::from_object(obj)?;
-    let byte_len = typed.byte_length(ctx)?;
-    let byte_off = typed.byte_offset(ctx)?;
-    let buf_obj = typed
-        .buffer(ctx)?
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("TypedArray buffer missing"))?;
-    let ab = JsArrayBuffer::from_object(buf_obj)?;
-    let data = ab
-        .data()
-        .ok_or_else(|| JsNativeError::typ().with_message("ArrayBuffer is detached"))?;
-    let end = byte_off
-        .checked_add(byte_len)
-        .ok_or_else(|| JsNativeError::range().with_message("TypedArray bounds overflow"))?;
-    let slice = data
-        .get(byte_off..end)
-        .ok_or_else(|| JsNativeError::range().with_message("TypedArray out of bounds"))?;
-    Ok(slice.to_vec())
+    match vm.heap.get(handle) {
+        Some(HeapObject::TypedArray(ta)) => {
+            let byte_off = ta.byte_offset;
+            let byte_len = ta
+                .length
+                .checked_mul(ta.kind.byte_width())
+                .ok_or_else(|| range_error("TypedArray bounds overflow"))?;
+            let data = vm
+                .heap
+                .buffer_bytes(ta.buffer)
+                .ok_or_else(|| type_error("ArrayBuffer is detached"))?;
+            let end = byte_off
+                .checked_add(byte_len)
+                .ok_or_else(|| range_error("TypedArray bounds overflow"))?;
+            let slice = data
+                .get(byte_off..end)
+                .ok_or_else(|| range_error("TypedArray out of bounds"))?;
+            Ok(slice.to_vec())
+        }
+        Some(HeapObject::DataView(dv)) => {
+            let data = vm
+                .heap
+                .buffer_bytes(dv.buffer)
+                .ok_or_else(|| type_error("ArrayBuffer is detached"))?;
+            let end = dv
+                .byte_offset
+                .checked_add(dv.byte_length)
+                .ok_or_else(|| range_error("DataView bounds overflow"))?;
+            let slice = data
+                .get(dv.byte_offset..end)
+                .ok_or_else(|| range_error("DataView out of bounds"))?;
+            Ok(slice.to_vec())
+        }
+        _ => Err(type_error("expected BufferSource")),
+    }
 }
 
-fn opt_u32_prop(obj: &JsObject, key: &str, ctx: &mut Context) -> JsResult<Option<u32>> {
-    let v = obj.get(JsString::from(key), ctx)?;
-    if v.is_undefined() || v.is_null() {
+fn opt_u32_prop(vm: &mut Vm, obj: Handle, key: &str) -> EcmaResult<Option<u32>> {
+    let v = vm.get_property(JsValue::from_handle(obj), key)?;
+    if v.is_nullish() {
         return Ok(None);
     }
-    let n = v.to_number(ctx)?;
+    let n = vm.to_number(v);
     if !n.is_finite() || n < 0.0 || n > f64::from(u32::MAX) {
-        return Err(JsNativeError::range()
-            .with_message(format!("WebAssembly {key} out of range"))
-            .into());
+        return Err(range_error(&format!("WebAssembly {key} out of range")));
     }
     Ok(Some(n as u32))
 }
 
-fn wasm_memory_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let desc = args
-        .get_or_undefined(0)
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("Memory descriptor must be an object"))?;
-    let initial = opt_u32_prop(&desc, "initial", ctx)?.ok_or_else(|| {
-        JsNativeError::typ().with_message("Memory descriptor missing initial property")
+fn wasm_memory_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let desc = arg(args, 0)
+        .as_handle()
+        .ok_or_else(|| type_error("Memory descriptor must be an object"))?;
+    let initial = opt_u32_prop(vm, desc, "initial")?
+        .ok_or_else(|| type_error("Memory descriptor missing initial property"))?;
+    let maximum = opt_u32_prop(vm, desc, "maximum")?;
+    let mem = with_store(vm, |store| {
+        Memory::new(store, MemoryType::new(initial, maximum))
+            .map_err(|e| range_error(&format!("Memory alloc error: {e}")))
     })?;
-    let maximum = opt_u32_prop(&desc, "maximum", ctx)?;
-    let mem = with_store(ctx, |store| {
-        Memory::new(store, MemoryType::new(initial, maximum)).map_err(|e| {
-            JsNativeError::range()
-                .with_message(format!("Memory alloc error: {e}"))
-                .into()
-        })
-    })?;
-    Ok(build_memory_object(mem, ctx).into())
+    Ok(JsValue::from_handle(build_memory_object(vm, mem)?))
 }
 
-fn apply_proto(obj: JsObject, name: &str, ctx: &mut Context) -> JsObject {
-    if let Ok(wa) = ctx.global_object().get(js_string!("WebAssembly"), ctx)
-        && let Some(proto) = wa
-            .as_object()
-            .and_then(|w| w.get(JsString::from(name), ctx).ok())
-            .and_then(|c| c.as_object())
-            .and_then(|c| c.get(js_string!("prototype"), ctx).ok())
-            .and_then(|p| p.as_object())
-    {
-        obj.set_prototype(Some(proto));
-    }
-    obj
+pub(super) fn build_memory_object(vm: &mut Vm, memory: Memory) -> EcmaResult<Handle> {
+    let proto = get_vm_data::<WasmRuntimeData>(vm).map(|r| r.memory_proto);
+    let obj = alloc_object_with_proto(vm, proto)?;
+    vm.set_host_data(
+        obj,
+        Box::new(WasmMemoryData {
+            memory,
+            cached_buffer: Rc::new(RefCell::new(None)),
+        }),
+    )?;
+    define_accessor(vm, obj, "buffer", Some(Box::new(wasm_memory_buffer)), None)?;
+    define_method(vm, obj, "grow", Box::new(wasm_memory_grow))?;
+    Ok(obj)
 }
 
-pub(super) fn build_memory_object(memory: Memory, ctx: &mut Context) -> JsObject {
-    let buf_getter = make_fn(ctx, "get buffer", 0, wasm_memory_buffer);
-    let data = WasmMemoryData {
-        memory,
-        cached_buffer: Gc::new(GcRefCell::new(None)),
-    };
-    let obj = ObjectInitializer::with_native_data(data, ctx)
-        .accessor(
-            js_string!("buffer"),
-            Some(buf_getter),
-            None,
-            Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(wasm_memory_grow),
-            js_string!("grow"),
-            1,
-        )
-        .build();
-    apply_proto(obj, "Memory", ctx)
-}
-
-pub(super) fn refresh_js_memory_buffer(
-    mem_obj: &JsObject,
-    ctx: &mut Context,
-) -> JsResult<JsObject> {
+pub(super) fn refresh_js_memory_buffer(vm: &mut Vm, mem_obj: Handle) -> EcmaResult<Handle> {
     let (memory, cached) = {
-        let d = mem_obj
-            .downcast_ref::<WasmMemoryData>()
-            .ok_or_else(|| JsNativeError::typ().with_message("invalid WebAssembly.Memory"))?;
-        (
-            d.memory,
-            d.cached_buffer.try_borrow().ok().and_then(|g| g.clone()),
-        )
+        let d = vm
+            .host_data::<WasmMemoryData>(mem_obj)
+            .ok_or_else(|| type_error("invalid WebAssembly.Memory"))?;
+        (d.memory, d.cached_buffer.try_borrow().ok().and_then(|g| *g))
     };
-    let bytes = with_store(ctx, |store| Ok(memory.data(store).to_vec()))?;
+    let bytes = with_store(vm, |store| Ok(memory.data(store).to_vec()))?;
     if let Some(existing) = cached
-        && let Ok(ab) = JsArrayBuffer::from_object(existing.clone())
-        && let Some(mut dst) = ab.data_mut()
+        && let Some(dst) = vm.heap.buffer_bytes_mut(existing)
         && dst.len() == bytes.len()
     {
         dst.copy_from_slice(&bytes);
         return Ok(existing);
     }
-    let block = AlignedVec::from_iter(0, bytes.iter().copied());
-    let ab = JsArrayBuffer::from_byte_block(block, ctx)?;
-    let ab_obj: JsObject = ab.into();
-    if let Some(d) = mem_obj.downcast_ref::<WasmMemoryData>()
+    let ab = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
+        data: bytes,
+        max_byte_length: None,
+    }))?;
+    if let Some(d) = vm.host_data::<WasmMemoryData>(mem_obj)
         && let Ok(mut slot) = d.cached_buffer.try_borrow_mut()
     {
-        *slot = Some(ab_obj.clone());
+        *slot = Some(ab);
     }
-    Ok(ab_obj)
+    Ok(ab)
 }
 
-pub(super) fn sync_js_to_wasm_memory(mem_obj: &JsObject, ctx: &Context) -> JsResult<()> {
+pub(super) fn sync_js_to_wasm_memory(vm: &Vm, mem_obj: Handle) -> EcmaResult<()> {
     let (memory, cached) = {
-        let Some(d) = mem_obj.downcast_ref::<WasmMemoryData>() else {
+        let Some(d) = vm.host_data::<WasmMemoryData>(mem_obj) else {
             return Ok(());
         };
-        (
-            d.memory,
-            d.cached_buffer.try_borrow().ok().and_then(|g| g.clone()),
-        )
+        (d.memory, d.cached_buffer.try_borrow().ok().and_then(|g| *g))
     };
     let Some(existing) = cached else {
         return Ok(());
     };
-    let Ok(ab) = JsArrayBuffer::from_object(existing) else {
+    let Some(src) = vm.heap.buffer_bytes(existing).map(<[u8]>::to_vec) else {
         return Ok(());
     };
-    let Some(src) = ab.data() else {
-        return Ok(());
-    };
-    with_store(ctx, |store| {
+    with_store(vm, |store| {
         if src.len() == memory.data(&*store).len() {
             let _ = memory.write(store, 0, &src);
         }
@@ -408,179 +414,145 @@ pub(super) fn sync_js_to_wasm_memory(mem_obj: &JsObject, ctx: &Context) -> JsRes
     })
 }
 
-fn wasm_memory_buffer(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+fn wasm_memory_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid WebAssembly.Memory"))?;
-    Ok(refresh_js_memory_buffer(&obj, ctx)?.into())
+        .as_handle()
+        .ok_or_else(|| type_error("invalid WebAssembly.Memory"))?;
+    Ok(JsValue::from_handle(refresh_js_memory_buffer(vm, obj)?))
 }
 
-fn wasm_memory_grow(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+fn wasm_memory_grow(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid WebAssembly.Memory"))?;
-    let memory = obj
-        .downcast_ref::<WasmMemoryData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid WebAssembly.Memory"))?
+        .as_handle()
+        .ok_or_else(|| type_error("invalid WebAssembly.Memory"))?;
+    let memory = vm
+        .host_data::<WasmMemoryData>(obj)
+        .ok_or_else(|| type_error("invalid WebAssembly.Memory"))?
         .memory;
-    let delta = args.get_or_undefined(0).to_number(ctx)?;
+    let delta = vm.to_number(arg(args, 0));
     if !delta.is_finite() || delta < 0.0 || delta > f64::from(u32::MAX) {
-        return Err(JsNativeError::range()
-            .with_message("Memory.grow delta out of range")
-            .into());
+        return Err(range_error("Memory.grow delta out of range"));
     }
-    sync_js_to_wasm_memory(&obj, ctx)?;
-    let prev = with_store(ctx, |store| {
-        memory.grow(store, delta as u64).map_err(|e| {
-            JsNativeError::range()
-                .with_message(format!("Memory.grow error: {e}"))
-                .into()
-        })
+    sync_js_to_wasm_memory(vm, obj)?;
+    let prev = with_store(vm, |store| {
+        memory
+            .grow(store, delta as u64)
+            .map_err(|e| range_error(&format!("Memory.grow error: {e}")))
     })?;
-    if let Some(d) = obj.downcast_ref::<WasmMemoryData>()
+    if let Some(d) = vm.host_data::<WasmMemoryData>(obj)
         && let Ok(mut slot) = d.cached_buffer.try_borrow_mut()
     {
         *slot = None;
     }
-    let _ = refresh_js_memory_buffer(&obj, ctx)?;
-    Ok(JsValue::from(prev as f64))
+    let _ = refresh_js_memory_buffer(vm, obj)?;
+    Ok(js_num(prev as f64))
 }
 
-fn parse_table_ref_type(val: &JsValue, ctx: &mut Context) -> JsResult<RefType> {
-    let s = val.to_string(ctx)?.to_std_string_escaped();
+fn parse_table_ref_type(vm: &Vm, val: JsValue) -> EcmaResult<RefType> {
+    let s = vm.format_value(val);
     match s.as_str() {
         "funcref" | "anyfunc" => Ok(RefType::FUNCREF),
         "externref" => Ok(RefType::EXTERNREF),
-        other => Err(JsNativeError::typ()
-            .with_message(format!("unsupported Table element type: {other}"))
-            .into()),
+        other => Err(type_error(&format!(
+            "unsupported Table element type: {other}"
+        ))),
     }
 }
 
-fn wasm_table_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let desc = args
-        .get_or_undefined(0)
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("Table descriptor must be an object"))?;
-    let elem = parse_table_ref_type(&desc.get(js_string!("element"), ctx)?, ctx)?;
-    let initial = opt_u32_prop(&desc, "initial", ctx)?.ok_or_else(|| {
-        JsNativeError::typ().with_message("Table descriptor missing initial property")
-    })?;
-    let maximum = opt_u32_prop(&desc, "maximum", ctx)?;
+fn wasm_table_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let desc = arg(args, 0)
+        .as_handle()
+        .ok_or_else(|| type_error("Table descriptor must be an object"))?;
+    let elem_val = vm.get_property(JsValue::from_handle(desc), "element")?;
+    let elem = parse_table_ref_type(vm, elem_val)?;
+    let initial = opt_u32_prop(vm, desc, "initial")?
+        .ok_or_else(|| type_error("Table descriptor missing initial property"))?;
+    let maximum = opt_u32_prop(vm, desc, "maximum")?;
     let init_ref = if matches!(elem.heap_type(), wasmtime::HeapType::Func) {
         Ref::Func(None)
     } else {
         Ref::Extern(None)
     };
-    let table = with_store(ctx, |store| {
-        Table::new(store, TableType::new(elem, initial, maximum), init_ref).map_err(|e| {
-            JsNativeError::range()
-                .with_message(format!("Table alloc error: {e}"))
-                .into()
-        })
+    let table = with_store(vm, |store| {
+        Table::new(store, TableType::new(elem, initial, maximum), init_ref)
+            .map_err(|e| range_error(&format!("Table alloc error: {e}")))
     })?;
-    Ok(build_table_object(table, ctx).into())
+    Ok(JsValue::from_handle(build_table_object(vm, table)?))
 }
 
-pub(super) fn build_table_object(table: Table, ctx: &mut Context) -> JsObject {
-    let len_getter = make_fn(ctx, "get length", 0, wasm_table_length);
-    let obj = ObjectInitializer::with_native_data(WasmTableData { table }, ctx)
-        .accessor(
-            js_string!("length"),
-            Some(len_getter),
-            None,
-            Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(wasm_table_get),
-            js_string!("get"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(wasm_table_set),
-            js_string!("set"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(wasm_table_grow),
-            js_string!("grow"),
-            1,
-        )
-        .build();
-    apply_proto(obj, "Table", ctx)
+pub(super) fn build_table_object(vm: &mut Vm, table: Table) -> EcmaResult<Handle> {
+    let proto = get_vm_data::<WasmRuntimeData>(vm).map(|r| r.table_proto);
+    let obj = alloc_object_with_proto(vm, proto)?;
+    vm.set_host_data(obj, Box::new(WasmTableData { table }))?;
+    define_accessor(vm, obj, "length", Some(Box::new(wasm_table_length)), None)?;
+    define_method(vm, obj, "get", Box::new(wasm_table_get))?;
+    define_method(vm, obj, "set", Box::new(wasm_table_set))?;
+    define_method(vm, obj, "grow", Box::new(wasm_table_grow))?;
+    Ok(obj)
 }
 
-fn table_from_this(this: &JsValue) -> JsResult<Table> {
-    this.as_object()
-        .and_then(|o| o.downcast_ref::<WasmTableData>().map(|d| d.table))
-        .ok_or_else(|| {
-            JsNativeError::typ()
-                .with_message("invalid WebAssembly.Table")
-                .into()
-        })
+fn table_from_this(vm: &Vm, this: JsValue) -> EcmaResult<Table> {
+    get_this_data::<WasmTableData>(vm, this)
+        .map(|d| d.table)
+        .ok_or_else(|| type_error("invalid WebAssembly.Table"))
 }
 
-fn wasm_table_length(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let table = table_from_this(this)?;
-    let len = with_store(ctx, |store| Ok(table.size(store)))?;
-    Ok(JsValue::from(len as f64))
+fn wasm_table_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let table = table_from_this(vm, this)?;
+    let len = with_store(vm, |store| Ok(table.size(store)))?;
+    Ok(js_num(len as f64))
 }
 
-fn require_table_u32_arg(val: &JsValue, ctx: &mut Context, label: &str) -> JsResult<u64> {
-    let n = val.to_number(ctx)?;
+fn require_table_u32_arg(vm: &Vm, val: JsValue, label: &str) -> EcmaResult<u64> {
+    let n = vm.to_number(val);
     if !n.is_finite() || n < 0.0 || n > f64::from(u32::MAX) {
-        return Err(JsNativeError::range()
-            .with_message(format!("{label} out of range"))
-            .into());
+        return Err(range_error(&format!("{label} out of range")));
     }
     Ok(n as u64)
 }
 
-fn wasm_table_get(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let table = table_from_this(this)?;
-    let idx = require_table_u32_arg(args.get_or_undefined(0), ctx, "Table.get index")?;
-    let entry = with_store(ctx, |store| {
-        table.get(store, idx).ok_or_else(|| {
-            JsNativeError::range()
-                .with_message("Table.get index out of bounds")
-                .into()
-        })
+fn wasm_table_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let table = table_from_this(vm, this)?;
+    let idx = require_table_u32_arg(vm, arg(args, 0), "Table.get index")?;
+    let entry = with_store(vm, |store| {
+        table
+            .get(store, idx)
+            .ok_or_else(|| range_error("Table.get index out of bounds"))
     })?;
-    Ok(match entry {
-        Ref::Func(Some(f)) => build_wasm_func_object(f, Vec::new(), Vec::new(), ctx)
-            .0
-            .into(),
-        _ => JsValue::null(),
-    })
+    match entry {
+        Ref::Func(Some(f)) => {
+            let (val, _) = build_wasm_func_object(vm, f, Vec::new(), Vec::new())?;
+            Ok(val)
+        }
+        _ => Ok(js_null()),
+    }
 }
 
-fn wasm_table_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let table = table_from_this(this)?;
-    let idx = require_table_u32_arg(args.get_or_undefined(0), ctx, "Table.set index")?;
-    let val = args.get_or_undefined(1);
-    let r = if val.is_null() || val.is_undefined() {
+fn wasm_table_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let table = table_from_this(vm, this)?;
+    let idx = require_table_u32_arg(vm, arg(args, 0), "Table.set index")?;
+    let val = arg(args, 1);
+    let r = if val.is_nullish() {
         Ref::Func(None)
-    } else if let Some(f) = super::instance::read_wasm_func_from_value(val, ctx) {
+    } else if let Some(f) = super::instance::read_wasm_func_from_value(vm, val) {
         Ref::Func(Some(f))
     } else {
-        return Err(JsNativeError::typ()
-            .with_message("Table.set requires null or exported WebAssembly function")
-            .into());
+        return Err(type_error(
+            "Table.set requires null or exported WebAssembly function",
+        ));
     };
-    with_store(ctx, |store| {
-        table.set(store, idx, r).map_err(|e| {
-            JsNativeError::range()
-                .with_message(format!("Table.set error: {e}"))
-                .into()
-        })
+    with_store(vm, |store| {
+        table
+            .set(store, idx, r)
+            .map_err(|e| range_error(&format!("Table.set error: {e}")))
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn wasm_table_grow(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let table = table_from_this(this)?;
-    let delta = require_table_u32_arg(args.get_or_undefined(0), ctx, "Table.grow delta")?;
-    let prev = with_store(ctx, |store| {
+fn wasm_table_grow(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let table = table_from_this(vm, this)?;
+    let delta = require_table_u32_arg(vm, arg(args, 0), "Table.grow delta")?;
+    let prev = with_store(vm, |store| {
         let init = if matches!(
             table.ty(&*store).element().heap_type(),
             wasmtime::HeapType::Func
@@ -589,172 +561,167 @@ fn wasm_table_grow(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
         } else {
             Ref::Extern(None)
         };
-        table.grow(store, delta, init).map_err(|e| {
-            JsNativeError::range()
-                .with_message(format!("Table.grow error: {e}"))
-                .into()
-        })
+        table
+            .grow(store, delta, init)
+            .map_err(|e| range_error(&format!("Table.grow error: {e}")))
     })?;
-    Ok(JsValue::from(prev as f64))
+    Ok(js_num(prev as f64))
 }
 
-fn wasm_global_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let desc = args
-        .get_or_undefined(0)
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("Global descriptor must be an object"))?;
-    let val_type = match desc
-        .get(js_string!("value"), ctx)?
-        .to_string(ctx)?
-        .to_std_string_escaped()
-        .as_str()
-    {
+fn wasm_global_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let desc = arg(args, 0)
+        .as_handle()
+        .ok_or_else(|| type_error("Global descriptor must be an object"))?;
+    let ty_val = vm.get_property(JsValue::from_handle(desc), "value")?;
+    let val_type = match vm.format_value(ty_val).as_str() {
         "i32" => ValType::I32,
         "i64" => ValType::I64,
         "f32" => ValType::F32,
         "f64" => ValType::F64,
         other => {
-            return Err(JsNativeError::typ()
-                .with_message(format!("unsupported Global value type: {other}"))
-                .into());
+            return Err(type_error(&format!(
+                "unsupported Global value type: {other}"
+            )));
         }
     };
-    let mutability = if desc.get(js_string!("mutable"), ctx)?.to_boolean() {
+    let mut_val = vm.get_property(JsValue::from_handle(desc), "mutable")?;
+    let mutability = if vm.is_truthy(mut_val) {
         Mutability::Var
     } else {
         Mutability::Const
     };
-    let init = js_to_wasm_val(args.get_or_undefined(1), &val_type, ctx)?;
-    let global = with_store(ctx, |store| {
-        Global::new(store, GlobalType::new(val_type, mutability), init).map_err(|e| {
-            JsNativeError::typ()
-                .with_message(format!("Global error: {e}"))
-                .into()
-        })
+    let init = js_to_wasm_val(vm, arg(args, 1), &val_type);
+    let global = with_store(vm, |store| {
+        Global::new(store, GlobalType::new(val_type, mutability), init)
+            .map_err(|e| type_error(&format!("Global error: {e}")))
     })?;
-    Ok(build_global_object(global, ctx).into())
+    Ok(JsValue::from_handle(build_global_object(vm, global)?))
 }
 
-pub(super) fn build_global_object(global: Global, ctx: &mut Context) -> JsObject {
-    let g = make_fn(ctx, "get value", 0, wasm_global_get_value);
-    let s = make_fn(ctx, "set value", 1, wasm_global_set_value);
-    let obj = ObjectInitializer::with_native_data(WasmGlobalData { global }, ctx)
-        .accessor(
-            js_string!("value"),
-            Some(g),
-            Some(s),
-            Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(wasm_global_get_value),
-            js_string!("valueOf"),
-            0,
-        )
-        .build();
-    apply_proto(obj, "Global", ctx)
+pub(super) fn build_global_object(vm: &mut Vm, global: Global) -> EcmaResult<Handle> {
+    let proto = get_vm_data::<WasmRuntimeData>(vm).map(|r| r.global_proto);
+    let obj = alloc_object_with_proto(vm, proto)?;
+    vm.set_host_data(obj, Box::new(WasmGlobalData { global }))?;
+    define_accessor(
+        vm,
+        obj,
+        "value",
+        Some(Box::new(wasm_global_get_value)),
+        Some(Box::new(wasm_global_set_value)),
+    )?;
+    define_method(vm, obj, "valueOf", Box::new(wasm_global_get_value))?;
+    Ok(obj)
 }
 
-fn wasm_global_get_value(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let global = this
-        .as_object()
-        .and_then(|o| o.downcast_ref::<WasmGlobalData>().map(|d| d.global))
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid WebAssembly.Global"))?;
-    let val = with_store(ctx, |store| Ok(global.get(store)))?;
+fn wasm_global_get_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let global = get_this_data::<WasmGlobalData>(vm, this)
+        .map(|d| d.global)
+        .ok_or_else(|| type_error("invalid WebAssembly.Global"))?;
+    let val = with_store(vm, |store| Ok(global.get(store)))?;
     Ok(wasm_val_to_js(&val))
 }
 
-fn wasm_global_set_value(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let global = this
-        .as_object()
-        .and_then(|o| o.downcast_ref::<WasmGlobalData>().map(|d| d.global))
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid WebAssembly.Global"))?;
-    let ty = with_store(ctx, |store| Ok(global.ty(store).content().clone()))?;
-    let val = js_to_wasm_val(args.get_or_undefined(0), &ty, ctx)?;
-    with_store(ctx, |store| {
-        global.set(store, val).map_err(|e| {
-            JsNativeError::typ()
-                .with_message(format!("Global.set error: {e}"))
-                .into()
-        })
+fn wasm_global_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let global = get_this_data::<WasmGlobalData>(vm, this)
+        .map(|d| d.global)
+        .ok_or_else(|| type_error("invalid WebAssembly.Global"))?;
+    let ty = with_store(vm, |store| Ok(global.ty(store).content().clone()))?;
+    let val = js_to_wasm_val(vm, arg(args, 0), &ty);
+    with_store(vm, |store| {
+        global
+            .set(store, val)
+            .map_err(|e| type_error(&format!("Global.set error: {e}")))
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn compile_module_from_bytes(bytes: &[u8], ctx: &Context) -> JsResult<Module> {
-    let engine = ctx
-        .get_data::<WasmRuntimeData>()
-        .ok_or_else(|| JsNativeError::error().with_message("WebAssembly not initialized"))?
+fn compile_module_from_bytes(vm: &Vm, bytes: &[u8]) -> EcmaResult<Module> {
+    let engine = get_vm_data::<WasmRuntimeData>(vm)
+        .ok_or_else(|| type_error("WebAssembly not initialized"))?
         .engine
         .clone();
-    Module::new(&engine, bytes).map_err(|e| {
-        JsNativeError::error()
-            .with_message(format!("CompileError: {e}"))
-            .into()
-    })
+    Module::new(&engine, bytes).map_err(|e| EcmaError::Thrown(format!("CompileError: {e}")))
 }
 
-fn build_module_object(module: Module, ctx: &mut Context) -> JsObject {
-    let obj = ObjectInitializer::with_native_data(WasmModuleData { module }, ctx).build();
-    apply_proto(obj, "Module", ctx)
+fn build_module_object(vm: &mut Vm, module: Module) -> EcmaResult<Handle> {
+    let proto = get_vm_data::<WasmRuntimeData>(vm).map(|r| r.module_proto);
+    let obj = alloc_object_with_proto(vm, proto)?;
+    vm.set_host_data(obj, Box::new(WasmModuleData { module }))?;
+    Ok(obj)
 }
 
-fn wasm_module_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let bytes = extract_wasm_bytes(args.get_or_undefined(0), ctx)?;
-    let module = compile_module_from_bytes(&bytes, ctx)?;
-    Ok(build_module_object(module, ctx).into())
+fn wasm_module_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let bytes = extract_wasm_bytes(vm, arg(args, 0))?;
+    let module = compile_module_from_bytes(vm, &bytes)?;
+    Ok(JsValue::from_handle(build_module_object(vm, module)?))
 }
 
-fn wasm_compile(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let res = extract_wasm_bytes(args.get_or_undefined(0), ctx)
-        .and_then(|b| compile_module_from_bytes(&b, ctx));
-    Ok(match res {
-        Ok(m) => JsPromise::resolve(build_module_object(m, ctx), ctx).into(),
-        Err(e) => JsPromise::reject(e, ctx).into(),
-    })
+fn wasm_compile(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let res = extract_wasm_bytes(vm, arg(args, 0)).and_then(|b| compile_module_from_bytes(vm, &b));
+    match res {
+        Ok(m) => {
+            let mod_obj = build_module_object(vm, m)?;
+            make_resolved_promise(vm, JsValue::from_handle(mod_obj))
+        }
+        Err(e) => {
+            let reason = js_str(vm, &e.to_string())?;
+            make_rejected_promise(vm, reason)
+        }
+    }
 }
 
-fn wasm_instantiate(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let src = args.get_or_undefined(0);
-    let imports = args.get(1);
-    if let Some(obj) = src.as_object()
-        && let Some(md) = obj.downcast_ref::<WasmModuleData>()
+fn wasm_instantiate(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let src = arg(args, 0);
+    let imports = args.get(1).copied();
+    if let Some(h) = src.as_handle()
+        && let Some(md) = vm.host_data::<WasmModuleData>(h)
     {
         let module = md.module.clone();
-        return Ok(match instantiate_module(&module, imports, ctx) {
-            Ok(inst) => JsPromise::resolve(apply_proto(inst, "Instance", ctx), ctx).into(),
-            Err(e) => JsPromise::reject(e, ctx).into(),
-        });
+        return match instantiate_module(vm, &module, imports) {
+            Ok(inst) => make_resolved_promise(vm, JsValue::from_handle(inst)),
+            Err(e) => {
+                let reason = js_str(vm, &e.to_string())?;
+                make_rejected_promise(vm, reason)
+            }
+        };
     }
-    let res = extract_wasm_bytes(src, ctx).and_then(|bytes| {
-        let module = compile_module_from_bytes(&bytes, ctx)?;
-        let inst_obj = apply_proto(instantiate_module(&module, imports, ctx)?, "Instance", ctx);
-        let mod_obj = build_module_object(module, ctx);
-        let pair = ObjectInitializer::new(ctx)
-            .property(js_string!("module"), mod_obj, Attribute::all())
-            .property(js_string!("instance"), inst_obj, Attribute::all())
-            .build();
+    let res = extract_wasm_bytes(vm, src).and_then(|bytes| {
+        let module = compile_module_from_bytes(vm, &bytes)?;
+        let inst_obj = instantiate_module(vm, &module, imports)?;
+        let mod_obj = build_module_object(vm, module)?;
+        let pair = alloc_object(vm)?;
+        vm.define_property(
+            pair,
+            "module",
+            JsValue::from_handle(mod_obj),
+            PropertyAttributes::new(true, true, true),
+        )?;
+        vm.define_property(
+            pair,
+            "instance",
+            JsValue::from_handle(inst_obj),
+            PropertyAttributes::new(true, true, true),
+        )?;
         Ok(pair)
     });
-    Ok(match res {
-        Ok(pair) => JsPromise::resolve(pair, ctx).into(),
-        Err(e) => JsPromise::reject(e, ctx).into(),
-    })
+    match res {
+        Ok(pair) => make_resolved_promise(vm, JsValue::from_handle(pair)),
+        Err(e) => {
+            let reason = js_str(vm, &e.to_string())?;
+            make_rejected_promise(vm, reason)
+        }
+    }
 }
 
-fn wasm_instance_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let mod_obj = args
-        .get_or_undefined(0)
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("Instance requires WebAssembly.Module"))?;
-    let module = mod_obj
-        .downcast_ref::<WasmModuleData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("Instance requires WebAssembly.Module"))?
+fn wasm_instance_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let mod_obj = arg(args, 0)
+        .as_handle()
+        .ok_or_else(|| type_error("Instance requires WebAssembly.Module"))?;
+    let module = vm
+        .host_data::<WasmModuleData>(mod_obj)
+        .ok_or_else(|| type_error("Instance requires WebAssembly.Module"))?
         .module
         .clone();
-    Ok(apply_proto(
-        instantiate_module(&module, args.get(1), ctx)?,
-        "Instance",
-        ctx,
-    )
-    .into())
+    let inst = instantiate_module(vm, &module, args.get(1).copied())?;
+    Ok(JsValue::from_handle(inst))
 }

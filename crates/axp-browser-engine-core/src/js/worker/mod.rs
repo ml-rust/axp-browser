@@ -1,4 +1,4 @@
-//! Bounded Web `Worker` constructor backed by an isolated `boa_engine::Context`.
+//! Bounded Web `Worker` constructor backed by an isolated `ecmar::Realm`.
 
 mod host;
 mod runtime;

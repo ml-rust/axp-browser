@@ -1,4 +1,4 @@
-//! Embedded pure-Rust JavaScript runtime (`boa_engine`) with bounded DOM bridge.
+//! Embedded pure-Rust JavaScript runtime (`ecmar`) with bounded DOM bridge.
 
 mod actor;
 mod actor_ops;

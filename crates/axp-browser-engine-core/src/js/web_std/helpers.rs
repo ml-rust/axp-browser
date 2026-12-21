@@ -1,14 +1,10 @@
-//! Shared registration and argument helpers for standard Web API bindings.
+//! Shared registration, typed-array, and argument helpers for standard Web API bindings.
 
-use boa_engine::object::FunctionObjectBuilder;
-use boa_engine::object::builtins::JsFunction;
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
-    js_string,
-};
+use ecmar::heap::{HeapObject, JsArrayBuffer, JsTypedArray, TypedArrayKind};
+use ecmar::{EcmaResult, Handle, HostMethodFn, JsValue, Vm};
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::ecmar_rt::{arg_str, define_method, get_prop, set_prop, type_error};
 use crate::js::indexed_db::install_indexed_db;
 use crate::js::media_api::install_media_store;
 use crate::js::media_mse::install_media_source_api;
@@ -22,115 +18,155 @@ use super::url::install_url_apis;
 
 pub(super) const MAX_COLLECTION_ENTRIES: usize = 256;
 
-/// Register all standard Web API globals and stores on `context` and `window_obj`.
-pub(crate) fn install_web_std_apis(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
-    install_canvas_store(context);
-    install_media_store(context);
-    install_url_apis(context, window_obj)?;
-    install_media_source_api(context, window_obj)?;
-    install_eme_apis(context, window_obj)?;
-    install_collections(context, window_obj)?;
-    install_abort_and_sched(context, window_obj)?;
-    install_indexed_db(context, window_obj)?;
-    install_realtime_apis(context, window_obj)?;
+/// Register all standard Web API globals and stores on `vm` and `window`.
+pub(crate) fn install_web_std_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    install_canvas_store(vm);
+    install_media_store(vm);
+    install_url_apis(vm, window)?;
+    install_media_source_api(vm, window)?;
+    install_eme_apis(vm, window)?;
+    install_collections(vm, window)?;
+    install_abort_and_sched(vm, window)?;
+    install_indexed_db(vm, window)?;
+    install_realtime_apis(vm, window)?;
     Ok(())
-}
-
-pub(super) fn make_fn(
-    context: &mut Context,
-    name: &str,
-    length: usize,
-    ptr: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
-) -> JsFunction {
-    FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(ptr))
-        .name(JsString::from(name))
-        .length(length)
-        .constructor(false)
-        .build()
 }
 
 pub(super) fn register_ctor(
-    context: &mut Context,
-    window_obj: &JsObject,
+    vm: &mut Vm,
+    window: Handle,
     name: &str,
-    length: usize,
-    ptr: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
-) -> JsResult<()> {
-    let ctor = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(ptr))
-        .name(JsString::from(name))
-        .length(length)
-        .constructor(true)
-        .build();
-    window_obj.set(JsString::from(name), ctor.clone(), false, context)?;
-    context.register_global_property(JsString::from(name), ctor, Attribute::all())?;
-    Ok(())
+    ctor: HostMethodFn,
+) -> EcmaResult<(Handle, Handle)> {
+    let (ctor_handle, proto_handle) = vm.create_constructor(ctor)?;
+    let ctor_val = JsValue::from_handle(ctor_handle);
+    set_prop(vm, window, name, ctor_val)?;
+    vm.set_global(name, ctor_val);
+    Ok((ctor_handle, proto_handle))
 }
 
 pub(super) fn register_fn(
-    context: &mut Context,
-    window_obj: &JsObject,
+    vm: &mut Vm,
+    window: Handle,
     name: &str,
-    length: usize,
-    ptr: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
-) -> JsResult<()> {
-    let func = make_fn(context, name, length, ptr);
-    window_obj.set(JsString::from(name), func.clone(), false, context)?;
-    context.register_global_property(JsString::from(name), func, Attribute::all())?;
+    f: HostMethodFn,
+) -> EcmaResult<()> {
+    define_method(vm, window, name, f)?;
+    let val = get_prop(vm, window, name)?;
+    vm.set_global(name, val);
     Ok(())
 }
 
-pub(super) fn max_str_bytes(context: &Context) -> JsResult<usize> {
-    with_bridge(context, |state| state.limits.max_string_bytes)
+pub(super) fn is_callable(vm: &Vm, val: JsValue) -> bool {
+    val.as_handle().is_some_and(|h| {
+        matches!(
+            vm.heap.get(h),
+            Some(HeapObject::Function(_) | HeapObject::NativeFn(_))
+        )
+    })
+}
+
+pub(super) fn max_str_bytes(vm: &Vm) -> EcmaResult<usize> {
+    with_bridge(vm, |state| state.limits.max_string_bytes)
 }
 
 pub(super) fn read_str_arg(
+    vm: &Vm,
     args: &[JsValue],
     idx: usize,
     label: &str,
-    context: &mut Context,
-) -> JsResult<String> {
-    let val = args
-        .get_or_undefined(idx)
-        .to_string(context)?
-        .to_std_string_escaped();
-    check_string_limit(&val, max_str_bytes(context)?, label)?;
+) -> EcmaResult<String> {
+    let val = arg_str(vm, args, idx);
+    check_string_limit(&val, max_str_bytes(vm)?, label)?;
     Ok(val)
 }
 
+pub(super) fn object_own_keys(vm: &Vm, obj: Handle) -> Vec<String> {
+    match vm.heap.get(obj) {
+        Some(HeapObject::Object(o)) => vm
+            .shapes
+            .get(o.shape)
+            .map(|s| s.keys().to_vec())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn is_array(vm: &Vm, obj: Handle) -> bool {
+    matches!(vm.heap.get(obj), Some(HeapObject::Array(_)))
+}
+
+pub(super) fn alloc_array_buffer(vm: &mut Vm, data: Vec<u8>) -> EcmaResult<Handle> {
+    vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
+        data,
+        max_byte_length: None,
+    }))
+}
+
+pub(super) fn alloc_typed_array(
+    vm: &mut Vm,
+    kind: TypedArrayKind,
+    data: Vec<u8>,
+) -> EcmaResult<Handle> {
+    let length = data.len() / kind.byte_width();
+    let buffer = alloc_array_buffer(vm, data)?;
+    vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
+        kind,
+        buffer,
+        byte_offset: 0,
+        length,
+    }))
+}
+
+pub(super) fn buffer_byte_len(vm: &Vm, val: JsValue) -> EcmaResult<usize> {
+    let handle = val
+        .as_handle()
+        .ok_or_else(|| type_error("expected ArrayBuffer or TypedArray"))?;
+    match vm.heap.get(handle) {
+        Some(HeapObject::ArrayBuffer(ab)) => Ok(ab.data.len()),
+        Some(HeapObject::TypedArray(ta)) => {
+            if vm.heap.buffer_bytes(ta.buffer).is_none() {
+                return Err(type_error("ArrayBuffer is detached"));
+            }
+            Ok(ta.length.saturating_mul(ta.kind.byte_width()))
+        }
+        _ => Err(type_error("expected ArrayBuffer or TypedArray")),
+    }
+}
+
 pub(super) fn collect_pairs_from_object(
-    obj: &JsObject,
+    vm: &mut Vm,
+    obj: Handle,
     out: &mut Vec<(String, String)>,
     max_bytes: usize,
-    ctx: &mut Context,
-) -> JsResult<()> {
-    if obj.is_array() {
-        let len = obj.get(js_string!("length"), ctx)?.to_u32(ctx)? as usize;
+) -> EcmaResult<()> {
+    if is_array(vm, obj) {
+        let len_val = get_prop(vm, obj, "length")?;
+        let len = vm.to_number(len_val).max(0.0) as usize;
         for idx in 0..len.min(MAX_COLLECTION_ENTRIES) {
-            let pair = obj.get(idx, ctx)?;
-            let pair_obj = pair.as_object().ok_or_else(|| {
-                JsNativeError::typ().with_message("entry sequence item must be a [key, value] pair")
-            })?;
-            let k = pair_obj
-                .get(0, ctx)?
-                .to_string(ctx)?
-                .to_std_string_escaped();
-            let v = pair_obj
-                .get(1, ctx)?
-                .to_string(ctx)?
-                .to_std_string_escaped();
+            let pair = get_prop(vm, obj, &idx.to_string())?;
+            let pair_h = pair
+                .as_handle()
+                .ok_or_else(|| type_error("entry sequence item must be a [key, value] pair"))?;
+            let k_val = get_prop(vm, pair_h, "0")?;
+            let v_val = get_prop(vm, pair_h, "1")?;
+            let k = vm.format_value(k_val);
+            let v = vm.format_value(v_val);
             check_string_limit(&k, max_bytes, "key")?;
             check_string_limit(&v, max_bytes, "value")?;
             out.push((k, v));
         }
         return Ok(());
     }
-    let keys = obj.own_property_keys(ctx)?;
-    for key in keys.into_iter().take(MAX_COLLECTION_ENTRIES) {
-        let k = key.to_string();
-        let v = obj.get(key, ctx)?.to_string(ctx)?.to_std_string_escaped();
-        check_string_limit(&k, max_bytes, "key")?;
+    for key in object_own_keys(vm, obj)
+        .into_iter()
+        .take(MAX_COLLECTION_ENTRIES)
+    {
+        let v_val = get_prop(vm, obj, &key)?;
+        let v = vm.format_value(v_val);
+        check_string_limit(&key, max_bytes, "key")?;
         check_string_limit(&v, max_bytes, "value")?;
-        out.push((k, v));
+        out.push((key, v));
     }
     Ok(())
 }

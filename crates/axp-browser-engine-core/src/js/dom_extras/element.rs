@@ -2,15 +2,15 @@
 //! `removeChild`, `firstChild`, `setAttributeNS`, `width`, `height`, layout metrics,
 //! and `getBoundingClientRect`).
 
-use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, JsArgs, JsNativeError, JsResult, JsString, JsValue, NativeFunction, js_string,
-};
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_ranges::append_node_or_fragment;
+use crate::js::ecmar_rt::{
+    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
+    dom_exception, js_null, js_num, js_str, js_undef, type_error,
+};
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
@@ -29,311 +29,173 @@ use super::traversal::{
 };
 use super::window::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
 
-fn build_fn(
-    context: &mut Context,
-    name: &str,
-    length: usize,
-    func: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
-) -> boa_engine::object::builtins::JsFunction {
-    FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(func))
-        .name(JsString::from(name))
-        .length(length)
-        .constructor(false)
-        .build()
+/// Attach extra accessors and methods onto the shared `Element.prototype`.
+pub(crate) fn attach_extra_element_apis(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    attach_value_accessors(vm, proto)?;
+    attach_layout_and_relation_accessors(vm, proto)?;
+    attach_extra_element_methods(vm, proto)?;
+    Ok(())
 }
 
-/// Pre-built JS accessor functions for extra element properties.
-pub(crate) struct ExtraElementAccessors {
-    class_g: boa_engine::object::builtins::JsFunction,
-    class_s: boa_engine::object::builtins::JsFunction,
-    inner_g: boa_engine::object::builtins::JsFunction,
-    inner_s: boa_engine::object::builtins::JsFunction,
-    style_g: boa_engine::object::builtins::JsFunction,
-    first_g: boa_engine::object::builtins::JsFunction,
-    width_g: boa_engine::object::builtins::JsFunction,
-    width_s: boa_engine::object::builtins::JsFunction,
-    height_g: boa_engine::object::builtins::JsFunction,
-    height_s: boa_engine::object::builtins::JsFunction,
-    offset_w_g: boa_engine::object::builtins::JsFunction,
-    offset_h_g: boa_engine::object::builtins::JsFunction,
-    scroll_top_g: boa_engine::object::builtins::JsFunction,
-    scroll_top_s: boa_engine::object::builtins::JsFunction,
-    checked_g: boa_engine::object::builtins::JsFunction,
-    checked_s: boa_engine::object::builtins::JsFunction,
-    dataset_g: boa_engine::object::builtins::JsFunction,
-    tbodies_g: boa_engine::object::builtins::JsFunction,
-    next_el_g: boa_engine::object::builtins::JsFunction,
-    prev_el_g: boa_engine::object::builtins::JsFunction,
-    next_sib_g: boa_engine::object::builtins::JsFunction,
-    prev_sib_g: boa_engine::object::builtins::JsFunction,
-    last_child_g: boa_engine::object::builtins::JsFunction,
-    last_el_g: boa_engine::object::builtins::JsFunction,
-    child_nodes_g: boa_engine::object::builtins::JsFunction,
-    node_type_g: boa_engine::object::builtins::JsFunction,
-    node_name_g: boa_engine::object::builtins::JsFunction,
-    node_value_g: boa_engine::object::builtins::JsFunction,
-    node_value_s: boa_engine::object::builtins::JsFunction,
-    owner_doc_g: boa_engine::object::builtins::JsFunction,
-    parent_node_g: boa_engine::object::builtins::JsFunction,
-    parent_el_g: boa_engine::object::builtins::JsFunction,
+fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    define_accessor(
+        vm,
+        proto,
+        "className",
+        Some(Box::new(element_get_class_name)),
+        Some(Box::new(element_set_class_name)),
+    )?;
+    define_accessor(
+        vm,
+        proto,
+        "innerHTML",
+        Some(Box::new(element_get_inner_html)),
+        Some(Box::new(element_set_inner_html)),
+    )?;
+    define_accessor(vm, proto, "style", Some(Box::new(element_get_style)), None)?;
+    define_accessor(
+        vm,
+        proto,
+        "firstChild",
+        Some(Box::new(element_get_first_child)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        proto,
+        "width",
+        Some(Box::new(element_get_width)),
+        Some(Box::new(element_set_width)),
+    )?;
+    define_accessor(
+        vm,
+        proto,
+        "height",
+        Some(Box::new(element_get_height)),
+        Some(Box::new(element_set_height)),
+    )?;
+    define_accessor(
+        vm,
+        proto,
+        "scrollTop",
+        Some(Box::new(el_get_scroll_top)),
+        Some(Box::new(el_set_scroll_top)),
+    )?;
+    define_accessor(
+        vm,
+        proto,
+        "checked",
+        Some(Box::new(el_get_checked)),
+        Some(Box::new(el_set_checked)),
+    )?;
+    define_accessor(vm, proto, "dataset", Some(Box::new(el_get_dataset)), None)?;
+    define_accessor(vm, proto, "tBodies", Some(Box::new(el_get_tbodies)), None)?;
+    define_accessor(
+        vm,
+        proto,
+        "nodeValue",
+        Some(Box::new(element_get_node_value)),
+        Some(Box::new(element_set_node_value)),
+    )?;
+    define_accessor(
+        vm,
+        proto,
+        "data",
+        Some(Box::new(element_get_node_value)),
+        Some(Box::new(element_set_node_value)),
+    )?;
+    Ok(())
 }
 
-/// Build extra element accessors before borrowing `context` for `ObjectInitializer`.
-pub(crate) fn build_extra_element_accessors(context: &mut Context) -> ExtraElementAccessors {
-    ExtraElementAccessors {
-        class_g: build_fn(context, "get className", 0, element_get_class_name),
-        class_s: build_fn(context, "set className", 1, element_set_class_name),
-        inner_g: build_fn(context, "get innerHTML", 0, element_get_inner_html),
-        inner_s: build_fn(context, "set innerHTML", 1, element_set_inner_html),
-        style_g: build_fn(context, "get style", 0, element_get_style),
-        first_g: build_fn(context, "get firstChild", 0, element_get_first_child),
-        width_g: build_fn(context, "get width", 0, element_get_width),
-        width_s: build_fn(context, "set width", 1, element_set_width),
-        height_g: build_fn(context, "get height", 0, element_get_height),
-        height_s: build_fn(context, "set height", 1, element_set_height),
-        offset_w_g: build_fn(context, "get offsetWidth", 0, element_get_layout_width),
-        offset_h_g: build_fn(context, "get offsetHeight", 0, element_get_layout_height),
-        scroll_top_g: build_fn(context, "get scrollTop", 0, el_get_scroll_top),
-        scroll_top_s: build_fn(context, "set scrollTop", 1, el_set_scroll_top),
-        checked_g: build_fn(context, "get checked", 0, el_get_checked),
-        checked_s: build_fn(context, "set checked", 1, el_set_checked),
-        dataset_g: build_fn(context, "get dataset", 0, el_get_dataset),
-        tbodies_g: build_fn(context, "get tBodies", 0, el_get_tbodies),
-        next_el_g: build_fn(context, "get nextElementSibling", 0, el_get_next_el_sib),
-        prev_el_g: build_fn(context, "get previousElementSibling", 0, el_get_prev_el_sib),
-        next_sib_g: build_fn(context, "get nextSibling", 0, el_get_next_sib),
-        prev_sib_g: build_fn(context, "get previousSibling", 0, el_get_prev_sib),
-        last_child_g: build_fn(context, "get lastChild", 0, el_get_last_child),
-        last_el_g: build_fn(context, "get lastElementChild", 0, el_get_last_el_child),
-        child_nodes_g: build_fn(context, "get childNodes", 0, el_get_child_nodes),
-        node_type_g: build_fn(context, "get nodeType", 0, el_get_node_type),
-        node_name_g: build_fn(context, "get nodeName", 0, el_get_node_name),
-        node_value_g: build_fn(context, "get nodeValue", 0, element_get_node_value),
-        node_value_s: build_fn(context, "set nodeValue", 1, element_set_node_value),
-        owner_doc_g: build_fn(context, "get ownerDocument", 0, el_get_owner_doc),
-        parent_node_g: build_fn(context, "get parentNode", 0, el_get_parent_node),
-        parent_el_g: build_fn(context, "get parentElement", 0, el_get_parent_element),
+fn attach_layout_and_relation_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    type GetterFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+    let getters: [(&str, GetterFn); 17] = [
+        ("offsetWidth", element_get_layout_width),
+        ("offsetHeight", element_get_layout_height),
+        ("clientWidth", element_get_layout_width),
+        ("clientHeight", element_get_layout_height),
+        ("scrollHeight", element_get_layout_height),
+        ("nextElementSibling", el_get_next_el_sib),
+        ("previousElementSibling", el_get_prev_el_sib),
+        ("nextSibling", el_get_next_sib),
+        ("previousSibling", el_get_prev_sib),
+        ("lastChild", el_get_last_child),
+        ("lastElementChild", el_get_last_el_child),
+        ("childNodes", el_get_child_nodes),
+        ("nodeType", el_get_node_type),
+        ("nodeName", el_get_node_name),
+        ("ownerDocument", el_get_owner_doc),
+        ("parentNode", el_get_parent_node),
+        ("parentElement", el_get_parent_element),
+    ];
+    for (name, getter) in getters {
+        define_accessor(vm, proto, name, Some(Box::new(getter)), None)?;
     }
+    Ok(())
 }
 
-/// Attach extra accessors and methods onto an element `ObjectInitializer`.
-pub(crate) fn attach_extra_element_apis(
-    builder: &mut ObjectInitializer<'_>,
-    acc: ExtraElementAccessors,
-) {
-    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    builder
-        .accessor(
-            js_string!("className"),
-            Some(acc.class_g),
-            Some(acc.class_s),
-            attrs,
-        )
-        .accessor(
-            js_string!("innerHTML"),
-            Some(acc.inner_g),
-            Some(acc.inner_s),
-            attrs,
-        )
-        .accessor(js_string!("style"), Some(acc.style_g), None, attrs)
-        .accessor(js_string!("firstChild"), Some(acc.first_g), None, attrs)
-        .accessor(
-            js_string!("width"),
-            Some(acc.width_g),
-            Some(acc.width_s),
-            attrs,
-        )
-        .accessor(
-            js_string!("height"),
-            Some(acc.height_g),
-            Some(acc.height_s),
-            attrs,
-        )
-        .accessor(
-            js_string!("offsetWidth"),
-            Some(acc.offset_w_g.clone()),
-            None,
-            attrs,
-        )
-        .accessor(
-            js_string!("offsetHeight"),
-            Some(acc.offset_h_g.clone()),
-            None,
-            attrs,
-        )
-        .accessor(js_string!("clientWidth"), Some(acc.offset_w_g), None, attrs)
-        .accessor(
-            js_string!("clientHeight"),
-            Some(acc.offset_h_g.clone()),
-            None,
-            attrs,
-        )
-        .accessor(
-            js_string!("scrollHeight"),
-            Some(acc.offset_h_g),
-            None,
-            attrs,
-        )
-        .accessor(
-            js_string!("scrollTop"),
-            Some(acc.scroll_top_g),
-            Some(acc.scroll_top_s),
-            attrs,
-        )
-        .accessor(
-            js_string!("checked"),
-            Some(acc.checked_g),
-            Some(acc.checked_s),
-            attrs,
-        )
-        .accessor(js_string!("dataset"), Some(acc.dataset_g), None, attrs)
-        .accessor(js_string!("tBodies"), Some(acc.tbodies_g), None, attrs)
-        .accessor(
-            js_string!("nodeValue"),
-            Some(acc.node_value_g.clone()),
-            Some(acc.node_value_s.clone()),
-            attrs,
-        )
-        .accessor(
-            js_string!("data"),
-            Some(acc.node_value_g),
-            Some(acc.node_value_s),
-            attrs,
-        );
-    attach_node_relation_accessors(
-        builder,
-        &[
-            ("nextElementSibling", acc.next_el_g),
-            ("previousElementSibling", acc.prev_el_g),
-            ("nextSibling", acc.next_sib_g),
-            ("previousSibling", acc.prev_sib_g),
-            ("lastChild", acc.last_child_g),
-            ("lastElementChild", acc.last_el_g),
-            ("childNodes", acc.child_nodes_g),
-            ("nodeType", acc.node_type_g),
-            ("nodeName", acc.node_name_g),
-            ("ownerDocument", acc.owner_doc_g),
-            ("parentNode", acc.parent_node_g),
-            ("parentElement", acc.parent_el_g),
-        ],
-        attrs,
-    );
-    attach_extra_element_methods(builder);
+fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    define_method(vm, proto, "focus", Box::new(el_noop))?;
+    define_method(vm, proto, "blur", Box::new(el_noop))?;
+    define_method(vm, proto, "scrollIntoView", Box::new(el_noop))?;
+    define_method(vm, proto, "replaceChild", Box::new(el_replace_child))?;
+    define_method(vm, proto, "insertRow", Box::new(el_insert_row))?;
+    define_method(vm, proto, "insertCell", Box::new(el_insert_cell))?;
+    define_method(
+        vm,
+        proto,
+        "getBoundingClientRect",
+        Box::new(element_get_bounding_client_rect),
+    )?;
+    define_method(vm, proto, "append", Box::new(element_append))?;
+    define_method(vm, proto, "removeChild", Box::new(element_remove_child))?;
+    define_method(
+        vm,
+        proto,
+        "setAttributeNS",
+        Box::new(element_set_attribute_ns),
+    )?;
+    define_method(vm, proto, "hasAttribute", Box::new(el_has_attribute))?;
+    define_method(vm, proto, "querySelector", Box::new(el_query_selector))?;
+    define_method(
+        vm,
+        proto,
+        "querySelectorAll",
+        Box::new(el_query_selector_all),
+    )?;
+    define_method(
+        vm,
+        proto,
+        "getElementsByTagName",
+        Box::new(el_get_elements_by_tag_name),
+    )?;
+    define_method(
+        vm,
+        proto,
+        "getElementsByClassName",
+        Box::new(el_get_elements_by_class_name),
+    )?;
+    define_method(vm, proto, "replaceChildren", Box::new(el_replace_children))?;
+    define_method(
+        vm,
+        proto,
+        "insertAdjacentHTML",
+        Box::new(el_insert_adjacent_html),
+    )?;
+    define_method(vm, proto, "cloneNode", Box::new(el_clone_node))?;
+    define_method(vm, proto, "contains", Box::new(el_contains))?;
+    define_method(
+        vm,
+        proto,
+        "compareDocumentPosition",
+        Box::new(el_compare_document_position),
+    )?;
+    Ok(())
 }
 
-fn attach_node_relation_accessors(
-    builder: &mut ObjectInitializer<'_>,
-    entries: &[(&str, boa_engine::object::builtins::JsFunction)],
-    attrs: Attribute,
-) {
-    for (name, getter) in entries {
-        builder.accessor(JsString::from(*name), Some(getter.clone()), None, attrs);
-    }
-}
-
-fn attach_extra_element_methods(builder: &mut ObjectInitializer<'_>) {
-    builder
-        .function(NativeFunction::from_fn_ptr(el_noop), js_string!("focus"), 0)
-        .function(NativeFunction::from_fn_ptr(el_noop), js_string!("blur"), 0)
-        .function(
-            NativeFunction::from_fn_ptr(el_noop),
-            js_string!("scrollIntoView"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_replace_child),
-            js_string!("replaceChild"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_insert_row),
-            js_string!("insertRow"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_insert_cell),
-            js_string!("insertCell"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(element_get_bounding_client_rect),
-            js_string!("getBoundingClientRect"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(element_append),
-            js_string!("append"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(element_remove_child),
-            js_string!("removeChild"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(element_set_attribute_ns),
-            js_string!("setAttributeNS"),
-            3,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_has_attribute),
-            js_string!("hasAttribute"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_query_selector),
-            js_string!("querySelector"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_query_selector_all),
-            js_string!("querySelectorAll"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_get_elements_by_tag_name),
-            js_string!("getElementsByTagName"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_get_elements_by_class_name),
-            js_string!("getElementsByClassName"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_replace_children),
-            js_string!("replaceChildren"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_insert_adjacent_html),
-            js_string!("insertAdjacentHTML"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_clone_node),
-            js_string!("cloneNode"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_contains),
-            js_string!("contains"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(el_compare_document_position),
-            js_string!("compareDocumentPosition"),
-            1,
-        );
-}
-
-fn element_get_class_name(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let val = with_doc_dom(context, handle.doc_id, |state| {
+fn element_get_class_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = with_doc_dom(vm, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -341,22 +203,15 @@ fn element_get_class_name(
             .unwrap_or("")
             .to_owned()
     })?;
-    Ok(JsString::from(val).into())
+    js_str(vm, &val)
 }
 
-fn element_set_class_name(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    let value = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+fn element_set_class_name(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let value = arg_str(vm, args, 0);
     check_string_limit(&value, max_bytes, "className")?;
-    with_doc_dom(context, handle.doc_id, |state| {
+    with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
@@ -364,26 +219,17 @@ fn element_set_class_name(
             state.dom_mutated = true;
         }
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
-fn element_set_attribute_ns(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    let name = args
-        .get_or_undefined(1)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let value = args
-        .get_or_undefined(2)
-        .to_string(context)?
-        .to_std_string_escaped();
+
+fn element_set_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let name = arg_str(vm, args, 1);
+    let value = arg_str(vm, args, 2);
     check_string_limit(&name, max_bytes, "attribute name")?;
     check_string_limit(&value, max_bytes, "attribute value")?;
-    with_doc_dom(context, handle.doc_id, |state| {
+    with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
@@ -391,15 +237,12 @@ fn element_set_attribute_ns(
             state.dom_mutated = true;
         }
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
-fn element_get_first_child(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let child_handle = with_doc_dom(context, handle.doc_id, |state| {
+
+fn element_get_first_child(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let child_handle = with_doc_dom(vm, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         let &first = node.children.first()?;
         let child = state.dom.get(first)?;
@@ -409,41 +252,33 @@ fn element_get_first_child(
             doc_id: handle.doc_id,
         })
     })?;
-    Ok(match child_handle {
-        Some(h) => make_element_object(h, context).into(),
-        None => JsValue::null(),
-    })
+    match child_handle {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
-fn element_get_node_value(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let val = with_doc_dom(context, handle.doc_id, |state| {
+fn element_get_node_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = with_doc_dom(vm, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         match &node.kind {
             NodeKind::Text(s) | NodeKind::Comment(s) => Some(s.clone()),
             _ => None,
         }
     })?;
-    Ok(val.map_or_else(JsValue::null, |s| JsString::from(s).into()))
+    match val {
+        Some(s) => js_str(vm, &s),
+        None => Ok(js_null()),
+    }
 }
 
-fn element_set_node_value(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    let val = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+fn element_set_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let val = arg_str(vm, args, 0);
     check_string_limit(&val, max_bytes, "nodeValue")?;
-    with_doc_dom(context, handle.doc_id, |state| {
+    with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
@@ -456,19 +291,15 @@ fn element_set_node_value(
             }
         }
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn element_remove_child(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let parent = require_live_handle(this, context)?;
-    let child_val = args.get_or_undefined(0);
-    let child = read_handle_from_value(child_val)
-        .ok_or_else(|| JsNativeError::typ().with_message("removeChild requires a DOM node"))?;
-    let removed = with_doc_dom(context, parent.doc_id, |state| {
+fn element_remove_child(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let parent = require_live_handle(vm, this)?;
+    let child_val = arg(args, 0);
+    let child = read_handle_from_value(vm, child_val)
+        .ok_or_else(|| type_error("removeChild requires a DOM node"))?;
+    let removed = with_doc_dom(vm, parent.doc_id, |state| {
         if parent.doc_id != child.doc_id {
             return None;
         }
@@ -481,19 +312,20 @@ fn element_remove_child(
         Some(child)
     })?;
     if removed.is_none() {
-        return Err(JsNativeError::typ()
-            .with_message("NotFoundError: child is not a child of this node")
-            .into());
+        return Err(dom_exception(
+            "NotFoundError",
+            "child is not a child of this node",
+        ));
     }
-    Ok(child_val.clone())
+    Ok(child_val)
 }
 
-fn element_append(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let parent = require_live_handle(this, context)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    for arg in args {
-        if let Some(child) = read_handle_from_value(arg) {
-            with_doc_dom(context, parent.doc_id, |state| {
+fn element_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let parent = require_live_handle(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    for &item in args {
+        if let Some(child) = read_handle_from_value(vm, item) {
+            with_doc_dom(vm, parent.doc_id, |state| {
                 if parent.doc_id == child.doc_id
                     && state
                         .dom
@@ -509,24 +341,21 @@ fn element_append(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
                 }
             })?;
         } else {
-            let text = arg.to_string(context)?.to_std_string_escaped();
+            let text = vm.format_value(item);
             check_string_limit(&text, max_bytes, "append text")?;
-            with_doc_dom(context, parent.doc_id, |state| {
+            with_doc_dom(vm, parent.doc_id, |state| {
                 let txt_slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
                 state.dom.append_child(parent.slot, txt_slot);
                 state.dom_mutated = true;
             })?;
         }
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
-fn element_get_inner_html(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let html = with_doc_dom(context, handle.doc_id, |state| {
+
+fn element_get_inner_html(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let html = with_doc_dom(vm, handle.doc_id, |state| {
         let mut out = String::new();
         if let Some(node) = state.dom.get_checked(handle.slot, handle.generation) {
             let children = node.children.clone();
@@ -536,22 +365,15 @@ fn element_get_inner_html(
         }
         out
     })?;
-    Ok(JsString::from(html).into())
+    js_str(vm, &html)
 }
 
-fn element_set_inner_html(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    let html = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let html = arg_str(vm, args, 0);
     check_string_limit(&html, max_bytes, "innerHTML")?;
-    with_doc_dom(context, handle.doc_id, |state| {
+    with_doc_dom(vm, handle.doc_id, |state| {
         if state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -584,8 +406,9 @@ fn element_set_inner_html(
         }
         state.dom_mutated = true;
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
+
 pub(super) fn clone_subtree_into(
     src_dom: &SlabDom,
     src_idx: u32,
@@ -647,42 +470,30 @@ fn serialize_node(dom: &SlabDom, idx: u32, out: &mut String, depth: usize) {
     }
 }
 
-fn element_get_width(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    element_get_dim(this, "width", 300, context)
+fn element_get_width(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    element_get_dim(vm, this, "width", 300)
 }
 
-fn element_set_width(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    element_set_dim(this, "width", args, context)
+fn element_set_width(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    element_set_dim(vm, this, "width", args)
 }
 
-fn element_get_height(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    element_get_dim(this, "height", 150, context)
+fn element_get_height(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    element_get_dim(vm, this, "height", 150)
 }
 
-fn element_set_height(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    element_set_dim(this, "height", args, context)
+fn element_set_height(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    element_set_dim(vm, this, "height", args)
 }
 
 fn element_get_dim(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     attr: &str,
     canvas_default: u32,
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let val = with_doc_dom(context, handle.doc_id, |state| {
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = with_doc_dom(vm, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         if let Some(raw) = node.attr(attr)
             && let Ok(n) = raw.trim().parse::<u32>()
@@ -693,11 +504,11 @@ fn element_get_dim(
             .is_some_and(|t| t.eq_ignore_ascii_case("canvas"))
             .then_some(canvas_default)
     })?;
-    Ok(JsValue::from(val.unwrap_or(0)))
+    Ok(js_num(f64::from(val.unwrap_or(0))))
 }
 
-fn element_layout_dim(handle: &ElementHandle, attr: &str, default: f64, context: &Context) -> f64 {
-    with_doc_dom(context, handle.doc_id, |state| {
+fn element_layout_dim(vm: &Vm, handle: &ElementHandle, attr: &str, default: f64) -> f64 {
+    with_doc_dom(vm, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         node.attr(attr)
             .and_then(|raw| raw.trim().trim_end_matches("px").trim().parse::<f64>().ok())
@@ -708,56 +519,60 @@ fn element_layout_dim(handle: &ElementHandle, attr: &str, default: f64, context:
     .unwrap_or(default)
 }
 
-fn element_get_layout_width(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let w = element_layout_dim(&handle, "width", DEFAULT_VIEWPORT_WIDTH, context);
-    Ok(JsValue::from(w))
+fn element_get_layout_width(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    Ok(js_num(element_layout_dim(
+        vm,
+        &handle,
+        "width",
+        DEFAULT_VIEWPORT_WIDTH,
+    )))
 }
 
-fn element_get_layout_height(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let h = element_layout_dim(&handle, "height", DEFAULT_VIEWPORT_HEIGHT, context);
-    Ok(JsValue::from(h))
+fn element_get_layout_height(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    Ok(js_num(element_layout_dim(
+        vm,
+        &handle,
+        "height",
+        DEFAULT_VIEWPORT_HEIGHT,
+    )))
 }
 
 fn element_get_bounding_client_rect(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let w = element_layout_dim(&handle, "width", DEFAULT_VIEWPORT_WIDTH, context);
-    let h = element_layout_dim(&handle, "height", DEFAULT_VIEWPORT_HEIGHT, context);
-    let rect = ObjectInitializer::new(context)
-        .property(js_string!("x"), 0.0, Attribute::all())
-        .property(js_string!("y"), 0.0, Attribute::all())
-        .property(js_string!("left"), 0.0, Attribute::all())
-        .property(js_string!("top"), 0.0, Attribute::all())
-        .property(js_string!("right"), w, Attribute::all())
-        .property(js_string!("bottom"), h, Attribute::all())
-        .property(js_string!("width"), w, Attribute::all())
-        .property(js_string!("height"), h, Attribute::all())
-        .build();
-    Ok(rect.into())
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let w = element_layout_dim(vm, &handle, "width", DEFAULT_VIEWPORT_WIDTH);
+    let h = element_layout_dim(vm, &handle, "height", DEFAULT_VIEWPORT_HEIGHT);
+    let rect = alloc_object(vm)?;
+    define_readonly_prop(vm, rect, "x", js_num(0.0))?;
+    define_readonly_prop(vm, rect, "y", js_num(0.0))?;
+    define_readonly_prop(vm, rect, "left", js_num(0.0))?;
+    define_readonly_prop(vm, rect, "top", js_num(0.0))?;
+    define_readonly_prop(vm, rect, "right", js_num(w))?;
+    define_readonly_prop(vm, rect, "bottom", js_num(h))?;
+    define_readonly_prop(vm, rect, "width", js_num(w))?;
+    define_readonly_prop(vm, rect, "height", js_num(h))?;
+    Ok(JsValue::from_handle(rect))
 }
 
 fn element_set_dim(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     attr: &str,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, context)?;
-    let n = args.get_or_undefined(0).to_u32(context).unwrap_or(0);
-    with_doc_dom(context, handle.doc_id, |state| {
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let num = vm.to_number(arg(args, 0));
+    let n = if num.is_finite() && num >= 0.0 {
+        num as u32
+    } else {
+        0
+    };
+    with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
@@ -765,7 +580,7 @@ fn element_set_dim(
             state.dom_mutated = true;
         }
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
 #[cfg(test)]

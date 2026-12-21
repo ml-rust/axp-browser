@@ -1,59 +1,61 @@
 //! DOM element traversal, form, table, dataset, and focus/scroll helpers.
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::{JsArray, JsProxy};
-use boa_engine::{Context, JsArgs, JsNativeError, JsResult, JsString, JsValue};
+use ecmar::heap::{HeapObject, JsProxy};
+use ecmar::{EcmaResult, JsValue, Vm};
 
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::ecmar_rt::{
+    alloc_array, alloc_object, arg, arg_bool, arg_str, define_method, dom_exception,
+    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, type_error,
+};
 use crate::js::element::{
     ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
     require_live_handle,
 };
-use crate::js::iframe::with_doc_dom;
-use crate::js::web_apis::make_dom_exception_error;
+use crate::js::iframe::{get_or_create_child_document, with_doc_dom};
 
 use super::element::clone_subtree_into;
 
 const MAX_DESCENDANT_VISITS: usize = 65_536;
 const MAX_DESCENDANT_RESULTS: usize = 4_096;
 
-pub(super) fn el_noop(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::undefined())
+pub(super) fn el_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_undef())
 }
 
-pub(super) fn el_get_scroll_top(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(0.0))
-}
-
-pub(super) fn el_set_scroll_top(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::undefined())
-}
-
-pub(super) fn el_get_checked(
-    this: &JsValue,
+pub(super) fn el_get_scroll_top(
+    _vm: &mut Vm,
+    _this: JsValue,
     _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let checked = with_doc_dom(ctx, handle.doc_id, |state| {
+) -> EcmaResult<JsValue> {
+    Ok(js_num(0.0))
+}
+
+pub(super) fn el_set_scroll_top(
+    _vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    Ok(js_undef())
+}
+
+pub(super) fn el_get_checked(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let checked = with_doc_dom(vm, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
             .is_some_and(|n| n.attr("checked").is_some())
     })?;
-    Ok(JsValue::from(checked))
+    Ok(js_bool(checked))
 }
 
-pub(super) fn el_set_checked(
-    this: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let checked = args.get_or_undefined(0).to_boolean();
-    with_doc_dom(ctx, handle.doc_id, |state| {
+pub(super) fn el_set_checked(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let checked = arg_bool(vm, args, 0);
+    with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(n) = state.dom.get_mut(handle.slot)
             && n.generation == handle.generation
         {
@@ -65,7 +67,7 @@ pub(super) fn el_set_checked(
             state.dom_mutated = true;
         }
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
 fn data_attr_key(prop: &str) -> String {
@@ -81,72 +83,66 @@ fn data_attr_key(prop: &str) -> String {
     out
 }
 
-pub(super) fn el_get_dataset(
-    this: &JsValue,
-    _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let target = ObjectInitializer::with_native_data(handle, ctx).build();
-    let proxy = JsProxy::builder(target)
-        .get(|_t, args, c| {
-            let Some(h) = read_handle_from_value(args.get_or_undefined(0)) else {
-                return Ok(JsValue::undefined());
-            };
-            let attr = data_attr_key(
-                &args
-                    .get_or_undefined(1)
-                    .to_string(c)?
-                    .to_std_string_escaped(),
-            );
-            let val = with_doc_dom(c, h.doc_id, |st| {
-                st.dom
-                    .get_checked(h.slot, h.generation)
-                    .and_then(|n| n.attr(&attr))
-                    .map(str::to_owned)
-            })?;
-            Ok(val.map_or_else(JsValue::undefined, |v| JsString::from(v).into()))
-        })
-        .set(|_t, args, c| {
-            let Some(h) = read_handle_from_value(args.get_or_undefined(0)) else {
-                return Ok(JsValue::from(false));
-            };
-            let attr = data_attr_key(
-                &args
-                    .get_or_undefined(1)
-                    .to_string(c)?
-                    .to_std_string_escaped(),
-            );
-            let val = args
-                .get_or_undefined(2)
-                .to_string(c)?
-                .to_std_string_escaped();
-            with_doc_dom(c, h.doc_id, |st| {
-                if let Some(n) = st.dom.get_mut(h.slot)
-                    && n.generation == h.generation
-                {
-                    n.set_attr(&attr, val);
-                    st.dom_mutated = true;
-                }
-            })?;
-            Ok(JsValue::from(true))
-        })
-        .build(ctx);
-    Ok(boa_engine::JsObject::from(proxy).into())
+fn dataset_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_undef());
+    };
+    let attr = data_attr_key(&arg_str(vm, args, 1));
+    let val = with_doc_dom(vm, h.doc_id, |st| {
+        st.dom
+            .get_checked(h.slot, h.generation)
+            .and_then(|n| n.attr(&attr))
+            .map(str::to_owned)
+    })?;
+    match val {
+        Some(v) => js_str(vm, &v),
+        None => Ok(js_undef()),
+    }
+}
+
+fn dataset_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_bool(false));
+    };
+    let attr = data_attr_key(&arg_str(vm, args, 1));
+    let val = arg_str(vm, args, 2);
+    with_doc_dom(vm, h.doc_id, |st| {
+        if let Some(n) = st.dom.get_mut(h.slot)
+            && n.generation == h.generation
+        {
+            n.set_attr(&attr, val);
+            st.dom_mutated = true;
+        }
+    })?;
+    Ok(js_bool(true))
+}
+
+pub(super) fn el_get_dataset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let target = install_host_data_object(vm, vm.object_proto(), handle)?;
+    let handler = alloc_object(vm)?;
+    define_method(vm, handler, "get", Box::new(dataset_get))?;
+    define_method(vm, handler, "set", Box::new(dataset_set))?;
+    let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
+        target: JsValue::from_handle(target),
+        handler: JsValue::from_handle(handler),
+        revoked: false,
+    }))?;
+    Ok(JsValue::from_handle(proxy))
 }
 
 pub(super) fn el_replace_child(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let parent = require_live_handle(this, ctx)?;
-    let new_c = read_handle_from_value(args.get_or_undefined(0))
-        .ok_or_else(|| JsNativeError::typ().with_message("replaceChild requires newChild node"))?;
-    let old_val = args.get_or_undefined(1).clone();
-    let old_c = read_handle_from_value(&old_val)
-        .ok_or_else(|| JsNativeError::typ().with_message("replaceChild requires oldChild node"))?;
-    let ok = with_doc_dom(ctx, parent.doc_id, |st| {
+) -> EcmaResult<JsValue> {
+    let parent = require_live_handle(vm, this)?;
+    let new_c = read_handle_from_value(vm, arg(args, 0))
+        .ok_or_else(|| type_error("replaceChild requires newChild node"))?;
+    let old_val = arg(args, 1);
+    let old_c = read_handle_from_value(vm, old_val)
+        .ok_or_else(|| type_error("replaceChild requires oldChild node"))?;
+    let ok = with_doc_dom(vm, parent.doc_id, |st| {
         if st
             .dom
             .get_checked(old_c.slot, old_c.generation)
@@ -160,20 +156,14 @@ pub(super) fn el_replace_child(
         true
     })?;
     if !ok {
-        return Err(JsNativeError::typ()
-            .with_message("NotFoundError: oldChild not found")
-            .into());
+        return Err(dom_exception("NotFoundError", "oldChild not found"));
     }
     Ok(old_val)
 }
 
-pub(super) fn el_get_tbodies(
-    this: &JsValue,
-    _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let handles = with_doc_dom(ctx, handle.doc_id, |st| {
+pub(super) fn el_get_tbodies(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let handles = with_doc_dom(vm, handle.doc_id, |st| {
         st.dom
             .get_checked(handle.slot, handle.generation)
             .map_or_else(Vec::new, |n| {
@@ -192,12 +182,12 @@ pub(super) fn el_get_tbodies(
                     .collect()
             })
     })?;
-    handles_to_js_array(handles, ctx)
+    handles_to_js_array(vm, handles)
 }
 
-fn el_insert_row_or_cell(this: &JsValue, tag: &str, ctx: &mut Context) -> JsResult<JsValue> {
-    let parent = require_live_handle(this, ctx)?;
-    let h = with_doc_dom(ctx, parent.doc_id, |st| {
+fn el_insert_row_or_cell(vm: &mut Vm, this: JsValue, tag: &str) -> EcmaResult<JsValue> {
+    let parent = require_live_handle(vm, this)?;
+    let h = with_doc_dom(vm, parent.doc_id, |st| {
         let slot = st.dom.alloc_slot(
             NodeKind::Element {
                 tag: tag.to_owned(),
@@ -213,33 +203,25 @@ fn el_insert_row_or_cell(this: &JsValue, tag: &str, ctx: &mut Context) -> JsResu
             doc_id: parent.doc_id,
         }
     })?;
-    Ok(make_element_object(h, ctx).into())
+    Ok(JsValue::from_handle(make_element_object(h, vm)?))
 }
 
-pub(super) fn el_insert_row(
-    this: &JsValue,
-    _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    el_insert_row_or_cell(this, "tr", ctx)
+pub(super) fn el_insert_row(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    el_insert_row_or_cell(vm, this, "tr")
 }
 
-pub(super) fn el_insert_cell(
-    this: &JsValue,
-    _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    el_insert_row_or_cell(this, "td", ctx)
+pub(super) fn el_insert_cell(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    el_insert_row_or_cell(vm, this, "td")
 }
 
 fn el_sibling_step(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     forward: bool,
     elements_only: bool,
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let found = with_doc_dom(ctx, handle.doc_id, |st| {
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let found = with_doc_dom(vm, handle.doc_id, |st| {
         let node = st.dom.get_checked(handle.slot, handle.generation)?;
         let parent = st.dom.get(node.parent)?;
         let pos = parent.children.iter().position(|&c| c == handle.slot)?;
@@ -266,48 +248,51 @@ fn el_sibling_step(
         }
         None
     })?;
-    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, ctx).into()))
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
 pub(super) fn el_get_next_el_sib(
-    this: &JsValue,
-    _a: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    el_sibling_step(this, true, true, ctx)
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    el_sibling_step(vm, this, true, true)
 }
 
 pub(super) fn el_get_prev_el_sib(
-    this: &JsValue,
-    _a: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    el_sibling_step(this, false, true, ctx)
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    el_sibling_step(vm, this, false, true)
 }
 
 pub(super) fn el_get_next_sib(
-    this: &JsValue,
-    _a: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    el_sibling_step(this, true, false, ctx)
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    el_sibling_step(vm, this, true, false)
 }
 
 pub(super) fn el_get_prev_sib(
-    this: &JsValue,
-    _a: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    el_sibling_step(this, false, false, ctx)
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    el_sibling_step(vm, this, false, false)
 }
 
 pub(super) fn el_get_last_child(
-    this: &JsValue,
-    _a: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let found = with_doc_dom(ctx, handle.doc_id, |st| {
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let found = with_doc_dom(vm, handle.doc_id, |st| {
         let node = st.dom.get_checked(handle.slot, handle.generation)?;
         let &idx = node.children.last()?;
         let s = st.dom.get(idx)?;
@@ -317,16 +302,19 @@ pub(super) fn el_get_last_child(
             doc_id: handle.doc_id,
         })
     })?;
-    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, ctx).into()))
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
 pub(super) fn el_get_last_el_child(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let found = with_doc_dom(ctx, handle.doc_id, |st| {
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let found = with_doc_dom(vm, handle.doc_id, |st| {
         let node = st.dom.get_checked(handle.slot, handle.generation)?;
         node.children.iter().rev().find_map(|&idx| {
             let s = st.dom.get(idx)?;
@@ -337,16 +325,19 @@ pub(super) fn el_get_last_el_child(
             })
         })
     })?;
-    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, ctx).into()))
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
 pub(super) fn el_get_child_nodes(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let handles = with_doc_dom(ctx, handle.doc_id, |st| {
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let handles = with_doc_dom(vm, handle.doc_id, |st| {
         st.dom
             .get_checked(handle.slot, handle.generation)
             .map_or_else(Vec::new, |n| {
@@ -363,38 +354,38 @@ pub(super) fn el_get_child_nodes(
                     .collect()
             })
     })?;
-    handles_to_js_array(handles, ctx)
+    handles_to_js_array(vm, handles)
 }
 
 pub(super) fn el_get_node_type(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let nt = with_doc_dom(ctx, handle.doc_id, |st| {
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let nt = with_doc_dom(vm, handle.doc_id, |st| {
         let Some(n) = st.dom.get_checked(handle.slot, handle.generation) else {
-            return 0;
+            return 0.0;
         };
         match &n.kind {
-            NodeKind::Element { tag } if tag == "#fragment" => 11,
-            NodeKind::Element { .. } => 1,
-            NodeKind::Text(_) => 3,
-            NodeKind::Document => 9,
-            NodeKind::ShadowRoot(_) => 11,
-            _ => 8,
+            NodeKind::Element { tag } if tag == "#fragment" => 11.0,
+            NodeKind::Element { .. } => 1.0,
+            NodeKind::Text(_) => 3.0,
+            NodeKind::Document => 9.0,
+            NodeKind::ShadowRoot(_) => 11.0,
+            _ => 8.0,
         }
     })?;
-    Ok(JsValue::from(nt))
+    Ok(js_num(nt))
 }
 
 pub(super) fn el_get_node_name(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let name = with_doc_dom(ctx, handle.doc_id, |st| {
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let name = with_doc_dom(vm, handle.doc_id, |st| {
         let Some(n) = st.dom.get_checked(handle.slot, handle.generation) else {
             return String::new();
         };
@@ -407,32 +398,32 @@ pub(super) fn el_get_node_name(
             _ => "#comment".to_owned(),
         }
     })?;
-    Ok(JsString::from(name).into())
+    js_str(vm, &name)
 }
 
 pub(super) fn el_get_owner_doc(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    if let Ok(handle) = require_live_handle(this, ctx)
+) -> EcmaResult<JsValue> {
+    if let Ok(handle) = require_live_handle(vm, this)
         && let Some(doc_id) = handle.doc_id
     {
         let frame_gen =
-            with_bridge(ctx, |st| st.child_frames.get(&doc_id).map(|c| c.generation))?.unwrap_or(0);
-        return Ok(crate::js::iframe::get_or_create_child_document(ctx, doc_id, frame_gen)?.into());
+            with_bridge(vm, |st| st.child_frames.get(&doc_id).map(|c| c.generation))?.unwrap_or(0);
+        let doc = get_or_create_child_document(vm, doc_id, frame_gen)?;
+        return Ok(JsValue::from_handle(doc));
     }
-    ctx.global_object()
-        .get(boa_engine::js_string!("document"), ctx)
+    Ok(vm.get_global("document").unwrap_or_else(js_null))
 }
 
 pub(super) fn el_get_parent_node(
-    this: &JsValue,
-    _a: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let found = with_doc_dom(ctx, handle.doc_id, |st| {
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let found = with_doc_dom(vm, handle.doc_id, |st| {
         let node = st.dom.get_checked(handle.slot, handle.generation)?;
         if node.parent == NO_NODE {
             return None;
@@ -444,16 +435,19 @@ pub(super) fn el_get_parent_node(
             doc_id: handle.doc_id,
         })
     })?;
-    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, ctx).into()))
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
 pub(super) fn el_get_parent_element(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let found = with_doc_dom(ctx, handle.doc_id, |st| {
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let found = with_doc_dom(vm, handle.doc_id, |st| {
         let node = st.dom.get_checked(handle.slot, handle.generation)?;
         if node.parent == NO_NODE {
             return None;
@@ -465,27 +459,27 @@ pub(super) fn el_get_parent_element(
             doc_id: handle.doc_id,
         })
     })?;
-    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, ctx).into()))
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
 pub(super) fn el_has_attribute(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let name = args
-        .get_or_undefined(0)
-        .to_string(ctx)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let name = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "attribute name")?;
-    let has = with_doc_dom(ctx, handle.doc_id, |st| {
+    let has = with_doc_dom(vm, handle.doc_id, |st| {
         st.dom
             .get_checked(handle.slot, handle.generation)
             .is_some_and(|n| n.attr(&name).is_some())
     })?;
-    Ok(JsValue::from(has))
+    Ok(js_bool(has))
 }
 
 fn find_descendants(
@@ -529,50 +523,50 @@ fn find_descendants(
     results
 }
 
-fn handles_to_js_array(handles: Vec<ElementHandle>, ctx: &mut Context) -> JsResult<JsValue> {
-    let arr = JsArray::new(ctx);
+fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<JsValue> {
+    let mut vals = Vec::with_capacity(handles.len());
     for h in handles {
-        arr.push(make_element_object(h, ctx), ctx)?;
+        vals.push(JsValue::from_handle(make_element_object(h, vm)?));
     }
-    Ok(arr.into())
+    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
-fn parse_selector_arg(args: &[JsValue], ctx: &mut Context) -> JsResult<crate::css::SelectorList> {
-    let selector = args
-        .get_or_undefined(0)
-        .to_string(ctx)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+fn parse_selector_arg(vm: &Vm, args: &[JsValue]) -> EcmaResult<crate::css::SelectorList> {
+    let selector = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
     parse_selector_list_strict(&selector)
-        .map_err(|()| make_dom_exception_error(ctx, "invalid selector", "SyntaxError"))
+        .map_err(|()| dom_exception("SyntaxError", "invalid selector"))
 }
 
 pub(super) fn el_query_selector(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let list = parse_selector_arg(args, ctx)?;
-    let found = with_doc_dom(ctx, handle.doc_id, |st| {
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let list = parse_selector_arg(vm, args)?;
+    let found = with_doc_dom(vm, handle.doc_id, |st| {
         find_descendants(&st.dom, handle.slot, handle.doc_id, 1, |slot| {
             selector_list_matches(&st.dom, slot.slot_index, &list)
         })
         .into_iter()
         .next()
     })?;
-    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, ctx).into()))
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
 pub(super) fn el_query_selector_all(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let list = parse_selector_arg(args, ctx)?;
-    let handles = with_doc_dom(ctx, handle.doc_id, |st| {
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let list = parse_selector_arg(vm, args)?;
+    let handles = with_doc_dom(vm, handle.doc_id, |st| {
         find_descendants(
             &st.dom,
             handle.slot,
@@ -581,23 +575,20 @@ pub(super) fn el_query_selector_all(
             |slot| selector_list_matches(&st.dom, slot.slot_index, &list),
         )
     })?;
-    handles_to_js_array(handles, ctx)
+    handles_to_js_array(vm, handles)
 }
 
 pub(super) fn el_get_elements_by_tag_name(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let tag = args
-        .get_or_undefined(0)
-        .to_string(ctx)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let tag = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
     check_string_limit(&tag, max_bytes, "tag name")?;
     let match_all = tag == "*";
-    let handles = with_doc_dom(ctx, handle.doc_id, |st| {
+    let handles = with_doc_dom(vm, handle.doc_id, |st| {
         find_descendants(
             &st.dom,
             handle.slot,
@@ -606,26 +597,23 @@ pub(super) fn el_get_elements_by_tag_name(
             |slot| match_all || slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(&tag)),
         )
     })?;
-    handles_to_js_array(handles, ctx)
+    handles_to_js_array(vm, handles)
 }
 
 pub(super) fn el_get_elements_by_class_name(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let raw = args
-        .get_or_undefined(0)
-        .to_string(ctx)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let raw = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
     check_string_limit(&raw, max_bytes, "class name")?;
     let wanted: Vec<&str> = raw.split_ascii_whitespace().collect();
     if wanted.is_empty() {
-        return Ok(JsArray::new(ctx).into());
+        return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
     }
-    let handles = with_doc_dom(ctx, handle.doc_id, |st| {
+    let handles = with_doc_dom(vm, handle.doc_id, |st| {
         find_descendants(
             &st.dom,
             handle.slot,
@@ -640,28 +628,28 @@ pub(super) fn el_get_elements_by_class_name(
             },
         )
     })?;
-    handles_to_js_array(handles, ctx)
+    handles_to_js_array(vm, handles)
 }
 
 pub(super) fn el_replace_children(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let parent = require_live_handle(this, ctx)?;
-    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+) -> EcmaResult<JsValue> {
+    let parent = require_live_handle(vm, this)?;
+    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
     let mut new_items: Vec<(Option<ElementHandle>, Option<String>)> =
         Vec::with_capacity(args.len());
-    for arg in args {
-        if let Some(child) = read_handle_from_value(arg) {
+    for &item in args {
+        if let Some(child) = read_handle_from_value(vm, item) {
             new_items.push((Some(child), None));
         } else {
-            let text = arg.to_string(ctx)?.to_std_string_escaped();
+            let text = vm.format_value(item);
             check_string_limit(&text, max_bytes, "replaceChildren text")?;
             new_items.push((None, Some(text)));
         }
     }
-    let ok = with_doc_dom(ctx, parent.doc_id, |st| {
+    let ok = with_doc_dom(vm, parent.doc_id, |st| {
         let Some(node) = st.dom.get_checked(parent.slot, parent.generation) else {
             return true;
         };
@@ -690,13 +678,12 @@ pub(super) fn el_replace_children(
         true
     })?;
     if !ok {
-        return Err(make_dom_exception_error(
-            ctx,
-            "invalid child node in replaceChildren",
+        return Err(dom_exception(
             "HierarchyRequestError",
+            "invalid child node in replaceChildren",
         ));
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
 fn insert_cloned_children(
@@ -720,33 +707,25 @@ fn insert_cloned_children(
 }
 
 pub(super) fn el_insert_adjacent_html(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = require_live_handle(this, ctx)?;
-    let position = args
-        .get_or_undefined(0)
-        .to_string(ctx)?
-        .to_std_string_escaped()
-        .to_ascii_lowercase();
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let position = arg_str(vm, args, 0).to_ascii_lowercase();
     if !matches!(
         position.as_str(),
         "beforebegin" | "afterbegin" | "beforeend" | "afterend"
     ) {
-        return Err(make_dom_exception_error(
-            ctx,
-            "invalid insertAdjacentHTML position",
+        return Err(dom_exception(
             "SyntaxError",
+            "invalid insertAdjacentHTML position",
         ));
     }
-    let html = args
-        .get_or_undefined(1)
-        .to_string(ctx)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(ctx, |st| st.limits.max_string_bytes)?;
+    let html = arg_str(vm, args, 1);
+    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
     check_string_limit(&html, max_bytes, "insertAdjacentHTML")?;
-    with_doc_dom(ctx, handle.doc_id, |st| {
+    with_doc_dom(vm, handle.doc_id, |st| {
         let Some(node) = st.dom.get_checked(handle.slot, handle.generation) else {
             return;
         };
@@ -789,5 +768,5 @@ pub(super) fn el_insert_adjacent_html(
         }
         st.dom_mutated = true;
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }

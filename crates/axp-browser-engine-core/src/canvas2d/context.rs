@@ -24,7 +24,7 @@ use super::types::{
 /// Bounded offscreen HTML5 Canvas 2D state and software rasterization surface.
 ///
 /// The RGBA8 pixel buffer is allocated lazily when drawing or readback occurs,
-/// and is strictly capped at [`MAX_CANVAS_DIM`] per axis and [`MAX_CANVAS_BYTES`] total.
+/// and is strictly capped at [`MAX_CANVAS_DIM`] per axis and `MAX_CANVAS_BYTES` total.
 #[derive(Debug, Clone)]
 pub struct Canvas2D {
     width: u32,
@@ -40,7 +40,7 @@ pub struct Canvas2D {
 impl Canvas2D {
     /// Create a new bounded `Canvas2D` context with the given pixel dimensions.
     ///
-    /// Rejects zero dimensions or sizes exceeding [`MAX_CANVAS_DIM`] / [`MAX_CANVAS_BYTES`].
+    /// Rejects zero dimensions or sizes exceeding [`MAX_CANVAS_DIM`] / `MAX_CANVAS_BYTES`.
     pub fn new(width: u32, height: u32) -> Result<Self, CoreEngineError> {
         checked_canvas_bytes(width, height)?;
         Ok(Self {

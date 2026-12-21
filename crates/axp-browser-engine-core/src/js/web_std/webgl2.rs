@@ -1,67 +1,78 @@
-//! Lazy `<canvas>.getContext('webgl2')` / `('webgl')` JS bindings backed by [`WebGl2Context`].
+//! Lazy `<canvas>.getContext('webgl2')` / `('webgl')` JS bindings backed by [`WebGl2Context`] for `ecmar`.
 
-use std::cell::RefCell;
+use std::any::Any;
 use std::collections::HashMap;
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsValue, NativeFunction,
-    Trace, js_string,
-};
+use ecmar::heap::TypedArrayKind;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::canvas2d::MAX_TOTAL_CANVAS_BYTES;
+use crate::js::ecmar_rt::{
+    arg, arg_f64, define_method, define_readonly_prop, get_prop, get_this_data, get_vm_data,
+    get_vm_data_mut, install_host_data_object, js_bool, js_null, js_num, js_undef, range_error,
+    set_prop, set_vm_data, type_error,
+};
 use crate::webgl2::{
     ARRAY_BUFFER, COLOR_BUFFER_BIT, COMPILE_STATUS, DEPTH_BUFFER_BIT, DYNAMIC_DRAW,
     ELEMENT_ARRAY_BUFFER, FLOAT, FRAGMENT_SHADER, LINK_STATUS, MAX_BUFFER_FLOATS, RGBA,
     STATIC_DRAW, TRIANGLES, UNSIGNED_BYTE, VERTEX_SHADER, WebGl2Context,
 };
 
-use super::helpers::read_str_arg;
+use super::helpers::{alloc_typed_array, read_str_arg};
 
 const MAX_WEBGL_SURFACES: usize = 16;
 
-#[derive(Default, Trace, Finalize, JsData)]
+#[derive(Default)]
 struct WebGl2Store {
-    #[unsafe_ignore_trace]
-    surfaces: RefCell<HashMap<(u32, u32), WebGl2Context>>,
+    surfaces: HashMap<(u32, u32), WebGl2Context>,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone)]
 struct WebGl2CtxHandle {
-    #[unsafe_ignore_trace]
     slot: u32,
-    #[unsafe_ignore_trace]
     generation: u32,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+impl HostData for WebGl2CtxHandle {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone)]
 struct WebGl2ObjectId {
-    #[unsafe_ignore_trace]
     id: u32,
 }
 
-pub(super) fn install_webgl2_store(context: &mut Context) {
-    context.insert_data(WebGl2Store::default());
+impl HostData for WebGl2ObjectId {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
-pub(super) fn has_webgl2_context(slot: u32, generation: u32, context: &Context) -> bool {
-    context
-        .get_data::<WebGl2Store>()
-        .and_then(|s| s.surfaces.try_borrow().ok())
-        .is_some_and(|map| map.contains_key(&(slot, generation)))
+pub(super) fn install_webgl2_store(vm: &mut Vm) {
+    set_vm_data(vm, WebGl2Store::default());
+}
+
+pub(super) fn has_webgl2_context(vm: &Vm, slot: u32, generation: u32) -> bool {
+    get_vm_data::<WebGl2Store>(vm).is_some_and(|s| s.surfaces.contains_key(&(slot, generation)))
 }
 
 /// Snapshot all allocated WebGL2 RGBA8 buffers keyed by DOM slot index.
-pub(super) fn snapshot_webgl2_frames(context: &mut Context) -> HashMap<u32, (u32, u32, Vec<u8>)> {
-    let Some(store) = context.get_data::<WebGl2Store>() else {
-        return HashMap::new();
-    };
-    let Ok(map) = store.surfaces.try_borrow() else {
+pub(super) fn snapshot_webgl2_frames(vm: &Vm) -> HashMap<u32, (u32, u32, Vec<u8>)> {
+    let Some(store) = get_vm_data::<WebGl2Store>(vm) else {
         return HashMap::new();
     };
     let mut frames = HashMap::new();
-    for (&(slot, _gen), gl) in map.iter() {
+    for (&(slot, _gen), gl) in &store.surfaces {
         if let Some(frame) = gl.snapshot_rgba() {
             frames.insert(slot, frame);
         }
@@ -70,468 +81,387 @@ pub(super) fn snapshot_webgl2_frames(context: &mut Context) -> HashMap<u32, (u32
 }
 
 pub(super) fn get_webgl2_context(
+    vm: &mut Vm,
     slot: u32,
     generation: u32,
     width: u32,
     height: u32,
-    context: &mut Context,
-) -> JsResult<JsValue> {
+) -> EcmaResult<JsValue> {
     let key = (slot, generation);
-    {
-        let store = context
-            .get_data::<WebGl2Store>()
-            .ok_or_else(|| JsNativeError::error().with_message("WebGL2 store not initialized"))?;
-        let mut map = store
-            .surfaces
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("WebGL2 store re-entrancy error"))?;
-        if !map.contains_key(&key) {
-            if map.len() >= MAX_WEBGL_SURFACES {
-                return Err(JsNativeError::range()
-                    .with_message("maximum active WebGL2 surfaces exceeded")
-                    .into());
-            }
-            let surface = WebGl2Context::new(width, height)
-                .map_err(|e| JsNativeError::range().with_message(e.to_string()))?;
-            let total_bytes = map
-                .values()
-                .fold(0usize, |acc, gl| acc.saturating_add(gl.byte_len()));
-            if total_bytes.saturating_add(surface.byte_len()) > MAX_TOTAL_CANVAS_BYTES {
-                return Err(JsNativeError::range()
-                    .with_message("maximum total WebGL2 byte budget exceeded")
-                    .into());
-            }
-            map.insert(key, surface);
+    let store = get_vm_data_mut::<WebGl2Store>(vm)
+        .ok_or_else(|| type_error("WebGL2 store not initialized"))?;
+    if !store.surfaces.contains_key(&key) {
+        if store.surfaces.len() >= MAX_WEBGL_SURFACES {
+            return Err(range_error("maximum active WebGL2 surfaces exceeded"));
         }
+        let surface = WebGl2Context::new(width, height).map_err(|e| range_error(&e.to_string()))?;
+        let total_bytes = store
+            .surfaces
+            .values()
+            .fold(0usize, |acc, gl| acc.saturating_add(gl.byte_len()));
+        if total_bytes.saturating_add(surface.byte_len()) > MAX_TOTAL_CANVAS_BYTES {
+            return Err(range_error("maximum total WebGL2 byte budget exceeded"));
+        }
+        store.surfaces.insert(key, surface);
     }
-    Ok(build_webgl2_object(WebGl2CtxHandle { slot, generation }, context).into())
+    let obj = build_webgl2_object(vm, WebGl2CtxHandle { slot, generation })?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn build_webgl2_object(handle: WebGl2CtxHandle, ctx: &mut Context) -> JsObject {
-    let mut init = ObjectInitializer::with_native_data(handle, ctx);
-    attach_gl_constants(&mut init);
-    attach_gl_methods(&mut init);
-    init.build()
+fn build_webgl2_object(vm: &mut Vm, handle: WebGl2CtxHandle) -> EcmaResult<Handle> {
+    let obj = install_host_data_object(vm, vm.object_proto(), handle)?;
+    attach_gl_constants(vm, obj)?;
+    attach_gl_methods(vm, obj)?;
+    Ok(obj)
 }
 
-fn attach_gl_constants(init: &mut ObjectInitializer<'_>) {
-    let ro = Attribute::READONLY | Attribute::ENUMERABLE;
-    init.property(js_string!("COLOR_BUFFER_BIT"), COLOR_BUFFER_BIT, ro)
-        .property(js_string!("DEPTH_BUFFER_BIT"), DEPTH_BUFFER_BIT, ro)
-        .property(js_string!("ARRAY_BUFFER"), ARRAY_BUFFER, ro)
-        .property(js_string!("ELEMENT_ARRAY_BUFFER"), ELEMENT_ARRAY_BUFFER, ro)
-        .property(js_string!("TRIANGLES"), TRIANGLES, ro)
-        .property(js_string!("VERTEX_SHADER"), VERTEX_SHADER, ro)
-        .property(js_string!("FRAGMENT_SHADER"), FRAGMENT_SHADER, ro)
-        .property(js_string!("STATIC_DRAW"), STATIC_DRAW, ro)
-        .property(js_string!("DYNAMIC_DRAW"), DYNAMIC_DRAW, ro)
-        .property(js_string!("FLOAT"), FLOAT, ro)
-        .property(js_string!("RGBA"), RGBA, ro)
-        .property(js_string!("UNSIGNED_BYTE"), UNSIGNED_BYTE, ro)
-        .property(js_string!("COMPILE_STATUS"), COMPILE_STATUS, ro)
-        .property(js_string!("LINK_STATUS"), LINK_STATUS, ro);
+fn attach_gl_constants(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
+    define_readonly_prop(
+        vm,
+        obj,
+        "COLOR_BUFFER_BIT",
+        js_num(f64::from(COLOR_BUFFER_BIT)),
+    )?;
+    define_readonly_prop(
+        vm,
+        obj,
+        "DEPTH_BUFFER_BIT",
+        js_num(f64::from(DEPTH_BUFFER_BIT)),
+    )?;
+    define_readonly_prop(vm, obj, "ARRAY_BUFFER", js_num(f64::from(ARRAY_BUFFER)))?;
+    define_readonly_prop(
+        vm,
+        obj,
+        "ELEMENT_ARRAY_BUFFER",
+        js_num(f64::from(ELEMENT_ARRAY_BUFFER)),
+    )?;
+    define_readonly_prop(vm, obj, "TRIANGLES", js_num(f64::from(TRIANGLES)))?;
+    define_readonly_prop(vm, obj, "VERTEX_SHADER", js_num(f64::from(VERTEX_SHADER)))?;
+    define_readonly_prop(
+        vm,
+        obj,
+        "FRAGMENT_SHADER",
+        js_num(f64::from(FRAGMENT_SHADER)),
+    )?;
+    define_readonly_prop(vm, obj, "STATIC_DRAW", js_num(f64::from(STATIC_DRAW)))?;
+    define_readonly_prop(vm, obj, "DYNAMIC_DRAW", js_num(f64::from(DYNAMIC_DRAW)))?;
+    define_readonly_prop(vm, obj, "FLOAT", js_num(f64::from(FLOAT)))?;
+    define_readonly_prop(vm, obj, "RGBA", js_num(f64::from(RGBA)))?;
+    define_readonly_prop(vm, obj, "UNSIGNED_BYTE", js_num(f64::from(UNSIGNED_BYTE)))?;
+    define_readonly_prop(vm, obj, "COMPILE_STATUS", js_num(f64::from(COMPILE_STATUS)))?;
+    define_readonly_prop(vm, obj, "LINK_STATUS", js_num(f64::from(LINK_STATUS)))?;
+    Ok(())
 }
 
-fn attach_gl_methods(init: &mut ObjectInitializer<'_>) {
-    init.function(
-        NativeFunction::from_fn_ptr(gl_clear_color),
-        js_string!("clearColor"),
-        4,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_clear),
-        js_string!("clear"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_viewport),
-        js_string!("viewport"),
-        4,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_create_buffer),
-        js_string!("createBuffer"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_bind_buffer),
-        js_string!("bindBuffer"),
-        2,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_buffer_data),
-        js_string!("bufferData"),
-        3,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_create_shader),
-        js_string!("createShader"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_shader_source),
-        js_string!("shaderSource"),
-        2,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_compile_shader),
-        js_string!("compileShader"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_get_shader_parameter),
-        js_string!("getShaderParameter"),
-        2,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_create_program),
-        js_string!("createProgram"),
-        0,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_attach_shader),
-        js_string!("attachShader"),
-        2,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_link_program),
-        js_string!("linkProgram"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_get_program_parameter),
-        js_string!("getProgramParameter"),
-        2,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_use_program),
-        js_string!("useProgram"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_get_attrib_location),
-        js_string!("getAttribLocation"),
-        2,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_enable_vertex_attrib_array),
-        js_string!("enableVertexAttribArray"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_vertex_attrib_pointer),
-        js_string!("vertexAttribPointer"),
-        6,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_draw_arrays),
-        js_string!("drawArrays"),
-        3,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(gl_read_pixels),
-        js_string!("readPixels"),
-        7,
-    );
+fn attach_gl_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
+    define_method(vm, obj, "clearColor", Box::new(gl_clear_color))?;
+    define_method(vm, obj, "clear", Box::new(gl_clear))?;
+    define_method(vm, obj, "viewport", Box::new(gl_viewport))?;
+    define_method(vm, obj, "createBuffer", Box::new(gl_create_buffer))?;
+    define_method(vm, obj, "bindBuffer", Box::new(gl_bind_buffer))?;
+    define_method(vm, obj, "bufferData", Box::new(gl_buffer_data))?;
+    define_method(vm, obj, "createShader", Box::new(gl_create_shader))?;
+    define_method(vm, obj, "shaderSource", Box::new(gl_shader_source))?;
+    define_method(vm, obj, "compileShader", Box::new(gl_compile_shader))?;
+    define_method(
+        vm,
+        obj,
+        "getShaderParameter",
+        Box::new(gl_get_shader_parameter),
+    )?;
+    define_method(vm, obj, "createProgram", Box::new(gl_create_program))?;
+    define_method(vm, obj, "attachShader", Box::new(gl_attach_shader))?;
+    define_method(vm, obj, "linkProgram", Box::new(gl_link_program))?;
+    define_method(
+        vm,
+        obj,
+        "getProgramParameter",
+        Box::new(gl_get_program_parameter),
+    )?;
+    define_method(vm, obj, "useProgram", Box::new(gl_use_program))?;
+    define_method(
+        vm,
+        obj,
+        "getAttribLocation",
+        Box::new(gl_get_attrib_location),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "enableVertexAttribArray",
+        Box::new(gl_enable_vertex_attrib_array),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "vertexAttribPointer",
+        Box::new(gl_vertex_attrib_pointer),
+    )?;
+    define_method(vm, obj, "drawArrays", Box::new(gl_draw_arrays))?;
+    define_method(vm, obj, "readPixels", Box::new(gl_read_pixels))?;
+    Ok(())
 }
 
 fn with_gl_mut<R>(
-    this: &JsValue,
-    ctx: &Context,
-    f: impl FnOnce(&mut WebGl2Context) -> JsResult<R>,
-) -> JsResult<R> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid WebGL2RenderingContext"))?;
-    let handle = obj
-        .downcast_ref::<WebGl2CtxHandle>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid WebGL2RenderingContext"))?;
+    vm: &mut Vm,
+    this: JsValue,
+    f: impl FnOnce(&mut WebGl2Context) -> EcmaResult<R>,
+) -> EcmaResult<R> {
+    let handle = get_this_data::<WebGl2CtxHandle>(vm, this)
+        .ok_or_else(|| type_error("invalid WebGL2RenderingContext"))?;
     let key = (handle.slot, handle.generation);
-    let store = ctx
-        .get_data::<WebGl2Store>()
-        .ok_or_else(|| JsNativeError::error().with_message("WebGL2 store not initialized"))?;
-    let mut map = store
+    let store = get_vm_data_mut::<WebGl2Store>(vm)
+        .ok_or_else(|| type_error("WebGL2 store not initialized"))?;
+    let gl = store
         .surfaces
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("WebGL2 store re-entrancy error"))?;
-    let gl = map
         .get_mut(&key)
-        .ok_or_else(|| JsNativeError::error().with_message("WebGL2 surface not found"))?;
+        .ok_or_else(|| type_error("WebGL2 surface not found"))?;
     f(gl)
 }
 
-fn wrap_id(id: u32, ctx: &mut Context) -> JsValue {
-    ObjectInitializer::with_native_data(WebGl2ObjectId { id }, ctx)
-        .build()
-        .into()
+fn wrap_id(vm: &mut Vm, id: u32) -> EcmaResult<JsValue> {
+    let obj = install_host_data_object(vm, vm.object_proto(), WebGl2ObjectId { id })?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn read_opt_id(val: &JsValue) -> Option<u32> {
-    if val.is_null() || val.is_undefined() {
+fn read_opt_id(vm: &Vm, val: JsValue) -> Option<u32> {
+    if val.is_nullish() {
         return None;
     }
-    val.as_object()
-        .and_then(|o| o.downcast_ref::<WebGl2ObjectId>().map(|h| h.id))
+    val.as_handle()
+        .and_then(|h| vm.host_data::<WebGl2ObjectId>(h).map(|d| d.id))
 }
 
-fn require_id(val: &JsValue, label: &str) -> JsResult<u32> {
-    read_opt_id(val).ok_or_else(|| {
-        JsNativeError::typ()
-            .with_message(format!("expected {label}"))
-            .into()
-    })
+fn require_id(vm: &Vm, val: JsValue, label: &str) -> EcmaResult<u32> {
+    read_opt_id(vm, val).ok_or_else(|| type_error(&format!("expected {label}")))
 }
 
-fn gl_clear_color(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let r = args.get_or_undefined(0).to_number(ctx)? as f32;
-    let g = args.get_or_undefined(1).to_number(ctx)? as f32;
-    let b = args.get_or_undefined(2).to_number(ctx)? as f32;
-    let a = args.get_or_undefined(3).to_number(ctx)? as f32;
-    with_gl_mut(this, ctx, |gl| {
+fn gl_clear_color(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let r = arg_f64(vm, args, 0).unwrap_or(0.0) as f32;
+    let g = arg_f64(vm, args, 1).unwrap_or(0.0) as f32;
+    let b = arg_f64(vm, args, 2).unwrap_or(0.0) as f32;
+    let a = arg_f64(vm, args, 3).unwrap_or(0.0) as f32;
+    with_gl_mut(vm, this, |gl| {
         gl.clear_color(r, g, b, a);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_clear(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let mask = args.get_or_undefined(0).to_u32(ctx)?;
-    with_gl_mut(this, ctx, |gl| {
+fn gl_clear(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let mask = arg_f64(vm, args, 0).unwrap_or(0.0) as u32;
+    with_gl_mut(vm, this, |gl| {
         gl.clear(mask);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_viewport(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let x = args.get_or_undefined(0).to_i32(ctx)?;
-    let y = args.get_or_undefined(1).to_i32(ctx)?;
-    let w = args.get_or_undefined(2).to_i32(ctx)?;
-    let h = args.get_or_undefined(3).to_i32(ctx)?;
-    with_gl_mut(this, ctx, |gl| {
+fn gl_viewport(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let x = arg_f64(vm, args, 0).unwrap_or(0.0) as i32;
+    let y = arg_f64(vm, args, 1).unwrap_or(0.0) as i32;
+    let w = arg_f64(vm, args, 2).unwrap_or(0.0) as i32;
+    let h = arg_f64(vm, args, 3).unwrap_or(0.0) as i32;
+    with_gl_mut(vm, this, |gl| {
         gl.viewport(x, y, w, h);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_create_buffer(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = with_gl_mut(this, ctx, |gl| {
-        gl.create_buffer()
-            .map_err(|e| JsNativeError::range().with_message(e.to_string()).into())
+fn gl_create_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let id = with_gl_mut(vm, this, |gl| {
+        gl.create_buffer().map_err(|e| range_error(&e.to_string()))
     })?;
-    Ok(wrap_id(id, ctx))
+    wrap_id(vm, id)
 }
 
-fn gl_bind_buffer(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let target = args.get_or_undefined(0).to_u32(ctx)?;
-    let buffer = read_opt_id(args.get_or_undefined(1));
-    with_gl_mut(this, ctx, |gl| {
+fn gl_bind_buffer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg_f64(vm, args, 0).unwrap_or(0.0) as u32;
+    let buffer = read_opt_id(vm, arg(args, 1));
+    with_gl_mut(vm, this, |gl| {
         gl.bind_buffer(target, buffer);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_buffer_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let target = args.get_or_undefined(0).to_u32(ctx)?;
-    let data_obj = args
-        .get_or_undefined(1)
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("bufferData expects array-like data"))?;
-    let len = data_obj.get(js_string!("length"), ctx)?.to_u32(ctx)?;
+fn gl_buffer_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg_f64(vm, args, 0).unwrap_or(0.0) as u32;
+    let data_obj = arg(args, 1)
+        .as_handle()
+        .ok_or_else(|| type_error("bufferData expects array-like data"))?;
+    let len_val = get_prop(vm, data_obj, "length")?;
+    let len = vm.to_number(len_val).max(0.0) as u32;
     if (len as usize) > MAX_BUFFER_FLOATS {
-        return Err(JsNativeError::range()
-            .with_message(format!(
-                "bufferData length {len} exceeds maximum ({MAX_BUFFER_FLOATS})"
-            ))
-            .into());
+        return Err(range_error(&format!(
+            "bufferData length {len} exceeds maximum ({MAX_BUFFER_FLOATS})"
+        )));
     }
     let mut floats = Vec::with_capacity(len as usize);
     for i in 0..len {
-        let v = data_obj.get(i, ctx)?.to_number(ctx)? as f32;
-        floats.push(v);
+        let v = get_prop(vm, data_obj, &i.to_string())?;
+        floats.push(vm.to_number(v) as f32);
     }
-    with_gl_mut(this, ctx, |gl| {
+    with_gl_mut(vm, this, |gl| {
         gl.buffer_data(target, floats)
-            .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+            .map_err(|e| type_error(&e.to_string()))
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_create_shader(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let kind = args.get_or_undefined(0).to_u32(ctx)?;
-    let id = with_gl_mut(this, ctx, |gl| {
+fn gl_create_shader(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let kind = arg_f64(vm, args, 0).unwrap_or(0.0) as u32;
+    let id = with_gl_mut(vm, this, |gl| {
         gl.create_shader(kind)
-            .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+            .map_err(|e| type_error(&e.to_string()))
     })?;
-    Ok(wrap_id(id, ctx))
+    wrap_id(vm, id)
 }
 
-fn gl_shader_source(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let shader = require_id(args.get_or_undefined(0), "WebGLShader")?;
-    let source = read_str_arg(args, 1, "source", ctx)?;
-    with_gl_mut(this, ctx, |gl| {
+fn gl_shader_source(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let shader = require_id(vm, arg(args, 0), "WebGLShader")?;
+    let source = read_str_arg(vm, args, 1, "source")?;
+    with_gl_mut(vm, this, |gl| {
         gl.shader_source(shader, &source)
-            .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+            .map_err(|e| type_error(&e.to_string()))
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_compile_shader(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let shader = require_id(args.get_or_undefined(0), "WebGLShader")?;
-    with_gl_mut(this, ctx, |gl| {
+fn gl_compile_shader(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let shader = require_id(vm, arg(args, 0), "WebGLShader")?;
+    with_gl_mut(vm, this, |gl| {
         gl.compile_shader(shader)
-            .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+            .map_err(|e| type_error(&e.to_string()))
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_get_shader_parameter(
-    this: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let shader = require_id(args.get_or_undefined(0), "WebGLShader")?;
-    let pname = args.get_or_undefined(1).to_u32(ctx)?;
+fn gl_get_shader_parameter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let shader = require_id(vm, arg(args, 0), "WebGLShader")?;
+    let pname = arg_f64(vm, args, 1).unwrap_or(0.0) as u32;
     if pname == COMPILE_STATUS {
-        let ok = with_gl_mut(this, ctx, |gl| Ok(gl.get_shader_compiled(shader)))?;
-        return Ok(JsValue::from(ok));
+        let ok = with_gl_mut(vm, this, |gl| Ok(gl.get_shader_compiled(shader)))?;
+        return Ok(js_bool(ok));
     }
-    Ok(JsValue::null())
+    Ok(js_null())
 }
 
-fn gl_create_program(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let id = with_gl_mut(this, ctx, |gl| {
-        gl.create_program()
-            .map_err(|e| JsNativeError::range().with_message(e.to_string()).into())
+fn gl_create_program(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let id = with_gl_mut(vm, this, |gl| {
+        gl.create_program().map_err(|e| range_error(&e.to_string()))
     })?;
-    Ok(wrap_id(id, ctx))
+    wrap_id(vm, id)
 }
 
-fn gl_attach_shader(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let program = require_id(args.get_or_undefined(0), "WebGLProgram")?;
-    let shader = require_id(args.get_or_undefined(1), "WebGLShader")?;
-    with_gl_mut(this, ctx, |gl| {
+fn gl_attach_shader(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let program = require_id(vm, arg(args, 0), "WebGLProgram")?;
+    let shader = require_id(vm, arg(args, 1), "WebGLShader")?;
+    with_gl_mut(vm, this, |gl| {
         gl.attach_shader(program, shader)
-            .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+            .map_err(|e| type_error(&e.to_string()))
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_link_program(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let program = require_id(args.get_or_undefined(0), "WebGLProgram")?;
-    with_gl_mut(this, ctx, |gl| {
+fn gl_link_program(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let program = require_id(vm, arg(args, 0), "WebGLProgram")?;
+    with_gl_mut(vm, this, |gl| {
         gl.link_program(program)
-            .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+            .map_err(|e| type_error(&e.to_string()))
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_get_program_parameter(
-    this: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let program = require_id(args.get_or_undefined(0), "WebGLProgram")?;
-    let pname = args.get_or_undefined(1).to_u32(ctx)?;
+fn gl_get_program_parameter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let program = require_id(vm, arg(args, 0), "WebGLProgram")?;
+    let pname = arg_f64(vm, args, 1).unwrap_or(0.0) as u32;
     if pname == LINK_STATUS {
-        let ok = with_gl_mut(this, ctx, |gl| Ok(gl.get_program_linked(program)))?;
-        return Ok(JsValue::from(ok));
+        let ok = with_gl_mut(vm, this, |gl| Ok(gl.get_program_linked(program)))?;
+        return Ok(js_bool(ok));
     }
-    Ok(JsValue::null())
+    Ok(js_null())
 }
 
-fn gl_use_program(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let program = read_opt_id(args.get_or_undefined(0));
-    with_gl_mut(this, ctx, |gl| {
+fn gl_use_program(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let program = read_opt_id(vm, arg(args, 0));
+    with_gl_mut(vm, this, |gl| {
         gl.use_program(program)
-            .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+            .map_err(|e| type_error(&e.to_string()))
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_get_attrib_location(
-    _this: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let name = read_str_arg(args, 1, "name", ctx)?;
+fn gl_get_attrib_location(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let name = read_str_arg(vm, args, 1, "name")?;
     let loc = if name.contains("color") || name.contains("Color") {
-        1i32
+        1.0
     } else {
-        0i32
+        0.0
     };
-    Ok(JsValue::from(loc))
+    Ok(js_num(loc))
 }
 
 fn gl_enable_vertex_attrib_array(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let idx = args.get_or_undefined(0).to_u32(ctx)?;
-    with_gl_mut(this, ctx, |gl| {
+) -> EcmaResult<JsValue> {
+    let idx = arg_f64(vm, args, 0).unwrap_or(0.0) as u32;
+    with_gl_mut(vm, this, |gl| {
         gl.enable_vertex_attrib_array(idx);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_vertex_attrib_pointer(
-    this: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let idx = args.get_or_undefined(0).to_u32(ctx)?;
-    let size = args.get_or_undefined(1).to_u32(ctx)? as usize;
-    let stride = args.get_or_undefined(4).to_u32(ctx)? as usize;
-    let offset = args.get_or_undefined(5).to_u32(ctx)? as usize;
-    with_gl_mut(this, ctx, |gl| {
+fn gl_vertex_attrib_pointer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let idx = arg_f64(vm, args, 0).unwrap_or(0.0) as u32;
+    let size = arg_f64(vm, args, 1).unwrap_or(0.0) as usize;
+    let stride = arg_f64(vm, args, 4).unwrap_or(0.0) as usize;
+    let offset = arg_f64(vm, args, 5).unwrap_or(0.0) as usize;
+    with_gl_mut(vm, this, |gl| {
         gl.vertex_attrib_pointer(idx, size, stride, offset);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_draw_arrays(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let mode = args.get_or_undefined(0).to_u32(ctx)?;
-    let first = args.get_or_undefined(1).to_u32(ctx)? as usize;
-    let count = args.get_or_undefined(2).to_u32(ctx)? as usize;
-    with_gl_mut(this, ctx, |gl| {
+fn gl_draw_arrays(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let mode = arg_f64(vm, args, 0).unwrap_or(0.0) as u32;
+    let first = arg_f64(vm, args, 1).unwrap_or(0.0) as usize;
+    let count = arg_f64(vm, args, 2).unwrap_or(0.0) as usize;
+    with_gl_mut(vm, this, |gl| {
         gl.draw_arrays(mode, first, count)
-            .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+            .map_err(|e| type_error(&e.to_string()))
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn gl_read_pixels(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let x = args.get_or_undefined(0).to_i32(ctx)?;
-    let y = args.get_or_undefined(1).to_i32(ctx)?;
-    let w = args.get_or_undefined(2).to_i32(ctx)?;
-    let h = args.get_or_undefined(3).to_i32(ctx)?;
-    let bytes = with_gl_mut(this, ctx, |gl| {
+fn gl_read_pixels(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let x = arg_f64(vm, args, 0).unwrap_or(0.0) as i32;
+    let y = arg_f64(vm, args, 1).unwrap_or(0.0) as i32;
+    let w = arg_f64(vm, args, 2).unwrap_or(0.0) as i32;
+    let h = arg_f64(vm, args, 3).unwrap_or(0.0) as i32;
+    let bytes = with_gl_mut(vm, this, |gl| {
         gl.read_pixels(x, y, w, h)
-            .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+            .map_err(|e| type_error(&e.to_string()))
     })?;
-    if let Some(dst) = args.get_or_undefined(6).as_object() {
-        let len_val = dst.get(js_string!("length"), ctx)?;
-        let dst_len = if len_val.is_number() {
-            let n = len_val.to_number(ctx)?;
-            if n.is_finite() && n > 0.0 {
-                n.floor().min(bytes.len() as f64) as usize
-            } else {
-                0
-            }
+    if let Some(dst) = arg(args, 6).as_handle() {
+        let len_val = get_prop(vm, dst, "length")?;
+        let n = vm.to_number(len_val);
+        let dst_len = if n.is_finite() && n > 0.0 {
+            n.floor().min(bytes.len() as f64) as usize
         } else {
             0
         };
         let write_len = dst_len.min(bytes.len());
         for (i, &b) in bytes.iter().take(write_len).enumerate() {
-            dst.set(i as u32, JsValue::from(b), false, ctx)?;
+            set_prop(vm, dst, &i.to_string(), js_num(f64::from(b)))?;
         }
-        return Ok(JsValue::undefined());
+        return Ok(js_undef());
     }
-    let arr = boa_engine::object::builtins::JsUint8Array::from_iter(bytes, ctx)?;
-    Ok(arr.into())
+    let arr = alloc_typed_array(vm, TypedArrayKind::Uint8, bytes)?;
+    Ok(JsValue::from_handle(arr))
 }

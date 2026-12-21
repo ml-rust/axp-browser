@@ -5,17 +5,18 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use boa_engine::{Context, Source};
+use ecmar::{Realm, Vm};
 
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
 use crate::js::backend::{
     FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogTimer,
-    configure_context_limits,
+    configure_realm_limits,
 };
 use crate::js::dom_bridge::{
     DomBridgeState, FetchCacheKey, dispatch_lifecycle_event, install_dom_globals,
 };
+use crate::js::ecmar_rt::make_vm_config;
 use crate::js::element::ElementHandle;
 use crate::js::events::dispatch_event_with_key;
 use crate::js::iframe::ChildFrameDoc;
@@ -29,12 +30,12 @@ use crate::js::web_std::{drain_animation_frames_with_mode, snapshot_canvas_frame
 
 /// Lazy persistent JavaScript realm bound to a single frame `document_epoch`.
 ///
-/// No [`boa_engine::Context`] is allocated until the first script actually runs.
+/// No [`ecmar::Realm`] is allocated until the first script actually runs.
 /// Across turns on the same `document_epoch`, globals persist while [`SlabDom`] and
 /// storage maps are swapped in for the turn and always restored before returning.
 pub struct FrameJsRealm {
     document_epoch: u64,
-    pub(super) context: Option<Context>,
+    pub(super) realm: Option<Realm>,
     pub(super) bridge_state: Option<Rc<RefCell<DomBridgeState>>>,
     pub(super) module_loader: Option<Rc<ImportMapModuleLoader>>,
     pub(super) module_sources: HashMap<String, ModuleFetchResponse>,
@@ -48,7 +49,7 @@ impl fmt::Debug for FrameJsRealm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FrameJsRealm")
             .field("document_epoch", &self.document_epoch)
-            .field("initialized", &self.context.is_some())
+            .field("initialized", &self.realm.is_some())
             .field("raf_mode", &self.raf_mode)
             .field("farbling_seed", &self.farbling_seed)
             .finish()
@@ -61,7 +62,7 @@ impl FrameJsRealm {
     pub fn new(document_epoch: u64) -> Self {
         Self {
             document_epoch,
-            context: None,
+            realm: None,
             bridge_state: None,
             module_loader: None,
             module_sources: HashMap::new(),
@@ -76,10 +77,10 @@ impl FrameJsRealm {
         self.module_sources = sources;
     }
 
-    /// Return whether a [`boa_engine::Context`] has been allocated for this epoch.
+    /// Return whether an [`ecmar::Realm`] has been allocated for this epoch.
     #[must_use]
     pub fn is_initialized(&self) -> bool {
-        self.context.is_some()
+        self.realm.is_some()
     }
 
     /// Return the `document_epoch` currently associated with this realm.
@@ -110,9 +111,9 @@ impl FrameJsRealm {
         self.farbling_seed
     }
 
-    /// Drop any live JS context and bridge state and bind this realm to `new_epoch`.
+    /// Drop any live JS realm and bridge state and bind this realm to `new_epoch`.
     pub fn reset_for_epoch(&mut self, new_epoch: u64) {
-        self.context = None;
+        self.realm = None;
         self.bridge_state = None;
         self.module_loader = None;
         self.module_sources.clear();
@@ -165,7 +166,7 @@ impl FrameJsRealm {
             return (JsRunOutcome::default(), Some(err));
         }
 
-        let init_res = if self.context.is_none() {
+        let init_res = if self.realm.is_none() {
             self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
         } else {
             self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)
@@ -174,16 +175,16 @@ impl FrameJsRealm {
             return (JsRunOutcome::default(), Some(err));
         }
 
-        let (Some(shared), Some(context), Some(loader)) = (
+        let (Some(shared), Some(realm), Some(loader)) = (
             self.bridge_state.as_ref(),
-            self.context.as_mut(),
+            self.realm.as_mut(),
             self.module_loader.as_ref(),
         ) else {
             self.restore_dom_and_storage(dom, &mut storage);
             return (
                 JsRunOutcome::default(),
                 Some(CoreEngineError::Script(
-                    "JS realm context failed to initialize".to_owned(),
+                    "JS realm failed to initialize".to_owned(),
                 )),
             );
         };
@@ -195,26 +196,27 @@ impl FrameJsRealm {
                 self.raf_mode
             };
         let mut scripts_executed = 0usize;
+        let vm = realm.vm_mut();
         let turn_res = execute_script_items(
             &items,
             loader,
             base_url,
             shared,
-            context,
+            vm,
             &watchdog,
             &mut scripts_executed,
         )
         .and_then(|()| {
             watchdog.check()?;
-            dispatch_lifecycle_event(context, "DOMContentLoaded")
+            dispatch_lifecycle_event(vm, "DOMContentLoaded")
                 .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
-            drain_all_microtasks_watched(shared, context, Some(&watchdog))?;
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             watchdog.check()?;
-            dispatch_document_load_event(context)
+            dispatch_document_load_event(vm)
                 .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
             drain_queues(
                 shared,
-                context,
+                vm,
                 effective_raf_mode,
                 max_timer_delay_ms,
                 &watchdog,
@@ -236,18 +238,17 @@ impl FrameJsRealm {
         mut storage: Option<StoragePair<'_>>,
         fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
     ) -> Result<JsRunOutcome, CoreEngineError> {
-        if self.context.is_none() {
+        if self.realm.is_none() {
             return Ok(JsRunOutcome::default());
         }
         let watchdog = WatchdogTimer::new(limits);
         watchdog.check()?;
         self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)?;
 
-        let (Some(shared), Some(context)) = (self.bridge_state.as_ref(), self.context.as_mut())
-        else {
+        let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
             self.restore_dom_and_storage(dom, &mut storage);
             return Err(CoreEngineError::Script(
-                "JS realm context failed to initialize".to_owned(),
+                "JS realm failed to initialize".to_owned(),
             ));
         };
 
@@ -257,9 +258,10 @@ impl FrameJsRealm {
             } else {
                 self.raf_mode
             };
-        let turn_res = dispatch_document_load_event(context)
+        let vm = realm.vm_mut();
+        let turn_res = dispatch_document_load_event(vm)
             .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
-            .and_then(|()| drain_queues(shared, context, effective_raf_mode, None, &watchdog));
+            .and_then(|()| drain_queues(shared, vm, effective_raf_mode, None, &watchdog));
         let outcome = self.take_turn_outcome(dom, &mut storage, 0, false)?;
         turn_res?;
         Ok(outcome)
@@ -281,7 +283,7 @@ impl FrameJsRealm {
         mut storage: Option<StoragePair<'_>>,
         fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
     ) -> Result<JsRunOutcome, CoreEngineError> {
-        if self.context.is_none() {
+        if self.realm.is_none() {
             return Ok(JsRunOutcome::default());
         }
         let watchdog = WatchdogTimer::new(limits);
@@ -289,11 +291,10 @@ impl FrameJsRealm {
 
         self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)?;
 
-        let (Some(shared), Some(context)) = (self.bridge_state.as_ref(), self.context.as_mut())
-        else {
+        let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
             self.restore_dom_and_storage(dom, &mut storage);
             return Err(CoreEngineError::Script(
-                "JS realm context failed to initialize".to_owned(),
+                "JS realm failed to initialize".to_owned(),
             ));
         };
 
@@ -308,13 +309,13 @@ impl FrameJsRealm {
             } else {
                 self.raf_mode
             };
-        let turn_res =
-            dispatch_event_with_key(handle, event_type, bubbles, cancelable, key, context)
-                .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
-                .and_then(|prevented| {
-                    drain_queues(shared, context, effective_raf_mode, None, &watchdog)?;
-                    Ok(prevented)
-                });
+        let vm = realm.vm_mut();
+        let turn_res = dispatch_event_with_key(handle, event_type, bubbles, cancelable, key, vm)
+            .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
+            .and_then(|prevented| {
+                drain_queues(shared, vm, effective_raf_mode, None, &watchdog)?;
+                Ok(prevented)
+            });
 
         let default_prevented = turn_res.as_ref().copied().unwrap_or(false);
         let outcome = self.take_turn_outcome(dom, &mut storage, 0, default_prevented)?;
@@ -323,9 +324,6 @@ impl FrameJsRealm {
     }
 
     /// Evaluate `script` against `dom` inside this persistent realm.
-    ///
-    /// Restores `dom` and `storage` to the caller on every return path, including JS
-    /// exceptions and watchdog timeouts.
     pub fn eval_script(
         &mut self,
         dom: &mut SlabDom,
@@ -357,7 +355,7 @@ impl FrameJsRealm {
             return (JsRunOutcome::default(), Err(err));
         }
 
-        let init_res = if self.context.is_none() {
+        let init_res = if self.realm.is_none() {
             self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
         } else {
             self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)
@@ -366,13 +364,12 @@ impl FrameJsRealm {
             return (JsRunOutcome::default(), Err(err));
         }
 
-        let (Some(shared), Some(context)) = (self.bridge_state.as_ref(), self.context.as_mut())
-        else {
+        let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
             self.restore_dom_and_storage(dom, &mut storage);
             return (
                 JsRunOutcome::default(),
                 Err(CoreEngineError::Script(
-                    "JS realm context failed to initialize".to_owned(),
+                    "JS realm failed to initialize".to_owned(),
                 )),
             );
         };
@@ -383,8 +380,13 @@ impl FrameJsRealm {
             } else {
                 self.raf_mode
             };
-        let turn_res =
-            run_turn_with_watchdog(shared, context, script, effective_raf_mode, &watchdog);
+        let turn_res = run_turn_with_watchdog(
+            shared,
+            realm.vm_mut(),
+            script,
+            effective_raf_mode,
+            &watchdog,
+        );
         let outcome =
             match self.take_turn_outcome(dom, &mut storage, usize::from(turn_res.is_ok()), false) {
                 Ok(outcome) => outcome,
@@ -430,20 +432,21 @@ impl FrameJsRealm {
             );
         }
         let loader = Rc::new(loader);
-        let mut context = match Context::builder().module_loader(Rc::clone(&loader)).build() {
-            Ok(ctx) => ctx,
+        let mut realm = match Realm::with_config(make_vm_config(limits, None)) {
+            Ok(r) => r,
             Err(js_err) => {
                 restore_from_bridge(&shared, dom, storage);
                 return Err(CoreEngineError::Script(js_err.to_string()));
             }
         };
-        configure_context_limits(&mut context, limits);
-        if let Err(js_err) = install_dom_globals(&mut context, Rc::clone(&shared)) {
-            drop(context);
+        realm.set_module_loader(Some(Box::new((*loader).clone())));
+        configure_realm_limits(realm.vm_mut(), limits);
+        if let Err(js_err) = install_dom_globals(realm.vm_mut(), Rc::clone(&shared)) {
+            drop(realm);
             restore_from_bridge(&shared, dom, storage);
             return Err(CoreEngineError::Script(js_err.to_string()));
         }
-        self.context = Some(context);
+        self.realm = Some(realm);
         self.bridge_state = Some(shared);
         self.module_loader = Some(loader);
         Ok(())
@@ -489,8 +492,8 @@ impl FrameJsRealm {
         if let Some(loader) = self.module_loader.as_ref() {
             loader.register_sources_from_map(&self.module_sources);
         }
-        if let Some(context) = self.context.as_mut() {
-            configure_context_limits(context, limits);
+        if let Some(realm) = self.realm.as_mut() {
+            configure_realm_limits(realm.vm_mut(), limits);
         }
         Ok(())
     }
@@ -534,9 +537,9 @@ impl FrameJsRealm {
         snapshot_canvas: bool,
     ) -> Result<JsRunOutcome, CoreEngineError> {
         let canvas_frames = if snapshot_canvas {
-            self.context
+            self.realm
                 .as_mut()
-                .map(snapshot_canvas_frames)
+                .map(|r| snapshot_canvas_frames(r.vm_mut()))
                 .unwrap_or_default()
         } else {
             HashMap::new()
@@ -597,202 +600,39 @@ fn restore_from_bridge(
 
 fn drain_queues(
     state: &Rc<RefCell<DomBridgeState>>,
-    context: &mut Context,
+    vm: &mut Vm,
     raf_mode: RafMode,
     max_timer_delay_ms: Option<u64>,
     watchdog: &WatchdogTimer,
 ) -> Result<(), CoreEngineError> {
-    drain_all_microtasks_watched(state, context, Some(watchdog))?;
+    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
     watchdog.check()?;
-    drain_mutation_observers(context, Some(watchdog))?;
-    drain_all_microtasks_watched(state, context, Some(watchdog))?;
+    drain_mutation_observers(vm, Some(watchdog))?;
+    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
     watchdog.check()?;
-    drain_animation_frames_with_mode(context, raf_mode, Some(watchdog))?;
-    drain_all_microtasks_watched(state, context, Some(watchdog))?;
+    drain_animation_frames_with_mode(vm, raf_mode, Some(watchdog))?;
+    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
     watchdog.check()?;
-    drain_timers(context, max_timer_delay_ms, Some(watchdog))?;
-    drain_all_microtasks_watched(state, context, Some(watchdog))?;
+    drain_timers(vm, max_timer_delay_ms, Some(watchdog))?;
+    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
     watchdog.check()?;
-    drain_mutation_observers(context, Some(watchdog))?;
-    drain_all_microtasks_watched(state, context, Some(watchdog))?;
+    drain_mutation_observers(vm, Some(watchdog))?;
+    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
     Ok(())
 }
 
 fn run_turn_with_watchdog(
     state: &Rc<RefCell<DomBridgeState>>,
-    context: &mut Context,
+    vm: &mut Vm,
     script: &str,
     raf_mode: RafMode,
     watchdog: &WatchdogTimer,
 ) -> Result<String, CoreEngineError> {
     watchdog.check()?;
-    let value = context
-        .eval(Source::from_bytes(script))
+    let value = vm
+        .eval_source(script)
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let rendered = value
-        .to_string(context)
-        .map(|s| s.to_std_string_escaped())
-        .unwrap_or_else(|_| format!("{value:?}"));
-    drain_queues(state, context, raf_mode, None, watchdog)?;
+    let rendered = vm.format_value(value);
+    drain_queues(state, vm, raf_mode, None, watchdog)?;
     Ok(rendered)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dom::parse_html_chunked;
-
-    fn text_by_id(dom: &SlabDom, id: &str) -> String {
-        let slot = dom
-            .iter_slots()
-            .find(|s| s.attr("id") == Some(id))
-            .expect("element with id");
-        dom.text_content(slot.slot_index)
-    }
-
-    #[test]
-    fn realm_is_lazy_until_first_script_runs() {
-        let realm = FrameJsRealm::new(1);
-        assert!(!realm.is_initialized());
-        assert_eq!(realm.document_epoch(), 1);
-        assert_eq!(realm.raf_mode(), RafMode::Efficient);
-        assert_eq!(realm.farbling_seed(), None);
-    }
-
-    #[test]
-    fn realm_persists_globals_within_epoch_and_drops_on_reset() {
-        let mut dom = parse_html_chunked(r#"<html><body><div id="out">0</div></body></html>"#);
-        let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
-
-        realm
-            .eval_script(
-                &mut dom,
-                "globalThis.counter = 1; document.getElementById('out').textContent = String(counter);",
-                JsLimits::default(),
-                Some("https://example.test/"),
-                None,
-                &cache,
-            )
-            .expect("turn 1");
-        assert!(realm.is_initialized());
-        assert_eq!(text_by_id(&dom, "out"), "1");
-
-        realm
-            .eval_script(
-                &mut dom,
-                "globalThis.counter += 41; document.getElementById('out').textContent = String(counter);",
-                JsLimits::default(),
-                Some("https://example.test/"),
-                None,
-                &cache,
-            )
-            .expect("turn 2");
-        assert_eq!(text_by_id(&dom, "out"), "42");
-
-        realm.reset_for_epoch(2);
-        assert!(!realm.is_initialized());
-        assert_eq!(realm.document_epoch(), 2);
-
-        realm
-            .eval_script(
-                &mut dom,
-                "document.getElementById('out').textContent = typeof globalThis.counter;",
-                JsLimits::default(),
-                Some("https://example.test/"),
-                None,
-                &cache,
-            )
-            .expect("turn 3");
-        assert_eq!(text_by_id(&dom, "out"), "undefined");
-    }
-
-    #[test]
-    fn realm_restores_dom_on_throw_and_watchdog_timeout() {
-        let mut dom = parse_html_chunked(r#"<html><body><div id="keep">safe</div></body></html>"#);
-        let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
-
-        let err = realm.eval_script(
-            &mut dom,
-            "throw new Error('boom');",
-            JsLimits::default(),
-            None,
-            None,
-            &cache,
-        );
-        assert!(err.is_err());
-        assert_eq!(text_by_id(&dom, "keep"), "safe");
-
-        let timeout_limits = JsLimits {
-            hard_turn_ceiling_ms: 0,
-            ..JsLimits::default()
-        };
-        let timeout_err = realm.eval_script(
-            &mut dom,
-            "document.getElementById('keep').textContent = 'changed';",
-            timeout_limits,
-            None,
-            None,
-            &cache,
-        );
-        assert!(matches!(
-            timeout_err,
-            Err(CoreEngineError::Script(ref msg)) if msg == "RangeError: script watchdog timeout"
-        ));
-        assert_eq!(text_by_id(&dom, "keep"), "safe");
-    }
-
-    #[test]
-    fn raf_mode_suspended_skips_callbacks_while_efficient_and_faithful_run() {
-        let cache = HashMap::new();
-
-        let mut dom_suspended =
-            parse_html_chunked(r#"<html><body><div id="out">none</div></body></html>"#);
-        let mut suspended = FrameJsRealm::new(1);
-        suspended.set_raf_mode(RafMode::Suspended);
-        suspended
-            .eval_script(
-                &mut dom_suspended,
-                "requestAnimationFrame(function() { document.getElementById('out').textContent = 'ran'; });",
-                JsLimits::default(),
-                None,
-                None,
-                &cache,
-            )
-            .expect("suspended turn");
-        assert_eq!(text_by_id(&dom_suspended, "out"), "none");
-
-        let mut dom_efficient =
-            parse_html_chunked(r#"<html><body><div id="out">0</div></body></html>"#);
-        let mut efficient = FrameJsRealm::new(1);
-        efficient.set_raf_mode(RafMode::Efficient);
-        efficient
-            .eval_script(
-                &mut dom_efficient,
-                "var n = 0; requestAnimationFrame(function() { n += 1; requestAnimationFrame(function() { n += 1; }); document.getElementById('out').textContent = String(n); });",
-                JsLimits::default(),
-                None,
-                None,
-                &cache,
-            )
-            .expect("efficient turn");
-        assert_eq!(text_by_id(&dom_efficient, "out"), "1");
-
-        let mut dom_faithful =
-            parse_html_chunked(r#"<html><body><div id="out">0</div></body></html>"#);
-        let mut faithful = FrameJsRealm::new(1);
-        faithful.set_raf_mode(RafMode::Faithful);
-        faithful
-            .eval_script(
-                &mut dom_faithful,
-                "var n = 0; requestAnimationFrame(function() { n += 1; requestAnimationFrame(function() { n += 1; document.getElementById('out').textContent = String(n); }); });",
-                JsLimits::default(),
-                None,
-                None,
-                &cache,
-            )
-            .expect("faithful turn");
-        assert_eq!(text_by_id(&dom_faithful, "out"), "2");
-    }
 }

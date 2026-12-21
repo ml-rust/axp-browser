@@ -1,23 +1,23 @@
-//! Host-brokered `XMLHttpRequest` bindings for `boa_engine`.
+//! Host-brokered `XMLHttpRequest` bindings for `ecmar`.
 
+use std::any::Any;
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use axp_browser_ipc::WireCredentialsMode;
-use boa_engine::object::builtins::{AlignedVec, JsArrayBuffer};
-use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
-};
-use boa_gc::GcRefCell;
+use ecmar::heap::HeapObject;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::backend::JsFetchResponse;
-use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, read_str_arg, with_bridge};
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::ecmar_rt::{
+    alloc_object, arg, arg_bool, arg_f64, arg_str, define_accessor, define_method,
+    define_readonly_prop, get_prop, get_this_data, install_host_data_object, js_bool, js_null,
+    js_num, js_str, js_undef, set_prop, throw_dom_exception, type_error,
+};
 use crate::js::fetch_api::{decode_data_url, parse_fetch_method, validate_fetch_header_name};
-use crate::js::web_apis::make_dom_exception_error;
+use crate::js::fetch_response::{alloc_array_buffer, json_value_to_js};
 
 const MAX_XHR_HEADERS: usize = 64;
 const MAX_XHR_LISTENERS: usize = 64;
@@ -36,399 +36,355 @@ struct XhrInner {
     ready_state: u8,
 }
 
-#[derive(Default, Trace, Finalize, JsData)]
+#[derive(Default)]
 struct XhrData {
-    #[unsafe_ignore_trace]
     inner: Rc<RefCell<XhrInner>>,
-    listeners: GcRefCell<Vec<(String, JsObject)>>,
+    listeners: RefCell<Vec<(String, JsValue)>>,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
-struct XhrProto {
-    proto: JsObject,
+impl HostData for XhrData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(listeners) = self.listeners.try_borrow() {
+            for (_, cb) in listeners.iter() {
+                visitor(*cb);
+            }
+        }
+    }
+}
+
+fn is_callable(vm: &Vm, val: JsValue) -> bool {
+    val.as_handle().is_some_and(|handle| {
+        matches!(
+            vm.heap.get(handle),
+            Some(HeapObject::Function(_) | HeapObject::NativeFn(_))
+        )
+    })
 }
 
 /// Install the host-brokered `XMLHttpRequest` constructor onto `window` and globalThis.
-pub(crate) fn install_xml_http_request(
-    context: &mut Context,
-    window_obj: &JsObject,
-) -> JsResult<()> {
-    let ctor: JsObject =
-        FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(xhr_ctor))
-            .name(js_string!("XMLHttpRequest"))
-            .length(0)
-            .constructor(true)
-            .build()
-            .into();
-    let proto = match ctor.get(js_string!("prototype"), context)?.as_object() {
-        Some(existing) => existing,
-        None => {
-            let created = ObjectInitializer::new(context)
-                .property(
-                    js_string!("constructor"),
-                    ctor.clone(),
-                    Attribute::WRITABLE | Attribute::CONFIGURABLE,
-                )
-                .build();
-            ctor.set(js_string!("prototype"), created.clone(), false, context)?;
-            created
+pub(crate) fn install_xml_http_request(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
+    let ctor = vm.alloc_host_method(Box::new(xhr_ctor))?;
+    if let Some(ctor_handle) = ctor.as_handle() {
+        for (name, val) in [
+            ("UNSENT", 0.0),
+            ("OPENED", 1.0),
+            ("HEADERS_RECEIVED", 2.0),
+            ("LOADING", 3.0),
+            ("DONE", 4.0),
+        ] {
+            set_prop(vm, ctor_handle, name, js_num(val))?;
         }
-    };
-    for (name, val) in [
-        ("UNSENT", 0i32),
-        ("OPENED", 1),
-        ("HEADERS_RECEIVED", 2),
-        ("LOADING", 3),
-        ("DONE", 4),
-    ] {
-        ctor.set(JsString::from(name), JsValue::from(val), false, context)?;
     }
-    context.insert_data(XhrProto { proto });
-    window_obj.set(js_string!("XMLHttpRequest"), ctor.clone(), false, context)?;
-    context.register_global_property(js_string!("XMLHttpRequest"), ctor, Attribute::all())?;
+    set_prop(vm, window_obj, "XMLHttpRequest", ctor)?;
+    vm.set_global("XMLHttpRequest", ctor);
     Ok(())
 }
 
-fn xhr_ctor(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let attrs = Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let accessor_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let response_text_getter =
-        make_accessor_fn(context, "get responseText", 0, xhr_get_response_text);
-    let response_type_getter =
-        make_accessor_fn(context, "get responseType", 0, xhr_get_response_type);
-    let response_type_setter =
-        make_accessor_fn(context, "set responseType", 1, xhr_set_response_type);
-    let timeout_getter = make_accessor_fn(context, "get timeout", 0, xhr_get_timeout);
-    let timeout_setter = make_accessor_fn(context, "set timeout", 1, xhr_set_timeout);
-    let with_creds_getter =
-        make_accessor_fn(context, "get withCredentials", 0, xhr_get_with_credentials);
-    let with_creds_setter =
-        make_accessor_fn(context, "set withCredentials", 1, xhr_set_with_credentials);
-    let mut init = ObjectInitializer::with_native_data(XhrData::default(), context);
-    init.property(js_string!("readyState"), JsValue::from(0), attrs)
-        .property(js_string!("status"), JsValue::from(0), attrs)
-        .property(js_string!("statusText"), js_string!(""), attrs)
-        .property(js_string!("responseURL"), js_string!(""), attrs)
-        .property(js_string!("response"), js_string!(""), attrs)
-        .property(js_string!("onload"), JsValue::null(), attrs)
-        .property(js_string!("onerror"), JsValue::null(), attrs)
-        .property(js_string!("onabort"), JsValue::null(), attrs)
-        .property(js_string!("ontimeout"), JsValue::null(), attrs)
-        .property(js_string!("onreadystatechange"), JsValue::null(), attrs)
-        .accessor(
-            js_string!("responseText"),
-            Some(response_text_getter),
-            None,
-            accessor_attrs,
-        )
-        .accessor(
-            js_string!("responseType"),
-            Some(response_type_getter),
-            Some(response_type_setter),
-            accessor_attrs,
-        )
-        .accessor(
-            js_string!("timeout"),
-            Some(timeout_getter),
-            Some(timeout_setter),
-            accessor_attrs,
-        )
-        .accessor(
-            js_string!("withCredentials"),
-            Some(with_creds_getter),
-            Some(with_creds_setter),
-            accessor_attrs,
-        );
-    type XhrFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
-    for (name, func, len) in [
-        ("open", xhr_open as XhrFn, 2),
-        ("setRequestHeader", xhr_set_request_header, 2),
-        ("overrideMimeType", xhr_override_mime_type, 1),
-        ("send", xhr_send, 1),
-        ("abort", xhr_abort, 0),
-        ("getResponseHeader", xhr_get_response_header, 1),
-        ("getAllResponseHeaders", xhr_get_all_response_headers, 0),
-        ("addEventListener", xhr_add_event_listener, 2),
-        ("removeEventListener", xhr_remove_event_listener, 2),
-    ] {
-        init.function(NativeFunction::from_fn_ptr(func), JsString::from(name), len);
-    }
-    let obj = init.build();
-    if let Some(proto_data) = context.get_data::<XhrProto>() {
-        obj.set_prototype(Some(proto_data.proto.clone()));
-    }
-    Ok(obj.into())
+fn xhr_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let obj = install_host_data_object(vm, vm.object_proto(), XhrData::default())?;
+    let empty = js_str(vm, "")?;
+    set_prop(vm, obj, "readyState", js_num(0.0))?;
+    set_prop(vm, obj, "status", js_num(0.0))?;
+    set_prop(vm, obj, "statusText", empty)?;
+    set_prop(vm, obj, "responseURL", empty)?;
+    set_prop(vm, obj, "response", empty)?;
+    set_prop(vm, obj, "onload", js_null())?;
+    set_prop(vm, obj, "onerror", js_null())?;
+    set_prop(vm, obj, "onabort", js_null())?;
+    set_prop(vm, obj, "ontimeout", js_null())?;
+    set_prop(vm, obj, "onreadystatechange", js_null())?;
+
+    define_accessor(
+        vm,
+        obj,
+        "responseText",
+        Some(Box::new(xhr_get_response_text)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "responseType",
+        Some(Box::new(xhr_get_response_type)),
+        Some(Box::new(xhr_set_response_type)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "timeout",
+        Some(Box::new(xhr_get_timeout)),
+        Some(Box::new(xhr_set_timeout)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "withCredentials",
+        Some(Box::new(xhr_get_with_credentials)),
+        Some(Box::new(xhr_set_with_credentials)),
+    )?;
+
+    define_method(vm, obj, "open", Box::new(xhr_open))?;
+    define_method(
+        vm,
+        obj,
+        "setRequestHeader",
+        Box::new(xhr_set_request_header),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "overrideMimeType",
+        Box::new(xhr_override_mime_type),
+    )?;
+    define_method(vm, obj, "send", Box::new(xhr_send))?;
+    define_method(vm, obj, "abort", Box::new(xhr_abort))?;
+    define_method(
+        vm,
+        obj,
+        "getResponseHeader",
+        Box::new(xhr_get_response_header),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "getAllResponseHeaders",
+        Box::new(xhr_get_all_response_headers),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "addEventListener",
+        Box::new(xhr_add_event_listener),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "removeEventListener",
+        Box::new(xhr_remove_event_listener),
+    )?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn require_xhr_object(this: &JsValue) -> JsResult<(JsObject, Rc<RefCell<XhrInner>>)> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid XMLHttpRequest receiver"))?;
-    let inner = {
-        let data = obj
-            .downcast_ref::<XhrData>()
-            .ok_or_else(|| JsNativeError::typ().with_message("invalid XMLHttpRequest receiver"))?;
-        Rc::clone(&data.inner)
-    };
-    Ok((obj, inner))
+fn require_xhr(vm: &Vm, this: JsValue) -> EcmaResult<(Handle, Rc<RefCell<XhrInner>>)> {
+    let handle = this
+        .as_handle()
+        .ok_or_else(|| type_error("invalid XMLHttpRequest receiver"))?;
+    let data = get_this_data::<XhrData>(vm, this)
+        .ok_or_else(|| type_error("invalid XMLHttpRequest receiver"))?;
+    Ok((handle, Rc::clone(&data.inner)))
 }
 
-fn borrow_xhr(inner_rc: &RefCell<XhrInner>) -> JsResult<Ref<'_, XhrInner>> {
-    inner_rc.try_borrow().map_err(|_| {
-        JsNativeError::error()
-            .with_message("XMLHttpRequest re-entrancy error")
-            .into()
-    })
+fn borrow_xhr(inner: &RefCell<XhrInner>) -> EcmaResult<Ref<'_, XhrInner>> {
+    inner
+        .try_borrow()
+        .map_err(|_| type_error("XMLHttpRequest re-entrancy error"))
 }
 
-fn borrow_xhr_mut(inner_rc: &RefCell<XhrInner>) -> JsResult<RefMut<'_, XhrInner>> {
-    inner_rc.try_borrow_mut().map_err(|_| {
-        JsNativeError::error()
-            .with_message("XMLHttpRequest re-entrancy error")
-            .into()
-    })
+fn borrow_xhr_mut(inner: &RefCell<XhrInner>) -> EcmaResult<RefMut<'_, XhrInner>> {
+    inner
+        .try_borrow_mut()
+        .map_err(|_| type_error("XMLHttpRequest re-entrancy error"))
 }
 
-fn xhr_get_response_text(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let (_this_obj, inner_rc) = require_xhr_object(this)?;
+fn xhr_get_response_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
     let inner = borrow_xhr(&inner_rc)?;
     if !matches!(inner.response_type.as_str(), "" | "text") {
-        return Err(make_dom_exception_error(
-            context,
-            "responseText is only available when responseType is '' or 'text'",
+        drop(inner);
+        return Err(throw_dom_exception(
+            vm,
             "InvalidStateError",
+            "responseText is only available when responseType is '' or 'text'",
         ));
     }
-    Ok(JsString::from(inner.response_text.as_str()).into())
+    js_str(vm, &inner.response_text)
 }
 
-fn xhr_get_response_type(
-    this: &JsValue,
-    _args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    let (_this_obj, inner_rc) = require_xhr_object(this)?;
+fn xhr_get_response_type(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
     let inner = borrow_xhr(&inner_rc)?;
-    Ok(JsString::from(inner.response_type.as_str()).into())
+    js_str(vm, &inner.response_type)
 }
 
-fn xhr_set_response_type(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    let raw = read_str_arg(args, 0, context)?;
+fn xhr_set_response_type(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
+    let raw = arg_str(vm, args, 0);
     if matches!(raw.as_str(), "" | "text" | "json" | "arraybuffer") {
         borrow_xhr_mut(&inner_rc)?.response_type = raw;
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn xhr_get_timeout(this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    Ok(JsValue::from(borrow_xhr(&inner_rc)?.timeout))
+fn xhr_get_timeout(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
+    Ok(js_num(f64::from(borrow_xhr(&inner_rc)?.timeout)))
 }
 
-fn xhr_set_timeout(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    let ms = args.get_or_undefined(0).to_u32(context)?;
+fn xhr_set_timeout(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
+    let raw = arg_f64(vm, args, 0).unwrap_or(0.0);
+    let ms = if raw.is_finite() && raw > 0.0 {
+        raw.min(f64::from(u32::MAX)) as u32
+    } else {
+        0
+    };
     borrow_xhr_mut(&inner_rc)?.timeout = ms;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn xhr_get_with_credentials(
-    this: &JsValue,
-    _args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    Ok(JsValue::from(borrow_xhr(&inner_rc)?.with_credentials))
+fn xhr_get_with_credentials(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
+    Ok(js_bool(borrow_xhr(&inner_rc)?.with_credentials))
 }
 
-fn xhr_set_with_credentials(
-    this: &JsValue,
-    args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    let flag = args.get_or_undefined(0).to_boolean();
+fn xhr_set_with_credentials(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
+    let flag = arg_bool(vm, args, 0);
     borrow_xhr_mut(&inner_rc)?.with_credentials = flag;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn xhr_override_mime_type(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    let mime = read_str_arg(args, 0, context)?;
+fn xhr_override_mime_type(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let mime = arg_str(vm, args, 0);
     check_string_limit(&mime, max_bytes, "XMLHttpRequest MIME type")?;
     let mut inner = borrow_xhr_mut(&inner_rc)?;
     if inner.ready_state >= 3 {
-        return Err(make_dom_exception_error(
-            context,
-            "XMLHttpRequest cannot override MIME type in LOADING or DONE state",
+        drop(inner);
+        return Err(throw_dom_exception(
+            vm,
             "InvalidStateError",
+            "XMLHttpRequest cannot override MIME type in LOADING or DONE state",
         ));
     }
     inner.override_mime = Some(mime);
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn xhr_add_event_listener(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let (this_obj, _inner_rc) = require_xhr_object(this)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    let event_type = read_str_arg(args, 0, context)?;
+fn xhr_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, _inner_rc) = require_xhr(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let event_type = arg_str(vm, args, 0);
     check_string_limit(&event_type, max_bytes, "XMLHttpRequest event type")?;
-    let Some(callback) = args
-        .get_or_undefined(1)
-        .as_object()
-        .filter(|obj| obj.is_callable())
-    else {
-        return Ok(JsValue::undefined());
-    };
-    let data = this_obj
-        .downcast_ref::<XhrData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid XMLHttpRequest receiver"))?;
+    let callback = arg(args, 1);
+    if !is_callable(vm, callback) {
+        return Ok(js_undef());
+    }
+    let data = get_this_data::<XhrData>(vm, this)
+        .ok_or_else(|| type_error("invalid XMLHttpRequest receiver"))?;
     let mut listeners = data
         .listeners
         .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
+        .map_err(|_| type_error("XMLHttpRequest re-entrancy error"))?;
     if listeners.len() < MAX_XHR_LISTENERS
         && !listeners
             .iter()
-            .any(|(kind, cb)| kind == &event_type && JsObject::equals(cb, &callback))
+            .any(|(kind, cb)| kind == &event_type && *cb == callback)
     {
         listeners.push((event_type, callback));
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn xhr_remove_event_listener(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let (this_obj, _inner_rc) = require_xhr_object(this)?;
-    let event_type = read_str_arg(args, 0, context)?;
-    let Some(callback) = args
-        .get_or_undefined(1)
-        .as_object()
-        .filter(|obj| obj.is_callable())
-    else {
-        return Ok(JsValue::undefined());
-    };
-    let data = this_obj
-        .downcast_ref::<XhrData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid XMLHttpRequest receiver"))?;
+fn xhr_remove_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, _inner_rc) = require_xhr(vm, this)?;
+    let event_type = arg_str(vm, args, 0);
+    let callback = arg(args, 1);
+    let data = get_this_data::<XhrData>(vm, this)
+        .ok_or_else(|| type_error("invalid XMLHttpRequest receiver"))?;
     let mut listeners = data
         .listeners
         .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
-    listeners.retain(|(kind, cb)| !(kind == &event_type && JsObject::equals(cb, &callback)));
-    Ok(JsValue::undefined())
-}
-
-fn collect_xhr_listeners(this_obj: &JsObject, event_type: &str) -> JsResult<Vec<JsObject>> {
-    let data = this_obj
-        .downcast_ref::<XhrData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid XMLHttpRequest receiver"))?;
-    let listeners = data
-        .listeners
-        .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("XMLHttpRequest re-entrancy error"))?;
-    Ok(listeners
-        .iter()
-        .filter(|(kind, _)| kind == event_type)
-        .map(|(_, cb)| cb.clone())
-        .collect())
+        .map_err(|_| type_error("XMLHttpRequest re-entrancy error"))?;
+    listeners.retain(|(kind, cb)| !(kind == &event_type && *cb == callback));
+    Ok(js_undef())
 }
 
 fn dispatch_xhr_event(
-    this_obj: &JsObject,
+    vm: &mut Vm,
+    this_handle: Handle,
     prop_name: &str,
     event_type: &str,
-    context: &mut Context,
-) -> JsResult<()> {
-    let handler = this_obj.get(JsString::from(prop_name), context)?;
-    let prop_cb = handler.as_object().filter(|obj| obj.is_callable());
-    let listeners = collect_xhr_listeners(this_obj, event_type)?;
+) -> EcmaResult<()> {
+    let handler = get_prop(vm, this_handle, prop_name)?;
+    let prop_cb = is_callable(vm, handler).then_some(handler);
+    let listeners: Vec<JsValue> = {
+        let data = get_this_data::<XhrData>(vm, JsValue::from_handle(this_handle))
+            .ok_or_else(|| type_error("invalid XMLHttpRequest receiver"))?;
+        let guard = data
+            .listeners
+            .try_borrow()
+            .map_err(|_| type_error("XMLHttpRequest re-entrancy error"))?;
+        guard
+            .iter()
+            .filter(|(kind, _)| kind == event_type)
+            .map(|(_, cb)| *cb)
+            .collect()
+    };
     if prop_cb.is_none() && listeners.is_empty() {
         return Ok(());
     }
-    let attrs = Attribute::READONLY | Attribute::ENUMERABLE;
-    let event_obj: JsValue = ObjectInitializer::new(context)
-        .property(js_string!("type"), JsString::from(event_type), attrs)
-        .property(js_string!("target"), JsValue::from(this_obj.clone()), attrs)
-        .property(
-            js_string!("currentTarget"),
-            JsValue::from(this_obj.clone()),
-            attrs,
-        )
-        .build()
-        .into();
-    let receiver = JsValue::from(this_obj.clone());
+    let event_obj = alloc_object(vm)?;
+    let ev_type = js_str(vm, event_type)?;
+    let receiver = JsValue::from_handle(this_handle);
+    define_readonly_prop(vm, event_obj, "type", ev_type)?;
+    define_readonly_prop(vm, event_obj, "target", receiver)?;
+    define_readonly_prop(vm, event_obj, "currentTarget", receiver)?;
+    let ev_val = JsValue::from_handle(event_obj);
     if let Some(callback) = prop_cb {
-        callback.call(&receiver, std::slice::from_ref(&event_obj), context)?;
+        let _ = vm.call_value(callback, receiver, &[ev_val])?;
     }
     for callback in listeners {
-        callback.call(&receiver, std::slice::from_ref(&event_obj), context)?;
+        let _ = vm.call_value(callback, receiver, &[ev_val])?;
     }
     Ok(())
-}
-
-fn empty_response_for_type(response_type: &str) -> JsValue {
-    if matches!(response_type, "json" | "arraybuffer") {
-        JsValue::null()
-    } else {
-        js_string!("").into()
-    }
 }
 
 fn reset_xhr_response_props(
-    this_obj: &JsObject,
+    vm: &mut Vm,
+    this_handle: Handle,
     ready_state: u8,
     response_type: &str,
-    context: &mut Context,
-) -> JsResult<()> {
-    this_obj.set(
-        js_string!("readyState"),
-        JsValue::from(i32::from(ready_state)),
-        false,
-        context,
+) -> EcmaResult<()> {
+    let empty = js_str(vm, "")?;
+    let resp_empty = if matches!(response_type, "json" | "arraybuffer") {
+        js_null()
+    } else {
+        empty
+    };
+    set_prop(
+        vm,
+        this_handle,
+        "readyState",
+        js_num(f64::from(ready_state)),
     )?;
-    this_obj.set(js_string!("status"), JsValue::from(0), false, context)?;
-    this_obj.set(js_string!("statusText"), js_string!(""), false, context)?;
-    this_obj.set(js_string!("responseURL"), js_string!(""), false, context)?;
-    this_obj.set(
-        js_string!("response"),
-        empty_response_for_type(response_type),
-        false,
-        context,
-    )?;
+    set_prop(vm, this_handle, "status", js_num(0.0))?;
+    set_prop(vm, this_handle, "statusText", empty)?;
+    set_prop(vm, this_handle, "responseURL", empty)?;
+    set_prop(vm, this_handle, "response", resp_empty)?;
     Ok(())
 }
 
-fn xhr_open(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (this_obj, inner_rc) = require_xhr_object(this)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    let raw_method = read_str_arg(args, 0, context)?;
-    let url = read_str_arg(args, 1, context)?;
+fn xhr_open(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (this_handle, inner_rc) = require_xhr(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let raw_method = arg_str(vm, args, 0);
+    let url = arg_str(vm, args, 1);
     check_string_limit(&raw_method, max_bytes, "XMLHttpRequest method")?;
     check_string_limit(&url, max_bytes, "XMLHttpRequest URL")?;
-    let method =
-        parse_fetch_method(&raw_method).map_err(|msg| JsNativeError::syntax().with_message(msg))?;
+    let method = match parse_fetch_method(&raw_method) {
+        Ok(m) => m,
+        Err(msg) => return Err(throw_dom_exception(vm, "SyntaxError", msg)),
+    };
     let response_type = {
         let mut inner = borrow_xhr_mut(&inner_rc)?;
         inner.method = method;
@@ -439,39 +395,38 @@ fn xhr_open(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
         inner.ready_state = 1;
         inner.response_type.clone()
     };
-    reset_xhr_response_props(&this_obj, 1, &response_type, context)?;
-    dispatch_xhr_event(&this_obj, "onreadystatechange", "readystatechange", context)?;
-    Ok(JsValue::undefined())
+    reset_xhr_response_props(vm, this_handle, 1, &response_type)?;
+    dispatch_xhr_event(vm, this_handle, "onreadystatechange", "readystatechange")?;
+    Ok(js_undef())
 }
 
-fn xhr_set_request_header(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    let name = read_str_arg(args, 0, context)?;
-    let value = read_str_arg(args, 1, context)?;
+fn xhr_set_request_header(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let name = arg_str(vm, args, 0);
+    let value = arg_str(vm, args, 1);
     check_string_limit(&name, max_bytes, "XMLHttpRequest header name")?;
     check_string_limit(&value, max_bytes, "XMLHttpRequest header value")?;
-    validate_fetch_header_name(&name).map_err(|msg| JsNativeError::syntax().with_message(msg))?;
+    if let Err(msg) = validate_fetch_header_name(&name) {
+        return Err(throw_dom_exception(vm, "SyntaxError", msg));
+    }
     let mut inner = borrow_xhr_mut(&inner_rc)?;
     if inner.ready_state != 1 {
-        return Err(make_dom_exception_error(
-            context,
-            "XMLHttpRequest must be in OPENED state to set request headers",
+        drop(inner);
+        return Err(throw_dom_exception(
+            vm,
             "InvalidStateError",
+            "XMLHttpRequest must be in OPENED state to set request headers",
         ));
     }
     if inner.request_headers.len() < MAX_XHR_HEADERS {
         inner.request_headers.push((name, value));
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn xhr_abort(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (this_obj, inner_rc) = require_xhr_object(this)?;
+fn xhr_abort(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (this_handle, inner_rc) = require_xhr(vm, this)?;
     let response_type = {
         let mut inner = borrow_xhr_mut(&inner_rc)?;
         inner.method.clear();
@@ -482,73 +437,47 @@ fn xhr_abort(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResu
         inner.ready_state = 0;
         inner.response_type.clone()
     };
-    reset_xhr_response_props(&this_obj, 0, &response_type, context)?;
-    dispatch_xhr_event(&this_obj, "onabort", "abort", context)?;
-    Ok(JsValue::undefined())
-}
-
-fn parse_xhr_send_body(
-    args: &[JsValue],
-    max_bytes: usize,
-    context: &mut Context,
-) -> JsResult<Option<Vec<u8>>> {
-    match args.first() {
-        Some(val) if !val.is_undefined() && !val.is_null() => {
-            let s = val.to_string(context)?.to_std_string_escaped();
-            check_string_limit(&s, max_bytes, "XMLHttpRequest body")?;
-            Ok(Some(s.into_bytes()))
-        }
-        _ => Ok(None),
-    }
+    reset_xhr_response_props(vm, this_handle, 0, &response_type)?;
+    dispatch_xhr_event(vm, this_handle, "onabort", "abort")?;
+    Ok(js_undef())
 }
 
 fn set_xhr_ready_state(
-    this_obj: &JsObject,
+    vm: &mut Vm,
+    this_handle: Handle,
     inner_rc: &Rc<RefCell<XhrInner>>,
     state: u8,
-    context: &mut Context,
-) -> JsResult<()> {
+) -> EcmaResult<()> {
     borrow_xhr_mut(inner_rc)?.ready_state = state;
-    this_obj.set(
-        js_string!("readyState"),
-        JsValue::from(i32::from(state)),
-        false,
-        context,
-    )?;
-    Ok(())
-}
-
-fn current_xhr_ready_state(inner_rc: &Rc<RefCell<XhrInner>>) -> JsResult<u8> {
-    Ok(borrow_xhr(inner_rc)?.ready_state)
+    set_prop(vm, this_handle, "readyState", js_num(f64::from(state)))
 }
 
 fn compute_xhr_response_value(
+    vm: &mut Vm,
     response_type: &str,
     body: &str,
     body_bytes: &[u8],
-    context: &mut Context,
-) -> JsResult<JsValue> {
+) -> EcmaResult<JsValue> {
     match response_type {
         "json" => match serde_json::from_str::<serde_json::Value>(body) {
-            Ok(parsed) => JsValue::from_json(&parsed, context),
-            Err(_) => Ok(JsValue::null()),
+            Ok(parsed) => json_value_to_js(vm, &parsed),
+            Err(_) => Ok(js_null()),
         },
         "arraybuffer" => {
-            let block = AlignedVec::from_iter(0, body_bytes.iter().copied());
-            let buf = JsArrayBuffer::from_byte_block(block, context)?;
-            Ok(buf.into())
+            let buf = alloc_array_buffer(vm, body_bytes.to_vec())?;
+            Ok(JsValue::from_handle(buf))
         }
-        _ => Ok(JsString::from(body).into()),
+        _ => js_str(vm, body),
     }
 }
 
 fn complete_xhr_success(
-    this_obj: &JsObject,
+    vm: &mut Vm,
+    this_handle: Handle,
     inner_rc: &Rc<RefCell<XhrInner>>,
     mut resp: JsFetchResponse,
     method: &str,
-    context: &mut Context,
-) -> JsResult<()> {
+) -> EcmaResult<()> {
     if method == "HEAD" {
         resp.body_bytes.clear();
     }
@@ -558,56 +487,43 @@ fn complete_xhr_success(
         inner.ready_state = 2;
         inner.response_type.clone()
     };
-    this_obj.set(
-        js_string!("status"),
-        JsValue::from(i32::from(resp.status)),
-        false,
-        context,
-    )?;
-    this_obj.set(
-        js_string!("statusText"),
-        JsString::from(http_status_text(resp.status)),
-        false,
-        context,
-    )?;
-    this_obj.set(
-        js_string!("responseURL"),
-        JsString::from(resp.url.as_str()),
-        false,
-        context,
-    )?;
-    this_obj.set(js_string!("readyState"), JsValue::from(2), false, context)?;
-    dispatch_xhr_event(this_obj, "onreadystatechange", "readystatechange", context)?;
-    if current_xhr_ready_state(inner_rc)? == 0 {
+    let status_text = js_str(vm, http_status_text(resp.status))?;
+    let resp_url = js_str(vm, &resp.url)?;
+    set_prop(vm, this_handle, "status", js_num(f64::from(resp.status)))?;
+    set_prop(vm, this_handle, "statusText", status_text)?;
+    set_prop(vm, this_handle, "responseURL", resp_url)?;
+    set_prop(vm, this_handle, "readyState", js_num(2.0))?;
+    dispatch_xhr_event(vm, this_handle, "onreadystatechange", "readystatechange")?;
+    if borrow_xhr(inner_rc)?.ready_state == 0 {
         return Ok(());
     }
 
-    set_xhr_ready_state(this_obj, inner_rc, 3, context)?;
-    dispatch_xhr_event(this_obj, "onreadystatechange", "readystatechange", context)?;
-    if current_xhr_ready_state(inner_rc)? == 0 {
+    set_xhr_ready_state(vm, this_handle, inner_rc, 3)?;
+    dispatch_xhr_event(vm, this_handle, "onreadystatechange", "readystatechange")?;
+    if borrow_xhr(inner_rc)?.ready_state == 0 {
         return Ok(());
     }
 
-    let body_text = resp.body_text();
+    let body_text = resp.body_text().into_owned();
     let response_val =
-        compute_xhr_response_value(&response_type, &body_text, &resp.body_bytes, context)?;
-    borrow_xhr_mut(inner_rc)?.response_text = body_text.into_owned();
-    this_obj.set(js_string!("response"), response_val, false, context)?;
-    set_xhr_ready_state(this_obj, inner_rc, 4, context)?;
-    dispatch_xhr_event(this_obj, "onreadystatechange", "readystatechange", context)?;
-    if current_xhr_ready_state(inner_rc)? == 0 {
+        compute_xhr_response_value(vm, &response_type, &body_text, &resp.body_bytes)?;
+    borrow_xhr_mut(inner_rc)?.response_text = body_text;
+    set_prop(vm, this_handle, "response", response_val)?;
+    set_xhr_ready_state(vm, this_handle, inner_rc, 4)?;
+    dispatch_xhr_event(vm, this_handle, "onreadystatechange", "readystatechange")?;
+    if borrow_xhr(inner_rc)?.ready_state == 0 {
         return Ok(());
     }
-    dispatch_xhr_event(this_obj, "onload", "load", context)
+    dispatch_xhr_event(vm, this_handle, "onload", "load")
 }
 
 fn complete_xhr_failure(
-    this_obj: &JsObject,
+    vm: &mut Vm,
+    this_handle: Handle,
     inner_rc: &Rc<RefCell<XhrInner>>,
     prop_name: &str,
     event_type: &str,
-    context: &mut Context,
-) -> JsResult<()> {
+) -> EcmaResult<()> {
     let response_type = {
         let mut inner = borrow_xhr_mut(inner_rc)?;
         inner.response_headers.clear();
@@ -615,25 +531,32 @@ fn complete_xhr_failure(
         inner.ready_state = 4;
         inner.response_type.clone()
     };
-    reset_xhr_response_props(this_obj, 4, &response_type, context)?;
-    dispatch_xhr_event(this_obj, "onreadystatechange", "readystatechange", context)?;
-    if current_xhr_ready_state(inner_rc)? == 0 {
+    reset_xhr_response_props(vm, this_handle, 4, &response_type)?;
+    dispatch_xhr_event(vm, this_handle, "onreadystatechange", "readystatechange")?;
+    if borrow_xhr(inner_rc)?.ready_state == 0 {
         return Ok(());
     }
-    dispatch_xhr_event(this_obj, prop_name, event_type, context)
+    dispatch_xhr_event(vm, this_handle, prop_name, event_type)
 }
 
-fn xhr_send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (this_obj, inner_rc) = require_xhr_object(this)?;
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    let body = parse_xhr_send_body(args, max_bytes, context)?;
+fn xhr_send(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (this_handle, inner_rc) = require_xhr(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let body = if !arg(args, 0).is_nullish() {
+        let s = arg_str(vm, args, 0);
+        check_string_limit(&s, max_bytes, "XMLHttpRequest body")?;
+        Some(s.into_bytes())
+    } else {
+        None
+    };
     let (method, url, request_headers, with_credentials, timeout_ms) = {
         let inner = borrow_xhr(&inner_rc)?;
         if inner.ready_state != 1 {
-            return Err(make_dom_exception_error(
-                context,
-                "XMLHttpRequest must be in OPENED state before calling send",
+            drop(inner);
+            return Err(throw_dom_exception(
+                vm,
                 "InvalidStateError",
+                "XMLHttpRequest must be in OPENED state before calling send",
             ));
         }
         (
@@ -649,7 +572,7 @@ fn xhr_send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("blob:"))
     {
-        crate::js::blob::lookup_blob(context, &url).map(|(bytes, mime)| JsFetchResponse {
+        crate::js::blob::lookup_blob(vm, &url).map(|(bytes, mime)| JsFetchResponse {
             status: 200,
             url: url.clone(),
             headers: vec![("content-type".to_owned(), mime)],
@@ -667,7 +590,7 @@ fn xhr_send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
         } else {
             WireCredentialsMode::SameOrigin
         };
-        with_bridge(context, |state| {
+        with_bridge(vm, |state| {
             state.lookup_or_record_fetch(
                 &url,
                 &method,
@@ -681,33 +604,29 @@ fn xhr_send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
 
     match resolved {
         Some(resp) if resp.timed_out => {
-            complete_xhr_failure(&this_obj, &inner_rc, "ontimeout", "timeout", context)?;
+            complete_xhr_failure(vm, this_handle, &inner_rc, "ontimeout", "timeout")?;
         }
         Some(resp) if resp.status != 0 => {
-            complete_xhr_success(&this_obj, &inner_rc, resp, &method, context)?;
+            complete_xhr_success(vm, this_handle, &inner_rc, resp, &method)?;
         }
         _ => {
-            complete_xhr_failure(&this_obj, &inner_rc, "onerror", "error", context)?;
+            complete_xhr_failure(vm, this_handle, &inner_rc, "onerror", "error")?;
         }
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn xhr_get_response_header(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let (_this_obj, inner_rc) = require_xhr_object(this)?;
-    let name = read_str_arg(args, 0, context)?;
+fn xhr_get_response_header(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
+    let name = arg_str(vm, args, 0);
     let inner = borrow_xhr(&inner_rc)?;
     if inner.ready_state < 2 {
-        return Ok(JsValue::null());
+        return Ok(js_null());
     }
     if name.eq_ignore_ascii_case("content-type")
         && let Some(ref mime) = inner.override_mime
     {
-        return Ok(JsString::from(mime.as_str()).into());
+        return js_str(vm, mime);
     }
     let vals: Vec<&str> = inner
         .response_headers
@@ -716,21 +635,21 @@ fn xhr_get_response_header(
         .map(|(_, v)| v.trim())
         .collect();
     if vals.is_empty() {
-        Ok(JsValue::null())
+        Ok(js_null())
     } else {
-        Ok(JsString::from(vals.join(", ")).into())
+        js_str(vm, &vals.join(", "))
     }
 }
 
 fn xhr_get_all_response_headers(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    let (_this_obj, inner_rc) = require_xhr_object(this)?;
+) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
     let inner = borrow_xhr(&inner_rc)?;
     if inner.ready_state < 2 {
-        return Ok(js_string!("").into());
+        return js_str(vm, "");
     }
     let mut grouped: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (k, v) in &inner.response_headers {
@@ -743,7 +662,7 @@ fn xhr_get_all_response_headers(
         grouped.insert("content-type".to_owned(), vec![mime.trim()]);
     }
     if grouped.is_empty() {
-        return Ok(js_string!("").into());
+        return js_str(vm, "");
     }
     let mut out = String::new();
     for (k, vals) in grouped {
@@ -752,7 +671,7 @@ fn xhr_get_all_response_headers(
         out.push_str(&vals.join(", "));
         out.push_str("\r\n");
     }
-    Ok(JsString::from(out).into())
+    js_str(vm, &out)
 }
 
 fn http_status_text(status: u16) -> &'static str {

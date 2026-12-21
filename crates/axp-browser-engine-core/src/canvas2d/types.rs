@@ -315,7 +315,7 @@ pub struct CanvasPattern {
 }
 
 impl CanvasPattern {
-    /// Construct a validated [`CanvasPattern`] bounded by [`MAX_PATTERN_DIM`].
+    /// Construct a validated [`CanvasPattern`] bounded by `MAX_PATTERN_DIM`.
     pub fn new(
         width: u32,
         height: u32,

@@ -1,79 +1,98 @@
-//! Host-brokered `fetch(input, init?)` binding and request parsing for `boa_engine`.
+//! Host-brokered `fetch(input, init?)` binding and request parsing for `ecmar`.
+
+use std::any::Any;
 
 use axp_browser_ipc::{WireCredentialsMode, fnv1a_64_hex};
-use boa_engine::builtins::promise::ResolvingFunctions;
-use boa_engine::object::builtins::{JsArray, JsPromise};
-use boa_engine::property::PropertyKey;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsError, JsNativeError, JsObject, JsResult, JsValue, Trace,
-    js_string,
-};
-use boa_gc::GcRefCell;
+use ecmar::heap::HeapObject;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use url::Url;
 
 use crate::js::backend::JsFetchResponse;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::ecmar_rt::{
+    arg, arg_opt_str, arg_str, get_prop, get_this_data, get_vm_data, js_str, make_pending_promise,
+    make_rejected_promise, make_resolved_promise, make_type_error_obj, set_vm_data, type_error,
+};
 use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object, reject_type_error};
-use crate::js::web_apis::make_dom_exception_error;
 
 const MAX_FETCH_HEADERS: usize = 64;
 const MAX_PENDING_FETCHES_PER_TICK: usize = 16;
 const MAX_PENDING_FETCH_PROMISES: usize = 512;
+const PENDING_FETCH_GLOBAL: &str = "__axp_pending_fetches";
 
-#[derive(Trace, Finalize)]
+type HeaderList = Vec<(String, String)>;
+
 struct PendingFetchEntry {
-    #[unsafe_ignore_trace]
     url: String,
-    #[unsafe_ignore_trace]
     raw_url: String,
-    #[unsafe_ignore_trace]
     method: String,
-    #[unsafe_ignore_trace]
     body_hash: String,
-    #[unsafe_ignore_trace]
     credentials: WireCredentialsMode,
-    #[unsafe_ignore_trace]
     credentials_str: String,
-    #[unsafe_ignore_trace]
-    headers: Vec<(String, String)>,
-    #[unsafe_ignore_trace]
+    headers: HeaderList,
     body: Option<Vec<u8>>,
-    #[unsafe_ignore_trace]
     timeout_ms: Option<u32>,
-    resolvers: ResolvingFunctions,
+    resolve: JsValue,
+    reject: JsValue,
 }
 
-#[derive(Default, Trace, Finalize, JsData)]
+#[derive(Default)]
 struct PendingFetchPromises {
-    entries: GcRefCell<Vec<PendingFetchEntry>>,
+    entries: Vec<PendingFetchEntry>,
+}
+
+impl HostData for PendingFetchPromises {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for entry in &self.entries {
+            visitor(entry.resolve);
+            visitor(entry.reject);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingFetchRoot(Handle);
+
+fn ensure_pending_fetches(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<PendingFetchRoot>(vm) {
+        return Ok(root.0);
+    }
+    let holder = vm.heap.alloc_object(None)?;
+    vm.set_host_data(holder, Box::new(PendingFetchPromises::default()))?;
+    vm.set_global(PENDING_FETCH_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, PendingFetchRoot(holder));
+    Ok(holder)
 }
 
 struct ParsedFetchInit {
     method: String,
-    headers: Vec<(String, String)>,
+    headers: HeaderList,
     body: Option<String>,
     aborted: bool,
     credentials: WireCredentialsMode,
     timeout_ms: Option<u32>,
 }
 
-type HeaderList = Vec<(String, String)>;
-
-fn js_str(val: &JsValue, ctx: &mut Context) -> JsResult<String> {
-    Ok(val.to_string(ctx)?.to_std_string_escaped())
-}
-
-fn opt_js_str(val: &JsValue, ctx: &mut Context) -> JsResult<Option<String>> {
-    if val.is_undefined() || val.is_null() {
+fn opt_prop_str(vm: &mut Vm, obj: Handle, key: &str) -> EcmaResult<Option<String>> {
+    let val = get_prop(vm, obj, key)?;
+    if val.is_nullish() {
         return Ok(None);
     }
-    js_str(val, ctx).map(Some)
+    Ok(Some(vm.format_value(val)))
 }
 
-/// Host-brokered `fetch(input, init?)` returning a settled `Promise<Response>`.
-pub(crate) fn global_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let raw_url = extract_fetch_url(args.get_or_undefined(0), ctx)?;
-    let max_bytes = with_bridge(ctx, |state| state.limits.max_string_bytes)?;
+/// Host-brokered `fetch(input, init?)` returning a `Promise<Response>`.
+pub(crate) fn global_fetch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let raw_url = extract_fetch_url(vm, arg(args, 0))?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&raw_url, max_bytes, "fetch URL")?;
 
     let ParsedFetchInit {
@@ -83,22 +102,22 @@ pub(crate) fn global_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
         aborted,
         credentials,
         timeout_ms,
-    } = match parse_fetch_init(args.get_or_undefined(1), max_bytes, ctx)? {
+    } = match parse_fetch_init(vm, arg(args, 1), max_bytes)? {
         Ok(parsed) => parsed,
-        Err(msg) => return Ok(reject_type_error(msg, ctx)),
+        Err(msg) => return reject_type_error(msg, vm),
     };
 
     if aborted {
-        let err = make_dom_exception_error(ctx, "The operation was aborted.", "AbortError");
-        return Ok(JsPromise::reject(err, ctx).into());
+        let reason = js_str(vm, "AbortError: The operation was aborted.")?;
+        return make_rejected_promise(vm, reason);
     }
 
-    if let Some(promise) = handle_special_scheme_fetch(&raw_url, &method, max_bytes, ctx) {
+    if let Some(promise) = handle_special_scheme_fetch(vm, &raw_url, &method, max_bytes)? {
         return Ok(promise);
     }
 
     let body_bytes = request_body.map(String::into_bytes);
-    let (cached, is_bench, resolved_url) = with_bridge(ctx, |state| {
+    let (cached, is_bench, resolved_url) = with_bridge(vm, |state| {
         let is_bench = state.limits.hard_turn_ceiling_ms > 10_000;
         let resolved_url = state
             .base_url
@@ -118,18 +137,19 @@ pub(crate) fn global_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
     })?;
     match cached {
         Some(resp) if resp.timed_out => {
-            let err = make_dom_exception_error(ctx, "The operation timed out.", "TimeoutError");
-            Ok(JsPromise::reject(err, ctx).into())
+            let reason = js_str(vm, "TimeoutError: The operation timed out.")?;
+            make_rejected_promise(vm, reason)
         }
-        Some(resp) if resp.status == 0 => Ok(reject_type_error("fetch network error", ctx)),
+        Some(resp) if resp.status == 0 => reject_type_error("fetch network error", vm),
         Some(mut resp) => {
             if method == "HEAD" {
                 resp.body_bytes.clear();
             }
-            Ok(JsPromise::resolve(build_fetch_response_object(resp, ctx), ctx).into())
+            let obj = build_fetch_response_object(resp, vm)?;
+            make_resolved_promise(vm, JsValue::from_handle(obj))
         }
-        None if is_bench => Ok(record_pending_fetch_promise(
-            ctx,
+        None if is_bench => record_pending_fetch_promise(
+            vm,
             resolved_url,
             raw_url,
             method,
@@ -137,20 +157,22 @@ pub(crate) fn global_fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
             request_headers,
             body_bytes,
             timeout_ms,
-        )),
-        None => Ok(reject_type_error("fetch target not prefetched", ctx)),
+        ),
+        None => reject_type_error("fetch target not prefetched", vm),
     }
 }
 
 fn handle_special_scheme_fetch(
+    vm: &mut Vm,
     raw_url: &str,
     method: &str,
     max_bytes: usize,
-    ctx: &mut Context,
-) -> Option<JsValue> {
-    let prefix = raw_url.get(..5)?;
+) -> EcmaResult<Option<JsValue>> {
+    let Some(prefix) = raw_url.get(..5) else {
+        return Ok(None);
+    };
     if prefix.eq_ignore_ascii_case("blob:") {
-        let result = match crate::js::blob::lookup_blob(ctx, raw_url) {
+        let result = match crate::js::blob::lookup_blob(vm, raw_url) {
             Some((bytes, mime)) => {
                 let resp = JsFetchResponse {
                     status: 200,
@@ -159,11 +181,12 @@ fn handle_special_scheme_fetch(
                     body_bytes: if method == "HEAD" { Vec::new() } else { bytes },
                     timed_out: false,
                 };
-                JsPromise::resolve(build_fetch_response_object(resp, ctx), ctx).into()
+                let obj = build_fetch_response_object(resp, vm)?;
+                make_resolved_promise(vm, JsValue::from_handle(obj))?
             }
-            None => reject_type_error("blob URL not found", ctx),
+            None => reject_type_error("blob URL not found", vm)?,
         };
-        return Some(result);
+        return Ok(Some(result));
     }
     if prefix.eq_ignore_ascii_case("data:") {
         let result = match decode_data_url(raw_url, max_bytes) {
@@ -171,18 +194,19 @@ fn handle_special_scheme_fetch(
                 if method == "HEAD" {
                     resp.body_bytes.clear();
                 }
-                JsPromise::resolve(build_fetch_response_object(resp, ctx), ctx).into()
+                let obj = build_fetch_response_object(resp, vm)?;
+                make_resolved_promise(vm, JsValue::from_handle(obj))?
             }
-            None => reject_type_error("invalid data URL in fetch", ctx),
+            None => reject_type_error("invalid data URL in fetch", vm)?,
         };
-        return Some(result);
+        return Ok(Some(result));
     }
-    None
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn record_pending_fetch_promise(
-    ctx: &mut Context,
+    vm: &mut Vm,
     url: String,
     raw_url: String,
     method: String,
@@ -190,20 +214,18 @@ fn record_pending_fetch_promise(
     headers: HeaderList,
     body: Option<Vec<u8>>,
     timeout_ms: Option<u32>,
-) -> JsValue {
-    if ctx.get_data::<PendingFetchPromises>().is_none() {
-        ctx.insert_data(PendingFetchPromises::default());
-    }
-    if let Some(store) = ctx.get_data::<PendingFetchPromises>()
-        && store.entries.borrow().len() >= MAX_PENDING_FETCH_PROMISES
+) -> EcmaResult<JsValue> {
+    let root = ensure_pending_fetches(vm)?;
+    if let Some(store) = vm.host_data::<PendingFetchPromises>(root)
+        && store.entries.len() >= MAX_PENDING_FETCH_PROMISES
     {
-        return reject_type_error("too many pending fetch requests", ctx);
+        return reject_type_error("too many pending fetch requests", vm);
     }
-    let (promise, resolvers) = JsPromise::new_pending(ctx);
+    let (promise, resolve, reject) = make_pending_promise(vm)?;
     let body_hash = body.as_deref().map_or_else(String::new, fnv1a_64_hex);
     let credentials_str = credentials.as_header_str().to_owned();
-    if let Some(store) = ctx.get_data::<PendingFetchPromises>() {
-        store.entries.borrow_mut().push(PendingFetchEntry {
+    if let Some(store) = vm.host_data_mut::<PendingFetchPromises>(root) {
+        store.entries.push(PendingFetchEntry {
             url,
             raw_url,
             method,
@@ -213,28 +235,32 @@ fn record_pending_fetch_promise(
             headers,
             body,
             timeout_ms,
-            resolvers,
+            resolve,
+            reject,
         });
     }
-    promise.into()
+    Ok(JsValue::from_handle(promise))
 }
 
 /// Settle any pending bench-mode `fetch()` promises whose responses have arrived
 /// in `state.fetch_cache`, and re-queue unfulfilled entries into `state.pending_fetches`.
-pub(crate) fn resolve_pending_fetch_promises(ctx: &mut Context) -> JsResult<usize> {
-    let Some(store) = ctx.get_data::<PendingFetchPromises>() else {
+pub(crate) fn resolve_pending_fetch_promises(vm: &mut Vm) -> EcmaResult<usize> {
+    let Some(root) = get_vm_data::<PendingFetchRoot>(vm).copied() else {
         return Ok(0);
     };
-    let mut ready: Vec<(PendingFetchEntry, JsFetchResponse)> = Vec::new();
-    let mut still_pending: Vec<PendingFetchEntry> = Vec::new();
-    let drained: Vec<PendingFetchEntry> = std::mem::take(&mut *store.entries.borrow_mut());
+    let drained: Vec<PendingFetchEntry> = vm
+        .host_data_mut::<PendingFetchPromises>(root.0)
+        .map(|store| std::mem::take(&mut store.entries))
+        .unwrap_or_default();
     if drained.is_empty() {
         return Ok(0);
     }
+    let mut ready: Vec<(PendingFetchEntry, JsFetchResponse)> = Vec::new();
+    let mut still_pending: Vec<PendingFetchEntry> = Vec::new();
     let mut requeue_budget = MAX_PENDING_FETCHES_PER_TICK;
     let mut requeued_count = 0usize;
     for entry in drained {
-        let lookup = with_bridge(ctx, |state| {
+        let lookup = with_bridge(vm, |state| {
             for candidate in [entry.raw_url.as_str(), entry.url.as_str()] {
                 let key = (
                     entry.method.clone(),
@@ -269,45 +295,39 @@ pub(crate) fn resolve_pending_fetch_promises(ctx: &mut Context) -> JsResult<usiz
         let shift = requeued_count % still_pending.len();
         still_pending.rotate_left(shift);
     }
-    *store.entries.borrow_mut() = still_pending;
+    if let Some(store) = vm.host_data_mut::<PendingFetchPromises>(root.0) {
+        store.entries = still_pending;
+    }
 
     let resolved_count = ready.len();
     for (entry, mut resp) in ready {
         if resp.timed_out {
-            let err = make_dom_exception_error(ctx, "The operation timed out.", "TimeoutError")
-                .to_opaque(ctx);
-            let _ = entry
-                .resolvers
-                .reject
-                .call(&JsValue::undefined(), &[err], ctx);
+            let reason = js_str(vm, "TimeoutError: The operation timed out.")?;
+            let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
         } else if resp.status == 0 {
-            let err =
-                JsError::from_native(JsNativeError::typ().with_message("fetch network error"))
-                    .to_opaque(ctx);
-            let _ = entry
-                .resolvers
-                .reject
-                .call(&JsValue::undefined(), &[err], ctx);
+            let reason = make_type_error_obj(vm, "fetch network error")?;
+            let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
         } else {
             if entry.method == "HEAD" {
                 resp.body_bytes.clear();
             }
-            let obj = build_fetch_response_object(resp, ctx);
-            let _ = entry
-                .resolvers
-                .resolve
-                .call(&JsValue::undefined(), &[obj.into()], ctx);
+            let obj = build_fetch_response_object(resp, vm)?;
+            let _ = vm.call_value(
+                entry.resolve,
+                JsValue::undefined(),
+                &[JsValue::from_handle(obj)],
+            );
         }
     }
     Ok(resolved_count)
 }
 
 fn parse_fetch_init(
-    init_val: &JsValue,
+    vm: &mut Vm,
+    init_val: JsValue,
     max_bytes: usize,
-    ctx: &mut Context,
-) -> JsResult<Result<ParsedFetchInit, &'static str>> {
-    if init_val.is_undefined() || init_val.is_null() {
+) -> EcmaResult<Result<ParsedFetchInit, &'static str>> {
+    if init_val.is_nullish() {
         return Ok(Ok(ParsedFetchInit {
             method: "GET".to_owned(),
             headers: Vec::new(),
@@ -317,13 +337,13 @@ fn parse_fetch_init(
             timeout_ms: None,
         }));
     }
-    let Some(init_obj) = init_val.as_object() else {
+    let Some(init_obj) = init_val.as_handle() else {
         return Ok(Err("fetch init must be an object"));
     };
 
-    let (aborted, timeout_ms) = parse_fetch_signal(&init_obj, ctx)?;
+    let (aborted, timeout_ms) = parse_fetch_signal(vm, init_obj)?;
 
-    let credentials = match opt_js_str(&init_obj.get(js_string!("credentials"), ctx)?, ctx)? {
+    let credentials = match opt_prop_str(vm, init_obj, "credentials")? {
         None => WireCredentialsMode::SameOrigin,
         Some(raw) => match raw.as_str() {
             "omit" => WireCredentialsMode::Omit,
@@ -333,7 +353,7 @@ fn parse_fetch_init(
         },
     };
 
-    let method = match opt_js_str(&init_obj.get(js_string!("method"), ctx)?, ctx)? {
+    let method = match opt_prop_str(vm, init_obj, "method")? {
         None => "GET".to_owned(),
         Some(raw_method) => {
             check_string_limit(&raw_method, max_bytes, "fetch method")?;
@@ -344,13 +364,13 @@ fn parse_fetch_init(
         }
     };
 
-    let headers_val = init_obj.get(js_string!("headers"), ctx)?;
-    let headers = match parse_fetch_headers(&headers_val, max_bytes, ctx)? {
+    let headers_val = get_prop(vm, init_obj, "headers")?;
+    let headers = match parse_fetch_headers(vm, headers_val, max_bytes)? {
         Ok(parsed) => parsed,
         Err(msg) => return Ok(Err(msg)),
     };
 
-    let body = opt_js_str(&init_obj.get(js_string!("body"), ctx)?, ctx)?;
+    let body = opt_prop_str(vm, init_obj, "body")?;
     if let Some(ref body_str) = body {
         check_string_limit(body_str, max_bytes, "fetch body")?;
     }
@@ -365,39 +385,40 @@ fn parse_fetch_init(
     }))
 }
 
-fn parse_fetch_signal(init_obj: &JsObject, context: &mut Context) -> JsResult<(bool, Option<u32>)> {
-    let Some(sig) = init_obj.get(js_string!("signal"), context)?.as_object() else {
+fn parse_fetch_signal(vm: &mut Vm, init_obj: Handle) -> EcmaResult<(bool, Option<u32>)> {
+    let Some(sig) = get_prop(vm, init_obj, "signal")?.as_handle() else {
         return Ok((false, None));
     };
-    let aborted = sig.get(js_string!("aborted"), context)?.to_boolean();
-    let raw_timeout = sig.get(js_string!("__axp_timeout_ms"), context)?;
-    let timeout_ms = if raw_timeout.is_undefined() || raw_timeout.is_null() {
+    let aborted_val = get_prop(vm, sig, "aborted")?;
+    let aborted = vm.is_truthy(aborted_val);
+    let raw_timeout = get_prop(vm, sig, "__axp_timeout_ms")?;
+    let timeout_ms = if raw_timeout.is_nullish() {
         None
     } else {
-        let ms = raw_timeout.to_number(context)?;
+        let ms = vm.to_number(raw_timeout);
         (ms.is_finite() && ms > 0.0).then_some(ms.clamp(1.0, 30_000.0) as u32)
     };
     Ok((aborted, timeout_ms))
 }
 
 fn parse_fetch_headers(
-    val: &JsValue,
+    vm: &mut Vm,
+    val: JsValue,
     max: usize,
-    ctx: &mut Context,
-) -> JsResult<Result<HeaderList, &'static str>> {
-    if val.is_undefined() || val.is_null() {
+) -> EcmaResult<Result<HeaderList, &'static str>> {
+    if val.is_nullish() {
         return Ok(Ok(Vec::new()));
     }
-    let Some(obj) = val.as_object() else {
+    let Some(obj) = val.as_handle() else {
         return Ok(Err("fetch headers must be an object"));
     };
-    if let Some(data) = obj.downcast_ref::<FetchHeadersData>() {
+    if let Some(data) = get_this_data::<FetchHeadersData>(vm, val) {
         return Ok(Ok(data.headers.clone()));
     }
-    if obj.is_array() {
-        return parse_fetch_header_pairs(&obj, max, ctx);
+    if matches!(vm.heap.get(obj), Some(HeapObject::Array(_))) {
+        return parse_fetch_header_pairs(vm, obj, max);
     }
-    parse_fetch_header_record(&obj, max, ctx)
+    parse_fetch_header_record(vm, obj, max)
 }
 
 fn push_fetch_header(
@@ -405,7 +426,7 @@ fn push_fetch_header(
     name: String,
     val: String,
     max: usize,
-) -> JsResult<Result<(), &'static str>> {
+) -> EcmaResult<Result<(), &'static str>> {
     check_string_limit(&name, max, "fetch header name")?;
     check_string_limit(&val, max, "fetch header value")?;
     if let Err(msg) = validate_fetch_header_name(&name) {
@@ -416,21 +437,30 @@ fn push_fetch_header(
 }
 
 fn parse_fetch_header_pairs(
-    obj: &JsObject,
+    vm: &mut Vm,
+    arr_handle: Handle,
     max: usize,
-    ctx: &mut Context,
-) -> JsResult<Result<HeaderList, &'static str>> {
-    let arr = JsArray::from_object(obj.clone())?;
-    let count = u32::try_from(arr.length(ctx)?)
-        .unwrap_or(MAX_FETCH_HEADERS as u32)
-        .min(MAX_FETCH_HEADERS as u32);
-    let mut out = Vec::with_capacity(count as usize);
-    for idx in 0..count {
-        let Some(pair) = arr.get(idx, ctx)?.as_object() else {
+) -> EcmaResult<Result<HeaderList, &'static str>> {
+    let pairs: Vec<JsValue> = match vm.heap.get(arr_handle) {
+        Some(HeapObject::Array(elems)) => elems.iter().take(MAX_FETCH_HEADERS).copied().collect(),
+        _ => return Ok(Err("fetch headers array invalid")),
+    };
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair_val in pairs {
+        let Some(pair_handle) = pair_val.as_handle() else {
             return Ok(Err("fetch header entry must be a [name, value] pair"));
         };
-        let name = js_str(&pair.get(0u32, ctx)?, ctx)?;
-        let val = js_str(&pair.get(1u32, ctx)?, ctx)?;
+        let (name, val) = match vm.heap.get(pair_handle) {
+            Some(HeapObject::Array(elems)) => (
+                arg_str(vm, elems, 0),
+                arg_opt_str(vm, elems, 1).unwrap_or_default(),
+            ),
+            _ => {
+                let k = get_prop(vm, pair_handle, "0")?;
+                let v = get_prop(vm, pair_handle, "1")?;
+                (vm.format_value(k), vm.format_value(v))
+            }
+        };
         if let Err(msg) = push_fetch_header(&mut out, name, val, max)? {
             return Ok(Err(msg));
         }
@@ -439,22 +469,22 @@ fn parse_fetch_header_pairs(
 }
 
 fn parse_fetch_header_record(
-    obj: &JsObject,
+    vm: &mut Vm,
+    obj: Handle,
     max: usize,
-    ctx: &mut Context,
-) -> JsResult<Result<HeaderList, &'static str>> {
-    let mut out = Vec::new();
-    for key in obj
-        .own_property_keys(ctx)?
-        .into_iter()
-        .take(MAX_FETCH_HEADERS)
-    {
-        let name = match &key {
-            PropertyKey::String(s) => s.to_std_string_escaped(),
-            PropertyKey::Index(i) => i.get().to_string(),
-            PropertyKey::Symbol(_) => continue,
-        };
-        let val = js_str(&obj.get(key, ctx)?, ctx)?;
+) -> EcmaResult<Result<HeaderList, &'static str>> {
+    let keys: Vec<String> = match vm.heap.get(obj) {
+        Some(HeapObject::Object(o)) => vm
+            .shapes
+            .get(o.shape)
+            .map(|s| s.keys().iter().take(MAX_FETCH_HEADERS).cloned().collect())
+            .unwrap_or_default(),
+        _ => return Ok(Ok(Vec::new())),
+    };
+    let mut out = Vec::with_capacity(keys.len());
+    for name in keys {
+        let raw_val = get_prop(vm, obj, &name)?;
+        let val = vm.format_value(raw_val);
         if let Err(msg) = push_fetch_header(&mut out, name, val, max)? {
             return Ok(Err(msg));
         }
@@ -462,13 +492,16 @@ fn parse_fetch_header_record(
     Ok(Ok(out))
 }
 
-fn extract_fetch_url(input: &JsValue, ctx: &mut Context) -> JsResult<String> {
-    if let Some(obj) = input.as_object()
-        && let Some(url) = opt_js_str(&obj.get(js_string!("url"), ctx)?, ctx)?
+fn extract_fetch_url(vm: &mut Vm, input: JsValue) -> EcmaResult<String> {
+    if let Some(obj) = input.as_handle()
+        && let Some(url) = opt_prop_str(vm, obj, "url")?
     {
         return Ok(url);
     }
-    js_str(input, ctx)
+    if input.is_undefined() {
+        return Err(type_error("fetch requires a URL argument"));
+    }
+    Ok(vm.format_value(input))
 }
 
 /// Decode a `data:` URL into a synthetic [`JsFetchResponse`] bounded by `max_bytes`.

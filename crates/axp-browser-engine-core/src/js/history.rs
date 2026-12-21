@@ -1,17 +1,13 @@
 //! `window.history` API with bounded entries, state serialization, and `popstate` dispatch.
 
-use std::cell::{Cell, RefCell};
-
-use boa_engine::object::ObjectInitializer;
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
-};
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use url::Url;
 
-use crate::js::dom_bridge::{
-    check_string_limit, dispatch_window_event, make_accessor_fn, with_bridge,
+use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
+use crate::js::ecmar_rt::{
+    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
+    dom_exception, get_prop, get_vm_data_mut, js_null, js_num, js_str, js_undef, range_error,
+    set_prop, set_vm_data, type_error,
 };
 
 const MAX_HISTORY_URL_BYTES: usize = 2_048;
@@ -22,158 +18,117 @@ struct HistoryEntry {
     state_json: String,
 }
 
-/// Bounded in-realm history stack stored inside [`Context`].
-#[derive(Default, Trace, Finalize, JsData)]
+/// Bounded in-realm history stack stored inside [`Vm`] host state.
+#[derive(Default)]
 pub(crate) struct HistoryStore {
-    #[unsafe_ignore_trace]
-    entries: RefCell<Vec<HistoryEntry>>,
-    #[unsafe_ignore_trace]
-    index: Cell<usize>,
+    entries: Vec<HistoryEntry>,
+    index: usize,
 }
 
-/// Install `window.history` and global `history` onto `context` and `window_obj`.
-pub(crate) fn install_history_api(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
-    context.insert_data(HistoryStore::default());
+/// Install `window.history` and global `history` onto `vm` and `window_obj`.
+pub(crate) fn install_history_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
+    set_vm_data(vm, HistoryStore::default());
 
-    let length_get = make_accessor_fn(context, "get length", 0, history_get_length);
-    let state_get = make_accessor_fn(context, "get state", 0, history_get_state);
-    let acc_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
+    let history_obj = alloc_object(vm)?;
+    define_accessor(
+        vm,
+        history_obj,
+        "length",
+        Some(Box::new(history_get_length)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        history_obj,
+        "state",
+        Some(Box::new(history_get_state)),
+        None,
+    )?;
+    define_method(vm, history_obj, "pushState", Box::new(history_push_state))?;
+    define_method(
+        vm,
+        history_obj,
+        "replaceState",
+        Box::new(history_replace_state),
+    )?;
+    define_method(vm, history_obj, "back", Box::new(history_back))?;
+    define_method(vm, history_obj, "forward", Box::new(history_forward))?;
+    define_method(vm, history_obj, "go", Box::new(history_go))?;
 
-    let history_obj = ObjectInitializer::new(context)
-        .accessor(js_string!("length"), Some(length_get), None, acc_attrs)
-        .accessor(js_string!("state"), Some(state_get), None, acc_attrs)
-        .function(
-            NativeFunction::from_fn_ptr(history_push_state),
-            js_string!("pushState"),
-            3,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(history_replace_state),
-            js_string!("replaceState"),
-            3,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(history_back),
-            js_string!("back"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(history_forward),
-            js_string!("forward"),
-            0,
-        )
-        .function(NativeFunction::from_fn_ptr(history_go), js_string!("go"), 1)
-        .build();
-
-    let name = js_string!("history");
-    let val = JsValue::from(history_obj);
-    window_obj.set(name.clone(), val.clone(), false, context)?;
-    context.register_global_property(name, val, Attribute::all())?;
+    let val = JsValue::from_handle(history_obj);
+    set_prop(vm, window_obj, "history", val)?;
+    vm.set_global("history", val);
     Ok(())
 }
 
-fn ensure_seeded(context: &Context) -> JsResult<()> {
-    let store = context
-        .get_data::<HistoryStore>()
-        .ok_or_else(|| JsNativeError::error().with_message("history store not initialized"))?;
-    let mut entries = store
-        .entries
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("history store re-entrancy error"))?;
-    if entries.is_empty() {
-        let initial_url = with_bridge(context, |state| {
-            state
-                .last_url
-                .clone()
-                .or_else(|| state.base_url.clone())
-                .unwrap_or_else(|| "/".to_owned())
-        })?;
-        entries.push(HistoryEntry {
+fn ensure_seeded(vm: &mut Vm) -> EcmaResult<()> {
+    let initial_url = with_bridge(vm, |state| {
+        state
+            .last_url
+            .clone()
+            .or_else(|| state.base_url.clone())
+            .unwrap_or_else(|| "/".to_owned())
+    })?;
+    let store = get_vm_data_mut::<HistoryStore>(vm)
+        .ok_or_else(|| type_error("history store not initialized"))?;
+    if store.entries.is_empty() {
+        store.entries.push(HistoryEntry {
             url: initial_url,
             state_json: "null".to_owned(),
         });
-        store.index.set(0);
+        store.index = 0;
     }
     Ok(())
 }
 
-fn serialize_state_arg(arg: Option<&JsValue>, context: &mut Context) -> JsResult<String> {
-    let Some(val) = arg else {
-        return Ok("null".to_owned());
-    };
-    if val.is_undefined() || val.is_null() {
+fn serialize_state_arg(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    if val.is_nullish() {
         return Ok("null".to_owned());
     }
-    let json_global = context.global_object().get(js_string!("JSON"), context)?;
-    let stringify = json_global
-        .as_object()
-        .ok_or_else(|| JsNativeError::error().with_message("JSON object missing"))?
-        .get(js_string!("stringify"), context)?;
-    let Some(stringify_fn) = stringify.as_object().filter(|o| o.is_callable()) else {
+    let Some(json_handle) = vm.get_global("JSON").and_then(|v| v.as_handle()) else {
         return Ok("null".to_owned());
     };
-    let out = stringify_fn.call(&json_global, std::slice::from_ref(val), context)?;
-    if out.is_undefined() || out.is_null() {
+    let stringify_fn = get_prop(vm, json_handle, "stringify")?;
+    let out = vm.call_value(stringify_fn, JsValue::from_handle(json_handle), &[val])?;
+    if out.is_nullish() {
         return Ok("null".to_owned());
     }
-    let serialized = out.to_string(context)?.to_std_string_escaped();
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+    let serialized = vm.format_value(out);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&serialized, max_bytes, "history state")?;
     Ok(serialized)
 }
 
-fn parse_state_json(json: &str, context: &mut Context) -> JsResult<JsValue> {
+fn parse_state_json(vm: &mut Vm, json: &str) -> EcmaResult<JsValue> {
     if json.is_empty() || json == "null" {
-        return Ok(JsValue::null());
+        return Ok(js_null());
     }
-    let json_global = context.global_object().get(js_string!("JSON"), context)?;
-    let parse = json_global
-        .as_object()
-        .ok_or_else(|| JsNativeError::error().with_message("JSON object missing"))?
-        .get(js_string!("parse"), context)?;
-    let Some(parse_fn) = parse.as_object().filter(|o| o.is_callable()) else {
-        return Ok(JsValue::null());
+    let Some(json_handle) = vm.get_global("JSON").and_then(|v| v.as_handle()) else {
+        return Ok(js_null());
     };
-    parse_fn.call(&json_global, &[JsString::from(json).into()], context)
+    let parse_fn = get_prop(vm, json_handle, "parse")?;
+    let str_val = js_str(vm, json)?;
+    vm.call_value(parse_fn, JsValue::from_handle(json_handle), &[str_val])
 }
 
-fn history_get_length(
-    _this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    ensure_seeded(context)?;
-    let store = context
-        .get_data::<HistoryStore>()
-        .ok_or_else(|| JsNativeError::error().with_message("history store not initialized"))?;
-    let len = store
-        .entries
-        .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("history store re-entrancy error"))?
-        .len();
-    Ok(JsValue::from(len as f64))
+fn history_get_length(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    ensure_seeded(vm)?;
+    let store = get_vm_data_mut::<HistoryStore>(vm)
+        .ok_or_else(|| type_error("history store not initialized"))?;
+    Ok(js_num(store.entries.len() as f64))
 }
 
-fn history_get_state(
-    _this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    ensure_seeded(context)?;
+fn history_get_state(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    ensure_seeded(vm)?;
     let json = {
-        let store = context
-            .get_data::<HistoryStore>()
-            .ok_or_else(|| JsNativeError::error().with_message("history store not initialized"))?;
-        let entries = store
+        let store = get_vm_data_mut::<HistoryStore>(vm)
+            .ok_or_else(|| type_error("history store not initialized"))?;
+        store
             .entries
-            .try_borrow()
-            .map_err(|_| JsNativeError::error().with_message("history store re-entrancy error"))?;
-        let idx = store.index.get();
-        entries
-            .get(idx)
+            .get(store.index)
             .map_or_else(|| "null".to_owned(), |entry| entry.state_json.clone())
     };
-    parse_state_json(&json, context)
+    parse_state_json(vm, &json)
 }
 
 fn is_same_origin(a: &Url, b: &Url) -> bool {
@@ -183,7 +138,7 @@ fn is_same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-fn resolve_same_origin_url(raw_url: &str, base_url: Option<&str>) -> JsResult<String> {
+fn resolve_same_origin_url(raw_url: &str, base_url: Option<&str>) -> EcmaResult<String> {
     check_string_limit(raw_url, MAX_HISTORY_URL_BYTES, "history URL")?;
     let trimmed = raw_url.trim_matches(|ch: char| ch.is_ascii_control() || ch == ' ');
     if trimmed.starts_with("//")
@@ -191,133 +146,120 @@ fn resolve_same_origin_url(raw_url: &str, base_url: Option<&str>) -> JsResult<St
         || trimmed.starts_with("/\\")
         || trimmed.starts_with("\\/")
     {
-        return Err(JsNativeError::error()
-            .with_message("SecurityError: protocol-relative history URL rejected")
-            .into());
+        return Err(dom_exception(
+            "SecurityError",
+            "protocol-relative history URL rejected",
+        ));
     }
     if let Ok(parsed) = Url::parse(trimmed) {
         if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(JsNativeError::error()
-                .with_message("SecurityError: unsupported scheme in history URL")
-                .into());
+            return Err(dom_exception(
+                "SecurityError",
+                "unsupported scheme in history URL",
+            ));
         }
         let Some(base_parsed) = base_url.and_then(|b| Url::parse(b).ok()) else {
-            return Err(JsNativeError::error()
-                .with_message("SecurityError: cross-origin absolute history URL rejected")
-                .into());
+            return Err(dom_exception(
+                "SecurityError",
+                "cross-origin absolute history URL rejected",
+            ));
         };
         if !is_same_origin(&parsed, &base_parsed) {
-            return Err(JsNativeError::error()
-                .with_message("SecurityError: cross-origin absolute history URL rejected")
-                .into());
+            return Err(dom_exception(
+                "SecurityError",
+                "cross-origin absolute history URL rejected",
+            ));
         }
         let resolved = parsed.to_string();
         check_string_limit(&resolved, MAX_HISTORY_URL_BYTES, "history URL")?;
         return Ok(resolved);
     }
     if trimmed.contains("://") {
-        return Err(JsNativeError::error()
-            .with_message("SecurityError: invalid absolute history URL rejected")
-            .into());
+        return Err(dom_exception(
+            "SecurityError",
+            "invalid absolute history URL rejected",
+        ));
     }
     if let Some(base_parsed) = base_url.and_then(|b| Url::parse(b).ok()) {
-        let joined = base_parsed.join(trimmed).map_err(|_| {
-            JsNativeError::error().with_message("SecurityError: invalid relative history URL")
-        })?;
+        let joined = base_parsed
+            .join(trimmed)
+            .map_err(|_| dom_exception("SecurityError", "invalid relative history URL"))?;
         if !is_same_origin(&joined, &base_parsed) {
-            return Err(JsNativeError::error()
-                .with_message("SecurityError: cross-origin history URL rejected")
-                .into());
+            return Err(dom_exception(
+                "SecurityError",
+                "cross-origin history URL rejected",
+            ));
         }
         let resolved = joined.to_string();
         check_string_limit(&resolved, MAX_HISTORY_URL_BYTES, "history URL")?;
         return Ok(resolved);
     }
     if trimmed.contains(':') || trimmed.contains('\\') {
-        return Err(JsNativeError::error()
-            .with_message("SecurityError: unsupported history URL syntax rejected")
-            .into());
+        return Err(dom_exception(
+            "SecurityError",
+            "unsupported history URL syntax rejected",
+        ));
     }
     Ok(trimmed.to_owned())
 }
 
-fn update_history_entry(
-    args: &[JsValue],
-    context: &mut Context,
-    replace: bool,
-) -> JsResult<JsValue> {
-    ensure_seeded(context)?;
-    let state_json = serialize_state_arg(args.first(), context)?;
-    let (base_url, current_url, max_entries) = with_bridge(context, |state| {
+fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaResult<JsValue> {
+    ensure_seeded(vm)?;
+    let state_json = serialize_state_arg(vm, arg(args, 0))?;
+    let (base_url, current_url, max_entries) = with_bridge(vm, |state| {
         (
             state.base_url.clone(),
             state.last_url.clone(),
             state.limits.max_history_entries,
         )
     })?;
-    let resolved = match args.get(2) {
-        Some(url_arg) if !url_arg.is_undefined() && !url_arg.is_null() => {
-            let raw_url = url_arg.to_string(context)?.to_std_string_escaped();
-            if raw_url.is_empty() {
-                current_url
-                    .or_else(|| base_url.clone())
-                    .unwrap_or_else(|| "/".to_owned())
-            } else {
-                resolve_same_origin_url(&raw_url, base_url.as_deref())?
-            }
+    let fallback_url = current_url
+        .or_else(|| base_url.clone())
+        .unwrap_or_else(|| "/".to_owned());
+    let url_arg = arg(args, 2);
+    let resolved = if !url_arg.is_nullish() {
+        let raw_url = arg_str(vm, args, 2);
+        if raw_url.is_empty() {
+            fallback_url
+        } else {
+            resolve_same_origin_url(&raw_url, base_url.as_deref())?
         }
-        _ => current_url
-            .or_else(|| base_url.clone())
-            .unwrap_or_else(|| "/".to_owned()),
+    } else {
+        fallback_url
     };
 
-    let within_limit = {
-        let store = context
-            .get_data::<HistoryStore>()
-            .ok_or_else(|| JsNativeError::error().with_message("history store not initialized"))?;
-        let mut entries = store
-            .entries
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("history store re-entrancy error"))?;
+    {
+        let store = get_vm_data_mut::<HistoryStore>(vm)
+            .ok_or_else(|| type_error("history store not initialized"))?;
         if replace {
-            let idx = store.index.get();
-            if let Some(slot) = entries.get_mut(idx) {
+            let idx = store.index;
+            if let Some(slot) = store.entries.get_mut(idx) {
                 slot.url = resolved.clone();
                 slot.state_json = state_json;
-            } else if entries.len() < max_entries {
-                entries.push(HistoryEntry {
+            } else if store.entries.len() < max_entries {
+                store.entries.push(HistoryEntry {
                     url: resolved.clone(),
                     state_json,
                 });
-                store.index.set(entries.len() - 1);
+                store.index = store.entries.len().saturating_sub(1);
             } else {
-                return Err(JsNativeError::range()
-                    .with_message("history entry limit exceeded")
-                    .into());
+                return Err(range_error("history entry limit exceeded"));
             }
         } else {
-            let keep = store.index.get().saturating_add(1);
-            entries.truncate(keep);
-            if entries.len() >= max_entries {
-                return Err(JsNativeError::range()
-                    .with_message("history entry limit exceeded")
-                    .into());
+            let keep = store.index.saturating_add(1);
+            store.entries.truncate(keep);
+            if store.entries.len() >= max_entries {
+                return Err(range_error("history entry limit exceeded"));
             }
-            entries.push(HistoryEntry {
+            store.entries.push(HistoryEntry {
                 url: resolved.clone(),
                 state_json,
             });
-            store.index.set(entries.len() - 1);
+            store.index = store.entries.len().saturating_sub(1);
         }
-        true
-    };
-    if !within_limit {
-        return Err(JsNativeError::range()
-            .with_message("history entry limit exceeded")
-            .into());
     }
 
-    with_bridge(context, |state| {
+    with_bridge(vm, |state| {
         if replace {
             if let Some(last) = state.history_entries.last_mut() {
                 *last = resolved.clone();
@@ -329,89 +271,67 @@ fn update_history_entry(
         }
         state.last_url = Some(resolved);
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn navigate_history_delta(delta: isize, context: &mut Context) -> JsResult<JsValue> {
-    ensure_seeded(context)?;
+fn navigate_history_delta(vm: &mut Vm, delta: isize) -> EcmaResult<JsValue> {
+    ensure_seeded(vm)?;
     if delta == 0 {
-        return Ok(JsValue::undefined());
+        return Ok(js_undef());
     }
     let target = {
-        let store = context
-            .get_data::<HistoryStore>()
-            .ok_or_else(|| JsNativeError::error().with_message("history store not initialized"))?;
-        let entries = store
-            .entries
-            .try_borrow()
-            .map_err(|_| JsNativeError::error().with_message("history store re-entrancy error"))?;
-        let cur = store.index.get() as isize;
+        let store = get_vm_data_mut::<HistoryStore>(vm)
+            .ok_or_else(|| type_error("history store not initialized"))?;
+        let cur = store.index as isize;
         let next = cur.saturating_add(delta);
-        if next < 0 || (next as usize) >= entries.len() {
-            return Ok(JsValue::undefined());
+        if next < 0 || (next as usize) >= store.entries.len() {
+            return Ok(js_undef());
         }
         let next_idx = next as usize;
-        store.index.set(next_idx);
-        entries.get(next_idx).cloned()
+        store.index = next_idx;
+        store.entries.get(next_idx).cloned()
     };
     let Some(entry) = target else {
-        return Ok(JsValue::undefined());
+        return Ok(js_undef());
     };
-    with_bridge(context, |state| {
+    with_bridge(vm, |state| {
         state.last_url = Some(entry.url.clone());
     })?;
-    let state_val = parse_state_json(&entry.state_json, context)?;
-    let event_obj = ObjectInitializer::new(context)
-        .property(
-            js_string!("type"),
-            JsString::from("popstate"),
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .property(
-            js_string!("state"),
-            state_val,
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .build();
-    dispatch_window_event(context, "popstate", event_obj.into())?;
-    Ok(JsValue::undefined())
+    let state_val = parse_state_json(vm, &entry.state_json)?;
+    let event_obj = alloc_object(vm)?;
+    let ev_type = js_str(vm, "popstate")?;
+    define_readonly_prop(vm, event_obj, "type", ev_type)?;
+    define_readonly_prop(vm, event_obj, "state", state_val)?;
+    dispatch_window_event_obj(vm, "popstate", JsValue::from_handle(event_obj))?;
+    Ok(js_undef())
 }
 
-fn history_push_state(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    update_history_entry(args, context, false)
+fn history_push_state(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    update_history_entry(vm, args, false)
 }
 
-fn history_replace_state(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    update_history_entry(args, context, true)
+fn history_replace_state(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    update_history_entry(vm, args, true)
 }
 
-fn history_back(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    navigate_history_delta(-1, context)
+fn history_back(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    navigate_history_delta(vm, -1)
 }
 
-fn history_forward(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    navigate_history_delta(1, context)
+fn history_forward(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    navigate_history_delta(vm, 1)
 }
 
-fn history_go(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let raw = args.first().map_or(0.0, |v| {
-        if v.is_undefined() {
-            0.0
-        } else {
-            v.to_number(context).unwrap_or(0.0)
-        }
-    });
+fn history_go(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = arg(args, 0);
+    let raw = if val.is_undefined() {
+        0.0
+    } else {
+        vm.to_number(val)
+    };
     if !raw.is_finite() {
-        return Ok(JsValue::undefined());
+        return Ok(js_undef());
     }
     let delta = raw.trunc().clamp(-1024.0, 1024.0) as isize;
-    navigate_history_delta(delta, context)
+    navigate_history_delta(vm, delta)
 }

@@ -1,17 +1,19 @@
 //! `WebAssembly.Instance` linking, native math imports, and exported function calls.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Mutex, mpsc};
 
-use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
-    js_string,
-};
-use boa_gc::{Gc, GcRefCell};
+use ecmar::value::HeapKind;
+use ecmar::{EcmaError, EcmaResult, Handle, JsValue, PropertyAttributes, Vm};
 use wasmtime::{
     Caller, Extern, ExternType, Func, FuncType, Global, Instance, Memory, Module, Ref, Table, Val,
     ValType,
+};
+
+use crate::js::ecmar_rt::{
+    alloc_object, alloc_object_with_proto, arg, get_vm_data, js_null, js_num, js_undef, set_prop,
+    type_error,
 };
 
 use super::install::{
@@ -21,196 +23,195 @@ use super::install::{
     sync_js_to_wasm_memory, with_store,
 };
 
+fn is_callable(val: JsValue) -> bool {
+    val.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            HeapKind::Function | HeapKind::NativeFn | HeapKind::Proxy
+        )
+    })
+}
+
 fn resolve_import_value(
-    imports_arg: Option<&JsValue>,
+    vm: &mut Vm,
+    imports_arg: Option<JsValue>,
     mod_name: &str,
     field_name: &str,
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let Some(root) = imports_arg.and_then(JsValue::as_object) else {
-        return Ok(JsValue::undefined());
+) -> EcmaResult<JsValue> {
+    let Some(root) = imports_arg.and_then(JsValue::as_handle) else {
+        return Ok(js_undef());
     };
-    let ns = root.get(JsString::from(mod_name), ctx)?;
-    if let Some(ns_obj) = ns.as_object() {
-        return ns_obj.get(JsString::from(field_name), ctx);
+    let ns = vm.get_property(JsValue::from_handle(root), mod_name)?;
+    if ns.as_handle().is_some() {
+        return vm.get_property(ns, field_name);
     }
     if let Some((a, b)) = mod_name.split_once('.') {
-        let outer = root.get(JsString::from(a), ctx)?;
-        if let Some(outer_obj) = outer.as_object() {
-            let inner = outer_obj.get(JsString::from(b), ctx)?;
-            if let Some(inner_obj) = inner.as_object() {
-                return inner_obj.get(JsString::from(field_name), ctx);
+        let outer = vm.get_property(JsValue::from_handle(root), a)?;
+        if outer.as_handle().is_some() {
+            let inner = vm.get_property(outer, b)?;
+            if inner.as_handle().is_some() {
+                return vm.get_property(inner, field_name);
             }
         }
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
 fn resolve_import_extern(
+    vm: &mut Vm,
     mod_name: &str,
     name: &str,
     ty: ExternType,
-    val: &JsValue,
-    memories: &mut Vec<JsObject>,
-    callbacks: &mut Vec<JsObject>,
-    ctx: &mut Context,
-) -> JsResult<Extern> {
+    val: JsValue,
+    memories: &mut Vec<Handle>,
+    callbacks: &mut Vec<JsValue>,
+) -> EcmaResult<Extern> {
     Ok(match ty {
         ExternType::Memory(mt) => {
-            if let Some(obj) = val.as_object()
-                && let Some(md) = obj.downcast_ref::<WasmMemoryData>()
+            if let Some(obj) = val.as_handle()
+                && let Some(md) = vm.host_data::<WasmMemoryData>(obj)
             {
                 let mem = md.memory;
-                sync_js_to_wasm_memory(&obj, ctx)?;
-                memories.push(obj.clone());
+                sync_js_to_wasm_memory(vm, obj)?;
+                memories.push(obj);
                 Extern::Memory(mem)
             } else {
-                let mem = with_store(ctx, |s| {
-                    Memory::new(s, mt)
-                        .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+                let mem = with_store(vm, |s| {
+                    Memory::new(s, mt).map_err(|e| EcmaError::Thrown(e.to_string()))
                 })?;
                 Extern::Memory(mem)
             }
         }
         ExternType::Table(tt) => {
-            if let Some(obj) = val.as_object()
-                && let Some(td) = obj.downcast_ref::<WasmTableData>()
+            if let Some(obj) = val.as_handle()
+                && let Some(td) = vm.host_data::<WasmTableData>(obj)
             {
                 Extern::Table(td.table)
             } else {
-                let tbl = with_store(ctx, |s| {
+                let tbl = with_store(vm, |s| {
                     let init = if matches!(tt.element().heap_type(), wasmtime::HeapType::Func) {
                         Ref::Func(None)
                     } else {
                         Ref::Extern(None)
                     };
-                    Table::new(s, tt, init)
-                        .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+                    Table::new(s, tt, init).map_err(|e| EcmaError::Thrown(e.to_string()))
                 })?;
                 Extern::Table(tbl)
             }
         }
         ExternType::Global(gt) => {
-            if let Some(obj) = val.as_object()
-                && let Some(gd) = obj.downcast_ref::<WasmGlobalData>()
+            if let Some(obj) = val.as_handle()
+                && let Some(gd) = vm.host_data::<WasmGlobalData>(obj)
             {
                 Extern::Global(gd.global)
             } else {
-                let wv = js_to_wasm_val(val, gt.content(), ctx)?;
-                let g = with_store(ctx, |s| {
-                    Global::new(s, gt, wv)
-                        .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+                let wv = js_to_wasm_val(vm, val, gt.content());
+                let g = with_store(vm, |s| {
+                    Global::new(s, gt, wv).map_err(|e| EcmaError::Thrown(e.to_string()))
                 })?;
                 Extern::Global(g)
             }
         }
         ExternType::Func(ft) => {
-            Extern::Func(bind_import_func(mod_name, name, ft, val, callbacks, ctx)?)
+            Extern::Func(bind_import_func(vm, mod_name, name, ft, val, callbacks)?)
         }
         ExternType::Tag(_) => {
-            return Err(JsNativeError::error()
-                .with_message("LinkError: WebAssembly.Tag imports are unsupported")
-                .into());
+            return Err(EcmaError::Thrown(
+                "LinkError: WebAssembly.Tag imports are unsupported".into(),
+            ));
         }
     })
 }
 
 pub(super) fn instantiate_module(
+    vm: &mut Vm,
     module: &Module,
-    imports_arg: Option<&JsValue>,
-    ctx: &mut Context,
-) -> JsResult<JsObject> {
+    imports_arg: Option<JsValue>,
+) -> EcmaResult<Handle> {
     let mut externs = Vec::new();
     let mut memories = Vec::new();
     let mut callbacks = Vec::new();
 
     for imp in module.imports() {
-        let val = resolve_import_value(imports_arg, imp.module(), imp.name(), ctx)?;
+        let val = resolve_import_value(vm, imports_arg, imp.module(), imp.name())?;
         let ext = resolve_import_extern(
+            vm,
             imp.module(),
             imp.name(),
             imp.ty(),
-            &val,
+            val,
             &mut memories,
             &mut callbacks,
-            ctx,
         )?;
         externs.push(ext);
     }
 
-    let instance = with_store(ctx, |store| {
+    let instance = with_store(vm, |store| {
         let _ = store.set_fuel(WASM_FUEL_BUDGET);
-        Instance::new(store, module, &externs).map_err(|e| {
-            JsNativeError::error()
-                .with_message(format!("LinkError: {e}"))
-                .into()
-        })
+        Instance::new(store, module, &externs)
+            .map_err(|e| EcmaError::Thrown(format!("LinkError: {e}")))
     })?;
 
     let mut exported_func_data = Vec::new();
-    let exports_obj = ObjectInitializer::new(ctx).build();
+    let exports_obj = alloc_object(vm)?;
     let export_names: Vec<String> = module.exports().map(|e| e.name().to_owned()).collect();
     for name in export_names {
-        let Some(ext) = with_store(ctx, |s| Ok(instance.get_export(s, &name)))? else {
+        let Some(ext) = with_store(vm, |s| Ok(instance.get_export(s, &name)))? else {
             continue;
         };
         let js_val: JsValue = match ext {
             Extern::Memory(m) => {
-                let obj = build_memory_object(m, ctx);
-                memories.push(obj.clone());
-                obj.into()
+                let obj = build_memory_object(vm, m)?;
+                memories.push(obj);
+                JsValue::from_handle(obj)
             }
-            Extern::Table(t) => build_table_object(t, ctx).into(),
-            Extern::Global(g) => build_global_object(g, ctx).into(),
+            Extern::Table(t) => JsValue::from_handle(build_table_object(vm, t)?),
+            Extern::Global(g) => JsValue::from_handle(build_global_object(vm, g)?),
             Extern::Func(f) => {
-                let (obj, fd) = build_wasm_func_object(f, Vec::new(), callbacks.clone(), ctx);
+                let (val, fd) = build_wasm_func_object(vm, f, Vec::new(), callbacks.clone())?;
                 exported_func_data.push(fd);
-                obj.into()
+                val
             }
-            _ => JsValue::undefined(),
+            _ => js_undef(),
         };
-        exports_obj.set(JsString::from(name), js_val, false, ctx)?;
+        set_prop(vm, exports_obj, &name, js_val)?;
     }
     for fd in exported_func_data {
         if let Ok(mut slot) = fd.memories.try_borrow_mut() {
             slot.clone_from(&memories);
         }
     }
-    Ok(ObjectInitializer::new(ctx)
-        .property(
-            js_string!("exports"),
-            exports_obj,
-            Attribute::READONLY | Attribute::ENUMERABLE,
-        )
-        .build())
+    let proto = get_vm_data::<WasmRuntimeData>(vm).map(|r| r.instance_proto);
+    let inst_obj = alloc_object_with_proto(vm, proto)?;
+    vm.define_property(
+        inst_obj,
+        "exports",
+        JsValue::from_handle(exports_obj),
+        PropertyAttributes::new(false, true, false),
+    )?;
+    Ok(inst_obj)
 }
 
-pub(super) fn read_wasm_func_from_value(val: &JsValue, ctx: &mut Context) -> Option<Func> {
-    let obj = val.as_object()?;
-    if let Some(fd) = obj.downcast_ref::<WasmFuncData>() {
-        return Some(fd.func);
-    }
-    let inner = obj.get(js_string!("__axp_wasm_fn"), ctx).ok()?;
-    inner
-        .as_object()
-        .and_then(|o| o.downcast_ref::<WasmFuncData>().map(|d| d.func))
+pub(super) fn read_wasm_func_from_value(vm: &Vm, val: JsValue) -> Option<Func> {
+    let h = val.as_handle()?;
+    vm.host_data::<WasmFuncData>(h).map(|d| d.func)
 }
 
 fn bind_import_func(
+    vm: &mut Vm,
     mod_name: &str,
     name: &str,
     ft: FuncType,
-    val: &JsValue,
-    callbacks: &mut Vec<JsObject>,
-    ctx: &mut Context,
-) -> JsResult<Func> {
-    if let Some(f) = read_wasm_func_from_value(val, ctx) {
+    val: JsValue,
+    callbacks: &mut Vec<JsValue>,
+) -> EcmaResult<Func> {
+    if let Some(f) = read_wasm_func_from_value(vm, val) {
         return Ok(f);
     }
     if (mod_name == "global.Math" || mod_name == "Math")
         && let Some(math_name) = owned_math_name(name)
     {
-        return with_store(ctx, |store| {
+        return with_store(vm, |store| {
             Ok(Func::new(store, ft, move |_caller, params, results| {
                 if let Some(out) = eval_native_math(math_name, params)
                     && let Some(dst) = results.first_mut()
@@ -221,13 +222,11 @@ fn bind_import_func(
             }))
         });
     }
-    if let Some(obj) = val.as_object()
-        && obj.is_callable()
-    {
+    if is_callable(val) {
         let cb_id = callbacks.len();
-        callbacks.push(obj);
+        callbacks.push(val);
         let result_tys: Vec<ValType> = ft.results().collect();
-        return with_store(ctx, |store| {
+        return with_store(vm, |store| {
             Ok(Func::new(
                 store,
                 ft,
@@ -261,7 +260,7 @@ fn bind_import_func(
         });
     }
     let label = format!("{mod_name}.{name}");
-    with_store(ctx, |store| {
+    with_store(vm, |store| {
         Ok(Func::new(store, ft, move |_caller, _params, _results| {
             Err(wasmtime::Error::msg(format!("missing import {label}")))
         }))
@@ -329,29 +328,24 @@ fn eval_native_math(name: &str, params: &[Val]) -> Option<Val> {
 }
 
 pub(super) fn build_wasm_func_object(
+    vm: &mut Vm,
     func: Func,
-    memories: Vec<JsObject>,
-    callbacks: Vec<JsObject>,
-    ctx: &mut Context,
-) -> (JsObject, WasmFuncData) {
+    memories: Vec<Handle>,
+    callbacks: Vec<JsValue>,
+) -> EcmaResult<(JsValue, WasmFuncData)> {
     let data = WasmFuncData {
         func,
-        memories: Gc::new(GcRefCell::new(memories)),
-        callbacks: Gc::new(GcRefCell::new(callbacks)),
+        memories: Rc::new(RefCell::new(memories)),
+        callbacks: Rc::new(RefCell::new(callbacks)),
     };
-    let native = NativeFunction::from_copy_closure_with_captures(
-        |_this, args, fd, ctx| invoke_wasm_func(fd, args, ctx),
-        data.clone(),
-    );
-    let f = FunctionObjectBuilder::new(ctx.realm(), native)
-        .name(js_string!("wasmExport"))
-        .length(0)
-        .constructor(false)
-        .build();
-    let obj: JsObject = f.into();
-    let tag = ObjectInitializer::with_native_data(data.clone(), ctx).build();
-    let _ = obj.set(js_string!("__axp_wasm_fn"), tag, false, ctx);
-    (obj, data)
+    let fd_clone = data.clone();
+    let fn_val = vm.alloc_host_fn(Box::new(move |vm, args| {
+        invoke_wasm_func(vm, &fd_clone, args)
+    }))?;
+    if let Some(h) = fn_val.as_handle() {
+        let _ = vm.set_host_data(h, Box::new(data.clone()));
+    }
+    Ok((fn_val, data))
 }
 
 pub(super) fn default_val(ty: &ValType) -> Val {
@@ -367,92 +361,94 @@ pub(super) fn default_val(ty: &ValType) -> Val {
     }
 }
 
-pub(super) fn js_to_wasm_val(val: &JsValue, ty: &ValType, ctx: &mut Context) -> JsResult<Val> {
-    Ok(match ty {
-        ValType::I32 => Val::I32(val.to_i32(ctx)?),
-        ValType::I64 => Val::I64(val.to_number(ctx)? as i64),
-        ValType::F32 => Val::F32((val.to_number(ctx)? as f32).to_bits()),
-        ValType::F64 => Val::F64(val.to_number(ctx)?.to_bits()),
+pub(super) fn js_to_wasm_val(vm: &Vm, val: JsValue, ty: &ValType) -> Val {
+    let n = vm.to_number(val);
+    match ty {
+        ValType::I32 => {
+            let truncated = if n.is_finite() { n.trunc() } else { 0.0 };
+            Val::I32((truncated as i64 as u32) as i32)
+        }
+        ValType::I64 => Val::I64(n as i64),
+        ValType::F32 => Val::F32((n as f32).to_bits()),
+        ValType::F64 => Val::F64(n.to_bits()),
         ValType::Ref(rt) if matches!(rt.heap_type(), wasmtime::HeapType::Func) => {
             Val::FuncRef(None)
         }
         _ => Val::ExternRef(None),
-    })
+    }
 }
 
 pub(super) fn wasm_val_to_js(val: &Val) -> JsValue {
     match *val {
-        Val::I32(n) => JsValue::from(n),
-        Val::I64(n) => JsValue::from(n as f64),
-        Val::F32(bits) => JsValue::from(f64::from(f32::from_bits(bits))),
-        Val::F64(bits) => JsValue::from(f64::from_bits(bits)),
-        Val::FuncRef(None) | Val::ExternRef(None) => JsValue::null(),
-        _ => JsValue::undefined(),
+        Val::I32(n) => js_num(f64::from(n)),
+        Val::I64(n) => js_num(n as f64),
+        Val::F32(bits) => js_num(f64::from(f32::from_bits(bits))),
+        Val::F64(bits) => js_num(f64::from_bits(bits)),
+        Val::FuncRef(None) | Val::ExternRef(None) => js_null(),
+        _ => js_undef(),
     }
 }
 
-fn invoke_wasm_func(fd: &WasmFuncData, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let memories: Vec<JsObject> = fd
+fn invoke_wasm_func(vm: &mut Vm, fd: &WasmFuncData, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let memories: Vec<Handle> = fd
         .memories
         .try_borrow()
         .map(|m| m.clone())
         .unwrap_or_default();
-    let callbacks: Vec<JsObject> = fd
+    let callbacks: Vec<JsValue> = fd
         .callbacks
         .try_borrow()
         .map(|c| c.clone())
         .unwrap_or_default();
-    for mem in &memories {
-        sync_js_to_wasm_memory(mem, ctx)?;
+    for &mem in &memories {
+        sync_js_to_wasm_memory(vm, mem)?;
     }
-    let ft = with_store(ctx, |s| Ok(fd.func.ty(s)))?;
+    let ft = with_store(vm, |s| Ok(fd.func.ty(s)))?;
     let mut w_args = Vec::new();
     for (i, ty) in ft.params().enumerate() {
-        w_args.push(js_to_wasm_val(args.get_or_undefined(i), &ty, ctx)?);
+        w_args.push(js_to_wasm_val(vm, arg(args, i), &ty));
     }
     let mut w_res: Vec<Val> = ft.results().map(|t| default_val(&t)).collect();
     let func = fd.func;
     let res = if callbacks.is_empty() {
-        with_store(ctx, |store| {
+        with_store(vm, |store| {
             let _ = store.set_fuel(WASM_FUEL_BUDGET);
-            func.call(store, &w_args, &mut w_res).map_err(|e| {
-                JsNativeError::error()
-                    .with_message(format!("RuntimeError: {e}"))
-                    .into()
-            })
+            func.call(store, &w_args, &mut w_res)
+                .map_err(|e| EcmaError::Thrown(format!("RuntimeError: {e}")))
         })
     } else {
-        invoke_with_callbacks(func, w_args, &mut w_res, &callbacks, ctx)
+        invoke_with_callbacks(vm, func, w_args, &mut w_res, &callbacks)
     };
-    for mem in &memories {
-        let _ = refresh_js_memory_buffer(mem, ctx);
+    for &mem in &memories {
+        let _ = refresh_js_memory_buffer(vm, mem);
     }
     res?;
     Ok(match w_res.first() {
         Some(v) => wasm_val_to_js(v),
-        None => JsValue::undefined(),
+        None => js_undef(),
     })
 }
 
 fn marshal_js_callback_reply(
-    val: &JsValue,
+    vm: &mut Vm,
+    val: JsValue,
     result_tys: &[ValType],
-    ctx: &mut Context,
 ) -> Result<Vec<HostArg>, String> {
     match result_tys {
         [] => Ok(Vec::new()),
         [ty] => {
-            let wv = js_to_wasm_val(val, ty, ctx).map_err(|e| e.to_string())?;
+            let wv = js_to_wasm_val(vm, val, ty);
             Ok(vec![HostArg::from_val(&wv)])
         }
         tys => {
-            let obj = val.as_object().ok_or_else(|| {
+            val.as_handle().ok_or_else(|| {
                 "expected array-like return value for multi-value callback".to_owned()
             })?;
             let mut out = Vec::with_capacity(tys.len());
             for (i, ty) in tys.iter().enumerate() {
-                let elem = obj.get(i as u32, ctx).map_err(|e| e.to_string())?;
-                let wv = js_to_wasm_val(&elem, ty, ctx).map_err(|e| e.to_string())?;
+                let key = i.to_string();
+                let elem = vm.get_property(val, &key).map_err(|e| e.to_string())?;
+                let wv = js_to_wasm_val(vm, elem, ty);
                 out.push(HostArg::from_val(&wv));
             }
             Ok(out)
@@ -461,22 +457,21 @@ fn marshal_js_callback_reply(
 }
 
 fn invoke_with_callbacks(
+    vm: &mut Vm,
     func: Func,
     w_args: Vec<Val>,
     w_res: &mut [Val],
-    callbacks: &[JsObject],
-    ctx: &mut Context,
-) -> JsResult<()> {
-    let rt = ctx
-        .get_data::<WasmRuntimeData>()
-        .ok_or_else(|| JsNativeError::error().with_message("WebAssembly not initialized"))?
+    callbacks: &[JsValue],
+) -> EcmaResult<()> {
+    let rt = get_vm_data::<WasmRuntimeData>(vm)
+        .ok_or_else(|| type_error("WebAssembly not initialized"))?
         .clone();
     let mut store = rt
         .store
         .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("WebAssembly store re-entrancy"))?
+        .map_err(|_| type_error("WebAssembly store re-entrancy"))?
         .take()
-        .ok_or_else(|| JsNativeError::error().with_message("WebAssembly store busy"))?;
+        .ok_or_else(|| type_error("WebAssembly store busy"))?;
     let (req_tx, req_rx) = mpsc::channel();
     let (resp_tx, resp_rx) = mpsc::channel();
     store.data_mut().host = Some(HostChannel {
@@ -502,10 +497,10 @@ fn invoke_with_callbacks(
                     result_tys,
                 } => {
                     let reply = match callbacks.get(cb_id) {
-                        Some(cb) => {
+                        Some(&cb) => {
                             let js_args: Vec<JsValue> = args.iter().map(|a| a.to_js()).collect();
-                            match cb.call(&JsValue::undefined(), &js_args, ctx) {
-                                Ok(v) => marshal_js_callback_reply(&v, &result_tys, ctx),
+                            match vm.call_value(cb, js_undef(), &js_args) {
+                                Ok(v) => marshal_js_callback_reply(vm, v, &result_tys),
                                 Err(e) => Err(e.to_string()),
                             }
                         }
@@ -522,19 +517,10 @@ fn invoke_with_callbacks(
                 w_res.copy_from_slice(&out);
                 (
                     Some(st),
-                    r.map_err(|e| {
-                        JsNativeError::error()
-                            .with_message(format!("RuntimeError: {e}"))
-                            .into()
-                    }),
+                    r.map_err(|e| EcmaError::Thrown(format!("RuntimeError: {e}"))),
                 )
             }
-            Err(_) => (
-                None,
-                Err(JsNativeError::error()
-                    .with_message("wasm worker panicked")
-                    .into()),
-            ),
+            Err(_) => (None, Err(EcmaError::Thrown("wasm worker panicked".into()))),
         }
     });
     let mut restored_store = returned_store.unwrap_or_else(|| create_configured_store(&rt.engine));

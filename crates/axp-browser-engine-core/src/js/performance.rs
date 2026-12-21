@@ -1,15 +1,13 @@
 //! Monotonic `performance` API (`now`, `timeOrigin`, and User Timing marks/measures).
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::JsArray;
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
-};
-use boa_gc::GcRefCell;
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, with_bridge};
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::ecmar_rt::{
+    alloc_array, alloc_object, arg, arg_opt_str, arg_str, define_accessor, define_method,
+    define_readonly_prop, get_vm_data, get_vm_data_mut, js_num, js_str, set_prop, set_vm_data,
+    type_error,
+};
 
 const MAX_PERF_ENTRIES: usize = 1_024;
 
@@ -21,180 +19,120 @@ struct PerfEntry {
     duration: f64,
 }
 
-#[derive(Default, Trace, Finalize, JsData)]
+#[derive(Default)]
 struct PerformanceStore {
-    #[unsafe_ignore_trace]
-    entries: GcRefCell<Vec<PerfEntry>>,
+    entries: Vec<PerfEntry>,
 }
 
 /// Register `performance` on `window` and global scope.
-pub(crate) fn install_performance_api(
-    context: &mut Context,
-    window_obj: &JsObject,
-) -> JsResult<()> {
-    context.insert_data(PerformanceStore::default());
+pub(crate) fn install_performance_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
+    set_vm_data(vm, PerformanceStore::default());
 
-    let time_origin_getter = make_accessor_fn(context, "get timeOrigin", 0, perf_get_time_origin);
-    let perf_obj = ObjectInitializer::new(context)
-        .accessor(
-            js_string!("timeOrigin"),
-            Some(time_origin_getter),
-            None,
-            Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        )
-        .function(NativeFunction::from_fn_ptr(perf_now), js_string!("now"), 0)
-        .function(
-            NativeFunction::from_fn_ptr(perf_mark),
-            js_string!("mark"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(perf_measure),
-            js_string!("measure"),
-            3,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(perf_clear_marks),
-            js_string!("clearMarks"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(perf_clear_measures),
-            js_string!("clearMeasures"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(perf_get_entries),
-            js_string!("getEntries"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(perf_get_entries_by_name),
-            js_string!("getEntriesByName"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(perf_get_entries_by_type),
-            js_string!("getEntriesByType"),
-            1,
-        )
-        .build();
+    let perf_obj = alloc_object(vm)?;
+    define_accessor(
+        vm,
+        perf_obj,
+        "timeOrigin",
+        Some(Box::new(perf_get_time_origin)),
+        None,
+    )?;
+    define_method(vm, perf_obj, "now", Box::new(perf_now))?;
+    define_method(vm, perf_obj, "mark", Box::new(perf_mark))?;
+    define_method(vm, perf_obj, "measure", Box::new(perf_measure))?;
+    define_method(vm, perf_obj, "clearMarks", Box::new(perf_clear_marks))?;
+    define_method(vm, perf_obj, "clearMeasures", Box::new(perf_clear_measures))?;
+    define_method(vm, perf_obj, "getEntries", Box::new(perf_get_entries))?;
+    define_method(
+        vm,
+        perf_obj,
+        "getEntriesByName",
+        Box::new(perf_get_entries_by_name),
+    )?;
+    define_method(
+        vm,
+        perf_obj,
+        "getEntriesByType",
+        Box::new(perf_get_entries_by_type),
+    )?;
 
-    let name = js_string!("performance");
-    let val = JsValue::from(perf_obj);
-    window_obj.set(name.clone(), val.clone(), false, context)?;
-    context.register_global_property(name, val, Attribute::all())?;
+    let val = JsValue::from_handle(perf_obj);
+    set_prop(vm, window_obj, "performance", val)?;
+    vm.set_global("performance", val);
     Ok(())
 }
 
-fn perf_get_time_origin(
-    _this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let origin = with_bridge(context, |state| state.time_origin_ms())?;
-    Ok(JsValue::from(origin))
+fn perf_get_time_origin(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let origin = with_bridge(vm, |state| state.time_origin_ms())?;
+    Ok(js_num(origin))
 }
 
-fn perf_now(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let elapsed = with_bridge(context, |state| state.elapsed_ms())?;
-    Ok(JsValue::from(elapsed))
+fn perf_now(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let elapsed = with_bridge(vm, |state| state.elapsed_ms())?;
+    Ok(js_num(elapsed))
 }
 
-fn entry_to_js_object(entry: &PerfEntry, context: &mut Context) -> JsObject {
-    let attrs = Attribute::READONLY | Attribute::ENUMERABLE;
-    ObjectInitializer::new(context)
-        .property(
-            js_string!("name"),
-            JsString::from(entry.name.as_str()),
-            attrs,
-        )
-        .property(
-            js_string!("entryType"),
-            JsString::from(entry.entry_type),
-            attrs,
-        )
-        .property(
-            js_string!("startTime"),
-            JsValue::from(entry.start_time),
-            attrs,
-        )
-        .property(js_string!("duration"), JsValue::from(entry.duration), attrs)
-        .build()
+fn entry_to_js_object(entry: &PerfEntry, vm: &mut Vm) -> EcmaResult<JsValue> {
+    let obj = alloc_object(vm)?;
+    let name = js_str(vm, &entry.name)?;
+    let entry_type = js_str(vm, entry.entry_type)?;
+    define_readonly_prop(vm, obj, "name", name)?;
+    define_readonly_prop(vm, obj, "entryType", entry_type)?;
+    define_readonly_prop(vm, obj, "startTime", js_num(entry.start_time))?;
+    define_readonly_prop(vm, obj, "duration", js_num(entry.duration))?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn push_entry(context: &Context, entry: PerfEntry) -> JsResult<()> {
-    let store = context
-        .get_data::<PerformanceStore>()
-        .ok_or_else(|| JsNativeError::error().with_message("performance store not initialized"))?;
-    let mut entries = store
-        .entries
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("performance store re-entrancy error"))?;
-    if entries.len() >= MAX_PERF_ENTRIES {
-        entries.remove(0);
+fn push_entry(vm: &mut Vm, entry: PerfEntry) -> EcmaResult<()> {
+    let store = get_vm_data_mut::<PerformanceStore>(vm)
+        .ok_or_else(|| type_error("performance store not initialized"))?;
+    if store.entries.len() >= MAX_PERF_ENTRIES {
+        store.entries.remove(0);
     }
-    entries.push(entry);
+    store.entries.push(entry);
     Ok(())
 }
 
-fn find_mark_time(context: &Context, name: &str) -> JsResult<Option<f64>> {
-    let store = context
-        .get_data::<PerformanceStore>()
-        .ok_or_else(|| JsNativeError::error().with_message("performance store not initialized"))?;
-    let entries = store
+fn find_mark_time(vm: &Vm, name: &str) -> EcmaResult<Option<f64>> {
+    let store = get_vm_data::<PerformanceStore>(vm)
+        .ok_or_else(|| type_error("performance store not initialized"))?;
+    Ok(store
         .entries
-        .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("performance store re-entrancy error"))?;
-    Ok(entries
         .iter()
         .rev()
         .find(|e| e.entry_type == "mark" && e.name == name)
         .map(|e| e.start_time))
 }
 
-fn perf_mark(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let name = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+fn perf_mark(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let name = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "performance mark name")?;
-    let start_time = with_bridge(context, |state| state.elapsed_ms())?;
+    let start_time = with_bridge(vm, |state| state.elapsed_ms())?;
     let entry = PerfEntry {
         name,
         entry_type: "mark",
         start_time,
         duration: 0.0,
     };
-    push_entry(context, entry.clone())?;
-    Ok(entry_to_js_object(&entry, context).into())
+    push_entry(vm, entry.clone())?;
+    entry_to_js_object(&entry, vm)
 }
 
-fn perf_measure(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let name = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+fn perf_measure(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let name = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "performance measure name")?;
 
-    let start_time = match args.get(1) {
-        Some(v) if !v.is_undefined() && !v.is_null() => {
-            let mark_name = v.to_string(context)?.to_std_string_escaped();
-            find_mark_time(context, &mark_name)?.unwrap_or(0.0)
-        }
-        _ => 0.0,
+    let start_time = match arg_opt_str(vm, args, 1) {
+        Some(mark_name) => find_mark_time(vm, &mark_name)?.unwrap_or(0.0),
+        None => 0.0,
     };
-    let end_time = match args.get(2) {
-        Some(v) if !v.is_undefined() && !v.is_null() => {
-            let mark_name = v.to_string(context)?.to_std_string_escaped();
-            match find_mark_time(context, &mark_name)? {
-                Some(t) => t,
-                None => with_bridge(context, |state| state.elapsed_ms())?,
-            }
-        }
-        _ => with_bridge(context, |state| state.elapsed_ms())?,
+    let end_time = match arg_opt_str(vm, args, 2) {
+        Some(mark_name) => match find_mark_time(vm, &mark_name)? {
+            Some(t) => t,
+            None => with_bridge(vm, |state| state.elapsed_ms())?,
+        },
+        None => with_bridge(vm, |state| state.elapsed_ms())?,
     };
     let entry = PerfEntry {
         name,
@@ -202,24 +140,18 @@ fn perf_measure(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         start_time,
         duration: (end_time - start_time).max(0.0),
     };
-    push_entry(context, entry.clone())?;
-    Ok(entry_to_js_object(&entry, context).into())
+    push_entry(vm, entry.clone())?;
+    entry_to_js_object(&entry, vm)
 }
 
-fn clear_by_type(
-    entry_type: &'static str,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let filter_name = match args.first() {
-        Some(v) if !v.is_undefined() => Some(v.to_string(context)?.to_std_string_escaped()),
-        _ => None,
+fn clear_by_type(vm: &mut Vm, entry_type: &'static str, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let filter_name = if arg(args, 0).is_undefined() {
+        None
+    } else {
+        Some(arg_str(vm, args, 0))
     };
-    if let Some(store) = context.get_data::<PerformanceStore>() {
-        let mut entries = store.entries.try_borrow_mut().map_err(|_| {
-            JsNativeError::error().with_message("performance store re-entrancy error")
-        })?;
-        entries.retain(|e| {
+    if let Some(store) = get_vm_data_mut::<PerformanceStore>(vm) {
+        store.entries.retain(|e| {
             if e.entry_type != entry_type {
                 return true;
             }
@@ -232,75 +164,53 @@ fn clear_by_type(
     Ok(JsValue::undefined())
 }
 
-fn perf_clear_marks(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    clear_by_type("mark", args, context)
+fn perf_clear_marks(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    clear_by_type(vm, "mark", args)
 }
 
-fn perf_clear_measures(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    clear_by_type("measure", args, context)
+fn perf_clear_measures(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    clear_by_type(vm, "measure", args)
 }
 
 fn collect_entries_array(
-    context: &mut Context,
+    vm: &mut Vm,
     predicate: impl Fn(&PerfEntry) -> bool,
-) -> JsResult<JsValue> {
-    let matched: Vec<PerfEntry> = {
-        let Some(store) = context.get_data::<PerformanceStore>() else {
-            return Ok(JsArray::new(context).into());
-        };
-        let entries = store.entries.try_borrow().map_err(|_| {
-            JsNativeError::error().with_message("performance store re-entrancy error")
-        })?;
-        entries.iter().filter(|e| predicate(e)).cloned().collect()
+) -> EcmaResult<JsValue> {
+    let matched: Vec<PerfEntry> = match get_vm_data::<PerformanceStore>(vm) {
+        Some(store) => store
+            .entries
+            .iter()
+            .filter(|e| predicate(e))
+            .cloned()
+            .collect(),
+        None => return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?)),
     };
-    let array = JsArray::new(context);
+    let mut items = Vec::with_capacity(matched.len());
     for entry in &matched {
-        let obj: JsValue = entry_to_js_object(entry, context).into();
-        array.push(obj, context)?;
+        items.push(entry_to_js_object(entry, vm)?);
     }
-    Ok(array.into())
+    Ok(JsValue::from_handle(alloc_array(vm, items)?))
 }
 
-fn perf_get_entries(
-    _this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    collect_entries_array(context, |_| true)
+fn perf_get_entries(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    collect_entries_array(vm, |_| true)
 }
 
-fn perf_get_entries_by_name(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let name = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let entry_type = match args.get(1) {
-        Some(v) if !v.is_undefined() => Some(v.to_string(context)?.to_std_string_escaped()),
-        _ => None,
+fn perf_get_entries_by_name(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let name = arg_str(vm, args, 0);
+    let entry_type = if arg(args, 1).is_undefined() {
+        None
+    } else {
+        Some(arg_str(vm, args, 1))
     };
-    collect_entries_array(context, |e| {
+    collect_entries_array(vm, |e| {
         e.name == name && entry_type.as_deref().is_none_or(|t| e.entry_type == t)
     })
 }
 
-fn perf_get_entries_by_type(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let entry_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    collect_entries_array(context, |e| e.entry_type == entry_type)
+fn perf_get_entries_by_type(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let entry_type = arg_str(vm, args, 0);
+    collect_entries_array(vm, |e| e.entry_type == entry_type)
 }
 
 #[cfg(test)]

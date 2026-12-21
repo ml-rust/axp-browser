@@ -1,19 +1,23 @@
 //! Same-origin `<iframe>` lifecycle: `document.open`/`write`/`close`, child script
 //! evaluation, lifecycle listener dispatch, and parent `onload` firing.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue, Source, js_string,
-};
+use ecmar::heap::{HeapObject, JsProxy};
+use ecmar::value::HeapKind;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::dom::parse_html_chunked;
 use crate::error::CoreEngineError;
 use crate::js::backend::WatchdogTimer;
 use crate::js::dom_bridge::{DomBridgeState, with_bridge};
+use crate::js::ecmar_rt::{
+    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop, get_this_data,
+    get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_num, js_str, js_undef,
+    type_error,
+};
 use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::{
@@ -23,110 +27,96 @@ use crate::js::iframe::{
 };
 use crate::js::modules::{ImportMapModuleLoader, evaluate_module_source_with_loader};
 
-fn require_child_window_key(this: &JsValue) -> JsResult<(u32, u32)> {
-    this.as_object()
-        .and_then(|o| {
-            o.downcast_ref::<ChildWindowHandle>()
-                .map(|h| (h.doc_id, h.generation))
-        })
-        .ok_or_else(|| {
-            JsNativeError::typ()
-                .with_message("invalid child window")
-                .into()
-        })
+fn is_callable(val: JsValue) -> bool {
+    val.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            HeapKind::Function | HeapKind::NativeFn | HeapKind::Proxy
+        )
+    })
 }
 
+fn require_child_window_key(vm: &Vm, this: JsValue) -> EcmaResult<(u32, u32)> {
+    get_this_data::<ChildWindowHandle>(vm, this)
+        .map(|h| (h.doc_id, h.generation))
+        .ok_or_else(|| type_error("invalid child window"))
+}
+
+/// Register a listener on a child iframe's `window`.
 pub(crate) fn child_window_add_event_listener(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let (slot, generation) = require_child_window_key(this)?;
-    let event_type = args
-        .get_or_undefined(0)
-        .to_string(ctx)?
-        .to_std_string_escaped()
-        .to_ascii_lowercase();
-    let callback = args
-        .get_or_undefined(1)
-        .as_object()
-        .filter(|o| o.is_callable())
-        .ok_or_else(|| {
-            JsNativeError::typ().with_message("addEventListener requires a callable listener")
-        })?;
-    record_child_listener_for_key(ctx, (slot, generation), false, event_type, callback);
-    Ok(JsValue::undefined())
+) -> EcmaResult<JsValue> {
+    let (slot, generation) = require_child_window_key(vm, this)?;
+    let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+    let callback = arg(args, 1);
+    if !is_callable(callback) {
+        return Err(type_error("addEventListener requires a callable listener"));
+    }
+    record_child_listener_for_key(vm, (slot, generation), false, event_type, callback);
+    Ok(js_undef())
 }
 
-fn make_simple_event(context: &mut Context, kind: &str, target: &JsValue) -> JsValue {
-    let attrs = Attribute::READONLY | Attribute::ENUMERABLE;
-    ObjectInitializer::new(context)
-        .property(js_string!("type"), JsString::from(kind), attrs)
-        .property(js_string!("target"), target.clone(), attrs)
-        .build()
-        .into()
+fn make_simple_event(vm: &mut Vm, kind: &str, target: JsValue) -> EcmaResult<JsValue> {
+    let ev = alloc_object(vm)?;
+    let kind_val = js_str(vm, kind)?;
+    define_readonly_prop(vm, ev, "type", kind_val)?;
+    define_readonly_prop(vm, ev, "target", target)?;
+    Ok(JsValue::from_handle(ev))
 }
 
+/// Remove a listener from a child iframe's `window`.
 pub(crate) fn child_window_remove_event_listener(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let key = require_child_window_key(this)?;
-    let event_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped()
-        .to_ascii_lowercase();
-    let Some(callback) = args.get_or_undefined(1).as_object() else {
-        return Ok(JsValue::undefined());
-    };
-    if let Some(store) = context.get_data::<ChildWindowStore>()
-        && let Ok(mut map) = store.listeners.try_borrow_mut()
-        && let Some(entries) = map.get_mut(&key)
+) -> EcmaResult<JsValue> {
+    let key = require_child_window_key(vm, this)?;
+    let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+    let callback = arg(args, 1);
+    if callback.as_handle().is_none() {
+        return Ok(js_undef());
+    }
+    if let Some(store) = get_vm_data_mut::<ChildWindowStore>(vm)
+        && let Some(entries) = store.listeners.get_mut(&key)
         && let Some(pos) = entries
             .iter()
             .position(|e| !e.is_document && e.event_type == event_type && e.callback == callback)
     {
         entries.remove(pos);
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
+/// Dispatch an event to listeners registered on a child iframe's `window`.
 pub(crate) fn child_window_dispatch_event(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let key = require_child_window_key(this)?;
-    let event_val = args.get_or_undefined(0).clone();
+) -> EcmaResult<JsValue> {
+    let key = require_child_window_key(vm, this)?;
+    let event_val = arg(args, 0);
     let event_obj = event_val
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("dispatchEvent requires an Event"))?;
-    let event_type = event_obj
-        .get(js_string!("type"), context)?
-        .to_string(context)?
-        .to_std_string_escaped()
-        .to_ascii_lowercase();
-    let callbacks: Vec<JsObject> = context
-        .get_data::<ChildWindowStore>()
-        .and_then(|store| store.listeners.try_borrow().ok())
-        .and_then(|map| {
-            map.get(&key).map(|list| {
+        .as_handle()
+        .ok_or_else(|| type_error("dispatchEvent requires an Event"))?;
+    let type_val = get_prop(vm, event_obj, "type")?;
+    let event_type = vm.format_value(type_val).to_ascii_lowercase();
+    let callbacks: Vec<JsValue> = get_vm_data::<ChildWindowStore>(vm)
+        .and_then(|store| {
+            store.listeners.get(&key).map(|list| {
                 list.iter()
                     .filter(|e| !e.is_document && e.event_type == event_type)
-                    .map(|e| e.callback.clone())
+                    .map(|e| e.callback)
                     .collect()
             })
         })
         .unwrap_or_default();
     for cb in callbacks {
-        cb.call(this, std::slice::from_ref(&event_val), context)?;
+        let _ = vm.call_value(cb, this, &[event_val])?;
     }
-    let prevented = event_obj
-        .get(js_string!("defaultPrevented"), context)
-        .is_ok_and(|v| v.to_boolean());
-    Ok(JsValue::from(!prevented))
+    let prevented = get_prop(vm, event_obj, "defaultPrevented").is_ok_and(|v| vm.is_truthy(v));
+    Ok(js_bool(!prevented))
 }
 
 fn find_last_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
@@ -154,15 +144,12 @@ fn has_unclosed_script(html: &str) -> bool {
     }
 }
 
-pub(crate) fn child_doc_open(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let Some(doc_id) = read_doc_id(this) else {
-        return Ok(this.clone());
+/// Reset a child iframe's document via `document.open()`.
+pub(crate) fn child_doc_open(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(doc_id) = read_doc_id(vm, this) else {
+        return Ok(this);
     };
-    let generation = with_bridge(context, |state| {
+    let generation = with_bridge(vm, |state| {
         let child = state.child_frames.get_mut(&doc_id)?;
         child.write_buf.clear();
         child.loaded = false;
@@ -177,28 +164,24 @@ pub(crate) fn child_doc_open(
         Some(frame_gen)
     })?;
     if let Some(frame_gen) = generation
-        && let Some(store) = context.get_data::<ChildWindowStore>()
-        && let Ok(mut counts) = store.executed_script_counts.try_borrow_mut()
+        && let Some(store) = get_vm_data_mut::<ChildWindowStore>(vm)
     {
-        counts.remove(&(doc_id, frame_gen));
+        store.executed_script_counts.remove(&(doc_id, frame_gen));
     }
-    Ok(this.clone())
+    Ok(this)
 }
 
-pub(crate) fn child_doc_write(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let Some(doc_id) = read_doc_id(this) else {
-        return Ok(JsValue::undefined());
+/// Append HTML markup to a child iframe's document via `document.write()`.
+pub(crate) fn child_doc_write(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(doc_id) = read_doc_id(vm, this) else {
+        return Ok(js_undef());
     };
     let mut chunk = String::new();
-    for arg in args {
-        chunk.push_str(&arg.to_string(context)?.to_std_string_escaped());
+    for &arg_val in args {
+        chunk.push_str(&vm.format_value(arg_val));
     }
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
-    let should_flush = with_bridge(context, |state| {
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let should_flush = with_bridge(vm, |state| {
         if let Some(child) = state.child_frames.get_mut(&doc_id)
             && child.write_buf.len().saturating_add(chunk.len()) <= max_bytes
         {
@@ -210,9 +193,9 @@ pub(crate) fn child_doc_write(
         false
     })?;
     if should_flush {
-        flush_child_doc(context, doc_id, false)?;
+        flush_child_doc(vm, doc_id, false)?;
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
 enum ChildScriptEntry {
@@ -243,11 +226,11 @@ fn collect_child_scripts(parsed: &crate::dom::SlabDom) -> Vec<ChildScriptEntry> 
         .collect()
 }
 
-fn resolve_child_script_src(context: &Context, src: &str, max_bytes: usize) -> Option<String> {
+fn resolve_child_script_src(vm: &Vm, src: &str, max_bytes: usize) -> Option<String> {
     let trimmed = src.trim();
     let prefix = trimmed.get(..5)?;
     if prefix.eq_ignore_ascii_case("blob:") {
-        let (bytes, _mime) = crate::js::blob::lookup_blob(context, trimmed)?;
+        let (bytes, _mime) = crate::js::blob::lookup_blob(vm, trimmed)?;
         if bytes.len() > max_bytes {
             return None;
         }
@@ -260,8 +243,8 @@ fn resolve_child_script_src(context: &Context, src: &str, max_bytes: usize) -> O
     None
 }
 
-fn flush_child_doc(context: &mut Context, doc_id: u32, is_closing: bool) -> JsResult<()> {
-    let info = with_bridge(context, |state| {
+fn flush_child_doc(vm: &mut Vm, doc_id: u32, is_closing: bool) -> EcmaResult<()> {
+    let info = with_bridge(vm, |state| {
         let max_bytes = state.limits.max_string_bytes;
         let child = state.child_frames.get_mut(&doc_id)?;
         let html = if is_closing {
@@ -291,18 +274,21 @@ fn flush_child_doc(context: &mut Context, doc_id: u32, is_closing: bool) -> JsRe
     let Some((generation, max_bytes, scripts, complete_count)) = info else {
         return Ok(());
     };
-    let already_executed = context
-        .get_data::<ChildWindowStore>()
-        .and_then(|store| store.executed_script_counts.try_borrow().ok())
-        .and_then(|counts| counts.get(&(doc_id, generation)).copied())
+    let already_executed = get_vm_data::<ChildWindowStore>(vm)
+        .and_then(|store| {
+            store
+                .executed_script_counts
+                .get(&(doc_id, generation))
+                .copied()
+        })
         .unwrap_or(0);
     if complete_count <= already_executed {
         return Ok(());
     }
-    if let Some(store) = context.get_data::<ChildWindowStore>()
-        && let Ok(mut counts) = store.executed_script_counts.try_borrow_mut()
-    {
-        counts.insert((doc_id, generation), complete_count);
+    if let Some(store) = get_vm_data_mut::<ChildWindowStore>(vm) {
+        store
+            .executed_script_counts
+            .insert((doc_id, generation), complete_count);
     }
     let mut batch = Vec::new();
     for entry in scripts
@@ -312,7 +298,7 @@ fn flush_child_doc(context: &mut Context, doc_id: u32, is_closing: bool) -> JsRe
     {
         let source = match entry {
             ChildScriptEntry::Inline(code) => Some(code),
-            ChildScriptEntry::External(src) => resolve_child_script_src(context, &src, max_bytes),
+            ChildScriptEntry::External(src) => resolve_child_script_src(vm, &src, max_bytes),
         };
         if let Some(code) = source
             && !code.trim().is_empty()
@@ -321,81 +307,65 @@ fn flush_child_doc(context: &mut Context, doc_id: u32, is_closing: bool) -> JsRe
         }
     }
     if !batch.is_empty() {
-        eval_written_doc_scripts(context, doc_id, generation, &batch);
+        eval_written_doc_scripts(vm, doc_id, generation, &batch);
     }
     Ok(())
 }
 
-fn eval_written_doc_scripts(
-    context: &mut Context,
-    doc_id: u32,
-    generation: u32,
-    scripts: &[String],
-) {
+fn eval_written_doc_scripts(vm: &mut Vm, doc_id: u32, generation: u32, scripts: &[String]) {
     if let Some(err_msg) = crate::js::iframe_isolated::eval_written_doc_scripts_isolated(
-        context, doc_id, generation, scripts,
+        vm, doc_id, generation, scripts,
     ) {
-        let err = JsNativeError::error().with_message(err_msg).into();
-        report_child_script_error(context, doc_id, generation, err);
+        report_child_script_error(vm, doc_id, generation, &err_msg);
     }
 }
 
-fn report_child_script_error(
-    context: &mut Context,
-    doc_id: u32,
-    generation: u32,
-    err: boa_engine::JsError,
-) {
-    let Ok(child_win) = get_or_create_child_window(context, doc_id, generation) else {
+fn report_child_script_error(vm: &mut Vm, doc_id: u32, generation: u32, err_msg: &str) {
+    let Ok(child_win) = get_or_create_child_window(vm, doc_id, generation) else {
         return;
     };
-    let onerror_cb = child_win
-        .get(js_string!("onerror"), context)
+    let onerror_cb = get_prop(vm, child_win, "onerror")
         .ok()
-        .and_then(|v| v.as_object().filter(|o| o.is_callable()))
-        .or_else(|| {
-            context
-                .global_object()
-                .get(js_string!("onerror"), context)
-                .ok()
-                .and_then(|v| v.as_object().filter(|o| o.is_callable()))
-        });
+        .filter(|&v| is_callable(v))
+        .or_else(|| vm.get_global("onerror").filter(|&v| is_callable(v)));
     if let Some(cb) = onerror_cb {
-        let msg = JsValue::from(JsString::from(err.to_string()));
-        let empty = JsValue::from(js_string!(""));
-        let zero = JsValue::from(0);
-        let err_val = err.to_opaque(context);
-        let _ = cb.call(
-            &child_win.into(),
-            &[msg, empty, zero.clone(), zero, err_val],
-            context,
+        let Ok(msg) = js_str(vm, err_msg) else {
+            return;
+        };
+        let Ok(empty) = js_str(vm, "") else {
+            return;
+        };
+        let zero = js_num(0.0);
+        let _ = vm.call_value(
+            cb,
+            JsValue::from_handle(child_win),
+            &[msg, empty, zero, zero, msg],
         );
     }
 }
 
+/// Finalize a child iframe's `document.write()` buffer via `document.close()`.
 pub(crate) fn child_doc_close(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let Some(doc_id) = read_doc_id(this) else {
-        return Ok(JsValue::undefined());
+) -> EcmaResult<JsValue> {
+    let Some(doc_id) = read_doc_id(vm, this) else {
+        return Ok(js_undef());
     };
-    flush_child_doc(context, doc_id, true)?;
-    Ok(JsValue::undefined())
+    flush_child_doc(vm, doc_id, true)?;
+    Ok(js_undef())
 }
 
 fn record_child_listener_for_key(
-    context: &Context,
+    vm: &mut Vm,
     key: (u32, u32),
     is_document: bool,
     event_type: String,
-    callback: JsObject,
+    callback: JsValue,
 ) {
-    if let Some(store) = context.get_data::<ChildWindowStore>()
-        && let Ok(mut map) = store.listeners.try_borrow_mut()
-    {
-        map.entry(key).or_default().push(ChildListener {
+    if let Some(store) = get_vm_data_mut::<ChildWindowStore>(vm) {
+        store.listeners.entry(key).or_default().push(ChildListener {
             is_document,
             event_type,
             callback,
@@ -405,18 +375,18 @@ fn record_child_listener_for_key(
 
 /// Record a lifecycle listener registered on a child iframe's `document` or `window`.
 pub(crate) fn record_child_listener(
-    context: &Context,
+    vm: &mut Vm,
     iframe_slot: u32,
     is_document: bool,
     event_type: String,
-    callback: JsObject,
+    callback: JsValue,
 ) {
-    let generation = with_bridge(context, |st| {
+    let generation = with_bridge(vm, |st| {
         st.child_frames.get(&iframe_slot).map(|c| c.generation)
     });
     if let Ok(Some(frame_gen)) = generation {
         record_child_listener_for_key(
-            context,
+            vm,
             (iframe_slot, frame_gen),
             is_document,
             event_type,
@@ -425,45 +395,56 @@ pub(crate) fn record_child_listener(
     }
 }
 
+/// Evaluate JavaScript source scoped to the receiver child `window`.
 pub(crate) fn child_window_eval(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = this
-        .as_object()
-        .and_then(|o| o.downcast_ref::<ChildWindowHandle>().map(|h| h.clone()))
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid child window"))?;
-    let code = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    eval_child_script_in_context(context, handle.doc_id, handle.generation, &code)
+) -> EcmaResult<JsValue> {
+    let handle = get_this_data::<ChildWindowHandle>(vm, this)
+        .cloned()
+        .ok_or_else(|| type_error("invalid child window"))?;
+    let code = arg_str(vm, args, 0);
+    eval_child_script_in_context(vm, handle.doc_id, handle.generation, &code)
 }
 
-/// Evaluate `source` scoped to child iframe `(doc_id, generation)`.
+/// Evaluate `source` scoped to child iframe `(iframe_slot, generation)`.
 pub(crate) fn eval_child_script_in_context(
-    context: &mut Context,
-    doc_id: u32,
+    vm: &mut Vm,
+    iframe_slot: u32,
     generation: u32,
     source: &str,
-) -> JsResult<JsValue> {
-    let child_win = get_or_create_child_window(context, doc_id, generation)?;
-    let prev_doc = with_bridge(context, |state| {
-        ensure_child_frame_doc(state, doc_id, generation);
-        swap_active_doc(state, Some(doc_id))
+) -> EcmaResult<JsValue> {
+    let child_win = get_or_create_child_window(vm, iframe_slot, generation)?;
+    let child_doc = get_or_create_child_document(vm, iframe_slot, generation)?;
+    let child_loc = get_prop(vm, child_win, "location")?;
+    let prev_doc_id = with_bridge(vm, |state| {
+        ensure_child_frame_doc(state, iframe_slot, generation);
+        swap_active_doc(state, Some(iframe_slot))
     })?;
-    let global = context.global_object();
-    let slot_key = js_string!("__axp_child_win");
-    let prev_win = global.get(slot_key.clone(), context).ok();
-    global.set(slot_key.clone(), child_win, false, context)?;
-    let wrapped = format!("with (globalThis.__axp_child_win) {{\n{source}\n}}");
-    let result = context.eval(Source::from_bytes(wrapped.as_str()));
-    if let Some(prev) = prev_win {
-        let _ = global.set(slot_key, prev, false, context);
+    let prev_doc = vm.get_global("document");
+    let prev_loc = vm.get_global("location");
+    let prev_win = vm.get_global("window");
+    let prev_self = vm.get_global("self");
+    vm.set_global("document", JsValue::from_handle(child_doc));
+    vm.set_global("location", child_loc);
+    vm.set_global("window", JsValue::from_handle(child_win));
+    vm.set_global("self", JsValue::from_handle(child_win));
+    let result = vm.eval_source(source);
+    if let Some(prev) = prev_doc {
+        vm.set_global("document", prev);
     }
-    let _ = with_bridge(context, |state| {
-        let _ = swap_active_doc(state, prev_doc);
+    if let Some(prev) = prev_loc {
+        vm.set_global("location", prev);
+    }
+    if let Some(prev) = prev_win {
+        vm.set_global("window", prev);
+    }
+    if let Some(prev) = prev_self {
+        vm.set_global("self", prev);
+    }
+    let _ = with_bridge(vm, |state| {
+        let _ = swap_active_doc(state, prev_doc_id);
     });
     result
 }
@@ -475,7 +456,7 @@ pub(crate) fn eval_child_script_in_context(
 /// and restores them unconditionally afterward.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_child_module_in_context(
-    context: &mut Context,
+    vm: &mut Vm,
     iframe_slot: u32,
     generation: u32,
     entry_url: &str,
@@ -484,52 +465,40 @@ pub(crate) fn eval_child_module_in_context(
     shared: &Rc<RefCell<DomBridgeState>>,
     watchdog: Option<&WatchdogTimer>,
 ) -> Result<(), CoreEngineError> {
-    let child_win = get_or_create_child_window(context, iframe_slot, generation)
+    let child_win = get_or_create_child_window(vm, iframe_slot, generation)
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let child_doc = get_or_create_child_document(context, iframe_slot, generation)
+    let child_doc = get_or_create_child_document(vm, iframe_slot, generation)
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let child_loc = child_win
-        .get(js_string!("location"), context)
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let prev_doc_id = with_bridge(context, |state| {
+    let child_loc =
+        get_prop(vm, child_win, "location").map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    let prev_doc_id = with_bridge(vm, |state| {
         ensure_child_frame_doc(state, iframe_slot, generation);
         swap_active_doc(state, Some(iframe_slot))
     })
     .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let global = context.global_object();
-    let doc_key = js_string!("document");
-    let loc_key = js_string!("location");
-    let win_key = js_string!("window");
-    let self_key = js_string!("self");
-    let prev_doc = global.get(doc_key.clone(), context).ok();
-    let prev_loc = global.get(loc_key.clone(), context).ok();
-    let prev_win = global.get(win_key.clone(), context).ok();
-    let prev_self = global.get(self_key.clone(), context).ok();
-    let _ = global.set(doc_key.clone(), child_doc, false, context);
-    let _ = global.set(loc_key.clone(), child_loc, false, context);
-    let _ = global.set(win_key.clone(), child_win.clone(), false, context);
-    let _ = global.set(self_key.clone(), child_win, false, context);
-    let result = evaluate_module_source_with_loader(
-        source,
-        Some(entry_url),
-        loader,
-        shared,
-        context,
-        watchdog,
-    );
+    let prev_doc = vm.get_global("document");
+    let prev_loc = vm.get_global("location");
+    let prev_win = vm.get_global("window");
+    let prev_self = vm.get_global("self");
+    vm.set_global("document", JsValue::from_handle(child_doc));
+    vm.set_global("location", child_loc);
+    vm.set_global("window", JsValue::from_handle(child_win));
+    vm.set_global("self", JsValue::from_handle(child_win));
+    let result =
+        evaluate_module_source_with_loader(source, Some(entry_url), loader, shared, vm, watchdog);
     if let Some(prev) = prev_doc {
-        let _ = global.set(doc_key, prev, false, context);
+        vm.set_global("document", prev);
     }
     if let Some(prev) = prev_loc {
-        let _ = global.set(loc_key, prev, false, context);
+        vm.set_global("location", prev);
     }
     if let Some(prev) = prev_win {
-        let _ = global.set(win_key, prev, false, context);
+        vm.set_global("window", prev);
     }
     if let Some(prev) = prev_self {
-        let _ = global.set(self_key, prev, false, context);
+        vm.set_global("self", prev);
     }
-    let _ = with_bridge(context, |state| {
+    let _ = with_bridge(vm, |state| {
         let _ = swap_active_doc(state, prev_doc_id);
     });
     result
@@ -537,60 +506,59 @@ pub(crate) fn eval_child_module_in_context(
 
 /// Dispatch child `DOMContentLoaded` + child `window` `load`, then parent `<iframe>` `onload`.
 pub(crate) fn dispatch_iframe_lifecycle_and_load(
-    context: &mut Context,
+    vm: &mut Vm,
     iframe_slot: u32,
     generation: u32,
-) -> JsResult<()> {
-    let child_win = get_or_create_child_window(context, iframe_slot, generation)?;
-    let child_doc = get_or_create_child_document(context, iframe_slot, generation)?;
+) -> EcmaResult<()> {
+    let child_win = get_or_create_child_window(vm, iframe_slot, generation)?;
+    let child_doc = get_or_create_child_document(vm, iframe_slot, generation)?;
 
-    let (doc_dcl, win_load): (Vec<JsObject>, Vec<JsObject>) = context
-        .get_data::<ChildWindowStore>()
-        .and_then(|store| store.listeners.try_borrow().ok())
-        .map(|map| {
-            let Some(entries) = map.get(&(iframe_slot, generation)) else {
+    let (doc_dcl, win_load): (Vec<JsValue>, Vec<JsValue>) = get_vm_data::<ChildWindowStore>(vm)
+        .map(|store| {
+            let Some(entries) = store.listeners.get(&(iframe_slot, generation)) else {
                 return (Vec::new(), Vec::new());
             };
             let mut d = Vec::new();
             let mut w = Vec::new();
             for entry in entries {
                 if entry.is_document && entry.event_type == "domcontentloaded" {
-                    d.push(entry.callback.clone());
+                    d.push(entry.callback);
                 } else if !entry.is_document && entry.event_type == "load" {
-                    w.push(entry.callback.clone());
+                    w.push(entry.callback);
                 }
             }
             (d, w)
         })
         .unwrap_or_default();
 
-    let prev_doc = with_bridge(context, |state| swap_active_doc(state, Some(iframe_slot)))?;
-    let child_doc_val: JsValue = child_doc.into();
-    let dcl_ev = make_simple_event(context, "DOMContentLoaded", &child_doc_val);
+    let prev_doc = with_bridge(vm, |state| swap_active_doc(state, Some(iframe_slot)))?;
+    let child_doc_val = JsValue::from_handle(child_doc);
+    let dcl_ev = make_simple_event(vm, "DOMContentLoaded", child_doc_val)?;
     for cb in doc_dcl {
-        cb.call(&child_doc_val, std::slice::from_ref(&dcl_ev), context)?;
+        let _ = vm.call_value(cb, child_doc_val, &[dcl_ev])?;
     }
 
-    let child_win_val: JsValue = child_win.into();
-    let load_ev = make_simple_event(context, "load", &child_win_val);
+    let child_win_val = JsValue::from_handle(child_win);
+    let load_ev = make_simple_event(vm, "load", child_win_val)?;
     for cb in win_load {
-        cb.call(&child_win_val, std::slice::from_ref(&load_ev), context)?;
+        let _ = vm.call_value(cb, child_win_val, &[load_ev])?;
     }
-    let _ = with_bridge(context, |state| {
+    let _ = with_bridge(vm, |state| {
         let _ = swap_active_doc(state, prev_doc);
     });
-    fire_parent_iframe_onload(context, iframe_slot, generation)
+    fire_parent_iframe_onload(vm, iframe_slot, generation)
 }
 
-fn fire_parent_iframe_onload(context: &mut Context, doc_id: u32, generation: u32) -> JsResult<()> {
-    let (parent_doc_id, iframe_slot) = lookup_frame_origin(context, doc_id);
+fn fire_parent_iframe_onload(vm: &mut Vm, doc_id: u32, generation: u32) -> EcmaResult<()> {
+    let (parent_doc_id, iframe_slot) = lookup_frame_origin(vm, doc_id);
     let parent_handle = ElementHandle {
         slot: iframe_slot,
         generation,
         doc_id: parent_doc_id,
     };
-    let iframe_val: JsValue = make_element_object(parent_handle.clone(), context).into();
-    let inline_onload = with_bridge(context, |state| {
+    let iframe_obj = make_element_object(parent_handle.clone(), vm)?;
+    let iframe_val = JsValue::from_handle(iframe_obj);
+    let inline_onload = with_bridge(vm, |state| {
         let prev = swap_active_doc(state, parent_doc_id);
         let out = state
             .dom
@@ -602,20 +570,141 @@ fn fire_parent_iframe_onload(context: &mut Context, doc_id: u32, generation: u32
         out
     })?;
     if let Some(src) = inline_onload {
-        let _ = context.eval(Source::from_bytes(src.as_str()))?;
+        let _ = vm.eval_source(&src)?;
     }
-    let prop_handler = context
-        .get_data::<ChildWindowStore>()
-        .and_then(|store| store.onload_handlers.try_borrow().ok())
-        .and_then(|map| {
-            map.get(&doc_id)
-                .filter(|(g, _)| *g == generation)
-                .map(|(_, cb)| cb.clone())
-        });
+    let prop_handler = get_vm_data::<ChildWindowStore>(vm).and_then(|store| {
+        store
+            .onload_handlers
+            .get(&doc_id)
+            .filter(|(g, _)| *g == generation)
+            .map(|(_, cb)| *cb)
+    });
     if let Some(cb) = prop_handler {
-        let ev = make_simple_event(context, "load", &iframe_val);
-        cb.call(&iframe_val, std::slice::from_ref(&ev), context)?;
+        let ev = make_simple_event(vm, "load", iframe_val)?;
+        let _ = vm.call_value(cb, iframe_val, &[ev])?;
     }
-    let _ = dispatch_event_on_handle(parent_handle, "load", context)?;
+    let _ = dispatch_event_on_handle(parent_handle, "load", vm)?;
     Ok(())
+}
+
+/// Target browsing context attached to a cross-frame `parent` / `top` proxy handler.
+#[derive(Clone, Copy)]
+struct FrameProxyTarget {
+    target_doc_id: Option<u32>,
+    target_win: Handle,
+}
+
+impl HostData for FrameProxyTarget {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(JsValue::from_handle(self.target_win));
+    }
+}
+
+/// Wrap a parent or top `window` object in a `Proxy` that switches `active_doc` and
+/// window globals to the target browsing context while calling methods retrieved from it.
+pub(crate) fn wrap_frame_window_proxy(
+    vm: &mut Vm,
+    target_win: Handle,
+    target_doc_id: Option<u32>,
+) -> EcmaResult<JsValue> {
+    let data = FrameProxyTarget {
+        target_doc_id,
+        target_win,
+    };
+    let handler = install_host_data_object(vm, vm.object_proto(), data)?;
+    define_method(vm, handler, "get", Box::new(frame_proxy_get))?;
+    define_method(vm, handler, "set", Box::new(frame_proxy_set))?;
+    let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
+        target: JsValue::from_handle(target_win),
+        handler: JsValue::from_handle(handler),
+        revoked: false,
+    }))?;
+    Ok(JsValue::from_handle(proxy))
+}
+
+fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(data) = get_this_data::<FrameProxyTarget>(vm, this).copied() else {
+        return Ok(js_undef());
+    };
+    let target = arg(args, 0);
+    let key = arg_str(vm, args, 1);
+    let val = vm.get_property(target, &key)?;
+    if !is_callable(val) {
+        return Ok(val);
+    }
+    let fn_handler = install_host_data_object(vm, vm.object_proto(), data)?;
+    define_method(vm, fn_handler, "apply", Box::new(frame_proxy_fn_apply))?;
+    let wrapped = vm.heap.alloc(HeapObject::Proxy(JsProxy {
+        target: val,
+        handler: JsValue::from_handle(fn_handler),
+        revoked: false,
+    }))?;
+    Ok(JsValue::from_handle(wrapped))
+}
+
+fn frame_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let key = arg_str(vm, args, 1);
+    let val = arg(args, 2);
+    vm.set_property(target, &key, val)?;
+    Ok(js_bool(true))
+}
+
+fn frame_proxy_fn_apply(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let data = get_this_data::<FrameProxyTarget>(vm, this)
+        .copied()
+        .ok_or_else(|| type_error("invalid frame proxy target"))?;
+    let callee = arg(args, 0);
+    let raw_this = arg(args, 1);
+    let effective_this = if raw_this
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Proxy)
+    {
+        JsValue::from_handle(data.target_win)
+    } else {
+        raw_this
+    };
+    let call_args: Vec<JsValue> = match arg(args, 2).as_handle() {
+        Some(arr_h) => match vm.heap.get(arr_h) {
+            Some(HeapObject::Array(items)) => items.clone(),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let target_doc = get_prop(vm, data.target_win, "document")?;
+    let target_loc = get_prop(vm, data.target_win, "location")?;
+    let prev_doc_id = with_bridge(vm, |state| swap_active_doc(state, data.target_doc_id))?;
+    let prev_doc = vm.get_global("document");
+    let prev_loc = vm.get_global("location");
+    let prev_win = vm.get_global("window");
+    let prev_self = vm.get_global("self");
+    vm.set_global("document", target_doc);
+    vm.set_global("location", target_loc);
+    vm.set_global("window", JsValue::from_handle(data.target_win));
+    vm.set_global("self", JsValue::from_handle(data.target_win));
+    let res = vm.call_value(callee, effective_this, &call_args);
+    if let Some(prev) = prev_doc {
+        vm.set_global("document", prev);
+    }
+    if let Some(prev) = prev_loc {
+        vm.set_global("location", prev);
+    }
+    if let Some(prev) = prev_win {
+        vm.set_global("window", prev);
+    }
+    if let Some(prev) = prev_self {
+        vm.set_global("self", prev);
+    }
+    let _ = with_bridge(vm, |state| {
+        let _ = swap_active_doc(state, prev_doc_id);
+    });
+    res
 }

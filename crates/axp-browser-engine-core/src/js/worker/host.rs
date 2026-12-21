@@ -1,40 +1,40 @@
 //! Main-thread `Worker` constructor, message delivery timers, and listener management.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsValue, NativeFunction,
-    Source, Trace, js_string,
-};
-use boa_gc::GcRefCell;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Realm, Vm};
 use url::Url;
 
 use crate::js::blob::lookup_blob;
-use crate::js::dom_bridge::{make_accessor_fn, with_bridge};
+use crate::js::dom_bridge::with_bridge;
+use crate::js::ecmar_rt::{
+    alloc_object_with_proto, arg, arg_str, define_accessor, define_method, dom_exception,
+    get_this_data, get_vm_data, get_vm_data_mut, js_null, js_undef, set_prop, set_vm_data,
+    type_error,
+};
 use crate::js::fetch_api::decode_data_url;
-use crate::js::web_apis::{TimerEntry, TimerStore, make_dom_exception_error};
+use crate::js::web_apis::{TimerEntry, TimerStore};
 
 use super::runtime::{
-    MAX_WORKER_SCRIPT_BYTES, WorkerEventPayload, WorkerOutbox, build_worker_context,
-    deserialize_js_value, dispatch_to_worker_realm, drain_outbox, make_error_event,
-    make_message_event, push_outbox_event, serialize_js_value, update_listener_list,
+    MAX_WORKER_SCRIPT_BYTES, WorkerEventPayload, WorkerOutbox, build_worker_realm,
+    deserialize_js_value, dispatch_to_worker_realm, drain_outbox, is_callable, make_error_event,
+    make_message_event, push_outbox_event, serialize_js_value, update_listener_vec,
 };
 
 const MAX_WORKERS: usize = 32;
 const MAX_WORKER_IMPORT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Default, Trace, Finalize, JsData)]
+#[derive(Default)]
 struct WorkerStore {
-    #[unsafe_ignore_trace]
     active_count: Rc<Cell<usize>>,
+    proto: Option<Handle>,
 }
 
 struct WorkerInner {
-    ctx: Option<Context>,
+    realm: Option<Realm>,
     outbox: Rc<RefCell<WorkerOutbox>>,
     self_closed: bool,
     terminated: bool,
@@ -63,93 +63,113 @@ enum ScriptResolveError {
     TooLarge,
 }
 
-#[derive(Trace, Finalize, JsData)]
 struct WorkerData {
-    #[unsafe_ignore_trace]
     inner: Rc<RefCell<WorkerInner>>,
-    onmessage: GcRefCell<Option<JsObject>>,
-    onerror: GcRefCell<Option<JsObject>>,
-    msg_listeners: GcRefCell<Vec<JsObject>>,
-    err_listeners: GcRefCell<Vec<JsObject>>,
+    onmessage: RefCell<Option<JsValue>>,
+    onerror: RefCell<Option<JsValue>>,
+    msg_listeners: RefCell<Vec<JsValue>>,
+    err_listeners: RefCell<Vec<JsValue>>,
 }
 
-#[derive(Clone, Trace, Finalize)]
-struct DeliveryCapture {
-    worker_obj: JsObject,
-    #[unsafe_ignore_trace]
-    payload: Rc<WorkerEventPayload>,
+impl HostData for WorkerData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(guard) = self.onmessage.try_borrow()
+            && let Some(cb) = *guard
+        {
+            visitor(cb);
+        }
+        if let Ok(guard) = self.onerror.try_borrow()
+            && let Some(cb) = *guard
+        {
+            visitor(cb);
+        }
+        if let Ok(list) = self.msg_listeners.try_borrow() {
+            for &cb in list.iter() {
+                visitor(cb);
+            }
+        }
+        if let Ok(list) = self.err_listeners.try_borrow() {
+            for &cb in list.iter() {
+                visitor(cb);
+            }
+        }
+    }
 }
 
 /// Register the global `Worker` constructor on `window` and global scope.
-pub(crate) fn install_worker_api(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
-    context.insert_data(WorkerStore::default());
-    let ctor =
-        FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(worker_ctor))
-            .name(js_string!("Worker"))
-            .length(1)
-            .constructor(true)
-            .build();
-    window_obj.set(js_string!("Worker"), ctor.clone(), false, context)?;
-    context.register_global_property(js_string!("Worker"), ctor, Attribute::all())?;
+pub(crate) fn install_worker_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    let (ctor, proto) = vm.create_constructor(Box::new(worker_ctor))?;
+    set_vm_data(
+        vm,
+        WorkerStore {
+            active_count: Rc::new(Cell::new(0)),
+            proto: Some(proto),
+        },
+    );
+    let ctor_val = JsValue::from_handle(ctor);
+    set_prop(vm, window, "Worker", ctor_val)?;
+    vm.set_global("Worker", ctor_val);
     Ok(())
 }
 
-fn worker_ctor(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let raw_url = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let limits = with_bridge(context, |state| state.limits)?;
-    let active_count = reserve_worker_slot(context)?;
+fn worker_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let raw_url = arg_str(vm, args, 0);
+    let limits = with_bridge(vm, |state| state.limits)?;
+    let active_count = reserve_worker_slot(vm)?;
 
-    let (source, base_url) = match resolve_script_source(context, &raw_url) {
+    let (source, base_url) = match resolve_script_source(vm, &raw_url) {
         Ok(res) => res,
         Err(ScriptResolveError::NotFound) => {
             release_worker_slot(&active_count);
-            return Err(make_dom_exception_error(
-                context,
-                "Failed to construct 'Worker': script URL not found",
+            return Err(dom_exception(
                 "NetworkError",
+                "Failed to construct 'Worker': script URL not found",
             ));
         }
         Err(ScriptResolveError::TooLarge) => {
             release_worker_slot(&active_count);
-            return Err(make_dom_exception_error(
-                context,
-                "Failed to construct 'Worker': script exceeds 16 MiB limit",
+            return Err(dom_exception(
                 "QuotaExceededError",
+                "Failed to construct 'Worker': script exceeds 16 MiB limit",
             ));
         }
     };
     if source.len() > MAX_WORKER_SCRIPT_BYTES {
         release_worker_slot(&active_count);
-        return Err(make_dom_exception_error(
-            context,
-            "Failed to construct 'Worker': script exceeds 16 MiB limit",
+        return Err(dom_exception(
             "QuotaExceededError",
+            "Failed to construct 'Worker': script exceeds 16 MiB limit",
         ));
     }
 
-    let import_scripts = snapshot_import_scripts(context);
+    let import_scripts = snapshot_import_scripts(vm);
     let outbox = Rc::new(RefCell::new(WorkerOutbox::default()));
-    let mut worker_ctx =
-        match build_worker_context(limits, base_url, import_scripts, Rc::clone(&outbox)) {
-            Ok(ctx) => ctx,
+    let mut worker_realm =
+        match build_worker_realm(limits, base_url, import_scripts, Rc::clone(&outbox)) {
+            Ok(realm) => realm,
             Err(err) => {
                 release_worker_slot(&active_count);
                 return Err(err);
             }
         };
 
-    if let Err(err) = worker_ctx.eval(Source::from_bytes(source.as_str())) {
+    if let Err(err) = worker_realm.vm_mut().eval_source(&source) {
         push_outbox_event(&outbox, WorkerEventPayload::Error(err.to_string()));
-    } else if let Err(err) = worker_ctx.run_jobs() {
+    } else if let Err(err) = worker_realm.vm_mut().drain_microtasks() {
         push_outbox_event(&outbox, WorkerEventPayload::Error(err.to_string()));
     }
 
     let self_closed = outbox.try_borrow().is_ok_and(|b| b.closed);
     let mut inner_state = WorkerInner {
-        ctx: (!self_closed).then_some(worker_ctx),
+        realm: (!self_closed).then_some(worker_realm),
         outbox: Rc::clone(&outbox),
         self_closed,
         terminated: false,
@@ -161,21 +181,19 @@ fn worker_ctor(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
     }
     let inner = Rc::new(RefCell::new(inner_state));
 
-    let worker_obj = build_worker_object(context, inner);
-    schedule_deliveries(context, &worker_obj, drain_outbox(&outbox))?;
-    Ok(worker_obj.into())
+    let worker_obj = build_worker_object(vm, inner)?;
+    schedule_deliveries(vm, worker_obj, drain_outbox(&outbox))?;
+    Ok(JsValue::from_handle(worker_obj))
 }
 
-fn reserve_worker_slot(context: &mut Context) -> JsResult<Rc<Cell<usize>>> {
-    let store = context
-        .get_data::<WorkerStore>()
-        .ok_or_else(|| JsNativeError::error().with_message("worker store not initialized"))?;
+fn reserve_worker_slot(vm: &Vm) -> EcmaResult<Rc<Cell<usize>>> {
+    let store =
+        get_vm_data::<WorkerStore>(vm).ok_or_else(|| type_error("worker store not initialized"))?;
     let active = store.active_count.get();
     if active >= MAX_WORKERS {
-        return Err(make_dom_exception_error(
-            context,
-            "Maximum active workers (32) exceeded",
+        return Err(dom_exception(
             "QuotaExceededError",
+            "Maximum active workers (32) exceeded",
         ));
     }
     store.active_count.set(active.saturating_add(1));
@@ -194,14 +212,14 @@ fn bytes_to_script(bytes: &[u8]) -> Result<String, ScriptResolveError> {
 }
 
 fn resolve_script_source(
-    context: &mut Context,
+    vm: &Vm,
     raw_url: &str,
 ) -> Result<(String, Option<String>), ScriptResolveError> {
     if raw_url
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
     {
-        let (bytes, _) = lookup_blob(context, raw_url).ok_or(ScriptResolveError::NotFound)?;
+        let (bytes, _) = lookup_blob(vm, raw_url).ok_or(ScriptResolveError::NotFound)?;
         return Ok((bytes_to_script(&bytes)?, None));
     }
     if raw_url
@@ -212,7 +230,7 @@ fn resolve_script_source(
             .ok_or(ScriptResolveError::NotFound)?;
         return Ok((bytes_to_script(&resp.body_bytes)?, None));
     }
-    with_bridge(context, |state| {
+    with_bridge(vm, |state| {
         let resolved = state
             .base_url
             .as_deref()
@@ -238,8 +256,8 @@ fn resolve_script_source(
     .unwrap_or(Err(ScriptResolveError::NotFound))
 }
 
-fn snapshot_import_scripts(context: &mut Context) -> Rc<HashMap<String, String>> {
-    let map = with_bridge(context, |state| {
+fn snapshot_import_scripts(vm: &Vm) -> Rc<HashMap<String, String>> {
+    let map = with_bridge(vm, |state| {
         let mut map = HashMap::new();
         let mut used = 0usize;
         for ((method, url, body_hash, _), resp) in &state.fetch_cache {
@@ -263,80 +281,72 @@ fn snapshot_import_scripts(context: &mut Context) -> Rc<HashMap<String, String>>
     Rc::new(map)
 }
 
-fn build_worker_object(context: &mut Context, inner: Rc<RefCell<WorkerInner>>) -> JsObject {
-    let get_msg = make_accessor_fn(context, "get onmessage", 0, worker_get_onmessage);
-    let set_msg = make_accessor_fn(context, "set onmessage", 1, worker_set_onmessage);
-    let get_err = make_accessor_fn(context, "get onerror", 0, worker_get_onerror);
-    let set_err = make_accessor_fn(context, "set onerror", 1, worker_set_onerror);
-    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let data = WorkerData {
-        inner,
-        onmessage: GcRefCell::new(None),
-        onerror: GcRefCell::new(None),
-        msg_listeners: GcRefCell::new(Vec::new()),
-        err_listeners: GcRefCell::new(Vec::new()),
-    };
-    ObjectInitializer::with_native_data(data, context)
-        .accessor(js_string!("onmessage"), Some(get_msg), Some(set_msg), attrs)
-        .accessor(js_string!("onerror"), Some(get_err), Some(set_err), attrs)
-        .function(
-            NativeFunction::from_fn_ptr(worker_post_message),
-            js_string!("postMessage"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(worker_terminate),
-            js_string!("terminate"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(worker_add_event_listener),
-            js_string!("addEventListener"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(worker_remove_event_listener),
-            js_string!("removeEventListener"),
-            2,
-        )
-        .build()
+fn build_worker_object(vm: &mut Vm, inner: Rc<RefCell<WorkerInner>>) -> EcmaResult<Handle> {
+    let proto = get_vm_data::<WorkerStore>(vm).and_then(|s| s.proto);
+    let obj = alloc_object_with_proto(vm, proto)?;
+    vm.set_host_data(
+        obj,
+        Box::new(WorkerData {
+            inner,
+            onmessage: RefCell::new(None),
+            onerror: RefCell::new(None),
+            msg_listeners: RefCell::new(Vec::new()),
+            err_listeners: RefCell::new(Vec::new()),
+        }),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "onmessage",
+        Some(Box::new(worker_get_onmessage)),
+        Some(Box::new(worker_set_onmessage)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "onerror",
+        Some(Box::new(worker_get_onerror)),
+        Some(Box::new(worker_set_onerror)),
+    )?;
+    define_method(vm, obj, "postMessage", Box::new(worker_post_message))?;
+    define_method(vm, obj, "terminate", Box::new(worker_terminate))?;
+    define_method(
+        vm,
+        obj,
+        "addEventListener",
+        Box::new(worker_add_event_listener),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "removeEventListener",
+        Box::new(worker_remove_event_listener),
+    )?;
+    Ok(obj)
 }
 
 fn schedule_deliveries(
-    context: &mut Context,
-    worker_obj: &JsObject,
+    vm: &mut Vm,
+    worker_obj: Handle,
     events: Vec<WorkerEventPayload>,
-) -> JsResult<()> {
+) -> EcmaResult<()> {
     for event in events {
-        let (id, max_timers) = with_bridge(context, |state| {
+        let (id, max_timers) = with_bridge(vm, |state| {
             let next = state.next_timer_id;
             state.next_timer_id = state.next_timer_id.saturating_add(1);
             (next, state.limits.max_timers)
         })?;
-        let cap = DeliveryCapture {
-            worker_obj: worker_obj.clone(),
-            payload: Rc::new(event),
-        };
-        let native = NativeFunction::from_copy_closure_with_captures(
-            |_this, _args, c, ctx| deliver_worker_event(c, ctx),
-            cap,
-        );
-        let callback: JsObject = FunctionObjectBuilder::new(context.realm(), native)
-            .name(js_string!("workerMessageDispatch"))
-            .length(0)
-            .build()
-            .into();
-        let Some(store) = context.get_data::<TimerStore>() else {
+        let payload = Rc::new(event);
+        let callback = vm.alloc_host_fn(Box::new(move |vm, _args| {
+            deliver_worker_event(vm, worker_obj, &payload)
+        }))?;
+        let Some(store) = get_vm_data_mut::<TimerStore>(vm) else {
             return Ok(());
         };
-        let mut entries = store
-            .entries
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("timer store re-entrancy error"))?;
-        if entries.len() >= max_timers {
+        if store.entries.len() >= max_timers {
             return Ok(());
         }
-        entries.push(TimerEntry {
+        store.entries.push(TimerEntry {
             id,
             delay_ms: 0,
             interval_ms: None,
@@ -346,18 +356,25 @@ fn schedule_deliveries(
     Ok(())
 }
 
-fn deliver_worker_event(cap: &DeliveryCapture, ctx: &mut Context) -> JsResult<JsValue> {
-    let Some(data) = cap.worker_obj.downcast_ref::<WorkerData>() else {
-        return Ok(JsValue::undefined());
-    };
-    if data.inner.try_borrow().is_ok_and(|inner| inner.terminated) {
-        return Ok(JsValue::undefined());
+fn deliver_worker_event(
+    vm: &mut Vm,
+    worker_obj: Handle,
+    payload: &WorkerEventPayload,
+) -> EcmaResult<JsValue> {
+    let terminated = vm
+        .host_data::<WorkerData>(worker_obj)
+        .is_none_or(|d| d.inner.try_borrow().is_ok_and(|inner| inner.terminated));
+    if terminated {
+        return Ok(js_undef());
     }
-    let (handler, listeners, event_obj) = match cap.payload.as_ref() {
+    let (handler, listeners, event_obj) = match payload {
         WorkerEventPayload::Message(msg) => {
-            let val = deserialize_js_value(msg, ctx);
-            let ev = make_message_event(ctx, val);
-            let h = data.onmessage.try_borrow().ok().and_then(|o| o.clone());
+            let val = deserialize_js_value(vm, msg);
+            let ev = make_message_event(vm, val)?;
+            let Some(data) = vm.host_data::<WorkerData>(worker_obj) else {
+                return Ok(js_undef());
+            };
+            let h = data.onmessage.try_borrow().ok().and_then(|o| *o);
             let ls = data
                 .msg_listeners
                 .try_borrow()
@@ -366,8 +383,11 @@ fn deliver_worker_event(cap: &DeliveryCapture, ctx: &mut Context) -> JsResult<Js
             (h, ls, ev)
         }
         WorkerEventPayload::Error(message) => {
-            let ev = make_error_event(ctx, message);
-            let h = data.onerror.try_borrow().ok().and_then(|o| o.clone());
+            let ev = make_error_event(vm, message)?;
+            let Some(data) = vm.host_data::<WorkerData>(worker_obj) else {
+                return Ok(js_undef());
+            };
+            let h = data.onerror.try_borrow().ok().and_then(|o| *o);
             let ls = data
                 .err_listeners
                 .try_borrow()
@@ -376,80 +396,63 @@ fn deliver_worker_event(cap: &DeliveryCapture, ctx: &mut Context) -> JsResult<Js
             (h, ls, ev)
         }
     };
-    let this_val = JsValue::from(cap.worker_obj.clone());
-    let arg = JsValue::from(event_obj);
+    let this_val = JsValue::from_handle(worker_obj);
+    let ev_val = JsValue::from_handle(event_obj);
     if let Some(cb) = handler {
-        let _ = cb.call(&this_val, std::slice::from_ref(&arg), ctx);
+        let _ = vm.call_value(cb, this_val, &[ev_val]);
     }
     for cb in listeners {
-        let _ = cb.call(&this_val, std::slice::from_ref(&arg), ctx);
+        let _ = vm.call_value(cb, this_val, &[ev_val]);
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn worker_post_message(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
+fn worker_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let worker_obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid Worker receiver"))?;
-    let data = worker_obj
-        .downcast_ref::<WorkerData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid Worker receiver"))?;
-    let inner_rc = Rc::clone(&data.inner);
-    let msg = serialize_js_value(args.get_or_undefined(0), context);
+        .as_handle()
+        .ok_or_else(|| type_error("invalid Worker receiver"))?;
+    let inner_rc = vm
+        .host_data::<WorkerData>(worker_obj)
+        .map(|d| Rc::clone(&d.inner))
+        .ok_or_else(|| type_error("invalid Worker receiver"))?;
+    let msg = serialize_js_value(vm, arg(args, 0));
     let pending = {
         let Ok(mut inner) = inner_rc.try_borrow_mut() else {
-            return Err(JsNativeError::error()
-                .with_message("Worker re-entrancy error")
-                .into());
+            return Err(type_error("Worker re-entrancy error"));
         };
         if inner.terminated || inner.self_closed {
-            return Ok(JsValue::undefined());
+            return Ok(js_undef());
         }
         let outbox = Rc::clone(&inner.outbox);
-        if let Some(ref mut wctx) = inner.ctx {
-            dispatch_to_worker_realm(wctx, &msg, &outbox);
+        if let Some(ref mut realm) = inner.realm {
+            dispatch_to_worker_realm(realm, &msg, &outbox);
         }
         let closed = outbox.try_borrow().is_ok_and(|b| b.closed);
         if closed {
             inner.self_closed = true;
-            inner.ctx = None;
+            inner.realm = None;
             inner.release_slot();
         }
         drain_outbox(&outbox)
     };
-    schedule_deliveries(context, &worker_obj, pending)?;
-    Ok(JsValue::undefined())
+    schedule_deliveries(vm, worker_obj, pending)?;
+    Ok(js_undef())
 }
 
-fn worker_terminate(
-    this: &JsValue,
-    _args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    let Some(obj) = this.as_object() else {
-        return Ok(JsValue::undefined());
-    };
-    let Some(data) = obj.downcast_ref::<WorkerData>() else {
-        return Ok(JsValue::undefined());
-    };
-    if let Ok(mut inner) = data.inner.try_borrow_mut() {
+fn worker_terminate(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(data) = get_this_data::<WorkerData>(vm, this)
+        && let Ok(mut inner) = data.inner.try_borrow_mut()
+    {
         inner.terminated = true;
-        inner.ctx = None;
+        inner.realm = None;
         inner.release_slot();
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn get_worker_handler(this: &JsValue, is_message: bool) -> JsValue {
-    let Some(obj) = this.as_object() else {
-        return JsValue::null();
-    };
-    let Some(data) = obj.downcast_ref::<WorkerData>() else {
-        return JsValue::null();
+fn get_worker_handler(vm: &Vm, this: JsValue, is_message: bool) -> JsValue {
+    let Some(data) = get_this_data::<WorkerData>(vm, this) else {
+        return js_null();
     };
     let slot = if is_message {
         &data.onmessage
@@ -458,13 +461,12 @@ fn get_worker_handler(this: &JsValue, is_message: bool) -> JsValue {
     };
     slot.try_borrow()
         .ok()
-        .and_then(|o| o.clone())
-        .map_or_else(JsValue::null, JsValue::from)
+        .and_then(|o| *o)
+        .unwrap_or_else(js_null)
 }
 
-fn set_worker_handler(this: &JsValue, val: &JsValue, is_message: bool) {
-    let Some(obj) = this.as_object() else { return };
-    let Some(data) = obj.downcast_ref::<WorkerData>() else {
+fn set_worker_handler(vm: &Vm, this: JsValue, val: JsValue, is_message: bool) {
+    let Some(data) = get_this_data::<WorkerData>(vm, this) else {
         return;
     };
     let slot = if is_message {
@@ -473,64 +475,58 @@ fn set_worker_handler(this: &JsValue, val: &JsValue, is_message: bool) {
         &data.onerror
     };
     if let Ok(mut guard) = slot.try_borrow_mut() {
-        *guard = val.as_object().filter(JsObject::is_callable);
+        *guard = is_callable(val).then_some(val);
     }
 }
 
-fn worker_get_onmessage(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Ok(get_worker_handler(this, true))
+fn worker_get_onmessage(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(get_worker_handler(vm, this, true))
 }
-fn worker_set_onmessage(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    set_worker_handler(this, args.get_or_undefined(0), true);
-    Ok(JsValue::undefined())
+
+fn worker_set_onmessage(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    set_worker_handler(vm, this, arg(args, 0), true);
+    Ok(js_undef())
 }
-fn worker_get_onerror(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Ok(get_worker_handler(this, false))
+
+fn worker_get_onerror(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(get_worker_handler(vm, this, false))
 }
-fn worker_set_onerror(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    set_worker_handler(this, args.get_or_undefined(0), false);
-    Ok(JsValue::undefined())
+
+fn worker_set_onerror(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    set_worker_handler(vm, this, arg(args, 0), false);
+    Ok(js_undef())
 }
 
 fn update_worker_listener(
-    this: &JsValue,
+    vm: &Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
     add: bool,
-) -> JsResult<JsValue> {
-    let Some(obj) = this.as_object() else {
-        return Ok(JsValue::undefined());
+) -> EcmaResult<JsValue> {
+    let Some(data) = get_this_data::<WorkerData>(vm, this) else {
+        return Ok(js_undef());
     };
-    let Some(data) = obj.downcast_ref::<WorkerData>() else {
-        return Ok(JsValue::undefined());
-    };
-    let ty = args
-        .get_or_undefined(0)
-        .to_string(ctx)?
-        .to_std_string_escaped();
-    let Some(cb) = args.get_or_undefined(1).as_object() else {
-        return Ok(JsValue::undefined());
-    };
-    let list = match ty.as_str() {
+    let ty = arg_str(vm, args, 0);
+    let cb = arg(args, 1);
+    let list_cell = match ty.as_str() {
         "message" => &data.msg_listeners,
         "error" => &data.err_listeners,
-        _ => return Ok(JsValue::undefined()),
+        _ => return Ok(js_undef()),
     };
-    update_listener_list(list, cb, add);
-    Ok(JsValue::undefined())
+    if let Ok(mut list) = list_cell.try_borrow_mut() {
+        update_listener_vec(&mut list, cb, add);
+    }
+    Ok(js_undef())
 }
 
-fn worker_add_event_listener(
-    this: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    update_worker_listener(this, args, ctx, true)
+fn worker_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    update_worker_listener(vm, this, args, true)
 }
+
 fn worker_remove_event_listener(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    update_worker_listener(this, args, ctx, false)
+) -> EcmaResult<JsValue> {
+    update_worker_listener(vm, this, args, false)
 }

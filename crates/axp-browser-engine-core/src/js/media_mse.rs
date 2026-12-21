@@ -1,28 +1,28 @@
 //! Media Source Extensions (`MediaSource`, `SourceBuffer`, `TimeRanges`) and object URLs.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use boa_engine::object::builtins::{JsArray, JsArrayBuffer, JsTypedArray};
-use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
-};
+use ecmar::heap::HeapObject;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 pub(crate) use crate::js::blob::install_blob_api;
 use crate::js::blob::{register_blob_url, revoke_blob_url};
-use crate::js::dom_bridge::make_accessor_fn;
+use crate::js::ecmar_rt::{
+    alloc_array, alloc_object, arg, arg_f64, arg_str, define_accessor, define_method,
+    dom_exception, get_prop, get_this_data, get_vm_data_mut, install_host_data_object, js_bool,
+    js_num, js_str, js_undef, set_prop, type_error,
+};
 use crate::js::media_api::{MediaStore, can_play_mime};
-use crate::js::web_apis::make_dom_exception_error;
 
 /// Aggregate byte quota for all `SourceBuffer` appends within one `MediaSource` (`16 MiB`).
 const MAX_MSE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SOURCE_BUFFERS: usize = 16;
-const MAX_SB_LISTENERS: u64 = 32;
+const MAX_SB_LISTENERS: usize = 32;
 const MAX_SB_EVENT_TYPE_BYTES: usize = 64;
 const MAX_SB_EVENT_DEPTH: u32 = 8;
+const MAX_OBJECT_URLS: usize = 256;
 const BYTES_PER_SECOND_ESTIMATE: f64 = 65_536.0;
 const HAVE_CURRENT_DATA: u32 = 2;
 const HAVE_ENOUGH_DATA: u32 = 4;
@@ -87,281 +87,246 @@ impl MediaSourceState {
     }
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone)]
 struct MediaSourceHandle {
-    #[unsafe_ignore_trace]
     state: Rc<RefCell<MediaSourceState>>,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+impl HostData for MediaSourceHandle {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone)]
 struct SourceBufferHandle {
-    #[unsafe_ignore_trace]
     parent: Rc<RefCell<MediaSourceState>>,
-    #[unsafe_ignore_trace]
     state: Rc<RefCell<SourceBufferState>>,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+impl HostData for SourceBufferHandle {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone)]
 struct TimeRangesData {
-    #[unsafe_ignore_trace]
     ranges: Vec<(f64, f64)>,
 }
 
+impl HostData for TimeRangesData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// Register the global `MediaSource` constructor and `MediaSource.isTypeSupported`.
-pub(crate) fn install_media_source_api(
-    context: &mut Context,
-    window_obj: &JsObject,
-) -> JsResult<()> {
-    let ctor = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(ms_ctor))
-        .name(js_string!("MediaSource"))
-        .length(0)
-        .constructor(true)
-        .build();
-    let is_supported = make_accessor_fn(context, "isTypeSupported", 1, ms_is_type_supported);
-    ctor.set(js_string!("isTypeSupported"), is_supported, false, context)?;
-    window_obj.set(js_string!("MediaSource"), ctor.clone(), false, context)?;
-    context.register_global_property(js_string!("MediaSource"), ctor, Attribute::all())?;
+pub(crate) fn install_media_source_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    let (ctor_handle, _proto) = vm.create_constructor(Box::new(ms_ctor))?;
+    define_method(
+        vm,
+        ctor_handle,
+        "isTypeSupported",
+        Box::new(ms_is_type_supported),
+    )?;
+    let ctor_val = JsValue::from_handle(ctor_handle);
+    set_prop(vm, window, "MediaSource", ctor_val)?;
+    vm.set_global("MediaSource", ctor_val);
     Ok(())
 }
 
 /// Native `URL.createObjectURL(blobOrMediaSource)` implementation.
 pub(crate) fn url_create_object_url(
-    _this: &JsValue,
+    vm: &mut Vm,
+    _this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let obj = args.get_or_undefined(0).as_object().ok_or_else(|| {
-        JsNativeError::typ().with_message("createObjectURL requires Blob or MediaSource")
-    })?;
-    if let Some(url) = register_blob_url(&obj, context)? {
-        return Ok(JsString::from(url).into());
+) -> EcmaResult<JsValue> {
+    let obj = arg(args, 0)
+        .as_handle()
+        .ok_or_else(|| type_error("createObjectURL requires Blob or MediaSource"))?;
+    if let Some(url) = register_blob_url(vm, obj)? {
+        return js_str(vm, &url);
     }
-    let ms_state = obj
-        .downcast_ref::<MediaSourceHandle>()
-        .ok_or_else(|| {
-            JsNativeError::typ().with_message("createObjectURL requires Blob or MediaSource")
-        })?
+    let ms_state = vm
+        .host_data::<MediaSourceHandle>(obj)
+        .ok_or_else(|| type_error("createObjectURL requires Blob or MediaSource"))?
         .state
         .clone();
-    const MAX_OBJECT_URLS: usize = 256;
-    let url = {
-        let store = context
-            .get_data::<MediaStore>()
-            .ok_or_else(|| JsNativeError::error().with_message("media store not initialized"))?;
-        let mut map = store
-            .object_urls
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("media store re-entrancy error"))?;
-        if map.len() >= MAX_OBJECT_URLS {
-            None
-        } else {
-            let id = store.next_url_id.get().wrapping_add(1);
-            store.next_url_id.set(id);
-            let url = format!("blob:axp-media/{id}");
-            map.insert(url.clone(), ms_state);
-            Some(url)
-        }
-    };
-    let Some(url) = url else {
-        return Err(make_dom_exception_error(
-            context,
-            "Maximum number of MediaSource object URLs exceeded",
+    let store = get_vm_data_mut::<MediaStore>(vm)
+        .ok_or_else(|| type_error("media store not initialized"))?;
+    if store.object_urls.len() >= MAX_OBJECT_URLS {
+        return Err(dom_exception(
             "QuotaExceededError",
+            "Maximum number of MediaSource object URLs exceeded",
         ));
-    };
-    Ok(JsString::from(url).into())
+    }
+    store.next_url_id = store.next_url_id.wrapping_add(1);
+    let url = format!("blob:axp-media/{}", store.next_url_id);
+    store.object_urls.insert(url.clone(), ms_state);
+    js_str(vm, &url)
 }
 
 /// Native `URL.revokeObjectURL(url)` implementation.
 pub(crate) fn url_revoke_object_url(
-    _this: &JsValue,
+    vm: &mut Vm,
+    _this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let url = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    revoke_blob_url(context, &url);
-    if let Some(store) = context.get_data::<MediaStore>()
-        && let Ok(mut map) = store.object_urls.try_borrow_mut()
-    {
-        map.remove(&url);
+) -> EcmaResult<JsValue> {
+    let url = arg_str(vm, args, 0);
+    revoke_blob_url(vm, &url);
+    if let Some(store) = get_vm_data_mut::<MediaStore>(vm) {
+        store.object_urls.remove(&url);
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
 /// Build a JS `TimeRanges` object exposing `length`, `start(index)`, and `end(index)`.
-pub(crate) fn build_time_ranges_object(ranges: Vec<(f64, f64)>, context: &mut Context) -> JsObject {
-    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let len_g = make_accessor_fn(context, "get length", 0, tr_get_length);
-    ObjectInitializer::with_native_data(TimeRangesData { ranges }, context)
-        .accessor(js_string!("length"), Some(len_g), None, attrs)
-        .function(
-            NativeFunction::from_fn_ptr(tr_start),
-            js_string!("start"),
-            1,
-        )
-        .function(NativeFunction::from_fn_ptr(tr_end), js_string!("end"), 1)
-        .build()
+pub(crate) fn build_time_ranges_object(ranges: Vec<(f64, f64)>, vm: &mut Vm) -> EcmaResult<Handle> {
+    let obj = install_host_data_object(vm, vm.object_proto(), TimeRangesData { ranges })?;
+    define_accessor(vm, obj, "length", Some(Box::new(tr_get_length)), None)?;
+    define_method(vm, obj, "start", Box::new(tr_start))?;
+    define_method(vm, obj, "end", Box::new(tr_end))?;
+    Ok(obj)
 }
 
-fn tr_get_length(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid TimeRanges receiver"))?;
-    let data = obj
-        .downcast_ref::<TimeRangesData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid TimeRanges receiver"))?;
-    Ok(JsValue::from(data.ranges.len() as u32))
+fn tr_get_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let data = get_this_data::<TimeRangesData>(vm, this)
+        .ok_or_else(|| type_error("invalid TimeRanges receiver"))?;
+    Ok(js_num(data.ranges.len() as f64))
 }
 
-fn tr_bound(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-    end: bool,
-) -> JsResult<JsValue> {
-    let idx = args.get_or_undefined(0).to_u32(context)? as usize;
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid TimeRanges receiver"))?;
-    let range = obj
-        .downcast_ref::<TimeRangesData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid TimeRanges receiver"))?
+fn tr_bound(vm: &mut Vm, this: JsValue, args: &[JsValue], end: bool) -> EcmaResult<JsValue> {
+    let idx = arg_f64(vm, args, 0).unwrap_or(0.0).max(0.0) as usize;
+    let range = get_this_data::<TimeRangesData>(vm, this)
+        .ok_or_else(|| type_error("invalid TimeRanges receiver"))?
         .ranges
         .get(idx)
         .copied();
     let Some((s, e)) = range else {
-        return Err(make_dom_exception_error(
-            context,
-            "TimeRanges index out of bounds",
+        return Err(dom_exception(
             "IndexSizeError",
+            "TimeRanges index out of bounds",
         ));
     };
-    Ok(JsValue::from(if end { e } else { s }))
+    Ok(js_num(if end { e } else { s }))
 }
 
-fn tr_start(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    tr_bound(this, args, context, false)
+fn tr_start(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    tr_bound(vm, this, args, false)
 }
 
-fn tr_end(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    tr_bound(this, args, context, true)
+fn tr_end(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    tr_bound(vm, this, args, true)
 }
 
-fn ms_is_type_supported(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let mime = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    Ok(JsValue::from(!can_play_mime(&mime).is_empty()))
+fn ms_is_type_supported(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let mime = arg_str(vm, args, 0);
+    Ok(js_bool(!can_play_mime(&mime).is_empty()))
 }
 
-fn ms_ctor(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+fn ms_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let state = Rc::new(RefCell::new(MediaSourceState::default()));
-    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let ready_g = make_accessor_fn(context, "get readyState", 0, ms_get_ready_state);
-    let dur_g = make_accessor_fn(context, "get duration", 0, ms_get_duration);
-    let dur_s = make_accessor_fn(context, "set duration", 1, ms_set_duration);
-    let sbs_g = make_accessor_fn(context, "get sourceBuffers", 0, ms_get_source_buffers);
-
-    let obj = ObjectInitializer::with_native_data(MediaSourceHandle { state }, context)
-        .accessor(js_string!("readyState"), Some(ready_g), None, attrs)
-        .accessor(js_string!("duration"), Some(dur_g), Some(dur_s), attrs)
-        .accessor(js_string!("sourceBuffers"), Some(sbs_g), None, attrs)
-        .function(
-            NativeFunction::from_fn_ptr(ms_add_source_buffer),
-            js_string!("addSourceBuffer"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(ms_end_of_stream),
-            js_string!("endOfStream"),
-            0,
-        )
-        .build();
-    Ok(obj.into())
+    let obj = install_host_data_object(vm, vm.object_proto(), MediaSourceHandle { state })?;
+    define_accessor(
+        vm,
+        obj,
+        "readyState",
+        Some(Box::new(ms_get_ready_state)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "duration",
+        Some(Box::new(ms_get_duration)),
+        Some(Box::new(ms_set_duration)),
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "sourceBuffers",
+        Some(Box::new(ms_get_source_buffers)),
+        None,
+    )?;
+    define_method(vm, obj, "addSourceBuffer", Box::new(ms_add_source_buffer))?;
+    define_method(vm, obj, "endOfStream", Box::new(ms_end_of_stream))?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn ms_handle(this: &JsValue) -> JsResult<Rc<RefCell<MediaSourceState>>> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid MediaSource receiver"))?;
-    let handle = obj
-        .downcast_ref::<MediaSourceHandle>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid MediaSource receiver"))?;
-    Ok(handle.state.clone())
+fn ms_handle(vm: &Vm, this: JsValue) -> EcmaResult<Rc<RefCell<MediaSourceState>>> {
+    get_this_data::<MediaSourceHandle>(vm, this)
+        .map(|h| h.state.clone())
+        .ok_or_else(|| type_error("invalid MediaSource receiver"))
 }
 
-fn ms_get_ready_state(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    let rc = ms_handle(this)?;
-    let state = rc
+fn ms_get_ready_state(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let rc = ms_handle(vm, this)?;
+    let ready = rc
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("MediaSource re-entrancy error"))?;
-    Ok(JsString::from(state.ready_state).into())
+        .map_err(|_| type_error("MediaSource re-entrancy error"))?
+        .ready_state;
+    js_str(vm, ready)
 }
 
-fn ms_get_duration(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    let rc = ms_handle(this)?;
-    let state = rc
+fn ms_get_duration(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let rc = ms_handle(vm, this)?;
+    let dur = rc
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("MediaSource re-entrancy error"))?;
-    Ok(JsValue::from(state.duration))
+        .map_err(|_| type_error("MediaSource re-entrancy error"))?
+        .duration;
+    Ok(js_num(dur))
 }
 
-fn ms_set_duration(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let val = args.get_or_undefined(0).to_number(context)?;
-    let rc = ms_handle(this)?;
+fn ms_set_duration(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let val = arg_f64(vm, args, 0).unwrap_or(f64::NAN);
+    let rc = ms_handle(vm, this)?;
     let mut state = rc
         .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("MediaSource re-entrancy error"))?;
+        .map_err(|_| type_error("MediaSource re-entrancy error"))?;
     if val.is_finite() && val >= 0.0 {
         state.duration = val;
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn ms_get_source_buffers(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let rc = ms_handle(this)?;
-    let sbs = {
-        let state = rc
-            .try_borrow()
-            .map_err(|_| JsNativeError::error().with_message("MediaSource re-entrancy error"))?;
-        state.source_buffers.clone()
-    };
-    let arr = JsArray::new(context);
+fn ms_get_source_buffers(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let rc = ms_handle(vm, this)?;
+    let sbs = rc
+        .try_borrow()
+        .map_err(|_| type_error("MediaSource re-entrancy error"))?
+        .source_buffers
+        .clone();
+    let mut elems = Vec::with_capacity(sbs.len());
     for sb in sbs {
-        arr.push(build_source_buffer_object(rc.clone(), sb, context), context)?;
+        let obj = build_source_buffer_object(rc.clone(), sb, vm)?;
+        elems.push(JsValue::from_handle(obj));
     }
-    Ok(arr.into())
+    let arr = alloc_array(vm, elems)?;
+    Ok(JsValue::from_handle(arr))
 }
 
-fn ms_add_source_buffer(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let mime = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+fn ms_add_source_buffer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let mime = arg_str(vm, args, 0);
     if can_play_mime(&mime).is_empty() {
-        return Err(make_dom_exception_error(
-            context,
-            &format!("unsupported MIME type `{mime}`"),
+        return Err(dom_exception(
             "NotSupportedError",
+            &format!("unsupported MIME type `{mime}`"),
         ));
     }
-    let rc = ms_handle(this)?;
+    let rc = ms_handle(vm, this)?;
     let sb = Rc::new(RefCell::new(SourceBufferState {
         _mime: mime,
         byte_len: 0,
@@ -371,7 +336,7 @@ fn ms_add_source_buffer(
     let full = {
         let mut state = rc
             .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("MediaSource re-entrancy error"))?;
+            .map_err(|_| type_error("MediaSource re-entrancy error"))?;
         if state.source_buffers.len() >= MAX_SOURCE_BUFFERS {
             true
         } else {
@@ -380,91 +345,81 @@ fn ms_add_source_buffer(
         }
     };
     if full {
-        return Err(make_dom_exception_error(
-            context,
-            "Maximum number of SourceBuffers (16) exceeded",
+        return Err(dom_exception(
             "QuotaExceededError",
+            "Maximum number of SourceBuffers (16) exceeded",
         ));
     }
-    Ok(build_source_buffer_object(rc, sb, context).into())
+    let obj = build_source_buffer_object(rc, sb, vm)?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn ms_end_of_stream(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    let rc = ms_handle(this)?;
+fn ms_end_of_stream(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let rc = ms_handle(vm, this)?;
     let mut state = rc
         .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("MediaSource re-entrancy error"))?;
+        .map_err(|_| type_error("MediaSource re-entrancy error"))?;
     state.ready_state = "ended";
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
 fn build_source_buffer_object(
     parent: Rc<RefCell<MediaSourceState>>,
     state: Rc<RefCell<SourceBufferState>>,
-    context: &mut Context,
-) -> JsObject {
-    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let buf_g = make_accessor_fn(context, "get buffered", 0, sb_get_buffered);
-    let upd_g = make_accessor_fn(context, "get updating", 0, sb_get_updating);
-    ObjectInitializer::with_native_data(SourceBufferHandle { parent, state }, context)
-        .accessor(js_string!("buffered"), Some(buf_g), None, attrs)
-        .accessor(js_string!("updating"), Some(upd_g), None, attrs)
-        .function(
-            NativeFunction::from_fn_ptr(sb_append_buffer),
-            js_string!("appendBuffer"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(sb_add_event_listener),
-            js_string!("addEventListener"),
-            2,
-        )
-        .build()
+    vm: &mut Vm,
+) -> EcmaResult<Handle> {
+    let obj =
+        install_host_data_object(vm, vm.object_proto(), SourceBufferHandle { parent, state })?;
+    define_accessor(vm, obj, "buffered", Some(Box::new(sb_get_buffered)), None)?;
+    define_accessor(vm, obj, "updating", Some(Box::new(sb_get_updating)), None)?;
+    define_method(vm, obj, "appendBuffer", Box::new(sb_append_buffer))?;
+    define_method(vm, obj, "addEventListener", Box::new(sb_add_event_listener))?;
+    Ok(obj)
 }
 
-fn sb_add_event_listener(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let event_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+fn is_callable(vm: &Vm, val: JsValue) -> bool {
+    val.as_handle().is_some_and(|h| {
+        matches!(
+            vm.heap.get(h),
+            Some(HeapObject::Function(_) | HeapObject::NativeFn(_))
+        )
+    })
+}
+
+fn sb_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let event_type = arg_str(vm, args, 0);
     if event_type.len() > MAX_SB_EVENT_TYPE_BYTES {
-        return Err(make_dom_exception_error(
-            context,
+        return Err(type_error(
             "SourceBuffer event type exceeds maximum length (64 bytes)",
-            "TypeError",
         ));
     }
-    let Some(cb) = args.get_or_undefined(1).as_callable() else {
-        return Ok(JsValue::undefined());
-    };
+    let cb = arg(args, 1);
+    if !is_callable(vm, cb) {
+        return Ok(js_undef());
+    }
     let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid SourceBuffer receiver"))?;
-    let key = JsString::from(format!("__axp_sb_on_{event_type}"));
-    let arr = match obj.get(key.clone(), context)? {
-        val if val.is_object() => JsArray::from_object(
-            val.as_object()
-                .ok_or_else(|| JsNativeError::error().with_message("listener list invalid"))?,
-        )?,
+        .as_handle()
+        .ok_or_else(|| type_error("invalid SourceBuffer receiver"))?;
+    let key = format!("__axp_sb_on_{event_type}");
+    let existing = get_prop(vm, obj, &key)?;
+    let arr_handle = match existing.as_handle() {
+        Some(h) if matches!(vm.heap.get(h), Some(HeapObject::Array(_))) => h,
         _ => {
-            let created = JsArray::new(context);
-            obj.set(key, created.clone(), false, context)?;
+            let created = alloc_array(vm, Vec::new())?;
+            set_prop(vm, obj, &key, JsValue::from_handle(created))?;
             created
         }
     };
-    if arr.length(context)? >= MAX_SB_LISTENERS {
-        return Err(make_dom_exception_error(
-            context,
-            "Maximum SourceBuffer event listeners (32) exceeded",
-            "QuotaExceededError",
-        ));
+    if let Some(HeapObject::Array(items)) = vm.heap.get_mut(arr_handle) {
+        if items.len() >= MAX_SB_LISTENERS {
+            return Err(dom_exception(
+                "QuotaExceededError",
+                "Maximum SourceBuffer event listeners (32) exceeded",
+            ));
+        }
+        items.push(cb);
     }
-    arr.push(cb, context)?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
 struct EventDepthGuard {
@@ -480,15 +435,15 @@ impl Drop for EventDepthGuard {
 }
 
 fn sb_fire_event(
-    this_obj: &JsObject,
+    this_obj: Handle,
     sb_rc: &Rc<RefCell<SourceBufferState>>,
     event_type: &str,
-    context: &mut Context,
-) -> JsResult<()> {
+    vm: &mut Vm,
+) -> EcmaResult<()> {
     let depth_exceeded = {
         let mut sb = sb_rc
             .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("SourceBuffer re-entrancy error"))?;
+            .map_err(|_| type_error("SourceBuffer re-entrancy error"))?;
         if sb.event_depth >= MAX_SB_EVENT_DEPTH {
             true
         } else {
@@ -497,43 +452,34 @@ fn sb_fire_event(
         }
     };
     if depth_exceeded {
-        return Err(make_dom_exception_error(
-            context,
-            "SourceBuffer event dispatch depth exceeded",
+        return Err(dom_exception(
             "InvalidStateError",
+            "SourceBuffer event dispatch depth exceeded",
         ));
     }
     let _depth_guard = EventDepthGuard {
         state: sb_rc.clone(),
     };
-    let key = JsString::from(format!("__axp_sb_on_{event_type}"));
-    let listeners = this_obj.get(key, context)?;
-    let Some(list_obj) = listeners.as_object() else {
-        return Ok(());
+    let key = format!("__axp_sb_on_{event_type}");
+    let listeners = get_prop(vm, this_obj, &key)?;
+    let callbacks: Vec<JsValue> = match listeners.as_handle().and_then(|h| vm.heap.get(h)) {
+        Some(HeapObject::Array(arr)) => arr.clone(),
+        _ => return Ok(()),
     };
-    let len = list_obj
-        .get(js_string!("length"), context)?
-        .to_u32(context)?;
-    let event = ObjectInitializer::new(context)
-        .property(
-            js_string!("type"),
-            JsString::from(event_type),
-            Attribute::all(),
-        )
-        .build();
-    for idx in 0..len {
-        let cb = list_obj.get(idx, context)?;
-        if let Some(callable) = cb.as_callable() {
-            let _ = callable.call(&this_obj.clone().into(), &[event.clone().into()], context)?;
+    let event = alloc_object(vm)?;
+    let type_val = js_str(vm, event_type)?;
+    set_prop(vm, event, "type", type_val)?;
+    let event_val = JsValue::from_handle(event);
+    let this_val = JsValue::from_handle(this_obj);
+    for cb in callbacks {
+        if is_callable(vm, cb) {
+            let _ = vm.call_value(cb, this_val, &[event_val])?;
         }
     }
     Ok(())
 }
 
-fn sync_attached_elements_ready_state(
-    parent_rc: &Rc<RefCell<MediaSourceState>>,
-    context: &Context,
-) {
+fn sync_attached_elements_ready_state(parent_rc: &Rc<RefCell<MediaSourceState>>, vm: &mut Vm) {
     let (max_end, ended) = match parent_rc.try_borrow() {
         Ok(ms) => {
             let end = ms
@@ -553,102 +499,92 @@ fn sync_attached_elements_ready_state(
     } else {
         HAVE_CURRENT_DATA
     };
-    let Some(store) = context.get_data::<MediaStore>() else {
+    let Some(store) = get_vm_data_mut::<MediaStore>(vm) else {
         return;
     };
-    let matching_urls: Vec<String> = match store.object_urls.try_borrow() {
-        Ok(urls) => urls
-            .iter()
-            .filter(|(_, rc)| Rc::ptr_eq(rc, parent_rc))
-            .map(|(url, _)| url.clone())
-            .collect(),
-        Err(_) => return,
-    };
+    let matching_urls: Vec<String> = store
+        .object_urls
+        .iter()
+        .filter(|(_, rc)| Rc::ptr_eq(rc, parent_rc))
+        .map(|(url, _)| url.clone())
+        .collect();
     if matching_urls.is_empty() {
         return;
     }
-    if let Ok(mut elements) = store.elements.try_borrow_mut() {
-        for elem in elements.values_mut() {
-            if matching_urls.iter().any(|u| u == &elem.src) && elem.ready_state < next_state {
-                elem.ready_state = next_state;
-            }
+    for elem in store.elements.values_mut() {
+        if matching_urls.iter().any(|u| u == &elem.src) && elem.ready_state < next_state {
+            elem.ready_state = next_state;
         }
     }
 }
 
-fn sb_get_updating(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(false))
+fn sb_get_updating(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_bool(false))
 }
 
-fn sb_get_buffered(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid SourceBuffer receiver"))?;
-    let sb = obj
-        .downcast_ref::<SourceBufferHandle>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid SourceBuffer receiver"))?
+fn sb_get_buffered(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let sb = get_this_data::<SourceBufferHandle>(vm, this)
+        .ok_or_else(|| type_error("invalid SourceBuffer receiver"))?
         .state
         .clone();
     let ranges = sb
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("SourceBuffer re-entrancy error"))?
+        .map_err(|_| type_error("SourceBuffer re-entrancy error"))?
         .buffered
         .clone();
-    Ok(build_time_ranges_object(ranges, context).into())
+    let obj = build_time_ranges_object(ranges, vm)?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn buffer_byte_length(val: &JsValue, context: &mut Context) -> JsResult<usize> {
-    let Some(obj) = val.as_object() else {
-        return Err(JsNativeError::typ()
-            .with_message("appendBuffer requires ArrayBuffer or TypedArray")
-            .into());
-    };
-    if let Ok(ab) = JsArrayBuffer::from_object(obj.clone()) {
-        let data = ab
-            .data()
-            .ok_or_else(|| JsNativeError::typ().with_message("ArrayBuffer is detached"))?;
-        return Ok(data.len());
+fn buffer_byte_length(vm: &Vm, val: JsValue) -> EcmaResult<usize> {
+    let handle = val
+        .as_handle()
+        .ok_or_else(|| type_error("appendBuffer requires ArrayBuffer or TypedArray"))?;
+    match vm.heap.get(handle) {
+        Some(HeapObject::ArrayBuffer(ab)) => Ok(ab.data.len()),
+        Some(HeapObject::TypedArray(ta)) => {
+            if vm.heap.buffer_bytes(ta.buffer).is_none() {
+                return Err(type_error("ArrayBuffer is detached"));
+            }
+            Ok(ta.length.saturating_mul(ta.kind.byte_width()))
+        }
+        _ => Err(type_error(
+            "appendBuffer requires ArrayBuffer or TypedArray",
+        )),
     }
-    let typed = JsTypedArray::from_object(obj)?;
-    typed.byte_length(context)
 }
 
-fn sb_append_buffer(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let add_len = buffer_byte_length(args.get_or_undefined(0), context)?;
+fn sb_append_buffer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let add_len = buffer_byte_length(vm, arg(args, 0))?;
     let (parent_rc, sb_rc) = {
-        let obj = this
-            .as_object()
-            .ok_or_else(|| JsNativeError::typ().with_message("invalid SourceBuffer receiver"))?;
-        let handle = obj
-            .downcast_ref::<SourceBufferHandle>()
-            .ok_or_else(|| JsNativeError::typ().with_message("invalid SourceBuffer receiver"))?;
+        let handle = get_this_data::<SourceBufferHandle>(vm, this)
+            .ok_or_else(|| type_error("invalid SourceBuffer receiver"))?;
         (handle.parent.clone(), handle.state.clone())
     };
     let total_bytes = parent_rc
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("MediaSource re-entrancy error"))?
+        .map_err(|_| type_error("MediaSource re-entrancy error"))?
         .total_bytes();
     if total_bytes.saturating_add(add_len) > MAX_MSE_TOTAL_BYTES {
-        return Err(make_dom_exception_error(
-            context,
-            "SourceBuffer byte quota (16 MiB) exceeded",
+        return Err(dom_exception(
             "QuotaExceededError",
+            "SourceBuffer byte quota (16 MiB) exceeded",
         ));
     }
     let sb_obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid SourceBuffer receiver"))?;
+        .as_handle()
+        .ok_or_else(|| type_error("invalid SourceBuffer receiver"))?;
     {
         let mut sb = sb_rc
             .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("SourceBuffer re-entrancy error"))?;
+            .map_err(|_| type_error("SourceBuffer re-entrancy error"))?;
         sb.byte_len = sb.byte_len.saturating_add(add_len);
         if sb.byte_len > 0 {
             let end = (sb.byte_len as f64 / BYTES_PER_SECOND_ESTIMATE).max(0.001);
             sb.buffered = vec![(0.0, end)];
         }
     }
-    sync_attached_elements_ready_state(&parent_rc, context);
-    sb_fire_event(&sb_obj, &sb_rc, "updateend", context)?;
-    Ok(JsValue::undefined())
+    sync_attached_elements_ready_state(&parent_rc, vm);
+    sb_fire_event(sb_obj, &sb_rc, "updateend", vm)?;
+    Ok(js_undef())
 }

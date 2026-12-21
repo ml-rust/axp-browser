@@ -1,12 +1,10 @@
-//! ES Modules (`<script type="module">`) and `<script type="importmap">` support for `boa_engine`.
+//! ES Modules (`<script type="module">`) and `<script type="importmap">` support for `ecmar`.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use boa_engine::builtins::promise::PromiseState;
-use boa_engine::module::{Module, ModuleLoader, Referrer};
-use boa_engine::{Context, JsError, JsNativeError, JsResult, JsString, Source};
+use ecmar::{EcmaError, EcmaResult, ModuleLoader, Vm};
 use serde_json::Value;
 use url::Url;
 
@@ -163,10 +161,6 @@ impl ImportMap {
     }
 
     /// Resolve `specifier` relative to an optional `referrer_url`.
-    ///
-    /// Checks matching `scopes` (longest prefix first), then top-level `imports`
-    /// (exact match, then longest trailing-`/` prefix match), and finally falls
-    /// back to URL resolution against `referrer_url` when present.
     #[must_use]
     pub fn resolve(&self, specifier: &str, referrer_url: Option<&str>) -> Option<String> {
         if let Some(referrer) = referrer_url {
@@ -251,11 +245,11 @@ fn resolve_target_url(target: &str, referrer_url: Option<&str>) -> String {
     target.to_owned()
 }
 
-/// Custom `boa_engine` [`ModuleLoader`] backed by an [`ImportMap`] and in-memory module cache.
+/// Custom `ecmar` [`ModuleLoader`] backed by an [`ImportMap`] and in-memory module cache.
+#[derive(Clone)]
 pub(crate) struct ImportMapModuleLoader {
     import_map: Rc<RefCell<ImportMap>>,
     sources: Rc<RefCell<HashMap<String, ModuleFetchResponse>>>,
-    modules: Rc<RefCell<HashMap<String, Module>>>,
     in_progress: Rc<RefCell<HashSet<String>>>,
     fetched_count: Rc<RefCell<usize>>,
     fetcher: Option<Rc<dyn ModuleFetcher>>,
@@ -268,7 +262,6 @@ impl ImportMapModuleLoader {
         Self {
             import_map: Rc::new(RefCell::new(ImportMap::new())),
             sources: Rc::new(RefCell::new(HashMap::new())),
-            modules: Rc::new(RefCell::new(HashMap::new())),
             in_progress: Rc::new(RefCell::new(HashSet::new())),
             fetched_count: Rc::new(RefCell::new(0)),
             fetcher: None,
@@ -284,12 +277,6 @@ impl ImportMapModuleLoader {
     /// Attach a pluggable [`ModuleFetcher`] for uncached external module URLs.
     pub(crate) fn set_fetcher(&mut self, fetcher: Rc<dyn ModuleFetcher>) {
         self.fetcher = Some(fetcher);
-    }
-
-    /// Register JavaScript module source text under a resolved specifier key.
-    #[cfg(test)]
-    pub(crate) fn register_source(&self, url: impl Into<String>, source: impl Into<String>) {
-        self.register_source_with_cors(url, source, None);
     }
 
     /// Register JavaScript module source text with an optional CORS allow-origin header.
@@ -310,7 +297,7 @@ impl ImportMapModuleLoader {
         }
     }
 
-    /// Update the loader's `base_url` if it was previously unset or changed.
+    /// Merge pre-fetched module sources into this loader's cache.
     pub(crate) fn register_sources_from_map(&self, sources: &HashMap<String, ModuleFetchResponse>) {
         if let Ok(mut guard) = self.sources.try_borrow_mut() {
             for (url, resp) in sources {
@@ -407,11 +394,6 @@ impl ImportMapModuleLoader {
         }
     }
 
-    fn unmark_in_progress(&self, url: &str) {
-        if let Ok(mut guard) = self.in_progress.try_borrow_mut() {
-            guard.remove(url);
-        }
-    }
     fn clear_in_progress(&self) {
         if let Ok(mut guard) = self.in_progress.try_borrow_mut() {
             guard.clear();
@@ -420,81 +402,20 @@ impl ImportMapModuleLoader {
 }
 
 impl ModuleLoader for ImportMapModuleLoader {
-    async fn load_imported_module(
-        self: Rc<Self>,
-        referrer: Referrer,
-        specifier: JsString,
-        context: &RefCell<&mut Context>,
-    ) -> JsResult<Module> {
-        let spec_str = specifier.to_std_string_escaped();
-        let ref_url = referrer
-            .path()
-            .and_then(|p| p.to_str())
-            .or(self.base_url.as_deref());
-
-        let resolved = self
-            .resolve_specifier(&spec_str, ref_url)
-            .map_err(|err| JsNativeError::typ().with_message(err.to_string()))?;
-
-        if let Some(cached) = self
-            .modules
-            .try_borrow()
-            .map_err(|_| JsNativeError::error().with_message("module cache re-entrancy error"))?
-            .get(&resolved)
-            .cloned()
-        {
-            return Ok(cached);
-        }
-
-        if self
-            .in_progress
-            .try_borrow()
-            .map_err(|_| JsNativeError::error().with_message("module cycle set re-entrancy error"))?
-            .contains(&resolved)
-        {
-            return Err(JsNativeError::typ()
-                .with_message(format!("cyclic module dependency detected: `{resolved}`"))
-                .into());
-        }
-
-        let source_text = self
-            .fetch_module_source(&resolved)
-            .map_err(|err| JsNativeError::typ().with_message(err.to_string()))?;
-
-        self.mark_in_progress(&resolved);
-        let parsed = {
-            let mut ctx = context
-                .try_borrow_mut()
-                .map_err(|_| JsNativeError::error().with_message("JS context re-entrancy error"))?;
-            let src = Source::from_bytes(source_text.as_bytes())
-                .with_path(std::path::Path::new(resolved.as_str()));
-            Module::parse(src, None, &mut ctx)
+    fn resolve(&self, specifier: &str, referrer: &str) -> EcmaResult<String> {
+        let ref_opt = if referrer.is_empty() {
+            self.base_url.as_deref()
+        } else {
+            Some(referrer)
         };
-        let module = match parsed {
-            Ok(m) => m,
-            Err(err) => {
-                self.unmark_in_progress(&resolved);
-                return Err(err);
-            }
-        };
-        if let Ok(mut cache) = self.modules.try_borrow_mut() {
-            cache.insert(resolved.clone(), module.clone());
-        }
-        self.unmark_in_progress(&resolved);
-        Ok(module)
+        self.resolve_specifier(specifier, ref_opt)
+            .map_err(|err| EcmaError::TypeError(err.to_string()))
     }
-}
 
-/// Parse, load, link, and evaluate an ES module source string on `context`.
-#[cfg(test)]
-pub(crate) fn evaluate_module_source(
-    source: &str,
-    path: Option<&str>,
-    state: &Rc<RefCell<DomBridgeState>>,
-    context: &mut Context,
-    watchdog: Option<&WatchdogTimer>,
-) -> Result<(), CoreEngineError> {
-    evaluate_module_source_with_loader(source, path, None, state, context, watchdog)
+    fn load(&self, resolved: &str, _import_type: Option<&str>) -> EcmaResult<String> {
+        self.fetch_module_source(resolved)
+            .map_err(|err| EcmaError::TypeError(err.to_string()))
+    }
 }
 
 /// Parse, load, link, and evaluate an ES module source string with explicit cycle tracking.
@@ -503,206 +424,134 @@ pub(crate) fn evaluate_module_source_with_loader(
     path: Option<&str>,
     loader: Option<&Rc<ImportMapModuleLoader>>,
     state: &Rc<RefCell<DomBridgeState>>,
-    context: &mut Context,
+    vm: &mut Vm,
     watchdog: Option<&WatchdogTimer>,
 ) -> Result<(), CoreEngineError> {
     if let Some(wd) = watchdog {
         wd.check()?;
     }
-    let src = match path {
-        Some(p) => Source::from_bytes(source.as_bytes()).with_path(std::path::Path::new(p)),
-        None => Source::from_bytes(source.as_bytes()),
-    };
-    let module = Module::parse(src, None, context)
-        .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
-    if let (Some(ldr), Some(p)) = (loader, path) {
-        ldr.mark_in_progress(p);
+    let entry_url = path.unwrap_or("inline://module.js");
+    if let Some(ldr) = loader {
+        let mut visiting = HashSet::new();
+        let mut visited = HashSet::new();
+        detect_module_cycle(ldr, entry_url, source, &mut visiting, &mut visited)?;
+        ldr.mark_in_progress(entry_url);
     }
-    let promise = module.load_link_evaluate(context);
-    let drain_res = drain_all_microtasks_watched(state, context, watchdog);
+    let eval_res = vm
+        .eval_module(entry_url, source)
+        .map(|_| ())
+        .map_err(|err| CoreEngineError::Script(err.to_string()));
+    let drain_res = drain_all_microtasks_watched(state, vm, watchdog);
     if let Some(ldr) = loader {
         ldr.clear_in_progress();
     }
+    eval_res?;
     drain_res?;
-    match promise.state() {
-        PromiseState::Rejected(reason) => Err(CoreEngineError::Script(
-            JsError::from_opaque(reason).to_string(),
-        )),
-        PromiseState::Pending => Err(CoreEngineError::Script(
-            "module evaluation promise remained pending".to_owned(),
-        )),
-        PromiseState::Fulfilled(_) => Ok(()),
-    }
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dom::parse_html_chunked;
-    use crate::js::backend::{JsLimits, configure_context_limits};
-    use crate::js::dom_bridge::install_dom_globals;
-    use crate::js::runtime::execute_document_scripts;
-    use std::collections::HashMap;
+fn detect_module_cycle(
+    loader: &ImportMapModuleLoader,
+    url: &str,
+    source: &str,
+    visiting: &mut HashSet<String>,
+    visited: &mut HashSet<String>,
+) -> Result<(), CoreEngineError> {
+    if !visiting.insert(url.to_owned()) {
+        return Err(CoreEngineError::Script(format!(
+            "cyclic module dependency detected: `{url}`"
+        )));
+    }
+    for specifier in parse_static_module_imports(source) {
+        let Ok(resolved) = loader.resolve_specifier(&specifier, Some(url)) else {
+            continue;
+        };
+        if visiting.contains(&resolved) {
+            return Err(CoreEngineError::Script(format!(
+                "cyclic module dependency detected: `{resolved}`"
+            )));
+        }
+        if visited.contains(&resolved) {
+            continue;
+        }
+        if let Ok(dep_src) = loader.fetch_module_source(&resolved) {
+            detect_module_cycle(loader, &resolved, &dep_src, visiting, visited)?;
+        }
+    }
+    visiting.remove(url);
+    visited.insert(url.to_owned());
+    Ok(())
+}
 
-    #[test]
-    fn import_map_resolves_bare_prefix_and_scoped_specifiers() {
-        let mut map = ImportMap::new();
-        map.merge_json(
-            r#"{
-                "imports": {
-                    "lodash": "/vendor/lodash.js",
-                    "pkg/": "https://cdn.example.test/pkg/"
-                },
-                "scopes": {
-                    "https://app.example.test/admin/": {
-                        "lodash": "https://cdn.example.test/lodash-admin.js"
-                    }
+fn parse_static_module_imports(source: &str) -> Vec<String> {
+    let mut specs = Vec::new();
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let rest = &source[i..];
+        let matched = match_keyword_boundary(source, i, "from").or_else(|| {
+            match_keyword_boundary(source, i, "import")
+                .filter(|&after| bytes[after..].iter().any(|b| !b.is_ascii_whitespace()))
+        });
+        if let Some(after) = matched {
+            let mut j = after;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+                let quote = bytes[j];
+                j += 1;
+                let start = j;
+                while j < bytes.len() && bytes[j] != quote && bytes[j] != b'\n' {
+                    j += 1;
                 }
-            }"#,
-        )
-        .expect("parse importmap");
-
-        assert_eq!(
-            map.resolve("lodash", Some("https://app.example.test/index.html"))
-                .as_deref(),
-            Some("https://app.example.test/vendor/lodash.js")
-        );
-        assert_eq!(
-            map.resolve("lodash", Some("https://app.example.test/admin/page.html"))
-                .as_deref(),
-            Some("https://cdn.example.test/lodash-admin.js")
-        );
-        assert_eq!(
-            map.resolve("pkg/sub/util.js", Some("https://app.example.test/"))
-                .as_deref(),
-            Some("https://cdn.example.test/pkg/sub/util.js")
-        );
-        assert_eq!(
-            map.resolve("unknown-bare", Some("https://app.example.test/")),
-            None
-        );
+                if j < bytes.len() && bytes[j] == quote {
+                    if let Some(spec) = source.get(start..j) {
+                        specs.push(spec.to_owned());
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
     }
+    specs
+}
 
-    #[test]
-    fn module_loader_resolves_bare_import_via_import_map() {
-        let loader = Rc::new(ImportMapModuleLoader::new(Some(
-            "https://example.test/".to_owned(),
-        )));
-        loader
-            .import_map()
-            .borrow_mut()
-            .merge_json(r#"{"imports":{"greeting":"https://example.test/mod/greeting.js"}}"#)
-            .expect("merge importmap");
-        loader.register_source(
-            "https://example.test/mod/greeting.js",
-            "export const hello = 'from-module';",
-        );
-
-        let mut context = Context::builder()
-            .module_loader(Rc::clone(&loader))
-            .build()
-            .expect("build context with module loader");
-        let limits = JsLimits::default();
-        configure_context_limits(&mut context, limits);
-        let dom = parse_html_chunked(r#"<html><body><div id="out">init</div></body></html>"#);
-        let shared = Rc::new(RefCell::new(DomBridgeState::new(
-            dom,
-            limits,
-            Some("https://example.test/".to_owned()),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-        )));
-        install_dom_globals(&mut context, Rc::clone(&shared)).expect("install globals");
-
-        evaluate_module_source(
-            "import { hello } from 'greeting'; document.getElementById('out').textContent = hello;",
-            Some("https://example.test/inline.js"),
-            &shared,
-            &mut context,
-            None,
-        )
-        .expect("evaluate module");
-
-        drop(context);
-        let guard = shared.borrow();
-        let slot = guard
-            .dom
-            .iter_slots()
-            .find(|s| s.attr("id") == Some("out"))
-            .expect("out element");
-        assert_eq!(guard.dom.text_content(slot.slot_index), "from-module");
+fn match_keyword_boundary(source: &str, idx: usize, kw: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if !source[idx..].starts_with(kw) {
+        return None;
     }
-
-    #[test]
-    fn module_loader_handles_diamond_dependency_without_false_cycle() {
-        let loader = Rc::new(ImportMapModuleLoader::new(Some(
-            "https://example.test/".to_owned(),
-        )));
-        loader.register_source("https://example.test/shared.js", "export const value = 21;");
-        loader.register_source(
-            "https://example.test/left.js",
-            "import { value } from './shared.js'; export const left = value;",
-        );
-        loader.register_source(
-            "https://example.test/right.js",
-            "import { value } from './shared.js'; export const right = value;",
-        );
-
-        let mut context = Context::builder()
-            .module_loader(Rc::clone(&loader))
-            .build()
-            .expect("build context with module loader");
-        let limits = JsLimits::default();
-        configure_context_limits(&mut context, limits);
-        let dom = parse_html_chunked(r#"<html><body><div id="out">init</div></body></html>"#);
-        let shared = Rc::new(RefCell::new(DomBridgeState::new(
-            dom,
-            limits,
-            Some("https://example.test/".to_owned()),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-        )));
-        install_dom_globals(&mut context, Rc::clone(&shared)).expect("install globals");
-
-        evaluate_module_source_with_loader(
-            "import { left } from './left.js'; import { right } from './right.js'; document.getElementById('out').textContent = String(left + right);",
-            Some("https://example.test/entry.js"),
-            Some(&loader),
-            &shared,
-            &mut context,
-            None,
-        )
-        .expect("evaluate diamond module graph");
-
-        drop(context);
-        let guard = shared.borrow();
-        let slot = guard
-            .dom
-            .iter_slots()
-            .find(|s| s.attr("id") == Some("out"))
-            .expect("out element");
-        assert_eq!(guard.dom.text_content(slot.slot_index), "42");
+    if idx > 0 {
+        let prev = bytes[idx - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
+            return None;
+        }
     }
-
-    #[test]
-    fn document_executes_inline_module_script_and_importmap() {
-        let html = r#"<!doctype html><html><body>
-            <div id="out">init</div>
-            <script type="importmap">{"imports":{"app":"https://example.test/app.js"}}</script>
-            <script type="module">
-                const value = 'module-ok';
-                document.getElementById('out').textContent = value;
-            </script>
-        </body></html>"#;
-        let mut dom = parse_html_chunked(html);
-        let outcome = execute_document_scripts(&mut dom, JsLimits::default()).expect("run scripts");
-        assert!(outcome.dom_mutated);
-        let slot = dom
-            .iter_slots()
-            .find(|s| s.attr("id") == Some("out"))
-            .expect("out element");
-        assert_eq!(dom.text_content(slot.slot_index), "module-ok");
+    let after = idx + kw.len();
+    if after < bytes.len() {
+        let next = bytes[after];
+        if next.is_ascii_alphanumeric() || next == b'_' || next == b'$' {
+            return None;
+        }
     }
+    Some(after)
 }

@@ -1,18 +1,17 @@
 //! Zero-network constructor surfaces for `EventSource` and `WebSocket`.
 
-use std::cell::Cell;
+use std::any::Any;
 
-use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
-};
-use boa_gc::GcRefCell;
+use ecmar::heap::HeapObject;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use url::Url;
 
-use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, with_bridge};
-use crate::js::web_apis::make_dom_exception_error;
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::ecmar_rt::{
+    arg, arg_str, define_accessor, define_method, define_readonly_prop, get_this_data,
+    get_this_data_mut, install_host_data_object, js_null, js_num, js_str, js_undef, set_prop,
+    throw_dom_exception, type_error,
+};
 
 const ES_CONNECTING: i32 = 0;
 const ES_OPEN: i32 = 1;
@@ -25,401 +24,295 @@ const WS_CLOSED: i32 = 3;
 
 const MAX_LISTENERS: usize = 64;
 
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone)]
 struct SimpleListener {
     event_type: String,
-    callback: JsObject,
+    callback: JsValue,
 }
 
-#[derive(Trace, Finalize, JsData)]
 struct EventSourceData {
-    #[unsafe_ignore_trace]
     url: String,
-    #[unsafe_ignore_trace]
-    ready_state: Cell<i32>,
-    listeners: GcRefCell<Vec<SimpleListener>>,
+    ready_state: i32,
+    listeners: Vec<SimpleListener>,
 }
 
-#[derive(Trace, Finalize, JsData)]
+impl HostData for EventSourceData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for listener in &self.listeners {
+            visitor(listener.callback);
+        }
+    }
+}
+
 struct WebSocketData {
-    #[unsafe_ignore_trace]
     url: String,
-    #[unsafe_ignore_trace]
-    ready_state: Cell<i32>,
-    listeners: GcRefCell<Vec<SimpleListener>>,
+    ready_state: i32,
+    listeners: Vec<SimpleListener>,
+}
+
+impl HostData for WebSocketData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for listener in &self.listeners {
+            visitor(listener.callback);
+        }
+    }
 }
 
 /// Register `EventSource` and `WebSocket` constructors on `window_obj` and globals.
-pub(crate) fn install_realtime_apis(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
-    let es_ctor: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(event_source_ctor),
-    )
-    .name(js_string!("EventSource"))
-    .length(1)
-    .constructor(true)
-    .build()
-    .into();
-    es_ctor.set(js_string!("CONNECTING"), ES_CONNECTING, false, context)?;
-    es_ctor.set(js_string!("OPEN"), ES_OPEN, false, context)?;
-    es_ctor.set(js_string!("CLOSED"), ES_CLOSED, false, context)?;
-    window_obj.set(js_string!("EventSource"), es_ctor.clone(), false, context)?;
-    context.register_global_property(js_string!("EventSource"), es_ctor, Attribute::all())?;
+pub(crate) fn install_realtime_apis(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
+    let es_ctor = vm.alloc_host_method(Box::new(event_source_ctor))?;
+    if let Some(es_handle) = es_ctor.as_handle() {
+        set_prop(vm, es_handle, "CONNECTING", js_num(ES_CONNECTING as f64))?;
+        set_prop(vm, es_handle, "OPEN", js_num(ES_OPEN as f64))?;
+        set_prop(vm, es_handle, "CLOSED", js_num(ES_CLOSED as f64))?;
+    }
+    set_prop(vm, window_obj, "EventSource", es_ctor)?;
+    vm.set_global("EventSource", es_ctor);
 
-    let ws_ctor: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(web_socket_ctor),
-    )
-    .name(js_string!("WebSocket"))
-    .length(1)
-    .constructor(true)
-    .build()
-    .into();
-    ws_ctor.set(js_string!("CONNECTING"), WS_CONNECTING, false, context)?;
-    ws_ctor.set(js_string!("OPEN"), WS_OPEN, false, context)?;
-    ws_ctor.set(js_string!("CLOSING"), WS_CLOSING, false, context)?;
-    ws_ctor.set(js_string!("CLOSED"), WS_CLOSED, false, context)?;
-    window_obj.set(js_string!("WebSocket"), ws_ctor.clone(), false, context)?;
-    context.register_global_property(js_string!("WebSocket"), ws_ctor, Attribute::all())?;
+    let ws_ctor = vm.alloc_host_method(Box::new(web_socket_ctor))?;
+    if let Some(ws_handle) = ws_ctor.as_handle() {
+        set_prop(vm, ws_handle, "CONNECTING", js_num(WS_CONNECTING as f64))?;
+        set_prop(vm, ws_handle, "OPEN", js_num(WS_OPEN as f64))?;
+        set_prop(vm, ws_handle, "CLOSING", js_num(WS_CLOSING as f64))?;
+        set_prop(vm, ws_handle, "CLOSED", js_num(WS_CLOSED as f64))?;
+    }
+    set_prop(vm, window_obj, "WebSocket", ws_ctor)?;
+    vm.set_global("WebSocket", ws_ctor);
     Ok(())
 }
 
+fn is_callable(vm: &Vm, val: JsValue) -> bool {
+    val.as_handle().is_some_and(|handle| {
+        matches!(
+            vm.heap.get(handle),
+            Some(HeapObject::Function(_) | HeapObject::NativeFn(_))
+        )
+    })
+}
+
 fn validate_url(
+    vm: &mut Vm,
     raw: &str,
     allowed_schemes: &[&str],
     api_name: &str,
-    context: &mut Context,
-) -> JsResult<String> {
-    let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
+) -> EcmaResult<String> {
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(raw, max_bytes, api_name)?;
-    let base_url = with_bridge(context, |state| state.base_url.clone())?;
-    let parsed = Url::parse(raw)
-        .or_else(|_| {
-            base_url
-                .as_deref()
-                .ok_or(url::ParseError::RelativeUrlWithoutBase)
-                .and_then(Url::parse)
-                .and_then(|base| base.join(raw))
-        })
-        .map_err(|_| {
-            make_dom_exception_error(
-                context,
-                &format!("Failed to construct '{api_name}': invalid URL '{raw}'"),
+    let base_url = with_bridge(vm, |state| state.base_url.clone())?;
+    let parsed = match Url::parse(raw).or_else(|_| {
+        base_url
+            .as_deref()
+            .ok_or(url::ParseError::RelativeUrlWithoutBase)
+            .and_then(Url::parse)
+            .and_then(|base| base.join(raw))
+    }) {
+        Ok(p) => p,
+        Err(_) => {
+            return Err(throw_dom_exception(
+                vm,
                 "SyntaxError",
-            )
-        })?;
+                &format!("Failed to construct '{api_name}': invalid URL '{raw}'"),
+            ));
+        }
+    };
     if !allowed_schemes.contains(&parsed.scheme()) {
-        return Err(make_dom_exception_error(
-            context,
+        return Err(throw_dom_exception(
+            vm,
+            "SyntaxError",
             &format!(
                 "Failed to construct '{api_name}': unsupported scheme '{}'",
                 parsed.scheme()
             ),
-            "SyntaxError",
         ));
     }
     Ok(parsed.to_string())
 }
 
-fn event_source_ctor(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let raw_url = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let url = validate_url(&raw_url, &["http", "https"], "EventSource", context)?;
+fn event_source_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let raw_url = arg_str(vm, args, 0);
+    let url = validate_url(vm, &raw_url, &["http", "https"], "EventSource")?;
     let data = EventSourceData {
-        url: url.clone(),
-        ready_state: Cell::new(ES_CONNECTING),
-        listeners: GcRefCell::new(Vec::new()),
+        url,
+        ready_state: ES_CONNECTING,
+        listeners: Vec::new(),
     };
-    let rs_get = make_accessor_fn(context, "get readyState", 0, es_get_ready_state);
-    let url_get = make_accessor_fn(context, "get url", 0, es_get_url);
-    let acc_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let handler_attrs = Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let const_attrs = Attribute::READONLY | Attribute::ENUMERABLE;
-
-    let obj = ObjectInitializer::with_native_data(data, context)
-        .property(js_string!("CONNECTING"), ES_CONNECTING, const_attrs)
-        .property(js_string!("OPEN"), ES_OPEN, const_attrs)
-        .property(js_string!("CLOSED"), ES_CLOSED, const_attrs)
-        .accessor(js_string!("readyState"), Some(rs_get), None, acc_attrs)
-        .accessor(js_string!("url"), Some(url_get), None, acc_attrs)
-        .property(js_string!("onopen"), JsValue::null(), handler_attrs)
-        .property(js_string!("onmessage"), JsValue::null(), handler_attrs)
-        .property(js_string!("onerror"), JsValue::null(), handler_attrs)
-        .function(
-            NativeFunction::from_fn_ptr(es_close),
-            js_string!("close"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(es_add_listener),
-            js_string!("addEventListener"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(es_remove_listener),
-            js_string!("removeEventListener"),
-            2,
-        )
-        .build();
-    Ok(obj.into())
+    let obj = install_host_data_object(vm, vm.object_proto(), data)?;
+    define_readonly_prop(vm, obj, "CONNECTING", js_num(ES_CONNECTING as f64))?;
+    define_readonly_prop(vm, obj, "OPEN", js_num(ES_OPEN as f64))?;
+    define_readonly_prop(vm, obj, "CLOSED", js_num(ES_CLOSED as f64))?;
+    define_accessor(
+        vm,
+        obj,
+        "readyState",
+        Some(Box::new(es_get_ready_state)),
+        None,
+    )?;
+    define_accessor(vm, obj, "url", Some(Box::new(es_get_url)), None)?;
+    set_prop(vm, obj, "onopen", js_null())?;
+    set_prop(vm, obj, "onmessage", js_null())?;
+    set_prop(vm, obj, "onerror", js_null())?;
+    define_method(vm, obj, "close", Box::new(es_close))?;
+    define_method(vm, obj, "addEventListener", Box::new(es_add_listener))?;
+    define_method(vm, obj, "removeEventListener", Box::new(es_remove_listener))?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn es_get_ready_state(
-    this: &JsValue,
-    _args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    let rs = this
-        .as_object()
-        .and_then(|o| {
-            o.downcast_ref::<EventSourceData>()
-                .map(|d| d.ready_state.get())
-        })
-        .unwrap_or(ES_CLOSED);
-    Ok(JsValue::from(rs))
+fn es_get_ready_state(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let rs = get_this_data::<EventSourceData>(vm, this).map_or(ES_CLOSED, |d| d.ready_state);
+    Ok(js_num(rs as f64))
 }
 
-fn es_get_url(this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    let url = this
-        .as_object()
-        .and_then(|o| o.downcast_ref::<EventSourceData>().map(|d| d.url.clone()))
+fn es_get_url(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let url = get_this_data::<EventSourceData>(vm, this)
+        .map(|d| d.url.clone())
         .unwrap_or_default();
-    Ok(JsString::from(url).into())
+    js_str(vm, &url)
 }
 
-fn es_close(this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    if let Some(obj) = this.as_object()
-        && let Some(data) = obj.downcast_ref::<EventSourceData>()
-    {
-        data.ready_state.set(ES_CLOSED);
+fn es_close(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(data) = get_this_data_mut::<EventSourceData>(vm, this) {
+        data.ready_state = ES_CLOSED;
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn es_add_listener(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let event_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped()
-        .to_ascii_lowercase();
-    let Some(cb) = args
-        .get_or_undefined(1)
-        .as_object()
-        .filter(|o| o.is_callable())
-    else {
-        return Err(JsNativeError::typ()
-            .with_message("addEventListener requires a callable")
-            .into());
-    };
-    if let Some(obj) = this.as_object()
-        && let Some(data) = obj.downcast_ref::<EventSourceData>()
-    {
-        let mut listeners = data
-            .listeners
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("listener re-entrancy error"))?;
-        if listeners.len() < MAX_LISTENERS {
-            listeners.push(SimpleListener {
-                event_type,
-                callback: cb,
-            });
-        }
+fn es_add_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+    let cb = arg(args, 1);
+    if !is_callable(vm, cb) {
+        return Err(type_error("addEventListener requires a callable"));
     }
-    Ok(JsValue::undefined())
+    if let Some(data) = get_this_data_mut::<EventSourceData>(vm, this)
+        && data.listeners.len() < MAX_LISTENERS
+    {
+        data.listeners.push(SimpleListener {
+            event_type,
+            callback: cb,
+        });
+    }
+    Ok(js_undef())
 }
 
-fn es_remove_listener(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let event_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped()
-        .to_ascii_lowercase();
-    let Some(cb) = args.get_or_undefined(1).as_object() else {
-        return Ok(JsValue::undefined());
-    };
-    if let Some(obj) = this.as_object()
-        && let Some(data) = obj.downcast_ref::<EventSourceData>()
-    {
-        let mut listeners = data
+fn es_remove_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+    let cb = arg(args, 1);
+    if let Some(data) = get_this_data_mut::<EventSourceData>(vm, this)
+        && let Some(pos) = data
             .listeners
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("listener re-entrancy error"))?;
-        if let Some(pos) = listeners
             .iter()
             .position(|l| l.event_type == event_type && l.callback == cb)
-        {
-            listeners.remove(pos);
-        }
+    {
+        data.listeners.remove(pos);
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn web_socket_ctor(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let raw_url = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let url = validate_url(&raw_url, &["ws", "wss"], "WebSocket", context)?;
+fn web_socket_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let raw_url = arg_str(vm, args, 0);
+    let url = validate_url(vm, &raw_url, &["ws", "wss"], "WebSocket")?;
     let data = WebSocketData {
         url,
-        ready_state: Cell::new(WS_CONNECTING),
-        listeners: GcRefCell::new(Vec::new()),
+        ready_state: WS_CONNECTING,
+        listeners: Vec::new(),
     };
-    let rs_get = make_accessor_fn(context, "get readyState", 0, ws_get_ready_state);
-    let url_get = make_accessor_fn(context, "get url", 0, ws_get_url);
-    let acc_attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let handler_attrs = Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let const_attrs = Attribute::READONLY | Attribute::ENUMERABLE;
-
-    let obj = ObjectInitializer::with_native_data(data, context)
-        .property(js_string!("CONNECTING"), WS_CONNECTING, const_attrs)
-        .property(js_string!("OPEN"), WS_OPEN, const_attrs)
-        .property(js_string!("CLOSING"), WS_CLOSING, const_attrs)
-        .property(js_string!("CLOSED"), WS_CLOSED, const_attrs)
-        .accessor(js_string!("readyState"), Some(rs_get), None, acc_attrs)
-        .accessor(js_string!("url"), Some(url_get), None, acc_attrs)
-        .property(js_string!("onopen"), JsValue::null(), handler_attrs)
-        .property(js_string!("onmessage"), JsValue::null(), handler_attrs)
-        .property(js_string!("onerror"), JsValue::null(), handler_attrs)
-        .property(js_string!("onclose"), JsValue::null(), handler_attrs)
-        .function(NativeFunction::from_fn_ptr(ws_send), js_string!("send"), 1)
-        .function(
-            NativeFunction::from_fn_ptr(ws_close),
-            js_string!("close"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(ws_add_listener),
-            js_string!("addEventListener"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(ws_remove_listener),
-            js_string!("removeEventListener"),
-            2,
-        )
-        .build();
-    Ok(obj.into())
+    let obj = install_host_data_object(vm, vm.object_proto(), data)?;
+    define_readonly_prop(vm, obj, "CONNECTING", js_num(WS_CONNECTING as f64))?;
+    define_readonly_prop(vm, obj, "OPEN", js_num(WS_OPEN as f64))?;
+    define_readonly_prop(vm, obj, "CLOSING", js_num(WS_CLOSING as f64))?;
+    define_readonly_prop(vm, obj, "CLOSED", js_num(WS_CLOSED as f64))?;
+    define_accessor(
+        vm,
+        obj,
+        "readyState",
+        Some(Box::new(ws_get_ready_state)),
+        None,
+    )?;
+    define_accessor(vm, obj, "url", Some(Box::new(ws_get_url)), None)?;
+    set_prop(vm, obj, "onopen", js_null())?;
+    set_prop(vm, obj, "onmessage", js_null())?;
+    set_prop(vm, obj, "onerror", js_null())?;
+    set_prop(vm, obj, "onclose", js_null())?;
+    define_method(vm, obj, "send", Box::new(ws_send))?;
+    define_method(vm, obj, "close", Box::new(ws_close))?;
+    define_method(vm, obj, "addEventListener", Box::new(ws_add_listener))?;
+    define_method(vm, obj, "removeEventListener", Box::new(ws_remove_listener))?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn ws_get_ready_state(
-    this: &JsValue,
-    _args: &[JsValue],
-    _context: &mut Context,
-) -> JsResult<JsValue> {
-    let rs = this
-        .as_object()
-        .and_then(|o| {
-            o.downcast_ref::<WebSocketData>()
-                .map(|d| d.ready_state.get())
-        })
-        .unwrap_or(WS_CLOSED);
-    Ok(JsValue::from(rs))
+fn ws_get_ready_state(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let rs = get_this_data::<WebSocketData>(vm, this).map_or(WS_CLOSED, |d| d.ready_state);
+    Ok(js_num(rs as f64))
 }
 
-fn ws_get_url(this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    let url = this
-        .as_object()
-        .and_then(|o| o.downcast_ref::<WebSocketData>().map(|d| d.url.clone()))
+fn ws_get_url(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let url = get_this_data::<WebSocketData>(vm, this)
+        .map(|d| d.url.clone())
         .unwrap_or_default();
-    Ok(JsString::from(url).into())
+    js_str(vm, &url)
 }
 
-fn ws_send(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let state = this
-        .as_object()
-        .and_then(|o| {
-            o.downcast_ref::<WebSocketData>()
-                .map(|d| d.ready_state.get())
-        })
-        .unwrap_or(WS_CLOSED);
+fn ws_send(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let state = get_this_data::<WebSocketData>(vm, this).map_or(WS_CLOSED, |d| d.ready_state);
     if state != WS_OPEN {
-        return Err(make_dom_exception_error(
-            context,
-            "Failed to execute 'send' on 'WebSocket': Still in CONNECTING or CLOSED state",
+        return Err(throw_dom_exception(
+            vm,
             "InvalidStateError",
+            "Failed to execute 'send' on 'WebSocket': Still in CONNECTING or CLOSED state",
         ));
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn ws_close(this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    if let Some(obj) = this.as_object()
-        && let Some(data) = obj.downcast_ref::<WebSocketData>()
-    {
-        data.ready_state.set(WS_CLOSED);
+fn ws_close(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(data) = get_this_data_mut::<WebSocketData>(vm, this) {
+        data.ready_state = WS_CLOSED;
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn ws_add_listener(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let event_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped()
-        .to_ascii_lowercase();
-    let Some(cb) = args
-        .get_or_undefined(1)
-        .as_object()
-        .filter(|o| o.is_callable())
-    else {
-        return Err(JsNativeError::typ()
-            .with_message("addEventListener requires a callable")
-            .into());
-    };
-    if let Some(obj) = this.as_object()
-        && let Some(data) = obj.downcast_ref::<WebSocketData>()
-    {
-        let mut listeners = data
-            .listeners
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("listener re-entrancy error"))?;
-        if listeners.len() < MAX_LISTENERS {
-            listeners.push(SimpleListener {
-                event_type,
-                callback: cb,
-            });
-        }
+fn ws_add_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+    let cb = arg(args, 1);
+    if !is_callable(vm, cb) {
+        return Err(type_error("addEventListener requires a callable"));
     }
-    Ok(JsValue::undefined())
+    if let Some(data) = get_this_data_mut::<WebSocketData>(vm, this)
+        && data.listeners.len() < MAX_LISTENERS
+    {
+        data.listeners.push(SimpleListener {
+            event_type,
+            callback: cb,
+        });
+    }
+    Ok(js_undef())
 }
 
-fn ws_remove_listener(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let event_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped()
-        .to_ascii_lowercase();
-    let Some(cb) = args.get_or_undefined(1).as_object() else {
-        return Ok(JsValue::undefined());
-    };
-    if let Some(obj) = this.as_object()
-        && let Some(data) = obj.downcast_ref::<WebSocketData>()
-    {
-        let mut listeners = data
+fn ws_remove_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+    let cb = arg(args, 1);
+    if let Some(data) = get_this_data_mut::<WebSocketData>(vm, this)
+        && let Some(pos) = data
             .listeners
-            .try_borrow_mut()
-            .map_err(|_| JsNativeError::error().with_message("listener re-entrancy error"))?;
-        if let Some(pos) = listeners
             .iter()
             .position(|l| l.event_type == event_type && l.callback == cb)
-        {
-            listeners.remove(pos);
-        }
+    {
+        data.listeners.remove(pos);
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }

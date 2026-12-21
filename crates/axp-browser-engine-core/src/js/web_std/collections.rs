@@ -1,38 +1,58 @@
-//! `Headers` and `FormData` Web API bindings for `boa_engine`.
+//! `Headers` and `FormData` Web API bindings for `ecmar`.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::JsArray;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+
+use crate::js::ecmar_rt::{
+    alloc_array, arg, define_method, get_this_data, install_host_data_object, js_bool, js_null,
+    js_str, js_undef, range_error, type_error,
 };
 
 use super::helpers::{
-    MAX_COLLECTION_ENTRIES, collect_pairs_from_object, max_str_bytes, read_str_arg, register_ctor,
+    MAX_COLLECTION_ENTRIES, collect_pairs_from_object, is_callable, max_str_bytes, read_str_arg,
+    register_ctor,
 };
 
-#[derive(Clone, Default, Trace, Finalize, JsData)]
+#[derive(Clone, Default)]
 struct HeadersData {
-    #[unsafe_ignore_trace]
     entries: Rc<RefCell<Vec<(String, String)>>>,
 }
 
-#[derive(Clone, Default, Trace, Finalize, JsData)]
+impl HostData for HeadersData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone, Default)]
 struct FormDataState {
-    #[unsafe_ignore_trace]
     entries: Rc<RefCell<Vec<(String, String)>>>,
 }
 
-pub(super) fn install_collections(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
-    register_ctor(context, window_obj, "Headers", 0, headers_ctor)?;
-    register_ctor(context, window_obj, "FormData", 0, form_data_ctor)?;
+impl HostData for FormDataState {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(super) fn install_collections(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    let _ = register_ctor(vm, window, "Headers", Box::new(headers_ctor))?;
+    let _ = register_ctor(vm, window, "FormData", Box::new(form_data_ctor))?;
     Ok(())
 }
 
-fn validate_header(name: &str, value: &str) -> JsResult<String> {
+fn validate_header(name: &str, value: &str) -> EcmaResult<String> {
     let valid_name = !name.is_empty()
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -55,121 +75,99 @@ fn validate_header(name: &str, value: &str) -> JsResult<String> {
                 )
         });
     if !valid_name {
-        return Err(JsNativeError::typ()
-            .with_message("Invalid header name")
-            .into());
+        return Err(type_error("Invalid header name"));
     }
     if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-        return Err(JsNativeError::typ()
-            .with_message("Invalid header value")
-            .into());
+        return Err(type_error("Invalid header value"));
     }
     Ok(name.to_ascii_lowercase())
 }
 
-fn headers_ctor(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+fn headers_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let mut entries = Vec::new();
-    let max_bytes = max_str_bytes(ctx)?;
-    if let Some(init) = args.first().filter(|v| !v.is_undefined() && !v.is_null())
-        && let Some(obj) = init.as_object()
+    let max_bytes = max_str_bytes(vm)?;
+    let init = arg(args, 0);
+    if !init.is_nullish()
+        && let Some(obj) = init.as_handle()
     {
-        if let Some(existing) = obj.downcast_ref::<HeadersData>() {
+        if let Some(existing) = vm.host_data::<HeadersData>(obj) {
             let guard = existing
                 .entries
                 .try_borrow()
-                .map_err(|_| JsNativeError::error().with_message("Headers re-entrancy error"))?;
+                .map_err(|_| type_error("Headers re-entrancy error"))?;
             entries.clone_from(&guard);
         } else {
             let mut raw = Vec::new();
-            collect_pairs_from_object(&obj, &mut raw, max_bytes, ctx)?;
+            collect_pairs_from_object(vm, obj, &mut raw, max_bytes)?;
             for (k, v) in raw {
                 let norm = validate_header(&k, &v)?;
                 entries.push((norm, v.trim().to_owned()));
             }
         }
     }
-    Ok(ObjectInitializer::with_native_data(
+    let obj = install_host_data_object(
+        vm,
+        vm.object_proto(),
         HeadersData {
             entries: Rc::new(RefCell::new(entries)),
         },
-        ctx,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(hdr_append),
-        js_string!("append"),
-        2,
-    )
-    .function(NativeFunction::from_fn_ptr(hdr_set), js_string!("set"), 2)
-    .function(NativeFunction::from_fn_ptr(hdr_get), js_string!("get"), 1)
-    .function(NativeFunction::from_fn_ptr(hdr_has), js_string!("has"), 1)
-    .function(
-        NativeFunction::from_fn_ptr(hdr_delete),
-        js_string!("delete"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(hdr_for_each),
-        js_string!("forEach"),
-        1,
-    )
-    .build()
-    .into())
+    )?;
+    define_method(vm, obj, "append", Box::new(hdr_append))?;
+    define_method(vm, obj, "set", Box::new(hdr_set))?;
+    define_method(vm, obj, "get", Box::new(hdr_get))?;
+    define_method(vm, obj, "has", Box::new(hdr_has))?;
+    define_method(vm, obj, "delete", Box::new(hdr_delete))?;
+    define_method(vm, obj, "forEach", Box::new(hdr_for_each))?;
+    Ok(JsValue::from_handle(obj))
 }
 
 fn with_headers<R>(
-    this: &JsValue,
-    f: impl FnOnce(&mut Vec<(String, String)>) -> JsResult<R>,
-) -> JsResult<R> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid Headers receiver"))?;
-    let data = obj
-        .downcast_ref::<HeadersData>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid Headers receiver"))?;
+    vm: &Vm,
+    this: JsValue,
+    f: impl FnOnce(&mut Vec<(String, String)>) -> EcmaResult<R>,
+) -> EcmaResult<R> {
+    let data = get_this_data::<HeadersData>(vm, this)
+        .ok_or_else(|| type_error("invalid Headers receiver"))?;
     let mut entries = data
         .entries
         .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("Headers re-entrancy error"))?;
+        .map_err(|_| type_error("Headers re-entrancy error"))?;
     f(&mut entries)
 }
 
-fn hdr_append(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let name = read_str_arg(args, 0, "header name", ctx)?;
-    let val = read_str_arg(args, 1, "header value", ctx)?;
+fn hdr_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let name = read_str_arg(vm, args, 0, "header name")?;
+    let val = read_str_arg(vm, args, 1, "header value")?;
     let norm = validate_header(&name, &val)?;
-    with_headers(this, |entries| {
+    with_headers(vm, this, |entries| {
         if entries.len() >= MAX_COLLECTION_ENTRIES {
-            return Err(JsNativeError::range()
-                .with_message("Headers entry limit exceeded")
-                .into());
+            return Err(range_error("Headers entry limit exceeded"));
         }
         entries.push((norm, val.trim().to_owned()));
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn hdr_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let name = read_str_arg(args, 0, "header name", ctx)?;
-    let val = read_str_arg(args, 1, "header value", ctx)?;
+fn hdr_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let name = read_str_arg(vm, args, 0, "header name")?;
+    let val = read_str_arg(vm, args, 1, "header value")?;
     let norm = validate_header(&name, &val)?;
-    with_headers(this, |entries| {
+    with_headers(vm, this, |entries| {
         entries.retain(|(k, _)| k != &norm);
         if entries.len() >= MAX_COLLECTION_ENTRIES {
-            return Err(JsNativeError::range()
-                .with_message("Headers entry limit exceeded")
-                .into());
+            return Err(range_error("Headers entry limit exceeded"));
         }
         entries.push((norm, val.trim().to_owned()));
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn hdr_get(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let name = read_str_arg(args, 0, "header name", ctx)?;
+fn hdr_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let name = read_str_arg(vm, args, 0, "header name")?;
     let norm = validate_header(&name, "")?;
-    let combined = with_headers(this, |entries| {
+    let combined = with_headers(vm, this, |entries| {
         let vals: Vec<&str> = entries
             .iter()
             .filter(|(k, _)| k == &norm)
@@ -177,33 +175,37 @@ fn hdr_get(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
             .collect();
         Ok((!vals.is_empty()).then(|| vals.join(", ")))
     })?;
-    Ok(combined.map_or_else(JsValue::null, |v| JsString::from(v).into()))
+    match combined {
+        Some(v) => js_str(vm, &v),
+        None => Ok(js_null()),
+    }
 }
 
-fn hdr_has(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let name = read_str_arg(args, 0, "header name", ctx)?;
+fn hdr_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let name = read_str_arg(vm, args, 0, "header name")?;
     let norm = validate_header(&name, "")?;
-    let found = with_headers(this, |entries| Ok(entries.iter().any(|(k, _)| k == &norm)))?;
-    Ok(JsValue::from(found))
+    let found = with_headers(vm, this, |entries| {
+        Ok(entries.iter().any(|(k, _)| k == &norm))
+    })?;
+    Ok(js_bool(found))
 }
 
-fn hdr_delete(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let name = read_str_arg(args, 0, "header name", ctx)?;
+fn hdr_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let name = read_str_arg(vm, args, 0, "header name")?;
     let norm = validate_header(&name, "")?;
-    with_headers(this, |entries| {
+    with_headers(vm, this, |entries| {
         entries.retain(|(k, _)| k != &norm);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn hdr_for_each(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let cb = args
-        .get_or_undefined(0)
-        .as_object()
-        .filter(|o| o.is_callable())
-        .ok_or_else(|| JsNativeError::typ().with_message("forEach requires a callable"))?;
-    let pairs = with_headers(this, |entries| {
+fn hdr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let cb = arg(args, 0);
+    if !is_callable(vm, cb) {
+        return Err(type_error("forEach requires a callable"));
+    }
+    let pairs = with_headers(vm, this, |entries| {
         let mut keys: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
         keys.sort();
         keys.dedup();
@@ -220,86 +222,56 @@ fn hdr_for_each(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
             .collect::<Vec<_>>())
     })?;
     for (k, v) in pairs {
-        cb.call(
-            &JsValue::undefined(),
-            &[
-                JsString::from(v).into(),
-                JsString::from(k).into(),
-                this.clone(),
-            ],
-            ctx,
-        )?;
+        let v_js = js_str(vm, &v)?;
+        let k_js = js_str(vm, &k)?;
+        let _ = vm.call_value(cb, js_undef(), &[v_js, k_js, this])?;
     }
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn form_data_ctor(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(
-        ObjectInitializer::with_native_data(FormDataState::default(), ctx)
-            .function(
-                NativeFunction::from_fn_ptr(fd_append),
-                js_string!("append"),
-                2,
-            )
-            .function(NativeFunction::from_fn_ptr(fd_set), js_string!("set"), 2)
-            .function(NativeFunction::from_fn_ptr(fd_get), js_string!("get"), 1)
-            .function(
-                NativeFunction::from_fn_ptr(fd_get_all),
-                js_string!("getAll"),
-                1,
-            )
-            .function(NativeFunction::from_fn_ptr(fd_has), js_string!("has"), 1)
-            .function(
-                NativeFunction::from_fn_ptr(fd_delete),
-                js_string!("delete"),
-                1,
-            )
-            .function(
-                NativeFunction::from_fn_ptr(fd_for_each),
-                js_string!("forEach"),
-                1,
-            )
-            .build()
-            .into(),
-    )
+fn form_data_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let obj = install_host_data_object(vm, vm.object_proto(), FormDataState::default())?;
+    define_method(vm, obj, "append", Box::new(fd_append))?;
+    define_method(vm, obj, "set", Box::new(fd_set))?;
+    define_method(vm, obj, "get", Box::new(fd_get))?;
+    define_method(vm, obj, "getAll", Box::new(fd_get_all))?;
+    define_method(vm, obj, "has", Box::new(fd_has))?;
+    define_method(vm, obj, "delete", Box::new(fd_delete))?;
+    define_method(vm, obj, "forEach", Box::new(fd_for_each))?;
+    Ok(JsValue::from_handle(obj))
 }
 
 fn with_form_data<R>(
-    this: &JsValue,
-    f: impl FnOnce(&mut Vec<(String, String)>) -> JsResult<R>,
-) -> JsResult<R> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid FormData receiver"))?;
-    let data = obj
-        .downcast_ref::<FormDataState>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid FormData receiver"))?;
+    vm: &Vm,
+    this: JsValue,
+    f: impl FnOnce(&mut Vec<(String, String)>) -> EcmaResult<R>,
+) -> EcmaResult<R> {
+    let data = get_this_data::<FormDataState>(vm, this)
+        .ok_or_else(|| type_error("invalid FormData receiver"))?;
     let mut entries = data
         .entries
         .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("FormData re-entrancy error"))?;
+        .map_err(|_| type_error("FormData re-entrancy error"))?;
     f(&mut entries)
 }
 
-fn fd_append(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "FormData name", ctx)?;
-    let v = read_str_arg(args, 1, "FormData value", ctx)?;
-    with_form_data(this, |entries| {
+fn fd_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "FormData name")?;
+    let v = read_str_arg(vm, args, 1, "FormData value")?;
+    with_form_data(vm, this, |entries| {
         if entries.len() >= MAX_COLLECTION_ENTRIES {
-            return Err(JsNativeError::range()
-                .with_message("FormData entry limit exceeded")
-                .into());
+            return Err(range_error("FormData entry limit exceeded"));
         }
         entries.push((k, v));
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn fd_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "FormData name", ctx)?;
-    let v = read_str_arg(args, 1, "FormData value", ctx)?;
-    with_form_data(this, |entries| {
+fn fd_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "FormData name")?;
+    let v = read_str_arg(vm, args, 1, "FormData value")?;
+    with_form_data(vm, this, |entries| {
         if let Some(pos) = entries.iter().position(|(ek, _)| ek == &k) {
             entries[pos].1 = v;
             let mut seen = false;
@@ -316,75 +288,72 @@ fn fd_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVal
             return Ok(());
         }
         if entries.len() >= MAX_COLLECTION_ENTRIES {
-            return Err(JsNativeError::range()
-                .with_message("FormData entry limit exceeded")
-                .into());
+            return Err(range_error("FormData entry limit exceeded"));
         }
         entries.push((k, v));
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn fd_get(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "FormData name", ctx)?;
-    let found = with_form_data(this, |entries| {
+fn fd_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "FormData name")?;
+    let found = with_form_data(vm, this, |entries| {
         Ok(entries
             .iter()
             .find(|(ek, _)| ek == &k)
             .map(|(_, v)| v.clone()))
     })?;
-    Ok(found.map_or_else(JsValue::null, |v| JsString::from(v).into()))
+    match found {
+        Some(v) => js_str(vm, &v),
+        None => Ok(js_null()),
+    }
 }
 
-fn fd_get_all(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "FormData name", ctx)?;
-    let vals = with_form_data(this, |entries| {
+fn fd_get_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "FormData name")?;
+    let vals = with_form_data(vm, this, |entries| {
         Ok(entries
             .iter()
             .filter(|(ek, _)| ek == &k)
             .map(|(_, v)| v.clone())
             .collect::<Vec<_>>())
     })?;
-    let arr = JsArray::new(ctx);
+    let mut elems = Vec::with_capacity(vals.len());
     for v in vals {
-        arr.push(JsString::from(v), ctx)?;
+        elems.push(js_str(vm, &v)?);
     }
-    Ok(arr.into())
+    let arr = alloc_array(vm, elems)?;
+    Ok(JsValue::from_handle(arr))
 }
 
-fn fd_has(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "FormData name", ctx)?;
-    let found = with_form_data(this, |entries| Ok(entries.iter().any(|(ek, _)| ek == &k)))?;
-    Ok(JsValue::from(found))
+fn fd_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "FormData name")?;
+    let found = with_form_data(vm, this, |entries| {
+        Ok(entries.iter().any(|(ek, _)| ek == &k))
+    })?;
+    Ok(js_bool(found))
 }
 
-fn fd_delete(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let k = read_str_arg(args, 0, "FormData name", ctx)?;
-    with_form_data(this, |entries| {
+fn fd_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let k = read_str_arg(vm, args, 0, "FormData name")?;
+    with_form_data(vm, this, |entries| {
         entries.retain(|(ek, _)| ek != &k);
         Ok(())
     })?;
-    Ok(JsValue::undefined())
+    Ok(js_undef())
 }
 
-fn fd_for_each(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let cb = args
-        .get_or_undefined(0)
-        .as_object()
-        .filter(|o| o.is_callable())
-        .ok_or_else(|| JsNativeError::typ().with_message("forEach requires a callable"))?;
-    let snapshot = with_form_data(this, |entries| Ok(entries.clone()))?;
-    for (k, v) in snapshot {
-        cb.call(
-            &JsValue::undefined(),
-            &[
-                JsString::from(v).into(),
-                JsString::from(k).into(),
-                this.clone(),
-            ],
-            ctx,
-        )?;
+fn fd_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let cb = arg(args, 0);
+    if !is_callable(vm, cb) {
+        return Err(type_error("forEach requires a callable"));
     }
-    Ok(JsValue::undefined())
+    let snapshot = with_form_data(vm, this, |entries| Ok(entries.clone()))?;
+    for (k, v) in snapshot {
+        let v_js = js_str(vm, &v)?;
+        let k_js = js_str(vm, &k)?;
+        let _ = vm.call_value(cb, js_undef(), &[v_js, k_js, this])?;
+    }
+    Ok(js_undef())
 }

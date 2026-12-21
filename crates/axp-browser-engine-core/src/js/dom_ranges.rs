@@ -1,10 +1,12 @@
 //! `DocumentFragment`, `Range`, `TreeWalker`, and `document.elementFromPoint`.
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::property::Attribute;
-use boa_engine::{Context, JsArgs, JsResult, JsValue, NativeFunction, js_string};
+use ecmar::{EcmaResult, JsValue, Vm};
 
 use crate::dom::{NodeKind, SlabDom};
+use crate::js::ecmar_rt::{
+    alloc_object, arg, define_method, define_readonly_prop, js_bool, js_null, js_num, js_undef,
+    type_error,
+};
 use crate::js::element::{
     ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
     require_live_handle,
@@ -12,11 +14,12 @@ use crate::js::element::{
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 use crate::js::observer::record_child_list_mutation;
 
-fn range_noop(_this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::undefined())
+fn range_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_undef())
 }
 
 /// Return `true` when `slot` is a `DocumentFragment` node (`#fragment`).
+#[must_use]
 pub(crate) fn is_fragment_node(dom: &SlabDom, slot: u32) -> bool {
     dom.get(slot)
         .and_then(|n| n.tag())
@@ -99,16 +102,15 @@ pub(crate) fn append_node_or_fragment(
 
 /// Fragment-aware `Node.prototype.appendChild(child)` scoped to `parent.doc_id`.
 pub(crate) fn element_append_child_impl(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let parent = require_live_handle(this, context)?;
-    let child_val = args.get_or_undefined(0).clone();
-    let child = read_handle_from_value(&child_val).ok_or_else(|| {
-        boa_engine::JsNativeError::typ().with_message("appendChild requires a DOM element")
-    })?;
-    let outcome = with_doc_dom(context, parent.doc_id, |state| {
+) -> EcmaResult<JsValue> {
+    let parent = require_live_handle(vm, this)?;
+    let child_val = arg(args, 0);
+    let child = read_handle_from_value(vm, child_val)
+        .ok_or_else(|| type_error("appendChild requires a DOM element"))?;
+    let outcome = with_doc_dom(vm, parent.doc_id, |state| {
         if parent.doc_id != child.doc_id {
             return Err("HierarchyRequestError: cross-document appendChild not supported");
         }
@@ -128,32 +130,31 @@ pub(crate) fn element_append_child_impl(
         }
         Ok(handles)
     })?;
-    let moved = outcome.map_err(|msg| boa_engine::JsNativeError::error().with_message(msg))?;
+    let moved = outcome.map_err(|msg| ecmar::EcmaError::Thrown(msg.to_owned()))?;
     if !moved.is_empty() {
-        record_child_list_mutation(context, parent, moved, Vec::new());
+        record_child_list_mutation(vm, parent, moved, Vec::new());
     }
     Ok(child_val)
 }
 
 /// Fragment-aware `Node.prototype.insertBefore(newChild, refChild)` scoped to `parent.doc_id`.
 pub(crate) fn element_insert_before_impl(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let parent = require_live_handle(this, context)?;
-    let new_child_val = args.get_or_undefined(0).clone();
-    let new_child = read_handle_from_value(&new_child_val).ok_or_else(|| {
-        boa_engine::JsNativeError::typ().with_message("insertBefore requires a DOM node")
-    })?;
-    let ref_val = args.get_or_undefined(1);
-    let ref_child = if ref_val.is_null_or_undefined() {
+) -> EcmaResult<JsValue> {
+    let parent = require_live_handle(vm, this)?;
+    let new_child_val = arg(args, 0);
+    let new_child = read_handle_from_value(vm, new_child_val)
+        .ok_or_else(|| type_error("insertBefore requires a DOM node"))?;
+    let ref_val = arg(args, 1);
+    let ref_child = if ref_val.is_nullish() {
         None
     } else {
-        Some(require_live_handle(ref_val, context)?)
+        Some(require_live_handle(vm, ref_val)?)
     };
 
-    let outcome = with_doc_dom(context, parent.doc_id, |state| {
+    let outcome = with_doc_dom(vm, parent.doc_id, |state| {
         if parent.doc_id != new_child.doc_id {
             return Err("HierarchyRequestError: cross-document insertBefore not supported");
         }
@@ -193,22 +194,21 @@ pub(crate) fn element_insert_before_impl(
         }
         Ok((mutated, handles))
     })?;
-    let (mutated, moved) =
-        outcome.map_err(|msg| boa_engine::JsNativeError::error().with_message(msg))?;
+    let (mutated, moved) = outcome.map_err(|msg| ecmar::EcmaError::Thrown(msg.to_owned()))?;
     if mutated {
-        record_child_list_mutation(context, parent, moved, Vec::new());
+        record_child_list_mutation(vm, parent, moved, Vec::new());
     }
     Ok(new_child_val)
 }
 
 /// Native `document.createDocumentFragment()` returning an element-backed fragment handle.
 pub(crate) fn document_create_document_fragment(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let doc_id = read_doc_id(this);
-    let handle = with_doc_dom(context, doc_id, |state| {
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let handle = with_doc_dom(vm, doc_id, |state| {
         state.dom_mutated = true;
         let slot = state.dom.alloc_slot(
             NodeKind::Element {
@@ -223,135 +223,84 @@ pub(crate) fn document_create_document_fragment(
             doc_id,
         }
     })?;
-    Ok(make_element_object(handle, context).into())
+    Ok(JsValue::from_handle(make_element_object(handle, vm)?))
 }
 
 /// Native `document.createRange()` returning a minimal Range object.
 pub(crate) fn document_create_range(
-    _this: &JsValue,
+    vm: &mut Vm,
+    _this: JsValue,
     _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let obj = ObjectInitializer::new(context)
-        .property(js_string!("collapsed"), true, Attribute::all())
-        .function(
-            NativeFunction::from_fn_ptr(range_noop),
-            js_string!("setStart"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(range_noop),
-            js_string!("setEnd"),
-            2,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(range_noop),
-            js_string!("selectNode"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(range_noop),
-            js_string!("selectNodeContents"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(range_noop),
-            js_string!("collapse"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(document_create_document_fragment),
-            js_string!("cloneContents"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(document_create_document_fragment),
-            js_string!("extractContents"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(range_noop),
-            js_string!("deleteContents"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(range_noop),
-            js_string!("insertNode"),
-            1,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(range_get_client_rect),
-            js_string!("getBoundingClientRect"),
-            0,
-        )
-        .build();
-    Ok(obj.into())
+) -> EcmaResult<JsValue> {
+    let obj = alloc_object(vm)?;
+    define_readonly_prop(vm, obj, "collapsed", js_bool(true))?;
+    define_method(vm, obj, "setStart", Box::new(range_noop))?;
+    define_method(vm, obj, "setEnd", Box::new(range_noop))?;
+    define_method(vm, obj, "selectNode", Box::new(range_noop))?;
+    define_method(vm, obj, "selectNodeContents", Box::new(range_noop))?;
+    define_method(vm, obj, "collapse", Box::new(range_noop))?;
+    define_method(
+        vm,
+        obj,
+        "cloneContents",
+        Box::new(document_create_document_fragment),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "extractContents",
+        Box::new(document_create_document_fragment),
+    )?;
+    define_method(vm, obj, "deleteContents", Box::new(range_noop))?;
+    define_method(vm, obj, "insertNode", Box::new(range_noop))?;
+    define_method(
+        vm,
+        obj,
+        "getBoundingClientRect",
+        Box::new(range_get_client_rect),
+    )?;
+    Ok(JsValue::from_handle(obj))
 }
 
-fn range_get_client_rect(
-    _this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let rect = ObjectInitializer::new(context)
-        .property(js_string!("x"), 0.0, Attribute::all())
-        .property(js_string!("y"), 0.0, Attribute::all())
-        .property(js_string!("left"), 0.0, Attribute::all())
-        .property(js_string!("top"), 0.0, Attribute::all())
-        .property(js_string!("right"), 0.0, Attribute::all())
-        .property(js_string!("bottom"), 0.0, Attribute::all())
-        .property(js_string!("width"), 0.0, Attribute::all())
-        .property(js_string!("height"), 0.0, Attribute::all())
-        .build();
-    Ok(rect.into())
+fn range_get_client_rect(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let rect = alloc_object(vm)?;
+    for key in [
+        "x", "y", "left", "top", "right", "bottom", "width", "height",
+    ] {
+        define_readonly_prop(vm, rect, key, js_num(0.0))?;
+    }
+    Ok(JsValue::from_handle(rect))
 }
 
-fn walker_null(_this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::null())
+fn walker_null(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_null())
 }
 
 /// Native `document.createTreeWalker(root, whatToShow, filter)`.
 pub(crate) fn document_create_tree_walker(
-    _this: &JsValue,
+    vm: &mut Vm,
+    _this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let root = args.get_or_undefined(0).clone();
-    let obj = ObjectInitializer::new(context)
-        .property(js_string!("root"), root.clone(), Attribute::all())
-        .property(js_string!("currentNode"), root, Attribute::all())
-        .function(
-            NativeFunction::from_fn_ptr(walker_null),
-            js_string!("nextNode"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(walker_null),
-            js_string!("previousNode"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(walker_null),
-            js_string!("firstChild"),
-            0,
-        )
-        .function(
-            NativeFunction::from_fn_ptr(walker_null),
-            js_string!("parentNode"),
-            0,
-        )
-        .build();
-    Ok(obj.into())
+) -> EcmaResult<JsValue> {
+    let root = arg(args, 0);
+    let obj = alloc_object(vm)?;
+    define_readonly_prop(vm, obj, "root", root)?;
+    define_readonly_prop(vm, obj, "currentNode", root)?;
+    define_method(vm, obj, "nextNode", Box::new(walker_null))?;
+    define_method(vm, obj, "previousNode", Box::new(walker_null))?;
+    define_method(vm, obj, "firstChild", Box::new(walker_null))?;
+    define_method(vm, obj, "parentNode", Box::new(walker_null))?;
+    Ok(JsValue::from_handle(obj))
 }
 
 /// Native `document.elementFromPoint(x, y)`.
 pub(crate) fn document_element_from_point(
-    this: &JsValue,
+    vm: &mut Vm,
+    this: JsValue,
     _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let doc_id = read_doc_id(this);
-    let found = with_doc_dom(context, doc_id, |state| {
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let found = with_doc_dom(vm, doc_id, |state| {
         state
             .dom
             .iter_slots()
@@ -362,5 +311,8 @@ pub(crate) fn document_element_from_point(
                 doc_id,
             })
     })?;
-    Ok(found.map_or_else(JsValue::null, |h| make_element_object(h, context).into()))
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
 }

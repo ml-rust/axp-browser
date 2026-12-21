@@ -1,42 +1,57 @@
 //! W3C Encrypted Media Extensions (`navigator.requestMediaKeySystemAccess`,
-//! `MediaKeySystemAccess`, `MediaKeys`, `MediaKeySession`) for `boa_engine`.
+//! `MediaKeySystemAccess`, `MediaKeys`, `MediaKeySession`) for `ecmar`.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use boa_engine::object::ObjectInitializer;
-use boa_engine::object::builtins::{JsArrayBuffer, JsPromise, JsTypedArray};
-use boa_engine::property::Attribute;
-use boa_engine::{
-    Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Trace, js_string,
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+
+use crate::js::ecmar_rt::{
+    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
+    get_this_data, install_host_data_object, js_num, js_str, js_undef, make_dom_exception_obj,
+    make_rejected_promise, make_resolved_promise, set_prop, throw_dom_exception, type_error,
 };
 
-use crate::js::dom_bridge::make_accessor_fn;
-use crate::js::web_apis::make_dom_exception_error;
+use super::helpers::buffer_byte_len;
 
 const CLEAR_KEY_SYSTEM_ID: &str = "org.w3.clearkey";
 const MAX_EME_LICENSE_BYTES: usize = 64 * 1024;
 const MAX_EME_INIT_DATA_BYTES: usize = 64 * 1024;
 const MAX_EME_SESSIONS: usize = 64;
 
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone)]
 struct MediaKeySystemAccessData {
-    #[unsafe_ignore_trace]
     key_system: String,
-    #[unsafe_ignore_trace]
     next_session_id: Rc<Cell<u64>>,
 }
 
-/// Native handle stored on `MediaKeys` objects so `HTMLMediaElement.setMediaKeys` can verify them.
-#[derive(Clone, Trace, Finalize, JsData)]
+impl HostData for MediaKeySystemAccessData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Native handle stored on `MediaKeys` objects so `HTMLMediaElement.setMediaKeys` can check them.
+#[derive(Clone)]
 pub(crate) struct MediaKeysHandle {
-    #[unsafe_ignore_trace]
     key_system: String,
-    #[unsafe_ignore_trace]
     session_count: Rc<Cell<usize>>,
-    #[unsafe_ignore_trace]
     next_session_id: Rc<Cell<u64>>,
+}
+
+impl HostData for MediaKeysHandle {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -46,227 +61,181 @@ struct MediaKeySessionState {
     updated: bool,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone)]
 struct MediaKeySessionHandle {
-    #[unsafe_ignore_trace]
     state: Rc<RefCell<MediaKeySessionState>>,
-    #[unsafe_ignore_trace]
     session_count: Rc<Cell<usize>>,
-    #[unsafe_ignore_trace]
     next_session_id: Rc<Cell<u64>>,
 }
 
-/// Register `navigator.requestMediaKeySystemAccess` on `window_obj` and global scope.
-pub(crate) fn install_eme_apis(context: &mut Context, window_obj: &JsObject) -> JsResult<()> {
-    let navigator = match window_obj.get(js_string!("navigator"), context)? {
-        val if val.is_object() => val
-            .as_object()
-            .ok_or_else(|| JsNativeError::error().with_message("navigator is not an object"))?,
+impl HostData for MediaKeySessionHandle {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Register `navigator.requestMediaKeySystemAccess` on `window` and global scope.
+pub(crate) fn install_eme_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    let nav_val = get_prop(vm, window, "navigator")?;
+    let navigator = match nav_val.as_handle() {
+        Some(h) if h.kind() == ecmar::HeapKind::Object => h,
         _ => {
-            let obj = ObjectInitializer::new(context)
-                .property(
-                    js_string!("userAgent"),
-                    js_string!("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Browsr/1.0 Safari/537.36"),
-                    Attribute::READONLY | Attribute::ENUMERABLE,
-                )
-                .property(
-                    js_string!("platform"),
-                    js_string!("Linux x86_64"),
-                    Attribute::READONLY | Attribute::ENUMERABLE,
-                )
-                .property(
-                    js_string!("language"),
-                    js_string!("en-US"),
-                    Attribute::READONLY | Attribute::ENUMERABLE,
-                )
-                .property(
-                    js_string!("vendor"),
-                    js_string!("Browsr"),
-                    Attribute::READONLY | Attribute::ENUMERABLE,
-                )
-                .property(
-                    js_string!("hardwareConcurrency"),
-                    8,
-                    Attribute::READONLY | Attribute::ENUMERABLE,
-                )
-                .build();
-            window_obj.set(js_string!("navigator"), obj.clone(), false, context)?;
-            context.register_global_property(
-                js_string!("navigator"),
-                obj.clone(),
-                Attribute::CONFIGURABLE | Attribute::ENUMERABLE | Attribute::WRITABLE,
+            let obj = alloc_object(vm)?;
+            let ua = js_str(
+                vm,
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Browsr/1.0 Safari/537.36",
             )?;
+            let plat = js_str(vm, "Linux x86_64")?;
+            let lang = js_str(vm, "en-US")?;
+            let vendor = js_str(vm, "Browsr")?;
+            define_readonly_prop(vm, obj, "userAgent", ua)?;
+            define_readonly_prop(vm, obj, "platform", plat)?;
+            define_readonly_prop(vm, obj, "language", lang)?;
+            define_readonly_prop(vm, obj, "vendor", vendor)?;
+            define_readonly_prop(vm, obj, "hardwareConcurrency", js_num(8.0))?;
+            let nav_handle_val = JsValue::from_handle(obj);
+            set_prop(vm, window, "navigator", nav_handle_val)?;
+            vm.set_global("navigator", nav_handle_val);
             obj
         }
     };
-    let req_fn = make_accessor_fn(
-        context,
+    define_method(
+        vm,
+        navigator,
         "requestMediaKeySystemAccess",
-        2,
-        navigator_request_media_key_system_access,
-    );
-    navigator.set(
-        js_string!("requestMediaKeySystemAccess"),
-        req_fn,
-        false,
-        context,
+        Box::new(navigator_request_media_key_system_access),
     )?;
     Ok(())
 }
 
 /// Check whether `val` is a valid `MediaKeys` object created by `createMediaKeys()`.
-pub(crate) fn is_media_keys_object(val: &JsValue) -> bool {
-    val.as_object()
-        .is_some_and(|obj| obj.downcast_ref::<MediaKeysHandle>().is_some())
+#[must_use]
+pub(crate) fn is_media_keys_object(vm: &Vm, val: JsValue) -> bool {
+    val.as_handle()
+        .is_some_and(|h| vm.host_data::<MediaKeysHandle>(h).is_some())
 }
 
-fn reject_dom_exception(context: &mut Context, message: &str, name: &str) -> JsValue {
-    let err = make_dom_exception_error(context, message, name);
-    JsPromise::reject(err, context).into()
+fn reject_dom_exception(vm: &mut Vm, name: &str, message: &str) -> EcmaResult<JsValue> {
+    let reason = make_dom_exception_obj(vm, name, message)?;
+    make_rejected_promise(vm, reason)
 }
 
 fn navigator_request_media_key_system_access(
-    _this: &JsValue,
+    vm: &mut Vm,
+    _this: JsValue,
     args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let key_system = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
-    let configs = args.get_or_undefined(1);
-    let Some(configs_obj) = configs.as_object() else {
-        return Ok(reject_dom_exception(
-            context,
+) -> EcmaResult<JsValue> {
+    let key_system = arg_str(vm, args, 0);
+    let Some(configs_obj) = arg(args, 1).as_handle() else {
+        return reject_dom_exception(
+            vm,
+            "TypeError",
             "supportedConfigurations must be a sequence",
-            "TypeError",
-        ));
+        );
     };
-    let cfg_len = configs_obj
-        .get(js_string!("length"), context)?
-        .to_u32(context)?;
+    let len_val = get_prop(vm, configs_obj, "length")?;
+    let cfg_len = vm.to_number(len_val).max(0.0) as u32;
     if cfg_len == 0 {
-        return Ok(reject_dom_exception(
-            context,
-            "supportedConfigurations must not be empty",
-            "TypeError",
-        ));
+        return reject_dom_exception(vm, "TypeError", "supportedConfigurations must not be empty");
     }
     if key_system != CLEAR_KEY_SYSTEM_ID {
-        return Ok(reject_dom_exception(
-            context,
-            &format!("unsupported key system `{key_system}`"),
+        return reject_dom_exception(
+            vm,
             "NotSupportedError",
-        ));
+            &format!("unsupported key system `{key_system}`"),
+        );
     }
-    let access = build_media_key_system_access(key_system, context);
-    Ok(JsPromise::resolve(access, context).into())
+    let access = build_media_key_system_access(vm, key_system)?;
+    make_resolved_promise(vm, JsValue::from_handle(access))
 }
 
-fn build_media_key_system_access(key_system: String, context: &mut Context) -> JsObject {
-    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let ks_g = make_accessor_fn(context, "get keySystem", 0, access_get_key_system);
-    ObjectInitializer::with_native_data(
+fn build_media_key_system_access(vm: &mut Vm, key_system: String) -> EcmaResult<Handle> {
+    let obj = install_host_data_object(
+        vm,
+        vm.object_proto(),
         MediaKeySystemAccessData {
             key_system,
             next_session_id: Rc::new(Cell::new(0)),
         },
-        context,
-    )
-    .accessor(js_string!("keySystem"), Some(ks_g), None, attrs)
-    .function(
-        NativeFunction::from_fn_ptr(access_create_media_keys),
-        js_string!("createMediaKeys"),
-        0,
-    )
-    .build()
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "keySystem",
+        Some(Box::new(access_get_key_system)),
+        None,
+    )?;
+    define_method(
+        vm,
+        obj,
+        "createMediaKeys",
+        Box::new(access_create_media_keys),
+    )?;
+    Ok(obj)
 }
 
-fn access_get_key_system(
-    this: &JsValue,
-    _args: &[JsValue],
-    _ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let obj = this.as_object().ok_or_else(|| {
-        JsNativeError::typ().with_message("invalid MediaKeySystemAccess receiver")
-    })?;
-    let data = obj
-        .downcast_ref::<MediaKeySystemAccessData>()
-        .ok_or_else(|| {
-            JsNativeError::typ().with_message("invalid MediaKeySystemAccess receiver")
-        })?;
-    Ok(JsString::from(data.key_system.clone()).into())
+fn access_get_key_system(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let ks = get_this_data::<MediaKeySystemAccessData>(vm, this)
+        .ok_or_else(|| type_error("invalid MediaKeySystemAccess receiver"))?
+        .key_system
+        .clone();
+    js_str(vm, &ks)
 }
 
-fn access_create_media_keys(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
+fn access_create_media_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (key_system, next_session_id) = {
-        let obj = this.as_object().ok_or_else(|| {
-            JsNativeError::typ().with_message("invalid MediaKeySystemAccess receiver")
-        })?;
-        let data = obj
-            .downcast_ref::<MediaKeySystemAccessData>()
-            .ok_or_else(|| {
-                JsNativeError::typ().with_message("invalid MediaKeySystemAccess receiver")
-            })?;
+        let data = get_this_data::<MediaKeySystemAccessData>(vm, this)
+            .ok_or_else(|| type_error("invalid MediaKeySystemAccess receiver"))?;
         (data.key_system.clone(), data.next_session_id.clone())
     };
-    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let ks_g = make_accessor_fn(context, "get keySystem", 0, media_keys_get_key_system);
-    let media_keys = ObjectInitializer::with_native_data(
+    let media_keys = install_host_data_object(
+        vm,
+        vm.object_proto(),
         MediaKeysHandle {
             key_system,
             session_count: Rc::new(Cell::new(0)),
             next_session_id,
         },
-        context,
-    )
-    .accessor(js_string!("keySystem"), Some(ks_g), None, attrs)
-    .function(
-        NativeFunction::from_fn_ptr(media_keys_create_session),
-        js_string!("createSession"),
-        0,
-    )
-    .build();
-    Ok(JsPromise::resolve(media_keys, context).into())
+    )?;
+    define_accessor(
+        vm,
+        media_keys,
+        "keySystem",
+        Some(Box::new(media_keys_get_key_system)),
+        None,
+    )?;
+    define_method(
+        vm,
+        media_keys,
+        "createSession",
+        Box::new(media_keys_create_session),
+    )?;
+    make_resolved_promise(vm, JsValue::from_handle(media_keys))
 }
 
-fn media_keys_get_key_system(
-    this: &JsValue,
-    _args: &[JsValue],
-    _ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid MediaKeys receiver"))?;
-    let data = obj
-        .downcast_ref::<MediaKeysHandle>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid MediaKeys receiver"))?;
-    Ok(JsString::from(data.key_system.clone()).into())
+fn media_keys_get_key_system(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let ks = get_this_data::<MediaKeysHandle>(vm, this)
+        .ok_or_else(|| type_error("invalid MediaKeys receiver"))?
+        .key_system
+        .clone();
+    js_str(vm, &ks)
 }
 
-fn media_keys_create_session(
-    this: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
+fn media_keys_create_session(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (session_count, next_session_id) = {
-        let obj = this
-            .as_object()
-            .ok_or_else(|| JsNativeError::typ().with_message("invalid MediaKeys receiver"))?;
-        let data = obj
-            .downcast_ref::<MediaKeysHandle>()
-            .ok_or_else(|| JsNativeError::typ().with_message("invalid MediaKeys receiver"))?;
+        let data = get_this_data::<MediaKeysHandle>(vm, this)
+            .ok_or_else(|| type_error("invalid MediaKeys receiver"))?;
         (data.session_count.clone(), data.next_session_id.clone())
     };
     if session_count.get() >= MAX_EME_SESSIONS {
-        return Err(make_dom_exception_error(
-            context,
-            "maximum number of MediaKeySession instances exceeded",
+        return Err(throw_dom_exception(
+            vm,
             "QuotaExceededError",
+            "maximum number of MediaKeySession instances exceeded",
         ));
     }
     session_count.set(session_count.get().saturating_add(1));
@@ -275,159 +244,130 @@ fn media_keys_create_session(
         closed: false,
         updated: false,
     }));
-    let attrs = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-    let id_g = make_accessor_fn(context, "get sessionId", 0, session_get_id);
-    let exp_g = make_accessor_fn(context, "get expiration", 0, session_get_expiration);
-    let session = ObjectInitializer::with_native_data(
+    let session = install_host_data_object(
+        vm,
+        vm.object_proto(),
         MediaKeySessionHandle {
             state,
             session_count,
             next_session_id,
         },
-        context,
-    )
-    .accessor(js_string!("sessionId"), Some(id_g), None, attrs)
-    .accessor(js_string!("expiration"), Some(exp_g), None, attrs)
-    .function(
-        NativeFunction::from_fn_ptr(session_generate_request),
-        js_string!("generateRequest"),
-        2,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(session_update),
-        js_string!("update"),
-        1,
-    )
-    .function(
-        NativeFunction::from_fn_ptr(session_close),
-        js_string!("close"),
-        0,
-    )
-    .build();
-    Ok(session.into())
+    )?;
+    define_accessor(
+        vm,
+        session,
+        "sessionId",
+        Some(Box::new(session_get_id)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        session,
+        "expiration",
+        Some(Box::new(session_get_expiration)),
+        None,
+    )?;
+    define_method(
+        vm,
+        session,
+        "generateRequest",
+        Box::new(session_generate_request),
+    )?;
+    define_method(vm, session, "update", Box::new(session_update))?;
+    define_method(vm, session, "close", Box::new(session_close))?;
+    Ok(JsValue::from_handle(session))
 }
 
-fn session_handle(this: &JsValue) -> JsResult<MediaKeySessionHandle> {
-    let obj = this
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid MediaKeySession receiver"))?;
-    let handle = obj
-        .downcast_ref::<MediaKeySessionHandle>()
-        .ok_or_else(|| JsNativeError::typ().with_message("invalid MediaKeySession receiver"))?;
-    Ok(handle.clone())
+fn session_handle(vm: &Vm, this: JsValue) -> EcmaResult<MediaKeySessionHandle> {
+    get_this_data::<MediaKeySessionHandle>(vm, this)
+        .cloned()
+        .ok_or_else(|| type_error("invalid MediaKeySession receiver"))
 }
 
-fn session_get_id(this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    let handle = session_handle(this)?;
-    let state = handle
+fn session_get_id(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = session_handle(vm, this)?;
+    let id = handle
         .state
         .try_borrow()
-        .map_err(|_| JsNativeError::error().with_message("MediaKeySession re-entrancy error"))?;
-    Ok(JsString::from(state.session_id.clone()).into())
+        .map_err(|_| type_error("MediaKeySession re-entrancy error"))?
+        .session_id
+        .clone();
+    js_str(vm, &id)
 }
 
-fn session_get_expiration(
-    _this: &JsValue,
-    _args: &[JsValue],
-    _ctx: &mut Context,
-) -> JsResult<JsValue> {
-    Ok(JsValue::from(f64::NAN))
+fn session_get_expiration(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_num(f64::NAN))
 }
 
-fn buffer_byte_len(val: &JsValue, context: &mut Context) -> JsResult<usize> {
-    let Some(obj) = val.as_object() else {
-        return Err(JsNativeError::typ()
-            .with_message("expected ArrayBuffer or TypedArray")
-            .into());
-    };
-    if let Ok(ab) = JsArrayBuffer::from_object(obj.clone()) {
-        let data = ab
-            .data()
-            .ok_or_else(|| JsNativeError::typ().with_message("ArrayBuffer is detached"))?;
-        return Ok(data.len());
-    }
-    let typed = JsTypedArray::from_object(obj)?;
-    typed.byte_length(context)
-}
-
-fn session_generate_request(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handle = session_handle(this)?;
-    let init_data_type = args
-        .get_or_undefined(0)
-        .to_string(context)?
-        .to_std_string_escaped();
+fn session_generate_request(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = session_handle(vm, this)?;
+    let init_data_type = arg_str(vm, args, 0);
     if init_data_type.is_empty() {
-        return Ok(reject_dom_exception(
-            context,
-            "initDataType must not be empty",
-            "TypeError",
-        ));
+        return reject_dom_exception(vm, "TypeError", "initDataType must not be empty");
     }
-    let len = buffer_byte_len(args.get_or_undefined(1), context)?;
+    let len = buffer_byte_len(vm, arg(args, 1))?;
     if len == 0 || len > MAX_EME_INIT_DATA_BYTES {
-        return Ok(reject_dom_exception(
-            context,
-            "initData length out of allowed range",
-            "TypeError",
-        ));
+        return reject_dom_exception(vm, "TypeError", "initData length out of allowed range");
     }
-    let mut state = handle
-        .state
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("MediaKeySession re-entrancy error"))?;
-    if state.closed {
-        return Ok(reject_dom_exception(
-            context,
-            "MediaKeySession is closed",
-            "InvalidStateError",
-        ));
+    let closed = {
+        let mut state = handle
+            .state
+            .try_borrow_mut()
+            .map_err(|_| type_error("MediaKeySession re-entrancy error"))?;
+        if state.closed {
+            true
+        } else {
+            let id = handle.next_session_id.get().wrapping_add(1);
+            handle.next_session_id.set(id);
+            state.session_id = format!("clearkey-{id}");
+            false
+        }
+    };
+    if closed {
+        return reject_dom_exception(vm, "InvalidStateError", "MediaKeySession is closed");
     }
-    let id = handle.next_session_id.get().wrapping_add(1);
-    handle.next_session_id.set(id);
-    state.session_id = format!("clearkey-{id}");
-    Ok(JsPromise::resolve(JsValue::undefined(), context).into())
+    make_resolved_promise(vm, js_undef())
 }
 
-fn session_update(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let handle = session_handle(this)?;
-    let len = buffer_byte_len(args.get_or_undefined(0), context)?;
+fn session_update(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = session_handle(vm, this)?;
+    let len = buffer_byte_len(vm, arg(args, 0))?;
     if len == 0 || len > MAX_EME_LICENSE_BYTES {
-        return Ok(reject_dom_exception(
-            context,
-            "EME license payload length out of allowed range",
+        return reject_dom_exception(
+            vm,
             "TypeError",
-        ));
+            "EME license payload length out of allowed range",
+        );
     }
-    let mut state = handle
-        .state
-        .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("MediaKeySession re-entrancy error"))?;
-    if state.closed {
-        return Ok(reject_dom_exception(
-            context,
-            "MediaKeySession is closed",
-            "InvalidStateError",
-        ));
+    let closed = {
+        let mut state = handle
+            .state
+            .try_borrow_mut()
+            .map_err(|_| type_error("MediaKeySession re-entrancy error"))?;
+        if state.closed {
+            true
+        } else {
+            state.updated = true;
+            false
+        }
+    };
+    if closed {
+        return reject_dom_exception(vm, "InvalidStateError", "MediaKeySession is closed");
     }
-    state.updated = true;
-    Ok(JsPromise::resolve(JsValue::undefined(), context).into())
+    make_resolved_promise(vm, js_undef())
 }
 
-fn session_close(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let handle = session_handle(this)?;
+fn session_close(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = session_handle(vm, this)?;
     let mut state = handle
         .state
         .try_borrow_mut()
-        .map_err(|_| JsNativeError::error().with_message("MediaKeySession re-entrancy error"))?;
+        .map_err(|_| type_error("MediaKeySession re-entrancy error"))?;
     if !state.closed {
         state.closed = true;
         handle
             .session_count
             .set(handle.session_count.get().saturating_sub(1));
     }
-    Ok(JsPromise::resolve(JsValue::undefined(), context).into())
+    make_resolved_promise(vm, js_undef())
 }
