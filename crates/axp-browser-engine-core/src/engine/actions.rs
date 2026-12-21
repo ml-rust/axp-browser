@@ -50,6 +50,19 @@ impl CoreRenderer {
 
         match op {
             WireActionOp::InputText { text } => self.apply_input_text(frame_id, slot_index, text),
+            WireActionOp::InputTextOpts {
+                text,
+                clear_first,
+                submit_enter,
+            } => self.apply_input_text_opts(
+                frame_id,
+                slot_index,
+                &frame_url,
+                text,
+                clear_first,
+                submit_enter,
+            ),
+            WireActionOp::SetDate { value } => self.apply_set_date(frame_id, slot_index, value),
             WireActionOp::Activate => self.apply_activate(frame_id, slot_index, &frame_url),
             WireActionOp::Focus => self.apply_focus(frame_id, slot_index),
             WireActionOp::Scroll { dx, dy } => self.apply_scroll(frame_id, dx, dy),
@@ -657,7 +670,7 @@ fn is_descendant_of(dom: &SlabDom, candidate: u32, ancestor: u32) -> bool {
     false
 }
 
-fn build_activation_post(
+pub(super) fn build_activation_post(
     frame: &FrameState,
     slot_index: u32,
     frame_url: &str,

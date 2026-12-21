@@ -1,6 +1,7 @@
 //! `CoreRenderer` state machine and framed IPC `serve_loop`.
 
 mod actions;
+mod actions_form;
 mod bench;
 mod cosmetic;
 mod devtools;

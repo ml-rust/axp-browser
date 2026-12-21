@@ -3804,3 +3804,107 @@ fn projection_emits_focused_and_selected_false_states() {
     assert_eq!(find_node(tab1).and_then(|n| n.selected), Some(false));
     assert_eq!(find_node(tab2).and_then(|n| n.selected), Some(true));
 }
+
+#[tokio::test]
+async fn input_text_opts_and_set_date_actions() -> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_engine_core::CoreRenderer;
+    use axp_browser_ipc::{
+        FramedTransport, HostToRenderer, RendererToHost, WireActionOp, WireObservation, WireRequest,
+    };
+
+    let html = r#"<html><body><form id="supplier-form">
+        <input id="supplier" name="supplier_name" type="text" value="old value">
+        <input id="notes" name="notes" type="text" value="n1">
+        <input id="d" type="date"><input id="t" type="time"><input id="dt" type="datetime-local">
+    </form></body></html>"#;
+    let (mut host, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let srv = tokio::spawn(async move {
+        let _ = renderer.serve_loop(renderer_tx, "build-test").await;
+    });
+    host.handshake_host("build-test").await?;
+    host.send_request(&WireRequest {
+        request_id: 1,
+        command: HostToRenderer::OpenUrl {
+            tab_id: 1,
+            url: "http://127.0.0.1:8080/b03".to_owned(),
+            html: Some(html.to_owned()),
+            local_storage_seed: Vec::new(),
+        },
+    })
+    .await?;
+    let RendererToHost::Navigated {
+        frame_id,
+        origin_id,
+        document_epoch,
+        ..
+    } = host.recv_response().await?.reply
+    else {
+        return Err("expected Navigated".into());
+    };
+    host.send_request(&WireRequest {
+        request_id: 2,
+        command: HostToRenderer::Observe {
+            frame_id,
+            since_cursor: None,
+            max_nodes: 64,
+        },
+    })
+    .await?;
+    let RendererToHost::Observation(WireObservation::Patch(patch)) =
+        host.recv_response().await?.reply
+    else {
+        return Err("expected Observation patch".into());
+    };
+    let supplier = patch
+        .nodes
+        .iter()
+        .find(|n| n.role == "textbox")
+        .ok_or("missing textbox")?;
+    let mk_act = |id, op| WireRequest {
+        request_id: id,
+        command: HostToRenderer::Act {
+            frame_id,
+            origin_id,
+            document_epoch,
+            control_generation: 0,
+            slot_index: supplier.slot_index,
+            slot_generation: supplier.slot_generation,
+            op,
+        },
+    };
+    host.send_request(&mk_act(
+        3,
+        WireActionOp::InputTextOpts {
+            text: "Fresh Corp".to_owned(),
+            clear_first: true,
+            submit_enter: true,
+        },
+    ))
+    .await?;
+    match host.recv_response().await?.reply {
+        RendererToHost::HttpPostRequest {
+            url, payload_json, ..
+        } => {
+            assert!(url.ends_with("/b03/submit"), "unexpected url: {url}");
+            assert!(
+                payload_json.contains("Fresh Corp"),
+                "missing text: {payload_json}"
+            );
+        }
+        other => return Err(format!("expected HttpPostRequest, got {other:?}").into()),
+    }
+    host.send_request(&mk_act(
+        4,
+        WireActionOp::SetDate {
+            value: "2026-12-21".to_owned(),
+        },
+    ))
+    .await?;
+    let RendererToHost::ActionOutcome { applied, .. } = host.recv_response().await?.reply else {
+        return Err("expected ActionOutcome".into());
+    };
+    assert!(!applied, "SetDate must reject text input");
+    srv.abort();
+    Ok(())
+}
