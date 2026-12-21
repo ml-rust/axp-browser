@@ -178,9 +178,15 @@ fn cookie_to_json(cookie: &Cookie) -> Value {
         SameSite::Lax => "lax",
         SameSite::None => "none",
     };
+    let (value, redacted) = if cookie.http_only {
+        ("[REDACTED]", true)
+    } else {
+        (cookie.value.as_str(), false)
+    };
     json!({
         "name": cookie.name,
-        "value": cookie.value,
+        "value": value,
+        "redacted": redacted,
         "path": cookie.path,
         "domain": cookie.domain,
         "secure": cookie.secure,
