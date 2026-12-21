@@ -127,16 +127,16 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
         .subsystems()
         .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_BATCH)
         .map_err(map_host_err)?;
-    if payload.frame_id != tab.root_frame_id
-        || payload.origin_id != tab.origin_id
-        || payload.document_epoch != tab.document_epoch
-    {
-        return Err(invalid_params(
-            "opaque_ref identity does not match live tab state",
-        ));
-    }
     state
-        .check_tab_frame_isolation(tab_id, payload.frame_id)
+        .validate_tab_frame_ref(
+            &tab,
+            payload.frame_id,
+            payload.origin_id,
+            payload.document_epoch,
+        )
+        .map_err(map_host_err)?;
+    state
+        .check_tab_subtree_frame_isolation(tab_id, tab.root_frame_id, payload.frame_id)
         .map_err(map_host_err)?;
     tab.arbiter
         .check_agent_dispatch(Some(control_gen))

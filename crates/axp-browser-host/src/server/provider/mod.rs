@@ -5,7 +5,8 @@ mod batch;
 pub(crate) mod capture;
 pub(crate) mod control_transfer;
 pub(crate) mod handlers;
-mod query;
+mod observe_cache;
+pub(crate) mod query;
 mod schemas;
 
 pub use schemas::{BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider};

@@ -86,6 +86,10 @@ async fn socketpair_observe_cached_vs_consistent_catches_mutation() -> Result<()
             label: "Submit".to_string(),
             value: None,
             bounds: [10.0, 10.0, 80.0, 30.0],
+            enabled: None,
+            focused: None,
+            selected: None,
+            expanded: None,
         }],
         &[],
     )?;
@@ -116,6 +120,20 @@ async fn socketpair_observe_cached_vs_consistent_catches_mutation() -> Result<()
 
 #[test]
 fn validity_table_rejects_cycles_regressed_generations_and_dangling_children() {
+    let mk_entry =
+        |slot_index, slot_generation, parent_slot, role: &str, label: &str, size| WireNodeEntry {
+            slot_index,
+            slot_generation,
+            parent_slot,
+            role: role.to_owned(),
+            label: label.to_owned(),
+            value: None,
+            bounds: [0.0, 0.0, size, size],
+            enabled: None,
+            focused: None,
+            selected: None,
+            expanded: None,
+        };
     let mut table = NodeValidityTable::new();
     let initial = WireProjectionPatch {
         frame_id: 1,
@@ -125,24 +143,8 @@ fn validity_table_rejects_cycles_regressed_generations_and_dangling_children() {
         mutation_seq: 1,
         is_snapshot: true,
         nodes: vec![
-            WireNodeEntry {
-                slot_index: 0,
-                slot_generation: 2,
-                parent_slot: NO_PARENT,
-                role: "document".to_string(),
-                label: "Root".to_string(),
-                value: None,
-                bounds: [0.0, 0.0, 100.0, 100.0],
-            },
-            WireNodeEntry {
-                slot_index: 1,
-                slot_generation: 2,
-                parent_slot: 0,
-                role: "group".to_string(),
-                label: "Child".to_string(),
-                value: None,
-                bounds: [0.0, 0.0, 50.0, 50.0],
-            },
+            mk_entry(0, 2, NO_PARENT, "document", "Root", 100.0),
+            mk_entry(1, 2, 0, "group", "Child", 50.0),
         ],
         removed_slots: Vec::new(),
         geometry_scroll_deltas: Vec::new(),
@@ -156,15 +158,7 @@ fn validity_table_rejects_cycles_regressed_generations_and_dangling_children() {
         cursor: 2,
         mutation_seq: 2,
         is_snapshot: false,
-        nodes: vec![WireNodeEntry {
-            slot_index: 0,
-            slot_generation: 2,
-            parent_slot: 1,
-            role: "document".to_string(),
-            label: "Root".to_string(),
-            value: None,
-            bounds: [0.0, 0.0, 100.0, 100.0],
-        }],
+        nodes: vec![mk_entry(0, 2, 1, "document", "Root", 100.0)],
         ..initial.clone()
     };
     let err = table
@@ -177,15 +171,7 @@ fn validity_table_rejects_cycles_regressed_generations_and_dangling_children() {
         cursor: 2,
         mutation_seq: 2,
         is_snapshot: false,
-        nodes: vec![WireNodeEntry {
-            slot_index: 1,
-            slot_generation: 1,
-            parent_slot: 0,
-            role: "group".to_string(),
-            label: "Child".to_string(),
-            value: None,
-            bounds: [0.0, 0.0, 50.0, 50.0],
-        }],
+        nodes: vec![mk_entry(1, 1, 0, "group", "Child", 50.0)],
         ..initial.clone()
     };
     let err = table
@@ -484,6 +470,10 @@ async fn unix_socket_axp_v1_observe_find_act_and_wait() -> TestResult {
             label: "Submit".to_string(),
             value: None,
             bounds: [12.0, 24.0, 100.0, 36.0],
+            enabled: None,
+            focused: None,
+            selected: None,
+            expanded: None,
         }],
         &[],
     )?;
@@ -845,6 +835,10 @@ async fn unix_socket_browser_act_op_id_replays_idempotently() -> TestResult {
             label: "Pay".to_string(),
             value: None,
             bounds: [0.0, 0.0, 80.0, 32.0],
+            enabled: None,
+            focused: None,
+            selected: None,
+            expanded: None,
         }],
         &[],
     )?;
@@ -951,6 +945,10 @@ async fn setup_control_test_tab(
             label: "Confirm".to_string(),
             value: None,
             bounds: [0.0, 0.0, 80.0, 32.0],
+            enabled: None,
+            focused: None,
+            selected: None,
+            expanded: None,
         }],
         &[],
     )?;
@@ -1358,6 +1356,10 @@ async fn browser_query_returns_signed_refs_usable_with_act() -> TestResult {
                 label: "Approve Order".to_string(),
                 value: Some("10".to_string()),
                 bounds: [0.0, 0.0, 100.0, 32.0],
+                enabled: None,
+                focused: None,
+                selected: None,
+                expanded: None,
             },
             WireNodeEntry {
                 slot_index: 2,
@@ -1367,6 +1369,10 @@ async fn browser_query_returns_signed_refs_usable_with_act() -> TestResult {
                 label: "Approve Quote".to_string(),
                 value: Some("25".to_string()),
                 bounds: [0.0, 40.0, 100.0, 32.0],
+                enabled: None,
+                focused: None,
+                selected: None,
+                expanded: None,
             },
         ],
         &[],
@@ -2067,6 +2073,10 @@ async fn observation_cache_preserves_tab_id_across_consistent_refresh() -> Resul
             label: "Refresh".to_owned(),
             value: None,
             bounds: [0.0, 0.0, 50.0, 20.0],
+            enabled: None,
+            focused: None,
+            selected: None,
+            expanded: None,
         }],
         &[],
     )?;
@@ -2202,6 +2212,10 @@ async fn unix_socket_axp_v1_batch_and_site_isolation_e2e() -> TestResult {
             label: "Confirm".to_owned(),
             value: None,
             bounds: [10.0, 10.0, 90.0, 32.0],
+            enabled: None,
+            focused: None,
+            selected: None,
+            expanded: None,
         }],
         &[],
     )?;
@@ -2964,6 +2978,10 @@ async fn handle_observe_differential_cached_and_consistent() -> TestResult {
             label: "Save".to_string(),
             value: None,
             bounds: [0.0, 0.0, 80.0, 30.0],
+            enabled: None,
+            focused: None,
+            selected: None,
+            expanded: None,
         }],
         &[],
     )?;
@@ -3102,6 +3120,10 @@ async fn handle_observe_cached_after_act_returns_fresh_state() -> TestResult {
             label: "Run".to_string(),
             value: None,
             bounds: [0.0, 0.0, 80.0, 30.0],
+            enabled: None,
+            focused: None,
+            selected: None,
+            expanded: None,
         }],
         &[],
     )?;
@@ -3195,6 +3217,10 @@ async fn handle_observe_delta_does_not_overwrite_cached_snapshot() -> TestResult
         label: label.to_string(),
         value: None,
         bounds: [0.0, y, 80.0, 30.0],
+        enabled: None,
+        focused: None,
+        selected: None,
+        expanded: None,
     };
 
     srv.adapter
@@ -3306,6 +3332,10 @@ async fn handle_observe_settled_enforces_quiet_window_across_mutation() -> TestR
                 label: "Late".to_string(),
                 value: None,
                 bounds: [0.0, 0.0, 80.0, 30.0],
+                enabled: None,
+                focused: None,
+                selected: None,
+                expanded: None,
             }],
             &[],
         )
@@ -5801,6 +5831,10 @@ impl EngineAdapter for RedactingCaptureAdapter {
                 label: "secret".to_owned(),
                 value: None,
                 bounds: [1.0, 1.0, 2.0, 2.0],
+                enabled: None,
+                focused: None,
+                selected: None,
+                expanded: None,
             }],
             removed_slots: Vec::new(),
             geometry_scroll_deltas: Vec::new(),
@@ -6202,6 +6236,10 @@ impl EngineAdapter for DialogAdapter {
                 label: "Go".to_owned(),
                 value: None,
                 bounds: [0.0, 0.0, 50.0, 20.0],
+                enabled: None,
+                focused: None,
+                selected: None,
+                expanded: None,
             }],
             removed_slots: Vec::new(),
             geometry_scroll_deltas: Vec::new(),

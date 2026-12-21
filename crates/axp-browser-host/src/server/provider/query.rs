@@ -12,6 +12,7 @@ use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Map, Value, json};
 
 use crate::adapter::EngineAdapter;
+use crate::server::provider::observe_cache::fetch_consistent_observation;
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u64, require_u64,
 };
@@ -42,89 +43,139 @@ pub(crate) async fn handle_query<A: EngineAdapter + 'static>(
         )
         .map_err(map_host_err)?;
 
-    let observation = state
-        .adapter()
-        .observe(tab.root_frame_id, None, MAX_NODES_PER_PATCH as u32)
-        .await
-        .map_err(map_host_err)?;
-
-    let patch = match observation {
-        WireObservation::Patch(patch) => patch,
-        WireObservation::ResetRequired { document_epoch, .. } => {
-            return InProcessOutput::json(&json!({
-                "tab": tab_id,
-                "doc_epoch": document_epoch,
-                "rev": tab.mutation_seq,
-                "scanned": 0,
-                "truncated": false,
-                "snapshot_truncated": false,
-                "rows": [],
-            }));
-        }
-        WireObservation::Unchanged {
-            cursor,
-            mutation_seq,
-            ..
-        } => {
-            state
-                .update_tab_watermark(tab_id, tab.document_epoch, mutation_seq, Some(cursor))
-                .await;
-            return InProcessOutput::json(&json!({
-                "tab": tab_id,
-                "doc_epoch": tab.document_epoch,
-                "rev": mutation_seq,
-                "scanned": 0,
-                "truncated": false,
-                "snapshot_truncated": false,
-                "rows": [],
-            }));
-        }
+    let Some(collected) = run_subtree_query(state, &tab, tab_id, &query).await? else {
+        return InProcessOutput::json(&json!({
+            "tab": tab_id,
+            "doc_epoch": tab.document_epoch,
+            "rev": tab.mutation_seq,
+            "scanned": 0,
+            "truncated": false,
+            "snapshot_truncated": false,
+            "content_trust": "untrusted_web",
+            "rows": [],
+        }));
     };
-
-    state
-        .update_tab_watermark(
-            tab_id,
-            patch.document_epoch,
-            patch.mutation_seq,
-            Some(patch.cursor),
-        )
-        .await;
-
-    let snapshot_truncated = patch.nodes.len() >= MAX_NODES_PER_PATCH;
-    let items: Vec<ProjectedItem> = patch.nodes.iter().map(wire_node_to_item).collect();
-    let plan = execute_query(&items, &query).map_err(|err| invalid_params(err.to_string()))?;
-
-    let mut rows = Vec::with_capacity(plan.rows.len());
-    for row in plan.rows {
-        let opaque_ref = state
-            .seal_ref(
-                tab_id,
-                patch.frame_id,
-                patch.origin_id,
-                patch.document_epoch,
-                row.slot_index,
-                row.generation,
-            )
-            .map_err(map_host_err)?;
-        let mut obj = Map::with_capacity(row.fields.len().saturating_add(1));
-        for (key, val) in row.fields {
-            if key == "ref" {
-                continue;
-            }
-            obj.insert(key, Value::String(val));
-        }
-        obj.insert("ref".to_owned(), Value::String(opaque_ref));
-        rows.push(Value::Object(obj));
-    }
 
     InProcessOutput::json(&json!({
         "tab": tab_id,
-        "doc_epoch": patch.document_epoch,
-        "rev": patch.mutation_seq,
-        "scanned": plan.scanned,
-        "truncated": plan.truncated || snapshot_truncated,
-        "snapshot_truncated": snapshot_truncated,
-        "rows": rows,
+        "doc_epoch": collected.root_epoch,
+        "rev": collected.root_rev,
+        "scanned": collected.scanned,
+        "truncated": collected.truncated || collected.snapshot_truncated,
+        "snapshot_truncated": collected.snapshot_truncated,
+        "content_trust": "untrusted_web",
+        "rows": collected.rows,
+    }))
+}
+
+struct SubtreeQueryResult {
+    rows: Vec<Value>,
+    scanned: usize,
+    truncated: bool,
+    root_epoch: u64,
+    root_rev: u64,
+    snapshot_truncated: bool,
+}
+
+async fn run_subtree_query<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &crate::server::state::TabRecord,
+    tab_id: u64,
+    query: &SemanticQuery,
+) -> Result<Option<SubtreeQueryResult>, AxpError> {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    let mut root_epoch = tab.document_epoch;
+    let mut root_rev = tab.mutation_seq;
+    let mut snapshot_truncated = false;
+
+    for frame_id in state.tab_subtree_frames(tab.root_frame_id) {
+        let obs = fetch_consistent_observation(state, tab_id, frame_id, MAX_NODES_PER_PATCH as u32)
+            .await?;
+        let patch = match obs {
+            WireObservation::Patch(patch) => patch,
+            WireObservation::ResetRequired { .. } => {
+                if frame_id == tab.root_frame_id {
+                    return Ok(None);
+                }
+                continue;
+            }
+            WireObservation::Unchanged {
+                cursor,
+                mutation_seq,
+                ..
+            } => {
+                if frame_id == tab.root_frame_id {
+                    state
+                        .update_tab_watermark(
+                            tab_id,
+                            tab.document_epoch,
+                            mutation_seq,
+                            Some(cursor),
+                        )
+                        .await;
+                    root_rev = mutation_seq;
+                }
+                continue;
+            }
+        };
+        if frame_id == tab.root_frame_id {
+            root_epoch = patch.document_epoch;
+            root_rev = patch.mutation_seq;
+            state
+                .update_tab_watermark(
+                    tab_id,
+                    patch.document_epoch,
+                    patch.mutation_seq,
+                    Some(patch.cursor),
+                )
+                .await;
+        }
+        if patch.nodes.len() >= MAX_NODES_PER_PATCH {
+            snapshot_truncated = true;
+        }
+        let remaining = query.limit.saturating_sub(rows.len());
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let frame_items: Vec<ProjectedItem> = patch.nodes.iter().map(wire_node_to_item).collect();
+        let mut frame_query = query.clone();
+        frame_query.limit = remaining;
+        let plan = execute_query(&frame_items, &frame_query)
+            .map_err(|err| invalid_params(err.to_string()))?;
+        scanned = scanned.saturating_add(plan.scanned);
+        truncated |= plan.truncated;
+        for row in plan.rows {
+            let opaque_ref = state
+                .seal_ref(
+                    tab_id,
+                    patch.frame_id,
+                    patch.origin_id,
+                    patch.document_epoch,
+                    row.slot_index,
+                    row.generation,
+                )
+                .map_err(map_host_err)?;
+            let mut obj = Map::with_capacity(row.fields.len().saturating_add(1));
+            for (key, val) in row.fields {
+                if key == "ref" {
+                    continue;
+                }
+                obj.insert(key, Value::String(val));
+            }
+            obj.insert("ref".to_owned(), Value::String(opaque_ref));
+            rows.push(Value::Object(obj));
+        }
+    }
+    Ok(Some(SubtreeQueryResult {
+        rows,
+        scanned,
+        truncated,
+        root_epoch,
+        root_rev,
+        snapshot_truncated,
     }))
 }
 
@@ -139,10 +190,10 @@ fn wire_node_to_item(node: &WireNodeEntry) -> ProjectedItem {
         live_region: node.role.eq_ignore_ascii_case("status")
             || node.role.eq_ignore_ascii_case("alert")
             || node.role.eq_ignore_ascii_case("log"),
-        enabled: None,
-        focused: None,
-        selected: None,
-        expanded: None,
+        enabled: node.enabled,
+        focused: node.focused,
+        selected: node.selected,
+        expanded: node.expanded,
         attributes: BTreeMap::new(),
     }
 }

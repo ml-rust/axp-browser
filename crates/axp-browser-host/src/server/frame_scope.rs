@@ -1,0 +1,372 @@
+//! Tab-scoped `FrameTree` lookup and `OpaqueRef` validation helpers.
+
+use crate::adapter::EngineAdapter;
+use crate::error::HostError;
+use crate::server::state::{BrowserServerState, TabRecord};
+
+/// Maximum iframe nesting depth traversed by `observe`, `find`, and `query`.
+pub const MAX_OBSERVE_FRAME_DEPTH: usize = 4;
+/// Maximum total frames traversed per tab during `observe`, `find`, and `query`.
+pub const MAX_OBSERVE_FRAMES: usize = 16;
+
+impl<A: EngineAdapter + 'static> BrowserServerState<A> {
+    /// Return `root_frame_id` followed by bounded descendant frame IDs in BFS order.
+    #[must_use]
+    pub(crate) fn tab_subtree_frames(&self, root_frame_id: u64) -> Vec<u64> {
+        self.frame_tree
+            .lock()
+            .ok()
+            .map(|tree| {
+                tree.subtree_frame_ids_bounded(
+                    root_frame_id,
+                    MAX_OBSERVE_FRAME_DEPTH,
+                    MAX_OBSERVE_FRAMES,
+                )
+            })
+            .filter(|ids| !ids.is_empty())
+            .unwrap_or_else(|| vec![root_frame_id])
+    }
+
+    /// Validate that `(frame_id, origin_id, document_epoch)` matches a live frame in `tab`.
+    ///
+    /// Supports both the tab's root frame and any child frame attached in `FrameTree`.
+    pub(crate) fn validate_tab_frame_ref(
+        &self,
+        tab: &TabRecord,
+        frame_id: u64,
+        origin_id: u64,
+        document_epoch: u64,
+    ) -> Result<(), HostError> {
+        let tree = self
+            .frame_tree
+            .lock()
+            .map_err(|_| HostError::InvalidParams("frame tree lock poisoned".to_owned()))?;
+        if let Some(entry) = tree.get(frame_id) {
+            if entry.tab_id != tab.tab_id
+                || entry.origin_id != origin_id
+                || entry.document_epoch != document_epoch
+            {
+                return Err(HostError::InvalidParams(
+                    "opaque_ref identity does not match live frame state".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
+        if frame_id == tab.root_frame_id
+            && origin_id == tab.origin_id
+            && document_epoch == tab.document_epoch
+        {
+            return Ok(());
+        }
+        Err(HostError::InvalidParams(
+            "opaque_ref frame is not attached to live tab".to_owned(),
+        ))
+    }
+
+    /// Enforce site-isolation ownership for either the root frame or a bound child frame in `tab`.
+    pub(crate) fn check_tab_subtree_frame_isolation(
+        &self,
+        tab_id: u64,
+        root_frame_id: u64,
+        frame_id: u64,
+    ) -> Result<(), HostError> {
+        if frame_id == root_frame_id {
+            return self.check_tab_frame_isolation(tab_id, frame_id);
+        }
+        let tree = self
+            .frame_tree
+            .lock()
+            .map_err(|_| HostError::Server("frame_tree lock poisoned".to_owned()))?;
+        let Some(entry) = tree.get(frame_id) else {
+            return Err(HostError::SiteIsolationViolation(format!(
+                "child frame {frame_id} is not attached to tab {tab_id}"
+            )));
+        };
+        if entry.tab_id != tab_id {
+            return Err(HostError::SiteIsolationViolation(format!(
+                "child frame {frame_id} belongs to tab {}, not {tab_id}",
+                entry.tab_id
+            )));
+        }
+        drop(tree);
+        let policy = self
+            .security_policy
+            .lock()
+            .map_err(|_| HostError::Server("security_policy lock poisoned".to_owned()))?;
+        let owner = policy.frame_owner(frame_id).ok_or_else(|| {
+            HostError::SiteIsolationViolation(format!(
+                "child frame {frame_id} has no bound process slot"
+            ))
+        })?;
+        policy.check_frame_access(owner, frame_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axp_browser_ipc::{
+        NO_PARENT_SLOT, WireInputEvent, WireNodeEntry, WireNodeRef, WireObservation,
+        WireProjectionPatch,
+    };
+    use axp_browser_proto::DevToolsSnapshot;
+    use serde_json::json;
+
+    use crate::adapter::{
+        ActRequest, ActionResult, CaptureResult, EngineAdapter, InputResult, NavigatedState,
+        SettledState, WatermarkState,
+    };
+    use crate::error::HostError;
+    use crate::frame_tree::{FrameEntry, RectF32};
+    use crate::server::provider::handlers::{handle_act, handle_find, handle_observe, handle_open};
+    use crate::server::state::{BrowserServerOptions, BrowserServerState};
+
+    struct MultiFrameAdapter {
+        observe_calls: AtomicUsize,
+    }
+
+    impl EngineAdapter for MultiFrameAdapter {
+        async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
+            Ok(NavigatedState {
+                tab_id,
+                frame_id: 1,
+                origin_id: 1,
+                document_epoch: 1,
+                url: url.to_owned(),
+            })
+        }
+        async fn navigate(
+            &self,
+            tab_id: u64,
+            _f: u64,
+            url: &str,
+        ) -> Result<NavigatedState, HostError> {
+            self.open_url(tab_id, url).await
+        }
+        async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
+            Ok(WatermarkState {
+                frame_id,
+                document_epoch: 1,
+                mutation_seq: 1,
+                cursor: 1,
+            })
+        }
+        async fn wait_settled(
+            &self,
+            frame_id: u64,
+            _q: u64,
+            _m: u64,
+        ) -> Result<SettledState, HostError> {
+            Ok(SettledState {
+                frame_id,
+                document_epoch: 1,
+                mutation_seq: 1,
+                cursor: 1,
+                settled: true,
+            })
+        }
+        async fn observe(
+            &self,
+            frame_id: u64,
+            _since: Option<u64>,
+            _max: u32,
+        ) -> Result<WireObservation, HostError> {
+            self.observe_calls.fetch_add(1, Ordering::SeqCst);
+            let (origin_id, slot_index, label, enabled, selected, expanded) = if frame_id == 1 {
+                (1, 1, "RootBtn", Some(false), None, Some(true))
+            } else {
+                // Intentionally collide on (slot_index = 1, generation = 1) across frames.
+                (2, 1, "ChildBtn", Some(true), Some(true), None)
+            };
+            Ok(WireObservation::Patch(WireProjectionPatch {
+                frame_id,
+                origin_id,
+                document_epoch: 1,
+                cursor: 1,
+                mutation_seq: 1,
+                is_snapshot: true,
+                nodes: vec![WireNodeEntry {
+                    slot_index,
+                    slot_generation: 1,
+                    parent_slot: NO_PARENT_SLOT,
+                    role: "button".to_owned(),
+                    label: label.to_owned(),
+                    value: None,
+                    bounds: [0.0, 0.0, 40.0, 20.0],
+                    enabled,
+                    focused: None,
+                    selected,
+                    expanded,
+                }],
+                removed_slots: Vec::new(),
+                geometry_scroll_deltas: Vec::new(),
+            }))
+        }
+        async fn find(
+            &self,
+            frame_id: u64,
+            _q: &str,
+            _l: u32,
+        ) -> Result<Vec<WireNodeRef>, HostError> {
+            Ok(vec![WireNodeRef {
+                frame_id,
+                origin_id: if frame_id == 1 { 1 } else { 2 },
+                document_epoch: 1,
+                slot_index: if frame_id == 1 { 1 } else { 9 },
+                slot_generation: 1,
+            }])
+        }
+        async fn act(&self, req: ActRequest) -> Result<ActionResult, HostError> {
+            Ok(ActionResult {
+                applied: req.frame_id == 2,
+                mutation_seq: 2,
+                detail: None,
+                dialogs: Vec::new(),
+            })
+        }
+        async fn push_control_generation(&self, g: u64) -> Result<u64, HostError> {
+            Ok(g)
+        }
+        async fn capture(&self, _f: u64, _w: u32, _h: u32) -> Result<CaptureResult, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+        async fn send_input(&self, _f: u64, _e: WireInputEvent) -> Result<InputResult, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+        async fn query_devtools(&self, _f: u64) -> Result<DevToolsSnapshot, HostError> {
+            Ok(DevToolsSnapshot::default())
+        }
+        async fn close(&self, _t: u64) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    async fn setup_child_frame_state() -> Result<
+        (
+            Arc<MultiFrameAdapter>,
+            Arc<BrowserServerState<MultiFrameAdapter>>,
+            u64,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let adapter = Arc::new(MultiFrameAdapter {
+            observe_calls: AtomicUsize::new(0),
+        });
+        let state = Arc::new(BrowserServerState::with_options(
+            Arc::clone(&adapter),
+            BrowserServerOptions {
+                enforce_agent_grants: false,
+                ..BrowserServerOptions::default()
+            },
+        )?);
+        let opened = handle_open(&state, &json!({ "url": "https://example.test/root" })).await?;
+        let opened_val = opened.result.ok_or("missing open result")?;
+        let tab_id = opened_val["tab_id"].as_u64().ok_or("missing tab_id")?;
+        if let Ok(mut tree) = state.frame_tree.lock() {
+            tree.attach_child_frame(
+                2,
+                FrameEntry {
+                    tab_id,
+                    parent_frame_id: Some(1),
+                    renderer_pid: 9999,
+                    origin_id: 2,
+                    document_epoch: 1,
+                    surface_id: None,
+                    parent_clip_rect: RectF32 {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 100.0,
+                        height: 100.0,
+                    },
+                    transform_2d: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    z_order: 1,
+                    visible: true,
+                },
+            )?;
+        }
+        if let Ok(mut policy) = state.security_policy.lock() {
+            let child_slot = crate::process_pool::ProcessSlotId(2);
+            let child_site = crate::process_pool::SiteInstanceKey::new(
+                "default",
+                "https://child.example.test",
+                crate::process_pool::CoopCoepGroup::Default,
+            )?;
+            policy.bind_process(child_slot, child_site);
+            policy.bind_frame(child_slot, 2)?;
+        }
+        Ok((adapter, state, tab_id))
+    }
+
+    #[tokio::test]
+    async fn child_frame_observe_find_act_and_query_cache() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (adapter, state, tab_id) = setup_child_frame_state().await?;
+
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+        let obs_out = handle_observe(&state, &json!({ "tab_id": tab_id }), ctx).await?;
+        let obs_val = obs_out.result.ok_or("missing observe result")?;
+        assert_eq!(obs_val["content_trust"], "untrusted_web");
+        assert_eq!(obs_val["nodes"].as_array().map(Vec::len), Some(2));
+        let child_ref = obs_val["nodes"][1]["opaque_ref"]
+            .as_str()
+            .ok_or("missing child ref")?;
+
+        let find_out = handle_find(&state, &json!({ "tab_id": tab_id, "query": "btn" })).await?;
+        let find_val = find_out.result.ok_or("missing find result")?;
+        assert_eq!(find_val["content_trust"], "untrusted_web");
+        assert_eq!(find_val["matches"].as_array().map(Vec::len), Some(2));
+
+        let act_out = handle_act(
+            &state,
+            &json!({ "opaque_ref": child_ref, "action": "activate" }),
+        )
+        .await?;
+        let act_val = act_out.result.ok_or("missing act result")?;
+        assert_eq!(act_val["applied"], true);
+
+        let before = adapter.observe_calls.load(Ordering::SeqCst);
+        let q1 = crate::server::provider::query::handle_query(
+            &state,
+            &json!({
+                "tab": tab_id,
+                "predicates": [{ "field": "selected", "op": "eq", "value": true }]
+            }),
+        )
+        .await?;
+        let q1_val = q1.result.ok_or("missing query result")?;
+        assert_eq!(q1_val["content_trust"], "untrusted_web");
+        assert_eq!(q1_val["rows"].as_array().map(Vec::len), Some(1));
+        let queried_ref = q1_val["rows"][0]["ref"]
+            .as_str()
+            .ok_or("missing queried child ref")?;
+        let queried_token = crate::server::state::decode_hex_opaque_ref(queried_ref)?;
+        let queried_payload = queried_token.open(state.session_key())?;
+        assert_eq!(
+            queried_payload.frame_id, 2,
+            "query row must seal child frame_id even when (slot_index, generation) collides"
+        );
+        assert_eq!(queried_payload.origin_id, 2);
+        let after_first = adapter.observe_calls.load(Ordering::SeqCst);
+
+        let _q2 =
+            crate::server::provider::query::handle_query(&state, &json!({ "tab": tab_id })).await?;
+        let after_second = adapter.observe_calls.load(Ordering::SeqCst);
+        assert!(after_first > before);
+        assert_eq!(
+            after_second, after_first,
+            "second query must hit ObservationCache"
+        );
+        Ok(())
+    }
+}

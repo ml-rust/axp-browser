@@ -258,20 +258,26 @@ async fn resolve_target_ref_region<A: EngineAdapter + 'static>(
     let payload = token
         .open(state.session_key())
         .map_err(|err| invalid_params(format!("invalid target_ref signature: {err}")))?;
-    if payload.session_id != state.session_id()
-        || payload.tab_id != tab.tab_id
-        || payload.frame_id != tab.root_frame_id
-        || payload.origin_id != tab.origin_id
-        || payload.document_epoch != tab.document_epoch
-    {
+    if payload.session_id != state.session_id() || payload.tab_id != tab.tab_id {
         return Err(invalid_params(
             "target_ref identity does not match live tab state",
         ));
     }
+    state
+        .validate_tab_frame_ref(
+            tab,
+            payload.frame_id,
+            payload.origin_id,
+            payload.document_epoch,
+        )
+        .map_err(map_host_err)?;
+    state
+        .check_tab_subtree_frame_isolation(tab.tab_id, tab.root_frame_id, payload.frame_id)
+        .map_err(map_host_err)?;
 
     let obs = state
         .adapter()
-        .observe(tab.root_frame_id, None, MAX_OBSERVE_NODES_FOR_TARGET_CROP)
+        .observe(payload.frame_id, None, MAX_OBSERVE_NODES_FOR_TARGET_CROP)
         .await
         .map_err(map_host_err)?;
     let WireObservation::Patch(patch) = obs else {

@@ -322,6 +322,10 @@ fn default_document_node(url: &str) -> WireNodeEntry {
         label: url.to_string(),
         value: None,
         bounds: [0.0, 0.0, 1280.0, 720.0],
+        enabled: Some(true),
+        focused: None,
+        selected: None,
+        expanded: None,
     }
 }
 

@@ -180,6 +180,41 @@ impl FrameTree {
         result
     }
 
+    /// Return `root_frame_id` and descendant frame IDs using cycle-safe BFS bounded
+    /// by `max_depth` (0 = root only) and `max_frames` total entries.
+    #[must_use]
+    pub fn subtree_frame_ids_bounded(
+        &self,
+        root_frame_id: u64,
+        max_depth: usize,
+        max_frames: usize,
+    ) -> Vec<u64> {
+        if max_frames == 0 || !self.frames.contains_key(&root_frame_id) {
+            return Vec::new();
+        }
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        let mut result = Vec::new();
+        visited.insert(root_frame_id);
+        queue.push_back((root_frame_id, 0usize));
+
+        while let Some((current, depth)) = queue.pop_front() {
+            if result.len() >= max_frames {
+                break;
+            }
+            result.push(current);
+            if depth >= max_depth {
+                continue;
+            }
+            for (&candidate_id, entry) in &self.frames {
+                if entry.parent_frame_id == Some(current) && visited.insert(candidate_id) {
+                    queue.push_back((candidate_id, depth.saturating_add(1)));
+                }
+            }
+        }
+        result
+    }
+
     /// Number of live frames tracked in the tree.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -228,5 +263,19 @@ mod tests {
             Err(HostError::UnknownFrame(99))
         );
         Ok(())
+    }
+
+    #[test]
+    fn subtree_frame_ids_bounded_enforces_depth_and_cap() {
+        let mut tree = FrameTree::default();
+        tree.upsert(1, sample_entry());
+        for id in 2..=7 {
+            let mut child = sample_entry();
+            child.parent_frame_id = Some(id - 1);
+            tree.upsert(id, child);
+        }
+        assert_eq!(tree.subtree_frame_ids_bounded(1, 0, 16), vec![1]);
+        assert_eq!(tree.subtree_frame_ids_bounded(1, 2, 16), vec![1, 2, 3]);
+        assert_eq!(tree.subtree_frame_ids_bounded(1, 10, 4), vec![1, 2, 3, 4]);
     }
 }
