@@ -9,6 +9,8 @@ use markup5ever::interface::tree_builder::{ElementFlags, NodeOrText, QuirksMode,
 use markup5ever::{Attribute, LocalName, Namespace, QualName};
 use tendril::StrTendril;
 
+pub use crate::dom_offsets::{utf8_to_utf16_offset, utf16_to_utf8_offset};
+
 /// Chunk size fed incrementally into `html5ever` (`64 KiB`).
 pub const HTML_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -139,6 +141,7 @@ pub struct SlabDom {
     document_slot: u32,
     live_count: usize,
     quirks_mode: QuirksMode,
+    mutation_epoch: u64,
 }
 
 impl Default for SlabDom {
@@ -158,6 +161,7 @@ impl SlabDom {
             document_slot: 0,
             live_count: 0,
             quirks_mode: QuirksMode::NoQuirks,
+            mutation_epoch: 0,
         };
         dom.document_slot = dom.alloc_slot(NodeKind::Document, Vec::new());
         dom
@@ -187,6 +191,17 @@ impl SlabDom {
         self.quirks_mode
     }
 
+    /// Return the monotonic mutation epoch incremented on every DOM write.
+    #[must_use]
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
+
+    /// Increment the monotonic mutation epoch to invalidate derived caches.
+    pub fn bump_mutation_epoch(&mut self) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+    }
+
     /// Return a reference to the live slot at `slot_index`.
     #[must_use]
     pub fn get(&self, slot_index: u32) -> Option<&NodeSlot> {
@@ -196,7 +211,9 @@ impl SlabDom {
     /// Return a mutable reference to the live slot at `slot_index`.
     #[must_use]
     pub fn get_mut(&mut self, slot_index: u32) -> Option<&mut NodeSlot> {
-        self.slots.get_mut(slot_index as usize)?.as_mut()
+        let slot = self.slots.get_mut(slot_index as usize)?.as_mut()?;
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        Some(slot)
     }
 
     /// Return a reference to `slot_index` only when its live `generation` matches.
@@ -242,6 +259,7 @@ impl SlabDom {
             shadow_host: None,
         });
         self.live_count = self.live_count.saturating_add(1);
+        self.bump_mutation_epoch();
         slot_index
     }
 
@@ -368,6 +386,9 @@ impl SlabDom {
             self.free_list.push(slot_index);
             self.live_count = self.live_count.saturating_sub(1);
             removed = removed.saturating_add(1);
+        }
+        if removed > 0 {
+            self.bump_mutation_epoch();
         }
         removed
     }
@@ -563,33 +584,6 @@ impl SlabDom {
     }
 }
 
-/// Convert a UTF-16 code-unit offset inside `text` into its exact UTF-8 byte offset.
-///
-/// Returns `None` if `utf16_offset` splits a surrogate pair or exceeds the string length.
-#[must_use]
-pub fn utf16_to_utf8_offset(text: &str, utf16_offset: usize) -> Option<usize> {
-    let mut units = 0usize;
-    for (byte_idx, ch) in text.char_indices() {
-        if units == utf16_offset {
-            return Some(byte_idx);
-        }
-        units = units.saturating_add(ch.len_utf16());
-        if units > utf16_offset {
-            return None;
-        }
-    }
-    (units == utf16_offset).then_some(text.len())
-}
-
-/// Convert a UTF-8 byte offset inside `text` into its exact UTF-16 code-unit offset.
-///
-/// Returns `None` if `utf8_offset` is out of bounds or not on a UTF-8 char boundary.
-#[must_use]
-pub fn utf8_to_utf16_offset(text: &str, utf8_offset: usize) -> Option<usize> {
-    let prefix = text.get(..utf8_offset)?;
-    Some(prefix.encode_utf16().count())
-}
-
 /// Parse an HTML document in `64 KiB` UTF-8 boundary-aligned chunks into a `SlabDom`.
 #[must_use]
 pub fn parse_html_chunked(html: &str) -> SlabDom {
@@ -757,7 +751,9 @@ impl TreeSink for SlabTreeSink {
     }
 
     fn set_quirks_mode(&self, mode: QuirksMode) {
-        self.dom.borrow_mut().quirks_mode = mode;
+        let mut dom = self.dom.borrow_mut();
+        dom.quirks_mode = mode;
+        dom.bump_mutation_epoch();
     }
 
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {

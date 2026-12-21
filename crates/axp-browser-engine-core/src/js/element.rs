@@ -4,7 +4,7 @@ use std::any::Any;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
-use crate::css::{matches_selector_str, parse_selector_list_strict, selector_list_matches};
+use crate::css::selector_list_matches;
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{
     cache_element_wrapper, check_string_limit, get_cached_element_wrapper, with_bridge,
@@ -30,7 +30,9 @@ use crate::js::observer::{
     record_child_list_mutation,
 };
 use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
-use crate::js::web_apis::{element_get_class_list, element_remove_attribute};
+use crate::js::web_apis::{
+    element_get_class_list, element_remove_attribute, parse_selector_cached,
+};
 use crate::js::web_std::element_get_context;
 
 const MAX_PARENT_HOPS: usize = 512;
@@ -618,25 +620,25 @@ fn element_click(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     dispatch_event_on_handle(handle, "click", vm)
 }
 
-fn element_matches(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
+fn parse_element_selector(vm: &Vm, args: &[JsValue]) -> EcmaResult<crate::css::SelectorList> {
     let selector = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
-    let res = with_doc_dom(vm, handle.doc_id, |state| {
-        matches_selector_str(&state.dom, handle.slot, &selector)
+    parse_selector_cached(&selector).map_err(|()| dom_exception("SyntaxError", "invalid selector"))
+}
+
+fn element_matches(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let list = parse_element_selector(vm, args)?;
+    let matched = with_doc_dom(vm, handle.doc_id, |state| {
+        selector_list_matches(&state.dom, handle.slot, &list)
     })?;
-    let matched = res.map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
     Ok(js_bool(matched))
 }
 
 fn element_closest(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let selector = arg_str(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&selector, max_bytes, "selector")?;
-    let list = parse_selector_list_strict(&selector)
-        .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+    let list = parse_element_selector(vm, args)?;
     let found = with_doc_dom(vm, handle.doc_id, |state| {
         let mut cur = handle.slot;
         let mut hops = 0usize;

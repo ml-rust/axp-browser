@@ -10,7 +10,7 @@ use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaError, EcmaResult, Handle, JsValue, Vm};
 use url::Url;
 
-use crate::css::{parse_selector_list_strict, selector_list_matches};
+use crate::css::selector_list_matches;
 use crate::dom::{NodeKind, SlabDom};
 use crate::js::backend::{JsFetchResponse, JsLimits};
 use crate::js::crypto::install_crypto_api;
@@ -51,6 +51,7 @@ use crate::js::observer::{
 use crate::js::shadow::install_custom_elements_api;
 use crate::js::web_apis::{
     document_query_selector_all, find_all_matching, find_first_matching, install_window_web_apis,
+    parse_selector_cached,
 };
 use crate::js::web_std::install_web_std_apis;
 use crate::js::web_storage::install_web_storage;
@@ -645,7 +646,7 @@ fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let selector = read_str_arg(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
-    let list = parse_selector_list_strict(&selector)
+    let list = parse_selector_cached(&selector)
         .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
     let found = with_doc_dom(vm, doc_id, |state| {
         find_all_matching(

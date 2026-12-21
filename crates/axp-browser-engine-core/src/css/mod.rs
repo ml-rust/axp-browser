@@ -26,9 +26,7 @@ pub use cascade::{
 pub use property_registry::{
     PropertyRegistry, PropertySyntax, RegisteredProperty, validate_syntax_value,
 };
-pub(crate) use selector::{
-    SelectorList, matches_selector_str, parse_selector_list_strict, selector_list_matches,
-};
+pub(crate) use selector::{SelectorList, parse_selector_list_strict, selector_list_matches};
 pub use types::{
     AlignItems, BorderRadii, BoxEdges, BoxShadow, Color, ComputedStyle, Display, FlexDirection,
     FlexWrap, GridLine, GridPlacement, GridTrack, GridTracks, InteractionState, JustifyContent,

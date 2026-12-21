@@ -3,7 +3,7 @@
 use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaResult, JsValue, Vm};
 
-use crate::css::{parse_selector_list_strict, selector_list_matches};
+use crate::css::selector_list_matches;
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
@@ -15,6 +15,7 @@ use crate::js::element::{
     require_live_handle,
 };
 use crate::js::iframe::{get_or_create_child_document, with_doc_dom};
+use crate::js::web_apis::parse_selector_cached;
 
 const MAX_DESCENDANT_VISITS: usize = 65_536;
 const MAX_DESCENDANT_RESULTS: usize = 4_096;
@@ -617,8 +618,7 @@ fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<J
 
 fn parse_selector_arg(vm: &Vm, args: &[JsValue]) -> EcmaResult<crate::css::SelectorList> {
     let selector = limited_arg_str(vm, args, 0, "selector")?;
-    parse_selector_list_strict(&selector)
-        .map_err(|()| dom_exception("SyntaxError", "invalid selector"))
+    parse_selector_cached(&selector).map_err(|()| dom_exception("SyntaxError", "invalid selector"))
 }
 
 fn query_array(

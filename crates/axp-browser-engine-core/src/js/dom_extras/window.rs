@@ -10,10 +10,9 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::css::{
     Color, ColorScheme, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack, JustifyContent,
-    Length, Position, Visibility, compute_styles_with_media, parse_selector_list_strict,
-    selector_list_matches,
+    Length, Position, Visibility, compute_styles_with_media, selector_list_matches,
 };
-use crate::dom::{NO_NODE, NodeKind, ShadowMode, SlabDom};
+use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::cssom_sheet::with_adopted_dom;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
@@ -23,6 +22,7 @@ use crate::js::ecmar_rt::{
 };
 use crate::js::element::{ElementHandle, make_element_object, read_handle_from_value};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
+use crate::js::web_apis::parse_selector_cached;
 use ecmar::heap::{HeapObject, JsProxy};
 
 pub(super) use super::media_query::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
@@ -272,57 +272,42 @@ struct ComputedStyleCache {
     viewport_w: u32,
     viewport_h: u32,
     color_scheme: ColorScheme,
-    dom_hash: u64,
+    mutation_epoch: u64,
+    adopted_hash: u64,
     styles: HashMap<u32, ComputedStyle>,
     custom_css_blocks: Vec<String>,
 }
 
-fn compute_dom_style_hash(dom: &SlabDom, adopted: &[String]) -> u64 {
+fn hash_adopted_styles(adopted: &[String]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    dom.len().hash(&mut hasher);
-    for slot in dom.iter_slots() {
-        slot.slot_index.hash(&mut hasher);
-        slot.generation.hash(&mut hasher);
-        slot.parent.hash(&mut hasher);
-        slot.disabled.hash(&mut hasher);
-        slot.value.hash(&mut hasher);
-        slot.shadow_root.hash(&mut hasher);
-        slot.shadow_host.hash(&mut hasher);
-        slot.children.hash(&mut hasher);
-        match &slot.kind {
-            NodeKind::Document => 0u8.hash(&mut hasher),
-            NodeKind::Element { tag } => {
-                1u8.hash(&mut hasher);
-                tag.hash(&mut hasher);
-            }
-            NodeKind::ShadowRoot(mode) => {
-                2u8.hash(&mut hasher);
-                match mode {
-                    ShadowMode::Open => 0u8.hash(&mut hasher),
-                    ShadowMode::Closed => 1u8.hash(&mut hasher),
-                }
-            }
-            NodeKind::Text(t) => {
-                3u8.hash(&mut hasher);
-                t.hash(&mut hasher);
-            }
-            NodeKind::Comment(_) => 4u8.hash(&mut hasher),
-        }
-        slot.attrs.hash(&mut hasher);
-    }
     adopted.hash(&mut hasher);
     hasher.finish()
 }
 
 fn collect_custom_css_blocks(dom: &SlabDom, adopted: &[String]) -> Vec<String> {
+    const MAX_STYLE_WALK_NODES: usize = 65_536;
     let mut blocks = Vec::new();
-    for s in dom.iter_slots() {
-        if s.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
-            let text = dom.text_content(s.slot_index);
+    let mut stack = vec![dom.document_slot()];
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= MAX_STYLE_WALK_NODES {
+            break;
+        }
+        let Some(slot) = dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
+            let text = dom.text_content(slot.slot_index);
             if text.contains("--") {
                 blocks.push(text);
             }
+            continue;
         }
+        if let Some(sr) = slot.shadow_root {
+            stack.push(sr);
+        }
+        stack.extend(slot.children.iter().rev().copied());
     }
     for css in adopted {
         if css.contains("--") {
@@ -341,13 +326,15 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
     );
     let resolved = with_adopted_dom(vm, handle.doc_id, |dom, adopted| {
         let node = dom.get_checked(handle.slot, handle.generation)?;
-        let dom_hash = compute_dom_style_hash(dom, adopted);
+        let mutation_epoch = dom.mutation_epoch();
+        let adopted_hash = hash_adopted_styles(adopted);
         if let Some(c) = get_vm_data::<ComputedStyleCache>(vm)
             && c.doc_id == handle.doc_id
             && c.viewport_w == vw
             && c.viewport_h == vh
             && c.color_scheme == scheme
-            && c.dom_hash == dom_hash
+            && c.mutation_epoch == mutation_epoch
+            && c.adopted_hash == adopted_hash
         {
             let style = c.styles.get(&handle.slot)?;
             let rw = resolve_axis_length(style.width, node.attr("width"), DEFAULT_VIEWPORT_WIDTH);
@@ -368,7 +355,8 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
             viewport_w: vw,
             viewport_h: vh,
             color_scheme: scheme,
-            dom_hash,
+            mutation_epoch,
+            adopted_hash,
             styles,
             custom_css_blocks,
         };
@@ -430,7 +418,7 @@ fn extract_matching_custom_props(
         rest = &after_open[close + 1..];
         if !selector.starts_with('@')
             && body.contains("--")
-            && let Ok(list) = parse_selector_list_strict(selector)
+            && let Ok(list) = parse_selector_cached(selector)
             && selector_list_matches(dom, slot_idx, &list)
         {
             extract_custom_decls(body, out);

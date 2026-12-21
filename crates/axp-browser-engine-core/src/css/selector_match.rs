@@ -2,9 +2,11 @@
 
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 
+#[cfg(test)]
+use super::selector::parse_selector_list_strict;
 use super::selector::{
     AttrOp, AttrSelector, Combinator, CompoundSelector, MAX_SELECTOR_DEPTH, PseudoClass,
-    RelativeSelector, Selector, SelectorList, parse_selector_list_strict,
+    RelativeSelector, Selector, SelectorList,
 };
 use super::types::InteractionState;
 
@@ -35,6 +37,7 @@ pub(crate) fn selector_matches_slot_with_state(
 }
 
 /// Parse `selector` and test whether `slot_idx` matches it.
+#[cfg(test)]
 pub(crate) fn matches_selector_str(
     dom: &SlabDom,
     slot_idx: u32,
