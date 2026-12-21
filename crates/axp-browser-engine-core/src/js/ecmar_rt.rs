@@ -237,6 +237,17 @@ pub fn define_method(vm: &mut Vm, obj: Handle, name: &str, f: HostMethodFn) -> E
     vm.register_host_method(obj, name, f)
 }
 
+/// Attach a re-entrancy-safe stateless `this`-receiving method onto `obj`.
+pub fn define_stateless_method(
+    vm: &mut Vm,
+    obj: Handle,
+    name: &str,
+    f: fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+) -> EcmaResult<()> {
+    let val = vm.alloc_stateless_method(f)?;
+    set_prop(vm, obj, name, val)
+}
+
 /// Attach a host function (ignoring `this`) onto `obj`.
 pub fn define_fn(vm: &mut Vm, obj: Handle, name: &str, f: HostFn) -> EcmaResult<()> {
     let val = vm.alloc_host_fn(f)?;
@@ -268,6 +279,34 @@ pub fn define_accessor(
     )
 }
 
+/// Function pointer type for re-entrancy-safe stateless JS methods and accessors.
+pub type StatelessMethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+
+/// Define a re-entrancy-safe stateless getter and/or setter accessor property on `obj`.
+pub fn define_stateless_accessor(
+    vm: &mut Vm,
+    obj: Handle,
+    name: &str,
+    getter: Option<StatelessMethodFn>,
+    setter: Option<StatelessMethodFn>,
+) -> EcmaResult<()> {
+    let getter_val = match getter {
+        Some(f) => Some(vm.alloc_stateless_method(f)?),
+        None => None,
+    };
+    let setter_val = match setter {
+        Some(f) => Some(vm.alloc_stateless_method(f)?),
+        None => None,
+    };
+    vm.define_accessor(
+        obj,
+        name,
+        getter_val,
+        setter_val,
+        PropertyAttributes::ACCESSOR_DEFAULT,
+    )
+}
+
 /// Allocate an ordinary object with `proto` and attach opaque [`HostData`].
 pub fn install_host_data_object(
     vm: &mut Vm,
@@ -279,17 +318,32 @@ pub fn install_host_data_object(
     Ok(obj)
 }
 
-/// Downcast [`HostData`] attached to `this` when it is an object handle.
+fn unwrap_proxy_handle(vm: &Vm, mut val: JsValue) -> Option<Handle> {
+    for _ in 0..8 {
+        let h = val.as_handle()?;
+        if let Some(ecmar::heap::HeapObject::Proxy(p)) = vm.heap.get(h) {
+            if p.revoked {
+                return None;
+            }
+            val = p.target;
+        } else {
+            return Some(h);
+        }
+    }
+    None
+}
+
+/// Downcast [`HostData`] attached to `this` when it is an object handle (unwrapping `Proxy` targets).
 #[must_use]
 pub fn get_this_data<T: HostData + 'static>(vm: &Vm, this: JsValue) -> Option<&T> {
-    let handle = this.as_handle()?;
+    let handle = unwrap_proxy_handle(vm, this)?;
     vm.host_data::<T>(handle)
 }
 
-/// Mutably downcast [`HostData`] attached to `this` when it is an object handle.
+/// Mutably downcast [`HostData`] attached to `this` when it is an object handle (unwrapping `Proxy` targets).
 #[must_use]
 pub fn get_this_data_mut<T: HostData + 'static>(vm: &mut Vm, this: JsValue) -> Option<&mut T> {
-    let handle = this.as_handle()?;
+    let handle = unwrap_proxy_handle(vm, this)?;
     vm.host_data_mut::<T>(handle)
 }
 
@@ -332,33 +386,39 @@ pub fn arg_bool(vm: &Vm, args: &[JsValue], idx: usize) -> bool {
     args.get(idx).copied().is_some_and(|val| vm.is_truthy(val))
 }
 
-/// Populate `.name`, `.message`, and `toString()` on an existing `DOMException` object handle.
+/// Cached `DOMException.prototype` handle stored in VM host state.
+#[derive(Debug, Clone, Copy)]
+pub struct DomExceptionProto(pub Handle);
+
+/// Populate `.name`, `.message`, and `toString()` on an existing `DOMException` object.
 pub fn populate_dom_exception_obj(
     vm: &mut Vm,
     obj: Handle,
     name: &str,
     msg: &str,
-) -> EcmaResult<()> {
+) -> EcmaResult<JsValue> {
     let name_val = js_str(vm, name)?;
     let msg_val = js_str(vm, msg)?;
     set_prop(vm, obj, "name", name_val)?;
     set_prop(vm, obj, "message", msg_val)?;
     define_method(vm, obj, "toString", Box::new(dom_exception_to_string))?;
-    Ok(())
+    Ok(JsValue::from_handle(obj))
 }
 
 /// Build a structured `DOMException`-shaped JS object with `.name`, `.message`, and `toString()`.
 pub fn make_dom_exception_obj(vm: &mut Vm, name: &str, msg: &str) -> EcmaResult<JsValue> {
     let proto = vm
-        .get_global("DOMException")
-        .and_then(|v| v.as_handle())
-        .and_then(|ctor| get_prop(vm, ctor, "prototype").ok())
-        .and_then(|p| p.as_handle())
-        .filter(|h| h.kind() == ecmar::HeapKind::Object)
+        .host_state::<DomExceptionProto>()
+        .map(|p| p.0)
+        .or_else(|| {
+            vm.get_global("DOMException")
+                .and_then(|v| vm.get_property(v, "prototype").ok())
+                .and_then(|p| p.as_handle())
+                .filter(|h| h.kind() == ecmar::HeapKind::Object)
+        })
         .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
-    populate_dom_exception_obj(vm, obj, name, msg)?;
-    Ok(JsValue::from_handle(obj))
+    populate_dom_exception_obj(vm, obj, name, msg)
 }
 
 fn dom_exception_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -477,7 +537,7 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
     let watchdog_fn =
         watchdog.map(|timer| -> Box<dyn Fn() -> bool> { Box::new(move || timer.check().is_err()) });
     let max_heap_bytes = if limits.max_loop_iterations > JsLimits::default().max_loop_iterations {
-        512 * 1024 * 1024
+        1024 * 1024 * 1024
     } else {
         64 * 1024 * 1024
     };
@@ -485,13 +545,29 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
         fuel: limits.max_loop_iterations,
         max_call_depth: limits.max_recursion_depth,
         max_heap_bytes,
+        hot_threshold: 512,
         watchdog: watchdog_fn,
-        ..VmConfig::default()
     }
 }
 
-/// Property key string used by `ecmar` for computed `[Symbol.iterator]` access.
-pub const SYMBOL_ITERATOR_KEY: &str = "Symbol(Symbol.iterator)";
+/// Attach a `[Symbol.iterator]` method onto `obj` using the realm's live `Symbol.iterator` key.
+pub fn define_symbol_iterator(vm: &mut Vm, obj: Handle, f: HostMethodFn) -> EcmaResult<()> {
+    let fn_val = vm.alloc_host_method(f)?;
+    if let Some(sym_ctor) = vm.get_global("Symbol")
+        && let Ok(sym_iter) = vm.get_property(sym_ctor, "iterator")
+        && !sym_iter.is_undefined()
+        && let Some(reflect) = vm.get_global("Reflect")
+        && let Ok(set_fn) = vm.get_property(reflect, "set")
+    {
+        let _ = vm.call_value(
+            set_fn,
+            reflect,
+            &[JsValue::from_handle(obj), sym_iter, fn_val],
+        )?;
+        return Ok(());
+    }
+    set_prop(vm, obj, "Symbol(Symbol.iterator)", fn_val)
+}
 
 /// Projection mode for key/value pair iterators (`entries`, `keys`, `values`).
 #[derive(Clone, Copy)]
@@ -571,7 +647,7 @@ pub fn build_pair_iterator(
     };
     let obj = install_host_data_object(vm, vm.object_proto(), state)?;
     define_method(vm, obj, "next", Box::new(pair_iter_next))?;
-    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(iter_return_this))?;
+    define_symbol_iterator(vm, obj, Box::new(iter_return_this))?;
     Ok(JsValue::from_handle(obj))
 }
 
@@ -615,7 +691,7 @@ pub fn build_value_iterator(
     };
     let obj = install_host_data_object(vm, vm.object_proto(), state)?;
     define_method(vm, obj, "next", Box::new(value_iter_next))?;
-    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(iter_return_this))?;
+    define_symbol_iterator(vm, obj, Box::new(iter_return_this))?;
     Ok(JsValue::from_handle(obj))
 }
 

@@ -5,6 +5,7 @@ use std::cell::RefCell;
 
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
+use super::forms::attach_range_rect_methods;
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_ranges::{
     RangeInner, clamp_node_offset, document_create_range, make_range_object, parse_offset_arg,
@@ -17,7 +18,7 @@ use crate::js::ecmar_rt::{
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
-use crate::js::iframe::with_doc_dom;
+use crate::js::iframe::{DocumentHandle, with_doc_dom};
 
 const MAX_WALKER_STEPS: usize = 65_536;
 const MAX_SERIALIZE_DEPTH: usize = 128;
@@ -140,8 +141,31 @@ fn walker_get_current(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
     }
 }
 
+fn read_node_or_doc_handle(vm: &Vm, val: JsValue) -> Option<ElementHandle> {
+    if let Some(h) = read_handle_from_value(vm, val) {
+        return Some(h);
+    }
+    let doc_id = get_this_data::<DocumentHandle>(vm, val)?.doc_id;
+    with_doc_dom(vm, doc_id, |state| {
+        let slot = state.dom.document_slot();
+        let generation = state.dom.get(slot).map_or(0, |n| n.generation);
+        ElementHandle {
+            slot,
+            generation,
+            doc_id,
+        }
+    })
+    .ok()
+}
+
 fn walker_set_current(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, arg(args, 0))?;
+    let val = arg(args, 0);
+    let handle = if get_this_data::<DocumentHandle>(vm, val).is_some() {
+        read_node_or_doc_handle(vm, val)
+            .ok_or_else(|| type_error("TreeWalker.currentNode requires a live DOM node"))?
+    } else {
+        require_live_handle(vm, val)?
+    };
     set_walker_current(vm, this, handle)?;
     Ok(js_undef())
 }
@@ -405,7 +429,7 @@ pub(crate) fn document_create_tree_walker(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let root_val = arg(args, 0);
-    let root_handle = read_handle_from_value(vm, root_val);
+    let root_handle = read_node_or_doc_handle(vm, root_val);
     let what_to_show = args
         .get(1)
         .copied()
@@ -577,6 +601,7 @@ fn sel_collapse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             doc_id: node.doc_id,
         },
     )?;
+    attach_range_rect_methods(vm, range)?;
     if let Some(st) = vm.host_data_mut::<SelectionState>(root) {
         st.ranges.clear();
         st.ranges.push(JsValue::from_handle(range));
@@ -602,7 +627,7 @@ fn sel_to_string(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<J
     js_str(vm, &out)
 }
 
-fn get_selection(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn get_selection(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let _ = ensure_selection_root(vm)?;
     let obj = alloc_object(vm)?;
     define_accessor(vm, obj, "rangeCount", Some(Box::new(sel_range_count)), None)?;
@@ -711,10 +736,9 @@ fn xml_serializer_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRe
 }
 
 fn range_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    Ok(JsValue::from_handle(make_range_object(
-        vm,
-        RangeInner::default(),
-    )?))
+    let obj = make_range_object(vm, RangeInner::default())?;
+    attach_range_rect_methods(vm, obj)?;
+    Ok(JsValue::from_handle(obj))
 }
 
 /// Install `Range`, `XMLSerializer`, `NodeFilter`, `window.getSelection`, and `document.getSelection`.
@@ -723,16 +747,18 @@ pub(crate) fn install_dom_ranges_globals(
     window: Handle,
     doc: Handle,
 ) -> EcmaResult<()> {
-    let (range_c, _) = vm.create_constructor(Box::new(range_ctor))?;
-    let range_val = JsValue::from_handle(range_c);
-    set_prop(vm, window, "Range", range_val)?;
-    vm.set_global("Range", range_val);
-
-    let (xml_c, _) = vm.create_constructor(Box::new(xml_serializer_ctor))?;
-    let xml_val = JsValue::from_handle(xml_c);
-    set_prop(vm, window, "XMLSerializer", xml_val)?;
-    vm.set_global("XMLSerializer", xml_val);
-
+    for (name, ctor_fn) in [
+        (
+            "Range",
+            range_ctor as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+        ),
+        ("XMLSerializer", xml_serializer_ctor),
+    ] {
+        let (c, _) = vm.create_constructor(Box::new(ctor_fn))?;
+        let val = JsValue::from_handle(c);
+        set_prop(vm, window, name, val)?;
+        vm.set_global(name, val);
+    }
     let nf = alloc_object(vm)?;
     for (k, v) in [
         ("SHOW_ALL", f64::from(SHOW_ALL)),
@@ -748,12 +774,11 @@ pub(crate) fn install_dom_ranges_globals(
     let nf_val = JsValue::from_handle(nf);
     set_prop(vm, window, "NodeFilter", nf_val)?;
     vm.set_global("NodeFilter", nf_val);
-
     define_method(vm, window, "getSelection", Box::new(get_selection))?;
     define_method(vm, doc, "getSelection", Box::new(get_selection))?;
     vm.register_host_fn(
         "getSelection",
-        Box::new(|vm, args| get_selection(vm, js_undef(), args)),
+        Box::new(|vm, a| get_selection(vm, js_undef(), a)),
     )?;
     define_method(vm, doc, "createRange", Box::new(document_create_range))?;
     define_method(

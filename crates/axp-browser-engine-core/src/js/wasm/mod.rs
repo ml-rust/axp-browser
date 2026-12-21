@@ -4,6 +4,8 @@
 mod install;
 #[cfg(feature = "wasm")]
 mod instance;
+#[cfg(feature = "wasm")]
+mod memory;
 #[cfg(not(feature = "wasm"))]
 mod stub;
 

@@ -14,8 +14,8 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Realm, Vm, VmConfig};
 use crate::dom::{SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{DomBridgeState, build_document_object_for, with_bridge};
 use crate::js::ecmar_rt::{
-    arg_str, define_accessor, define_method, get_prop, get_this_data, get_vm_data,
-    install_host_data_object, js_str, set_prop, set_vm_data, type_error,
+    arg_str, define_accessor, define_method, define_stateless_method, get_prop, get_this_data,
+    get_vm_data, install_host_data_object, js_str, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::iframe_lifecycle::{
@@ -74,6 +74,22 @@ impl HostData for DocumentHandle {
     }
 }
 
+/// Resolve a JS `Document` (`DocumentHandle`) to the live document-root [`ElementHandle`].
+#[must_use]
+pub(crate) fn document_element_handle(vm: &Vm, this: JsValue) -> Option<ElementHandle> {
+    let doc_id = get_this_data::<DocumentHandle>(vm, this)?.doc_id;
+    with_doc_dom(vm, doc_id, |state| {
+        let slot = state.dom.document_slot();
+        state.dom.get(slot).map(|node| ElementHandle {
+            slot,
+            generation: node.generation,
+            doc_id,
+        })
+    })
+    .ok()
+    .flatten()
+}
+
 /// Native object data attached to every child `window` and `location` object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChildWindowHandle {
@@ -118,6 +134,9 @@ impl HostData for ChildWindowStore {
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         for &(_, h) in self.windows.values() {
+            visitor(JsValue::from_handle(h));
+        }
+        for &(_, h) in self.window_proxies.values() {
             visitor(JsValue::from_handle(h));
         }
         for &(_, h) in self.documents.values() {
@@ -171,6 +190,7 @@ pub(crate) fn child_window_store_mut(vm: &mut Vm) -> Option<&mut ChildWindowStor
 #[derive(Default)]
 pub(crate) struct ChildWindowStore {
     pub(crate) windows: HashMap<u32, (u32, Handle)>,
+    pub(crate) window_proxies: HashMap<u32, (u32, Handle)>,
     pub(crate) documents: HashMap<u32, (u32, Handle)>,
     pub(crate) onload_handlers: HashMap<u32, (u32, JsValue)>,
     pub(crate) onerror_handlers: HashMap<u32, (u32, JsValue)>,
@@ -255,20 +275,23 @@ pub(crate) fn read_doc_id(vm: &Vm, this: JsValue) -> Option<u32> {
 }
 
 /// Ensure `state.child_frames` has a live [`ChildFrameDoc`] for `(iframe_slot, generation)`.
+///
+/// Returns `true` when an existing entry with a different generation was replaced.
 pub(crate) fn ensure_child_frame_doc(
     state: &mut DomBridgeState,
     iframe_slot: u32,
     generation: u32,
-) {
-    let needs_reset = state
+) -> bool {
+    let replaced = state
         .child_frames
         .get(&iframe_slot)
-        .is_none_or(|c| c.generation != generation);
-    if needs_reset {
+        .is_some_and(|c| c.generation != generation);
+    if replaced || !state.child_frames.contains_key(&iframe_slot) {
         state
             .child_frames
             .insert(iframe_slot, ChildFrameDoc::about_blank(generation));
     }
+    replaced
 }
 
 /// Swap `state.active_doc` to `target`, exchanging `state.dom` with the child document slab.
@@ -363,9 +386,12 @@ pub(crate) fn get_or_create_child_document(
     iframe_slot: u32,
     generation: u32,
 ) -> EcmaResult<Handle> {
-    with_bridge(vm, |state| {
-        ensure_child_frame_doc(state, iframe_slot, generation);
+    let replaced = with_bridge(vm, |state| {
+        ensure_child_frame_doc(state, iframe_slot, generation)
     })?;
+    if replaced {
+        crate::js::iframe_globals::cleanup_child_frame_state(vm, iframe_slot);
+    }
     if let Some(store) = child_window_store(vm)
         && let Some((existing_gen, obj)) = store.documents.get(&iframe_slot)
         && *existing_gen == generation
@@ -373,6 +399,12 @@ pub(crate) fn get_or_create_child_document(
         return Ok(*obj);
     }
     let doc_obj = build_document_object_for(vm, Some(iframe_slot))?;
+    define_stateless_method(
+        vm,
+        doc_obj,
+        "importNode",
+        crate::js::dom_ranges::document_import_node,
+    )?;
     define_method(vm, doc_obj, "open", Box::new(child_doc_open))?;
     define_method(vm, doc_obj, "write", Box::new(child_doc_write))?;
     define_method(vm, doc_obj, "close", Box::new(child_doc_close))?;
@@ -446,6 +478,7 @@ const SHARED_WINDOW_PROPS: &[&str] = &[
     "devicePixelRatio",
     "matchMedia",
     "getComputedStyle",
+    "getSelection",
     "atob",
     "btoa",
     "TextEncoder",
@@ -453,6 +486,8 @@ const SHARED_WINDOW_PROPS: &[&str] = &[
     "queueMicrotask",
     "structuredClone",
     "scrollTo",
+    "scrollBy",
+    "scroll",
     "postMessage",
     "history",
     "Image",
@@ -460,6 +495,59 @@ const SHARED_WINDOW_PROPS: &[&str] = &[
     "customElements",
     "CSSStyleSheet",
     "Worker",
+    "alert",
+    "confirm",
+    "prompt",
+    "IntersectionObserver",
+    "Object",
+    "Array",
+    "Function",
+    "Symbol",
+    "Promise",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "URIError",
+    "EvalError",
+    "Date",
+    "RegExp",
+    "Math",
+    "JSON",
+    "Number",
+    "String",
+    "Boolean",
+    "BigInt",
+    "Proxy",
+    "Reflect",
+    "Uint8Array",
+    "Int8Array",
+    "Uint16Array",
+    "Int16Array",
+    "Uint32Array",
+    "Int32Array",
+    "Float32Array",
+    "Float64Array",
+    "Uint8ClampedArray",
+    "ArrayBuffer",
+    "DataView",
+    "Intl",
+    "parseInt",
+    "parseFloat",
+    "isNaN",
+    "isFinite",
+    "encodeURI",
+    "decodeURI",
+    "encodeURIComponent",
+    "decodeURIComponent",
+    "NaN",
+    "Infinity",
+    "undefined",
 ];
 
 /// Return the cached child `window` JS object for `(doc_id, generation)`.
@@ -678,8 +766,9 @@ pub(crate) fn element_set_iframe_srcdoc(
     let doc_id = resolve_child_doc_id(vm, h.doc_id, h.slot);
     set_iframe_attr(vm, &h, "srcdoc", &value)?;
     let parsed = parse_html_chunked(&value);
+    crate::js::iframe_globals::cleanup_child_frame_state(vm, doc_id);
     with_bridge(vm, |st| {
-        ensure_child_frame_doc(st, doc_id, h.generation);
+        let _ = ensure_child_frame_doc(st, doc_id, h.generation);
         if let Some(child) = st.child_frames.get_mut(&doc_id) {
             child.loaded = false;
             child.write_buf.clear();

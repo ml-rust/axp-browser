@@ -2,6 +2,7 @@
 //! for [`CoreRenderer`].
 
 use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+use url::Url;
 
 use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::parse_html_chunked;
@@ -13,13 +14,13 @@ use crate::layout::compute_layout;
 use crate::subresource::CompletedSubresource;
 
 use super::bench::{
-    PendingScriptEntry, collect_ordered_scripts, is_tracked_script_url,
-    queue_module_static_imports, resolve_url_against_base,
+    PendingScriptEntry, collect_ordered_scripts, is_tracked_script_url, queue_module_static_imports,
 };
 use super::frame_state::{
-    PendingIframeLoad, SubresourceKind, append_external_stylesheet, apply_script_to_frame,
-    apply_turn_side_effects, classify_subresource, diff_local_storage, is_module_script_url,
-    normalized_origin, parse_fetch_subresource_meta, replay_document_scripts, target_frame_id,
+    PendingIframeLoad, SubresourceKind, append_external_stylesheet, append_pending_fetch_hints,
+    apply_script_to_frame, apply_turn_side_effects, classify_subresource, diff_local_storage,
+    is_module_script_url, normalized_origin, parse_fetch_subresource_meta, replay_document_scripts,
+    target_frame_id,
 };
 use super::renderer::CoreRenderer;
 
@@ -248,7 +249,9 @@ impl CoreRenderer {
             return Vec::new();
         };
         let resolved_url = resolve_url_against_base(&frame.url, &raw_url);
-        let matching_slots: Vec<(u32, u32)> = frame
+        let resolved_no_frag = strip_url_fragment(&resolved_url);
+        let raw_no_frag = strip_url_fragment(&raw_url);
+        let matching_slots: Vec<(u32, u32, String)> = frame
             .dom
             .iter_slots()
             .filter_map(|slot| {
@@ -256,47 +259,58 @@ impl CoreRenderer {
                     return None;
                 }
                 let src = slot.attr("src")?.trim();
-                if src.is_empty()
-                    || src.eq_ignore_ascii_case("about:blank")
-                    || src
-                        .get(..5)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
-                {
+                let is_blob = src
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("blob:"));
+                if src.is_empty() || src.eq_ignore_ascii_case("about:blank") || is_blob {
                     return None;
                 }
                 let slot_resolved = resolve_url_against_base(&frame.url, src);
-                (slot_resolved == resolved_url || src == raw_url)
-                    .then_some((slot.slot_index, slot.generation))
+                (strip_url_fragment(&slot_resolved) == resolved_no_frag
+                    || strip_url_fragment(src) == raw_no_frag)
+                    .then_some((slot.slot_index, slot.generation, slot_resolved))
             })
             .collect();
 
-        for (iframe_slot, generation) in matching_slots {
-            if frame
-                .child_frames
-                .get(&iframe_slot)
-                .is_some_and(|c| c.generation == generation && c.loaded && c.url == resolved_url)
-            {
+        for (iframe_slot, generation, slot_resolved) in matching_slots {
+            let loaded = frame.child_frames.get(&iframe_slot).is_some_and(|c| {
+                c.generation == generation
+                    && c.loaded
+                    && strip_url_fragment(&c.url) == resolved_no_frag
+            });
+            let pending = frame.pending_iframes.get(&iframe_slot).is_some_and(|p| {
+                p.generation == generation
+                    && strip_url_fragment(&p.resolved_url) == resolved_no_frag
+            });
+            if loaded || pending {
                 continue;
             }
+            let effective_url = if !resolved_url.contains('#')
+                && let Some(frag_idx) = slot_resolved.find('#')
+            {
+                format!("{resolved_url}{}", &slot_resolved[frag_idx..])
+            } else {
+                resolved_url.clone()
+            };
             let child_dom = parse_html_chunked(html);
-            let manifest = collect_ordered_scripts(&child_dom, &resolved_url);
+            let manifest = collect_ordered_scripts(&child_dom, &effective_url);
             frame.child_frames.insert(
                 iframe_slot,
                 ChildFrameDoc {
                     dom: child_dom,
-                    url: resolved_url.clone(),
+                    url: effective_url.clone(),
                     generation,
                     loaded: false,
                     write_buf: String::new(),
                 },
             );
             let missing_scripts =
-                collect_iframe_missing_scripts(frame, &manifest.entries, &resolved_url, max_hints);
+                collect_iframe_missing_scripts(frame, &manifest.entries, &effective_url, max_hints);
             frame.pending_iframes.insert(
                 iframe_slot,
                 PendingIframeLoad {
                     generation,
-                    resolved_url: resolved_url.clone(),
+                    resolved_url: effective_url,
                     pending_script_urls: missing_scripts,
                     pending_script_order: manifest.entries,
                 },
@@ -307,6 +321,7 @@ impl CoreRenderer {
 
     fn try_finalize_pending_iframes(&mut self, frame_id: u64) -> Vec<(String, Option<String>)> {
         let limits = self.active_js_limits();
+        let max_hints = self.max_subresource_hints();
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
@@ -335,7 +350,6 @@ impl CoreRenderer {
                 child.url = pending.resolved_url;
             }
             let epoch = frame.document_epoch;
-            let url = frame.url.clone();
             let raf_mode = frame.js_raf_mode;
             let farbling_seed = frame.js_farbling_seed;
             let module_sources = frame.module_sources.clone();
@@ -359,7 +373,7 @@ impl CoreRenderer {
                 classic_scripts,
                 module_entries,
                 limits,
-                Some(url),
+                Some(iframe_url),
                 fetch_cache.clone(),
                 module_sources,
                 raf_mode,
@@ -373,6 +387,11 @@ impl CoreRenderer {
                 frame.last_script_error = Some(error.to_string());
             }
             apply_turn_side_effects(frame, &outcome);
+            append_pending_fetch_hints(
+                &mut frame.pending_tick_subresources,
+                &outcome.pending_fetches,
+                max_hints,
+            );
         }
         diff_local_storage(&before_storage, local_storage)
     }
@@ -547,11 +566,8 @@ fn queue_iframe_module_imports(
                 }
                 continue;
             }
-            if new_hints.len() < hint_budget
-                && !pending_urls.contains(&resolved)
-                && seen_urls.insert(resolved.clone())
-            {
-                pending_urls.insert(resolved.clone());
+            pending_urls.insert(resolved.clone());
+            if new_hints.len() < hint_budget && seen_urls.insert(resolved.clone()) {
                 new_hints.push(WireSubresourceHint::get(
                     WireSubresourceKind::Script,
                     resolved,
@@ -609,6 +625,38 @@ fn collect_iframe_scripts(
         }
     }
     (classic, modules)
+}
+
+/// Resolve `raw` against `base_url` if possible, falling back to `raw`.
+pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if Url::parse(trimmed).is_ok() {
+        return trimmed.to_owned();
+    }
+    Url::parse(base_url)
+        .ok()
+        .and_then(|base| base.join(trimmed).ok())
+        .map_or_else(|| trimmed.to_owned(), |u| u.to_string())
+}
+
+/// Return `url` without any `#fragment` component.
+pub(super) fn strip_url_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+pub(super) fn has_document_hint(
+    hints: &[WireSubresourceHint],
+    base_url: &str,
+    src: &str,
+    resolved: &str,
+) -> bool {
+    let target = strip_url_fragment(resolved);
+    let src_no_frag = strip_url_fragment(src);
+    hints.iter().any(|h| {
+        h.kind == WireSubresourceKind::Document
+            && (strip_url_fragment(&h.raw_url) == src_no_frag
+                || strip_url_fragment(&resolve_url_against_base(base_url, &h.raw_url)) == target)
+    })
 }
 
 #[cfg(test)]

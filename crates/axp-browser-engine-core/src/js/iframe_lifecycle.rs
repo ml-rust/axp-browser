@@ -1,9 +1,8 @@
 //! Same-origin `<iframe>` lifecycle: `document.open`/`write`/`close`, child script
 //! evaluation, lifecycle listener dispatch, and parent `onload` firing.
 
-use ecmar::heap::HeapObject;
 use ecmar::value::HeapKind;
-use ecmar::{EcmaResult, Handle, JsValue, Vm};
+use ecmar::{EcmaResult, JsValue, Vm};
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -20,10 +19,13 @@ use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::{
     ABOUT_BLANK_HTML, ChildListener, ChildWindowHandle, child_window_store, child_window_store_mut,
-    ensure_child_frame_doc, get_or_create_child_document, get_or_create_child_window,
-    lookup_frame_origin, read_doc_id, swap_active_doc,
+    get_or_create_child_window, lookup_frame_origin, read_doc_id, swap_active_doc,
 };
-use crate::js::iframe_nav::{extract_top_level_decls, wrap_frame_window_proxy};
+use crate::js::iframe_globals::{
+    enter_child_frame_globals, record_decl_globals, sync_window_globals_to_child,
+};
+pub(crate) use crate::js::iframe_globals::{restore_window_globals, swap_window_globals};
+use crate::js::iframe_nav::extract_top_level_decls;
 use crate::js::modules::{ImportMapModuleLoader, evaluate_module_source_with_loader};
 
 pub(crate) fn is_callable(val: JsValue) -> bool {
@@ -297,7 +299,21 @@ fn flush_child_doc(vm: &mut Vm, doc_id: u32, is_closing: bool) -> EcmaResult<()>
     {
         let source = match entry {
             ChildScriptEntry::Inline(code) => Some(code),
-            ChildScriptEntry::External(src) => resolve_child_script_src(vm, &src, max_bytes),
+            ChildScriptEntry::External(src) => {
+                let resolved = resolve_child_script_src(vm, &src, max_bytes);
+                let is_inline_scheme = src.get(..5).is_some_and(|p| {
+                    p.eq_ignore_ascii_case("blob:") || p.eq_ignore_ascii_case("data:")
+                });
+                if resolved.is_none() && is_inline_scheme {
+                    report_child_script_error(
+                        vm,
+                        doc_id,
+                        generation,
+                        &format!("Failed to resolve script src: {src}"),
+                    );
+                }
+                resolved
+            }
         };
         if let Some(code) = source
             && !code.trim().is_empty()
@@ -407,83 +423,31 @@ pub(crate) fn child_window_eval(
     eval_child_script_in_context(vm, handle.doc_id, handle.generation, &code)
 }
 
-fn is_fixed_child_prop(k: &str) -> bool {
-    matches!(
-        k,
-        "document"
-            | "location"
-            | "window"
-            | "self"
-            | "globalThis"
-            | "parent"
-            | "top"
-            | "frameElement"
-            | "eval"
-            | "addEventListener"
-            | "removeEventListener"
-            | "dispatchEvent"
-    )
-}
-
-pub(crate) struct SavedWindowGlobals {
-    prev_doc_id: Option<u32>,
-    fixed: [(&'static str, Option<JsValue>); 5],
-}
-
-pub(crate) fn swap_window_globals(
+/// Run `f` with `target_doc_id`'s child-frame globals swapped in when it differs
+/// from the active document, restoring the previous globals unconditionally afterward.
+///
+/// Returns `Ok(None)` without invoking `f` if `target_doc_id` refers to a detached frame.
+pub(crate) fn with_child_frame_globals<T>(
     vm: &mut Vm,
     target_doc_id: Option<u32>,
-    target_win: JsValue,
-    target_doc: JsValue,
-    target_loc: JsValue,
-) -> EcmaResult<SavedWindowGlobals> {
-    let prev_doc_id = with_bridge(vm, |state| {
-        if let Some(id) = target_doc_id
-            && let Some(g) = state.child_frames.get(&id).map(|c| c.generation)
-        {
-            ensure_child_frame_doc(state, id, g);
-        }
-        swap_active_doc(state, target_doc_id)
-    })?;
-    let fixed =
-        ["document", "location", "window", "self", "globalThis"].map(|k| (k, vm.get_global(k)));
-    for (k, v) in [
-        ("document", target_doc),
-        ("location", target_loc),
-        ("window", target_win),
-        ("self", target_win),
-        ("globalThis", target_win),
-    ] {
-        vm.set_global(k, v);
-    }
-    Ok(SavedWindowGlobals { prev_doc_id, fixed })
-}
-
-pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
-    for (name, prev) in saved.fixed {
-        if let Some(val) = prev {
-            vm.set_global(name, val);
-        }
-    }
-    let _ = with_bridge(vm, |state| {
-        let _ = swap_active_doc(state, saved.prev_doc_id);
-    });
-}
-
-fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<String> {
-    let Some(HeapObject::Object(obj)) = vm.heap.get(child_win) else {
-        return Vec::new();
+    f: impl FnOnce(&mut Vm) -> EcmaResult<T>,
+) -> EcmaResult<Option<T>> {
+    let Some(doc_id) = target_doc_id else {
+        return f(vm).map(Some);
     };
-    vm.shapes
-        .get(obj.shape)
-        .map(|s| {
-            s.keys()
-                .iter()
-                .filter(|k| !is_fixed_child_prop(k))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+    if with_bridge(vm, |s| s.active_doc)? == Some(doc_id) {
+        return f(vm).map(Some);
+    }
+    let Some(frame_gen) = with_bridge(vm, |s| s.child_frames.get(&doc_id).map(|c| c.generation))?
+    else {
+        return Ok(None);
+    };
+    let (_, _, saved) = enter_child_frame_globals(vm, doc_id, frame_gen)?;
+    let res = f(vm);
+    sync_window_globals_to_child(vm, &saved);
+    let _ = vm.drain_microtasks();
+    restore_window_globals(vm, saved);
+    res.map(Some)
 }
 
 /// Evaluate `source` scoped to child iframe `(iframe_slot, generation)`.
@@ -493,44 +457,12 @@ pub(crate) fn eval_child_script_in_context(
     generation: u32,
     source: &str,
 ) -> EcmaResult<JsValue> {
-    let child_win = get_or_create_child_window(vm, iframe_slot, generation)?;
-    let child_doc = get_or_create_child_document(vm, iframe_slot, generation)?;
-    let child_loc = get_prop(vm, child_win, "location")?;
-    let child_keys = collect_child_win_keys(vm, child_win);
     let decl_names = extract_top_level_decls(source);
-    let mut synced: Vec<(String, Option<JsValue>, Option<JsValue>)> = Vec::new();
-    for key in child_keys {
-        let prev = vm.get_global(&key);
-        let child_val = get_prop(vm, child_win, &key).ok();
-        if let Some(v) = child_val {
-            vm.set_global(key.clone(), v);
-        }
-        synced.push((key, prev, child_val));
-    }
-    for name in &decl_names {
-        if !synced.iter().any(|(k, _, _)| k == name) {
-            synced.push((name.clone(), vm.get_global(name), None));
-        }
-    }
-    let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(iframe_slot))?;
-    let saved = swap_window_globals(
-        vm,
-        Some(iframe_slot),
-        child_win_proxy,
-        JsValue::from_handle(child_doc),
-        child_loc,
-    )?;
+    let (_, _, mut saved) = enter_child_frame_globals(vm, iframe_slot, generation)?;
+    record_decl_globals(vm, &mut saved, &decl_names);
     let result = vm.eval_source(source);
-    for (key, prev, pushed) in synced {
-        if let Some(after) = vm.get_global(&key)
-            && (decl_names.contains(&key) || pushed != Some(after))
-        {
-            let _ = vm.set_property(JsValue::from_handle(child_win), &key, after);
-        }
-        if let Some(prev_val) = prev {
-            vm.set_global(key, prev_val);
-        }
-    }
+    sync_window_globals_to_child(vm, &saved);
+    let _ = vm.drain_microtasks();
     restore_window_globals(vm, saved);
     result
 }
@@ -551,24 +483,11 @@ pub(crate) fn eval_child_module_in_context(
     shared: &Rc<RefCell<DomBridgeState>>,
     watchdog: Option<&WatchdogTimer>,
 ) -> Result<(), CoreEngineError> {
-    let child_win = get_or_create_child_window(vm, iframe_slot, generation)
+    let (_, _, saved) = enter_child_frame_globals(vm, iframe_slot, generation)
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let child_doc = get_or_create_child_document(vm, iframe_slot, generation)
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let child_loc =
-        get_prop(vm, child_win, "location").map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(iframe_slot))
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let saved = swap_window_globals(
-        vm,
-        Some(iframe_slot),
-        child_win_proxy,
-        JsValue::from_handle(child_doc),
-        child_loc,
-    )
-    .map_err(|e| CoreEngineError::Script(e.to_string()))?;
     let result =
         evaluate_module_source_with_loader(source, Some(entry_url), loader, shared, vm, watchdog);
+    let _ = vm.drain_microtasks();
     restore_window_globals(vm, saved);
     result
 }
@@ -579,9 +498,6 @@ pub(crate) fn dispatch_iframe_lifecycle_and_load(
     iframe_slot: u32,
     generation: u32,
 ) -> EcmaResult<()> {
-    let child_win = get_or_create_child_window(vm, iframe_slot, generation)?;
-    let child_doc = get_or_create_child_document(vm, iframe_slot, generation)?;
-
     let (doc_dcl, win_load): (Vec<JsValue>, Vec<JsValue>) = child_window_store(vm)
         .map(|store| {
             let Some(entries) = store.listeners.get(&(iframe_slot, generation)) else {
@@ -600,17 +516,9 @@ pub(crate) fn dispatch_iframe_lifecycle_and_load(
         })
         .unwrap_or_default();
 
-    let child_loc = get_prop(vm, child_win, "location")?;
-    let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(iframe_slot))?;
+    let (child_win, child_doc, saved) = enter_child_frame_globals(vm, iframe_slot, generation)?;
     let child_doc_val = JsValue::from_handle(child_doc);
     let child_win_val = JsValue::from_handle(child_win);
-    let saved = swap_window_globals(
-        vm,
-        Some(iframe_slot),
-        child_win_proxy,
-        child_doc_val,
-        child_loc,
-    )?;
     let res = (|| -> EcmaResult<()> {
         let dcl_ev = make_simple_event(vm, "DOMContentLoaded", child_doc_val)?;
         for cb in doc_dcl {

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
-    PairIterKind, SYMBOL_ITERATOR_KEY, alloc_array, arg, build_pair_iterator, define_method,
+    PairIterKind, alloc_array, arg, build_pair_iterator, define_method, define_symbol_iterator,
     get_this_data, install_host_data_object, js_bool, js_null, js_str, js_undef, range_error,
     type_error,
 };
@@ -122,7 +122,7 @@ fn headers_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     define_method(vm, obj, "entries", Box::new(hdr_entries))?;
     define_method(vm, obj, "keys", Box::new(hdr_keys))?;
     define_method(vm, obj, "values", Box::new(hdr_values))?;
-    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(hdr_entries))?;
+    define_symbol_iterator(vm, obj, Box::new(hdr_entries))?;
     Ok(JsValue::from_handle(obj))
 }
 
@@ -265,7 +265,7 @@ fn form_data_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<
     define_method(vm, obj, "entries", Box::new(fd_entries))?;
     define_method(vm, obj, "keys", Box::new(fd_keys))?;
     define_method(vm, obj, "values", Box::new(fd_values))?;
-    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(fd_entries))?;
+    define_symbol_iterator(vm, obj, Box::new(fd_entries))?;
     Ok(JsValue::from_handle(obj))
 }
 

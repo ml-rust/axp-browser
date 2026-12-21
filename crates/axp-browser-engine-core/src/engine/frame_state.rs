@@ -8,8 +8,9 @@ use axp_browser_ipc::{
 };
 use url::Url;
 
-use super::bench::{PendingScriptEntry, resolve_url_against_base};
+use super::bench::PendingScriptEntry;
 pub(super) use super::ime::ImeTraceEvent;
+use super::subresource_ingest::resolve_url_against_base;
 use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_styles_with_state};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
@@ -240,7 +241,30 @@ pub(super) fn discover_subresource_hints(
     max_hints: usize,
 ) -> Vec<WireSubresourceHint> {
     let mut hints: Vec<WireSubresourceHint> = Vec::new();
-    for slot in dom.iter_slots() {
+    let mut stack = vec![dom.document_slot()];
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= 200_000 {
+            break;
+        }
+        let Some(slot) = dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if slot
+            .tag()
+            .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+        {
+            continue;
+        }
+        if matches!(
+            slot.kind,
+            crate::dom::NodeKind::Element { .. } | crate::dom::NodeKind::Document
+        ) {
+            for &child in slot.children.iter().rev() {
+                stack.push(child);
+            }
+        }
         let Some((kind, raw_url)) = slot_subresource_hint(slot) else {
             continue;
         };
@@ -319,6 +343,9 @@ fn slot_subresource_hint(slot: &NodeSlot) -> Option<(WireSubresourceKind, &str)>
             .map(|url| (WireSubresourceKind::Stylesheet, url));
     }
     if tag.eq_ignore_ascii_case("script") {
+        if slot.attr("nomodule").is_some() {
+            return None;
+        }
         return slot
             .attr("src")
             .map(|url| (WireSubresourceKind::Script, url));

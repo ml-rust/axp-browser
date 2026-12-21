@@ -509,6 +509,8 @@ fn buffer_get_channel_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let ab = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
         data: raw,
         max_byte_length: None,
+        dirty: false,
+        on_before_read: None,
     }))?;
     let ta = vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
         kind: TypedArrayKind::Float32,

@@ -26,7 +26,7 @@ voxr = { git = "https://github.com/ml-rust/voxr.git", rev = "c787e35", default-f
 sandboxr = { git = "https://github.com/ml-rust/sandboxr.git", rev = "efef8ca", default-features = false, features = ["all-os"] }
 rendr = { git = "https://github.com/ml-rust/rendr.git", rev = "f4fdcb4", default-features = false, features = ["wgpu"] }
 rtcr = { git = "https://github.com/ml-rust/rtcr.git", rev = "a816de7", default-features = false }
-ecmar = { git = "https://github.com/ml-rust/ecmar.git", rev = "b4ce7dd", default-features = false }
+ecmar = { git = "https://github.com/ml-rust/ecmar.git", rev = "b361d69", default-features = false, features = ["jit"] }
 
 # External dependencies
 accesskit = "0.25.2"
@@ -73,7 +73,7 @@ vello_cpu = { version = "0.4", default-features = false, features = ["std", "tex
 wasmtime = { version = "36.0.25", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
 webpki-roots = "1"
 wgpu = "30.0.2"
-winit = "0.30.13"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 zeroize = "1"
 
 # Workspace crates

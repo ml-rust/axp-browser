@@ -14,7 +14,9 @@ use crate::js::ecmar_rt::{
     arg, arg_str, define_accessor, define_method, get_prop, get_this_data, get_vm_data,
     install_host_data_object, js_bool, js_str, js_undef, set_prop, set_vm_data, type_error,
 };
-use crate::js::iframe::{ChildWindowHandle, child_window_store_mut, ensure_child_frame_doc};
+use crate::js::iframe::{
+    ChildWindowHandle, child_window_store, child_window_store_mut, ensure_child_frame_doc,
+};
 use crate::js::iframe_lifecycle::{
     ChildScriptEntry, collect_child_scripts, dispatch_iframe_lifecycle_and_load,
     eval_child_script_in_context, is_callable, report_child_script_error, resolve_child_script_src,
@@ -277,6 +279,17 @@ pub(crate) fn wrap_frame_window_proxy(
     target_win: Handle,
     target_doc_id: Option<u32>,
 ) -> EcmaResult<JsValue> {
+    let generation = target_doc_id.and_then(|_| {
+        vm.host_data::<ChildWindowHandle>(target_win)
+            .map(|h| h.generation)
+    });
+    if let (Some(doc_id), Some(g)) = (target_doc_id, generation)
+        && let Some(store) = child_window_store(vm)
+        && let Some(&(cached_gen, proxy_h)) = store.window_proxies.get(&doc_id)
+        && cached_gen == g
+    {
+        return Ok(JsValue::from_handle(proxy_h));
+    }
     let fns = ensure_frame_proxy_fns(vm)?;
     let data = FrameProxyTarget {
         target_doc_id,
@@ -290,6 +303,11 @@ pub(crate) fn wrap_frame_window_proxy(
         handler: JsValue::from_handle(handler),
         revoked: false,
     }))?;
+    if let (Some(doc_id), Some(g)) = (target_doc_id, generation)
+        && let Some(store) = child_window_store_mut(vm)
+    {
+        store.window_proxies.insert(doc_id, (g, proxy));
+    }
     Ok(JsValue::from_handle(proxy))
 }
 
@@ -337,7 +355,23 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         return Ok(js_undef());
     };
     let key = arg_str(vm, args, 1);
-    let val = vm.get_property(arg(args, 0), &key)?;
+    if matches!(key.as_str(), "window" | "self" | "globalThis") {
+        let receiver = arg(args, 2);
+        return Ok(if receiver.is_undefined() {
+            arg(args, 0)
+        } else {
+            receiver
+        });
+    }
+    let same_frame = with_bridge(vm, |s| s.active_doc).ok() == Some(data.target_doc_id);
+    let mut val = vm.get_property(arg(args, 0), &key)?;
+    if same_frame
+        && val.is_undefined()
+        && let Some(g) = vm.get_global(&key)
+        && !g.is_undefined()
+    {
+        val = g;
+    }
     if !is_callable(val) {
         return Ok(val);
     }
@@ -345,7 +379,93 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         key.as_str(),
         "requestAnimationFrame" | "setTimeout" | "setInterval"
     );
+    let is_frame_method = is_timer
+        || matches!(
+            key.as_str(),
+            "queueMicrotask"
+                | "fetch"
+                | "getComputedStyle"
+                | "getSelection"
+                | "addEventListener"
+                | "removeEventListener"
+                | "dispatchEvent"
+                | "postMessage"
+                | "matchMedia"
+        );
+    if same_frame && !is_frame_method {
+        return Ok(val);
+    }
+    if is_builtin_ctor_key(&key) {
+        return Ok(val);
+    }
     wrap_frame_fn_proxy(vm, val, data, is_timer)
+}
+
+const BUILTIN_CTOR_KEYS: &[&str] = &[
+    "Object",
+    "Array",
+    "Function",
+    "String",
+    "Number",
+    "Boolean",
+    "Symbol",
+    "BigInt",
+    "Date",
+    "RegExp",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "URIError",
+    "EvalError",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Promise",
+    "Proxy",
+    "ArrayBuffer",
+    "SharedArrayBuffer",
+    "DataView",
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
+    "URL",
+    "URLSearchParams",
+    "Headers",
+    "Request",
+    "Response",
+    "Event",
+    "CustomEvent",
+    "MouseEvent",
+    "KeyboardEvent",
+    "MutationObserver",
+    "ResizeObserver",
+    "DOMException",
+    "EventTarget",
+    "Window",
+    "Node",
+    "Document",
+    "DocumentFragment",
+    "ShadowRoot",
+    "Text",
+    "Element",
+    "HTMLElement",
+    "SVGElement",
+    "XMLHttpRequest",
+];
+
+fn is_builtin_ctor_key(key: &str) -> bool {
+    BUILTIN_CTOR_KEYS.contains(&key)
 }
 
 fn read_frame_data(vm: &Vm, this: JsValue) -> EcmaResult<FrameProxyTarget> {
@@ -395,6 +515,10 @@ fn call_in_frame_context(
         target_loc,
     )?;
     let res = vm.call_value(arg(args, 0), effective_this, &call_args);
+    if data.target_doc_id.is_some() {
+        crate::js::iframe_globals::sync_window_globals_to_child(vm, &saved);
+        let _ = vm.drain_microtasks();
+    }
     restore_window_globals(vm, saved);
     res
 }
@@ -618,16 +742,17 @@ pub(crate) fn load_blob_iframe_src(
 }
 
 fn replace_child_frame_dom(
-    vm: &Vm,
+    vm: &mut Vm,
     doc_id: u32,
     ensure_gen: Option<u32>,
     url: &str,
     dom: SlabDom,
     mutated: bool,
 ) -> EcmaResult<usize> {
+    crate::js::iframe_globals::cleanup_child_frame_state(vm, doc_id);
     with_bridge(vm, |st| {
         if let Some(g) = ensure_gen {
-            ensure_child_frame_doc(st, doc_id, g);
+            let _ = ensure_child_frame_doc(st, doc_id, g);
         }
         if let Some(child) = st.child_frames.get_mut(&doc_id) {
             child.loaded = false;
@@ -658,6 +783,7 @@ pub(crate) fn reset_iframe_for_src(
         store.executed_script_counts.remove(&(doc_id, generation));
         store.listeners.remove(&(doc_id, generation));
         store.windows.remove(&doc_id);
+        store.window_proxies.remove(&doc_id);
         store.documents.remove(&doc_id);
     }
     if value

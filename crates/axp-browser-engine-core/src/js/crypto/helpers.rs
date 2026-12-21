@@ -128,6 +128,8 @@ pub(super) fn bytes_to_array_buffer(vm: &mut Vm, bytes: &[u8]) -> EcmaResult<Han
     vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
         data: bytes.to_vec(),
         max_byte_length: None,
+        dirty: false,
+        on_before_read: None,
     }))
 }
 

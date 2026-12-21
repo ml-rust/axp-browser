@@ -33,6 +33,7 @@ struct PendingFetchEntry {
     headers: HeaderList,
     body: Option<Vec<u8>>,
     timeout_ms: Option<u32>,
+    doc_id: Option<u32>,
     resolve: JsValue,
     reject: JsValue,
 }
@@ -222,6 +223,7 @@ fn record_pending_fetch_promise(
     {
         return reject_type_error("too many pending fetch requests", vm);
     }
+    let doc_id = with_bridge(vm, |state| state.active_doc)?;
     let (promise, resolve, reject) = make_pending_promise(vm)?;
     let body_hash = body.as_deref().map_or_else(String::new, fnv1a_64_hex);
     let credentials_str = credentials.as_header_str().to_owned();
@@ -236,6 +238,7 @@ fn record_pending_fetch_promise(
             headers,
             body,
             timeout_ms,
+            doc_id,
             resolve,
             reject,
         });
@@ -275,7 +278,7 @@ pub(crate) fn resolve_pending_fetch_promises(vm: &mut Vm) -> EcmaResult<usize> {
             }
             if requeue_budget > 0 && state.pending_fetches.len() < MAX_PENDING_FETCHES_PER_TICK {
                 let _ = state.lookup_or_record_fetch(
-                    &entry.raw_url,
+                    &entry.url,
                     &entry.method,
                     entry.headers.clone(),
                     entry.body.clone(),
@@ -302,23 +305,28 @@ pub(crate) fn resolve_pending_fetch_promises(vm: &mut Vm) -> EcmaResult<usize> {
 
     let resolved_count = ready.len();
     for (entry, mut resp) in ready {
-        if resp.timed_out {
-            let reason = make_dom_exception_obj(vm, "TimeoutError", "The operation timed out.")?;
-            let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
-        } else if resp.status == 0 {
-            let reason = make_type_error_obj(vm, "fetch network error")?;
-            let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
-        } else {
-            if entry.method == "HEAD" {
-                resp.body_bytes.clear();
+        let _ = crate::js::iframe_lifecycle::with_child_frame_globals(vm, entry.doc_id, |vm| {
+            if resp.timed_out {
+                let reason =
+                    make_dom_exception_obj(vm, "TimeoutError", "The operation timed out.")?;
+                let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
+            } else if resp.status == 0 {
+                let reason = make_type_error_obj(vm, "fetch network error")?;
+                let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
+            } else {
+                if entry.method == "HEAD" {
+                    resp.body_bytes.clear();
+                }
+                let obj = build_fetch_response_object(resp, vm)?;
+                let _ = vm.call_value(
+                    entry.resolve,
+                    JsValue::undefined(),
+                    &[JsValue::from_handle(obj)],
+                );
             }
-            let obj = build_fetch_response_object(resp, vm)?;
-            let _ = vm.call_value(
-                entry.resolve,
-                JsValue::undefined(),
-                &[JsValue::from_handle(obj)],
-            );
-        }
+            let _ = vm.drain_microtasks();
+            Ok(())
+        })?;
     }
     Ok(resolved_count)
 }

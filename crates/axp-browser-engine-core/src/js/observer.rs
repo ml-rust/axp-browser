@@ -20,8 +20,7 @@ use crate::js::ecmar_rt::{
     js_undef, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{
-    ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
-    require_live_handle,
+    ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
 use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::with_doc_dom;
@@ -30,6 +29,7 @@ const MAX_CHILDREN_RESULTS: usize = 4_096;
 const MAX_SUBMITTED_FORMS: usize = 64;
 const MAX_PARENT_HOPS: usize = 512;
 const OBSERVER_ROOTS_GLOBAL: &str = "__axp_observer_roots";
+const RESIZE_QUEUE_GLOBAL: &str = "__axp_resize_observer_queue";
 
 /// Recorded DOM mutation delivered to matching [`ObserverEntry`] instances.
 #[derive(Clone, Debug)]
@@ -207,6 +207,76 @@ impl HostData for ResizeObsState {
     }
 }
 
+#[derive(Default)]
+struct ResizeObserverQueue {
+    entries: Vec<(JsValue, ElementHandle)>,
+}
+
+impl HostData for ResizeObserverQueue {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for (obs, _) in &self.entries {
+            visitor(*obs);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResizeQueueRoot(Handle);
+
+fn ensure_resize_queue(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<ResizeQueueRoot>(vm).map(|r| r.0) {
+        return Ok(root);
+    }
+    let holder = vm.heap.alloc_object(None)?;
+    vm.set_host_data(holder, Box::new(ResizeObserverQueue::default()))?;
+    vm.set_global(RESIZE_QUEUE_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, ResizeQueueRoot(holder));
+    Ok(holder)
+}
+
+fn deliver_next_resize_observer(
+    vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let Some(root) = get_vm_data::<ResizeQueueRoot>(vm).map(|r| r.0) else {
+        return Ok(js_undef());
+    };
+    let next = vm
+        .host_data_mut::<ResizeObserverQueue>(root)
+        .and_then(|queue| {
+            if queue.entries.is_empty() {
+                None
+            } else {
+                Some(queue.entries.remove(0))
+            }
+        });
+    let Some((observer, target)) = next else {
+        return Ok(js_undef());
+    };
+    let cb = {
+        let Some(st) = get_this_data::<ResizeObsState>(vm, observer) else {
+            return Ok(js_undef());
+        };
+        if !st.targets.borrow().contains(&target) {
+            return Ok(js_undef());
+        }
+        st.callback
+    };
+    let entry = build_resize_entry(vm, target)?;
+    let arr = alloc_array(vm, vec![entry])?;
+    let _ = vm.call_value(cb, observer, &[JsValue::from_handle(arr), observer])?;
+    Ok(js_undef())
+}
+
 fn resize_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let cb = arg(args, 0);
     if !is_callable(cb) {
@@ -245,19 +315,26 @@ fn build_resize_entry(vm: &mut Vm, target: ElementHandle) -> EcmaResult<JsValue>
 
 fn ro_observe(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_live_handle(vm, arg(args, 0))?;
-    let cb = {
+    let added = {
         let Some(st) = get_this_data::<ResizeObsState>(vm, this) else {
             return Ok(js_undef());
         };
         let mut t = st.targets.borrow_mut();
-        if !t.contains(&target) {
+        if t.contains(&target) {
+            false
+        } else {
             t.push(target.clone());
+            true
         }
-        st.callback
     };
-    let entry = build_resize_entry(vm, target)?;
-    let arr = alloc_array(vm, vec![entry])?;
-    let _ = vm.call_value(cb, this, &[JsValue::from_handle(arr), this])?;
+    if added {
+        let root = ensure_resize_queue(vm)?;
+        if let Some(queue) = vm.host_data_mut::<ResizeObserverQueue>(root) {
+            queue.entries.push((this, target));
+        }
+        let cb = vm.alloc_host_method(Box::new(deliver_next_resize_observer))?;
+        vm.enqueue_microtask(cb);
+    }
     Ok(js_undef())
 }
 
@@ -355,6 +432,21 @@ fn observer_disconnect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 /// Queue a mutation record into all matching active observers.
 pub(crate) fn record_mutation(vm: &mut Vm, record: MutationRecordData) {
+    let has_matching_observer = get_vm_data::<ObserverStore>(vm).is_some_and(|store| {
+        store.entries.iter().any(|entry| {
+            entry.active
+                && entry.target.is_some()
+                && match record.record_type {
+                    "childList" => entry.child_list,
+                    "attributes" => entry.attributes,
+                    _ => false,
+                }
+        })
+    });
+    if !has_matching_observer {
+        return;
+    }
+
     let Ok((max_records, ancestors)) = with_doc_dom(vm, record.target.doc_id, |state| {
         let mut chain = Vec::new();
         let mut current = state
@@ -402,8 +494,27 @@ pub(crate) fn record_mutation(vm: &mut Vm, record: MutationRecordData) {
     }
 }
 
+/// Return whether any active `MutationObserver` is watching `"childList"` records.
+pub(crate) fn has_active_child_list_observer(vm: &Vm) -> bool {
+    get_vm_data::<ObserverStore>(vm).is_some_and(|store| {
+        store
+            .entries
+            .iter()
+            .any(|entry| entry.active && entry.child_list && entry.target.is_some())
+    })
+}
+
 /// Record an `"attributes"` mutation for `attr_name` on `target`.
 pub(crate) fn record_attribute_mutation(vm: &mut Vm, target: ElementHandle, attr_name: &str) {
+    let has_attr_observer = get_vm_data::<ObserverStore>(vm).is_some_and(|store| {
+        store
+            .entries
+            .iter()
+            .any(|entry| entry.active && entry.attributes && entry.target.is_some())
+    });
+    if !has_attr_observer {
+        return;
+    }
     record_mutation(
         vm,
         MutationRecordData {
@@ -510,18 +621,33 @@ pub(crate) fn element_get_parent_node(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    let mut is_doc_parent = false;
     let parent = with_doc_dom(vm, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         if node.parent == NO_NODE {
             return None;
         }
         let parent_slot = state.dom.get(node.parent)?;
+        if matches!(parent_slot.kind, NodeKind::Document) {
+            is_doc_parent = true;
+            return None;
+        }
         Some(ElementHandle {
             slot: parent_slot.slot_index,
             generation: parent_slot.generation,
             doc_id: handle.doc_id,
         })
     })?;
+    if is_doc_parent {
+        if let Some(doc_id) = handle.doc_id {
+            let frame_gen =
+                with_bridge(vm, |st| st.child_frames.get(&doc_id).map(|c| c.generation))?
+                    .unwrap_or(0);
+            let doc = crate::js::iframe::get_or_create_child_document(vm, doc_id, frame_gen)?;
+            return Ok(JsValue::from_handle(doc));
+        }
+        return Ok(vm.get_global("document").unwrap_or_else(js_null));
+    }
     match parent {
         Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
         None => Ok(js_null()),
@@ -640,62 +766,6 @@ pub(crate) fn element_set_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     Ok(js_undef())
 }
 
-/// Implementation of `el.insertBefore(newChild, refChild)`.
-pub(crate) fn element_insert_before(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let parent = require_live_handle(vm, this)?;
-    let new_child_val = arg(args, 0);
-    let new_child = read_handle_from_value(vm, new_child_val)
-        .ok_or_else(|| type_error("insertBefore requires a DOM node"))?;
-    let ref_val = arg(args, 1);
-    let ref_child = if ref_val.is_nullish() {
-        None
-    } else {
-        Some(require_live_handle(vm, ref_val)?)
-    };
-
-    let outcome = with_doc_dom(vm, parent.doc_id, |state| {
-        let Some(new_node) = state.dom.get_checked(new_child.slot, new_child.generation) else {
-            return Err("insertBefore target child is stale or removed");
-        };
-        if matches!(new_node.kind, NodeKind::ShadowRoot(_)) {
-            return Err("HierarchyRequestError: cannot insert a ShadowRoot as a child");
-        }
-        if parent.slot == new_child.slot {
-            return Err("HierarchyRequestError: cannot insert an element before itself");
-        }
-        if new_child.slot == state.dom.document_slot() {
-            return Err("HierarchyRequestError: cannot insert the document node");
-        }
-        if is_ancestor_or_too_deep(&state.dom, new_child.slot, parent.slot) {
-            return Err("HierarchyRequestError: cyclic DOM insertBefore rejected");
-        }
-        if let Some(ref before) = ref_child {
-            if !state
-                .dom
-                .insert_before(parent.slot, new_child.slot, before.slot)
-            {
-                return Err("NotFoundError: refChild is not a child of this node");
-            }
-        } else {
-            state.dom.append_child(parent.slot, new_child.slot);
-        }
-        let mutated = !ref_child.is_some_and(|b| b.slot == new_child.slot);
-        if mutated {
-            state.dom_mutated = true;
-        }
-        Ok(mutated)
-    })?;
-    let mutated = outcome.map_err(|msg| ecmar::EcmaError::Thrown(msg.to_owned()))?;
-    if mutated {
-        record_child_list_mutation(vm, parent, vec![new_child], Vec::new());
-    }
-    Ok(new_child_val)
-}
-
 /// Implementation of `form.submit()`.
 pub(crate) fn element_submit(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
@@ -717,4 +787,82 @@ pub(crate) fn element_submit(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
         })?;
     }
     Ok(js_undef())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::realm::FrameJsRealm;
+
+    #[test]
+    fn resize_observer_fires_asynchronously_after_observe() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="box" width="320" height="180"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var log = [];
+                var box = document.getElementById("box");
+                var ro = new ResizeObserver(function (entries) {
+                    var r = entries[0].contentRect;
+                    log.push("cb:" + r.width + "x" + r.height);
+                    document.getElementById("out").textContent = log.join("|");
+                });
+                ro.observe(box);
+                log.push("after-observe");
+                document.getElementById("out").textContent = log.join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval ResizeObserver");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "after-observe|cb:320x180"
+        );
+    }
+
+    #[test]
+    fn resize_observer_unobserve_cancels_pending_notification() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="box" width="100" height="50"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var called = 0;
+                var box = document.getElementById("box");
+                var ro = new ResizeObserver(function () { called += 1; });
+                ro.observe(box);
+                ro.unobserve(box);
+                document.getElementById("out").textContent = String(called);
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval ResizeObserver unobserve");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "0");
+    }
 }

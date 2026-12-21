@@ -1,31 +1,39 @@
 //! Extra DOM element accessors and methods (`className`, `innerHTML`, `append`,
 //! `removeChild`, `firstChild`, `setAttributeNS`, `width`, `height`, layout metrics,
-//! and `getBoundingClientRect`).
+//! and `getBoundingClientRect` / `getClientRects`).
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
+use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
-use crate::js::dom_ranges::append_node_or_fragment;
+use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
+use crate::js::dom_ranges::element_append_child_impl;
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
-    dom_exception, js_null, js_num, js_str, js_undef, type_error,
+    alloc_array, alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
+    define_stateless_accessor, define_stateless_method, dom_exception, get_prop, js_null, js_num,
+    js_str, js_undef, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
 use crate::js::iframe::with_doc_dom;
+use crate::js::iframe_lifecycle::is_callable;
+use crate::js::observer::record_attribute_mutation;
+use crate::js::web_apis::arg_str_cow;
 
-use super::node_ops::{el_clone_node, el_compare_document_position, el_contains};
+use super::attributes::element_get_attributes;
+use super::node_ops::{
+    el_clone_node, el_compare_document_position, el_contains, el_insert_adjacent_html,
+};
 use super::style::element_get_style;
 use super::traversal::{
     el_get_checked, el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name,
-    el_get_elements_by_tag_name, el_get_last_child, el_get_last_el_child, el_get_next_el_sib,
-    el_get_next_sib, el_get_node_name, el_get_node_type, el_get_owner_doc, el_get_parent_element,
-    el_get_parent_node, el_get_prev_el_sib, el_get_prev_sib, el_get_scroll_top, el_get_tbodies,
-    el_has_attribute, el_insert_adjacent_html, el_insert_cell, el_insert_row, el_noop,
-    el_query_selector, el_query_selector_all, el_replace_child, el_replace_children,
-    el_set_checked, el_set_scroll_top,
+    el_get_elements_by_tag_name, el_get_is_connected, el_get_last_child, el_get_last_el_child,
+    el_get_namespace_uri, el_get_next_el_sib, el_get_next_sib, el_get_node_name, el_get_node_type,
+    el_get_owner_doc, el_get_parent_element, el_get_parent_node, el_get_prev_el_sib,
+    el_get_prev_sib, el_get_scroll_top, el_get_tbodies, el_has_attribute, el_insert_cell,
+    el_insert_row, el_noop, el_query_selector, el_query_selector_all, el_replace_child,
+    el_replace_children, el_set_checked, el_set_scroll_top,
 };
 use super::window::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
 
@@ -45,12 +53,12 @@ fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Some(Box::new(element_get_class_name)),
         Some(Box::new(element_set_class_name)),
     )?;
-    define_accessor(
+    define_stateless_accessor(
         vm,
         proto,
         "innerHTML",
-        Some(Box::new(element_get_inner_html)),
-        Some(Box::new(element_set_inner_html)),
+        Some(element_get_inner_html),
+        Some(element_set_inner_html),
     )?;
     define_accessor(vm, proto, "style", Some(Box::new(element_get_style)), None)?;
     define_accessor(
@@ -131,14 +139,19 @@ fn attach_layout_and_relation_accessors(vm: &mut Vm, proto: Handle) -> EcmaResul
     for (name, getter) in getters {
         define_accessor(vm, proto, name, Some(Box::new(getter)), None)?;
     }
+    define_stateless_accessor(vm, proto, "isConnected", Some(el_get_is_connected), None)?;
+    define_stateless_accessor(vm, proto, "namespaceURI", Some(el_get_namespace_uri), None)?;
     Ok(())
 }
 
 fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    define_method(vm, proto, "focus", Box::new(el_noop))?;
-    define_method(vm, proto, "blur", Box::new(el_noop))?;
-    define_method(vm, proto, "scrollIntoView", Box::new(el_noop))?;
-    define_method(vm, proto, "replaceChild", Box::new(el_replace_child))?;
+    define_stateless_method(vm, proto, "focus", el_noop)?;
+    define_stateless_method(vm, proto, "blur", el_noop)?;
+    define_stateless_method(vm, proto, "scrollIntoView", el_noop)?;
+    define_stateless_method(vm, proto, "scrollTo", el_noop)?;
+    define_stateless_method(vm, proto, "scrollBy", el_noop)?;
+    define_stateless_method(vm, proto, "scroll", el_noop)?;
+    define_stateless_method(vm, proto, "replaceChild", el_replace_child)?;
     define_method(vm, proto, "insertRow", Box::new(el_insert_row))?;
     define_method(vm, proto, "insertCell", Box::new(el_insert_cell))?;
     define_method(
@@ -147,13 +160,26 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "getBoundingClientRect",
         Box::new(element_get_bounding_client_rect),
     )?;
-    define_method(vm, proto, "append", Box::new(element_append))?;
-    define_method(vm, proto, "removeChild", Box::new(element_remove_child))?;
+    define_method(
+        vm,
+        proto,
+        "getClientRects",
+        Box::new(element_get_client_rects),
+    )?;
+    define_stateless_method(vm, proto, "append", element_append)?;
+    define_stateless_method(vm, proto, "removeChild", element_remove_child)?;
     define_method(
         vm,
         proto,
         "setAttributeNS",
         Box::new(element_set_attribute_ns),
+    )?;
+    define_stateless_accessor(vm, proto, "attributes", Some(element_get_attributes), None)?;
+    define_stateless_method(
+        vm,
+        proto,
+        "removeAttributeNode",
+        element_remove_attribute_node,
     )?;
     define_method(vm, proto, "hasAttribute", Box::new(el_has_attribute))?;
     define_method(vm, proto, "querySelector", Box::new(el_query_selector))?;
@@ -182,7 +208,7 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "insertAdjacentHTML",
         Box::new(el_insert_adjacent_html),
     )?;
-    define_method(vm, proto, "cloneNode", Box::new(el_clone_node))?;
+    define_stateless_method(vm, proto, "cloneNode", el_clone_node)?;
     define_method(vm, proto, "contains", Box::new(el_contains))?;
     define_method(
         vm,
@@ -225,19 +251,59 @@ fn element_set_class_name(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
 fn element_set_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let name = arg_str(vm, args, 1);
-    let value = arg_str(vm, args, 2);
+    let name = arg_str_cow(vm, args, 1);
+    let value = arg_str_cow(vm, args, 2);
     check_string_limit(&name, max_bytes, "attribute name")?;
     check_string_limit(&value, max_bytes, "attribute value")?;
     with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
+            && node.attr(&name) != Some(value.as_ref())
         {
-            node.set_attr(&name, value);
+            node.set_attr(&name, value.into_owned());
             state.dom_mutated = true;
         }
     })?;
     Ok(js_undef())
+}
+
+/// Implementation of `Element.prototype.removeAttributeNode(attrNode)`.
+pub(crate) fn element_remove_attribute_node(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let attr_val = arg(args, 0);
+    let attr_obj = attr_val
+        .as_handle()
+        .ok_or_else(|| type_error("removeAttributeNode requires an Attr object"))?;
+    let name_val = get_prop(vm, attr_obj, "name")?;
+    let name = vm.format_value(name_val);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&name, max_bytes, "attribute name")?;
+    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
+        if handle.slot == state.dom.document_slot() {
+            return Err("cannot remove attribute on document node");
+        }
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+            && node.remove_attr(&name)
+        {
+            state.dom_mutated = true;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    let removed = outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))?;
+    if !removed {
+        return Err(dom_exception(
+            "NotFoundError",
+            "attribute node is not owned by this element",
+        ));
+    }
+    record_attribute_mutation(vm, handle, &name);
+    Ok(attr_val)
 }
 
 fn element_get_first_child(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -294,7 +360,11 @@ fn element_set_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(js_undef())
 }
 
-fn element_remove_child(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn element_remove_child(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let parent = require_live_handle(vm, this)?;
     let child_val = arg(args, 0);
     let child = read_handle_from_value(vm, child_val)
@@ -307,39 +377,27 @@ fn element_remove_child(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         if child_node.parent != parent.slot {
             return None;
         }
+        let iframes = crate::js::iframe_globals::collect_removed_iframes(&state.dom, &[child.slot]);
         state.dom.detach(child.slot);
         state.dom_mutated = true;
-        Some(child)
+        Some(iframes)
     })?;
-    if removed.is_none() {
+    let Some(removed_iframes) = removed else {
         return Err(dom_exception(
             "NotFoundError",
             "child is not a child of this node",
         ));
-    }
+    };
+    crate::js::iframe_globals::cleanup_removed_iframes(vm, parent.doc_id, &removed_iframes);
     Ok(child_val)
 }
 
-fn element_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn element_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let parent = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     for &item in args {
-        if let Some(child) = read_handle_from_value(vm, item) {
-            with_doc_dom(vm, parent.doc_id, |state| {
-                if parent.doc_id == child.doc_id
-                    && state
-                        .dom
-                        .get_checked(parent.slot, parent.generation)
-                        .is_some()
-                    && state
-                        .dom
-                        .get_checked(child.slot, child.generation)
-                        .is_some()
-                    && append_node_or_fragment(&mut state.dom, parent.slot, child.slot)
-                {
-                    state.dom_mutated = true;
-                }
-            })?;
+        if read_handle_from_value(vm, item).is_some() {
+            element_append_child_impl(vm, this, &[item])?;
         } else {
             let text = vm.format_value(item);
             check_string_limit(&text, max_bytes, "append text")?;
@@ -373,19 +431,21 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let html = arg_str(vm, args, 0);
     check_string_limit(&html, max_bytes, "innerHTML")?;
-    with_doc_dom(vm, handle.doc_id, |state| {
+    let removed_iframes = with_doc_dom(vm, handle.doc_id, |state| {
         if state
             .dom
             .get_checked(handle.slot, handle.generation)
             .is_none()
         {
-            return;
+            return Vec::new();
         }
         let existing_children = state
             .dom
             .get(handle.slot)
             .map(|n| n.children.clone())
             .unwrap_or_default();
+        let iframes =
+            crate::js::iframe_globals::collect_removed_iframes(&state.dom, &existing_children);
         for child in existing_children {
             state.dom.detach(child);
         }
@@ -405,7 +465,12 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             }
         }
         state.dom_mutated = true;
+        iframes
     })?;
+    crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
+    if !html.is_empty() {
+        upgrade_custom_elements_in_subtree(vm, handle)?;
+    }
     Ok(js_undef())
 }
 
@@ -425,6 +490,10 @@ pub(super) fn clone_subtree_into(
     match &node.kind {
         NodeKind::Text(text) => {
             let slot = dst_dom.alloc_slot(NodeKind::Text(text.clone()), Vec::new());
+            dst_dom.append_child(dst_parent, slot);
+        }
+        NodeKind::Comment(text) => {
+            let slot = dst_dom.alloc_slot(NodeKind::Comment(text.clone()), Vec::new());
             dst_dom.append_child(dst_parent, slot);
         }
         NodeKind::Element { tag, .. } => {
@@ -559,6 +628,42 @@ fn element_get_bounding_client_rect(
     Ok(JsValue::from_handle(rect))
 }
 
+fn element_is_hidden_or_detached(vm: &Vm, handle: &ElementHandle) -> bool {
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return true;
+        };
+        if node.parent == NO_NODE && !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("html")) {
+            return true;
+        }
+        node.attr("style").is_some_and(|style| {
+            style.split(';').any(|decl| {
+                decl.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("display")
+                        && v.trim().eq_ignore_ascii_case("none")
+                })
+            })
+        })
+    })
+    .unwrap_or(true)
+}
+
+fn element_get_client_rects(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    if element_is_hidden_or_detached(vm, &handle) {
+        return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
+    }
+    let rect = match this
+        .as_handle()
+        .and_then(|h| get_prop(vm, h, "getBoundingClientRect").ok())
+        .filter(|v| is_callable(*v))
+    {
+        Some(f) => vm.call_value(f, this, &[])?,
+        None => element_get_bounding_client_rect(vm, this, args)?,
+    };
+    Ok(JsValue::from_handle(alloc_array(vm, vec![rect])?))
+}
+
 fn element_set_dim(
     vm: &mut Vm,
     this: JsValue,
@@ -613,7 +718,13 @@ mod tests {
                 var m2 = window.matchMedia("(max-width: 760px)").matches;
                 var bg = box.style.backgroundColor;
                 var rect = box.getBoundingClientRect();
-                var out = [box.className, bg, m1, m2, !!document.documentElement, !!box.firstChild, rect.width, rect.height].join("|");
+                var rects = box.getClientRects();
+                var detached = document.createElement("div");
+                var hidden = document.createElement("div");
+                hidden.setAttribute("style", "display: none");
+                document.body.appendChild(hidden);
+                var rectChecks = rects.length === 1 && rects[0].width === rect.width && rects[0].height === rect.height && detached.getClientRects().length === 0 && hidden.getClientRects().length === 0;
+                var out = [box.className, bg, m1, m2, !!document.documentElement, !!box.firstChild, rect.width, rect.height, rectChecks].join("|");
                 document.getElementById("out").textContent = out;
                 "##,
                 JsLimits::default(),
@@ -628,7 +739,7 @@ mod tests {
             .expect("out div");
         assert_eq!(
             dom.text_content(out_slot.slot_index),
-            "alpha beta|red|true|false|true|true|1280|20"
+            "alpha beta|red|true|false|true|true|1280|20|true"
         );
     }
 
@@ -684,6 +795,194 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "true|true|true|hello/hello|updated|true"
+        );
+    }
+
+    #[test]
+    fn shadow_root_append_unpacks_imported_template_content_and_connects_custom_element() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><template id="tpl"><my-leaf>ok</my-leaf><span>two</span></template><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var connected = 0;
+                class MyLeaf extends HTMLElement {
+                    connectedCallback() { connected += 1; }
+                }
+                customElements.define("my-leaf", MyLeaf);
+                var tpl = document.getElementById("tpl");
+                var host = document.getElementById("host");
+                var sr = host.attachShadow({ mode: "open" });
+                var frag = document.importNode(tpl.content, true);
+                sr.append(frag);
+                var tplKept = tpl.content.childNodes.length === 2;
+                var fragDrained = frag.childNodes.length === 0;
+                var srCount = sr.childNodes.length;
+                document.getElementById("out").textContent =
+                    [tplKept, fragDrained, srCount, connected].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval template import into shadowRoot");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true|true|2|1");
+    }
+
+    #[test]
+    fn is_connected_and_namespace_uri() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var host = document.getElementById("host");
+                var detached = document.createElement("div");
+                var sr = host.attachShadow({ mode: "open" });
+                var inShadow = document.createElement("span");
+                sr.appendChild(inShadow);
+                var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+                var g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+                svg.appendChild(g);
+                var fo = document.createElementNS("http://www.w3.org/2000/svg", "foreignObject");
+                var foDiv = document.createElement("div");
+                fo.appendChild(foDiv);
+                svg.appendChild(fo);
+                var math = document.createElementNS("http://www.w3.org/1998/Math/MathML", "math");
+                var txt = document.createTextNode("hi");
+                var frag = document.createDocumentFragment();
+                document.getElementById("out").textContent = [
+                    host.isConnected,
+                    detached.isConnected,
+                    inShadow.isConnected,
+                    host.namespaceURI,
+                    svg.namespaceURI,
+                    g.namespaceURI,
+                    foDiv.namespaceURI,
+                    math.namespaceURI,
+                    txt.namespaceURI === null,
+                    frag.namespaceURI === null,
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval isConnected and namespaceURI");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|false|true|http://www.w3.org/1999/xhtml|http://www.w3.org/2000/svg|http://www.w3.org/2000/svg|http://www.w3.org/1999/xhtml|http://www.w3.org/1998/Math/MathML|true|true"
+        );
+    }
+
+    #[test]
+    fn remove_attribute_node_removes_attr_and_returns_node() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="el" data-x="1"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var el = document.getElementById("el");
+                var attr = { name: "data-x", value: "1" };
+                var returned = el.removeAttributeNode(attr);
+                var missingThrew = false;
+                try {
+                    el.removeAttributeNode(attr);
+                } catch (e) {
+                    missingThrew = true;
+                }
+                document.getElementById("out").textContent = [
+                    returned === attr,
+                    el.hasAttribute("data-x"),
+                    el.getAttribute("data-x") === null,
+                    missingThrew,
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval removeAttributeNode");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|false|true|true"
+        );
+    }
+
+    #[test]
+    fn element_attributes_named_node_map_and_clear_loop() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="el"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var el = document.createElement("div");
+                el.setAttribute("class", "cm-line");
+                el.setAttribute("dir", "auto");
+                var lenBefore = el.attributes.length;
+                var firstName = el.attributes[0].name;
+                var firstOwner = el.attributes[0].ownerElement === el;
+                var dirVal = el.attributes.getNamedItem("dir").value;
+                var namedDir = el.attributes.dir.value;
+                var itemOne = el.attributes.item(1).name;
+                while (el.attributes.length) {
+                    el.removeAttributeNode(el.attributes[0]);
+                }
+                document.getElementById("out").textContent = [
+                    lenBefore,
+                    firstName,
+                    firstOwner,
+                    dirVal,
+                    namedDir,
+                    itemOne,
+                    el.attributes.length,
+                    el.hasAttributes(),
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval element attributes");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "2|class|true|auto|auto|dir|0|false"
         );
     }
 }

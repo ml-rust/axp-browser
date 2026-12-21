@@ -9,9 +9,9 @@ use url::{Url, form_urlencoded};
 
 use crate::js::dom_bridge::check_string_limit;
 use crate::js::ecmar_rt::{
-    PairIterKind, SYMBOL_ITERATOR_KEY, alloc_array, arg, build_pair_iterator, define_accessor,
-    define_method, get_this_data, install_host_data_object, js_bool, js_null, js_num, js_str,
-    js_undef, range_error, type_error,
+    PairIterKind, alloc_array, arg, build_pair_iterator, define_accessor, define_method,
+    define_symbol_iterator, get_prop, get_this_data, install_host_data_object, js_bool, js_null,
+    js_num, js_str, js_undef, range_error, type_error,
 };
 use crate::js::media_mse::{url_create_object_url, url_revoke_object_url};
 
@@ -69,12 +69,37 @@ pub(super) fn install_url_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
+fn js_value_to_usv_string(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    if let Some(h) = val.as_handle() {
+        if let Some(ecmar::heap::HeapObject::String(s)) = vm.heap.get(h) {
+            return Ok(s.clone());
+        }
+        if h.kind() == ecmar::HeapKind::Object {
+            if let Some(data) = vm.host_data::<UrlData>(h) {
+                let guard = data
+                    .url
+                    .try_borrow()
+                    .map_err(|_| type_error("URL re-entrancy error"))?;
+                return Ok(guard.as_str().to_owned());
+            }
+            let to_str = get_prop(vm, h, "toString")?;
+            if is_callable(vm, to_str) {
+                let res = vm.call_value(to_str, val, &[])?;
+                return Ok(vm.format_value(res));
+            }
+        }
+    }
+    Ok(vm.format_value(val))
+}
+
 fn url_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let input = read_str_arg(vm, args, 0, "URL")?;
+    let max_bytes = max_str_bytes(vm)?;
+    let input = js_value_to_usv_string(vm, arg(args, 0))?;
+    check_string_limit(&input, max_bytes, "URL")?;
     let base_arg = arg(args, 1);
     let parsed = if !base_arg.is_undefined() {
-        let base_str = vm.format_value(base_arg);
-        check_string_limit(&base_str, max_str_bytes(vm)?, "URL base")?;
+        let base_str = js_value_to_usv_string(vm, base_arg)?;
+        check_string_limit(&base_str, max_bytes, "URL base")?;
         let base = Url::parse(&base_str).map_err(|_| type_error("Invalid base URL"))?;
         base.join(&input).map_err(|_| type_error("Invalid URL"))?
     } else {
@@ -322,7 +347,7 @@ fn build_search_params_object(
     define_method(vm, obj, "entries", Box::new(sp_entries))?;
     define_method(vm, obj, "keys", Box::new(sp_keys))?;
     define_method(vm, obj, "values", Box::new(sp_values))?;
-    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(sp_entries))?;
+    define_symbol_iterator(vm, obj, Box::new(sp_entries))?;
     define_accessor(vm, obj, "size", Some(Box::new(sp_size)), None)?;
     Ok(obj)
 }

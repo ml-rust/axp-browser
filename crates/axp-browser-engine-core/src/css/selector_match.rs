@@ -2,9 +2,11 @@
 
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 
+#[cfg(test)]
+use super::selector::parse_selector_list_strict;
 use super::selector::{
     AttrOp, AttrSelector, Combinator, CompoundSelector, MAX_SELECTOR_DEPTH, PseudoClass,
-    RelativeSelector, Selector, SelectorList, parse_selector_list_strict,
+    RelativeSelector, Selector, SelectorList,
 };
 use super::types::InteractionState;
 
@@ -35,6 +37,7 @@ pub(crate) fn selector_matches_slot_with_state(
 }
 
 /// Parse `selector` and test whether `slot_idx` matches it.
+#[cfg(test)]
 pub(crate) fn matches_selector_str(
     dom: &SlabDom,
     slot_idx: u32,
@@ -140,15 +143,15 @@ fn prev_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
     if matches!(parent.kind, NodeKind::Document) {
         return None;
     }
-    let pos = parent.children.iter().position(|&c| c == slot_idx)?;
-    parent.children[..pos]
-        .iter()
-        .rev()
-        .find(|&&cand| {
-            dom.get(cand)
-                .is_some_and(|s| matches!(s.kind, NodeKind::Element { .. }))
-        })
-        .copied()
+    let mut cur = slot.prev_sibling;
+    while cur != NO_NODE {
+        let s = dom.get(cur)?;
+        if matches!(s.kind, NodeKind::Element { .. }) {
+            return Some(cur);
+        }
+        cur = s.prev_sibling;
+    }
+    None
 }
 
 fn compound_matches(
@@ -411,15 +414,15 @@ fn next_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
     if slot.parent == NO_NODE {
         return None;
     }
-    let parent = dom.get(slot.parent)?;
-    let pos = parent.children.iter().position(|&c| c == slot_idx)?;
-    parent.children[pos + 1..]
-        .iter()
-        .find(|&&cand| {
-            dom.get(cand)
-                .is_some_and(|s| matches!(s.kind, NodeKind::Element { .. }))
-        })
-        .copied()
+    let mut cur = slot.next_sibling;
+    while cur != NO_NODE {
+        let s = dom.get(cur)?;
+        if matches!(s.kind, NodeKind::Element { .. }) {
+            return Some(cur);
+        }
+        cur = s.next_sibling;
+    }
+    None
 }
 
 fn sibling_element_index(dom: &SlabDom, slot_idx: u32) -> Option<(i32, bool)> {

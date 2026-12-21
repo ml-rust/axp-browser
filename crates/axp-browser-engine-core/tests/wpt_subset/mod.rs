@@ -9,8 +9,8 @@
 
 use axp_browser_engine_core::{
     Canvas2D, Color, CoreEngineError, Display, FindQuery, HitTestOutcome, JsLimits, MAX_CANVAS_DIM,
-    SlabDom, Viewport, compute_layout, compute_styles, execute_document_scripts, find_nodes,
-    parse_html_chunked, project_snapshot, project_snapshot_with_layout,
+    NO_NODE, SlabDom, Viewport, compute_layout, compute_styles, execute_document_scripts,
+    find_nodes, parse_html_chunked, project_snapshot, project_snapshot_with_layout,
 };
 use axp_browser_ipc::check_patch_limits;
 
@@ -189,31 +189,37 @@ fn wpt_dom_nodes_remove_detaches_and_invalidates_handles() {
     let detach = "<!doctype html><html><body><div id=\"d\">x</div><script>\
         const el = document.getElementById('d');\
         el.remove();\
+        console.log(el.parentNode === null, document.getElementById('d') === null, el.id, el.textContent);\
         </script></body></html>";
     let mut dom = parse_html_chunked(detach);
-    assert!(execute_document_scripts(&mut dom, JsLimits::default()).is_ok());
-    assert_eq!(slot_by_id(&dom, "d"), None);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok());
+    assert_eq!(
+        outcome.unwrap_or_default().console_logs,
+        vec!["true true d x".to_owned()]
+    );
+    let d_slot = slot_by_id(&dom, "d").unwrap_or(0);
+    assert_eq!(dom.get(d_slot).map(|s| s.parent), Some(NO_NODE));
 
-    let stale_text = "<!doctype html><html><body><div id=\"d\">x</div><script>\
-        const el = document.getElementById('d');\
-        el.remove();\
-        el.setText('stale');\
-        </script></body></html>";
-    assert!(matches!(
-        execute_document_scripts(&mut parse_html_chunked(stale_text), JsLimits::default()),
-        Err(CoreEngineError::Script(_))
-    ));
-
-    let stale_class = "<!doctype html><html><body><div id=\"d\">x</div><script>\
+    let reinsert = "<!doctype html><html><body><div id=\"d\">x</div><script>\
         const el = document.getElementById('d');\
         const cl = el.classList;\
         el.remove();\
-        cl.add('boom');\
+        el.setText('kept');\
+        cl.add('reused');\
+        document.body.appendChild(el);\
+        console.log(el.parentNode === document.body, document.getElementById('d') === el, el.textContent, el.classList.contains('reused'));\
         </script></body></html>";
-    assert!(matches!(
-        execute_document_scripts(&mut parse_html_chunked(stale_class), JsLimits::default()),
-        Err(CoreEngineError::Script(_))
-    ));
+    let mut dom = parse_html_chunked(reinsert);
+    let outcome = execute_document_scripts(&mut dom, JsLimits::default());
+    assert!(outcome.is_ok());
+    assert_eq!(
+        outcome.unwrap_or_default().console_logs,
+        vec!["true true kept true".to_owned()]
+    );
+    let d_slot = slot_by_id(&dom, "d").unwrap_or(0);
+    assert_ne!(dom.get(d_slot).map(|s| s.parent), Some(NO_NODE));
+    assert_eq!(dom.text_content(d_slot), "kept");
 }
 
 #[test]
@@ -864,7 +870,7 @@ fn wpt_shadow_dom_open_root_exposes_controls_and_shadow_root_getter() {
     assert!(outcome.is_ok(), "unexpected script error: {outcome:?}");
     assert_eq!(
         outcome.unwrap_or_default().console_logs,
-        vec!["open true open-host true true 1 false".to_owned()]
+        vec!["open true open-host true true 1 true".to_owned()]
     );
 
     let patch = project_snapshot(&dom, 1, 1, 1, 1, 1, 64);

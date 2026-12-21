@@ -1,5 +1,6 @@
 //! Lazy offscreen HTML5 Canvas 2D surface backed by `vello_cpu`.
 
+mod blend;
 mod color;
 mod context;
 mod helpers;

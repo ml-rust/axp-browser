@@ -3,23 +3,26 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::css::{
-    Color, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack, JustifyContent, Length,
-    Position, Visibility, compute_styles_with_media, parse_selector_list_strict,
-    selector_list_matches,
+    Color, ColorScheme, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack, JustifyContent,
+    Length, Position, StyleMap, Visibility, compute_styles_with_media, selector_list_matches,
 };
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::cssom_sheet::with_adopted_dom;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop, get_this_data,
-    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, set_prop,
+    get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, set_prop,
+    set_vm_data,
 };
 use crate::js::element::{ElementHandle, make_element_object, read_handle_from_value};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
+use crate::js::web_apis::parse_selector_cached;
 use ecmar::heap::{HeapObject, JsProxy};
 
 pub(super) use super::media_query::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
@@ -59,6 +62,14 @@ pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<(
         "getComputedStyle",
         Box::new(|vm, args| window_get_computed_style(vm, js_undef(), args)),
     )?;
+    for name in ["scrollTo", "scrollBy", "scroll"] {
+        if get_prop(vm, window, name).is_ok_and(|v| v.is_undefined()) {
+            define_method(vm, window, name, Box::new(console_noop))?;
+        }
+        if vm.get_global(name).is_none_or(|v| v.is_undefined()) {
+            vm.register_host_fn(name, Box::new(|_vm, _args| Ok(js_undef())))?;
+        }
+    }
 
     let w = js_num(DEFAULT_VIEWPORT_WIDTH);
     let h = js_num(DEFAULT_VIEWPORT_HEIGHT);
@@ -90,11 +101,68 @@ pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<(
 
 /// Attach `error`, `warn`, `info`, `debug`, and `assert` onto `console_obj`.
 pub(crate) fn install_console_extras(vm: &mut Vm, console_obj: Handle) -> EcmaResult<()> {
-    for name in ["error", "warn", "info", "debug"] {
+    define_method(vm, console_obj, "error", Box::new(console_error))?;
+    define_method(vm, console_obj, "warn", Box::new(console_warn))?;
+    for name in ["info", "debug"] {
         define_method(vm, console_obj, name, Box::new(console_noop))?;
     }
     define_method(vm, console_obj, "assert", Box::new(console_assert))?;
     Ok(())
+}
+
+fn console_error(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    record_console_entry(vm, "error", args)
+}
+
+fn console_warn(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    record_console_entry(vm, "warn", args)
+}
+
+pub(crate) fn format_console_arg(vm: &mut Vm, val: JsValue) -> String {
+    if let Some(h) = val.as_handle()
+        && let Ok(msg) = crate::js::ecmar_rt::get_prop(vm, h, "message")
+        && !msg.is_nullish()
+    {
+        let name = crate::js::ecmar_rt::get_prop(vm, h, "name")
+            .ok()
+            .filter(|v| !v.is_nullish())
+            .map_or_else(|| "Error".to_owned(), |v| vm.format_value(v));
+        let stack = crate::js::ecmar_rt::get_prop(vm, h, "stack")
+            .ok()
+            .filter(|v| !v.is_nullish())
+            .map(|v| vm.format_value(v));
+        let mut out = format!("{name}: {}", vm.format_value(msg));
+        if let Some(st) = stack {
+            out.push_str(" | ");
+            out.push_str(&st);
+        }
+        return out;
+    }
+    vm.format_value(val)
+}
+
+fn record_console_entry(vm: &mut Vm, level: &str, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let max_string_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let mut parts = Vec::with_capacity(args.len());
+    let mut total_bytes = level.len().saturating_add(3);
+    for arg in args {
+        let part = format_console_arg(vm, *arg);
+        total_bytes = total_bytes.saturating_add(part.len()).saturating_add(1);
+        if total_bytes > max_string_bytes {
+            break;
+        }
+        parts.push(part);
+    }
+    let line = format!("[{level}] {}", parts.join(" "));
+    if std::env::var_os("AXP_TRACE_CONSOLE").is_some() {
+        eprintln!("[AXP_CONSOLE] {line}");
+    }
+    with_bridge(vm, |state| {
+        if state.console_logs.len() < state.limits.max_console_logs {
+            state.console_logs.push(line);
+        }
+    })?;
+    Ok(js_undef())
 }
 
 fn console_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -199,27 +267,119 @@ fn lookup_computed_prop(vm: &Vm, target: JsValue, raw_name: &str) -> String {
     data.props.get(&key).cloned().unwrap_or_default()
 }
 
-fn resolve_computed_style_data(vm: &Vm, handle: &ElementHandle) -> ComputedStyleData {
+struct ComputedStyleCache {
+    doc_id: Option<u32>,
+    viewport_w: u32,
+    viewport_h: u32,
+    color_scheme: ColorScheme,
+    mutation_epoch: u64,
+    adopted_hash: u64,
+    styles: StyleMap,
+    custom_css_blocks: Vec<String>,
+}
+
+fn hash_adopted_styles(adopted: &[String]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    adopted.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn collect_custom_css_blocks(dom: &SlabDom, adopted: &[String]) -> Vec<String> {
+    const MAX_STYLE_WALK_NODES: usize = 65_536;
+    let mut blocks = Vec::new();
+    let mut stack = vec![dom.document_slot()];
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= MAX_STYLE_WALK_NODES {
+            break;
+        }
+        let Some(slot) = dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
+            let text = dom.text_content(slot.slot_index);
+            if text.contains("--") {
+                blocks.push(text);
+            }
+            continue;
+        }
+        if let Some(sr) = slot.shadow_root {
+            stack.push(sr);
+        }
+        stack.extend(slot.children.iter().rev().copied());
+    }
+    for css in adopted {
+        if css.contains("--") {
+            blocks.push(css.clone());
+        }
+    }
+    blocks
+}
+
+fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedStyleData {
     let env = current_media_env(vm);
+    let (vw, vh, scheme) = (
+        env.viewport_width.to_bits(),
+        env.viewport_height.to_bits(),
+        env.color_scheme,
+    );
     let resolved = with_adopted_dom(vm, handle.doc_id, |dom, adopted| {
-        dom.get_checked(handle.slot, handle.generation)?;
+        let node = dom.get_checked(handle.slot, handle.generation)?;
+        let mutation_epoch = dom.mutation_epoch();
+        let adopted_hash = hash_adopted_styles(adopted);
+        if let Some(c) = get_vm_data::<ComputedStyleCache>(vm)
+            && c.doc_id == handle.doc_id
+            && c.viewport_w == vw
+            && c.viewport_h == vh
+            && c.color_scheme == scheme
+            && c.mutation_epoch == mutation_epoch
+            && c.adopted_hash == adopted_hash
+        {
+            let style = c.styles.get(&handle.slot)?;
+            let rw = resolve_axis_length(style.width, node.attr("width"), DEFAULT_VIEWPORT_WIDTH);
+            let rh =
+                resolve_axis_length(style.height, node.attr("height"), DEFAULT_VIEWPORT_HEIGHT);
+            let custom = collect_custom_props(dom, handle.slot, &c.custom_css_blocks);
+            return Some((serialize_computed_style(style, rw, rh, custom), None));
+        }
         let styles = compute_styles_with_media(dom, &env);
-        let style = styles.get(&handle.slot)?.clone();
-        Some(serialize_computed_style(
-            &style,
-            collect_custom_props(dom, handle.slot, adopted),
-        ))
+        let custom_css_blocks = collect_custom_css_blocks(dom, adopted);
+        let style = styles.get(&handle.slot)?;
+        let rw = resolve_axis_length(style.width, node.attr("width"), DEFAULT_VIEWPORT_WIDTH);
+        let rh = resolve_axis_length(style.height, node.attr("height"), DEFAULT_VIEWPORT_HEIGHT);
+        let custom = collect_custom_props(dom, handle.slot, &custom_css_blocks);
+        let data = serialize_computed_style(style, rw, rh, custom);
+        let cache = ComputedStyleCache {
+            doc_id: handle.doc_id,
+            viewport_w: vw,
+            viewport_h: vh,
+            color_scheme: scheme,
+            mutation_epoch,
+            adopted_hash,
+            styles,
+            custom_css_blocks,
+        };
+        Some((data, Some(cache)))
     });
-    resolved.ok().flatten().unwrap_or(ComputedStyleData {
-        props: HashMap::new(),
-        ordered_keys: Vec::new(),
-    })
+    match resolved.ok().flatten() {
+        Some((data, maybe_cache)) => {
+            if let Some(cache) = maybe_cache {
+                set_vm_data(vm, cache);
+            }
+            data
+        }
+        None => ComputedStyleData {
+            props: HashMap::new(),
+            ordered_keys: Vec::new(),
+        },
+    }
 }
 
 fn collect_custom_props(
     dom: &SlabDom,
     target_slot: u32,
-    adopted: &[String],
+    css_blocks: &[String],
 ) -> Vec<(String, String)> {
     let mut chain = Vec::new();
     let (mut cur, mut hops) = (target_slot, 0usize);
@@ -229,15 +389,9 @@ fn collect_custom_props(
         hops = hops.saturating_add(1);
     }
     chain.reverse();
-    let mut css_blocks: Vec<String> = dom
-        .iter_slots()
-        .filter(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")))
-        .map(|s| dom.text_content(s.slot_index))
-        .collect();
-    css_blocks.extend(adopted.iter().cloned());
     let mut map: HashMap<String, String> = HashMap::new();
     for slot_idx in chain {
-        for css in &css_blocks {
+        for css in css_blocks {
             extract_matching_custom_props(dom, slot_idx, css, &mut map);
         }
         if let Some(inline) = dom.get(slot_idx).and_then(|n| n.attr("style")) {
@@ -264,7 +418,7 @@ fn extract_matching_custom_props(
         rest = &after_open[close + 1..];
         if !selector.starts_with('@')
             && body.contains("--")
-            && let Ok(list) = parse_selector_list_strict(selector)
+            && let Ok(list) = parse_selector_cached(selector)
             && selector_list_matches(dom, slot_idx, &list)
         {
             extract_custom_decls(body, out);
@@ -292,14 +446,19 @@ fn extract_custom_decls(body: &str, out: &mut HashMap<String, String>) {
     }
 }
 
-fn serialize_computed_style(s: &ComputedStyle, custom: Vec<(String, String)>) -> ComputedStyleData {
+fn serialize_computed_style(
+    s: &ComputedStyle,
+    resolved_width: String,
+    resolved_height: String,
+    custom: Vec<(String, String)>,
+) -> ComputedStyleData {
     let mut props = HashMap::new();
     let mut ordered_keys = Vec::new();
     let mut push = |k: &str, v: String| {
         ordered_keys.push(k.to_owned());
         props.insert(k.to_owned(), v);
     };
-    lookup_box_style_prop(s, &mut push);
+    lookup_box_style_prop(s, resolved_width, resolved_height, &mut push);
     for (k, v) in [
         ("margin-top", s.margin.top),
         ("margin-right", s.margin.right),
@@ -310,6 +469,10 @@ fn serialize_computed_style(s: &ComputedStyle, custom: Vec<(String, String)>) ->
         ("padding-bottom", s.padding.bottom),
         ("padding-left", s.padding.left),
         ("border-width", s.border_width),
+        ("border-top-width", s.border_width),
+        ("border-right-width", s.border_width),
+        ("border-bottom-width", s.border_width),
+        ("border-left-width", s.border_width),
         ("border-radius", s.border_radius),
         ("gap", s.gap),
         ("row-gap", s.row_gap),
@@ -327,7 +490,12 @@ fn serialize_computed_style(s: &ComputedStyle, custom: Vec<(String, String)>) ->
     }
 }
 
-fn lookup_box_style_prop(s: &ComputedStyle, push: &mut impl FnMut(&str, String)) {
+fn lookup_box_style_prop(
+    s: &ComputedStyle,
+    resolved_width: String,
+    resolved_height: String,
+    push: &mut impl FnMut(&str, String),
+) {
     push(
         "display",
         match s.display {
@@ -378,8 +546,11 @@ fn lookup_box_style_prop(s: &ComputedStyle, push: &mut impl FnMut(&str, String))
         s.background
             .map_or_else(|| "rgba(0, 0, 0, 0)".to_owned(), format_color),
     );
-    push("width", format_length(s.width));
-    push("height", format_length(s.height));
+    push("width", resolved_width);
+    push("height", resolved_height);
+    push("max-width", format_max_length(s.max_width));
+    push("max-height", format_max_length(s.max_height));
+    push("box-sizing", "content-box".to_owned());
     push("top", format_length(s.top));
     push("left", format_length(s.left));
     push("font-size", format_px(s.font_size));
@@ -467,6 +638,26 @@ fn format_color(c: Color) -> String {
             c.b,
             format_num(f32::from(c.a) / 255.0)
         )
+    }
+}
+
+fn resolve_axis_length(len: Length, attr_val: Option<&str>, default_px: f64) -> String {
+    match len {
+        Length::Auto => {
+            let px = attr_val
+                .and_then(|raw| raw.trim().trim_end_matches("px").trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(default_px as f32);
+            format_px(px)
+        }
+        other => format_length(other),
+    }
+}
+
+fn format_max_length(l: Length) -> String {
+    match l {
+        Length::Auto => "none".to_owned(),
+        other => format_length(other),
     }
 }
 
