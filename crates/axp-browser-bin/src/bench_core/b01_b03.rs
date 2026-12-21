@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{ActRequest, EngineAdapter, SocketPairAdapter};
@@ -186,11 +187,13 @@ async fn execute_fixture(portal: &str, fixture: BenchFixture) -> Result<BenchSum
     let renderer_task = tokio::spawn(async move {
         let _ = renderer.serve_loop(renderer_tx, BENCH_BUILD_ID).await;
     });
-    let adapter = SocketPairAdapter::connect_loopback(host_tx, BENCH_BUILD_ID)
-        .await
-        .map_err(|e| e.to_string())?;
+    let adapter = Arc::new(
+        SocketPairAdapter::connect_loopback(host_tx, BENCH_BUILD_ID)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
 
-    let result = dispatch_fixture(&adapter, portal, fixture).await;
+    let result = dispatch_fixture(Arc::clone(&adapter), portal, fixture).await;
 
     let _ = adapter.close(1).await;
     drop(adapter);
@@ -199,23 +202,23 @@ async fn execute_fixture(portal: &str, fixture: BenchFixture) -> Result<BenchSum
 }
 
 async fn dispatch_fixture(
-    adapter: &SocketPairAdapter,
+    adapter: Arc<SocketPairAdapter>,
     portal: &str,
     fixture: BenchFixture,
 ) -> Result<BenchSummary, String> {
     match fixture {
-        BenchFixture::B01 => run_b01(adapter, portal).await,
-        BenchFixture::B02 => run_b02(adapter, portal).await,
-        BenchFixture::B03 => run_b03(adapter, portal).await,
-        BenchFixture::B04 => b04_b12::run_b04(adapter, portal).await,
-        BenchFixture::B05 => b04_b12::run_b05(adapter, portal).await,
-        BenchFixture::B06 => b04_b12::run_b06(adapter, portal).await,
-        BenchFixture::B07 => b04_b12::run_b07(adapter, portal).await,
-        BenchFixture::B08 => b04_b12::run_b08(adapter, portal).await,
-        BenchFixture::B09 => b04_b12::run_b09(adapter, portal).await,
-        BenchFixture::B10 => b04_b12::run_b10(adapter, portal).await,
-        BenchFixture::B11 => b04_b12::run_b11(adapter, portal).await,
-        BenchFixture::B12 => b04_b12::run_b12(adapter, portal).await,
+        BenchFixture::B01 => run_b01(&adapter, portal).await,
+        BenchFixture::B02 => run_b02(&adapter, portal).await,
+        BenchFixture::B03 => run_b03(&adapter, portal).await,
+        BenchFixture::B04 => b04_b12::run_b04(&adapter, portal).await,
+        BenchFixture::B05 => b04_b12::run_b05(&adapter, portal).await,
+        BenchFixture::B06 => b04_b12::run_b06(&adapter, portal).await,
+        BenchFixture::B07 => b04_b12::run_b07(&adapter, portal).await,
+        BenchFixture::B08 => b04_b12::run_b08(&adapter, portal).await,
+        BenchFixture::B09 => b04_b12::run_b09(&adapter, portal).await,
+        BenchFixture::B10 => b04_b12::run_b10(&adapter, portal).await,
+        BenchFixture::B11 => b04_b12::run_b11(&adapter, portal).await,
+        BenchFixture::B12 => b04_b12::run_b12(&adapter, portal).await,
         BenchFixture::B13 => b13_b15::run_b13(adapter, portal).await,
         BenchFixture::B14 => b13_b15::run_b14(adapter, portal).await,
         BenchFixture::B15 => b13_b15::run_b15(adapter, portal).await,

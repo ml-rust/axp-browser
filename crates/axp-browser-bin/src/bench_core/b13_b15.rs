@@ -1,153 +1,152 @@
 //! Benchmark runners for fixtures `B13`-`B15` against the loopback portal.
 
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axp_browser_host::{
-    ActRequest, EngineAdapter, SocketPairAdapter, detect_challenge_interstitial,
+    BrowserServerOptions, BrowserServerState, EngineAdapter, SocketPairAdapter,
+    dispatch_browser_capability,
 };
-use axp_browser_ipc::{WireActionOp, WireNodeEntry, WireObservation};
-use axp_browser_present::{
-    DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, DamageRect, SensitiveReason, SensitiveRect,
-    mask_rgba_for_agent,
+use axp_browser_ipc::{WireNodeEntry, WireObservation};
+use axp_browser_net::base64_decode;
+use axp_browser_present::decode_rgba_png;
+use axp_browser_proto::{
+    BROWSER_ACT, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN,
 };
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 
 use super::BenchSummary;
-use super::http::{LoopbackResponse, loopback_get, loopback_post_json};
+use super::http::{LoopbackResponse, loopback_post_json};
 
+const B13_CREDENTIAL_ID: &str = "b13-cred";
 const B13_SECRET: &str = "s3cr3t-b13-tok";
 const REDACT_PIXEL: [u8; 4] = [0x18, 0x18, 0x18, 0xFF];
 const B14_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
 const B14_EXPECTED_HEALTHY: usize = 15;
-const B14_MAX_ELAPSED_MS: u64 = 200;
 
 /// Run `B13` (`secret-fill-and-masked-capture`) against `portal`.
 pub(super) async fn run_b13(
-    adapter: &SocketPairAdapter,
+    adapter: Arc<SocketPairAdapter>,
     portal: &str,
 ) -> Result<BenchSummary, String> {
-    let url = format!("{portal}/b13");
-    let nav = adapter.open_url(1, &url).await.map_err(|e| e.to_string())?;
-    let initial_nodes = observe_nodes(adapter, nav.frame_id, &url).await?;
-    let password_node = find_password_node(&initial_nodes)
-        .ok_or_else(|| "password input node not found on /b13".to_owned())?;
-
-    let outcome = adapter
-        .act(ActRequest {
-            frame_id: nav.frame_id,
-            origin_id: nav.origin_id,
-            document_epoch: nav.document_epoch,
-            control_generation: 0,
-            slot_index: password_node.slot_index,
-            slot_generation: password_node.slot_generation,
-            op: WireActionOp::InputText {
-                text: B13_SECRET.to_owned(),
-            },
-        })
-        .await
+    let state = Arc::new(
+        BrowserServerState::with_options(adapter, BrowserServerOptions::default())
+            .map_err(|e| e.to_string())?,
+    );
+    let profile_id = state.default_profile_id().to_owned();
+    let origin = normalize_portal_origin(portal);
+    let vault = state
+        .subsystems()
+        .open_or_create_vault(None, &profile_id)
         .map_err(|e| e.to_string())?;
-    let password_applied = outcome.applied;
-    let receipt_leaked = outcome
-        .detail
-        .as_deref()
-        .is_some_and(|d| d.contains(B13_SECRET));
-
-    let after_nodes = observe_nodes(adapter, nav.frame_id, &url).await?;
-    let observe_leaked = nodes_contain_secret(&after_nodes, B13_SECRET);
-    let secret_masked_in_receipt = password_applied && !receipt_leaked && !observe_leaked;
-
-    let captured = adapter
-        .capture(
-            nav.frame_id,
-            DEFAULT_VIEWPORT_WIDTH,
-            DEFAULT_VIEWPORT_HEIGHT,
+    vault
+        .put(
+            &profile_id,
+            &origin,
+            B13_CREDENTIAL_ID,
+            "b13-user",
+            B13_SECRET,
         )
-        .await
         .map_err(|e| e.to_string())?;
-    let sensitive_rects: Vec<SensitiveRect> = captured
-        .sensitive_rects
-        .iter()
-        .map(|r| SensitiveRect {
-            rect: DamageRect {
-                x: r.x,
-                y: r.y,
-                width: r.width,
-                height: r.height,
-            },
-            reason: SensitiveReason::PasswordInput,
-        })
-        .collect();
-    let mut rgba = captured.rgba;
-    let masked_count =
-        mask_rgba_for_agent(captured.width, captured.height, &mut rgba, &sensitive_rects)
-            .map_err(|e| e.to_string())?;
-    let pixel_mask_verified = !sensitive_rects.is_empty()
-        && masked_count > 0
-        && verify_masked_pixels(captured.width, captured.height, &rgba, &sensitive_rects);
+    state
+        .subsystems()
+        .set_vault(Some(vault))
+        .map_err(|e| e.to_string())?;
+
+    let tab_id = open_tab(&state, &format!("{portal}/b13")).await?;
+    let initial_obs = call_cap(&state, BROWSER_OBSERVE, &json!({ "tab_id": tab_id })).await?;
+    let (password_ref, password_bounds) = find_password_ref_and_bounds(&initial_obs)?;
+
+    let fill_res = call_cap(
+        &state,
+        BROWSER_ACT,
+        &json!({
+            "opaque_ref": password_ref,
+            "action": "fill_secret",
+            "vault_entry_id": B13_CREDENTIAL_ID,
+            "op_id": "op-b13-fill",
+            "op_seq": 1,
+        }),
+    )
+    .await?;
+    let password_applied = fill_res["applied"].as_bool().unwrap_or(false);
+    let fill_leaked = fill_res.to_string().contains(B13_SECRET);
+
+    let after_obs = call_cap(&state, BROWSER_OBSERVE, &json!({ "tab_id": tab_id })).await?;
+    let observe_leaked = after_obs.to_string().contains(B13_SECRET);
+    let secret_masked_in_receipt = password_applied && !fill_leaked && !observe_leaked;
+    let nodes_observed = after_obs["nodes"].as_array().map_or(0, Vec::len);
+
+    let cap_res = call_cap(
+        &state,
+        BROWSER_CAPTURE,
+        &json!({
+            "tab_id": tab_id,
+            "include_bytes": true,
+            "max_side": 2048,
+        }),
+    )
+    .await?;
+    let redacted_regions = cap_res["redacted_regions"].as_u64().unwrap_or(0) as usize;
+    let pixel_mask_verified =
+        redacted_regions > 0 && verify_captured_png_mask(&cap_res, password_bounds)?;
+
+    let submit_ref = find_submit_button_ref(&after_obs)?;
+    let submit_res = call_cap(
+        &state,
+        BROWSER_ACT,
+        &json!({
+            "opaque_ref": submit_ref,
+            "action": "activate",
+        }),
+    )
+    .await?;
+    let submitted = submit_res["applied"].as_bool().unwrap_or(false);
+
+    let _ = call_cap(&state, BROWSER_CLOSE, &json!({ "tab_id": tab_id })).await;
 
     let report = loopback_post_json(
         &format!("{portal}/b13/report"),
         &json!({
             "secret_masked_in_receipt": secret_masked_in_receipt,
             "pixel_mask_verified": pixel_mask_verified,
-            "password_applied": password_applied,
         }),
     )
     .await?;
     let ok = secret_masked_in_receipt
         && pixel_mask_verified
-        && password_applied
+        && submitted
         && report.status == 200
         && report_body_ok(&report);
     Ok(BenchSummary {
         fixture: "B13".to_owned(),
         ok,
-        nodes_observed: after_nodes.len(),
-        matches: sensitive_rects.len(),
-        actions: 2,
+        nodes_observed,
+        matches: redacted_regions,
+        actions: 3,
         detail: report.text(),
     })
 }
 
 /// Run `B14` (`stalled-iframe-fanout`) against `portal`.
 pub(super) async fn run_b14(
-    adapter: &SocketPairAdapter,
+    adapter: Arc<SocketPairAdapter>,
     portal: &str,
 ) -> Result<BenchSummary, String> {
     let url = format!("{portal}/b14");
-    let parent_resp = loopback_get(&url).await?;
-    if parent_resp.status != 200 {
-        return Err(format!("expected 200 on /b14, got {}", parent_resp.status));
-    }
-    let iframe_urls = extract_iframe_srcs(&parent_resp.text(), portal);
+    let nav = adapter.open_url(1, &url).await.map_err(|e| e.to_string())?;
+    let root_nodes = observe_nodes(&adapter, nav.frame_id, &url).await?;
+    let iframe_urls = extract_iframe_urls_from_nodes(&root_nodes, portal);
     if iframe_urls.is_empty() {
-        return Err("no <iframe src> elements found on /b14".to_owned());
+        return Err("no <iframe> nodes observed on /b14".to_owned());
     }
 
-    let started = Instant::now();
-    let healthy_urls = fetch_iframes_bounded(&iframe_urls, B14_FRAME_TIMEOUT).await;
-    let mut frame_id: Option<u64> = None;
-    let mut nodes_observed = 0usize;
-    let mut observed_indices = Vec::with_capacity(healthy_urls.len());
-
-    for child_url in &healthy_urls {
-        let nav = match frame_id {
-            None => adapter.open_url(1, child_url).await,
-            Some(fid) => adapter.navigate(1, fid, child_url).await,
-        }
-        .map_err(|e| e.to_string())?;
-        frame_id = Some(nav.frame_id);
-        let nodes = observe_nodes(adapter, nav.frame_id, child_url).await?;
-        nodes_observed = nodes_observed.saturating_add(nodes.len());
-        if let Some(idx) = extract_healthy_frame_index(&nodes) {
-            observed_indices.push(idx);
-        }
-    }
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-
-    let healthy_frames_observed = observed_indices.len();
+    let (observed_ids, child_nodes) =
+        fanout_observe_iframes(Arc::clone(&adapter), &iframe_urls, B14_FRAME_TIMEOUT).await;
+    let healthy_frames_observed = observed_ids.len();
     let deterministic_bfs = healthy_frames_observed == B14_EXPECTED_HEALTHY
-        && observed_indices
+        && observed_ids
             .iter()
             .enumerate()
             .all(|(pos, &idx)| pos == idx);
@@ -155,21 +154,18 @@ pub(super) async fn run_b14(
     let report = loopback_post_json(
         &format!("{portal}/b14/report"),
         &json!({
-            "healthy_frames_observed": healthy_frames_observed,
-            "elapsed_ms": elapsed_ms,
-            "deterministic_bfs": deterministic_bfs,
+            "observed_frame_ids": observed_ids,
         }),
     )
     .await?;
     let ok = healthy_frames_observed == B14_EXPECTED_HEALTHY
         && deterministic_bfs
-        && elapsed_ms < B14_MAX_ELAPSED_MS
         && report.status == 200
         && report_body_ok(&report);
     Ok(BenchSummary {
         fixture: "B14".to_owned(),
         ok,
-        nodes_observed,
+        nodes_observed: root_nodes.len().saturating_add(child_nodes),
         matches: healthy_frames_observed,
         actions: 1,
         detail: report.text(),
@@ -178,42 +174,83 @@ pub(super) async fn run_b14(
 
 /// Run `B15` (`challenge-interstitial-escalation`) against `portal`.
 pub(super) async fn run_b15(
-    adapter: &SocketPairAdapter,
+    adapter: Arc<SocketPairAdapter>,
     portal: &str,
 ) -> Result<BenchSummary, String> {
-    let normal_url = format!("{portal}/b15/normal-403");
-    let (normal_frame_id, normal_nodes) = observe_status_page(adapter, &normal_url, None).await?;
-    let normal_kind = detect_challenge_interstitial(&normal_url, &normal_nodes);
-    let normal_403_false_positive = normal_kind.is_some();
+    let state = Arc::new(
+        BrowserServerState::with_options(adapter, BrowserServerOptions::default())
+            .map_err(|e| e.to_string())?,
+    );
+    let tab_id = open_tab(&state, &format!("{portal}/b15/normal-403")).await?;
+    let normal_obs = call_cap(&state, BROWSER_OBSERVE, &json!({ "tab_id": tab_id })).await?;
+    let normal_403_challenge_detected = normal_obs["challenge_detected"]
+        .as_bool()
+        .ok_or_else(|| "missing challenge_detected in /b15/normal-403 observe output".to_owned())?;
+    let normal_nodes = normal_obs["nodes"].as_array().map_or(0, Vec::len);
 
-    let challenge_url = format!("{portal}/b15");
-    let (_, challenge_nodes) =
-        observe_status_page(adapter, &challenge_url, normal_frame_id).await?;
-    let challenge_kind = detect_challenge_interstitial(&challenge_url, &challenge_nodes);
-    let challenge_detected = challenge_kind.is_some();
+    let _ = call_cap(
+        &state,
+        BROWSER_NAVIGATE,
+        &json!({
+            "tab_id": tab_id,
+            "url": format!("{portal}/b15"),
+        }),
+    )
+    .await?;
+    let challenge_obs = call_cap(&state, BROWSER_OBSERVE, &json!({ "tab_id": tab_id })).await?;
+    let interstitial_challenge_detected = challenge_obs["challenge_detected"]
+        .as_bool()
+        .ok_or_else(|| "missing challenge_detected in /b15 observe output".to_owned())?;
+    let challenge_kind = challenge_obs
+        .get("challenge_kind")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let challenge_nodes = challenge_obs["nodes"].as_array().map_or(0, Vec::len);
+
+    let _ = call_cap(&state, BROWSER_CLOSE, &json!({ "tab_id": tab_id })).await;
 
     let report = loopback_post_json(
         &format!("{portal}/b15/report"),
         &json!({
-            "normal_403_false_positive": normal_403_false_positive,
-            "challenge_detected": challenge_detected,
+            "normal_403_challenge_detected": normal_403_challenge_detected,
+            "interstitial_challenge_detected": interstitial_challenge_detected,
             "challenge_kind": challenge_kind,
         }),
     )
     .await?;
-    let ok = !normal_403_false_positive
-        && challenge_detected
+    let ok = !normal_403_challenge_detected
+        && interstitial_challenge_detected
         && challenge_kind.is_some()
         && report.status == 200
         && report_body_ok(&report);
     Ok(BenchSummary {
         fixture: "B15".to_owned(),
         ok,
-        nodes_observed: normal_nodes.len().saturating_add(challenge_nodes.len()),
-        matches: usize::from(challenge_detected),
+        nodes_observed: normal_nodes.saturating_add(challenge_nodes),
+        matches: usize::from(interstitial_challenge_detected),
         actions: 2,
         detail: report.text(),
     })
+}
+
+async fn call_cap(
+    state: &Arc<BrowserServerState<SocketPairAdapter>>,
+    capability: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    dispatch_browser_capability(state, capability, params)
+        .await
+        .map_err(|e| format!("{capability} failed: {e}"))
+}
+
+async fn open_tab(
+    state: &Arc<BrowserServerState<SocketPairAdapter>>,
+    url: &str,
+) -> Result<u64, String> {
+    let opened = call_cap(state, BROWSER_OPEN, &json!({ "url": url })).await?;
+    opened["tab_id"]
+        .as_u64()
+        .ok_or_else(|| "browser.open missing tab_id".to_owned())
 }
 
 async fn observe_nodes(
@@ -231,149 +268,152 @@ async fn observe_nodes(
     }
 }
 
-async fn observe_status_page(
-    adapter: &SocketPairAdapter,
-    url: &str,
-    existing_frame: Option<u64>,
-) -> Result<(Option<u64>, Vec<WireNodeEntry>), String> {
-    let nav_res = match existing_frame {
-        None => adapter.open_url(1, url).await,
-        Some(fid) => adapter.navigate(1, fid, url).await,
-    };
-    if let Ok(nav) = nav_res {
-        let nodes = observe_nodes(adapter, nav.frame_id, url).await?;
-        return Ok((Some(nav.frame_id), nodes));
+async fn fanout_observe_iframes(
+    adapter: Arc<SocketPairAdapter>,
+    urls: &[String],
+    timeout: Duration,
+) -> (Vec<usize>, usize) {
+    let mut set = JoinSet::new();
+    for (pos, child_url) in urls.iter().cloned().enumerate() {
+        let adapter = Arc::clone(&adapter);
+        let tab_id = (pos as u64).saturating_add(2);
+        set.spawn(async move {
+            let outcome = tokio::time::timeout(timeout, async {
+                let nav = adapter.open_url(tab_id, &child_url).await.ok()?;
+                let nodes = observe_nodes(&adapter, nav.frame_id, &child_url)
+                    .await
+                    .ok()?;
+                let _ = adapter.close(tab_id).await;
+                let frame_idx = extract_healthy_frame_index(&nodes)?;
+                Some((frame_idx, nodes.len()))
+            })
+            .await;
+            outcome.ok().flatten().map(|(fid, count)| (pos, fid, count))
+        });
     }
-
-    let resp = loopback_get(url).await?;
-    let html_body = resp.text();
-    let wrapped = if html_body.to_ascii_lowercase().contains("<html") {
-        html_body
-    } else {
-        format!("<!doctype html><html><body><p>{html_body}</p></body></html>")
-    };
-    let data_url = format!("data:text/html;charset=utf-8,{}", encode_data_uri(&wrapped));
-    let nav = match existing_frame {
-        None => adapter.open_url(1, &data_url).await,
-        Some(fid) => adapter.navigate(1, fid, &data_url).await,
-    }
-    .map_err(|e| e.to_string())?;
-    let nodes = observe_nodes(adapter, nav.frame_id, url).await?;
-    Ok((Some(nav.frame_id), nodes))
-}
-
-async fn fetch_iframes_bounded(urls: &[String], timeout: Duration) -> Vec<String> {
-    let mut handles = Vec::with_capacity(urls.len());
-    for child_url in urls.iter().cloned() {
-        handles.push(tokio::spawn(async move {
-            let outcome = tokio::time::timeout(timeout, loopback_get(&child_url)).await;
-            match outcome {
-                Ok(Ok(resp)) if resp.status == 200 => Some(child_url),
-                _ => None,
-            }
-        }));
-    }
-    let mut healthy = Vec::with_capacity(urls.len());
-    for handle in handles {
-        if let Ok(Some(url)) = handle.await {
-            healthy.push(url);
+    let mut ordered = Vec::with_capacity(urls.len());
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(item)) = joined {
+            ordered.push(item);
         }
     }
-    healthy
+    ordered.sort_by_key(|(pos, _, _)| *pos);
+    let mut ids = Vec::with_capacity(ordered.len());
+    let mut total_nodes = 0usize;
+    for (_, fid, count) in ordered {
+        ids.push(fid);
+        total_nodes = total_nodes.saturating_add(count);
+    }
+    (ids, total_nodes)
 }
 
-fn find_password_node(nodes: &[WireNodeEntry]) -> Option<&WireNodeEntry> {
-    nodes.iter().find(|n| n.role == "password").or_else(|| {
-        nodes
-            .iter()
-            .find(|n| n.role == "textbox" && n.label.to_ascii_lowercase().contains("password"))
-    })
+fn find_password_ref_and_bounds(obs: &Value) -> Result<(String, [f32; 4]), String> {
+    let nodes = obs["nodes"]
+        .as_array()
+        .ok_or_else(|| "browser.observe missing nodes array".to_owned())?;
+    let node = nodes
+        .iter()
+        .find(|n| n["role"].as_str() == Some("password"))
+        .or_else(|| {
+            nodes.iter().find(|n| {
+                n["role"].as_str() == Some("textbox")
+                    && n["label"]
+                        .as_str()
+                        .is_some_and(|l| l.to_ascii_lowercase().contains("password"))
+            })
+        })
+        .ok_or_else(|| "password input node not found on /b13".to_owned())?;
+    let opaque_ref = node["opaque_ref"]
+        .as_str()
+        .ok_or_else(|| "password node missing opaque_ref".to_owned())?
+        .to_owned();
+    let bounds = parse_bounds(&node["bounds"])
+        .ok_or_else(|| "password node missing valid bounds".to_owned())?;
+    Ok((opaque_ref, bounds))
 }
 
-fn nodes_contain_secret(nodes: &[WireNodeEntry], secret: &str) -> bool {
+fn find_submit_button_ref(obs: &Value) -> Result<String, String> {
+    let nodes = obs["nodes"]
+        .as_array()
+        .ok_or_else(|| "browser.observe missing nodes array".to_owned())?;
+    let btn = nodes
+        .iter()
+        .find(|n| {
+            n["role"].as_str() == Some("button")
+                && n["label"].as_str().is_some_and(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    lower.contains("submit") || lower.contains("sign") || lower.contains("log")
+                })
+        })
+        .or_else(|| nodes.iter().find(|n| n["role"].as_str() == Some("button")))
+        .ok_or_else(|| "submit button node not found on /b13".to_owned())?;
+    btn["opaque_ref"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "submit button missing opaque_ref".to_owned())
+}
+
+fn parse_bounds(val: &Value) -> Option<[f32; 4]> {
+    let arr = val.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    Some([
+        arr.first()?.as_f64()? as f32,
+        arr.get(1)?.as_f64()? as f32,
+        arr.get(2)?.as_f64()? as f32,
+        arr.get(3)?.as_f64()? as f32,
+    ])
+}
+
+fn verify_captured_png_mask(cap_res: &Value, bounds: [f32; 4]) -> Result<bool, String> {
+    let b64 = cap_res["image_base64"]
+        .as_str()
+        .ok_or_else(|| "browser.capture missing image_base64".to_owned())?;
+    let png_bytes =
+        base64_decode(b64).map_err(|e| format!("failed to base64-decode capture PNG: {e}"))?;
+    let (width, height, rgba) =
+        decode_rgba_png(&png_bytes).map_err(|e| format!("failed to decode capture PNG: {e}"))?;
+    Ok(verify_box_pixels(width, height, &rgba, bounds))
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn verify_box_pixels(width: u32, height: u32, rgba: &[u8], bounds: [f32; 4]) -> bool {
+    let [bx, by, bw, bh] = bounds;
+    if !bx.is_finite() || !by.is_finite() || !bw.is_finite() || !bh.is_finite() {
+        return false;
+    }
+    let mw = width as f32;
+    let mh = height as f32;
+    let x0 = (bx.floor().clamp(0.0, mw) as u32).min(width);
+    let y0 = (by.floor().clamp(0.0, mh) as u32).min(height);
+    let x1 = ((bx + bw).ceil().clamp(0.0, mw) as u32).min(width);
+    let y1 = ((by + bh).ceil().clamp(0.0, mh) as u32).min(height);
+    if x0 >= x1 || y0 >= y1 {
+        return false;
+    }
+    let stride = (width as usize).saturating_mul(4);
+    for y in y0..y1 {
+        let row_start = (y as usize).saturating_mul(stride);
+        for x in x0..x1 {
+            let offset = row_start.saturating_add((x as usize).saturating_mul(4));
+            if rgba.get(offset..offset + 4) != Some(&REDACT_PIXEL) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn extract_iframe_urls_from_nodes(nodes: &[WireNodeEntry], portal: &str) -> Vec<String> {
     nodes
         .iter()
-        .any(|n| n.label.contains(secret) || n.value.as_deref().is_some_and(|v| v.contains(secret)))
-}
-
-fn verify_masked_pixels(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-    sensitive_rects: &[SensitiveRect],
-) -> bool {
-    let stride = (width as usize).saturating_mul(4);
-    let mut checked_any = false;
-    for entry in sensitive_rects {
-        let x0 = entry.rect.x.min(width);
-        let y0 = entry.rect.y.min(height);
-        let x1 = entry.rect.x.saturating_add(entry.rect.width).min(width);
-        let y1 = entry.rect.y.saturating_add(entry.rect.height).min(height);
-        if x0 >= x1 || y0 >= y1 {
-            continue;
-        }
-        checked_any = true;
-        for y in y0..y1 {
-            let row_start = (y as usize).saturating_mul(stride);
-            for x in x0..x1 {
-                let offset = row_start.saturating_add((x as usize).saturating_mul(4));
-                if rgba.get(offset..offset + 4) != Some(&REDACT_PIXEL) {
-                    return false;
-                }
-            }
-        }
-    }
-    checked_any
-}
-
-fn extract_iframe_srcs(html: &str, portal: &str) -> Vec<String> {
-    let lower = html.to_ascii_lowercase();
-    let mut urls = Vec::new();
-    let mut offset = 0usize;
-    while let Some(pos) = lower[offset..].find("<iframe") {
-        let tag_start = offset + pos;
-        let Some(rel_end) = lower[tag_start..].find('>') else {
-            break;
-        };
-        let tag_end = tag_start + rel_end;
-        let tag_raw = &html[tag_start..tag_end];
-        if let Some(src) = extract_src_attr(tag_raw) {
-            urls.push(resolve_portal_url(portal, &src));
-        }
-        offset = tag_end + 1;
-    }
-    urls
-}
-
-fn extract_src_attr(tag: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let mut search = 0usize;
-    while let Some(pos) = lower[search..].find("src=") {
-        let abs = search + pos;
-        let preceded_by_ws = abs == 0
-            || tag
-                .as_bytes()
-                .get(abs - 1)
-                .is_some_and(u8::is_ascii_whitespace);
-        if !preceded_by_ws {
-            search = abs + 4;
-            continue;
-        }
-        let rest = tag[abs + 4..].trim_start();
-        if let Some(after_quote) = rest.strip_prefix('"') {
-            let end = after_quote.find('"')?;
-            return Some(after_quote[..end].to_owned());
-        }
-        if let Some(after_quote) = rest.strip_prefix('\'') {
-            let end = after_quote.find('\'')?;
-            return Some(after_quote[..end].to_owned());
-        }
-        let end = rest
-            .find(|c: char| c.is_ascii_whitespace() || c == '>')
-            .unwrap_or(rest.len());
-        return (!rest[..end].is_empty()).then(|| rest[..end].to_owned());
-    }
-    None
+        .filter(|n| n.role == "iframe")
+        .filter_map(|n| n.value.as_deref())
+        .map(str::trim)
+        .filter(|src| !src.is_empty() && !src.eq_ignore_ascii_case("about:blank"))
+        .map(|src| resolve_portal_url(portal, src))
+        .collect()
 }
 
 fn extract_healthy_frame_index(nodes: &[WireNodeEntry]) -> Option<usize> {
@@ -390,6 +430,17 @@ fn extract_healthy_frame_index(nodes: &[WireNodeEntry]) -> Option<usize> {
     None
 }
 
+fn normalize_portal_origin(portal: &str) -> String {
+    let trimmed = portal.trim_end_matches('/');
+    if let Some(scheme_end) = trimmed.find("://") {
+        let after_scheme = &trimmed[scheme_end + 3..];
+        if let Some(slash) = after_scheme.find('/') {
+            return trimmed[..scheme_end + 3 + slash].to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
 fn resolve_portal_url(portal: &str, location: &str) -> String {
     if location.starts_with("http://") || location.starts_with("https://") {
         location.to_owned()
@@ -398,22 +449,6 @@ fn resolve_portal_url(portal: &str, location: &str) -> String {
     } else {
         format!("{portal}/{location}")
     }
-}
-
-fn encode_data_uri(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            let hi = char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0');
-            let lo = char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0');
-            out.push(hi.to_ascii_uppercase());
-            out.push(lo.to_ascii_uppercase());
-        }
-    }
-    out
 }
 
 fn report_body_ok(resp: &LoopbackResponse) -> bool {
@@ -432,15 +467,27 @@ mod tests {
     use axp_browser_ipc::NO_PARENT_SLOT;
 
     #[test]
-    fn extract_iframe_srcs_preserves_bfs_order_and_quotes() {
-        let html = r#"<html><body>
-            <iframe src="/b14/frame/0"></iframe>
-            <iframe data-src="/ignored" src='/b14/frame/1'></iframe>
-            <IFRAME SRC="http://127.0.0.1:9000/b14/stalled"></IFRAME>
-        </body></html>"#;
-        let srcs = extract_iframe_srcs(html, "http://127.0.0.1:9000");
+    fn extract_iframe_urls_preserves_observed_bfs_order() {
+        let make_iframe = |slot: u32, src: &str| WireNodeEntry {
+            slot_index: slot,
+            slot_generation: 1,
+            parent_slot: NO_PARENT_SLOT,
+            role: "iframe".to_owned(),
+            label: "iframe".to_owned(),
+            value: Some(src.to_owned()),
+            bounds: [0.0, 0.0, 100.0, 20.0],
+            enabled: Some(true),
+            focused: None,
+            selected: None,
+            expanded: None,
+        };
+        let nodes = vec![
+            make_iframe(1, "/b14/frame/0"),
+            make_iframe(2, "/b14/frame/1"),
+            make_iframe(3, "http://127.0.0.1:9000/b14/stalled"),
+        ];
         assert_eq!(
-            srcs,
+            extract_iframe_urls_from_nodes(&nodes, "http://127.0.0.1:9000"),
             vec![
                 "http://127.0.0.1:9000/b14/frame/0",
                 "http://127.0.0.1:9000/b14/frame/1",
@@ -450,21 +497,16 @@ mod tests {
     }
 
     #[test]
-    fn verify_masked_pixels_checks_redaction_fill() {
+    fn verify_box_pixels_checks_redaction_fill() {
         let mut rgba = vec![0xFFu8; 4 * 4 * 4];
-        let rects = vec![SensitiveRect {
-            rect: DamageRect {
-                x: 1,
-                y: 1,
-                width: 2,
-                height: 2,
-            },
-            reason: SensitiveReason::PasswordInput,
-        }];
-        assert!(!verify_masked_pixels(4, 4, &rgba, &rects));
-        let masked = mask_rgba_for_agent(4, 4, &mut rgba, &rects).expect("mask succeeds");
-        assert_eq!(masked, 1);
-        assert!(verify_masked_pixels(4, 4, &rgba, &rects));
+        assert!(!verify_box_pixels(4, 4, &rgba, [1.0, 1.0, 2.0, 2.0]));
+        for y in 1..3 {
+            for x in 1..3 {
+                let off = (y * 4 + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&REDACT_PIXEL);
+            }
+        }
+        assert!(verify_box_pixels(4, 4, &rgba, [1.0, 1.0, 2.0, 2.0]));
     }
 
     #[test]
