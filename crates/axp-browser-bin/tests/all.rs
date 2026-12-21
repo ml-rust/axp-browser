@@ -2404,7 +2404,7 @@ fn assert_orlo_hello_world_pairwise_pixel_diffs(renderer: &mut CoreRenderer) -> 
         .ok_or("missing StyleMap for bold Hello World frame")?;
     let strong_style = bold_styles
         .iter()
-        .find_map(|(&slot_idx, style)| {
+        .find_map(|(slot_idx, style)| {
             let node = bold_dom.get(slot_idx)?;
             (node.tag() == Some("strong")).then_some(style)
         })
@@ -2461,7 +2461,7 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
         .ok_or("missing computed StyleMap for sans frame")?;
     let bold_div_style = sans_styles
         .iter()
-        .find_map(|(&slot_idx, style)| {
+        .find_map(|(slot_idx, style)| {
             let node = sans_dom.get(slot_idx)?;
             (node.tag() == Some("div") && node.attr("class") == Some("bold-cls")).then_some(style)
         })
@@ -2491,7 +2491,7 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
         .ok_or("missing computed StyleMap for mono frame")?;
     let mono_style = mono_styles
         .iter()
-        .find_map(|(&slot_idx, style)| {
+        .find_map(|(slot_idx, style)| {
             let node = mono_dom.get(slot_idx)?;
             (node.tag() == Some("div") && node.attr("class") == Some("mono-cls")).then_some(style)
         })
@@ -2515,7 +2515,7 @@ fn computed_stylesheet_and_ua_fonts_render_e2e() -> TestResult {
     let strong_styles = renderer
         .styles(strong_frame)
         .ok_or("missing computed StyleMap for strong frame")?;
-    let strong_weight = strong_styles.iter().find_map(|(&slot_idx, style)| {
+    let strong_weight = strong_styles.iter().find_map(|(slot_idx, style)| {
         let node = strong_dom.get(slot_idx)?;
         (node.tag() == Some("strong")).then_some(style.font_weight)
     });

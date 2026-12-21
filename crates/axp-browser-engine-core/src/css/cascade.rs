@@ -11,9 +11,9 @@ use super::custom_props::{contains_var_call, resolve_var_references};
 use super::parser::{ParseContext, apply_declaration, parse_declaration_list, parse_stylesheet};
 use super::property_registry::{PropertyRegistry, validate_syntax_value};
 use super::selector::selector_matches_slot_with_state;
+use super::style_map::{StyleInterner, StyleMap};
 use super::types::{
-    ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, Length, StyleMap,
-    StyleRule,
+    ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, Length, StyleRule,
 };
 
 struct CascadeContext<'a> {
@@ -82,7 +82,7 @@ pub fn compute_styles_with_state(
         state,
         env,
     };
-    let mut styles: StyleMap = HashMap::with_capacity(dom.len().min(65_536));
+    let mut styles = StyleInterner::with_capacity(dom.len());
     let root_style = ComputedStyle::default();
     let mut containers: Vec<ContainerSize> = Vec::new();
     walk_cascade(
@@ -99,10 +99,10 @@ pub fn compute_styles_with_state(
     if !cosmetic_selectors.is_empty() {
         apply_cosmetic_rules(dom, cosmetic_selectors, &mut styles);
     }
-    styles
+    styles.into_map()
 }
 
-fn apply_cosmetic_rules(dom: &SlabDom, cosmetic_selectors: &[String], styles: &mut StyleMap) {
+fn apply_cosmetic_rules(dom: &SlabDom, cosmetic_selectors: &[String], styles: &mut StyleInterner) {
     let parsed: Vec<_> = cosmetic_selectors
         .iter()
         .filter_map(|raw| super::selector::parse_selector_list_strict(raw).ok())
@@ -117,7 +117,7 @@ fn apply_cosmetic_walk(
     dom: &SlabDom,
     slot_idx: u32,
     parsed: &[super::selector::SelectorList],
-    styles: &mut StyleMap,
+    styles: &mut StyleInterner,
     depth: usize,
 ) {
     if depth > 256 {
@@ -131,8 +131,12 @@ fn apply_cosmetic_walk(
             .iter()
             .any(|list| super::selector::selector_list_matches(dom, slot_idx, list))
     {
-        if let Some(style) = styles.get_mut(&slot_idx) {
-            style.display = Display::None;
+        if let Some(existing) = styles.get(slot_idx)
+            && existing.display != Display::None
+        {
+            let mut hidden = existing.clone();
+            hidden.display = Display::None;
+            styles.insert(slot_idx, hidden);
         }
         return;
     }
@@ -168,7 +172,7 @@ fn walk_cascade(
     parent_props: Option<&HashMap<String, String>>,
     cctx: &CascadeContext<'_>,
     containers: &mut Vec<ContainerSize>,
-    out: &mut StyleMap,
+    out: &mut StyleInterner,
     depth: usize,
 ) {
     if depth > 256 {
@@ -665,6 +669,10 @@ mod tests {
         panic!("missing text child under slot {parent_slot}");
     }
 
+    fn style_at(styles: &StyleMap, slot: u32) -> &ComputedStyle {
+        styles.get(&slot).expect("style for slot")
+    }
+
     #[test]
     fn stylesheet_and_inline_font_styles_cascade_and_inherit() {
         let html = r#"<!doctype html><html><head><style>
@@ -686,7 +694,7 @@ mod tests {
         let dom = parse_html_chunked(html);
         let styles = compute_styles(&dom);
 
-        let default_style = &styles[&find_slot_by_id(&dom, "default")];
+        let default_style = style_at(&styles, find_slot_by_id(&dom, "default"));
         assert_eq!(default_style.font_family, None);
         assert_eq!(default_style.font_weight, 400);
         assert!(!default_style.font_italic);
@@ -694,7 +702,7 @@ mod tests {
         let promo_child = find_slot_by_id(&dom, "promo-child");
         let promo_text = first_text_child(&dom, promo_child);
         for slot in [find_slot_by_id(&dom, "promo"), promo_child, promo_text] {
-            let st = &styles[&slot];
+            let st = style_at(&styles, slot);
             assert_eq!(
                 st.font_family.as_deref(),
                 Some("Liberation Sans, sans-serif")
@@ -703,7 +711,7 @@ mod tests {
             assert!(st.font_italic);
         }
 
-        let child_inline = &styles[&find_slot_by_id(&dom, "child-inline")];
+        let child_inline = style_at(&styles, find_slot_by_id(&dom, "child-inline"));
         assert_eq!(
             child_inline.font_family.as_deref(),
             Some("DejaVu Sans, serif")
@@ -711,17 +719,26 @@ mod tests {
         assert_eq!(child_inline.font_weight, 700);
         assert!(!child_inline.font_italic);
 
-        assert_eq!(styles[&find_slot_by_id(&dom, "ua-strong")].font_weight, 700);
-        assert!(!styles[&find_slot_by_id(&dom, "ua-strong")].font_italic);
-        assert_eq!(styles[&find_slot_by_id(&dom, "ua-h2")].font_weight, 700);
-        assert!(styles[&find_slot_by_id(&dom, "ua-em")].font_italic);
-        assert_eq!(styles[&find_slot_by_id(&dom, "ua-em")].font_weight, 400);
-        assert!(styles[&find_slot_by_id(&dom, "ua-cite")].font_italic);
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "ua-strong")).font_weight,
+            700
+        );
+        assert!(!style_at(&styles, find_slot_by_id(&dom, "ua-strong")).font_italic);
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "ua-h2")).font_weight,
+            700
+        );
+        assert!(style_at(&styles, find_slot_by_id(&dom, "ua-em")).font_italic);
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "ua-em")).font_weight,
+            400
+        );
+        assert!(style_at(&styles, find_slot_by_id(&dom, "ua-cite")).font_italic);
 
-        let override_strong = &styles[&find_slot_by_id(&dom, "override-strong")];
+        let override_strong = style_at(&styles, find_slot_by_id(&dom, "override-strong"));
         assert_eq!(override_strong.font_weight, 400);
 
-        let override_em = &styles[&find_slot_by_id(&dom, "override-em")];
+        let override_em = style_at(&styles, find_slot_by_id(&dom, "override-em"));
         assert!(!override_em.font_italic);
         assert_eq!(override_em.font_weight, 600);
     }
@@ -739,13 +756,13 @@ mod tests {
         let styles = compute_styles(&dom);
 
         assert_eq!(
-            styles[&find_slot_by_id(&dom, "multi")]
+            style_at(&styles, find_slot_by_id(&dom, "multi"))
                 .font_family
                 .as_deref(),
             Some("Missing Font, Liberation Sans, DejaVu Sans, sans-serif")
         );
         assert_eq!(
-            styles[&find_slot_by_id(&dom, "single")]
+            style_at(&styles, find_slot_by_id(&dom, "single"))
                 .font_family
                 .as_deref(),
             Some("Noto Sans")
@@ -765,7 +782,7 @@ mod tests {
         let dom = parse_html_chunked(html);
         let styles = compute_styles(&dom);
 
-        let child = &styles[&find_slot_by_id(&dom, "child")];
+        let child = style_at(&styles, find_slot_by_id(&dom, "child"));
         assert_eq!(
             child.color,
             Some(super::super::types::Color {
@@ -778,7 +795,7 @@ mod tests {
         assert_eq!(child.padding.left, 12.0);
         assert_eq!(child.padding.right, 8.0);
 
-        let bad = &styles[&find_slot_by_id(&dom, "bad")];
+        let bad = style_at(&styles, find_slot_by_id(&dom, "bad"));
         assert_eq!(
             bad.color,
             Some(super::super::types::Color {
@@ -820,7 +837,7 @@ mod tests {
         };
         let dark_styles = compute_styles_with_media(&dom, &dark_env);
         assert_eq!(
-            dark_styles[&find_slot_by_id(&dom, "a")].color,
+            style_at(&dark_styles, find_slot_by_id(&dom, "a")).color,
             Some(super::super::types::Color {
                 r: 0,
                 g: 128,
@@ -830,7 +847,7 @@ mod tests {
         );
         // Earlier layer !important beats later layer !important.
         assert_eq!(
-            dark_styles[&find_slot_by_id(&dom, "b")].color,
+            style_at(&dark_styles, find_slot_by_id(&dom, "b")).color,
             Some(super::super::types::Color {
                 r: 255,
                 g: 165,
@@ -840,7 +857,7 @@ mod tests {
         );
         // Unlayered normal beats layered normal.
         assert_eq!(
-            dark_styles[&find_slot_by_id(&dom, "c")].color,
+            style_at(&dark_styles, find_slot_by_id(&dom, "c")).color,
             Some(super::super::types::Color {
                 r: 0,
                 g: 128,
@@ -849,7 +866,7 @@ mod tests {
             })
         );
         assert_eq!(
-            dark_styles[&find_slot_by_id(&dom, "d")].color,
+            style_at(&dark_styles, find_slot_by_id(&dom, "d")).color,
             Some(super::super::types::Color {
                 r: 255,
                 g: 255,
@@ -858,13 +875,13 @@ mod tests {
             })
         );
         assert_eq!(
-            dark_styles[&find_slot_by_id(&dom, "e")].display,
+            style_at(&dark_styles, find_slot_by_id(&dom, "e")).display,
             Display::Block
         );
 
         let wide_styles = compute_styles(&dom);
         assert_eq!(
-            wide_styles[&find_slot_by_id(&dom, "d")].color,
+            style_at(&wide_styles, find_slot_by_id(&dom, "d")).color,
             Some(super::super::types::Color {
                 r: 0,
                 g: 0,
@@ -873,7 +890,7 @@ mod tests {
             })
         );
         assert_eq!(
-            wide_styles[&find_slot_by_id(&dom, "e")].display,
+            style_at(&wide_styles, find_slot_by_id(&dom, "e")).display,
             Display::None
         );
     }
@@ -917,7 +934,7 @@ mod tests {
         let styles = compute_styles(&dom);
 
         assert_eq!(
-            styles[&find_slot_by_id(&dom, "card")].color,
+            style_at(&styles, find_slot_by_id(&dom, "card")).color,
             Some(super::super::types::Color {
                 r: 0,
                 g: 0xaa,
@@ -925,9 +942,12 @@ mod tests {
                 a: 255
             })
         );
-        assert_eq!(styles[&find_slot_by_id(&dom, "title")].font_weight, 700);
         assert_eq!(
-            styles[&find_slot_by_id(&dom, "in-scope")].color,
+            style_at(&styles, find_slot_by_id(&dom, "title")).font_weight,
+            700
+        );
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "in-scope")).color,
             Some(super::super::types::Color {
                 r: 0,
                 g: 0,
@@ -935,9 +955,12 @@ mod tests {
                 a: 255
             })
         );
-        assert_eq!(styles[&find_slot_by_id(&dom, "in-hole")].color, None);
         assert_eq!(
-            styles[&find_slot_by_id(&dom, "box-child")].color,
+            style_at(&styles, find_slot_by_id(&dom, "in-hole")).color,
+            None
+        );
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "box-child")).color,
             Some(super::super::types::Color {
                 r: 255,
                 g: 165,

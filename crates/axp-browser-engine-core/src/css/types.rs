@@ -1,12 +1,10 @@
 //! Core CSS style value types and `ComputedStyle` record.
 
-use std::collections::HashMap;
-
 use super::at_rules_ext::{ContainerQuery, ScopeRule};
 use super::selector::Selector;
 
 /// CSS `display` keyword supported by the core layout engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Display {
     /// Element and subtree are excluded from layout, projection, and hit testing.
     None,
@@ -27,7 +25,7 @@ pub enum Display {
 }
 
 /// CSS `visibility` keyword.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Visibility {
     /// Box is painted and eligible for hit testing and projection.
     Visible,
@@ -36,7 +34,7 @@ pub enum Visibility {
 }
 
 /// CSS `position` scheme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Position {
     /// Normal document flow.
     Static,
@@ -205,7 +203,7 @@ pub struct BoxEdges {
 pub const MAX_GRID_TRACKS: usize = 32;
 
 /// CSS `flex-direction` keyword.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum FlexDirection {
     /// Items flow left to right.
     #[default]
@@ -219,7 +217,7 @@ pub enum FlexDirection {
 }
 
 /// CSS `flex-wrap` keyword.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum FlexWrap {
     /// Keep all flex items on a single line.
     #[default]
@@ -229,7 +227,7 @@ pub enum FlexWrap {
 }
 
 /// CSS `justify-content` keyword.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum JustifyContent {
     /// Pack items toward the start of the main axis.
     #[default]
@@ -247,7 +245,7 @@ pub enum JustifyContent {
 }
 
 /// CSS `align-items` keyword.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AlignItems {
     /// Stretch items to fill the cross axis.
     #[default]
@@ -272,7 +270,7 @@ pub enum GridTrack {
 }
 
 /// CSS Grid line placement token (`auto`, integer line, or `span N`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum GridLine {
     /// Automatic placement.
     #[default]
@@ -284,7 +282,7 @@ pub enum GridLine {
 }
 
 /// Start and end line placements for a grid item along one axis.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct GridPlacement {
     /// Starting grid line or span.
     pub start: GridLine,
@@ -302,7 +300,7 @@ pub struct GridTracks {
 }
 
 /// Straight RGBA8 color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Color {
     /// Red channel (`0..=255`).
     pub r: u8,
@@ -493,9 +491,6 @@ impl Default for ComputedStyle {
         }
     }
 }
-
-/// Map from `SlabDom` slot index to its resolved `ComputedStyle`.
-pub type StyleMap = HashMap<u32, ComputedStyle>;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct InheritedFlags {

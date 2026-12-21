@@ -1874,15 +1874,20 @@ fn complex_selectors_var_media_and_layer_end_to_end() {
         vec!["a", "b", "2", "true", "true", "wrap"]
     );
 
-    let find_id = |d: &SlabDom, id: &str| -> u32 {
-        (0..d.len() as u32)
-            .find(|&idx| d.get(idx).is_some_and(|s| s.attr("id") == Some(id)))
-            .expect("slot exists")
-    };
+    fn style_of<'a>(
+        dom: &SlabDom,
+        s: &'a axp_browser_engine_core::StyleMap,
+        id: &str,
+    ) -> &'a axp_browser_engine_core::ComputedStyle {
+        let slot = (0..dom.len() as u32)
+            .find(|&idx| dom.get(idx).is_some_and(|n| n.attr("id") == Some(id)))
+            .expect("slot exists");
+        s.get(&slot).expect("style missing")
+    }
 
     let light_styles = compute_styles(&dom);
     assert_eq!(
-        light_styles[&find_id(&dom, "a")].color,
+        style_of(&dom, &light_styles, "a").color,
         Some(Color {
             r: 0x00,
             g: 0x55,
@@ -1890,10 +1895,10 @@ fn complex_selectors_var_media_and_layer_end_to_end() {
             a: 255
         })
     );
-    assert_eq!(light_styles[&find_id(&dom, "a")].padding.left, 10.0);
-    assert_eq!(light_styles[&find_id(&dom, "b")].padding.right, 16.0);
+    assert_eq!(style_of(&dom, &light_styles, "a").padding.left, 10.0);
+    assert_eq!(style_of(&dom, &light_styles, "b").padding.right, 16.0);
     assert_eq!(
-        light_styles[&find_id(&dom, "b")].color,
+        style_of(&dom, &light_styles, "b").color,
         Some(Color {
             r: 0x11,
             g: 0x11,
@@ -1909,7 +1914,7 @@ fn complex_selectors_var_media_and_layer_end_to_end() {
     };
     let dark_styles = compute_styles_with_media(&dom, &dark_env);
     assert_eq!(
-        dark_styles[&find_id(&dom, "c")].color,
+        style_of(&dom, &dark_styles, "c").color,
         Some(Color {
             r: 0xff,
             g: 0xcc,

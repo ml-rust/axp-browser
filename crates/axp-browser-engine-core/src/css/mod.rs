@@ -10,6 +10,7 @@ mod parser;
 mod property_registry;
 mod selector;
 mod selector_match;
+mod style_map;
 mod types;
 mod values;
 mod values_ext;
@@ -29,10 +30,11 @@ pub use property_registry::{
 pub(crate) use selector::{
     SelectorList, matches_selector_str, parse_selector_list_strict, selector_list_matches,
 };
+pub use style_map::StyleMap;
 pub use types::{
     AlignItems, BorderRadii, BoxEdges, BoxShadow, Color, ComputedStyle, Display, FlexDirection,
     FlexWrap, GridLine, GridPlacement, GridTrack, GridTracks, InteractionState, JustifyContent,
-    Length, LinearGradient, MAX_GRID_TRACKS, Position, StyleMap, Transform2D, Visibility,
+    Length, LinearGradient, MAX_GRID_TRACKS, Position, Transform2D, Visibility,
 };
 pub use values_ext::{
     ImageSetCandidate, SafeAreaInsets, parse_image_set, resolve_env_references, resolve_image_set,
