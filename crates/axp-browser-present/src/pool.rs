@@ -53,6 +53,22 @@ impl FrameBufferPool {
         Ok(buf)
     }
 
+    /// Acquire an RGBA8 buffer of `len` bytes without zeroing reused pooled memory.
+    ///
+    /// Intended for full-frame writers that overwrite every byte before reading.
+    /// Reuses a free pooled buffer directly when `len` matches the pool size and
+    /// capacity permits; otherwise allocates a fresh buffer of `len` bytes.
+    #[must_use]
+    pub fn acquire_unzeroed(&mut self, len: usize) -> Vec<u8> {
+        if len == self.expected_bytes && self.in_flight < self.capacity {
+            self.in_flight += 1;
+            if let Some(reused) = self.free.pop_front() {
+                return reused;
+            }
+        }
+        vec![0u8; len]
+    }
+
     /// Return a previously acquired buffer to the pool.
     ///
     /// Buffers with a mismatched length or returned when the free list is full are dropped.
@@ -172,6 +188,30 @@ mod tests {
         assert_eq!(pool.free_count(), 1);
         pool.release(reused);
         assert_eq!(pool.free_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn acquire_unzeroed_skips_zeroing_on_reuse() -> Result<(), PresentError> {
+        let mut pool = FrameBufferPool::new(4, 2, 1)?;
+        let len = 4 * 2 * 4;
+        let mut buf = pool.acquire_unzeroed(len);
+        assert_eq!(buf.len(), len);
+        assert_eq!(pool.in_flight(), 1);
+        buf[0] = 0x7E;
+        pool.release(buf);
+        assert_eq!(pool.free_count(), 1);
+
+        let reused = pool.acquire_unzeroed(len);
+        assert_eq!(reused[0], 0x7E);
+        assert_eq!(pool.in_flight(), 1);
+
+        let overflow = pool.acquire_unzeroed(len);
+        assert_eq!(overflow.len(), len);
+        assert_eq!(pool.in_flight(), 1);
+
+        let mismatched = pool.acquire_unzeroed(len + 4);
+        assert_eq!(mismatched.len(), len + 4);
         Ok(())
     }
 

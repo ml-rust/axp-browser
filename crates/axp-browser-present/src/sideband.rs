@@ -255,6 +255,7 @@ pub fn create_frame_memfd(rgba: &[u8]) -> Result<OwnedFd, PresentError> {
 struct SidebandChannel {
     stream: Arc<UnixStream>,
     read_buf: Vec<u8>,
+    read_scratch: Vec<u8>,
     pending_fds: VecDeque<OwnedFd>,
 }
 
@@ -264,6 +265,7 @@ impl SidebandChannel {
         Self {
             stream: Arc::new(stream),
             read_buf: Vec::new(),
+            read_scratch: Vec::new(),
             pending_fds: VecDeque::new(),
         }
     }
@@ -292,8 +294,11 @@ impl SidebandChannel {
             )));
         }
         let remaining = MAX_SIDEBAND_READ_BUF - self.read_buf.len();
-        let mut scratch = vec![0u8; remaining.min(MAX_SIDEBAND_MSG_BYTES)];
-        let (n, fds) = recv_with_fds(&self.stream, &mut scratch)
+        let chunk_len = remaining.min(MAX_SIDEBAND_MSG_BYTES);
+        if self.read_scratch.len() < chunk_len {
+            self.read_scratch.resize(chunk_len, 0);
+        }
+        let (n, fds) = recv_with_fds(&self.stream, &mut self.read_scratch[..chunk_len])
             .await
             .map_err(|e| PresentError::Ipc(e.to_string()))?;
         if n == 0 {
@@ -315,7 +320,7 @@ impl SidebandChannel {
                 "sideband read buffer cap exceeded ({MAX_SIDEBAND_READ_BUF} bytes)"
             )));
         }
-        self.read_buf.extend_from_slice(&scratch[..n]);
+        self.read_buf.extend_from_slice(&self.read_scratch[..n]);
         self.pending_fds.extend(fds);
         Ok(())
     }
