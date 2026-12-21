@@ -302,6 +302,7 @@ async fn format_observe_output<A: EngineAdapter + 'static>(
             "unchanged": false,
             "truncated_count": 0,
             "content_trust": "untrusted_web",
+            "challenge_detected": false,
             "nodes": [],
         }),
         WireObservation::Unchanged {
@@ -321,6 +322,7 @@ async fn format_observe_output<A: EngineAdapter + 'static>(
                 "unchanged": true,
                 "truncated_count": 0,
                 "content_trust": "untrusted_web",
+                "challenge_detected": false,
                 "nodes": [],
             })
         }
@@ -333,6 +335,10 @@ async fn format_observe_output<A: EngineAdapter + 'static>(
                     Some(patch.cursor),
                 )
                 .await;
+            let challenge_kind = crate::server::provider::challenge::detect_challenge_interstitial(
+                &tab.url,
+                &patch.nodes,
+            );
             let mut nodes = Vec::with_capacity(patch.nodes.len() + extra_nodes.len());
             for node in &patch.nodes {
                 let opaque_ref = state
@@ -354,7 +360,7 @@ async fn format_observe_output<A: EngineAdapter + 'static>(
             }
             nodes.extend(extra_nodes);
             let (nodes, truncated_count) = apply_head_tail_budget(nodes, max_nodes);
-            json!({
+            let mut out = json!({
                 "tab_id": tab_id,
                 "frame_id": patch.frame_id,
                 "document_epoch": patch.document_epoch,
@@ -363,8 +369,13 @@ async fn format_observe_output<A: EngineAdapter + 'static>(
                 "unchanged": false,
                 "truncated_count": truncated_count,
                 "content_trust": "untrusted_web",
+                "challenge_detected": challenge_kind.is_some(),
                 "nodes": nodes,
-            })
+            });
+            if let (Some(kind), Some(obj)) = (challenge_kind, out.as_object_mut()) {
+                obj.insert("challenge_kind".to_owned(), Value::String(kind.to_owned()));
+            }
+            out
         }
     };
     if let (Some(settled), Some(obj)) = (settled_flag, payload.as_object_mut()) {

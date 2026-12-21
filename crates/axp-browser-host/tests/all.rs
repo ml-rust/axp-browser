@@ -6714,6 +6714,95 @@ async fn tabs_list_new_switch_and_close_active_tab() -> TestResult {
     shutdown_test_unix_server(srv).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn act_input_opts_set_date_and_observe_challenge_detected() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://form.test/" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+
+    let obs = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    assert_eq!(obs["status"], "exited", "observe failed: {obs}");
+    assert_eq!(obs["result"]["challenge_detected"], false);
+    assert!(obs["result"].get("challenge_kind").is_none());
+
+    let opaque_ref = obs["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?;
+
+    let input_res = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": opaque_ref,
+            "action": "input_text",
+            "text": "new value",
+            "clear_first": true,
+            "submit_enter": true
+        }),
+    )
+    .await?;
+    assert_eq!(
+        input_res["status"], "exited",
+        "input_text failed: {input_res}"
+    );
+
+    let date_res = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": opaque_ref,
+            "action": "set_date",
+            "value": "2026-12-21"
+        }),
+    )
+    .await?;
+    assert_eq!(date_res["status"], "exited", "set_date failed: {date_res}");
+
+    let bad_bool = unix_rpc(
+        &srv.socket_path,
+        "job.start",
+        json!({
+            "session_id": sid,
+            "cap_token": token,
+            "kind": "capability",
+            "name": "browser.act",
+            "params": {
+                "opaque_ref": opaque_ref,
+                "action": "input_text",
+                "text": "x",
+                "clear_first": "yes"
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(bad_bool["error"]["code"], -32602);
+
+    shutdown_test_unix_server(srv).await
+}
+
 async fn set_test_cookie(
     socket_path: &std::path::Path,
     sid: &str,

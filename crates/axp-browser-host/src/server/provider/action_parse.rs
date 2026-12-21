@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::server::provider::schemas::{invalid_params, require_str};
 
-const SUPPORTED_ACTIONS: &str = "activate, focus, input_text, scroll, hover, double_click, right_click, select_option, or key_down";
+const SUPPORTED_ACTIONS: &str = "activate, focus, input_text, scroll, hover, double_click, right_click, select_option, key_down, or set_date";
 
 /// Parse a `WireActionOp` from `browser.act` parameters.
 pub(super) fn parse_action_op(params: &Value) -> Result<WireActionOp, AxpError> {
@@ -30,9 +30,30 @@ fn parse_action_op_with_text_field(
         "hover" => Ok(WireActionOp::Hover),
         "double_click" => Ok(WireActionOp::DoubleClick),
         "right_click" => Ok(WireActionOp::RightClick),
-        "input_text" => Ok(WireActionOp::InputText {
-            text: require_str(params, text_field)?.to_owned(),
-        }),
+        "input_text" => {
+            let text = require_str(params, text_field)?.to_owned();
+            let clear_first = optional_bool(params, "clear_first")?;
+            let submit_enter = optional_bool(params, "submit_enter")?;
+            if clear_first || submit_enter {
+                Ok(WireActionOp::InputTextOpts {
+                    text,
+                    clear_first,
+                    submit_enter,
+                })
+            } else {
+                Ok(WireActionOp::InputText { text })
+            }
+        }
+        "set_date" => {
+            let value = match params.get("value") {
+                Some(_) => require_str(params, "value")?,
+                None if text_field == "payload" => require_str(params, "payload")?,
+                None => return Err(invalid_params("missing required field `value`")),
+            };
+            Ok(WireActionOp::SetDate {
+                value: value.to_owned(),
+            })
+        }
         "select_option" => {
             let value = match params.get("value") {
                 Some(_) => require_str(params, "value")?,
@@ -63,6 +84,14 @@ fn parse_action_op_with_text_field(
         other => Err(invalid_params(format!(
             "unsupported {label} `{other}`; expected {SUPPORTED_ACTIONS}"
         ))),
+    }
+}
+
+fn optional_bool(params: &Value, field: &str) -> Result<bool, AxpError> {
+    match params.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(invalid_params(format!("field `{field}` must be a boolean"))),
     }
 }
 

@@ -538,8 +538,14 @@ impl EngineAdapter for InProcessTestAdapter {
                 dialogs: Vec::new(),
             });
         }
-        if let WireActionOp::InputText { text } = request.op {
-            node.value = Some(text);
+        match request.op {
+            WireActionOp::InputText { text } | WireActionOp::InputTextOpts { text, .. } => {
+                node.value = Some(text);
+            }
+            WireActionOp::SetDate { value } => {
+                node.value = Some(value);
+            }
+            _ => {}
         }
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);

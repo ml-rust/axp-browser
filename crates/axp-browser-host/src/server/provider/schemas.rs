@@ -226,12 +226,15 @@ fn register_act<A: EngineAdapter + 'static>(
                     "right_click",
                     "select_option",
                     "key_down",
+                    "set_date",
                     "drag_and_drop",
                     "fill_secret",
                     "upload_file"
                 ]
             },
             "text": { "type": "string" },
+            "clear_first": { "type": "boolean" },
+            "submit_enter": { "type": "boolean" },
             "value": { "type": "string" },
             "key": { "type": "string", "minLength": 1, "maxLength": 64 },
             "target_opaque_ref": { "type": "string" },
@@ -289,11 +292,14 @@ fn register_batch<A: EngineAdapter + 'static>(
                                 "right_click",
                                 "select_option",
                                 "key_down",
+                                "set_date",
                                 "drag_and_drop",
                                 "fill_secret"
                             ]
                         },
                         "payload": { "type": "string" },
+                        "clear_first": { "type": "boolean" },
+                        "submit_enter": { "type": "boolean" },
                         "value": { "type": "string" },
                         "key": { "type": "string", "minLength": 1, "maxLength": 64 },
                         "target_opaque_ref": { "type": "string" },
