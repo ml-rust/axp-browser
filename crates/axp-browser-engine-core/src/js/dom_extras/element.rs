@@ -628,7 +628,7 @@ mod tests {
             .expect("out div");
         assert_eq!(
             dom.text_content(out_slot.slot_index),
-            "alpha beta|red|true|false|true|true|1280|720"
+            "alpha beta|red|true|false|true|true|1280|20"
         );
     }
 

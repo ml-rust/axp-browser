@@ -1,0 +1,189 @@
+use ecmar::heap::HeapObject;
+use ecmar::{EcmaResult, Handle, HeapKind, JsValue, Vm};
+
+use crate::js::blob::BlobData;
+use crate::js::ecmar_rt::{
+    define_accessor, define_method, get_vm_data, get_vm_data_mut, js_bool, js_undef,
+    make_resolved_promise, set_prop, set_vm_data,
+};
+use crate::js::fetch_response::ResponseBlobData;
+use crate::storage_engine::{DEFAULT_OPFS_QUOTA_BYTES, OpfsRoot};
+
+use super::files_codec::{file_ctor, file_reader_ctor, text_decoder_ctor, text_encoder_ctor};
+use super::platform::{
+    BroadcastRegistry, CookieStoreState, OpfsStateHolder, broadcast_channel_ctor,
+    install_cookie_store, install_navigator_storage, reporting_observer_ctor,
+};
+use super::request::request_ctor;
+use super::url_pattern::url_pattern_ctor;
+
+/// Register modern Web APIs on `window`, `doc`, `navigator`, and global scope.
+pub(crate) fn install_modern_web_apis(vm: &mut Vm, window: Handle, doc: Handle) -> EcmaResult<()> {
+    set_vm_data(vm, CookieStoreState::default());
+    set_vm_data(vm, BroadcastRegistry::default());
+    set_vm_data(
+        vm,
+        OpfsStateHolder(OpfsRoot::new_in_memory(DEFAULT_OPFS_QUOTA_BYTES)),
+    );
+
+    for (name, ctor) in [
+        ("Request", Box::new(request_ctor) as ecmar::HostMethodFn),
+        (
+            "URLPattern",
+            Box::new(url_pattern_ctor) as ecmar::HostMethodFn,
+        ),
+        ("File", Box::new(file_ctor) as ecmar::HostMethodFn),
+        (
+            "FileReader",
+            Box::new(file_reader_ctor) as ecmar::HostMethodFn,
+        ),
+        (
+            "TextEncoder",
+            Box::new(text_encoder_ctor) as ecmar::HostMethodFn,
+        ),
+        (
+            "TextDecoder",
+            Box::new(text_decoder_ctor) as ecmar::HostMethodFn,
+        ),
+        (
+            "ReportingObserver",
+            Box::new(reporting_observer_ctor) as ecmar::HostMethodFn,
+        ),
+        (
+            "BroadcastChannel",
+            Box::new(broadcast_channel_ctor) as ecmar::HostMethodFn,
+        ),
+    ] {
+        let (h, _proto) = vm.create_constructor(ctor)?;
+        let val = JsValue::from_handle(h);
+        set_prop(vm, window, name, val)?;
+        vm.set_global(name, val);
+    }
+
+    install_cookie_store(vm, window)?;
+    define_method(
+        vm,
+        doc,
+        "hasStorageAccess",
+        Box::new(|vm, _, _| {
+            let ok = get_vm_data::<CookieStoreState>(vm).is_some_and(|s| s.storage_access_granted);
+            make_resolved_promise(vm, js_bool(ok))
+        }),
+    )?;
+    define_method(
+        vm,
+        doc,
+        "requestStorageAccess",
+        Box::new(|vm, _, _| {
+            if let Some(s) = get_vm_data_mut::<CookieStoreState>(vm) {
+                s.storage_access_granted = true;
+            }
+            make_resolved_promise(vm, js_undef())
+        }),
+    )?;
+    install_navigator_storage(vm, window)?;
+    define_accessor(
+        vm,
+        window,
+        "crossOriginIsolated",
+        Some(Box::new(|vm, _, _| {
+            Ok(js_bool(
+                get_vm_data::<CookieStoreState>(vm).is_some_and(|s| s.cross_origin_isolated),
+            ))
+        })),
+        None,
+    )?;
+    Ok(())
+}
+
+pub(super) fn is_callable(val: JsValue) -> bool {
+    val.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            HeapKind::Function | HeapKind::NativeFn | HeapKind::Proxy
+        )
+    })
+}
+
+pub(super) fn extract_bytes_from_val(vm: &Vm, val: JsValue) -> Option<Vec<u8>> {
+    let h = val.as_handle()?;
+    if let Some(b) = vm.host_data::<BlobData>(h) {
+        return Some(b.bytes.as_ref().clone());
+    }
+    if let Some(b) = vm.host_data::<ResponseBlobData>(h) {
+        return Some(b.bytes.clone());
+    }
+    match vm.heap.get(h) {
+        Some(HeapObject::ArrayBuffer(ab)) => Some(ab.data.clone()),
+        Some(HeapObject::TypedArray(ta)) => {
+            let end = ta
+                .byte_offset
+                .checked_add(ta.length.saturating_mul(ta.kind.byte_width()))?;
+            Some(
+                vm.heap
+                    .buffer_bytes(ta.buffer)?
+                    .get(ta.byte_offset..end)?
+                    .to_vec(),
+            )
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::ecmar_rt::alloc_object;
+    use ecmar::Realm;
+
+    fn setup() -> Realm {
+        let mut realm = Realm::new().unwrap();
+        let (win, doc) = (
+            alloc_object(realm.vm_mut()).unwrap(),
+            alloc_object(realm.vm_mut()).unwrap(),
+        );
+        crate::js::streams::install_streams_apis(realm.vm_mut(), win).unwrap();
+        install_modern_web_apis(realm.vm_mut(), win, doc).unwrap();
+        realm
+            .vm_mut()
+            .set_global("window", JsValue::from_handle(win));
+        realm
+            .vm_mut()
+            .set_global("document", JsValue::from_handle(doc));
+        realm
+    }
+
+    #[test]
+    fn url_pattern_text_codec_and_broadcast_channel() {
+        let mut realm = setup();
+        let res = realm.eval(r#"
+            const p = new URLPattern({ pathname: '/users/:id' });
+            const match = p.exec('https://example.com/users/42');
+            const roundtrip = new TextDecoder('utf-8').decode(new TextEncoder().encode('axp-ok'));
+            let received = '';
+            const a = new BroadcastChannel('ch');
+            const b = new BroadcastChannel('ch');
+            b.onmessage = e => { received = e.data; };
+            a.postMessage('ping');
+            match.pathname.groups.id + '|' + roundtrip + '|' + received + '|' + window.crossOriginIsolated;
+        "#).unwrap();
+        assert_eq!(realm.format_value(res), "42|axp-ok|ping|false");
+    }
+
+    #[test]
+    fn opfs_and_cookie_store_work() {
+        let mut realm = setup();
+        let _ = realm.eval(r#"
+            let summary = '';
+            cookieStore.set('sid', 'abc').then(() => cookieStore.get('sid')).then(c => { summary += c.name + '=' + c.value + ';'; });
+            document.requestStorageAccess().then(() => document.hasStorageAccess()).then(ok => { summary += 'sa=' + ok + ';'; });
+            navigator.storage.getDirectory()
+                .then(root => root.getFileHandle('t.bin', { create: true }))
+                .then(fh => fh.createSyncAccessHandle())
+                .then(sh => { sh.write(new TextEncoder().encode('hello'), { at: 0 }); summary += 'sz=' + sh.getSize(); });
+        "#).unwrap();
+        let _ = realm.drain_microtasks();
+        let summary = realm.eval("summary").unwrap();
+        assert_eq!(realm.format_value(summary), "sid=abc;sa=true;sz=5");
+    }
+}

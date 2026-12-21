@@ -4,12 +4,16 @@
 //! `console` methods).
 
 mod element;
+mod media_query;
 mod node_ops;
 mod style;
 mod traversal;
 mod window;
 
 pub(crate) use element::attach_extra_element_apis;
+pub(crate) use media_query::current_media_env;
+#[cfg(test)]
+pub(crate) use media_query::{notify_media_query_changes, set_viewport_media};
 pub(crate) use node_ops::{
     document_create_html_document, document_get_elements_by_class_name,
     document_get_elements_by_tag_name, document_get_head,

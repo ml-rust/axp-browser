@@ -329,6 +329,7 @@ pub(crate) fn install_dom_globals(
     install_resize_observer(vm, window_obj)?;
     install_custom_elements_api(vm, window_obj)?;
     install_window_extras(vm, window_obj)?;
+    install_extended_web_apis(vm, window_obj, document_obj)?;
 
     let win_proxy = wrap_global_window_proxy(vm, window_obj)?;
     let win_val = JsValue::from_handle(win_proxy);
@@ -365,6 +366,26 @@ pub(crate) fn install_dom_globals(
         Box::new(|vm, args| window_post_message(vm, js_undef(), args)),
     )?;
     Ok(win_proxy)
+}
+
+fn install_extended_web_apis(
+    vm: &mut Vm,
+    window_obj: Handle,
+    document_obj: Handle,
+) -> EcmaResult<()> {
+    if let Some(el_proto) = crate::js::element::dom_prototypes(vm).map(|p| p.html_element_proto) {
+        crate::js::focus_forms::install_section5_apis(vm, window_obj, document_obj, el_proto)?;
+        crate::js::cssom_sheet::install_cssom_and_geometry_apis(
+            vm,
+            window_obj,
+            document_obj,
+            el_proto,
+        )?;
+    }
+    crate::js::streams::install_streams_apis(vm, window_obj)?;
+    crate::js::web_modern::install_modern_web_apis(vm, window_obj, document_obj)?;
+    crate::js::webaudio::install_webaudio_apis(vm, window_obj)?;
+    Ok(())
 }
 
 fn wrap_global_window_proxy(vm: &mut Vm, window_obj: Handle) -> EcmaResult<Handle> {

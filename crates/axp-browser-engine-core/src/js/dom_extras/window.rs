@@ -1,24 +1,49 @@
 //! Window and Document extras (`matchMedia`, `getComputedStyle`, viewport metrics,
 //! `screen`, `console` methods, `documentElement`, and `createElementNS`).
 
-use ecmar::{EcmaResult, Handle, JsValue, Vm};
+use std::any::Any;
+use std::collections::HashMap;
 
-use crate::dom::NodeKind;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+
+use crate::css::{
+    Color, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack, JustifyContent, Length,
+    Position, Visibility, compute_styles_with_media, parse_selector_list_strict,
+    selector_list_matches,
+};
+use crate::dom::{NO_NODE, NodeKind, SlabDom};
+use crate::js::cssom_sheet::with_adopted_dom;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop, js_bool, js_null,
-    js_num, js_str, js_undef, set_prop,
+    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop, get_this_data,
+    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, set_prop,
 };
 use crate::js::element::{ElementHandle, make_element_object, read_handle_from_value};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
+use ecmar::heap::{HeapObject, JsProxy};
 
-use super::style::build_element_style_proxy;
+pub(super) use super::media_query::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
+use super::media_query::{current_media_env, ensure_mql_store, window_match_media};
 
-pub(super) const DEFAULT_VIEWPORT_WIDTH: f64 = 1280.0;
-pub(super) const DEFAULT_VIEWPORT_HEIGHT: f64 = 720.0;
+const MAX_ANCESTOR_HOPS: usize = 512;
+
+struct ComputedStyleData {
+    props: HashMap<String, String>,
+    ordered_keys: Vec<String>,
+}
+
+impl HostData for ComputedStyleData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
 
 /// Register `matchMedia`, `getComputedStyle`, viewport metrics, and `screen` on `window`.
 pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    ensure_mql_store(vm);
     define_method(vm, window, "matchMedia", Box::new(window_match_media))?;
     define_method(
         vm,
@@ -80,99 +105,425 @@ fn console_assert(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult
     Ok(js_undef())
 }
 
-/// Evaluate a minimal CSS media query against the default desktop viewport.
-fn eval_media_query(query: &str, width: f64, height: f64) -> bool {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() || q == "all" || q == "screen" {
-        return true;
+fn window_get_computed_style(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let data = match read_handle_from_value(vm, arg(args, 0)) {
+        Some(handle) => resolve_computed_style_data(vm, &handle),
+        None => ComputedStyleData {
+            props: HashMap::new(),
+            ordered_keys: Vec::new(),
+        },
+    };
+    let len = data.ordered_keys.len() as f64;
+    let obj = install_host_data_object(vm, vm.object_proto(), data)?;
+    define_readonly_prop(vm, obj, "length", js_num(len))?;
+    define_method(
+        vm,
+        obj,
+        "getPropertyValue",
+        Box::new(computed_get_property_value),
+    )?;
+    define_method(vm, obj, "item", Box::new(computed_item))?;
+    define_method(vm, obj, "setProperty", Box::new(console_noop))?;
+    define_method(vm, obj, "removeProperty", Box::new(empty_str))?;
+    let handler = alloc_object(vm)?;
+    define_method(vm, handler, "get", Box::new(computed_proxy_get))?;
+    define_method(vm, handler, "set", Box::new(|_, _, _| Ok(js_bool(false))))?;
+    let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
+        target: JsValue::from_handle(obj),
+        handler: JsValue::from_handle(handler),
+        revoked: false,
+    }))?;
+    Ok(JsValue::from_handle(proxy))
+}
+
+fn empty_str(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    js_str(vm, "")
+}
+
+fn computed_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let Some(target_obj) = target.as_handle() else {
+        return Ok(js_undef());
+    };
+    let prop_str = arg_str(vm, args, 1);
+    if matches!(
+        prop_str.as_str(),
+        "getPropertyValue" | "item" | "length" | "setProperty" | "removeProperty"
+    ) {
+        return get_prop(vm, target_obj, &prop_str);
     }
-    let parts: Vec<&str> = q.split(" and ").map(str::trim).collect();
-    for part in parts {
-        let inner = part.trim_start_matches('(').trim_end_matches(')').trim();
-        let Some((feature, raw_val)) = inner.split_once(':') else {
+    js_str(vm, &lookup_computed_prop(vm, target, &prop_str))
+}
+
+fn computed_get_property_value(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    js_str(vm, &lookup_computed_prop(vm, this, &arg_str(vm, args, 0)))
+}
+
+fn unwrap_computed_target(vm: &Vm, val: JsValue) -> JsValue {
+    if let Some(h) = val.as_handle()
+        && let Some(HeapObject::Proxy(p)) = vm.heap.get(h)
+    {
+        return p.target;
+    }
+    val
+}
+
+fn computed_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = unwrap_computed_target(vm, this);
+    let idx = vm.to_number(arg(args, 0));
+    let key = if idx.is_finite() && idx >= 0.0 {
+        get_this_data::<ComputedStyleData>(vm, target)
+            .and_then(|d| d.ordered_keys.get(idx as usize))
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    js_str(vm, &key)
+}
+
+fn lookup_computed_prop(vm: &Vm, target: JsValue, raw_name: &str) -> String {
+    let actual = unwrap_computed_target(vm, target);
+    let Some(data) = get_this_data::<ComputedStyleData>(vm, actual) else {
+        return String::new();
+    };
+    let key = if raw_name.starts_with("--") {
+        raw_name.to_owned()
+    } else {
+        camel_to_kebab(raw_name)
+    };
+    data.props.get(&key).cloned().unwrap_or_default()
+}
+
+fn resolve_computed_style_data(vm: &Vm, handle: &ElementHandle) -> ComputedStyleData {
+    let env = current_media_env(vm);
+    let resolved = with_adopted_dom(vm, handle.doc_id, |dom, adopted| {
+        dom.get_checked(handle.slot, handle.generation)?;
+        let styles = compute_styles_with_media(dom, &env);
+        let style = styles.get(&handle.slot)?.clone();
+        Some(serialize_computed_style(
+            &style,
+            collect_custom_props(dom, handle.slot, adopted),
+        ))
+    });
+    resolved.ok().flatten().unwrap_or(ComputedStyleData {
+        props: HashMap::new(),
+        ordered_keys: Vec::new(),
+    })
+}
+
+fn collect_custom_props(
+    dom: &SlabDom,
+    target_slot: u32,
+    adopted: &[String],
+) -> Vec<(String, String)> {
+    let mut chain = Vec::new();
+    let (mut cur, mut hops) = (target_slot, 0usize);
+    while cur != NO_NODE && hops < MAX_ANCESTOR_HOPS {
+        chain.push(cur);
+        cur = dom.get(cur).map_or(NO_NODE, |n| n.parent);
+        hops = hops.saturating_add(1);
+    }
+    chain.reverse();
+    let mut css_blocks: Vec<String> = dom
+        .iter_slots()
+        .filter(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")))
+        .map(|s| dom.text_content(s.slot_index))
+        .collect();
+    css_blocks.extend(adopted.iter().cloned());
+    let mut map: HashMap<String, String> = HashMap::new();
+    for slot_idx in chain {
+        for css in &css_blocks {
+            extract_matching_custom_props(dom, slot_idx, css, &mut map);
+        }
+        if let Some(inline) = dom.get(slot_idx).and_then(|n| n.attr("style")) {
+            extract_custom_decls(inline, &mut map);
+        }
+    }
+    map.into_iter().collect()
+}
+
+fn extract_matching_custom_props(
+    dom: &SlabDom,
+    slot_idx: u32,
+    css: &str,
+    out: &mut HashMap<String, String>,
+) {
+    let mut rest = css;
+    while let Some(open) = rest.find('{') {
+        let selector = rest[..open].trim();
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            break;
+        };
+        let body = &after_open[..close];
+        rest = &after_open[close + 1..];
+        if !selector.starts_with('@')
+            && body.contains("--")
+            && let Ok(list) = parse_selector_list_strict(selector)
+            && selector_list_matches(dom, slot_idx, &list)
+        {
+            extract_custom_decls(body, out);
+        }
+    }
+}
+
+fn extract_custom_decls(body: &str, out: &mut HashMap<String, String>) {
+    for part in body.split(';') {
+        let Some((raw_k, raw_v)) = part.split_once(':') else {
             continue;
         };
-        let feature = feature.trim();
-        let val = raw_val.trim();
-        let matched = match feature {
-            "orientation" => {
-                if val == "landscape" {
-                    width >= height
-                } else if val == "portrait" {
-                    height > width
-                } else {
-                    false
-                }
-            }
-            "max-width" | "max-device-width" => parse_px(val).is_some_and(|limit| width <= limit),
-            "min-width" | "min-device-width" => parse_px(val).is_some_and(|limit| width >= limit),
-            "max-height" | "max-device-height" => {
-                parse_px(val).is_some_and(|limit| height <= limit)
-            }
-            "min-height" | "min-device-height" => {
-                parse_px(val).is_some_and(|limit| height >= limit)
-            }
-            "prefers-reduced-motion" => val == "no-preference",
-            "prefers-color-scheme" => val == "light",
-            _ => false,
-        };
-        if !matched {
-            return false;
+        let key = raw_k.trim();
+        if !key.starts_with("--") {
+            continue;
+        }
+        let val = raw_v
+            .trim()
+            .trim_end_matches("!important")
+            .trim_end_matches("!IMPORTANT")
+            .trim();
+        if !val.is_empty() {
+            out.insert(key.to_owned(), val.to_owned());
         }
     }
-    true
 }
 
-fn parse_px(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim().trim_end_matches("px").trim();
-    trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
-}
-
-fn noop_listener(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    Ok(js_undef())
-}
-
-fn window_match_media(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let media = arg_str(vm, args, 0);
-    let matches = eval_media_query(&media, DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT);
-    let media_val = js_str(vm, &media)?;
-    let mql = alloc_object(vm)?;
-    define_readonly_prop(vm, mql, "media", media_val)?;
-    define_readonly_prop(vm, mql, "matches", js_bool(matches))?;
-    define_readonly_prop(vm, mql, "onchange", js_null())?;
-    define_method(vm, mql, "addListener", Box::new(noop_listener))?;
-    define_method(vm, mql, "removeListener", Box::new(noop_listener))?;
-    define_method(vm, mql, "addEventListener", Box::new(noop_listener))?;
-    define_method(vm, mql, "removeEventListener", Box::new(noop_listener))?;
-    Ok(JsValue::from_handle(mql))
-}
-
-fn window_get_computed_style(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let target = arg(args, 0);
-    let style_obj = match read_handle_from_value(vm, target) {
-        Some(h) => build_element_style_proxy(vm, h)?,
-        None => {
-            let empty = alloc_object(vm)?;
-            define_readonly_prop(vm, empty, "length", js_num(0.0))?;
-            define_method(
-                vm,
-                empty,
-                "getPropertyValue",
-                Box::new(empty_get_property_value),
-            )?;
-            define_method(vm, empty, "item", Box::new(empty_item))?;
-            empty
-        }
+fn serialize_computed_style(s: &ComputedStyle, custom: Vec<(String, String)>) -> ComputedStyleData {
+    let mut props = HashMap::new();
+    let mut ordered_keys = Vec::new();
+    let mut push = |k: &str, v: String| {
+        ordered_keys.push(k.to_owned());
+        props.insert(k.to_owned(), v);
     };
-    Ok(JsValue::from_handle(style_obj))
+    lookup_box_style_prop(s, &mut push);
+    for (k, v) in [
+        ("margin-top", s.margin.top),
+        ("margin-right", s.margin.right),
+        ("margin-bottom", s.margin.bottom),
+        ("margin-left", s.margin.left),
+        ("padding-top", s.padding.top),
+        ("padding-right", s.padding.right),
+        ("padding-bottom", s.padding.bottom),
+        ("padding-left", s.padding.left),
+        ("border-width", s.border_width),
+        ("border-radius", s.border_radius),
+        ("gap", s.gap),
+        ("row-gap", s.row_gap),
+        ("column-gap", s.column_gap),
+    ] {
+        push(k, format_px(v));
+    }
+    lookup_flex_grid_style_prop(s, &mut push);
+    for (k, v) in custom {
+        push(&k, v);
+    }
+    ComputedStyleData {
+        props,
+        ordered_keys,
+    }
 }
 
-fn empty_get_property_value(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    js_str(vm, "")
+fn lookup_box_style_prop(s: &ComputedStyle, push: &mut impl FnMut(&str, String)) {
+    push(
+        "display",
+        match s.display {
+            Display::None => "none",
+            Display::Block => "block",
+            Display::Inline => "inline",
+            Display::Flex => "flex",
+            Display::Grid => "grid",
+            Display::Table => "table",
+            Display::TableRow => "table-row",
+            Display::TableCell => "table-cell",
+        }
+        .to_owned(),
+    );
+    push(
+        "visibility",
+        if s.visibility == Visibility::Hidden {
+            "hidden"
+        } else {
+            "visible"
+        }
+        .to_owned(),
+    );
+    push("opacity", format_num(s.opacity));
+    push(
+        "position",
+        match s.position {
+            Position::Static => "static",
+            Position::Relative => "relative",
+            Position::Absolute => "absolute",
+            Position::Fixed => "fixed",
+            Position::Sticky => "sticky",
+        }
+        .to_owned(),
+    );
+    push(
+        "z-index",
+        s.z_index
+            .map_or_else(|| "auto".to_owned(), |z| z.to_string()),
+    );
+    push(
+        "color",
+        s.color
+            .map_or_else(|| "rgb(0, 0, 0)".to_owned(), format_color),
+    );
+    push(
+        "background-color",
+        s.background
+            .map_or_else(|| "rgba(0, 0, 0, 0)".to_owned(), format_color),
+    );
+    push("width", format_length(s.width));
+    push("height", format_length(s.height));
+    push("top", format_length(s.top));
+    push("left", format_length(s.left));
+    push("font-size", format_px(s.font_size));
+    push("font-family", s.font_family.clone().unwrap_or_default());
+    push("font-weight", s.font_weight.to_string());
+    push(
+        "font-style",
+        if s.font_italic { "italic" } else { "normal" }.to_owned(),
+    );
 }
 
-fn empty_item(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    js_str(vm, "")
+fn lookup_flex_grid_style_prop(s: &ComputedStyle, push: &mut impl FnMut(&str, String)) {
+    if let Some(bc) = s.border_color {
+        push("border-color", format_color(bc));
+    }
+    push(
+        "overflow",
+        if s.overflow_hidden {
+            "hidden"
+        } else {
+            "visible"
+        }
+        .to_owned(),
+    );
+    push(
+        "pointer-events",
+        if s.pointer_events_none {
+            "none"
+        } else {
+            "auto"
+        }
+        .to_owned(),
+    );
+    push(
+        "flex-direction",
+        match s.flex_direction {
+            FlexDirection::Row => "row",
+            FlexDirection::Column => "column",
+            FlexDirection::RowReverse => "row-reverse",
+            FlexDirection::ColumnReverse => "column-reverse",
+        }
+        .to_owned(),
+    );
+    push(
+        "flex-wrap",
+        if s.flex_wrap == FlexWrap::Wrap {
+            "wrap"
+        } else {
+            "nowrap"
+        }
+        .to_owned(),
+    );
+    push(
+        "justify-content",
+        match s.justify_content {
+            JustifyContent::FlexStart => "flex-start",
+            JustifyContent::Center => "center",
+            JustifyContent::FlexEnd => "flex-end",
+            JustifyContent::SpaceBetween => "space-between",
+            JustifyContent::SpaceAround => "space-around",
+            JustifyContent::SpaceEvenly => "space-evenly",
+        }
+        .to_owned(),
+    );
+    push("flex-grow", format_num(s.flex_grow));
+    push("flex-shrink", format_num(s.flex_shrink));
+    push(
+        "grid-template-columns",
+        format_grid_tracks(s.grid_template_columns()),
+    );
+    push(
+        "grid-template-rows",
+        format_grid_tracks(s.grid_template_rows()),
+    );
+}
+
+fn format_color(c: Color) -> String {
+    if c.a == 255 {
+        format!("rgb({}, {}, {})", c.r, c.g, c.b)
+    } else {
+        format!(
+            "rgba({}, {}, {}, {})",
+            c.r,
+            c.g,
+            c.b,
+            format_num(f32::from(c.a) / 255.0)
+        )
+    }
+}
+
+fn format_length(l: Length) -> String {
+    match l {
+        Length::Auto => "auto".to_owned(),
+        Length::Px(px) => format_px(px),
+        Length::Percent(pct) => format!("{}%", format_num(pct)),
+        Length::Calc { px, pct } => format!("calc({}% + {}px)", format_num(pct), format_num(px)),
+    }
+}
+
+fn format_px(n: f32) -> String {
+    format!("{}px", format_num(n))
+}
+
+fn format_num(n: f32) -> String {
+    if !n.is_finite() {
+        return "0".to_owned();
+    }
+    let rounded = (n * 1000.0).round() / 1000.0;
+    if (rounded - rounded.trunc()).abs() < 1e-6 {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{rounded:.3}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+
+fn format_grid_tracks(tracks: &[GridTrack]) -> String {
+    if tracks.is_empty() {
+        return "none".to_owned();
+    }
+    tracks
+        .iter()
+        .map(|t| match *t {
+            GridTrack::Px(px) => format_px(px),
+            GridTrack::Fr(fr) => format!("{}fr", format_num(fr)),
+            GridTrack::Auto => "auto".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn camel_to_kebab(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Property getter for `document.documentElement`.

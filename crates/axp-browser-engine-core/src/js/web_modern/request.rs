@@ -1,0 +1,283 @@
+use std::any::Any;
+use std::cell::Cell;
+use std::rc::Rc;
+
+use ecmar::heap::HeapObject;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+
+use crate::js::ecmar_rt::{
+    arg, arg_str, define_accessor, define_method, define_readonly_prop, get_prop, get_this_data,
+    install_host_data_object, js_bool, js_null, js_str, make_rejected_promise,
+    make_resolved_promise, type_error,
+};
+use crate::js::fetch_response::{
+    FetchHeadersData, alloc_array_buffer, alloc_uint8_array, json_value_to_js, reject_type_error,
+};
+use crate::js::streams::make_byte_readable_stream;
+
+use super::install::extract_bytes_from_val;
+
+#[derive(Clone)]
+struct RequestData {
+    url: String,
+    method: String,
+    headers: Vec<(String, String)>,
+    body_bytes: Vec<u8>,
+    mode: String,
+    credentials: String,
+    cache: String,
+    redirect: String,
+    body_used: Rc<Cell<bool>>,
+}
+
+impl HostData for RequestData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn opt_str_prop(vm: &mut Vm, init: Option<Handle>, key: &str, fallback: &str) -> String {
+    init.and_then(|o| get_prop(vm, o, key).ok())
+        .filter(|v| !v.is_undefined())
+        .map_or_else(|| fallback.to_owned(), |v| vm.format_value(v))
+}
+
+pub(super) fn request_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let input = arg(args, 0);
+    let init = arg(args, 1).as_handle();
+    let base = input
+        .as_handle()
+        .and_then(|h| vm.host_data::<RequestData>(h))
+        .cloned();
+    let method = opt_str_prop(
+        vm,
+        init,
+        "method",
+        base.as_ref().map_or("GET", |r| r.method.as_str()),
+    )
+    .to_ascii_uppercase();
+    let mut headers = base.as_ref().map_or_else(Vec::new, |r| r.headers.clone());
+    if let Some(hdr_h) = init
+        .and_then(|o| get_prop(vm, o, "headers").ok())
+        .and_then(|v| v.as_handle())
+    {
+        if let Some(existing) = vm.host_data::<FetchHeadersData>(hdr_h) {
+            headers = existing.headers.clone();
+        } else {
+            let keys: Vec<String> = match vm.heap.get(hdr_h) {
+                Some(HeapObject::Object(o)) => vm
+                    .shapes
+                    .get(o.shape)
+                    .map(|s| s.keys().to_vec())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            for k in keys {
+                if let Ok(v) = get_prop(vm, hdr_h, &k) {
+                    headers.push((k, vm.format_value(v)));
+                }
+            }
+        }
+    }
+    let body_bytes = if let Some(bv) = init
+        .and_then(|o| get_prop(vm, o, "body").ok())
+        .filter(|v| !v.is_nullish())
+    {
+        if method == "GET" || method == "HEAD" {
+            return Err(type_error("Request with GET/HEAD method cannot have body"));
+        }
+        extract_bytes_from_val(vm, bv).unwrap_or_else(|| vm.format_value(bv).into_bytes())
+    } else {
+        base.as_ref()
+            .map_or_else(Vec::new, |r| r.body_bytes.clone())
+    };
+    let data = RequestData {
+        url: base
+            .as_ref()
+            .map_or_else(|| vm.format_value(input), |r| r.url.clone()),
+        method,
+        headers,
+        body_bytes,
+        mode: opt_str_prop(
+            vm,
+            init,
+            "mode",
+            base.as_ref().map_or("cors", |r| r.mode.as_str()),
+        ),
+        credentials: opt_str_prop(
+            vm,
+            init,
+            "credentials",
+            base.as_ref()
+                .map_or("same-origin", |r| r.credentials.as_str()),
+        ),
+        cache: opt_str_prop(
+            vm,
+            init,
+            "cache",
+            base.as_ref().map_or("default", |r| r.cache.as_str()),
+        ),
+        redirect: opt_str_prop(
+            vm,
+            init,
+            "redirect",
+            base.as_ref().map_or("follow", |r| r.redirect.as_str()),
+        ),
+        body_used: Rc::new(Cell::new(false)),
+    };
+    Ok(JsValue::from_handle(build_request_object(vm, data)?))
+}
+
+fn build_request_object(vm: &mut Vm, data: RequestData) -> EcmaResult<Handle> {
+    let hdrs = install_host_data_object(
+        vm,
+        vm.object_proto(),
+        FetchHeadersData {
+            headers: data.headers.clone(),
+        },
+    )?;
+    define_method(
+        vm,
+        hdrs,
+        "get",
+        Box::new(|vm, this, args| {
+            let name = arg_str(vm, args, 0);
+            let d = get_this_data::<FetchHeadersData>(vm, this)
+                .ok_or_else(|| type_error("invalid Headers"))?;
+            match d
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+                .map(|(_, v)| v.clone())
+            {
+                Some(v) => js_str(vm, &v),
+                None => Ok(js_null()),
+            }
+        }),
+    )?;
+    define_method(
+        vm,
+        hdrs,
+        "has",
+        Box::new(|vm, this, args| {
+            let name = arg_str(vm, args, 0);
+            let d = get_this_data::<FetchHeadersData>(vm, this)
+                .ok_or_else(|| type_error("invalid Headers"))?;
+            Ok(js_bool(
+                d.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(&name)),
+            ))
+        }),
+    )?;
+    let body_val = if data.body_bytes.is_empty() {
+        js_null()
+    } else {
+        JsValue::from_handle(make_byte_readable_stream(vm, data.body_bytes.clone())?)
+    };
+    let (u, m, mo, cr, ca, re) = (
+        js_str(vm, &data.url)?,
+        js_str(vm, &data.method)?,
+        js_str(vm, &data.mode)?,
+        js_str(vm, &data.credentials)?,
+        js_str(vm, &data.cache)?,
+        js_str(vm, &data.redirect)?,
+    );
+    let obj = install_host_data_object(vm, vm.object_proto(), data)?;
+    for (k, v) in [
+        ("url", u),
+        ("method", m),
+        ("headers", JsValue::from_handle(hdrs)),
+        ("body", body_val),
+        ("mode", mo),
+        ("credentials", cr),
+        ("cache", ca),
+        ("redirect", re),
+    ] {
+        define_readonly_prop(vm, obj, k, v)?;
+    }
+    define_accessor(
+        vm,
+        obj,
+        "bodyUsed",
+        Some(Box::new(|vm, this, _| {
+            Ok(js_bool(
+                get_this_data::<RequestData>(vm, this)
+                    .ok_or_else(|| type_error("invalid Request"))?
+                    .body_used
+                    .get(),
+            ))
+        })),
+        None,
+    )?;
+    define_method(
+        vm,
+        obj,
+        "clone",
+        Box::new(|vm, this, _| {
+            let mut c = get_this_data::<RequestData>(vm, this)
+                .ok_or_else(|| type_error("invalid Request"))?
+                .clone();
+            if c.body_used.get() {
+                return Err(type_error("Request body is already used"));
+            }
+            c.body_used = Rc::new(Cell::new(false));
+            Ok(JsValue::from_handle(build_request_object(vm, c)?))
+        }),
+    )?;
+    define_method(vm, obj, "text", Box::new(req_text))?;
+    define_method(vm, obj, "json", Box::new(req_json))?;
+    define_method(vm, obj, "arrayBuffer", Box::new(req_array_buffer))?;
+    define_method(vm, obj, "bytes", Box::new(req_bytes))?;
+    Ok(obj)
+}
+
+fn consume_req_body(vm: &Vm, this: JsValue) -> EcmaResult<Option<Vec<u8>>> {
+    let d = get_this_data::<RequestData>(vm, this).ok_or_else(|| type_error("invalid Request"))?;
+    if d.body_used.get() {
+        return Ok(None);
+    }
+    d.body_used.set(true);
+    Ok(Some(d.body_bytes.clone()))
+}
+
+fn req_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(bytes) = consume_req_body(vm, this)? else {
+        return reject_type_error("body stream already read", vm);
+    };
+    let v = js_str(vm, &String::from_utf8_lossy(&bytes))?;
+    make_resolved_promise(vm, v)
+}
+
+fn req_json(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(bytes) = consume_req_body(vm, this)? else {
+        return reject_type_error("body stream already read", vm);
+    };
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(val) => {
+            let js = json_value_to_js(vm, &val)?;
+            make_resolved_promise(vm, js)
+        }
+        Err(e) => {
+            let r = js_str(vm, &format!("SyntaxError: {e}"))?;
+            make_rejected_promise(vm, r)
+        }
+    }
+}
+
+fn req_array_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(bytes) = consume_req_body(vm, this)? else {
+        return reject_type_error("body stream already read", vm);
+    };
+    let ab = alloc_array_buffer(vm, bytes)?;
+    make_resolved_promise(vm, JsValue::from_handle(ab))
+}
+
+fn req_bytes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(bytes) = consume_req_body(vm, this)? else {
+        return reject_type_error("body stream already read", vm);
+    };
+    let ta = alloc_uint8_array(vm, bytes)?;
+    make_resolved_promise(vm, JsValue::from_handle(ta))
+}

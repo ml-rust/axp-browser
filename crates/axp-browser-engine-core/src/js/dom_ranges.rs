@@ -1,22 +1,28 @@
-//! `DocumentFragment`, `Range`, `TreeWalker`, and `document.elementFromPoint`.
+//! `DocumentFragment`, `Range`, `TreeWalker`, `Selection`, `XMLSerializer`, and `document.elementFromPoint`.
 
-use ecmar::{EcmaResult, JsValue, Vm};
+use std::any::Any;
+use std::cell::RefCell;
 
-use crate::dom::{NodeKind, SlabDom};
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+
+use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, define_method, define_readonly_prop, js_bool, js_null, js_num, js_undef,
-    type_error,
+    alloc_object, arg, arg_bool, arg_f64, define_accessor, define_method, define_readonly_prop,
+    get_this_data, install_host_data_object, js_bool, js_null, js_num, js_undef, type_error,
 };
 use crate::js::element::{
     ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
     require_live_handle,
 };
+pub(crate) use crate::js::focus_forms::document_create_tree_walker;
+use crate::js::focus_forms::{
+    range_clone_contents, range_delete_contents, range_extract_contents, range_insert_node,
+    range_to_string,
+};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 use crate::js::observer::record_child_list_mutation;
 
-fn range_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    Ok(js_undef())
-}
+const MAX_ANCESTOR_HOPS: usize = 512;
 
 /// Return `true` when `slot` is a `DocumentFragment` node (`#fragment`).
 #[must_use]
@@ -226,71 +232,373 @@ pub(crate) fn document_create_document_fragment(
     Ok(JsValue::from_handle(make_element_object(handle, vm)?))
 }
 
-/// Native `document.createRange()` returning a minimal Range object.
-pub(crate) fn document_create_range(
-    vm: &mut Vm,
-    _this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let obj = alloc_object(vm)?;
-    define_readonly_prop(vm, obj, "collapsed", js_bool(true))?;
-    define_method(vm, obj, "setStart", Box::new(range_noop))?;
-    define_method(vm, obj, "setEnd", Box::new(range_noop))?;
-    define_method(vm, obj, "selectNode", Box::new(range_noop))?;
-    define_method(vm, obj, "selectNodeContents", Box::new(range_noop))?;
-    define_method(vm, obj, "collapse", Box::new(range_noop))?;
+/// Allocate a `DOMRect`-shaped object with `x`, `y`, `left`, `top`, `right`, `bottom`, `width`, `height`.
+pub(crate) fn build_dom_rect(vm: &mut Vm, x: f64, y: f64, w: f64, h: f64) -> EcmaResult<Handle> {
+    let rect = alloc_object(vm)?;
+    for (k, v) in [
+        ("x", x),
+        ("y", y),
+        ("left", x),
+        ("top", y),
+        ("right", x + w),
+        ("bottom", y + h),
+        ("width", w),
+        ("height", h),
+    ] {
+        define_readonly_prop(vm, rect, k, js_num(v))?;
+    }
+    Ok(rect)
+}
+
+/// Internal range boundary state shared between `Range` and `Selection`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RangeInner {
+    pub(crate) start_container: Option<ElementHandle>,
+    pub(crate) start_offset: usize,
+    pub(crate) end_container: Option<ElementHandle>,
+    pub(crate) end_offset: usize,
+    pub(crate) doc_id: Option<u32>,
+}
+
+struct RangeState(RefCell<RangeInner>);
+
+impl HostData for RangeState {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn node_max_offset(dom: &SlabDom, slot: u32) -> usize {
+    match dom.get(slot).map(|n| &n.kind) {
+        Some(NodeKind::Text(t) | NodeKind::Comment(t)) => t.encode_utf16().count(),
+        Some(NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_)) => {
+            dom.get(slot).map_or(0, |n| n.children.len())
+        }
+        None => 0,
+    }
+}
+
+pub(crate) fn utf16_offset_to_byte(s: &str, utf16_idx: usize) -> usize {
+    let mut units = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if units >= utf16_idx {
+            return byte_idx;
+        }
+        units = units.saturating_add(ch.len_utf16());
+    }
+    s.len()
+}
+
+pub(crate) fn clamp_node_offset(vm: &Vm, handle: &ElementHandle, raw: usize) -> usize {
+    with_doc_dom(vm, handle.doc_id, |state| {
+        node_max_offset(&state.dom, handle.slot)
+    })
+    .map_or(0, |max| raw.min(max))
+}
+
+pub(crate) fn parse_offset_arg(vm: &Vm, args: &[JsValue], idx: usize) -> usize {
+    let n = arg_f64(vm, args, idx).unwrap_or(0.0);
+    if !n.is_finite() || n <= 0.0 {
+        0
+    } else {
+        n as usize
+    }
+}
+
+fn ancestor_chain(dom: &SlabDom, start: u32) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut cur = start;
+    for _ in 0..MAX_ANCESTOR_HOPS {
+        if cur == NO_NODE {
+            break;
+        }
+        chain.push(cur);
+        cur = dom.get(cur).map_or(NO_NODE, |n| n.parent);
+    }
+    chain
+}
+
+pub(crate) fn common_ancestor(dom: &SlabDom, a: u32, b: u32) -> Option<ElementHandle> {
+    let chain_a = ancestor_chain(dom, a);
+    let mut cur = b;
+    for _ in 0..MAX_ANCESTOR_HOPS {
+        if cur == NO_NODE {
+            break;
+        }
+        if chain_a.contains(&cur) {
+            let slot = dom.get(cur)?;
+            return Some(ElementHandle {
+                slot: cur,
+                generation: slot.generation,
+                doc_id: None,
+            });
+        }
+        cur = dom.get(cur).map_or(NO_NODE, |n| n.parent);
+    }
+    None
+}
+
+/// Allocate a JS `Range` object backed by `inner`.
+pub(crate) fn make_range_object(vm: &mut Vm, inner: RangeInner) -> EcmaResult<Handle> {
+    let obj = install_host_data_object(vm, vm.object_proto(), RangeState(RefCell::new(inner)))?;
+    define_accessor(
+        vm,
+        obj,
+        "collapsed",
+        Some(Box::new(range_get_collapsed)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "startContainer",
+        Some(Box::new(range_get_start_container)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "startOffset",
+        Some(Box::new(range_get_start_offset)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "endContainer",
+        Some(Box::new(range_get_end_container)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "endOffset",
+        Some(Box::new(range_get_end_offset)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "commonAncestorContainer",
+        Some(Box::new(range_get_common_ancestor)),
+        None,
+    )?;
+    define_method(vm, obj, "setStart", Box::new(range_set_start))?;
+    define_method(vm, obj, "setEnd", Box::new(range_set_end))?;
+    define_method(vm, obj, "selectNode", Box::new(range_select_node))?;
     define_method(
         vm,
         obj,
-        "cloneContents",
-        Box::new(document_create_document_fragment),
+        "selectNodeContents",
+        Box::new(range_select_node_contents),
     )?;
-    define_method(
-        vm,
-        obj,
-        "extractContents",
-        Box::new(document_create_document_fragment),
-    )?;
-    define_method(vm, obj, "deleteContents", Box::new(range_noop))?;
-    define_method(vm, obj, "insertNode", Box::new(range_noop))?;
+    define_method(vm, obj, "collapse", Box::new(range_collapse))?;
+    define_method(vm, obj, "cloneContents", Box::new(range_clone_contents))?;
+    define_method(vm, obj, "extractContents", Box::new(range_extract_contents))?;
+    define_method(vm, obj, "deleteContents", Box::new(range_delete_contents))?;
+    define_method(vm, obj, "insertNode", Box::new(range_insert_node))?;
+    define_method(vm, obj, "cloneRange", Box::new(range_clone_range))?;
     define_method(
         vm,
         obj,
         "getBoundingClientRect",
         Box::new(range_get_client_rect),
     )?;
-    Ok(JsValue::from_handle(obj))
+    define_method(vm, obj, "toString", Box::new(range_to_string))?;
+    Ok(obj)
 }
 
-fn range_get_client_rect(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let rect = alloc_object(vm)?;
-    for key in [
-        "x", "y", "left", "top", "right", "bottom", "width", "height",
-    ] {
-        define_readonly_prop(vm, rect, key, js_num(0.0))?;
+pub(crate) fn read_range(vm: &Vm, this: JsValue) -> EcmaResult<RangeInner> {
+    let state =
+        get_this_data::<RangeState>(vm, this).ok_or_else(|| type_error("invalid Range handle"))?;
+    Ok(state.0.borrow().clone())
+}
+
+pub(crate) fn update_range(
+    vm: &Vm,
+    this: JsValue,
+    f: impl FnOnce(&mut RangeInner),
+) -> EcmaResult<()> {
+    let state =
+        get_this_data::<RangeState>(vm, this).ok_or_else(|| type_error("invalid Range handle"))?;
+    f(&mut state.0.borrow_mut());
+    Ok(())
+}
+
+fn is_range_collapsed(r: &RangeInner) -> bool {
+    match (&r.start_container, &r.end_container) {
+        (None, None) => true,
+        (Some(s), Some(e)) => s == e && r.start_offset == r.end_offset,
+        _ => false,
     }
+}
+
+fn range_get_collapsed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_bool(is_range_collapsed(&read_range(vm, this)?)))
+}
+
+fn range_get_start_container(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    match read_range(vm, this)?.start_container {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
+}
+
+fn range_get_start_offset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_num(read_range(vm, this)?.start_offset as f64))
+}
+
+fn range_get_end_container(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    match read_range(vm, this)?.end_container {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
+}
+
+fn range_get_end_offset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_num(read_range(vm, this)?.end_offset as f64))
+}
+
+fn range_get_common_ancestor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let r = read_range(vm, this)?;
+    let (Some(start), Some(end)) = (r.start_container, r.end_container) else {
+        return Ok(js_null());
+    };
+    if start == end {
+        return Ok(JsValue::from_handle(make_element_object(start, vm)?));
+    }
+    let found = with_doc_dom(vm, start.doc_id, |state| {
+        common_ancestor(&state.dom, start.slot, end.slot).map(|mut h| {
+            h.doc_id = start.doc_id;
+            h
+        })
+    })?;
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
+}
+
+fn range_set_start(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let node = require_live_handle(vm, arg(args, 0))?;
+    let offset = clamp_node_offset(vm, &node, parse_offset_arg(vm, args, 1));
+    update_range(vm, this, |r| {
+        r.doc_id = node.doc_id;
+        r.start_container = Some(node.clone());
+        r.start_offset = offset;
+        if r.end_container.is_none() {
+            r.end_container = Some(node);
+            r.end_offset = offset;
+        }
+    })?;
+    Ok(js_undef())
+}
+
+fn range_set_end(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let node = require_live_handle(vm, arg(args, 0))?;
+    let offset = clamp_node_offset(vm, &node, parse_offset_arg(vm, args, 1));
+    update_range(vm, this, |r| {
+        r.doc_id = node.doc_id;
+        r.end_container = Some(node.clone());
+        r.end_offset = offset;
+        if r.start_container.is_none() {
+            r.start_container = Some(node);
+            r.start_offset = offset;
+        }
+    })?;
+    Ok(js_undef())
+}
+
+fn range_select_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let node = require_live_handle(vm, arg(args, 0))?;
+    let bounds = with_doc_dom(vm, node.doc_id, |state| {
+        let slot = state.dom.get_checked(node.slot, node.generation)?;
+        if slot.parent != NO_NODE
+            && let Some(parent) = state.dom.get(slot.parent)
+            && let Some(idx) = parent.children.iter().position(|&c| c == node.slot)
+        {
+            let ph = ElementHandle {
+                slot: parent.slot_index,
+                generation: parent.generation,
+                doc_id: node.doc_id,
+            };
+            return Some((ph, idx, idx.saturating_add(1)));
+        }
+        let len = node_max_offset(&state.dom, node.slot);
+        Some((node.clone(), 0, len))
+    })?;
+    if let Some((container, start_off, end_off)) = bounds {
+        update_range(vm, this, |r| {
+            r.doc_id = node.doc_id;
+            r.start_container = Some(container.clone());
+            r.start_offset = start_off;
+            r.end_container = Some(container);
+            r.end_offset = end_off;
+        })?;
+    }
+    Ok(js_undef())
+}
+
+fn range_select_node_contents(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let node = require_live_handle(vm, arg(args, 0))?;
+    let len = with_doc_dom(vm, node.doc_id, |state| {
+        node_max_offset(&state.dom, node.slot)
+    })?;
+    update_range(vm, this, |r| {
+        r.doc_id = node.doc_id;
+        r.start_container = Some(node.clone());
+        r.start_offset = 0;
+        r.end_container = Some(node);
+        r.end_offset = len;
+    })?;
+    Ok(js_undef())
+}
+
+fn range_collapse(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let to_start = arg_bool(vm, args, 0);
+    update_range(vm, this, |r| {
+        if to_start {
+            r.end_container = r.start_container.clone();
+            r.end_offset = r.start_offset;
+        } else {
+            r.start_container = r.end_container.clone();
+            r.start_offset = r.end_offset;
+        }
+    })?;
+    Ok(js_undef())
+}
+
+fn range_clone_range(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let inner = read_range(vm, this)?;
+    Ok(JsValue::from_handle(make_range_object(vm, inner)?))
+}
+
+fn range_get_client_rect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let collapsed = read_range(vm, this).is_ok_and(|r| is_range_collapsed(&r));
+    let rect = if collapsed {
+        build_dom_rect(vm, 0.0, 0.0, 0.0, 0.0)?
+    } else {
+        build_dom_rect(vm, 0.0, 0.0, 100.0, 16.0)?
+    };
     Ok(JsValue::from_handle(rect))
 }
 
-fn walker_null(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    Ok(js_null())
-}
-
-/// Native `document.createTreeWalker(root, whatToShow, filter)`.
-pub(crate) fn document_create_tree_walker(
+/// Native `document.createRange()` returning a Range backed by live DOM state.
+pub(crate) fn document_create_range(
     vm: &mut Vm,
-    _this: JsValue,
-    args: &[JsValue],
+    this: JsValue,
+    _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let root = arg(args, 0);
-    let obj = alloc_object(vm)?;
-    define_readonly_prop(vm, obj, "root", root)?;
-    define_readonly_prop(vm, obj, "currentNode", root)?;
-    define_method(vm, obj, "nextNode", Box::new(walker_null))?;
-    define_method(vm, obj, "previousNode", Box::new(walker_null))?;
-    define_method(vm, obj, "firstChild", Box::new(walker_null))?;
-    define_method(vm, obj, "parentNode", Box::new(walker_null))?;
-    Ok(JsValue::from_handle(obj))
+    let doc_id = read_doc_id(vm, this);
+    let inner = RangeInner {
+        doc_id,
+        ..RangeInner::default()
+    };
+    Ok(JsValue::from_handle(make_range_object(vm, inner)?))
 }
 
 /// Native `document.elementFromPoint(x, y)`.

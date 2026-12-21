@@ -9,13 +9,14 @@ use crate::dom::{NO_NODE, NodeKind};
 use crate::error::CoreEngineError;
 use crate::js::backend::WatchdogTimer;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_ranges::build_dom_rect;
 pub(crate) use crate::js::dom_ranges::{
     document_create_document_fragment, document_create_range, document_create_tree_walker,
     document_element_from_point,
 };
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop,
-    get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object, js_null, js_str,
+    get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object, js_null, js_num, js_str,
     js_undef, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{
@@ -163,19 +164,117 @@ pub(crate) fn install_resize_observer(vm: &mut Vm, window: Handle) -> EcmaResult
     Ok(())
 }
 
-fn ro_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    Ok(js_undef())
+/// Measure an element's width/height from attributes (falling back to viewport for `html`/`body`).
+pub(crate) fn measure_element_box(vm: &Vm, handle: &ElementHandle) -> (f64, f64) {
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return (0.0, 0.0);
+        };
+        let is_vp = node
+            .tag()
+            .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("html"));
+        let default_w = if is_vp { 1280.0 } else { 0.0 };
+        let default_h = if is_vp { 720.0 } else { 0.0 };
+        let w = node
+            .attr("width")
+            .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
+            .unwrap_or(default_w);
+        let h = node
+            .attr("height")
+            .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
+            .unwrap_or(default_h);
+        (w, h)
+    })
+    .unwrap_or((0.0, 0.0))
+}
+
+struct ResizeObsState {
+    callback: JsValue,
+    targets: std::cell::RefCell<Vec<ElementHandle>>,
+}
+
+impl HostData for ResizeObsState {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(self.callback);
+    }
 }
 
 fn resize_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    if !is_callable(arg(args, 0)) {
+    let cb = arg(args, 0);
+    if !is_callable(cb) {
         return Err(type_error("ResizeObserver requires a callable callback"));
     }
-    let obj = alloc_object(vm)?;
-    define_method(vm, obj, "observe", Box::new(ro_noop))?;
-    define_method(vm, obj, "unobserve", Box::new(ro_noop))?;
-    define_method(vm, obj, "disconnect", Box::new(ro_noop))?;
+    let st = ResizeObsState {
+        callback: cb,
+        targets: std::cell::RefCell::new(Vec::new()),
+    };
+    let obj = install_host_data_object(vm, vm.object_proto(), st)?;
+    define_method(vm, obj, "observe", Box::new(ro_observe))?;
+    define_method(vm, obj, "unobserve", Box::new(ro_unobserve))?;
+    define_method(vm, obj, "disconnect", Box::new(ro_disconnect))?;
     Ok(JsValue::from_handle(obj))
+}
+
+fn build_resize_entry(vm: &mut Vm, target: ElementHandle) -> EcmaResult<JsValue> {
+    let (w, h) = measure_element_box(vm, &target);
+    let content_rect = build_dom_rect(vm, 0.0, 0.0, w, h)?;
+    let border_box = alloc_object(vm)?;
+    define_readonly_prop(vm, border_box, "inlineSize", js_num(w))?;
+    define_readonly_prop(vm, border_box, "blockSize", js_num(h))?;
+    let content_box = alloc_object(vm)?;
+    define_readonly_prop(vm, content_box, "inlineSize", js_num(w))?;
+    define_readonly_prop(vm, content_box, "blockSize", js_num(h))?;
+    let b_arr = alloc_array(vm, vec![JsValue::from_handle(border_box)])?;
+    let c_arr = alloc_array(vm, vec![JsValue::from_handle(content_box)])?;
+    let entry = alloc_object(vm)?;
+    let t_val = JsValue::from_handle(make_element_object(target, vm)?);
+    define_readonly_prop(vm, entry, "target", t_val)?;
+    define_readonly_prop(vm, entry, "contentRect", JsValue::from_handle(content_rect))?;
+    define_readonly_prop(vm, entry, "borderBoxSize", JsValue::from_handle(b_arr))?;
+    define_readonly_prop(vm, entry, "contentBoxSize", JsValue::from_handle(c_arr))?;
+    Ok(JsValue::from_handle(entry))
+}
+
+fn ro_observe(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = require_live_handle(vm, arg(args, 0))?;
+    let cb = {
+        let Some(st) = get_this_data::<ResizeObsState>(vm, this) else {
+            return Ok(js_undef());
+        };
+        let mut t = st.targets.borrow_mut();
+        if !t.contains(&target) {
+            t.push(target.clone());
+        }
+        st.callback
+    };
+    let entry = build_resize_entry(vm, target)?;
+    let arr = alloc_array(vm, vec![entry])?;
+    let _ = vm.call_value(cb, this, &[JsValue::from_handle(arr), this])?;
+    Ok(js_undef())
+}
+
+fn ro_unobserve(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(target) = read_handle_from_value(vm, arg(args, 0))
+        && let Some(st) = get_this_data::<ResizeObsState>(vm, this)
+    {
+        st.targets.borrow_mut().retain(|t| t != &target);
+    }
+    Ok(js_undef())
+}
+
+fn ro_disconnect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(st) = get_this_data::<ResizeObsState>(vm, this) {
+        st.targets.borrow_mut().clear();
+    }
+    Ok(js_undef())
 }
 
 fn mutation_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

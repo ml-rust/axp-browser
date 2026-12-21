@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 
+use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
 
 use crate::js::ecmar_rt::{
@@ -35,6 +36,19 @@ const EVENT_INIT_FIELDS: &[&str] = &[
     "deltaMode",
     "data",
     "inputType",
+    "relatedTarget",
+    "pointerId",
+    "pointerType",
+    "pressure",
+    "tiltX",
+    "tiltY",
+    "width",
+    "height",
+    "isPrimary",
+    "submitter",
+    "oldURL",
+    "newURL",
+    "state",
 ];
 
 const EVENT_PROTECTED_KEYS: &[&str] = &[
@@ -58,6 +72,11 @@ const EVENT_CTORS: &[&str] = &[
     "MouseEvent",
     "InputEvent",
     "WheelEvent",
+    "FocusEvent",
+    "PointerEvent",
+    "SubmitEvent",
+    "HashChangeEvent",
+    "PopStateEvent",
 ];
 
 struct EventDispatchState {
@@ -85,19 +104,48 @@ impl HostData for EventDispatchState {
     }
 }
 
-/// Register global `Event`, `CustomEvent`, `KeyboardEvent`, `MouseEvent`,
-/// `InputEvent`, and `WheelEvent` constructors.
+/// Register global `Event` and standard DOM event subclass constructors
+/// inheriting from `Event.prototype`.
 pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    let mut event_proto: Option<Handle> = None;
     for &name in EVENT_CTORS {
-        let (ctor_handle, _proto) = vm.create_constructor(Box::new(event_ctor))?;
+        let (ctor_handle, proto) = vm.create_constructor(Box::new(move |vm, this, args| {
+            let proto_opt = this.as_handle().and_then(|h| match vm.heap.get(h) {
+                Some(HeapObject::Object(o)) => o.proto,
+                _ => None,
+            });
+            construct_event(vm, name, proto_opt, args)
+        }))?;
         let ctor_val = JsValue::from_handle(ctor_handle);
+        let _ = set_prop(vm, proto, "constructor", ctor_val);
+        let _ = set_prop(vm, ctor_handle, "prototype", JsValue::from_handle(proto));
+        if let Some(base_proto) = event_proto {
+            if let Some(HeapObject::Object(obj)) = vm.heap.get_mut(proto) {
+                obj.proto = Some(base_proto);
+            }
+        } else {
+            event_proto = Some(proto);
+        }
         set_prop(vm, window, name, ctor_val)?;
         vm.set_global(name, ctor_val);
     }
     Ok(())
 }
 
-fn event_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+fn lookup_event_proto(vm: &mut Vm, ctor_name: &str) -> Option<Handle> {
+    vm.get_global(ctor_name)
+        .and_then(|v| v.as_handle())
+        .and_then(|ctor| get_prop(vm, ctor, "prototype").ok())
+        .and_then(|v| v.as_handle())
+        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::Object(_))))
+}
+
+fn construct_event(
+    vm: &mut Vm,
+    ctor_name: &str,
+    proto_opt: Option<Handle>,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let event_type = arg_str(vm, args, 0);
     let init_handle = arg(args, 1).as_handle();
     let (bubbles, cancelable) = match init_handle {
@@ -108,7 +156,19 @@ fn event_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
         None => (false, false),
     };
-    let ev = build_event_object(vm, &event_type, bubbles, cancelable, None, js_null())?;
+    let proto = proto_opt
+        .or_else(|| lookup_event_proto(vm, ctor_name))
+        .or_else(|| vm.object_proto());
+    let ev = build_event_object_with_proto(
+        vm,
+        proto,
+        &event_type,
+        bubbles,
+        cancelable,
+        None,
+        js_null(),
+    )?;
+    apply_subclass_defaults(vm, ev, ctor_name)?;
     if let Some(obj) = init_handle {
         for &field in EVENT_INIT_FIELDS {
             if let Some(val) = vm.heap.get_own_property(obj, field, &vm.shapes) {
@@ -117,6 +177,33 @@ fn event_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
     }
     Ok(JsValue::from_handle(ev))
+}
+
+fn apply_subclass_defaults(vm: &mut Vm, ev: Handle, ctor_name: &str) -> EcmaResult<()> {
+    match ctor_name {
+        "FocusEvent" => set_prop(vm, ev, "relatedTarget", js_null()),
+        "PointerEvent" => {
+            let empty = js_str(vm, "")?;
+            set_prop(vm, ev, "pointerId", js_num(0.0))?;
+            set_prop(vm, ev, "pointerType", empty)?;
+            set_prop(vm, ev, "pressure", js_num(0.0))?;
+            set_prop(vm, ev, "clientX", js_num(0.0))?;
+            set_prop(vm, ev, "clientY", js_num(0.0))?;
+            set_prop(vm, ev, "width", js_num(1.0))?;
+            set_prop(vm, ev, "height", js_num(1.0))?;
+            set_prop(vm, ev, "tiltX", js_num(0.0))?;
+            set_prop(vm, ev, "tiltY", js_num(0.0))?;
+            set_prop(vm, ev, "isPrimary", js_bool(false))
+        }
+        "SubmitEvent" => set_prop(vm, ev, "submitter", js_null()),
+        "HashChangeEvent" => {
+            let empty = js_str(vm, "")?;
+            set_prop(vm, ev, "oldURL", empty)?;
+            set_prop(vm, ev, "newURL", empty)
+        }
+        "PopStateEvent" => set_prop(vm, ev, "state", js_null()),
+        _ => Ok(()),
+    }
 }
 
 /// Native `document.createEvent(type)` returning a mutable Event object with `initEvent`.
@@ -232,6 +319,20 @@ pub(crate) fn build_event_object(
     key: Option<&str>,
     target_obj: JsValue,
 ) -> EcmaResult<Handle> {
+    let proto = lookup_event_proto(vm, "Event").or_else(|| vm.object_proto());
+    build_event_object_with_proto(vm, proto, event_type, bubbles, cancelable, key, target_obj)
+}
+
+/// Build a JS DOM `Event` object with an explicit prototype handle.
+pub(crate) fn build_event_object_with_proto(
+    vm: &mut Vm,
+    proto: Option<Handle>,
+    event_type: &str,
+    bubbles: bool,
+    cancelable: bool,
+    key: Option<&str>,
+    target_obj: JsValue,
+) -> EcmaResult<Handle> {
     let state = EventDispatchState {
         cancelable: Cell::new(cancelable),
         stop_propagation: Cell::new(false),
@@ -240,7 +341,7 @@ pub(crate) fn build_event_object(
         event_phase: Cell::new(EVENT_PHASE_NONE),
         current_target: RefCell::new(js_null()),
     };
-    let ev = install_host_data_object(vm, vm.object_proto(), state)?;
+    let ev = install_host_data_object(vm, proto, state)?;
     let type_val = js_str(vm, event_type)?;
     define_readonly_prop(vm, ev, "type", type_val)?;
     define_readonly_prop(vm, ev, "bubbles", js_bool(bubbles))?;
