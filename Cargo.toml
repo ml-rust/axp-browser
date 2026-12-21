@@ -73,7 +73,7 @@ vello_cpu = { version = "0.4", default-features = false, features = ["std", "tex
 wasmtime = { version = "36.0.25", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
 webpki-roots = "1"
 wgpu = "30.0.2"
-winit = "0.30.13"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 zeroize = "1"
 
 # Workspace crates
