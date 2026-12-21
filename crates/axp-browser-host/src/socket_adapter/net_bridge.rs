@@ -27,6 +27,8 @@ const MAX_FETCH_RESPONSE_HEADERS: usize = 64;
 const MIN_FETCH_TIMEOUT_MS: u32 = 1;
 const MAX_FETCH_TIMEOUT_MS: u32 = 30_000;
 const IFRAME_SUBRESOURCE_TIMEOUT_MS: u32 = 120;
+const DEFAULT_SUBRESOURCE_TIMEOUT_MS: u32 = 2_500;
+const MAX_PAGE_SUBRESOURCE_BUDGET_MS: u64 = 4_000;
 const CORS_SAFELISTED_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
     "content-language",
@@ -518,7 +520,7 @@ async fn fetch_single_subresource(
     } else if hint.kind == WireSubresourceKind::Document {
         Some(hint.timeout_ms.unwrap_or(IFRAME_SUBRESOURCE_TIMEOUT_MS))
     } else {
-        None
+        Some(hint.timeout_ms.unwrap_or(DEFAULT_SUBRESOURCE_TIMEOUT_MS))
     };
     if is_fetch
         && is_cross_origin
@@ -627,6 +629,7 @@ pub(crate) async fn fetch_page_subresources_with_limit(
     let mut join_set = tokio::task::JoinSet::new();
     let mut ordered: Vec<Option<FetchedSubresource>> = (0..hints.len()).map(|_| None).collect();
     let mut failures = 0u64;
+    let mut max_explicit_fetch_timeout_ms = 0u64;
 
     for (idx, hint) in hints.into_iter().enumerate() {
         if is_data_url(&hint.raw_url) {
@@ -644,6 +647,12 @@ pub(crate) async fn fetch_page_subresources_with_limit(
             }
             continue;
         }
+        if hint.kind == WireSubresourceKind::Fetch
+            && let Some(ms) = hint.timeout_ms
+        {
+            let clamped = u64::from(ms.clamp(MIN_FETCH_TIMEOUT_MS, MAX_FETCH_TIMEOUT_MS));
+            max_explicit_fetch_timeout_ms = max_explicit_fetch_timeout_ms.max(clamped);
+        }
         record_failed_fetch(&mut ordered, idx, &hint);
         let permit_sem = Arc::clone(&semaphore);
         let ctx_clone = ctx.clone();
@@ -658,9 +667,11 @@ pub(crate) async fn fetch_page_subresources_with_limit(
         });
     }
 
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok((idx, Some(item))) => {
+    let budget_ms = MAX_PAGE_SUBRESOURCE_BUDGET_MS.max(max_explicit_fetch_timeout_ms);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(budget_ms);
+    loop {
+        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            Ok(Some(Ok((idx, Some(item))))) => {
                 if item.status == 0 {
                     failures = failures.saturating_add(1);
                 }
@@ -668,7 +679,13 @@ pub(crate) async fn fetch_page_subresources_with_limit(
                     *slot = Some(item);
                 }
             }
-            Ok((_, None)) | Err(_) => failures = failures.saturating_add(1),
+            Ok(Some(Ok((_, None)) | Err(_))) => failures = failures.saturating_add(1),
+            Ok(None) => break,
+            Err(_) => {
+                failures = failures.saturating_add(join_set.len() as u64);
+                join_set.abort_all();
+                break;
+            }
         }
     }
     (ordered.into_iter().flatten().collect(), failures)
