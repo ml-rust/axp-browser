@@ -791,6 +791,7 @@ impl Canvas2D {
             &mut self.scratch,
         );
         self.pending_ops.clear();
+        self.scratch.release_large_buffers();
     }
 }
 

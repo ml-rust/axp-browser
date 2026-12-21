@@ -19,6 +19,8 @@ enum ScratchSlot {
     Aux,
 }
 
+const SCRATCH_RETAIN_BYTES: usize = 262_144;
+
 /// Reusable rasterization buffers kept on `Canvas2D` to avoid per-flush allocations.
 #[derive(Default)]
 pub(crate) struct CanvasScratch {
@@ -31,6 +33,25 @@ pub(crate) struct CanvasScratch {
 }
 
 impl CanvasScratch {
+    /// Release temporary scratch buffers larger than 256 KiB back to the allocator.
+    pub(crate) fn release_large_buffers(&mut self) {
+        for buf in [
+            &mut self.layer,
+            &mut self.clip_mask,
+            &mut self.shadow,
+            &mut self.aux,
+        ] {
+            if buf.capacity() > SCRATCH_RETAIN_BYTES {
+                *buf = Vec::new();
+            }
+        }
+        if let Some(pixmap) = self.pixmap.as_ref()
+            && pixmap.data_as_u8_slice().len() > SCRATCH_RETAIN_BYTES
+        {
+            self.pixmap = None;
+        }
+    }
+
     fn finish_ctx(&mut self, mut ctx: RenderContext, w: u16, h: u16, slot: ScratchSlot) {
         ctx.flush();
         let target = self.pixmap.get_or_insert_with(|| Pixmap::new(w, h));

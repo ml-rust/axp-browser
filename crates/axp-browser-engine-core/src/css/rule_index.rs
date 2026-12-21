@@ -14,6 +14,7 @@ use super::style_map::FxHashMap;
 use super::types::StyleRule;
 
 const MAX_CACHED_SHEETS: usize = 256;
+const MAX_CACHED_SHEET_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct SheetCacheKey {
@@ -31,6 +32,7 @@ pub(super) struct ParsedSheet {
 struct SheetCache {
     entries: FxHashMap<SheetCacheKey, Arc<ParsedSheet>>,
     order: VecDeque<SheetCacheKey>,
+    total_bytes: usize,
 }
 
 impl SheetCache {
@@ -38,6 +40,7 @@ impl SheetCache {
         Self {
             entries: FxHashMap::default(),
             order: VecDeque::new(),
+            total_bytes: 0,
         }
     }
 
@@ -46,15 +49,21 @@ impl SheetCache {
     }
 
     fn insert(&mut self, key: SheetCacheKey, sheet: Arc<ParsedSheet>) {
-        if self.entries.contains_key(&key) {
+        if self.entries.contains_key(&key) || key.text_len > MAX_CACHED_SHEET_BYTES {
             return;
         }
-        while self.order.len() >= MAX_CACHED_SHEETS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+        while self.order.len() >= MAX_CACHED_SHEETS
+            || self.total_bytes.saturating_add(key.text_len) > MAX_CACHED_SHEET_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.remove(&oldest).is_some() {
+                self.total_bytes = self.total_bytes.saturating_sub(oldest.text_len);
             }
         }
         self.order.push_back(key);
+        self.total_bytes = self.total_bytes.saturating_add(key.text_len);
         self.entries.insert(key, sheet);
     }
 }
