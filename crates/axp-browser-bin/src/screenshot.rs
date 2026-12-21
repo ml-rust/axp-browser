@@ -8,10 +8,9 @@ use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{EngineAdapter, SocketPairAdapter};
 use axp_browser_ipc::FramedTransport;
 use axp_browser_present::{
-    DamageRect, SensitiveReason, SensitiveRect, mask_rgba_for_agent, validate_canvas_budget,
+    DamageRect, SensitiveReason, SensitiveRect, encode_rgba_png, mask_rgba_for_agent,
+    validate_canvas_budget,
 };
-use image::ImageEncoder;
-use image::codecs::png::PngEncoder;
 use serde::{Deserialize, Serialize};
 
 use crate::viewer::encode_rgba_to_ppm;
@@ -19,11 +18,12 @@ use crate::viewer::encode_rgba_to_ppm;
 const SCREENSHOT_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
 const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const SCREENSHOT_TAB_ID: u64 = 1;
+const MAX_CLI_SCREENSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Supported screenshot output formats derived from the output file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenshotFormat {
-    /// PNG encoded via `image::codecs::png::PngEncoder`.
+    /// PNG encoded via [`axp_browser_present::encode_rgba_png`].
     Png,
     /// Binary `P6` PPM encoded via [`encode_rgba_to_ppm`].
     Ppm,
@@ -205,16 +205,13 @@ pub async fn screenshot_async(
 
     let (encoded, format_label) = match format {
         ScreenshotFormat::Png => {
-            let mut png_bytes = Vec::new();
-            let encoder = PngEncoder::new(&mut png_bytes);
-            encoder
-                .write_image(
-                    &capture.rgba,
-                    capture.width,
-                    capture.height,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .map_err(|err| format!("failed to encode PNG: {err}"))?;
+            let png_bytes = encode_rgba_png(
+                capture.width,
+                capture.height,
+                &capture.rgba,
+                MAX_CLI_SCREENSHOT_BYTES,
+            )
+            .map_err(|err| format!("failed to encode PNG: {err}"))?;
             (png_bytes, "png")
         }
         ScreenshotFormat::Ppm => {
