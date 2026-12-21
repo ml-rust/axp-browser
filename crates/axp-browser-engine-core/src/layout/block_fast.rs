@@ -64,6 +64,8 @@ pub(super) fn compute_block_fast_layout(
         inert: false,
         sensitive: false,
         in_flex_or_grid: false,
+        parent_slot: None,
+        offset_parent_slot: None,
         depth: 0,
     };
 
@@ -166,6 +168,8 @@ impl<'a> FastLayouter<'a> {
         self.boxes.push(LayoutBox {
             slot_index: slot.slot_index,
             slot_generation: slot.generation,
+            parent_slot: ctx.parent_slot,
+            offset_parent_slot: ctx.offset_parent_slot,
             bounds: Rect {
                 x,
                 y,
@@ -203,6 +207,7 @@ impl<'a> FastLayouter<'a> {
         let child_ctx = build_child_ctx(
             style,
             ctx,
+            slot.slot_index,
             x,
             y,
             width,

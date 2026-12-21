@@ -13,6 +13,7 @@ mod permissions;
 mod privacy;
 mod settings;
 mod shell_control;
+mod svg;
 
 pub use ai::{AiCapabilityKind, AiMode, AiProviderKind};
 pub use backend::{CompatSwitchFencingOutcome, EngineBackendKind, MissingCapabilityEvent};
@@ -43,4 +44,9 @@ pub use shell_control::{
     ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth, ShellControlCommand,
     ShellControlRequest, ShellControlResponse, decode_control_frame, decode_control_request,
     decode_control_response, encode_control_frame, encode_control_request, encode_control_response,
+};
+pub use svg::{
+    SvgClipRect, SvgDisplayList, SvgDrawCmd, SvgFillRule, SvgGradientStop, SvgLineCap, SvgLineJoin,
+    SvgLinearGradient, SvgPaint, SvgPathSegment, SvgRadialGradient, SvgStyle, SvgTransform,
+    SvgViewBox, sample_gradient_stops,
 };

@@ -44,6 +44,8 @@ pub(super) struct ExtractCtx {
     pub(super) inert: bool,
     pub(super) sensitive: bool,
     pub(super) in_flex_or_grid: bool,
+    pub(super) parent_slot: Option<u32>,
+    pub(super) offset_parent_slot: Option<u32>,
     pub(super) depth: usize,
 }
 
@@ -145,6 +147,8 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
         inert: false,
         sensitive: false,
         in_flex_or_grid: false,
+        parent_slot: None,
+        offset_parent_slot: None,
         depth: 0,
     };
     bridge.extract_node(root_id, root_ctx);
@@ -263,6 +267,8 @@ impl Bridge<'_> {
         self.boxes.push(LayoutBox {
             slot_index: slot.slot_index,
             slot_generation: slot.generation,
+            parent_slot: ctx.parent_slot,
+            offset_parent_slot: ctx.offset_parent_slot,
             bounds: Rect {
                 x,
                 y,
@@ -296,6 +302,7 @@ impl Bridge<'_> {
         let child_ctx = build_child_ctx(
             style,
             ctx,
+            slot.slot_index,
             x,
             y,
             width,
@@ -643,6 +650,7 @@ pub(super) fn resolve_stacking(
 pub(super) fn build_child_ctx(
     style: &ComputedStyle,
     ctx: ExtractCtx,
+    slot_index: u32,
     x: f32,
     y: f32,
     width: f32,
@@ -677,6 +685,12 @@ pub(super) fn build_child_ctx(
         inert,
         sensitive,
         in_flex_or_grid: matches!(style.display, Display::Flex | Display::Grid),
+        parent_slot: Some(slot_index),
+        offset_parent_slot: if style.position != Position::Static {
+            Some(slot_index)
+        } else {
+            ctx.offset_parent_slot
+        },
         depth: ctx.depth.saturating_add(1),
     }
 }

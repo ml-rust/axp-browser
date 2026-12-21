@@ -12,6 +12,7 @@ mod remote;
 mod sideband;
 mod sideband_tcp;
 mod surface;
+mod svg_surface;
 mod webrtc_stream;
 
 pub use adaptive::{AdaptiveFpsConfig, AdaptiveFpsController, merge_damage_rects};
@@ -46,6 +47,7 @@ pub use surface::{
     DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, DamageRect, LatestFrameQueue,
     MAX_IN_FLIGHT_FRAMES, PendingFrame, PresentationMode,
 };
+pub use svg_surface::{MAX_SVG_SURFACE_BYTES, MAX_SVG_SURFACE_COMMANDS, SvgDisplayListSurface};
 pub use webrtc_stream::{
     DEFAULT_AUDIO_PAYLOAD_TYPE, DEFAULT_CONTROL_STREAM_ID, DEFAULT_VIDEO_PAYLOAD_TYPE,
     WebRtcDatagram, WebRtcStreamConfig, WebRtcStreamTransport,

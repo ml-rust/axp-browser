@@ -17,6 +17,7 @@ mod project;
 mod raster;
 mod shaping_metrics;
 mod subresource;
+mod svg;
 mod text_shaping;
 mod webgl2;
 mod webgl2_raster;
@@ -63,8 +64,9 @@ pub use js::{
     execute_dom_script_with_ecmar, execute_isolated_content_scripts, same_origin_or_cors,
 };
 pub use layout::{
-    HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout,
-    measure_text_block, render_wrapped_line, wrap_text_lines, wrap_text_lines_with_mode,
+    ClientMetrics, HitLayer, HitTestOutcome, LayoutBox, LayoutTree, OffsetMetrics, Rect,
+    ScrollMetrics, Viewport, compute_layout, measure_text_block, render_wrapped_line,
+    wrap_text_lines, wrap_text_lines_with_mode,
 };
 pub use line_break::{BreakOpportunity, WhiteSpaceMode, find_line_breaks, wrap_with_uax14};
 pub use pdf_viewer::{
@@ -80,6 +82,10 @@ pub use raster::{
 };
 pub use shaping_metrics::{
     ShapedCluster, VariableAxisConfig, measure_shaped_width, shape_clusters,
+};
+pub use svg::{
+    build_svg_display_list, compute_svg_bbox, compute_viewbox_transform, parse_svg_path,
+    parse_svg_transform, parse_viewbox, rasterize_svg_display_list_cpu,
 };
 pub use text_shaping::{
     ScriptKind, ShapedRun, TextDirection, detect_base_direction, mirror_paired_bracket,

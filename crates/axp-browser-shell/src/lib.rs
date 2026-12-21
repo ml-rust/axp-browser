@@ -32,6 +32,7 @@ mod palette;
 mod rendr_bridge;
 mod session_journal;
 mod sideband_bridge;
+mod svg_wgpu;
 mod tokens;
 mod webgl2_wgpu;
 mod window_manager;
@@ -82,6 +83,10 @@ pub use palette::{CommandPalette, PaletteEntry};
 pub use rendr_bridge::{ROOT_LAYER_ID, RendrShellCompositor, TOOLBAR_LAYER_ID, WEB_PANE_LAYER_ID};
 pub use session_journal::{JournalSnapshot, JournalTab, JournalWorkspace, SessionJournal};
 pub use sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
+pub use svg_wgpu::{
+    MAX_SVG_DIM, MAX_SVG_VERTICES, SVG_VERTEX_STRIDE, SVG_WGSL, SvgVertex, SvgWgpuPipeline,
+    rasterize_svg_headless, tessellate_svg_display_list,
+};
 pub use tokens::{
     BANNER_RADIUS_PX, CANVAS_RADIUS_PX, DARK_TOKENS, LIGHT_TOKENS, MAX_VISIBLE_PROFILE_ROWS,
     MOTION_MENU_MS, MOTION_PRESS_MS, MOTION_PROFILE_MS, MOTION_SHEET_MS, OMNIBOX_RADIUS_PX,

@@ -97,6 +97,10 @@ pub struct LayoutBox {
     pub slot_index: u32,
     /// Slab slot generation.
     pub slot_generation: u32,
+    /// Parent layout box slot index, if any.
+    pub parent_slot: Option<u32>,
+    /// Nearest positioned ancestor slot index (`offsetParent`), if any.
+    pub offset_parent_slot: Option<u32>,
     /// Document-space border box bounds.
     pub bounds: Rect,
     /// Optional ancestor `overflow: hidden` clip rectangle.
