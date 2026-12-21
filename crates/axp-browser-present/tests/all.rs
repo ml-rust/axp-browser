@@ -866,3 +866,81 @@ fn rtcr_webrtc_stream_sdp_srtp_and_datachannel_roundtrip() -> Result<(), Present
     answerer.close()?;
     Ok(())
 }
+
+fn sample_4x2_rgba() -> Vec<u8> {
+    let mut src = Vec::with_capacity(4 * 2 * 4);
+    for y in 0..2u8 {
+        for x in 0..4u8 {
+            src.extend_from_slice(&[x * 40, y * 100, x + y, 255]);
+        }
+    }
+    src
+}
+
+#[test]
+fn crop_rgba_valid_and_invalid_regions() -> Result<(), PresentError> {
+    use axp_browser_present::crop_rgba;
+
+    let src = sample_4x2_rgba();
+    let (cw, ch, cropped) = crop_rgba(4, 2, &src, rect(1, 0, 2, 2))?;
+    assert_eq!((cw, ch), (2, 2));
+    assert_eq!(&cropped[0..4], &[40, 0, 1, 255]);
+    assert_eq!(&cropped[12..16], &[80, 100, 3, 255]);
+
+    assert!(matches!(
+        crop_rgba(4, 2, &src, rect(0, 0, 0, 1)),
+        Err(PresentError::InvalidRegion { .. })
+    ));
+    assert!(matches!(
+        crop_rgba(4, 2, &src, rect(3, 0, 2, 1)),
+        Err(PresentError::InvalidRegion { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn downscale_rgba_preserves_aspect_ratio() -> Result<(), PresentError> {
+    use axp_browser_present::downscale_rgba_max_side;
+
+    let src = sample_4x2_rgba();
+    let (nw, nh, same) = downscale_rgba_max_side(4, 2, &src, 8)?;
+    assert_eq!((nw, nh), (4, 2));
+    assert_eq!(same, src);
+
+    let (dw, dh, scaled) = downscale_rgba_max_side(4, 2, &src, 2)?;
+    assert_eq!((dw, dh), (2, 1));
+    assert_eq!(scaled.len(), 2 * 4);
+    assert!(matches!(
+        downscale_rgba_max_side(4, 2, &src, 0),
+        Err(PresentError::InvalidRegion { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn png_encode_and_budget_enforcement() -> Result<(), PresentError> {
+    use axp_browser_present::{
+        DEFAULT_CAPTURE_MAX_SIDE, HARD_CAPTURE_MAX_SIDE, MAX_ENCODED_CAPTURE_BYTES, crop_rgba,
+        encode_rgba_png,
+    };
+
+    assert_eq!(DEFAULT_CAPTURE_MAX_SIDE, 1_536);
+    assert_eq!(HARD_CAPTURE_MAX_SIDE, 2_048);
+    assert_eq!(MAX_ENCODED_CAPTURE_BYTES, 1_536 * 1_024);
+
+    let (cw, ch, cropped) = crop_rgba(4, 2, &sample_4x2_rgba(), rect(1, 0, 2, 2))?;
+    let png = encode_rgba_png(cw, ch, &cropped, MAX_ENCODED_CAPTURE_BYTES)?;
+    assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&png[12..16], b"IHDR");
+    assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 2);
+    assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 2);
+    assert_eq!(png[24], 8);
+    assert_eq!(png[25], 6);
+    assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+
+    assert!(matches!(
+        encode_rgba_png(cw, ch, &cropped, 16),
+        Err(PresentError::EncodedSizeExceeded { .. })
+    ));
+    Ok(())
+}

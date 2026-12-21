@@ -463,6 +463,7 @@ version = "0.1.0"
 dependencies = [
  "axp-browser-ipc",
  "axp-browser-proto",
+ "flate2",
  "rtcr",
  "serde",
  "serde_json",

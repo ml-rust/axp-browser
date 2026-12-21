@@ -73,6 +73,22 @@ pub enum PresentError {
     #[error("remote stream transport is closed")]
     RemoteClosed,
 
+    /// Encoded capture output exceeded the allowed maximum byte length.
+    #[error("encoded capture size {bytes} bytes exceeds limit of {limit} bytes")]
+    EncodedSizeExceeded {
+        /// Encoded output size in bytes.
+        bytes: usize,
+        /// Configured hard byte limit.
+        limit: usize,
+    },
+
+    /// Requested capture crop region or downscale parameter is invalid.
+    #[error("invalid capture region: {detail}")]
+    InvalidRegion {
+        /// Explanation of why the region or dimension parameter was rejected.
+        detail: String,
+    },
+
     /// Underlying I/O or codec error on the sideband.
     #[error("sideband io error: {0}")]
     Io(String),

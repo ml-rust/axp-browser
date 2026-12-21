@@ -7,6 +7,7 @@ mod capture;
 mod error;
 mod hit_test;
 mod masking;
+mod png_encode;
 mod pool;
 mod remote;
 mod sideband;
@@ -29,6 +30,10 @@ pub use hit_test::{HitTestResult, StackingContextItem, StackingLayer, hit_test_p
 pub use masking::{
     SensitiveReason, SensitiveRect, classify_sensitive_field, mask_rgba_for_agent,
     mask_semantic_value,
+};
+pub use png_encode::{
+    DEFAULT_CAPTURE_MAX_SIDE, HARD_CAPTURE_MAX_SIDE, MAX_ENCODED_CAPTURE_BYTES, crop_rgba,
+    downscale_rgba_max_side, encode_rgba_png,
 };
 pub use pool::{FrameBufferPool, blit_damage_rgba};
 pub use remote::{
