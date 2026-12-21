@@ -3528,3 +3528,45 @@ fn unit4_project_state_flags_and_head_tail_budget() {
         patch.nodes.iter().map(|n| &n.label).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn unit6_resize_observer_delivers_entries_and_honors_unobserve_disconnect()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut dom = axp_browser_engine_core::parse_html_chunked(
+        r#"<!doctype html><html><body>
+            <div id="box" width="320" height="180"></div>
+            <div id="other" width="100" height="50"></div>
+            <script>
+                const events = [];
+                const ro = new ResizeObserver(function(entries) {
+                    for (const e of entries) {
+                        events.push(
+                            e.contentRect.width + "x" + e.contentRect.height
+                            + "|b:" + e.borderBoxSize[0].inlineSize
+                            + "|c:" + e.contentBoxSize[0].blockSize
+                        );
+                    }
+                });
+                const box = document.getElementById("box");
+                const other = document.getElementById("other");
+                ro.observe(box);
+                ro.unobserve(box);
+                ro.disconnect();
+                ro.observe(other);
+                console.log("ro:" + events.join(","));
+            </script>
+        </body></html>"#,
+    );
+    let out = axp_browser_engine_core::execute_document_scripts(
+        &mut dom,
+        axp_browser_engine_core::JsLimits::default(),
+    )?;
+    assert!(
+        out.console_logs
+            .iter()
+            .any(|l| l == "ro:320x180|b:320|c:180,100x50|b:100|c:50"),
+        "expected ResizeObserver entries, got {:?}",
+        out.console_logs
+    );
+    Ok(())
+}
