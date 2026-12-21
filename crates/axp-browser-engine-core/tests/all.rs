@@ -3163,3 +3163,103 @@ async fn push_video_frame_composites_pixels_into_capture() -> Result<(), Box<dyn
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn allow_jit_false_disables_wasm_lazily_with_security_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut renderer = CoreRenderer::new();
+    renderer.set_allow_jit(false);
+    let open = renderer
+        .handle_command(HostToRenderer::OpenUrl {
+            tab_id: 1,
+            url: "https://example.test/no-jit".to_owned(),
+            html: Some("<!doctype html><html><body><p>no-jit</p></body></html>".to_owned()),
+            local_storage_seed: Vec::new(),
+        })
+        .await;
+    let frame_id = match open {
+        RendererToHost::Navigated { frame_id, .. } => frame_id,
+        other => return Err(format!("unexpected OpenUrl reply: {other:?}").into()),
+    };
+
+    let check_outcome = renderer.eval_script(
+        frame_id,
+        r#"
+        const out = [];
+        out.push("typeof:" + (typeof WebAssembly));
+        try {
+            new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+            out.push("ctor:unexpected_ok");
+        } catch (e) {
+            out.push("ctor:" + (e && e.name ? e.name : String(e)));
+        }
+        for (const item of out) console.log(item);
+        "#,
+    )?;
+    assert!(
+        check_outcome
+            .console_logs
+            .iter()
+            .any(|l| l == "typeof:object"),
+        "expected WebAssembly global present, got {:?}",
+        check_outcome.console_logs
+    );
+    assert!(
+        check_outcome
+            .console_logs
+            .iter()
+            .any(|l| l == "ctor:SecurityError"),
+        "expected SecurityError from WebAssembly.Module ctor, got {:?}",
+        check_outcome.console_logs
+    );
+
+    let mut dom = axp_browser_engine_core::parse_html_chunked(
+        r#"<!doctype html><html><body><script>
+            const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+            try {
+                new WebAssembly.Module(bytes);
+                console.log("ctor:unexpected_ok");
+            } catch (e) {
+                console.log("ctor:" + (e && e.name ? e.name : String(e)));
+            }
+            WebAssembly.compile(bytes).then(
+                function() { console.log("compile:unexpected_ok"); },
+                function(e) { console.log("compile:" + (e && e.name ? e.name : String(e))); }
+            );
+            WebAssembly.instantiate(bytes).then(
+                function() { console.log("instantiate:unexpected_ok"); },
+                function(e) { console.log("instantiate:" + (e && e.name ? e.name : String(e))); }
+            );
+        </script></body></html>"#,
+    );
+    let limits = axp_browser_engine_core::JsLimits {
+        allow_jit: false,
+        ..axp_browser_engine_core::JsLimits::default()
+    };
+    let doc_out = axp_browser_engine_core::execute_document_scripts(&mut dom, limits)?;
+    assert!(
+        doc_out
+            .console_logs
+            .iter()
+            .any(|l| l == "ctor:SecurityError"),
+        "expected ctor:SecurityError, got {:?}",
+        doc_out.console_logs
+    );
+    assert!(
+        doc_out
+            .console_logs
+            .iter()
+            .any(|l| l == "compile:SecurityError"),
+        "expected compile:SecurityError, got {:?}",
+        doc_out.console_logs
+    );
+    assert!(
+        doc_out
+            .console_logs
+            .iter()
+            .any(|l| l == "instantiate:SecurityError"),
+        "expected instantiate:SecurityError, got {:?}",
+        doc_out.console_logs
+    );
+    Ok(())
+}

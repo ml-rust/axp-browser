@@ -74,6 +74,7 @@ pub(super) struct FrameState {
     pub(super) js_farbling_seed: Option<FarblingSeed>,
     pub(super) js_epoch: u64,
     pub(super) js_actor: Option<JsRealmActor>,
+    pub(super) allow_jit: bool,
     pub(super) cosmetic_selectors: Vec<String>,
 }
 
@@ -533,9 +534,13 @@ pub(super) fn replay_document_scripts(
             session_storage: std::mem::take(&mut frame.session_storage),
             child_frames: std::mem::take(&mut frame.child_frames),
         };
+        let limits = JsLimits {
+            allow_jit: frame.allow_jit,
+            ..JsLimits::default()
+        };
         let (returned, outcome, err) = actor.eval_document_scripts(
             turn_state,
-            JsLimits::default(),
+            limits,
             Some(frame.url.clone()),
             Some(0),
             fetch_cache.clone(),
@@ -591,10 +596,14 @@ pub(super) fn apply_script_to_frame(
     let actor = frame
         .js_actor
         .get_or_insert_with(|| JsRealmActor::new(epoch));
+    let limits = JsLimits {
+        allow_jit: frame.allow_jit,
+        ..JsLimits::default()
+    };
     let (returned, result) = actor.eval_script(
         turn_state,
         source.to_owned(),
-        JsLimits::default(),
+        limits,
         Some(url),
         fetch_cache.clone(),
         module_sources,
@@ -620,12 +629,12 @@ pub(super) fn apply_isolated_scripts_to_frame(
     frame: &mut FrameState,
     scripts: &[String],
 ) -> Result<IsolatedWorldOutcome, CoreEngineError> {
-    let outcome = execute_isolated_content_scripts(
-        &mut frame.dom,
-        scripts,
-        JsLimits::default(),
-        Some(&frame.url),
-    )?;
+    let limits = JsLimits {
+        allow_jit: frame.allow_jit,
+        ..JsLimits::default()
+    };
+    let outcome =
+        execute_isolated_content_scripts(&mut frame.dom, scripts, limits, Some(&frame.url))?;
     if outcome.dom_mutated {
         let interaction = frame.interaction_state();
         frame.styles = compute_styles_with_state(
@@ -666,6 +675,10 @@ pub(super) fn dispatch_dom_event_to_frame(
         session_storage: std::mem::take(&mut frame.session_storage),
         child_frames: std::mem::take(&mut frame.child_frames),
     };
+    let limits = JsLimits {
+        allow_jit: frame.allow_jit,
+        ..JsLimits::default()
+    };
     let (returned, result) = actor.dispatch_dom_event(
         turn_state,
         target_slot,
@@ -674,7 +687,7 @@ pub(super) fn dispatch_dom_event_to_frame(
         bubbles,
         cancelable,
         key.map(str::to_owned),
-        JsLimits::default(),
+        limits,
         Some(url),
         fetch_cache.clone(),
         raf_mode,

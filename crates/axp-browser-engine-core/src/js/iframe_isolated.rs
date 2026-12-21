@@ -157,6 +157,9 @@ pub(crate) fn eval_written_doc_scripts_isolated(
     let (limits, elements_by_id) = snapshot_child_context(parent_vm, doc_id, generation)?;
     let outcome: Rc<RefCell<Option<CapturedOutcome>>> = Rc::new(RefCell::new(None));
     let mut realm = Realm::with_config(make_vm_config(limits, None)).ok()?;
+    if !limits.allow_jit {
+        realm.set_jit_enabled(false);
+    }
     let blobs = snapshot_blobs(parent_vm);
     let vm = realm.vm_mut();
 
@@ -179,7 +182,7 @@ pub(crate) fn eval_written_doc_scripts_isolated(
             xhr_proto: None,
         },
     );
-    if let Err(err) = install_isolated_globals(vm) {
+    if let Err(err) = install_isolated_globals(vm, limits.allow_jit) {
         return Some(err.to_string());
     }
     let mut first_err: Option<String> = None;
@@ -228,7 +231,7 @@ pub(crate) fn eval_written_doc_scripts_isolated(
     first_err
 }
 
-fn install_isolated_globals(vm: &mut Vm) -> EcmaResult<()> {
+fn install_isolated_globals(vm: &mut Vm, allow_jit: bool) -> EcmaResult<()> {
     let global = match vm.get_global("globalThis").and_then(|v| v.as_handle()) {
         Some(h) => h,
         None => alloc_object(vm)?,
@@ -266,7 +269,7 @@ fn install_isolated_globals(vm: &mut Vm) -> EcmaResult<()> {
     vm.set_global("top", JsValue::from_handle(top));
 
     install_browser_env_globals(vm, global)?;
-    crate::js::wasm::install_wasm_api(vm, global)?;
+    crate::js::wasm::install_wasm_api(vm, global, allow_jit)?;
     vm.register_host_fn("setTimeout", Box::new(iso_set_timeout))?;
     vm.register_host_fn("clearTimeout", Box::new(iso_clear_timeout))?;
     let xhr_proto = vm.register_constructor("XMLHttpRequest", Box::new(iso_xhr_ctor))?;

@@ -124,6 +124,9 @@ pub fn execute_isolated_content_scripts(
 
     let mut realm = Realm::with_config(make_vm_config(limits, Some(watchdog)))
         .map_err(|err| CoreEngineError::Script(err.to_string()))?;
+    if !limits.allow_jit {
+        realm.set_jit_enabled(false);
+    }
 
     let shared = Rc::new(RefCell::new(DomBridgeState::new(
         std::mem::take(dom),

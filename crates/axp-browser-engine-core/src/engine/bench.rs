@@ -314,13 +314,15 @@ pub(super) fn queue_module_static_imports(
 }
 
 impl CoreRenderer {
-    /// Return the active [`JsLimits`] respecting opt-in benchmark mode.
+    /// Return the active [`JsLimits`] respecting opt-in benchmark mode and JIT policy.
     pub(super) fn active_js_limits(&self) -> JsLimits {
-        if self.bench_mode {
+        let mut limits = if self.bench_mode {
             JsLimits::benchmark()
         } else {
             JsLimits::default()
-        }
+        };
+        limits.allow_jit = self.allow_jit;
+        limits
     }
 
     /// Return the active per-round subresource hint cap respecting opt-in benchmark mode.

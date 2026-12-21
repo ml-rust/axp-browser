@@ -180,6 +180,9 @@ fn build_module_realm(
     let loader = Rc::new(loader);
     let mut realm = Realm::with_config(make_vm_config(limits, None))
         .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+    if !limits.allow_jit {
+        realm.set_jit_enabled(false);
+    }
     realm.set_module_loader(Some(Box::new((*loader).clone())));
     Ok((realm, loader))
 }

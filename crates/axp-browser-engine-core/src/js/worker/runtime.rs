@@ -110,6 +110,9 @@ pub(super) fn build_worker_realm(
     outbox: Rc<RefCell<WorkerOutbox>>,
 ) -> EcmaResult<Realm> {
     let mut realm = Realm::with_config(make_vm_config(limits, None))?;
+    if !limits.allow_jit {
+        realm.set_jit_enabled(false);
+    }
     let vm = realm.vm_mut();
 
     let listeners_holder = alloc_object(vm)?;

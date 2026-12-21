@@ -68,6 +68,8 @@ pub struct JsLimits {
     pub hard_turn_ceiling_ms: u64,
     /// Scheduling mode for draining `requestAnimationFrame` callbacks.
     pub raf_mode: RafMode,
+    /// Whether JIT compilation (and `WebAssembly` compilation/instantiation) is enabled.
+    pub allow_jit: bool,
 }
 
 impl Default for JsLimits {
@@ -92,6 +94,7 @@ impl Default for JsLimits {
             slice_background_ms: DEFAULT_SLICE_BACKGROUND_MS,
             hard_turn_ceiling_ms: DEFAULT_HARD_TURN_CEILING_MS,
             raf_mode: RafMode::Efficient,
+            allow_jit: true,
         }
     }
 }

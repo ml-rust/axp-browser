@@ -14,8 +14,8 @@ use wasmtime::{
 
 use crate::js::ecmar_rt::{
     alloc_object, alloc_object_with_proto, arg, define_accessor, define_method, get_this_data,
-    get_vm_data, js_null, js_num, js_str, js_undef, make_rejected_promise, make_resolved_promise,
-    range_error, set_prop, set_vm_data, type_error,
+    get_vm_data, js_null, js_num, js_str, js_undef, make_dom_exception_obj, make_rejected_promise,
+    make_resolved_promise, range_error, set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 
 use super::instance::{build_wasm_func_object, instantiate_module, js_to_wasm_val, wasm_val_to_js};
@@ -24,6 +24,7 @@ const MAX_WASM_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_WASM_TABLES: usize = 32;
 const MAX_WASM_INSTANCES: usize = 128;
 pub(super) const WASM_FUEL_BUDGET: u64 = 20_000_000_000;
+const WASM_DISABLED_MSG: &str = "WebAssembly disabled when JIT is disallowed by sandbox policy";
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum HostArg {
@@ -98,7 +99,8 @@ pub(super) struct WasmStoreState {
 
 #[derive(Clone)]
 pub(super) struct WasmRuntimeData {
-    pub(super) engine: Engine,
+    pub(super) allow_jit: bool,
+    pub(super) engine: Rc<RefCell<Option<Engine>>>,
     pub(super) store: Rc<RefCell<Option<Store<WasmStoreState>>>>,
     pub(super) memory_proto: Handle,
     pub(super) table_proto: Handle,
@@ -215,13 +217,10 @@ pub(super) fn create_configured_store(engine: &Engine) -> Store<WasmStoreState> 
 }
 
 /// Register the global `WebAssembly` object and constructors on `vm` and `window`.
-pub(crate) fn install_wasm_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let mut cfg = Config::new();
-    cfg.consume_fuel(true);
-    let engine =
-        Engine::new(&cfg).map_err(|e| EcmaError::TypeError(format!("wasmtime init error: {e}")))?;
-    let store = create_configured_store(&engine);
-
+///
+/// Defers `wasmtime::Engine` creation until first `WebAssembly` use so interpreter-only
+/// sandboxed realms (`allow_jit == false`) initialize without allocating executable memory.
+pub(crate) fn install_wasm_api(vm: &mut Vm, window: Handle, allow_jit: bool) -> EcmaResult<()> {
     let (mem_ctor, memory_proto) = vm.create_constructor(Box::new(wasm_memory_ctor))?;
     let (tbl_ctor, table_proto) = vm.create_constructor(Box::new(wasm_table_ctor))?;
     let (mod_ctor, module_proto) = vm.create_constructor(Box::new(wasm_module_ctor))?;
@@ -231,8 +230,9 @@ pub(crate) fn install_wasm_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     set_vm_data(
         vm,
         WasmRuntimeData {
-            engine,
-            store: Rc::new(RefCell::new(Some(store))),
+            allow_jit,
+            engine: Rc::new(RefCell::new(None)),
+            store: Rc::new(RefCell::new(None)),
             memory_proto,
             table_proto,
             global_proto,
@@ -264,10 +264,53 @@ pub(crate) fn install_wasm_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
+fn wasm_allowed(vm: &Vm) -> bool {
+    get_vm_data::<WasmRuntimeData>(vm).is_some_and(|rt| rt.allow_jit)
+}
+
+fn reject_wasm_disabled(vm: &mut Vm) -> EcmaResult<JsValue> {
+    let reason = make_dom_exception_obj(vm, "SecurityError", WASM_DISABLED_MSG)?;
+    make_rejected_promise(vm, reason)
+}
+
+/// Ensure the Wasmtime `Engine` and `Store` are initialized for this realm.
+///
+/// Throws a `SecurityError` `DOMException` when `allow_jit` is `false`.
+pub(super) fn ensure_wasm_ready(vm: &mut Vm) -> EcmaResult<Engine> {
+    let rt = get_vm_data::<WasmRuntimeData>(vm)
+        .ok_or_else(|| type_error("WebAssembly not initialized"))?
+        .clone();
+    if !rt.allow_jit {
+        return Err(throw_dom_exception(vm, "SecurityError", WASM_DISABLED_MSG));
+    }
+    if let Ok(guard) = rt.engine.try_borrow()
+        && let Some(engine) = guard.as_ref()
+    {
+        return Ok(engine.clone());
+    }
+    let mut cfg = Config::new();
+    cfg.consume_fuel(true);
+    let engine =
+        Engine::new(&cfg).map_err(|e| EcmaError::TypeError(format!("wasmtime init error: {e}")))?;
+    let store = create_configured_store(&engine);
+    let mut engine_slot = rt
+        .engine
+        .try_borrow_mut()
+        .map_err(|_| type_error("WebAssembly engine re-entrancy"))?;
+    let mut store_slot = rt
+        .store
+        .try_borrow_mut()
+        .map_err(|_| type_error("WebAssembly store re-entrancy"))?;
+    *engine_slot = Some(engine.clone());
+    *store_slot = Some(store);
+    Ok(engine)
+}
+
 pub(super) fn with_store<R>(
-    vm: &Vm,
+    vm: &mut Vm,
     f: impl FnOnce(&mut Store<WasmStoreState>) -> EcmaResult<R>,
 ) -> EcmaResult<R> {
+    let _ = ensure_wasm_ready(vm)?;
     let rt = get_vm_data::<WasmRuntimeData>(vm)
         .ok_or_else(|| type_error("WebAssembly not initialized"))?
         .clone();
@@ -338,6 +381,7 @@ fn opt_u32_prop(vm: &mut Vm, obj: Handle, key: &str) -> EcmaResult<Option<u32>> 
 }
 
 fn wasm_memory_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = ensure_wasm_ready(vm)?;
     let desc = arg(args, 0)
         .as_handle()
         .ok_or_else(|| type_error("Memory descriptor must be an object"))?;
@@ -393,7 +437,7 @@ pub(super) fn refresh_js_memory_buffer(vm: &mut Vm, mem_obj: Handle) -> EcmaResu
     Ok(ab)
 }
 
-pub(super) fn sync_js_to_wasm_memory(vm: &Vm, mem_obj: Handle) -> EcmaResult<()> {
+pub(super) fn sync_js_to_wasm_memory(vm: &mut Vm, mem_obj: Handle) -> EcmaResult<()> {
     let (memory, cached) = {
         let Some(d) = vm.host_data::<WasmMemoryData>(mem_obj) else {
             return Ok(());
@@ -460,6 +504,7 @@ fn parse_table_ref_type(vm: &Vm, val: JsValue) -> EcmaResult<RefType> {
 }
 
 fn wasm_table_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = ensure_wasm_ready(vm)?;
     let desc = arg(args, 0)
         .as_handle()
         .ok_or_else(|| type_error("Table descriptor must be an object"))?;
@@ -569,6 +614,7 @@ fn wasm_table_grow(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn wasm_global_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = ensure_wasm_ready(vm)?;
     let desc = arg(args, 0)
         .as_handle()
         .ok_or_else(|| type_error("Global descriptor must be an object"))?;
@@ -635,11 +681,8 @@ fn wasm_global_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     Ok(js_undef())
 }
 
-fn compile_module_from_bytes(vm: &Vm, bytes: &[u8]) -> EcmaResult<Module> {
-    let engine = get_vm_data::<WasmRuntimeData>(vm)
-        .ok_or_else(|| type_error("WebAssembly not initialized"))?
-        .engine
-        .clone();
+fn compile_module_from_bytes(vm: &mut Vm, bytes: &[u8]) -> EcmaResult<Module> {
+    let engine = ensure_wasm_ready(vm)?;
     Module::new(&engine, bytes).map_err(|e| EcmaError::Thrown(format!("CompileError: {e}")))
 }
 
@@ -651,12 +694,16 @@ fn build_module_object(vm: &mut Vm, module: Module) -> EcmaResult<Handle> {
 }
 
 fn wasm_module_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = ensure_wasm_ready(vm)?;
     let bytes = extract_wasm_bytes(vm, arg(args, 0))?;
     let module = compile_module_from_bytes(vm, &bytes)?;
     Ok(JsValue::from_handle(build_module_object(vm, module)?))
 }
 
 fn wasm_compile(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if !wasm_allowed(vm) {
+        return reject_wasm_disabled(vm);
+    }
     let res = extract_wasm_bytes(vm, arg(args, 0)).and_then(|b| compile_module_from_bytes(vm, &b));
     match res {
         Ok(m) => {
@@ -671,6 +718,9 @@ fn wasm_compile(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 }
 
 fn wasm_instantiate(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if !wasm_allowed(vm) {
+        return reject_wasm_disabled(vm);
+    }
     let src = arg(args, 0);
     let imports = args.get(1).copied();
     if let Some(h) = src.as_handle()
@@ -714,6 +764,7 @@ fn wasm_instantiate(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
 }
 
 fn wasm_instance_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = ensure_wasm_ready(vm)?;
     let mod_obj = arg(args, 0)
         .as_handle()
         .ok_or_else(|| type_error("Instance requires WebAssembly.Module"))?;

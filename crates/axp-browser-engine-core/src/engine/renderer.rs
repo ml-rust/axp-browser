@@ -43,6 +43,7 @@ pub struct CoreRenderer {
     pub(super) fetch_cache: HashMap<(String, String, String, String), JsFetchResponse>,
     pub(super) local_storage_by_origin: HashMap<String, HashMap<String, String>>,
     pub(super) bench_mode: bool,
+    pub(super) allow_jit: bool,
 }
 
 impl Default for CoreRenderer {
@@ -69,6 +70,7 @@ impl CoreRenderer {
             fetch_cache: HashMap::new(),
             local_storage_by_origin: HashMap::new(),
             bench_mode: false,
+            allow_jit: true,
         }
     }
 
@@ -121,6 +123,14 @@ impl CoreRenderer {
     #[cfg(target_os = "linux")]
     pub fn set_font_slab(&mut self, slab: axp_browser_ipc::SharedFontSlab) {
         self.font_slab = Some(slab);
+    }
+
+    /// Enable or disable JIT compilation and `WebAssembly` for all realms created by this renderer.
+    pub fn set_allow_jit(&mut self, allow_jit: bool) {
+        self.allow_jit = allow_jit;
+        for frame in self.frames.values_mut() {
+            frame.allow_jit = allow_jit;
+        }
     }
 
     /// Resolve active font bytes for an optional CSS font family list, weight, and italic style.
@@ -333,6 +343,7 @@ impl CoreRenderer {
             js_farbling_seed: None,
             js_epoch: 1,
             js_actor: prep.built.js_actor,
+            allow_jit: self.allow_jit,
             cosmetic_selectors: Vec::new(),
         };
         self.frames.insert(frame_id, frame);

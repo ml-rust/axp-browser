@@ -439,6 +439,9 @@ impl FrameJsRealm {
                 return Err(CoreEngineError::Script(js_err.to_string()));
             }
         };
+        if !limits.allow_jit {
+            realm.set_jit_enabled(false);
+        }
         realm.set_module_loader(Some(Box::new((*loader).clone())));
         configure_realm_limits(realm.vm_mut(), limits);
         if let Err(js_err) = install_dom_globals(realm.vm_mut(), Rc::clone(&shared)) {

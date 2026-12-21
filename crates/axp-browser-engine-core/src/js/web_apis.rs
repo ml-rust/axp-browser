@@ -15,7 +15,8 @@ use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_bool, arg_f64, arg_str, define_method,
     define_readonly_prop, dom_exception, get_vm_data, js_bool, js_num, js_str, js_undef,
-    make_dom_exception_obj, range_error, set_prop, set_vm_data, type_error,
+    make_dom_exception_obj, populate_dom_exception_obj, range_error, set_prop, set_vm_data,
+    type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::fetch_api::global_fetch;
@@ -140,7 +141,8 @@ pub(crate) fn install_window_web_apis(vm: &mut Vm, window_obj: Handle) -> EcmaRe
 
     install_dom_exception(vm, window_obj)?;
     install_xml_http_request(vm, window_obj)?;
-    crate::js::wasm::install_wasm_api(vm, window_obj)?;
+    let allow_jit = with_bridge(vm, |state| state.limits.allow_jit)?;
+    crate::js::wasm::install_wasm_api(vm, window_obj, allow_jit)?;
     crate::js::worker::install_worker_api(vm, window_obj)?;
     Ok(())
 }
@@ -749,7 +751,7 @@ fn install_dom_exception(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
-fn dom_exception_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+fn dom_exception_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let message = if arg(args, 0).is_undefined() {
         String::new()
@@ -765,5 +767,12 @@ fn dom_exception_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
         check_string_limit(&s, max_bytes, "DOMException name")?;
         s
     };
+    if let Some(obj) = this
+        .as_handle()
+        .filter(|h| h.kind() == ecmar::HeapKind::Object)
+    {
+        populate_dom_exception_obj(vm, obj, &name, &message)?;
+        return Ok(this);
+    }
     make_dom_exception_obj(vm, &name, &message)
 }

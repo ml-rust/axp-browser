@@ -19,8 +19,8 @@ use crate::js::ecmar_rt::{
 use super::install::{
     HostArg, HostChannel, WASM_FUEL_BUDGET, WasmFuncData, WasmGlobalData, WasmMemoryData,
     WasmRuntimeData, WasmStoreState, WasmTableData, WorkerMsg, build_global_object,
-    build_memory_object, build_table_object, create_configured_store, refresh_js_memory_buffer,
-    sync_js_to_wasm_memory, with_store,
+    build_memory_object, build_table_object, create_configured_store, ensure_wasm_ready,
+    refresh_js_memory_buffer, sync_js_to_wasm_memory, with_store,
 };
 
 fn is_callable(val: JsValue) -> bool {
@@ -463,6 +463,7 @@ fn invoke_with_callbacks(
     w_res: &mut [Val],
     callbacks: &[JsValue],
 ) -> EcmaResult<()> {
+    let engine = ensure_wasm_ready(vm)?;
     let rt = get_vm_data::<WasmRuntimeData>(vm)
         .ok_or_else(|| type_error("WebAssembly not initialized"))?
         .clone();
@@ -523,7 +524,7 @@ fn invoke_with_callbacks(
             Err(_) => (None, Err(EcmaError::Thrown("wasm worker panicked".into()))),
         }
     });
-    let mut restored_store = returned_store.unwrap_or_else(|| create_configured_store(&rt.engine));
+    let mut restored_store = returned_store.unwrap_or_else(|| create_configured_store(&engine));
     restored_store.data_mut().host = None;
     if let Ok(mut slot) = rt.store.try_borrow_mut() {
         *slot = Some(restored_store);
