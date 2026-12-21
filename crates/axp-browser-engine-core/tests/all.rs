@@ -3908,3 +3908,185 @@ async fn input_text_opts_and_set_date_actions() -> Result<(), Box<dyn std::error
     srv.abort();
     Ok(())
 }
+
+async fn open_form_test_session(
+    html: &str,
+) -> Result<
+    (
+        axp_browser_ipc::FramedTransport,
+        tokio::task::JoinHandle<()>,
+        u64,
+        u64,
+        u64,
+        Vec<axp_browser_ipc::WireNodeEntry>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use axp_browser_engine_core::CoreRenderer;
+    use axp_browser_ipc::{
+        FramedTransport, HostToRenderer, RendererToHost, WireObservation, WireRequest,
+    };
+
+    let (mut host, renderer_tx) = FramedTransport::pair()?;
+    let mut renderer = CoreRenderer::new();
+    let srv = tokio::spawn(async move {
+        let _ = renderer.serve_loop(renderer_tx, "build-test").await;
+    });
+    host.handshake_host("build-test").await?;
+    host.send_request(&WireRequest {
+        request_id: 1,
+        command: HostToRenderer::OpenUrl {
+            tab_id: 1,
+            url: "http://127.0.0.1:8080/form".to_owned(),
+            html: Some(html.to_owned()),
+            local_storage_seed: Vec::new(),
+        },
+    })
+    .await?;
+    let RendererToHost::Navigated {
+        frame_id,
+        origin_id,
+        document_epoch,
+        ..
+    } = host.recv_response().await?.reply
+    else {
+        return Err("expected Navigated".into());
+    };
+    host.send_request(&WireRequest {
+        request_id: 2,
+        command: HostToRenderer::Observe {
+            frame_id,
+            since_cursor: None,
+            max_nodes: 64,
+        },
+    })
+    .await?;
+    let RendererToHost::Observation(WireObservation::Patch(patch)) =
+        host.recv_response().await?.reply
+    else {
+        return Err("expected Observation patch".into());
+    };
+    Ok((host, srv, frame_id, origin_id, document_epoch, patch.nodes))
+}
+
+#[tokio::test]
+async fn textarea_submit_enter_and_prevent_default() -> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_ipc::{HostToRenderer, RendererToHost, WireActionOp, WireRequest};
+
+    let html = r#"<html><body><form id="f" action="/save">
+        <textarea id="bio" name="bio"></textarea>
+        <input id="q" name="q" type="text">
+    </form><script>
+        document.getElementById('q').addEventListener('keydown', function (e) {
+            if (e.key === 'Enter') { e.preventDefault(); }
+        });
+    </script></body></html>"#;
+    let (mut host, srv, frame_id, origin_id, document_epoch, nodes) =
+        open_form_test_session(html).await?;
+    let textboxes: Vec<_> = nodes.iter().filter(|n| n.role == "textbox").collect();
+    let textarea = textboxes.first().ok_or("missing textarea")?;
+    let input_q = textboxes.get(1).ok_or("missing input q")?;
+    let mk_act = |id, slot_index, slot_generation, op| WireRequest {
+        request_id: id,
+        command: HostToRenderer::Act {
+            frame_id,
+            origin_id,
+            document_epoch,
+            control_generation: 0,
+            slot_index,
+            slot_generation,
+            op,
+        },
+    };
+    host.send_request(&mk_act(
+        3,
+        textarea.slot_index,
+        textarea.slot_generation,
+        WireActionOp::InputTextOpts {
+            text: "line1".to_owned(),
+            clear_first: true,
+            submit_enter: true,
+        },
+    ))
+    .await?;
+    assert!(
+        matches!(
+            host.recv_response().await?.reply,
+            RendererToHost::ActionOutcome { applied: true, .. }
+        ),
+        "textarea submit_enter must not emit HttpPostRequest"
+    );
+    host.send_request(&mk_act(
+        4,
+        input_q.slot_index,
+        input_q.slot_generation,
+        WireActionOp::InputTextOpts {
+            text: "hello".to_owned(),
+            clear_first: true,
+            submit_enter: true,
+        },
+    ))
+    .await?;
+    assert!(
+        matches!(
+            host.recv_response().await?.reply,
+            RendererToHost::ActionOutcome { applied: true, .. }
+        ),
+        "keydown preventDefault must suppress HttpPostRequest"
+    );
+    srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_date_accepts_iso_seconds() -> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_ipc::{HostToRenderer, RendererToHost, WireActionOp, WireRequest};
+
+    let html = r#"<html><body><form id="f" action="/save">
+        <input id="t" name="t" type="time">
+        <input id="dt" name="dt" type="datetime-local">
+    </form></body></html>"#;
+    let (mut host, srv, frame_id, origin_id, document_epoch, nodes) =
+        open_form_test_session(html).await?;
+    let textboxes: Vec<_> = nodes.iter().filter(|n| n.role == "textbox").collect();
+    let time_node = textboxes.first().ok_or("missing time input")?;
+    let dt_node = textboxes.get(1).ok_or("missing datetime-local input")?;
+    let mk_act = |id, slot_index, slot_generation, value: &str| WireRequest {
+        request_id: id,
+        command: HostToRenderer::Act {
+            frame_id,
+            origin_id,
+            document_epoch,
+            control_generation: 0,
+            slot_index,
+            slot_generation,
+            op: WireActionOp::SetDate {
+                value: value.to_owned(),
+            },
+        },
+    };
+    host.send_request(&mk_act(
+        3,
+        time_node.slot_index,
+        time_node.slot_generation,
+        "14:30:59",
+    ))
+    .await?;
+    assert!(matches!(
+        host.recv_response().await?.reply,
+        RendererToHost::ActionOutcome { applied: true, .. }
+    ));
+    host.send_request(&mk_act(
+        4,
+        dt_node.slot_index,
+        dt_node.slot_generation,
+        "2026-12-21T14:30:59",
+    ))
+    .await?;
+    assert!(matches!(
+        host.recv_response().await?.reply,
+        RendererToHost::ActionOutcome { applied: true, .. }
+    ));
+    srv.abort();
+    Ok(())
+}

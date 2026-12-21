@@ -12,26 +12,27 @@ use super::renderer::CoreRenderer;
 fn validate_text_target(
     dom: &crate::dom::SlabDom,
     slot_index: u32,
-) -> Result<u32, CoreEngineError> {
+) -> Result<(u32, bool), CoreEngineError> {
     let Some(slot) = dom.get(slot_index) else {
         return Err(CoreEngineError::ActionRejected(
             "target slot missing".to_owned(),
         ));
     };
-    if !matches!(
-        &slot.kind,
-        NodeKind::Element { tag } if tag == "input" || tag == "textarea"
-    ) {
-        return Err(CoreEngineError::ActionRejected(
-            "InputText requires an input or textarea node".to_owned(),
-        ));
-    }
+    let is_input = match &slot.kind {
+        NodeKind::Element { tag } if tag == "input" => true,
+        NodeKind::Element { tag } if tag == "textarea" => false,
+        _ => {
+            return Err(CoreEngineError::ActionRejected(
+                "InputText requires an input or textarea node".to_owned(),
+            ));
+        }
+    };
     if slot.disabled || slot.attr("readonly").is_some() {
         return Err(CoreEngineError::ActionRejected(
             "target node is disabled or readonly".to_owned(),
         ));
     }
-    Ok(slot.generation)
+    Ok((slot.generation, is_input))
 }
 
 impl CoreRenderer {
@@ -49,7 +50,8 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let slot_gen = validate_text_target(&frame.dom, slot_index)?;
+        let (slot_gen, is_input) = validate_text_target(&frame.dom, slot_index)?;
+        let can_submit = submit_enter && is_input;
         if clear_first {
             frame.dom.set_value(slot_index, String::new());
         }
@@ -80,11 +82,6 @@ impl CoreRenderer {
             local_storage,
         );
 
-        let post = if submit_enter {
-            build_activation_post(frame, slot_index, frame_url)?
-        } else {
-            None
-        };
         let default_prevented = submit_enter
             && dispatch_dom_event_to_frame(
                 frame,
@@ -100,9 +97,10 @@ impl CoreRenderer {
 
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
-        if submit_enter
+        if can_submit
             && !default_prevented
-            && let Some((target_url, payload)) = post
+            && let Some((target_url, payload)) =
+                build_activation_post(frame, slot_index, frame_url)?
         {
             return Ok(RendererToHost::HttpPostRequest {
                 url: target_url,
@@ -231,14 +229,27 @@ fn is_valid_iso_date(s: &str) -> bool {
 
 fn is_valid_iso_time(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.len() != 5 || bytes[2] != b':' {
-        return false;
+    match bytes.len() {
+        5 if bytes[2] == b':' => {
+            let (Some(hour), Some(minute)) =
+                (parse_ascii_digits(&s[0..2]), parse_ascii_digits(&s[3..5]))
+            else {
+                return false;
+            };
+            hour <= 23 && minute <= 59
+        }
+        8 if bytes[2] == b':' && bytes[5] == b':' => {
+            let (Some(hour), Some(minute), Some(second)) = (
+                parse_ascii_digits(&s[0..2]),
+                parse_ascii_digits(&s[3..5]),
+                parse_ascii_digits(&s[6..8]),
+            ) else {
+                return false;
+            };
+            hour <= 23 && minute <= 59 && second <= 59
+        }
+        _ => false,
     }
-    let (Some(hour), Some(minute)) = (parse_ascii_digits(&s[0..2]), parse_ascii_digits(&s[3..5]))
-    else {
-        return false;
-    };
-    hour <= 23 && minute <= 59
 }
 
 fn parse_ascii_digits(s: &str) -> Option<u32> {
@@ -267,11 +278,21 @@ mod tests {
 
         assert!(validate_iso_date_time("time", "00:00"));
         assert!(validate_iso_date_time("time", "23:59"));
+        assert!(validate_iso_date_time("time", "09:15:59"));
+        assert!(!validate_iso_date_time("time", "09:15:60"));
         assert!(!validate_iso_date_time("time", "24:00"));
         assert!(!validate_iso_date_time("time", "12:60"));
         assert!(!validate_iso_date_time("time", "9:05"));
 
         assert!(validate_iso_date_time("datetime-local", "2024-02-29T08:30"));
+        assert!(validate_iso_date_time(
+            "datetime-local",
+            "2024-02-29T08:30:45"
+        ));
+        assert!(!validate_iso_date_time(
+            "datetime-local",
+            "2024-02-29T08:30:60"
+        ));
         assert!(!validate_iso_date_time(
             "datetime-local",
             "2024-02-29 08:30"
