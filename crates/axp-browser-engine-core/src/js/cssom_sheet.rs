@@ -86,8 +86,6 @@ impl HostData for FontSetState {
 
 struct FontFaceData {
     rule: FontFaceRule,
-    family_raw: String,
-    source_raw: String,
 }
 
 impl HostData for FontFaceData {
@@ -108,35 +106,43 @@ pub(crate) fn install_cssom_and_geometry_apis(
     el_proto: Handle,
 ) -> EcmaResult<()> {
     ensure_adopted_gc_root(vm)?;
-    install_css_stylesheet_ctor(vm, window)?;
+    let (ctor, _) = vm.create_constructor(Box::new(|vm, _, _| {
+        build_css_stylesheet(vm, Vec::new()).map(JsValue::from_handle)
+    }))?;
+    let val = JsValue::from_handle(ctor);
+    set_prop(vm, window, "CSSStyleSheet", val)?;
+    vm.set_global("CSSStyleSheet", val);
     install_adopted_stylesheets_accessor(vm, doc)?;
     install_geometry_apis(vm, doc, el_proto)?;
-    install_font_apis(vm, window, doc)?;
-    Ok(())
+    install_font_apis(vm, window, doc)
 }
 
 /// Return active (non-disabled) CSS rule texts from `document.adoptedStyleSheets` for `doc_id`.
 #[must_use]
 pub(crate) fn active_adopted_css_for_doc(vm: &Vm, doc_id: Option<u32>) -> Vec<String> {
-    let Some(root) = get_vm_data::<AdoptedSheetsState>(vm).and_then(|s| s.gc_root) else {
+    let Some(handles) = adopted_gc_root(vm).and_then(|gc| gc.sheets.get(&doc_id)) else {
         return Vec::new();
     };
-    let Some(gc) = vm.host_data::<AdoptedSheetsGcRoot>(root) else {
-        return Vec::new();
-    };
-    let Some(handles) = gc.sheets.get(&doc_id) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for &h in handles {
-        if let Some(sheet) = vm.host_data::<CssStyleSheetData>(h)
-            && !sheet.disabled
-            && !sheet.rules.is_empty()
-        {
-            out.push(sheet.rules.join("\n"));
-        }
-    }
-    out
+    handles
+        .iter()
+        .filter_map(|&h| vm.host_data::<CssStyleSheetData>(h))
+        .filter(|s| !s.disabled && !s.rules.is_empty())
+        .map(|s| s.rules.join("\n"))
+        .collect()
+}
+
+fn adopted_gc_root(vm: &Vm) -> Option<&AdoptedSheetsGcRoot> {
+    let root = get_vm_data::<AdoptedSheetsState>(vm)?.gc_root?;
+    vm.host_data::<AdoptedSheetsGcRoot>(root)
+}
+
+fn slot_to_el_handle(dom: &SlabDom, slot: u32, doc_id: Option<u32>) -> Option<ElementHandle> {
+    let node = dom.get(slot)?;
+    Some(ElementHandle {
+        slot: node.slot_index,
+        generation: node.generation,
+        doc_id,
+    })
 }
 
 /// Remove adopted stylesheets and cached layout tree belonging to child iframe `doc_id`.
@@ -167,16 +173,12 @@ fn ensure_adopted_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(holder)
 }
 
-fn install_css_stylesheet_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _proto) = vm.create_constructor(Box::new(css_stylesheet_ctor))?;
-    let val = JsValue::from_handle(ctor);
-    set_prop(vm, window, "CSSStyleSheet", val)?;
-    vm.set_global("CSSStyleSheet", val);
-    Ok(())
-}
-
-fn css_stylesheet_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let obj = install_host_data_object(vm, vm.object_proto(), CssStyleSheetData::default())?;
+fn build_css_stylesheet(vm: &mut Vm, rules: Vec<String>) -> EcmaResult<Handle> {
+    let data = CssStyleSheetData {
+        rules,
+        disabled: false,
+    };
+    let obj = install_host_data_object(vm, vm.object_proto(), data)?;
     define_method(vm, obj, "replaceSync", Box::new(sheet_replace_sync))?;
     define_method(vm, obj, "replace", Box::new(sheet_replace))?;
     define_method(vm, obj, "insertRule", Box::new(sheet_insert_rule))?;
@@ -189,40 +191,36 @@ fn css_stylesheet_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRe
         Some(Box::new(sheet_get_disabled)),
         Some(Box::new(sheet_set_disabled)),
     )?;
-    Ok(JsValue::from_handle(obj))
+    Ok(obj)
 }
 
 fn split_top_level_rules(css: &str) -> Vec<String> {
     let mut rules = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0usize;
+    let mut push = |raw: &str| {
+        let s = raw.trim();
+        if !s.is_empty() && rules.len() < MAX_CSS_RULES {
+            rules.push(s.to_owned());
+        }
+    };
+    let (mut start, mut depth) = (0usize, 0usize);
     for (idx, ch) in css.char_indices() {
         match ch {
             '{' => depth = depth.saturating_add(1),
             '}' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    let rule = css[start..=idx].trim();
-                    if !rule.is_empty() && rules.len() < MAX_CSS_RULES {
-                        rules.push(rule.to_owned());
-                    }
+                    push(&css[start..=idx]);
                     start = idx + 1;
                 }
             }
             ';' if depth == 0 => {
-                let stmt = css[start..=idx].trim();
-                if !stmt.is_empty() && rules.len() < MAX_CSS_RULES {
-                    rules.push(stmt.to_owned());
-                }
+                push(&css[start..=idx]);
                 start = idx + 1;
             }
             _ => {}
         }
     }
-    let tail = css[start..].trim();
-    if !tail.is_empty() && rules.len() < MAX_CSS_RULES {
-        rules.push(tail.to_owned());
-    }
+    push(&css[start..]);
     rules
 }
 
@@ -322,20 +320,43 @@ fn install_adopted_stylesheets_accessor(vm: &mut Vm, doc: Handle) -> EcmaResult<
         "adoptedStyleSheets",
         Some(Box::new(doc_get_adopted_sheets)),
         Some(Box::new(doc_set_adopted_sheets)),
+    )?;
+    define_accessor(
+        vm,
+        doc,
+        "styleSheets",
+        Some(Box::new(doc_get_stylesheets)),
+        None,
     )
+}
+
+fn doc_get_stylesheets(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let texts = with_doc_dom(vm, doc_id, |st| {
+        st.dom
+            .iter_slots()
+            .filter(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")))
+            .map(|s| st.dom.text_content(s.slot_index))
+            .collect::<Vec<_>>()
+    })?;
+    let mut vals = Vec::with_capacity(texts.len());
+    for css in texts {
+        vals.push(JsValue::from_handle(build_css_stylesheet(
+            vm,
+            split_top_level_rules(&css),
+        )?));
+    }
+    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
 fn doc_get_adopted_sheets(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let handles = get_vm_data::<AdoptedSheetsState>(vm)
-        .and_then(|s| s.gc_root)
-        .and_then(|r| vm.host_data::<AdoptedSheetsGcRoot>(r))
+    let handles = adopted_gc_root(vm)
         .and_then(|gc| gc.sheets.get(&doc_id))
         .cloned()
         .unwrap_or_default();
     let vals = handles.into_iter().map(JsValue::from_handle).collect();
-    let arr = alloc_array(vm, vals)?;
-    Ok(JsValue::from_handle(arr))
+    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
 fn doc_set_adopted_sheets(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -533,28 +554,25 @@ fn el_get_bcr(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     Ok(JsValue::from_handle(obj))
 }
 
-fn is_root_box(node: &crate::dom::NodeSlot) -> bool {
-    node.tag()
-        .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("html"))
-}
-
-fn fallback_dim(node: &crate::dom::NodeSlot, is_width: bool, env: &crate::css::MediaEnv) -> f32 {
-    let attr_name = if is_width { "width" } else { "height" };
-    if let Some(attr_px) = node
-        .attr(attr_name)
+fn fallback_dim(node: &crate::dom::NodeSlot, is_width: bool, env: &MediaEnv) -> f32 {
+    let attr = if is_width { "width" } else { "height" };
+    if let Some(px) = node
+        .attr(attr)
         .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok())
         .filter(|&v| v > 0.0)
     {
-        return attr_px;
+        return px;
     }
-    if is_root_box(node) {
-        return if is_width {
-            env.viewport_width
-        } else {
-            env.viewport_height
-        };
+    let root = node
+        .tag()
+        .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("html"));
+    if !root {
+        0.0
+    } else if is_width {
+        env.viewport_width
+    } else {
+        env.viewport_height
     }
-    0.0
 }
 
 fn el_metric(vm: &mut Vm, this: JsValue, kind: u8) -> EcmaResult<JsValue> {
@@ -584,57 +602,44 @@ fn el_metric(vm: &mut Vm, this: JsValue, kind: u8) -> EcmaResult<JsValue> {
     Ok(js_num(f64::from(val)))
 }
 
-fn el_offset_parent(vm: &mut Vm, this: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let parent = compute_doc_layout(vm, handle.doc_id, |dom, tree| {
-        let pslot = tree.offset_metrics(handle.slot)?.offset_parent_slot?;
-        let node = dom.get(pslot)?;
-        Some(ElementHandle {
-            slot: node.slot_index,
-            generation: node.generation,
-            doc_id: handle.doc_id,
-        })
-    })?;
-    match parent {
-        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-        None => Ok(js_null()),
-    }
-}
-
-fn doc_element_from_point(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let x = vm.to_number(arg(args, 0)) as f32;
-    let y = vm.to_number(arg(args, 1)) as f32;
-    let hit = compute_doc_layout(vm, doc_id, |dom, tree| {
-        let slot = tree.element_from_point(x, y)?;
-        let node = dom.get(slot)?;
-        Some(ElementHandle {
-            slot: node.slot_index,
-            generation: node.generation,
-            doc_id,
-        })
-    })?;
+fn opt_handle_to_js(vm: &mut Vm, hit: Option<ElementHandle>) -> EcmaResult<JsValue> {
     match hit {
         Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
         None => Ok(js_null()),
     }
 }
 
+fn el_offset_parent(vm: &mut Vm, this: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let parent = compute_doc_layout(vm, handle.doc_id, |dom, tree| {
+        let pslot = tree.offset_metrics(handle.slot)?.offset_parent_slot?;
+        slot_to_el_handle(dom, pslot, handle.doc_id)
+    })?;
+    opt_handle_to_js(vm, parent)
+}
+
+fn doc_element_from_point(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let (x, y) = (
+        vm.to_number(arg(args, 0)) as f32,
+        vm.to_number(arg(args, 1)) as f32,
+    );
+    let hit = compute_doc_layout(vm, doc_id, |dom, tree| {
+        slot_to_el_handle(dom, tree.element_from_point(x, y)?, doc_id)
+    })?;
+    opt_handle_to_js(vm, hit)
+}
+
 fn doc_elements_from_point(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let x = vm.to_number(arg(args, 0)) as f32;
-    let y = vm.to_number(arg(args, 1)) as f32;
+    let (x, y) = (
+        vm.to_number(arg(args, 0)) as f32,
+        vm.to_number(arg(args, 1)) as f32,
+    );
     let hits = compute_doc_layout(vm, doc_id, |dom, tree| {
         tree.elements_from_point(x, y)
             .into_iter()
-            .filter_map(|slot| {
-                let node = dom.get(slot)?;
-                Some(ElementHandle {
-                    slot: node.slot_index,
-                    generation: node.generation,
-                    doc_id,
-                })
-            })
+            .filter_map(|slot| slot_to_el_handle(dom, slot, doc_id))
             .collect::<Vec<_>>()
     })?;
     let mut vals = Vec::with_capacity(hits.len());
@@ -690,15 +695,7 @@ fn font_face_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         load_state: FontFaceLoadState::Loaded,
         bytes: None,
     };
-    let obj = install_host_data_object(
-        vm,
-        vm.object_proto(),
-        FontFaceData {
-            rule,
-            family_raw: family.clone(),
-            source_raw: source,
-        },
-    )?;
+    let obj = install_host_data_object(vm, vm.object_proto(), FontFaceData { rule })?;
     let fam_val = js_str(vm, &family)?;
     define_readonly_prop(vm, obj, "family", fam_val)?;
     define_accessor(
@@ -725,7 +722,6 @@ fn font_face_get_status(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
 fn font_face_load(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(d) = get_this_data_mut::<FontFaceData>(vm, this) {
         d.rule.load_state = FontFaceLoadState::Loaded;
-        let _ = (&d.family_raw, &d.source_raw);
     }
     make_resolved_promise(vm, this)
 }
@@ -931,5 +927,16 @@ mod tests {
             realm.format_value(out),
             "1|loaded|true|false|BrandSans|loaded"
         );
+    }
+
+    #[test]
+    fn document_stylesheets_exposes_style_elements() {
+        let (mut realm, _state) = setup_realm(
+            r#"<!doctype html><html><head><style>.a { color: red; }</style></head><body></body></html>"#,
+        );
+        let out = realm
+            .eval("document.styleSheets.length + '|' + document.styleSheets[0].cssRules[0].cssText")
+            .unwrap();
+        assert_eq!(realm.format_value(out), "1|.a { color: red; }");
     }
 }
