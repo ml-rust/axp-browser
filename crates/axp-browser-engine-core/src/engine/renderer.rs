@@ -13,9 +13,7 @@ use crate::fonts::resolve_bundled_orlo_font;
 use crate::images::DecodedImageCache;
 use crate::js::{JsFetchResponse, JsRunOutcome, RafMode};
 use crate::layout::LayoutTree;
-use crate::project::{
-    collect_sensitive_wire_rects, find_wire_refs_with_layout, project_snapshot_with_layout,
-};
+use crate::project::{collect_sensitive_wire_rects, find_wire_refs_with_layout};
 use crate::raster::{PaintContext, render_rgba_with_font_resolver};
 use crate::subresource::SubresourceBuffer;
 
@@ -546,7 +544,7 @@ impl CoreRenderer {
                 mutation_seq: frame.mutation_seq,
             }));
         }
-        let patch = project_snapshot_with_layout(
+        let patch = crate::project::project_snapshot_with_layout_and_focus(
             &frame.dom,
             &frame.layout,
             &frame.styles,
@@ -556,6 +554,7 @@ impl CoreRenderer {
             frame.cursor,
             frame.mutation_seq,
             max_nodes,
+            frame.focused_slot.map(|(idx, _)| idx),
         );
         Ok(RendererToHost::Observation(WireObservation::Patch(patch)))
     }

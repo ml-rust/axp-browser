@@ -85,7 +85,7 @@ pub use pdf_viewer::{
 };
 pub use project::{
     FindPage, FindQuery, NodeSlotRef, find_nodes, find_wire_refs, find_wire_refs_with_layout,
-    project_snapshot, project_snapshot_with_layout,
+    project_snapshot, project_snapshot_with_layout, project_snapshot_with_layout_and_focus,
 };
 pub use project_budget::apply_head_tail_budget;
 pub use raster::{

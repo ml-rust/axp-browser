@@ -3664,3 +3664,143 @@ async fn engine_drag_and_drop_dispatches_full_event_sequence()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn upload_file_sets_fakepath_dispatches_events_and_rejects_invalid()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_ipc::WireActionOp;
+
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html><html><body>
+        <input id="picker" type="file" aria-label="Picker">
+        <input id="plain" type="text" aria-label="Plain">
+        <div id="log"></div>
+        <script>
+            const p = document.getElementById('picker');
+            const log = document.getElementById('log');
+            p.addEventListener('input', () => { log.textContent += 'input:' + p.value + ';'; });
+            p.addEventListener('change', () => { log.textContent += 'change;'; });
+        </script>
+    </body></html>"#;
+    let ids = open_test_page(&mut renderer, "https://upload.test/", html).await?;
+    let picker = find_node_ref(&mut renderer, ids.0, "Picker").await?;
+    let plain = find_node_ref(&mut renderer, ids.0, "Plain").await?;
+
+    let ok = run_act(
+        &mut renderer,
+        ids,
+        picker,
+        WireActionOp::UploadFile {
+            filename: "../../secret/doc.pdf".to_owned(),
+            bytes: b"%PDF-1.7".to_vec(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            ok,
+            RendererToHost::ActionOutcome {
+                applied: true,
+                detail: Some(ref d),
+                ..
+            } if d == "uploaded doc.pdf (8 bytes)"
+        ),
+        "expected sanitized upload outcome, got {ok:?}"
+    );
+
+    let wrong_type = run_act(
+        &mut renderer,
+        ids,
+        plain,
+        WireActionOp::UploadFile {
+            filename: "a.txt".to_owned(),
+            bytes: b"x".to_vec(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        wrong_type,
+        RendererToHost::ActionOutcome { applied: false, .. }
+    ));
+
+    let too_big = run_act(
+        &mut renderer,
+        ids,
+        picker,
+        WireActionOp::UploadFile {
+            filename: "big.bin".to_owned(),
+            bytes: vec![0u8; axp_browser_ipc::MAX_UPLOAD_FILE_BYTES + 1],
+        },
+    )
+    .await;
+    assert!(matches!(
+        too_big,
+        RendererToHost::ActionOutcome { applied: false, .. }
+    ));
+
+    let observed = renderer
+        .handle_command(HostToRenderer::Observe {
+            frame_id: ids.0,
+            max_nodes: 64,
+            since_cursor: None,
+        })
+        .await;
+    let text = format!("{observed:?}");
+    assert!(
+        text.contains("input:C:\\\\fakepath\\\\doc.pdf;change;")
+            || text.contains("input:C:\\fakepath\\doc.pdf;change;"),
+        "expected fakepath input+change events, got {text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn projection_emits_focused_and_selected_false_states() {
+    use axp_browser_engine_core::project_snapshot_with_layout_and_focus;
+
+    let html = r#"<!doctype html><html><body>
+        <button id="b1">One</button>
+        <button id="b2">Two</button>
+        <input id="cb" type="checkbox">
+        <input id="rd" type="radio" checked>
+        <select id="sel">
+            <option id="o1" value="1">First</option>
+            <option id="o2" value="2" selected>Second</option>
+        </select>
+        <div id="tab1" aria-selected="false">Tab1</div>
+        <div id="tab2" aria-selected="true">Tab2</div>
+    </body></html>"#;
+    let dom = parse_html_chunked(html);
+    let styles = compute_styles(&dom);
+    let layout = compute_layout(&dom, &styles, Viewport::default());
+    let b1 = find_slot_by_id(&dom, "b1").unwrap_or(0);
+    let b2 = find_slot_by_id(&dom, "b2").unwrap_or(0);
+    let cb = find_slot_by_id(&dom, "cb").unwrap_or(0);
+    let rd = find_slot_by_id(&dom, "rd").unwrap_or(0);
+    let o1 = find_slot_by_id(&dom, "o1").unwrap_or(0);
+    let o2 = find_slot_by_id(&dom, "o2").unwrap_or(0);
+    let tab1 = find_slot_by_id(&dom, "tab1").unwrap_or(0);
+    let tab2 = find_slot_by_id(&dom, "tab2").unwrap_or(0);
+
+    let patch = project_snapshot_with_layout_and_focus(
+        &dom,
+        &layout,
+        &styles,
+        1,
+        1,
+        1,
+        1,
+        1,
+        100,
+        Some(b1),
+    );
+    let find_node = |slot: u32| patch.nodes.iter().find(|n| n.slot_index == slot);
+    assert_eq!(find_node(b1).and_then(|n| n.focused), Some(true));
+    assert_eq!(find_node(b2).and_then(|n| n.focused), Some(false));
+    assert_eq!(find_node(cb).and_then(|n| n.selected), Some(false));
+    assert_eq!(find_node(rd).and_then(|n| n.selected), Some(true));
+    assert_eq!(find_node(o1).and_then(|n| n.selected), Some(false));
+    assert_eq!(find_node(o2).and_then(|n| n.selected), Some(true));
+    assert_eq!(find_node(tab1).and_then(|n| n.selected), Some(false));
+    assert_eq!(find_node(tab2).and_then(|n| n.selected), Some(true));
+}

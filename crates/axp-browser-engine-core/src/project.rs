@@ -8,7 +8,7 @@ use axp_browser_ipc::{
 };
 
 use crate::css::{Display, StyleMap, Visibility};
-use crate::dom::{NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom};
+use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::layout::LayoutTree;
 
 /// Reference to a matching slot inside a `SlabDom`.
@@ -89,7 +89,14 @@ pub fn project_snapshot(
         } else {
             NO_PARENT_SLOT
         };
-        let entry = build_wire_entry(dom, slot, effective_parent, nodes.len(), &label_map);
+        let entry = crate::project_budget::build_wire_entry(
+            dom,
+            slot,
+            effective_parent,
+            nodes.len(),
+            &label_map,
+            None,
+        );
         included.insert(slot.slot_index);
         nodes.push(entry);
 
@@ -136,6 +143,35 @@ pub fn project_snapshot_with_layout(
     mutation_seq: u64,
     max_nodes: u32,
 ) -> WireProjectionPatch {
+    project_snapshot_with_layout_and_focus(
+        dom,
+        layout,
+        styles,
+        frame_id,
+        origin_id,
+        document_epoch,
+        cursor,
+        mutation_seq,
+        max_nodes,
+        None,
+    )
+}
+
+/// Project a bounded snapshot `WireProjectionPatch` with layout geometry and active focus state.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn project_snapshot_with_layout_and_focus(
+    dom: &SlabDom,
+    layout: &LayoutTree,
+    styles: &StyleMap,
+    frame_id: u64,
+    origin_id: u64,
+    document_epoch: u64,
+    cursor: u64,
+    mutation_seq: u64,
+    max_nodes: u32,
+    focused_slot: Option<u32>,
+) -> WireProjectionPatch {
     let cap = (max_nodes as usize).clamp(1, MAX_NODES_PER_PATCH);
     let label_map = build_label_for_map(dom);
     let mut nodes: Vec<WireNodeEntry> = Vec::new();
@@ -169,7 +205,14 @@ pub fn project_snapshot_with_layout(
         } else {
             NO_PARENT_SLOT
         };
-        let mut entry = build_wire_entry(dom, slot, effective_parent, nodes.len(), &label_map);
+        let mut entry = crate::project_budget::build_wire_entry(
+            dom,
+            slot,
+            effective_parent,
+            nodes.len(),
+            &label_map,
+            focused_slot,
+        );
         if let Some(bounds) = layout.bounds(slot.slot_index) {
             entry.bounds = bounds;
         }
@@ -525,7 +568,7 @@ fn should_emit_slot(slot: &NodeSlot) -> bool {
     }
 }
 
-fn semantic_role(slot: &NodeSlot) -> &'static str {
+pub(super) fn semantic_role(slot: &NodeSlot) -> &'static str {
     match &slot.kind {
         NodeKind::Document => "document",
         NodeKind::ShadowRoot(_) => "shadow-root",
@@ -556,7 +599,7 @@ fn semantic_role(slot: &NodeSlot) -> &'static str {
     }
 }
 
-fn is_sensitive_semantic_slot(slot: &NodeSlot) -> bool {
+pub(super) fn is_sensitive_semantic_slot(slot: &NodeSlot) -> bool {
     if slot.attr("data-axp-sensitive").is_some() {
         return true;
     }
@@ -684,7 +727,11 @@ fn build_label_for_map(dom: &SlabDom) -> HashMap<&str, String> {
     map
 }
 
-fn accessible_label(dom: &SlabDom, slot: &NodeSlot, label_map: &HashMap<&str, String>) -> String {
+pub(super) fn accessible_label(
+    dom: &SlabDom,
+    slot: &NodeSlot,
+    label_map: &HashMap<&str, String>,
+) -> String {
     if let Some(label) = slot.attr("aria-label") {
         return label.to_owned();
     }
@@ -733,57 +780,4 @@ fn truncate_label(text: &str) -> String {
         return text.to_owned();
     }
     text.chars().take(MAX_LABEL_CHARS).collect()
-}
-
-fn build_wire_entry(
-    dom: &SlabDom,
-    slot: &NodeSlot,
-    parent_slot: u32,
-    ordinal: usize,
-    label_map: &HashMap<&str, String>,
-) -> WireNodeEntry {
-    let parent_ok = if parent_slot == NO_NODE {
-        NO_PARENT_SLOT
-    } else {
-        parent_slot
-    };
-    let y = (ordinal as f32) * 20.0;
-    let value = if is_sensitive_semantic_slot(slot) {
-        slot.value.as_ref().map(|_| "[REDACTED]".to_owned())
-    } else {
-        slot.value.clone()
-    };
-    let aria_disabled = slot
-        .attr("aria-disabled")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let enabled =
-        matches!(slot.kind, NodeKind::Element { .. }).then_some(!slot.disabled && !aria_disabled);
-    let selected = if slot.attr("selected").is_some()
-        || slot.attr("checked").is_some()
-        || slot
-            .attr("aria-selected")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
-        Some(true)
-    } else {
-        None
-    };
-    let expanded = match slot.attr("aria-expanded") {
-        Some(v) if v.eq_ignore_ascii_case("true") => Some(true),
-        Some(v) if v.eq_ignore_ascii_case("false") => Some(false),
-        _ => None,
-    };
-    WireNodeEntry {
-        slot_index: slot.slot_index,
-        slot_generation: slot.generation,
-        parent_slot: parent_ok,
-        role: semantic_role(slot).to_owned(),
-        label: accessible_label(dom, slot, label_map),
-        value,
-        bounds: [0.0, y, 800.0, 20.0],
-        enabled,
-        focused: None,
-        selected,
-        expanded,
-    }
 }
