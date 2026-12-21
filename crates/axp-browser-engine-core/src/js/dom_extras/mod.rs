@@ -3,6 +3,7 @@
 //! `createElementNS`, `setAttributeNS`, `documentElement`, layout metrics, and
 //! `console` methods).
 
+mod attributes;
 mod element;
 mod media_query;
 mod node_ops;

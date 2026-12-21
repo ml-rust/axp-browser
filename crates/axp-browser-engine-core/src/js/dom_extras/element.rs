@@ -19,6 +19,7 @@ use crate::js::iframe::with_doc_dom;
 use crate::js::iframe_lifecycle::is_callable;
 use crate::js::observer::record_attribute_mutation;
 
+use super::attributes::element_get_attributes;
 use super::node_ops::{
     el_clone_node, el_compare_document_position, el_contains, el_insert_adjacent_html,
 };
@@ -171,6 +172,7 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "setAttributeNS",
         Box::new(element_set_attribute_ns),
     )?;
+    define_stateless_accessor(vm, proto, "attributes", Some(element_get_attributes), None)?;
     define_stateless_method(
         vm,
         proto,
@@ -919,6 +921,56 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "true|false|true|true"
+        );
+    }
+
+    #[test]
+    fn element_attributes_named_node_map_and_clear_loop() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="el"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var el = document.createElement("div");
+                el.setAttribute("class", "cm-line");
+                el.setAttribute("dir", "auto");
+                var lenBefore = el.attributes.length;
+                var firstName = el.attributes[0].name;
+                var firstOwner = el.attributes[0].ownerElement === el;
+                var dirVal = el.attributes.getNamedItem("dir").value;
+                var namedDir = el.attributes.dir.value;
+                var itemOne = el.attributes.item(1).name;
+                while (el.attributes.length) {
+                    el.removeAttributeNode(el.attributes[0]);
+                }
+                document.getElementById("out").textContent = [
+                    lenBefore,
+                    firstName,
+                    firstOwner,
+                    dirVal,
+                    namedDir,
+                    itemOne,
+                    el.attributes.length,
+                    el.hasAttributes(),
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval element attributes");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "2|class|true|auto|auto|dir|0|false"
         );
     }
 }
