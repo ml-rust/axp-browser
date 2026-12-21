@@ -70,12 +70,16 @@ fn net_err(message: impl Into<String>) -> HostError {
     }
 }
 
-fn build_network_client(
+pub(crate) fn build_network_client_with_options(
     allow_loopback: bool,
+    proxy_url: Option<&str>,
+    browser_headers: bool,
     jar: Arc<Mutex<CookieJar>>,
 ) -> Result<NetworkClient, String> {
     let mut config = NetworkClientConfig {
         max_body_bytes: MAX_IPC_HTML_BYTES,
+        browser_headers,
+        proxy_url: proxy_url.map(str::to_owned),
         ..NetworkClientConfig::default()
     };
     if allow_loopback {
@@ -86,20 +90,22 @@ fn build_network_client(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn build_default_network_client() -> Result<NetworkClient, String> {
-    build_network_client(false, Arc::new(Mutex::new(CookieJar::new())))
-}
-
-pub(crate) fn build_default_network_client_with_jar(
+fn build_network_client(
+    allow_loopback: bool,
     jar: Arc<Mutex<CookieJar>>,
 ) -> Result<NetworkClient, String> {
-    build_network_client(false, jar)
+    build_network_client_with_options(allow_loopback, None, false, jar)
+}
+
+pub(crate) fn build_default_network_client() -> Result<NetworkClient, String> {
+    build_network_client(false, Arc::new(Mutex::new(CookieJar::new())))
 }
 
 pub(crate) fn build_loopback_network_client() -> Result<NetworkClient, String> {
     build_network_client(true, Arc::new(Mutex::new(CookieJar::new())))
 }
 
+#[cfg(test)]
 pub(crate) fn build_loopback_network_client_with_jar(
     jar: Arc<Mutex<CookieJar>>,
 ) -> Result<NetworkClient, String> {

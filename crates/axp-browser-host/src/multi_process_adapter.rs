@@ -693,6 +693,8 @@ mod tests {
             allow_jit: false,
             open_timeout: Duration::from_secs(1),
             allow_loopback: true,
+            proxy_url: None,
+            browser_headers: false,
         };
         let default_engine = MultiProcessEngine::new(cfg.clone());
         assert_eq!(default_engine.profiles.default_profile_id(), "default");
@@ -717,6 +719,8 @@ mod tests {
             allow_jit: false,
             open_timeout: Duration::from_secs(1),
             allow_loopback: true,
+            proxy_url: None,
+            browser_headers: false,
         };
 
         let engine = MultiProcessEngine::open_persistent(cfg, "work", &storage_path)

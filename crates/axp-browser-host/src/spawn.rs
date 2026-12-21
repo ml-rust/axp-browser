@@ -30,6 +30,10 @@ pub struct ChildRendererConfig {
     pub open_timeout: Duration,
     /// Whether the host adapter may fetch loopback `http://` targets for local fixtures/tests.
     pub allow_loopback: bool,
+    /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
+    pub proxy_url: Option<String>,
+    /// Whether the host network client emits standard browser request headers when absent.
+    pub browser_headers: bool,
 }
 
 /// Handle owning a spawned renderer child process.
@@ -182,9 +186,14 @@ pub async fn spawn_renderer_child_with_profile_and_storage(
     })?
     .map_err(|err| HostError::Ipc(err.to_string()))?;
 
-    let mut adapter =
-        SocketPairAdapter::with_cookie_jar(transport, config.allow_loopback, cookie_jar)
-            .with_profile_id(profile_id);
+    let mut adapter = SocketPairAdapter::with_cookie_jar_and_options(
+        transport,
+        config.allow_loopback,
+        cookie_jar,
+        config.proxy_url.as_deref(),
+        config.browser_headers,
+    )
+    .with_profile_id(profile_id);
     if let Some(storage) = web_storage {
         adapter = adapter.with_web_storage(storage);
     }

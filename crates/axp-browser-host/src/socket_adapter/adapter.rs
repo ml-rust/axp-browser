@@ -13,10 +13,10 @@ use axp_browser_net::{CookieJar, NetworkClient, PartitionedStorage};
 use tokio::sync::{Mutex, oneshot};
 
 use super::net_bridge::{
-    OriginTuple, build_default_network_client, build_default_network_client_with_jar,
-    build_loopback_network_client, build_loopback_network_client_with_jar,
-    build_subresource_headers, check_same_origin_post, execute_host_post, fetch_document_html,
-    fetch_page_subresources_with_limit, parse_origin, require_network_client, should_fetch_url,
+    OriginTuple, build_default_network_client, build_loopback_network_client,
+    build_network_client_with_options, build_subresource_headers, check_same_origin_post,
+    execute_host_post, fetch_document_html, fetch_page_subresources_with_limit, parse_origin,
+    require_network_client, should_fetch_url,
 };
 use super::wire_codec::{
     check_subresource_ack, dispatch_command, expect_navigated, map_ipc, unexpected_or_error,
@@ -125,12 +125,26 @@ impl SocketPairAdapter {
         allow_loopback: bool,
         cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
     ) -> Self {
-        let client = if allow_loopback {
-            build_loopback_network_client_with_jar(cookie_jar)
-        } else {
-            build_default_network_client_with_jar(cookie_jar)
-        };
-        Self::build_with_net_client(transport, client, !allow_loopback)
+        Self::with_cookie_jar_and_options(transport, allow_loopback, cookie_jar, None, false)
+    }
+
+    /// Construct a `SocketPairAdapter` sharing a `CookieJar` with explicit proxy and browser-header options.
+    #[must_use]
+    pub fn with_cookie_jar_and_options(
+        transport: FramedTransport,
+        allow_loopback: bool,
+        cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
+        proxy_url: Option<&str>,
+        browser_headers: bool,
+    ) -> Self {
+        let client = build_network_client_with_options(
+            allow_loopback,
+            proxy_url,
+            browser_headers,
+            cookie_jar,
+        );
+        let fetch_https = !allow_loopback || proxy_url.is_some();
+        Self::build_with_net_client(transport, client, fetch_https)
     }
 
     /// Set the ephemeral profile ID used for cookie partitioning when no persistent
@@ -202,6 +216,26 @@ impl SocketPairAdapter {
     ) -> Result<Self, HostError> {
         transport.handshake_host(build_id).await.map_err(map_ipc)?;
         Ok(Self::with_cookie_jar(transport, allow_loopback, cookie_jar))
+    }
+
+    /// Perform the host handshake and return a `SocketPairAdapter` sharing `cookie_jar`
+    /// with explicit proxy and browser-header options.
+    pub async fn connect_with_cookie_jar_and_options(
+        mut transport: FramedTransport,
+        build_id: &str,
+        allow_loopback: bool,
+        cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
+        proxy_url: Option<&str>,
+        browser_headers: bool,
+    ) -> Result<Self, HostError> {
+        transport.handshake_host(build_id).await.map_err(map_ipc)?;
+        Ok(Self::with_cookie_jar_and_options(
+            transport,
+            allow_loopback,
+            cookie_jar,
+            proxy_url,
+            browser_headers,
+        ))
     }
 
     /// Wrap an already-handshaked Unix stream in non-blocking mode and start the mux reader.
