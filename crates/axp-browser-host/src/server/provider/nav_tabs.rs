@@ -35,6 +35,20 @@ fn validate_navigation_url_scheme(url_str: &str, display_url: &str) -> Result<()
     Ok(())
 }
 
+fn prepare_and_validate_url<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    url: &str,
+) -> Result<String, AxpError> {
+    validate_navigation_url_scheme(url, url)?;
+    let plan = state
+        .subsystems()
+        .prepare_navigation(url, Some(&tab.profile_id))
+        .map_err(map_host_err)?;
+    validate_navigation_url_scheme(&plan.sanitized_url, url)?;
+    Ok(plan.sanitized_url)
+}
+
 fn resolve_nav_target<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab: &TabRecord,
@@ -47,13 +61,8 @@ fn resolve_nav_target<A: EngineAdapter + 'static>(
         )),
         (None, None) => Err(invalid_params("provide either `url` or `history`")),
         (Some(url), None) => {
-            validate_navigation_url_scheme(url, url)?;
-            let plan = state
-                .subsystems()
-                .prepare_navigation(url, Some(&tab.profile_id))
-                .map_err(map_host_err)?;
-            validate_navigation_url_scheme(&plan.sanitized_url, url)?;
-            Ok(NavTarget::Push(plan.sanitized_url))
+            let sanitized = prepare_and_validate_url(state, tab, url)?;
+            Ok(NavTarget::Push(sanitized))
         }
         (None, Some("back")) => {
             let entry = state
@@ -67,8 +76,8 @@ fn resolve_nav_target<A: EngineAdapter + 'static>(
                     tab.tab_id
                 )));
             };
-            validate_navigation_url_scheme(&url, &url)?;
-            Ok(NavTarget::Step(idx, url))
+            let sanitized = prepare_and_validate_url(state, tab, &url)?;
+            Ok(NavTarget::Step(idx, sanitized))
         }
         (None, Some("forward")) => {
             let entry = state
@@ -82,8 +91,8 @@ fn resolve_nav_target<A: EngineAdapter + 'static>(
                     tab.tab_id
                 )));
             };
-            validate_navigation_url_scheme(&url, &url)?;
-            Ok(NavTarget::Step(idx, url))
+            let sanitized = prepare_and_validate_url(state, tab, &url)?;
+            Ok(NavTarget::Step(idx, sanitized))
         }
         (None, Some("reload")) => {
             let url = state
@@ -92,8 +101,8 @@ fn resolve_nav_target<A: EngineAdapter + 'static>(
                 .ok()
                 .and_then(|h| h.current(tab.tab_id))
                 .unwrap_or_else(|| tab.url.clone());
-            validate_navigation_url_scheme(&url, &url)?;
-            Ok(NavTarget::Reload(url))
+            let sanitized = prepare_and_validate_url(state, tab, &url)?;
+            Ok(NavTarget::Reload(sanitized))
         }
         (None, Some(other)) => Err(invalid_params(format!(
             "unsupported history action `{other}`; expected back, forward, or reload"
