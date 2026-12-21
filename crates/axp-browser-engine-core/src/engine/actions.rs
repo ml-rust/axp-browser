@@ -413,26 +413,7 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let Some(slot) = frame.dom.get(slot_index) else {
-            return Err(CoreEngineError::ActionRejected(
-                "target slot missing".to_owned(),
-            ));
-        };
-        if !matches!(
-            &slot.kind,
-            NodeKind::Element { tag } if tag == "input" || tag == "textarea"
-        ) {
-            return Err(CoreEngineError::ActionRejected(
-                "InputText requires an input or textarea node".to_owned(),
-            ));
-        }
-        if slot.disabled || slot.attr("readonly").is_some() {
-            return Err(CoreEngineError::ActionRejected(
-                "target node is disabled or readonly".to_owned(),
-            ));
-        }
-
-        let slot_gen = slot.generation;
+        let (slot_gen, _) = super::actions_form::validate_text_target(&frame.dom, slot_index)?;
         frame.dom.set_value(slot_index, text.clone());
         record_ime_sequence(frame, &text);
         let origin = normalized_origin(&frame.url);
