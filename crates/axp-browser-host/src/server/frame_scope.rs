@@ -554,4 +554,225 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn observe_emits_consistent_metadata_for_root_and_child_nodes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_adapter, state, tab_id) = setup_child_frame_state().await?;
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+        let obs_out = handle_observe(&state, &json!({ "tab_id": tab_id }), ctx).await?;
+        let obs_val = obs_out.result.ok_or("missing observe result")?;
+        let nodes = obs_val["nodes"].as_array().ok_or("missing nodes array")?;
+        assert_eq!(nodes.len(), 2);
+
+        for (node, expected_frame, expected_origin) in [(&nodes[0], 1, 1), (&nodes[1], 2, 2)] {
+            assert_eq!(node["frame_id"], expected_frame);
+            assert_eq!(node["origin_id"], expected_origin);
+            let obj = node.as_object().ok_or("node must be object")?;
+            for key in ["enabled", "focused", "selected", "expanded"] {
+                assert!(obj.contains_key(key), "missing metadata key `{key}`");
+            }
+        }
+        assert_eq!(nodes[0]["enabled"], false);
+        assert_eq!(nodes[0]["expanded"], true);
+        assert_eq!(nodes[1]["enabled"], true);
+        assert_eq!(nodes[1]["selected"], true);
+        Ok(())
+    }
+
+    struct StallingChildAdapter;
+
+    impl EngineAdapter for StallingChildAdapter {
+        async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
+            Ok(NavigatedState {
+                tab_id,
+                frame_id: 1,
+                origin_id: 1,
+                document_epoch: 1,
+                url: url.to_owned(),
+            })
+        }
+        async fn navigate(
+            &self,
+            tab_id: u64,
+            _f: u64,
+            url: &str,
+        ) -> Result<NavigatedState, HostError> {
+            self.open_url(tab_id, url).await
+        }
+        async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
+            if frame_id == 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            Ok(WatermarkState {
+                frame_id,
+                document_epoch: 1,
+                mutation_seq: 1,
+                cursor: 1,
+            })
+        }
+        async fn wait_settled(
+            &self,
+            frame_id: u64,
+            _q: u64,
+            _m: u64,
+        ) -> Result<SettledState, HostError> {
+            Ok(SettledState {
+                frame_id,
+                document_epoch: 1,
+                mutation_seq: 1,
+                cursor: 1,
+                settled: true,
+            })
+        }
+        async fn observe(
+            &self,
+            frame_id: u64,
+            _since: Option<u64>,
+            _max: u32,
+        ) -> Result<WireObservation, HostError> {
+            if frame_id == 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            Ok(WireObservation::Patch(WireProjectionPatch {
+                frame_id,
+                origin_id: frame_id,
+                document_epoch: 1,
+                cursor: 1,
+                mutation_seq: 1,
+                is_snapshot: true,
+                nodes: vec![WireNodeEntry {
+                    slot_index: 1,
+                    slot_generation: 1,
+                    parent_slot: NO_PARENT_SLOT,
+                    role: "button".to_owned(),
+                    label: format!("Btn-{frame_id}"),
+                    value: None,
+                    bounds: [0.0, 0.0, 40.0, 20.0],
+                    enabled: Some(true),
+                    focused: Some(false),
+                    selected: Some(false),
+                    expanded: None,
+                }],
+                removed_slots: Vec::new(),
+                geometry_scroll_deltas: Vec::new(),
+            }))
+        }
+        async fn find(
+            &self,
+            frame_id: u64,
+            _q: &str,
+            _l: u32,
+        ) -> Result<Vec<WireNodeRef>, HostError> {
+            if frame_id == 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            Ok(vec![WireNodeRef {
+                frame_id,
+                origin_id: frame_id,
+                document_epoch: 1,
+                slot_index: 1,
+                slot_generation: 1,
+            }])
+        }
+        async fn act(&self, _req: ActRequest) -> Result<ActionResult, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+        async fn push_control_generation(&self, g: u64) -> Result<u64, HostError> {
+            Ok(g)
+        }
+        async fn capture(&self, _f: u64, _w: u32, _h: u32) -> Result<CaptureResult, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+        async fn send_input(&self, _f: u64, _e: WireInputEvent) -> Result<InputResult, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+        async fn query_devtools(&self, _f: u64) -> Result<DevToolsSnapshot, HostError> {
+            Ok(DevToolsSnapshot::default())
+        }
+        async fn close(&self, _t: u64) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_child_frame_times_out_without_blocking_healthy_frames()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = Arc::new(BrowserServerState::with_options(
+            Arc::new(StallingChildAdapter),
+            BrowserServerOptions {
+                enforce_agent_grants: false,
+                ..BrowserServerOptions::default()
+            },
+        )?);
+        let opened = handle_open(&state, &json!({ "url": "https://example.test/root" })).await?;
+        let tab_id = opened.result.ok_or("missing open result")?["tab_id"]
+            .as_u64()
+            .ok_or("missing tab_id")?;
+        if let Ok(mut tree) = state.frame_tree.lock() {
+            for (frame_id, pid, origin_id) in [(2u64, 9002u32, 2u64), (3u64, 9003u32, 3u64)] {
+                tree.attach_child_frame(
+                    frame_id,
+                    FrameEntry {
+                        tab_id,
+                        parent_frame_id: Some(1),
+                        renderer_pid: pid,
+                        origin_id,
+                        document_epoch: 1,
+                        surface_id: None,
+                        parent_clip_rect: RectF32 {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 100.0,
+                            height: 100.0,
+                        },
+                        transform_2d: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                        z_order: 1,
+                        visible: true,
+                    },
+                )?;
+            }
+        }
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+        let obs_val = handle_observe(&state, &json!({ "tab_id": tab_id }), ctx)
+            .await?
+            .result
+            .ok_or("missing observe result")?;
+        let obs_nodes = obs_val["nodes"].as_array().ok_or("missing nodes")?;
+        assert_eq!(obs_nodes.len(), 2, "healthy root + child 2 must return");
+        assert_eq!(obs_nodes[0]["frame_id"], 1);
+        assert_eq!(obs_nodes[1]["frame_id"], 2);
+
+        let find_val = handle_find(&state, &json!({ "tab_id": tab_id, "query": "btn" }))
+            .await?
+            .result
+            .ok_or("missing find result")?;
+        assert_eq!(find_val["matches"].as_array().map(Vec::len), Some(2));
+
+        let query_val =
+            crate::server::provider::query::handle_query(&state, &json!({ "tab": tab_id }))
+                .await?
+                .result
+                .ok_or("missing query result")?;
+        assert_eq!(query_val["rows"].as_array().map(Vec::len), Some(2));
+        Ok(())
+    }
 }

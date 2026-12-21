@@ -1,6 +1,7 @@
 //! Structured bounded `browser.query` capability handler.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireNodeEntry, WireObservation};
 use axp_browser_projection::{
@@ -12,7 +13,10 @@ use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Map, Value, json};
 
 use crate::adapter::EngineAdapter;
-use crate::server::provider::observe_cache::fetch_consistent_observation;
+use crate::cache::ObserveConsistency;
+use crate::server::provider::observe_cache::{
+    fetch_child_observations, fetch_consistent_observation,
+};
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u64, require_u64,
 };
@@ -23,7 +27,7 @@ const MAX_QUERY_SELECT_FIELDS: usize = 32;
 const MAX_QUERY_STRING_BYTES: usize = 1024;
 
 pub(crate) async fn handle_query<A: EngineAdapter + 'static>(
-    state: &BrowserServerState<A>,
+    state: &Arc<BrowserServerState<A>>,
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     let tab_id = require_u64(params, "tab")?;
@@ -78,7 +82,7 @@ struct SubtreeQueryResult {
 }
 
 async fn run_subtree_query<A: EngineAdapter + 'static>(
-    state: &BrowserServerState<A>,
+    state: &Arc<BrowserServerState<A>>,
     tab: &crate::server::state::TabRecord,
     tab_id: u64,
     query: &SemanticQuery,
@@ -90,13 +94,31 @@ async fn run_subtree_query<A: EngineAdapter + 'static>(
     let mut root_rev = tab.mutation_seq;
     let mut snapshot_truncated = false;
 
-    for frame_id in state.tab_subtree_frames(tab.root_frame_id) {
-        let obs = fetch_consistent_observation(state, tab_id, frame_id, MAX_NODES_PER_PATCH as u32)
+    let frame_ids = state.tab_subtree_frames(tab.root_frame_id);
+    let root_obs =
+        fetch_consistent_observation(state, tab_id, tab.root_frame_id, MAX_NODES_PER_PATCH as u32)
             .await?;
+    let mut ordered_obs = vec![(true, root_obs)];
+    let child_ids: Vec<u64> = frame_ids.into_iter().skip(1).collect();
+    if !child_ids.is_empty() {
+        for obs in fetch_child_observations(
+            state,
+            tab_id,
+            child_ids,
+            MAX_NODES_PER_PATCH as u32,
+            ObserveConsistency::Consistent,
+        )
+        .await
+        {
+            ordered_obs.push((false, obs));
+        }
+    }
+
+    for (is_root, obs) in ordered_obs {
         let patch = match obs {
             WireObservation::Patch(patch) => patch,
             WireObservation::ResetRequired { .. } => {
-                if frame_id == tab.root_frame_id {
+                if is_root {
                     return Ok(None);
                 }
                 continue;
@@ -106,7 +128,7 @@ async fn run_subtree_query<A: EngineAdapter + 'static>(
                 mutation_seq,
                 ..
             } => {
-                if frame_id == tab.root_frame_id {
+                if is_root {
                     state
                         .update_tab_watermark(
                             tab_id,
@@ -120,7 +142,7 @@ async fn run_subtree_query<A: EngineAdapter + 'static>(
                 continue;
             }
         };
-        if frame_id == tab.root_frame_id {
+        if is_root {
             root_epoch = patch.document_epoch;
             root_rev = patch.mutation_seq;
             state
@@ -135,38 +157,17 @@ async fn run_subtree_query<A: EngineAdapter + 'static>(
         if patch.nodes.len() >= MAX_NODES_PER_PATCH {
             snapshot_truncated = true;
         }
-        let remaining = query.limit.saturating_sub(rows.len());
-        if remaining == 0 {
-            truncated = true;
+        let done = append_patch_query_rows(
+            state,
+            tab_id,
+            &patch,
+            query,
+            &mut rows,
+            &mut scanned,
+            &mut truncated,
+        )?;
+        if done {
             break;
-        }
-        let frame_items: Vec<ProjectedItem> = patch.nodes.iter().map(wire_node_to_item).collect();
-        let mut frame_query = query.clone();
-        frame_query.limit = remaining;
-        let plan = execute_query(&frame_items, &frame_query)
-            .map_err(|err| invalid_params(err.to_string()))?;
-        scanned = scanned.saturating_add(plan.scanned);
-        truncated |= plan.truncated;
-        for row in plan.rows {
-            let opaque_ref = state
-                .seal_ref(
-                    tab_id,
-                    patch.frame_id,
-                    patch.origin_id,
-                    patch.document_epoch,
-                    row.slot_index,
-                    row.generation,
-                )
-                .map_err(map_host_err)?;
-            let mut obj = Map::with_capacity(row.fields.len().saturating_add(1));
-            for (key, val) in row.fields {
-                if key == "ref" {
-                    continue;
-                }
-                obj.insert(key, Value::String(val));
-            }
-            obj.insert("ref".to_owned(), Value::String(opaque_ref));
-            rows.push(Value::Object(obj));
         }
     }
     Ok(Some(SubtreeQueryResult {
@@ -177,6 +178,51 @@ async fn run_subtree_query<A: EngineAdapter + 'static>(
         root_rev,
         snapshot_truncated,
     }))
+}
+
+fn append_patch_query_rows<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab_id: u64,
+    patch: &axp_browser_ipc::WireProjectionPatch,
+    query: &SemanticQuery,
+    rows: &mut Vec<Value>,
+    scanned: &mut usize,
+    truncated: &mut bool,
+) -> Result<bool, AxpError> {
+    let remaining = query.limit.saturating_sub(rows.len());
+    if remaining == 0 {
+        *truncated = true;
+        return Ok(true);
+    }
+    let frame_items: Vec<ProjectedItem> = patch.nodes.iter().map(wire_node_to_item).collect();
+    let mut frame_query = query.clone();
+    frame_query.limit = remaining;
+    let plan =
+        execute_query(&frame_items, &frame_query).map_err(|err| invalid_params(err.to_string()))?;
+    *scanned = scanned.saturating_add(plan.scanned);
+    *truncated |= plan.truncated;
+    for row in plan.rows {
+        let opaque_ref = state
+            .seal_ref(
+                tab_id,
+                patch.frame_id,
+                patch.origin_id,
+                patch.document_epoch,
+                row.slot_index,
+                row.generation,
+            )
+            .map_err(map_host_err)?;
+        let mut obj = Map::with_capacity(row.fields.len().saturating_add(1));
+        for (key, val) in row.fields {
+            if key == "ref" {
+                continue;
+            }
+            obj.insert(key, Value::String(val));
+        }
+        obj.insert("ref".to_owned(), Value::String(opaque_ref));
+        rows.push(Value::Object(obj));
+    }
+    Ok(false)
 }
 
 fn wire_node_to_item(node: &WireNodeEntry) -> ProjectedItem {

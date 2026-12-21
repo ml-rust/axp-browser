@@ -386,6 +386,7 @@ mod tests {
     #[tokio::test]
     async fn agent_grants_enforced_when_enabled_and_revoked() {
         let (state, dir) = make_state("grants");
+        let state = Arc::new(state);
         let sid = state.session_id();
         state.subsystems().set_enforce_agent_grants(true);
 

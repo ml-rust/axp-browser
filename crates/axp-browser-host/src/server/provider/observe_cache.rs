@@ -1,13 +1,131 @@
 //! Shared `ObservationCache` helpers and 80/20 head/tail retention for `observe` and `query`.
 
-use axp_browser_ipc::WireObservation;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axp_browser_ipc::{WireNodeEntry, WireNodeRef, WireObservation};
 use axp_core::Error as AxpError;
+use serde_json::{Value, json};
+use tokio::task::JoinSet;
 
 use crate::adapter::EngineAdapter;
-use crate::cache::DEFAULT_CONFIRM_REVISION_TIMEOUT;
+use crate::cache::{DEFAULT_CONFIRM_REVISION_TIMEOUT, ObserveConsistency};
 use crate::error::HostError;
 use crate::server::provider::schemas::map_host_err;
 use crate::server::state::BrowserServerState;
+
+/// Per-frame deadline applied when fanning out `observe`, `find`, or `query` to child frames.
+pub(super) const CHILD_FRAME_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Format a root or child projected node with full semantic and frame identity metadata.
+pub(super) fn format_observed_node_json(
+    opaque_ref: String,
+    frame_id: u64,
+    origin_id: u64,
+    node: &WireNodeEntry,
+) -> Value {
+    json!({
+        "opaque_ref": opaque_ref,
+        "frame_id": frame_id,
+        "origin_id": origin_id,
+        "role": node.role,
+        "label": node.label,
+        "value": node.value,
+        "bounds": node.bounds,
+        "enabled": node.enabled,
+        "focused": node.focused,
+        "selected": node.selected,
+        "expanded": node.expanded,
+    })
+}
+
+/// Fetch child-frame observations concurrently with [`CHILD_FRAME_TIMEOUT`] per frame.
+///
+/// Preserves deterministic BFS frame order and skips timed-out or errored child frames.
+pub(super) async fn fetch_child_observations<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+    tab_id: u64,
+    frame_ids: Vec<u64>,
+    max_nodes: u32,
+    consistency: ObserveConsistency,
+) -> Vec<WireObservation> {
+    let mut set = JoinSet::new();
+    for (idx, frame_id) in frame_ids.into_iter().enumerate() {
+        let state = Arc::clone(state);
+        set.spawn(async move {
+            let fut = async {
+                match consistency {
+                    ObserveConsistency::Cached => {
+                        fetch_cached_observation(&state, tab_id, frame_id, max_nodes).await
+                    }
+                    ObserveConsistency::Consistent | ObserveConsistency::Settled => {
+                        fetch_consistent_observation(&state, tab_id, frame_id, max_nodes).await
+                    }
+                }
+            };
+            tokio::time::timeout(CHILD_FRAME_TIMEOUT, fut)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|obs| (idx, obs))
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(item)) = joined {
+            results.push(item);
+        }
+    }
+    results.sort_by_key(|(idx, _)| *idx);
+    results.into_iter().map(|(_, obs)| obs).collect()
+}
+
+/// Fan out `find` across root and child frames concurrently with [`CHILD_FRAME_TIMEOUT`].
+///
+/// Propagates non-timeout errors from `root_frame_id`; skips stalled or errored child frames.
+pub(super) async fn fetch_subtree_find_refs<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+    root_frame_id: u64,
+    frame_ids: Vec<u64>,
+    query: String,
+    limit: u32,
+) -> Result<Vec<WireNodeRef>, AxpError> {
+    let mut set = JoinSet::new();
+    for (idx, frame_id) in frame_ids.into_iter().enumerate() {
+        let state = Arc::clone(state);
+        let query = query.clone();
+        set.spawn(async move {
+            let res = tokio::time::timeout(
+                CHILD_FRAME_TIMEOUT,
+                state.adapter().find(frame_id, &query, limit),
+            )
+            .await;
+            (idx, frame_id == root_frame_id, res)
+        });
+    }
+    let mut collected: Vec<(usize, Vec<WireNodeRef>)> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        let Ok((idx, is_root, outcome)) = joined else {
+            continue;
+        };
+        match outcome {
+            Ok(Ok(refs)) => collected.push((idx, refs)),
+            Ok(Err(err)) if is_root => return Err(map_host_err(err)),
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    collected.sort_by_key(|(idx, _)| *idx);
+    let mut out = Vec::new();
+    let max_matches = limit as usize;
+    for (_, refs) in collected {
+        let remaining = max_matches.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        out.extend(refs.into_iter().take(remaining));
+    }
+    Ok(out)
+}
 
 pub(super) fn cache_if_patch<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,

@@ -24,7 +24,8 @@ use crate::server::provider::fill_secret::{
     REDACTED_SECRET_DETAIL, REDACTED_SECRET_FAILED_DETAIL, resolve_act_op,
 };
 use crate::server::provider::observe_cache::{
-    apply_head_tail_budget, cache_if_patch, fetch_cached_observation, fetch_consistent_observation,
+    apply_head_tail_budget, cache_if_patch, fetch_cached_observation, fetch_child_observations,
+    fetch_consistent_observation, fetch_subtree_find_refs, format_observed_node_json,
     invalidate_frame_cache,
 };
 use crate::server::provider::schemas::{
@@ -117,7 +118,7 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
 }
 
 pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
-    state: &BrowserServerState<A>,
+    state: &Arc<BrowserServerState<A>>,
     params: &Value,
     ctx: InvocationContext,
 ) -> Result<InProcessOutput, AxpError> {
@@ -168,20 +169,15 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
     if since_cursor.is_none()
         && let WireObservation::Patch(_) = &observation
     {
-        for child_id in state
+        let child_ids: Vec<u64> = state
             .tab_subtree_frames(tab.root_frame_id)
             .into_iter()
             .skip(1)
+            .collect();
+        for child_obs in
+            fetch_child_observations(state, tab_id, child_ids, max_nodes, consistency).await
         {
-            let child_obs = match consistency {
-                ObserveConsistency::Cached => {
-                    fetch_cached_observation(state, tab_id, child_id, max_nodes).await
-                }
-                ObserveConsistency::Consistent | ObserveConsistency::Settled => {
-                    fetch_consistent_observation(state, tab_id, child_id, max_nodes).await
-                }
-            };
-            if let Ok(WireObservation::Patch(patch)) = child_obs {
+            if let WireObservation::Patch(patch) = child_obs {
                 for node in &patch.nodes {
                     if let Ok(opaque_ref) = state.seal_ref(
                         tab_id,
@@ -191,13 +187,12 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
                         node.slot_index,
                         node.slot_generation,
                     ) {
-                        extra_nodes.push(json!({
-                            "opaque_ref": opaque_ref,
-                            "role": node.role,
-                            "label": node.label,
-                            "value": node.value,
-                            "bounds": node.bounds,
-                        }));
+                        extra_nodes.push(format_observed_node_json(
+                            opaque_ref,
+                            patch.frame_id,
+                            patch.origin_id,
+                            node,
+                        ));
                     }
                 }
             }
@@ -347,13 +342,12 @@ async fn format_observe_output<A: EngineAdapter + 'static>(
                         node.slot_generation,
                     )
                     .map_err(map_host_err)?;
-                nodes.push(json!({
-                    "opaque_ref": opaque_ref,
-                    "role": node.role,
-                    "label": node.label,
-                    "value": node.value,
-                    "bounds": node.bounds,
-                }));
+                nodes.push(format_observed_node_json(
+                    opaque_ref,
+                    patch.frame_id,
+                    patch.origin_id,
+                    node,
+                ));
             }
             nodes.extend(extra_nodes);
             let (nodes, truncated_count) = apply_head_tail_budget(nodes, max_nodes);
@@ -377,7 +371,7 @@ async fn format_observe_output<A: EngineAdapter + 'static>(
 }
 
 pub(crate) async fn handle_find<A: EngineAdapter + 'static>(
-    state: &BrowserServerState<A>,
+    state: &Arc<BrowserServerState<A>>,
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     let tab_id = require_u64(params, "tab_id")?;
@@ -386,35 +380,27 @@ pub(crate) async fn handle_find<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     check_semantic_access(state, &tab, BROWSER_FIND)?;
 
-    let mut matches = Vec::new();
-    let max_matches = limit as usize;
-    for frame_id in state.tab_subtree_frames(tab.root_frame_id) {
-        if matches.len() >= max_matches {
-            break;
-        }
-        let remaining = (max_matches - matches.len()) as u32;
-        let refs = state
-            .adapter()
-            .find(frame_id, query, remaining)
-            .await
+    let frame_ids = state.tab_subtree_frames(tab.root_frame_id);
+    let refs =
+        fetch_subtree_find_refs(state, tab.root_frame_id, frame_ids, query.to_owned(), limit)
+            .await?;
+    let mut matches = Vec::with_capacity(refs.len());
+    for node_ref in &refs {
+        let opaque_ref = state
+            .seal_ref(
+                tab_id,
+                node_ref.frame_id,
+                node_ref.origin_id,
+                node_ref.document_epoch,
+                node_ref.slot_index,
+                node_ref.slot_generation,
+            )
             .map_err(map_host_err)?;
-        for node_ref in &refs {
-            let opaque_ref = state
-                .seal_ref(
-                    tab_id,
-                    node_ref.frame_id,
-                    node_ref.origin_id,
-                    node_ref.document_epoch,
-                    node_ref.slot_index,
-                    node_ref.slot_generation,
-                )
-                .map_err(map_host_err)?;
-            matches.push(json!({
-                "opaque_ref": opaque_ref,
-                "slot_index": node_ref.slot_index,
-                "slot_generation": node_ref.slot_generation,
-            }));
-        }
+        matches.push(json!({
+            "opaque_ref": opaque_ref,
+            "slot_index": node_ref.slot_index,
+            "slot_generation": node_ref.slot_generation,
+        }));
     }
     let total_count = matches.len();
     InProcessOutput::json(&json!({
