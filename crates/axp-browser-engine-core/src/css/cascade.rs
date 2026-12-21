@@ -35,6 +35,17 @@ pub fn compute_styles_with_media(dom: &SlabDom, env: &MediaEnv) -> StyleMap {
     compute_styles_with_cosmetic(dom, env, &[])
 }
 
+/// Compute cascaded styles for every live node in `dom` against `env`, parsing
+/// `extra_css` stylesheets after in-document `<style>` elements without cloning `dom`.
+#[must_use]
+pub fn compute_styles_with_media_and_extra(
+    dom: &SlabDom,
+    env: &MediaEnv,
+    extra_css: &[&str],
+) -> StyleMap {
+    compute_styles_with_state_and_extra(dom, env, &[], &InteractionState::default(), extra_css)
+}
+
 /// Compute cascaded styles for every live node in `dom` against `env`, applying
 /// author-unmodifiable cosmetic hiding selectors (`display: none !important`).
 #[must_use]
@@ -55,6 +66,16 @@ pub fn compute_styles_with_state(
     cosmetic_selectors: &[String],
     state: &InteractionState,
 ) -> StyleMap {
+    compute_styles_with_state_and_extra(dom, env, cosmetic_selectors, state, &[])
+}
+
+fn compute_styles_with_state_and_extra(
+    dom: &SlabDom,
+    env: &MediaEnv,
+    cosmetic_selectors: &[String],
+    state: &InteractionState,
+    extra_css: &[&str],
+) -> StyleMap {
     let mut rules = Vec::new();
     let mut layers = LayerRegistry::default();
     let mut properties = PropertyRegistry::new();
@@ -63,7 +84,11 @@ pub fn compute_styles_with_state(
     let mut next_order = 0usize;
     let mut style_texts = Vec::new();
     collect_style_texts(dom, dom.document_slot(), &mut style_texts, 0);
-    for css in style_texts {
+    for css in style_texts
+        .iter()
+        .map(String::as_str)
+        .chain(extra_css.iter().copied())
+    {
         let mut pctx = ParseContext {
             env,
             layers: &mut layers,
@@ -73,7 +98,7 @@ pub fn compute_styles_with_state(
             out: &mut rules,
             next_order: &mut next_order,
         };
-        parse_stylesheet(&css, &mut pctx);
+        parse_stylesheet(css, &mut pctx);
     }
 
     let cctx = CascadeContext {
