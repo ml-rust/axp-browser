@@ -5,6 +5,7 @@ use vello_cpu::kurbo::{BezPath, PathEl, Point, Rect as KRect, Stroke};
 use vello_cpu::peniko::ImageAlphaType;
 use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 
+use super::blend::{box_blur_alpha, composite_buffer};
 use super::color::rgba_to_alpha_color_with_alpha;
 use super::types::{
     CanvasCompositeOp, CanvasGradient, CanvasPaintStyle, CanvasPattern, ClipRect, MAX_PATH_ELEMENTS,
@@ -256,6 +257,76 @@ fn emit_dashed_segment(
     }
 }
 
+/// Rasterize a sequence of [`DrawOp`]s into `dst` (RGBA8, `width x height`),
+/// batching contiguous `SourceOver` solid-color unshadowed ops sharing a clip.
+pub(crate) fn render_draw_ops(dst: &mut [u8], width: u32, height: u32, ops: &[DrawOp]) {
+    let mut i = 0;
+    while i < ops.len() {
+        let first = &ops[i];
+        if !is_batchable_solid_op(first) {
+            render_draw_op(dst, width, height, first);
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < ops.len() && is_batchable_solid_op(&ops[end]) && same_clip(first, &ops[end]) {
+            end += 1;
+        }
+        render_solid_batch(dst, width, height, &ops[i..end]);
+        i = end;
+    }
+}
+
+fn is_batchable_solid_op(op: &DrawOp) -> bool {
+    op.composite_op == CanvasCompositeOp::SourceOver
+        && matches!(op.paint, CanvasPaintStyle::Solid(_))
+        && op.shadow.is_none()
+}
+
+fn same_clip(a: &DrawOp, b: &DrawOp) -> bool {
+    a.clip_rect == b.clip_rect
+        && a.clip_paths.len() == b.clip_paths.len()
+        && a.clip_paths
+            .iter()
+            .zip(b.clip_paths.iter())
+            .all(|(p, q)| p.elements() == q.elements())
+}
+
+fn is_full_canvas_clip(clip_rect: ClipRect, width: u32, height: u32) -> bool {
+    clip_rect.x0 <= 0.0
+        && clip_rect.y0 <= 0.0
+        && clip_rect.x1 >= f64::from(width)
+        && clip_rect.y1 >= f64::from(height)
+}
+
+fn render_solid_batch(dst: &mut [u8], width: u32, height: u32, batch: &[DrawOp]) {
+    let Some(first) = batch.first() else {
+        return;
+    };
+    let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(width), u16::try_from(height)) else {
+        return;
+    };
+    let mut ctx = RenderContext::new(w_u16, h_u16);
+    for op in batch {
+        if let CanvasPaintStyle::Solid(rgba) = op.paint {
+            let color = rgba_to_alpha_color_with_alpha(rgba, op.global_alpha);
+            encode_geometry_solid(&mut ctx, &op.geometry, color);
+        }
+    }
+    let mut layer = finish_render_context(ctx, w_u16, h_u16);
+    if !first.clip_paths.is_empty() || !is_full_canvas_clip(first.clip_rect, width, height) {
+        let clip_mask = build_clip_mask(w_u16, h_u16, &first.clip_paths);
+        apply_clip(
+            &mut layer,
+            width,
+            height,
+            first.clip_rect,
+            clip_mask.as_deref(),
+        );
+    }
+    composite_buffer(&layer, dst, CanvasCompositeOp::SourceOver);
+}
+
 /// Rasterize a single [`DrawOp`] and composite it into `dst` (RGBA8, `width x height`).
 pub(crate) fn render_draw_op(dst: &mut [u8], width: u32, height: u32, op: &DrawOp) {
     let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(width), u16::try_from(height)) else {
@@ -425,13 +496,7 @@ fn rasterize_geometry_mask(w_u16: u16, h_u16: u16, geom: &DrawGeometry) -> Vec<u
     rasterize_geometry_solid(w_u16, h_u16, geom, white)
 }
 
-fn rasterize_geometry_solid(
-    w_u16: u16,
-    h_u16: u16,
-    geom: &DrawGeometry,
-    color: AlphaColor<Srgb>,
-) -> Vec<u8> {
-    let mut ctx = RenderContext::new(w_u16, h_u16);
+fn encode_geometry_solid(ctx: &mut RenderContext, geom: &DrawGeometry, color: AlphaColor<Srgb>) {
     match geom {
         DrawGeometry::FillRect(rect) => {
             ctx.set_paint(color);
@@ -452,6 +517,9 @@ fn rasterize_geometry_solid(
             ctx.stroke_path(path);
         }
     }
+}
+
+fn finish_render_context(mut ctx: RenderContext, w_u16: u16, h_u16: u16) -> Vec<u8> {
     ctx.flush();
     let mut target = Pixmap::new(w_u16, h_u16);
     let mut resources = Resources::new();
@@ -464,6 +532,17 @@ fn rasterize_geometry_solid(
         },
     );
     target.take_rgba8(ImageAlphaType::Alpha)
+}
+
+fn rasterize_geometry_solid(
+    w_u16: u16,
+    h_u16: u16,
+    geom: &DrawGeometry,
+    color: AlphaColor<Srgb>,
+) -> Vec<u8> {
+    let mut ctx = RenderContext::new(w_u16, h_u16);
+    encode_geometry_solid(&mut ctx, geom, color);
+    finish_render_context(ctx, w_u16, h_u16)
 }
 
 fn shade_gradient(
@@ -619,121 +698,5 @@ fn apply_clip(
                 }
             }
         }
-    }
-}
-
-fn box_blur_alpha(src: &[u8], width: u32, height: u32, radius: usize) -> Vec<u8> {
-    if radius == 0 || width == 0 || height == 0 {
-        return src.to_vec();
-    }
-    let w = width as usize;
-    let h = height as usize;
-    let r = radius as isize;
-    let mut tmp = vec![0u8; src.len()];
-    let mut out = vec![0u8; src.len()];
-
-    for y in 0..h {
-        for x in 0..w {
-            let mut sum = 0u32;
-            let mut count = 0u32;
-            for dx in -r..=r {
-                let sx = x as isize + dx;
-                if sx >= 0 && sx < w as isize {
-                    sum += u32::from(src[(y * w + sx as usize) * 4 + 3]);
-                    count += 1;
-                }
-            }
-            tmp[(y * w + x) * 4 + 3] = (sum / count.max(1)) as u8;
-        }
-    }
-
-    for y in 0..h {
-        for x in 0..w {
-            let mut sum = 0u32;
-            let mut count = 0u32;
-            for dy in -r..=r {
-                let sy = y as isize + dy;
-                if sy >= 0 && sy < h as isize {
-                    sum += u32::from(tmp[(sy as usize * w + x) * 4 + 3]);
-                    count += 1;
-                }
-            }
-            out[(y * w + x) * 4 + 3] = (sum / count.max(1)) as u8;
-        }
-    }
-    out
-}
-
-/// Composite `src` RGBA8 layer into `dst` RGBA8 buffer using `op`.
-pub(crate) fn composite_buffer(src: &[u8], dst: &mut [u8], op: CanvasCompositeOp) {
-    if op == CanvasCompositeOp::Copy {
-        let len = src.len().min(dst.len());
-        dst[..len].copy_from_slice(&src[..len]);
-        return;
-    }
-    for (s_px, d_px) in src
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let blended = blend_pixel(*s_px, *d_px, op);
-        d_px.copy_from_slice(&blended);
-    }
-}
-
-fn blend_pixel(src: [u8; 4], dst: [u8; 4], op: CanvasCompositeOp) -> [u8; 4] {
-    let sa = f32::from(src[3]) / 255.0;
-    let da = f32::from(dst[3]) / 255.0;
-    let s = [
-        f32::from(src[0]) / 255.0,
-        f32::from(src[1]) / 255.0,
-        f32::from(src[2]) / 255.0,
-    ];
-    let d = [
-        f32::from(dst[0]) / 255.0,
-        f32::from(dst[1]) / 255.0,
-        f32::from(dst[2]) / 255.0,
-    ];
-    let (fa, fb) = porter_duff_factors(sa, da, op);
-    let out_a = (sa * fa + da * fb).clamp(0.0, 1.0);
-    if out_a <= 1e-6 {
-        return [0, 0, 0, 0];
-    }
-    let mut out = [0u8; 4];
-    for ch in 0..3 {
-        let premul = match op {
-            CanvasCompositeOp::Multiply => {
-                sa * (1.0 - da) * s[ch] + da * (1.0 - sa) * d[ch] + sa * da * (s[ch] * d[ch])
-            }
-            CanvasCompositeOp::Screen => {
-                let scr = s[ch] + d[ch] - s[ch] * d[ch];
-                sa * (1.0 - da) * s[ch] + da * (1.0 - sa) * d[ch] + sa * da * scr
-            }
-            CanvasCompositeOp::Lighter => (sa * s[ch] + da * d[ch]).clamp(0.0, 1.0),
-            _ => sa * fa * s[ch] + da * fb * d[ch],
-        };
-        let straight = (premul / out_a).clamp(0.0, 1.0);
-        out[ch] = (straight * 255.0).round() as u8;
-    }
-    out[3] = (out_a * 255.0).round() as u8;
-    out
-}
-
-fn porter_duff_factors(sa: f32, da: f32, op: CanvasCompositeOp) -> (f32, f32) {
-    match op {
-        CanvasCompositeOp::SourceOver | CanvasCompositeOp::Multiply | CanvasCompositeOp::Screen => {
-            (1.0, 1.0 - sa)
-        }
-        CanvasCompositeOp::SourceIn => (da, 0.0),
-        CanvasCompositeOp::SourceOut => (1.0 - da, 0.0),
-        CanvasCompositeOp::SourceAtop => (da, 1.0 - sa),
-        CanvasCompositeOp::DestinationOver => (1.0 - da, 1.0),
-        CanvasCompositeOp::DestinationIn => (0.0, sa),
-        CanvasCompositeOp::DestinationOut => (0.0, 1.0 - sa),
-        CanvasCompositeOp::DestinationAtop => (1.0 - da, sa),
-        CanvasCompositeOp::Lighter => (1.0, 1.0),
-        CanvasCompositeOp::Copy => (1.0, 0.0),
-        CanvasCompositeOp::Xor => (1.0 - da, 1.0 - sa),
     }
 }

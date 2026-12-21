@@ -4,6 +4,7 @@
 
 mod abort_sched;
 mod canvas;
+mod canvas_image;
 mod channel;
 mod collections;
 mod eme;

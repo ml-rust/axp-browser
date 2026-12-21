@@ -381,13 +381,16 @@ pub(crate) fn notify_custom_elements_connected(
     parent: ElementHandle,
     roots: &[ElementHandle],
 ) -> EcmaResult<()> {
+    let has_def = get_vm_data::<CustomElementRegistry>(vm).is_some_and(|r| {
+        !r.definitions.is_empty() && r.definitions.keys().any(|(d, _)| *d == parent.doc_id)
+    });
+    if !has_def {
+        return Ok(());
+    }
     let connected = with_doc_dom(vm, parent.doc_id, |s| {
         is_node_connected(&s.dom, parent.slot)
     })?;
-    if !connected
-        || !get_vm_data::<CustomElementRegistry>(vm)
-            .is_some_and(|r| r.definitions.keys().any(|(d, _)| *d == parent.doc_id))
-    {
+    if !connected {
         return Ok(());
     }
     let targets = with_doc_dom(vm, parent.doc_id, |s| {

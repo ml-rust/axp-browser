@@ -3,20 +3,23 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::css::{
-    Color, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack, JustifyContent, Length,
-    Position, Visibility, compute_styles_with_media, parse_selector_list_strict,
+    Color, ColorScheme, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack, JustifyContent,
+    Length, Position, Visibility, compute_styles_with_media, parse_selector_list_strict,
     selector_list_matches,
 };
-use crate::dom::{NO_NODE, NodeKind, SlabDom};
+use crate::dom::{NO_NODE, NodeKind, ShadowMode, SlabDom};
 use crate::js::cssom_sheet::with_adopted_dom;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop, get_this_data,
-    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, set_prop,
+    get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, set_prop,
+    set_vm_data,
 };
 use crate::js::element::{ElementHandle, make_element_object, read_handle_from_value};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
@@ -264,33 +267,131 @@ fn lookup_computed_prop(vm: &Vm, target: JsValue, raw_name: &str) -> String {
     data.props.get(&key).cloned().unwrap_or_default()
 }
 
-fn resolve_computed_style_data(vm: &Vm, handle: &ElementHandle) -> ComputedStyleData {
+struct ComputedStyleCache {
+    doc_id: Option<u32>,
+    viewport_w: u32,
+    viewport_h: u32,
+    color_scheme: ColorScheme,
+    dom_hash: u64,
+    styles: HashMap<u32, ComputedStyle>,
+    custom_css_blocks: Vec<String>,
+}
+
+fn compute_dom_style_hash(dom: &SlabDom, adopted: &[String]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    dom.len().hash(&mut hasher);
+    for slot in dom.iter_slots() {
+        slot.slot_index.hash(&mut hasher);
+        slot.generation.hash(&mut hasher);
+        slot.parent.hash(&mut hasher);
+        slot.disabled.hash(&mut hasher);
+        slot.value.hash(&mut hasher);
+        slot.shadow_root.hash(&mut hasher);
+        slot.shadow_host.hash(&mut hasher);
+        slot.children.hash(&mut hasher);
+        match &slot.kind {
+            NodeKind::Document => 0u8.hash(&mut hasher),
+            NodeKind::Element { tag } => {
+                1u8.hash(&mut hasher);
+                tag.hash(&mut hasher);
+            }
+            NodeKind::ShadowRoot(mode) => {
+                2u8.hash(&mut hasher);
+                match mode {
+                    ShadowMode::Open => 0u8.hash(&mut hasher),
+                    ShadowMode::Closed => 1u8.hash(&mut hasher),
+                }
+            }
+            NodeKind::Text(t) => {
+                3u8.hash(&mut hasher);
+                t.hash(&mut hasher);
+            }
+            NodeKind::Comment(_) => 4u8.hash(&mut hasher),
+        }
+        slot.attrs.hash(&mut hasher);
+    }
+    adopted.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn collect_custom_css_blocks(dom: &SlabDom, adopted: &[String]) -> Vec<String> {
+    let mut blocks = Vec::new();
+    for s in dom.iter_slots() {
+        if s.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
+            let text = dom.text_content(s.slot_index);
+            if text.contains("--") {
+                blocks.push(text);
+            }
+        }
+    }
+    for css in adopted {
+        if css.contains("--") {
+            blocks.push(css.clone());
+        }
+    }
+    blocks
+}
+
+fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedStyleData {
     let env = current_media_env(vm);
+    let (vw, vh, scheme) = (
+        env.viewport_width.to_bits(),
+        env.viewport_height.to_bits(),
+        env.color_scheme,
+    );
     let resolved = with_adopted_dom(vm, handle.doc_id, |dom, adopted| {
         let node = dom.get_checked(handle.slot, handle.generation)?;
+        let dom_hash = compute_dom_style_hash(dom, adopted);
+        if let Some(c) = get_vm_data::<ComputedStyleCache>(vm)
+            && c.doc_id == handle.doc_id
+            && c.viewport_w == vw
+            && c.viewport_h == vh
+            && c.color_scheme == scheme
+            && c.dom_hash == dom_hash
+        {
+            let style = c.styles.get(&handle.slot)?;
+            let rw = resolve_axis_length(style.width, node.attr("width"), DEFAULT_VIEWPORT_WIDTH);
+            let rh =
+                resolve_axis_length(style.height, node.attr("height"), DEFAULT_VIEWPORT_HEIGHT);
+            let custom = collect_custom_props(dom, handle.slot, &c.custom_css_blocks);
+            return Some((serialize_computed_style(style, rw, rh, custom), None));
+        }
         let styles = compute_styles_with_media(dom, &env);
-        let style = styles.get(&handle.slot)?.clone();
-        let resolved_w =
-            resolve_axis_length(style.width, node.attr("width"), DEFAULT_VIEWPORT_WIDTH);
-        let resolved_h =
-            resolve_axis_length(style.height, node.attr("height"), DEFAULT_VIEWPORT_HEIGHT);
-        Some(serialize_computed_style(
-            &style,
-            resolved_w,
-            resolved_h,
-            collect_custom_props(dom, handle.slot, adopted),
-        ))
+        let custom_css_blocks = collect_custom_css_blocks(dom, adopted);
+        let style = styles.get(&handle.slot)?;
+        let rw = resolve_axis_length(style.width, node.attr("width"), DEFAULT_VIEWPORT_WIDTH);
+        let rh = resolve_axis_length(style.height, node.attr("height"), DEFAULT_VIEWPORT_HEIGHT);
+        let custom = collect_custom_props(dom, handle.slot, &custom_css_blocks);
+        let data = serialize_computed_style(style, rw, rh, custom);
+        let cache = ComputedStyleCache {
+            doc_id: handle.doc_id,
+            viewport_w: vw,
+            viewport_h: vh,
+            color_scheme: scheme,
+            dom_hash,
+            styles,
+            custom_css_blocks,
+        };
+        Some((data, Some(cache)))
     });
-    resolved.ok().flatten().unwrap_or(ComputedStyleData {
-        props: HashMap::new(),
-        ordered_keys: Vec::new(),
-    })
+    match resolved.ok().flatten() {
+        Some((data, maybe_cache)) => {
+            if let Some(cache) = maybe_cache {
+                set_vm_data(vm, cache);
+            }
+            data
+        }
+        None => ComputedStyleData {
+            props: HashMap::new(),
+            ordered_keys: Vec::new(),
+        },
+    }
 }
 
 fn collect_custom_props(
     dom: &SlabDom,
     target_slot: u32,
-    adopted: &[String],
+    css_blocks: &[String],
 ) -> Vec<(String, String)> {
     let mut chain = Vec::new();
     let (mut cur, mut hops) = (target_slot, 0usize);
@@ -300,15 +401,9 @@ fn collect_custom_props(
         hops = hops.saturating_add(1);
     }
     chain.reverse();
-    let mut css_blocks: Vec<String> = dom
-        .iter_slots()
-        .filter(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")))
-        .map(|s| dom.text_content(s.slot_index))
-        .collect();
-    css_blocks.extend(adopted.iter().cloned());
     let mut map: HashMap<String, String> = HashMap::new();
     for slot_idx in chain {
-        for css in &css_blocks {
+        for css in css_blocks {
             extract_matching_custom_props(dom, slot_idx, css, &mut map);
         }
         if let Some(inline) = dom.get(slot_idx).and_then(|n| n.attr("style")) {

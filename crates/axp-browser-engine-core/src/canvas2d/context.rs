@@ -11,7 +11,7 @@ use super::helpers::{
 };
 use super::paint::{
     DrawGeometry, DrawOp, ShadowSpec, apply_line_dash, clear_with_clip, multiply_affine,
-    path_bounds, rect_to_path, render_draw_op, transform_path,
+    path_bounds, rect_to_path, render_draw_ops, transform_path,
 };
 use super::text::{build_text_path, measure_canvas_text};
 use super::types::{
@@ -769,9 +769,8 @@ impl Canvas2D {
             self.pending_ops.clear();
             return;
         };
-        for op in self.pending_ops.drain(..) {
-            render_draw_op(dst, self.width, self.height, &op);
-        }
+        render_draw_ops(dst, self.width, self.height, &self.pending_ops);
+        self.pending_ops.clear();
     }
 }
 

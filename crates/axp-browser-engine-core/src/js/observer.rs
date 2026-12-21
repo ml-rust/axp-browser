@@ -494,8 +494,27 @@ pub(crate) fn record_mutation(vm: &mut Vm, record: MutationRecordData) {
     }
 }
 
+/// Return whether any active `MutationObserver` is watching `"childList"` records.
+pub(crate) fn has_active_child_list_observer(vm: &Vm) -> bool {
+    get_vm_data::<ObserverStore>(vm).is_some_and(|store| {
+        store
+            .entries
+            .iter()
+            .any(|entry| entry.active && entry.child_list && entry.target.is_some())
+    })
+}
+
 /// Record an `"attributes"` mutation for `attr_name` on `target`.
 pub(crate) fn record_attribute_mutation(vm: &mut Vm, target: ElementHandle, attr_name: &str) {
+    let has_attr_observer = get_vm_data::<ObserverStore>(vm).is_some_and(|store| {
+        store
+            .entries
+            .iter()
+            .any(|entry| entry.active && entry.attributes && entry.target.is_some())
+    });
+    if !has_attr_observer {
+        return;
+    }
     record_mutation(
         vm,
         MutationRecordData {

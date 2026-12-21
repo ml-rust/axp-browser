@@ -3,28 +3,53 @@
 use std::any::Any;
 use std::collections::HashMap;
 
-use ecmar::heap::TypedArrayKind;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
-use url::Url;
 
 use crate::canvas2d::{Canvas2D, MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES};
-use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_bool, arg_f64, arg_str, define_accessor, define_method,
-    define_readonly_prop, get_prop, get_this_data, get_this_data_mut, get_vm_data, get_vm_data_mut,
-    install_host_data_object, js_null, js_num, js_str, js_undef, range_error, set_prop,
-    set_vm_data, type_error,
+    StatelessMethodFn, alloc_array, alloc_object, arg, arg_bool, arg_f64, arg_str, define_method,
+    define_readonly_prop, define_stateless_accessor, define_stateless_method, get_prop,
+    get_this_data, get_this_data_mut, get_vm_data, get_vm_data_mut, install_host_data_object,
+    js_null, js_num, js_str, js_undef, range_error, set_prop, set_vm_data, type_error,
 };
-use crate::js::element::{read_handle_from_value, require_live_handle};
+use crate::js::element::require_live_handle;
 use crate::js::iframe::with_doc_dom;
 
-use super::helpers::{alloc_typed_array, read_str_arg};
+use super::helpers::read_str_arg;
 
 const MAX_CANVAS_SURFACES: usize = 32;
 const MAX_LINE_DASH_SEGMENTS: usize = 256;
 const DEFAULT_CANVAS_WIDTH: u32 = 300;
 const DEFAULT_CANVAS_HEIGHT: u32 = 150;
 const IDENTITY_TRANSFORM: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+const CANVAS_CTX_CACHE_GLOBAL: &str = "__axp_canvas_ctx_cache__";
+
+struct CanvasCtxCacheRoot(Handle);
+
+#[derive(Default)]
+struct CanvasCtxCache {
+    proto: Option<Handle>,
+    contexts: HashMap<(Option<u32>, u32, u32), Handle>,
+}
+
+impl HostData for CanvasCtxCache {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(proto) = self.proto {
+            visitor(JsValue::from_handle(proto));
+        }
+        for &ctx in self.contexts.values() {
+            visitor(JsValue::from_handle(ctx));
+        }
+    }
+}
 
 #[derive(Default)]
 struct CanvasStore {
@@ -109,6 +134,13 @@ pub(crate) fn element_get_context(
     if super::webgl2::has_webgl2_context(vm, handle.slot, handle.generation) {
         return Ok(js_null());
     }
+    let ctx_key = (handle.doc_id, handle.slot, handle.generation);
+    if let Some(cached) = get_vm_data::<CanvasCtxCacheRoot>(vm)
+        .and_then(|r| vm.host_data::<CanvasCtxCache>(r.0))
+        .and_then(|c| c.contexts.get(&ctx_key).copied())
+    {
+        return Ok(JsValue::from_handle(cached));
+    }
     let store = get_vm_data_mut::<CanvasStore>(vm)
         .ok_or_else(|| type_error("canvas store not initialized"))?;
     if !store.surfaces.contains_key(&key) {
@@ -135,7 +167,43 @@ pub(crate) fn element_get_context(
             line_dash: Vec::new(),
         },
     )?;
+    let holder = ensure_canvas_ctx_cache(vm)?;
+    if let Some(cache) = vm.host_data_mut::<CanvasCtxCache>(holder) {
+        cache.contexts.insert(ctx_key, obj);
+    }
     Ok(JsValue::from_handle(obj))
+}
+
+fn ensure_canvas_ctx_cache(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<CanvasCtxCacheRoot>(vm) {
+        return Ok(root.0);
+    }
+    let holder = install_host_data_object(vm, None, CanvasCtxCache::default())?;
+    vm.set_global(CANVAS_CTX_CACHE_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, CanvasCtxCacheRoot(holder));
+    Ok(holder)
+}
+
+fn ensure_canvas_ctx_proto(vm: &mut Vm) -> EcmaResult<Handle> {
+    let holder = ensure_canvas_ctx_cache(vm)?;
+    if let Some(proto) = vm.host_data::<CanvasCtxCache>(holder).and_then(|c| c.proto) {
+        return Ok(proto);
+    }
+    let proto = alloc_object(vm)?;
+    let accessors: &[(&str, StatelessMethodFn, StatelessMethodFn)] = &[
+        ("fillStyle", c2d_get_fill_style, c2d_set_fill_style),
+        ("strokeStyle", c2d_get_stroke_style, c2d_set_stroke_style),
+        ("lineWidth", c2d_get_line_width, c2d_set_line_width),
+        ("globalAlpha", c2d_get_global_alpha, c2d_set_global_alpha),
+    ];
+    for &(name, get, set) in accessors {
+        define_stateless_accessor(vm, proto, name, Some(get), Some(set))?;
+    }
+    attach_canvas_methods(vm, proto)?;
+    if let Some(cache) = vm.host_data_mut::<CanvasCtxCache>(holder) {
+        cache.proto = Some(proto);
+    }
+    Ok(proto)
 }
 
 fn parse_canvas_dim(raw: Option<&str>, default: u32) -> u32 {
@@ -148,19 +216,9 @@ fn build_canvas_ctx_object(
     canvas_val: JsValue,
     handle: CanvasCtxHandle,
 ) -> EcmaResult<Handle> {
-    let obj = install_host_data_object(vm, vm.object_proto(), handle)?;
+    let proto = ensure_canvas_ctx_proto(vm)?;
+    let obj = install_host_data_object(vm, Some(proto), handle)?;
     define_readonly_prop(vm, obj, "canvas", canvas_val)?;
-    type Method = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let accessors: &[(&str, Method, Method)] = &[
-        ("fillStyle", c2d_get_fill_style, c2d_set_fill_style),
-        ("strokeStyle", c2d_get_stroke_style, c2d_set_stroke_style),
-        ("lineWidth", c2d_get_line_width, c2d_set_line_width),
-        ("globalAlpha", c2d_get_global_alpha, c2d_set_global_alpha),
-    ];
-    for &(name, get, set) in accessors {
-        define_accessor(vm, obj, name, Some(Box::new(get)), Some(Box::new(set)))?;
-    }
-    attach_canvas_methods(vm, obj)?;
     init_canvas_props(vm, obj)?;
     Ok(obj)
 }
@@ -189,9 +247,8 @@ fn init_canvas_props(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
-fn attach_canvas_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
-    type Method = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: &[(&str, Method)] = &[
+fn attach_canvas_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    let methods: &[(&str, StatelessMethodFn)] = &[
         ("fillRect", c2d_fill_rect),
         ("strokeRect", c2d_stroke_rect),
         ("clearRect", c2d_clear_rect),
@@ -217,7 +274,7 @@ fn attach_canvas_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
         ("resetTransform", c2d_reset_transform),
         ("transform", c2d_transform),
         ("getTransform", c2d_get_transform),
-        ("arcTo", c2d_arc_to),
+        ("arcTo", c2d_quadratic_curve_to),
         ("ellipse", c2d_ellipse),
         ("rect", c2d_rect),
         ("closePath", c2d_close_path),
@@ -228,12 +285,12 @@ fn attach_canvas_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
         ("drawImage", c2d_draw_image),
     ];
     for &(name, f) in methods {
-        define_method(vm, obj, name, Box::new(f))?;
+        define_stateless_method(vm, proto, name, f)?;
     }
     Ok(())
 }
 
-fn with_canvas_mut<R>(
+pub(super) fn with_canvas_mut<R>(
     vm: &mut Vm,
     this: JsValue,
     f: impl FnOnce(&mut Canvas2D) -> EcmaResult<R>,
@@ -513,14 +570,6 @@ fn c2d_bezier_curve_to(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     with_canvas_void(vm, this, |c| c.line_to(x, y))
 }
 
-fn c2d_arc_to(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (x, y) = (
-        arg_f64(vm, args, 2).unwrap_or(0.0),
-        arg_f64(vm, args, 3).unwrap_or(0.0),
-    );
-    with_canvas_void(vm, this, |c| c.line_to(x, y))
-}
-
 fn c2d_ellipse(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let x = arg_f64(vm, args, 0).unwrap_or(f64::NAN);
     let y = arg_f64(vm, args, 1).unwrap_or(f64::NAN);
@@ -693,90 +742,8 @@ fn c2d_fill(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
     with_canvas_void(vm, this, Canvas2D::fill)
 }
 
+use super::canvas_image::{c2d_draw_image, c2d_get_image_data};
+
 fn c2d_stroke(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     with_canvas_void(vm, this, Canvas2D::stroke)
-}
-
-fn c2d_get_image_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let sx = arg_f64(vm, args, 0).unwrap_or(0.0) as i32;
-    let sy = arg_f64(vm, args, 1).unwrap_or(0.0) as i32;
-    let sw = arg_f64(vm, args, 2).unwrap_or(0.0) as i32;
-    let sh = arg_f64(vm, args, 3).unwrap_or(0.0) as i32;
-    let img_res = with_canvas_mut(vm, this, |c| Ok(c.get_image_data(sx, sy, sw, sh)))?;
-    let img = match img_res {
-        Ok(img) => img,
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("tainted") || msg.contains("SecurityError") {
-                return Err(crate::js::ecmar_rt::throw_dom_exception(
-                    vm,
-                    "SecurityError",
-                    &msg,
-                ));
-            }
-            return Err(type_error(&msg));
-        }
-    };
-    let data_arr = alloc_typed_array(vm, TypedArrayKind::Uint8Clamped, img.data)?;
-    let obj = alloc_object(vm)?;
-    define_readonly_prop(vm, obj, "width", js_num(f64::from(img.width)))?;
-    define_readonly_prop(vm, obj, "height", js_num(f64::from(img.height)))?;
-    define_readonly_prop(vm, obj, "data", JsValue::from_handle(data_arr))?;
-    Ok(JsValue::from_handle(obj))
-}
-
-fn c2d_draw_image(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(src) = extract_image_src(vm, arg(args, 0))?
-        && is_cross_origin_src(vm, &src)?
-    {
-        with_canvas_mut(vm, this, |c| {
-            c.mark_tainted();
-            Ok(())
-        })?;
-    }
-    Ok(js_undef())
-}
-
-fn extract_image_src(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<String>> {
-    if let Some(handle) = read_handle_from_value(vm, val) {
-        return with_doc_dom(vm, handle.doc_id, |state| {
-            let node = state.dom.get_checked(handle.slot, handle.generation)?;
-            node.attr("src").map(str::to_owned)
-        });
-    }
-    if let Some(obj) = val.as_handle() {
-        let src_val = get_prop(vm, obj, "src")?;
-        if !src_val.is_nullish() {
-            return Ok(Some(vm.format_value(src_val)));
-        }
-    }
-    Ok(None)
-}
-
-fn is_cross_origin_src(vm: &Vm, src: &str) -> EcmaResult<bool> {
-    let trimmed = src.trim();
-    if trimmed.is_empty() {
-        return Ok(false);
-    }
-    let base = with_bridge(vm, |state| state.base_url.clone())?;
-    let base_parsed = base.as_deref().and_then(|b| Url::parse(b).ok());
-    let parsed = match Url::parse(trimmed) {
-        Ok(url) => url,
-        Err(_) => {
-            let Some(resolved) = base_parsed.as_ref().and_then(|b| b.join(trimmed).ok()) else {
-                return Ok(false);
-            };
-            resolved
-        }
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Ok(false);
-    }
-    let Some(base_parsed) = base_parsed else {
-        return Ok(true);
-    };
-    let same = parsed.scheme() == base_parsed.scheme()
-        && parsed.host_str() == base_parsed.host_str()
-        && parsed.port_or_known_default() == base_parsed.port_or_known_default();
-    Ok(!same)
 }
