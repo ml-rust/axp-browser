@@ -207,6 +207,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     next_tab_id: AtomicU64,
     rev: AtomicU64,
     state_store: StdMutex<Option<HostStateStore>>,
+    pub(super) approved_uploads: StdMutex<crate::server::approved_uploads::ApprovedUploadStore>,
 }
 
 impl<A: EngineAdapter + 'static> BrowserServerState<A> {
@@ -282,6 +283,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             next_tab_id: AtomicU64::new(1),
             rev: AtomicU64::new(1),
             state_store: StdMutex::new(None),
+            approved_uploads: StdMutex::new(
+                crate::server::approved_uploads::ApprovedUploadStore::default(),
+            ),
         })
     }
 

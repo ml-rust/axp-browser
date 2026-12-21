@@ -407,9 +407,10 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
             }
             let rel_path = require_str(params, "rel_path")?;
             let broker = broker_lock.lock().await;
-            let (_file, receipt) = broker
+            let (file, receipt) = broker
                 .open_approved_upload(&upload_root, Path::new(rel_path))
                 .map_err(map_net_err)?;
+            state.store_approved_upload(&profile_id, &receipt.transfer_id, file);
             InProcessOutput::json(&json!({
                 "transfer_id": receipt.transfer_id,
                 "filename": receipt.filename,
