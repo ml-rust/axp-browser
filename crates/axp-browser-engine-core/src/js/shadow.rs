@@ -4,7 +4,10 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom, parse_html_chunked};
-use crate::js::dom_bridge::{check_string_limit, evict_element_wrappers, with_bridge};
+use crate::js::dom_bridge::{
+    cache_element_wrapper, check_string_limit, evict_element_wrappers, get_cached_element_wrapper,
+    with_bridge,
+};
 pub(crate) use crate::js::dom_constructors::install_custom_elements_api;
 use crate::js::ecmar_rt::{
     alloc_array, arg, arg_str, define_accessor, define_readonly_prop, define_stateless_method,
@@ -104,6 +107,12 @@ fn shadow_root_proto(vm: &mut Vm) -> Option<Handle> {
 
 /// Construct a JS `ShadowRoot` wrapper backed by unforgeable [`ElementHandle`] data.
 pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(cached) =
+        get_cached_element_wrapper(vm, handle.doc_id, handle.slot, handle.generation)
+    {
+        return Ok(cached);
+    }
+    let cache_key = (handle.doc_id, handle.slot, handle.generation);
     let adopted = alloc_array(vm, Vec::new())?;
     let proto = shadow_root_proto(vm);
     let obj = install_host_data_object(vm, proto, handle)?;
@@ -113,6 +122,7 @@ pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> Ecm
     attach_shadow_methods(vm, obj)?;
     attach_shadow_accessors(vm, obj)?;
     set_prop(vm, obj, "adoptedStyleSheets", JsValue::from_handle(adopted))?;
+    cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, obj)?;
     Ok(obj)
 }
 

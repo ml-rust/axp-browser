@@ -251,15 +251,22 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         return Ok(cached);
     }
     let cache_key = (handle.doc_id, handle.slot, handle.generation);
-    let (is_media, is_iframe) = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|n| n.tag())
-            .map(|t| (is_media_tag(t), is_iframe_tag(t)))
+    let (is_shadow, is_media, is_iframe) = with_doc_dom(vm, handle.doc_id, |s| {
+        s.dom.get_checked(handle.slot, handle.generation).map(|n| {
+            let t = n.tag();
+            let is_shadow = matches!(n.kind, NodeKind::ShadowRoot(_));
+            (
+                is_shadow,
+                t.is_some_and(is_media_tag),
+                t.is_some_and(is_iframe_tag),
+            )
+        })
     })
     .unwrap_or(None)
-    .unwrap_or((false, false));
+    .unwrap_or((false, false, false));
+    if is_shadow {
+        return crate::js::shadow::make_shadow_root_object(handle, vm);
+    }
 
     let proto = dom_prototypes(vm)
         .map(|p| p.html_element_proto)

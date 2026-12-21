@@ -864,7 +864,7 @@ fn wpt_shadow_dom_open_root_exposes_controls_and_shadow_root_getter() {
     assert!(outcome.is_ok(), "unexpected script error: {outcome:?}");
     assert_eq!(
         outcome.unwrap_or_default().console_logs,
-        vec!["open true open-host true true 1 false".to_owned()]
+        vec!["open true open-host true true 1 true".to_owned()]
     );
 
     let patch = project_snapshot(&dom, 1, 1, 1, 1, 1, 64);
