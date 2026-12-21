@@ -470,6 +470,41 @@ pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
     });
 }
 
+/// Run `f` with `target_doc_id`'s child-frame globals swapped in when it differs
+/// from the active document, restoring the previous globals unconditionally afterward.
+///
+/// Returns `Ok(None)` without invoking `f` if `target_doc_id` refers to a detached frame.
+pub(crate) fn with_child_frame_globals<T>(
+    vm: &mut Vm,
+    target_doc_id: Option<u32>,
+    f: impl FnOnce(&mut Vm) -> EcmaResult<T>,
+) -> EcmaResult<Option<T>> {
+    let Some(doc_id) = target_doc_id else {
+        return f(vm).map(Some);
+    };
+    if with_bridge(vm, |s| s.active_doc)? == Some(doc_id) {
+        return f(vm).map(Some);
+    }
+    let Some(frame_gen) = with_bridge(vm, |s| s.child_frames.get(&doc_id).map(|c| c.generation))?
+    else {
+        return Ok(None);
+    };
+    let child_win = get_or_create_child_window(vm, doc_id, frame_gen)?;
+    let child_doc = get_or_create_child_document(vm, doc_id, frame_gen)?;
+    let child_loc = get_prop(vm, child_win, "location")?;
+    let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(doc_id))?;
+    let saved = swap_window_globals(
+        vm,
+        Some(doc_id),
+        child_win_proxy,
+        JsValue::from_handle(child_doc),
+        child_loc,
+    )?;
+    let res = f(vm);
+    restore_window_globals(vm, saved);
+    res.map(Some)
+}
+
 fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<String> {
     let Some(HeapObject::Object(obj)) = vm.heap.get(child_win) else {
         return Vec::new();

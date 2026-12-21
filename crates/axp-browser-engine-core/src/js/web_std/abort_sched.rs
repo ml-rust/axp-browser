@@ -12,9 +12,7 @@ use crate::js::ecmar_rt::{
     get_this_data, get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str,
     js_undef, range_error, set_prop, set_vm_data, type_error,
 };
-use crate::js::iframe::{
-    get_or_create_child_document, get_or_create_child_window, swap_active_doc,
-};
+use crate::js::iframe_lifecycle::with_child_frame_globals;
 use crate::js::observer::drain_mutation_observers;
 
 use super::channel::{global_structured_clone, install_message_channel};
@@ -92,9 +90,15 @@ impl HostData for AbortHandle {
     }
 }
 
+#[derive(Clone)]
+struct MicrotaskEntry {
+    doc_id: Option<u32>,
+    callback: JsValue,
+}
+
 #[derive(Default)]
 struct MicrotaskStore {
-    entries: Vec<JsValue>,
+    entries: Vec<MicrotaskEntry>,
 }
 
 impl HostData for MicrotaskStore {
@@ -107,8 +111,8 @@ impl HostData for MicrotaskStore {
     }
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &entry in &self.entries {
-            visitor(entry);
+        for entry in &self.entries {
+            visitor(entry.callback);
         }
     }
 }
@@ -263,12 +267,14 @@ pub(crate) fn drain_microtasks(
         if let Some(wd) = watchdog {
             wd.check()?;
         }
-        let next_cb = match microtask_store_mut(vm) {
+        let next = match microtask_store_mut(vm) {
             Some(store) if !store.entries.is_empty() => store.entries.remove(0),
             _ => return Ok(()),
         };
-        vm.call_value(next_cb, js_undef(), &[])
-            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+        let _ = with_child_frame_globals(vm, next.doc_id, |vm| {
+            vm.call_value(next.callback, js_undef(), &[])
+        })
+        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
     }
     Ok(())
 }
@@ -292,54 +298,11 @@ pub(crate) fn pending_raf_count(vm: &Vm) -> u32 {
 }
 
 fn invoke_raf_callback(vm: &mut Vm, entry: &RafEntry, ts: JsValue) -> Result<(), CoreEngineError> {
-    let Some(slot) = entry.doc_id else {
+    let _ = with_child_frame_globals(vm, entry.doc_id, |vm| {
         vm.call_value(entry.callback, js_undef(), &[ts])
-            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-        return Ok(());
-    };
-    let generation = with_bridge(vm, |state| {
-        state.child_frames.get(&slot).map(|c| c.generation)
     })
     .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let Some(frame_gen) = generation else {
-        return Ok(());
-    };
-    let child_win = get_or_create_child_window(vm, slot, frame_gen)
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let child_doc = get_or_create_child_document(vm, slot, frame_gen)
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let child_loc =
-        get_prop(vm, child_win, "location").map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let prev_doc_id = with_bridge(vm, |state| swap_active_doc(state, Some(slot)))
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let prev_doc = vm.get_global("document");
-    let prev_loc = vm.get_global("location");
-    let prev_win = vm.get_global("window");
-    let prev_self = vm.get_global("self");
-    vm.set_global("document", JsValue::from_handle(child_doc));
-    vm.set_global("location", child_loc);
-    vm.set_global("window", JsValue::from_handle(child_win));
-    vm.set_global("self", JsValue::from_handle(child_win));
-    let call_res = vm
-        .call_value(entry.callback, js_undef(), &[ts])
-        .map(|_| ())
-        .map_err(|e| CoreEngineError::Script(e.to_string()));
-    if let Some(prev) = prev_doc {
-        vm.set_global("document", prev);
-    }
-    if let Some(prev) = prev_loc {
-        vm.set_global("location", prev);
-    }
-    if let Some(prev) = prev_win {
-        vm.set_global("window", prev);
-    }
-    if let Some(prev) = prev_self {
-        vm.set_global("self", prev);
-    }
-    let _ = with_bridge(vm, |state| {
-        let _ = swap_active_doc(state, prev_doc_id);
-    });
-    call_res
+    Ok(())
 }
 
 /// Fire exactly one wave of queued `requestAnimationFrame` callbacks with `ts_ms`.
@@ -636,12 +599,16 @@ fn signal_throw_if_aborted(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
 
 /// Queue a callback onto the realm's microtask store.
 pub(crate) fn enqueue_microtask(vm: &mut Vm, cb: JsValue) -> EcmaResult<()> {
+    let doc_id = with_bridge(vm, |state| state.active_doc).ok().flatten();
     let store =
         microtask_store_mut(vm).ok_or_else(|| type_error("microtask store not initialized"))?;
     if store.entries.len() >= MAX_MICROTASKS {
         return Err(range_error("maximum queued microtasks exceeded"));
     }
-    store.entries.push(cb);
+    store.entries.push(MicrotaskEntry {
+        doc_id,
+        callback: cb,
+    });
     Ok(())
 }
 

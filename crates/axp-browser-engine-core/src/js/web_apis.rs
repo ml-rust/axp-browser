@@ -21,6 +21,7 @@ use crate::js::element::{ElementHandle, make_element_object, require_live_handle
 use crate::js::fetch_api::global_fetch;
 use crate::js::history::install_history_api;
 use crate::js::iframe::{read_doc_id, with_doc_dom};
+use crate::js::iframe_lifecycle::with_child_frame_globals;
 use crate::js::location::install_location_api;
 use crate::js::observer::{drain_mutation_observers, record_attribute_mutation};
 use crate::js::performance::install_performance_api;
@@ -38,6 +39,7 @@ pub(crate) struct TimerEntry {
     pub(crate) id: u64,
     pub(crate) delay_ms: u64,
     pub(crate) interval_ms: Option<u64>,
+    pub(crate) doc_id: Option<u32>,
     pub(crate) callback: JsValue,
 }
 
@@ -543,10 +545,10 @@ fn schedule_timer(
     } else {
         0
     };
-    let (id, max_timers) = with_bridge(vm, |state| {
+    let (id, max_timers, doc_id) = with_bridge(vm, |state| {
         let next = state.next_timer_id;
         state.next_timer_id = state.next_timer_id.saturating_add(1);
-        (next, state.limits.max_timers)
+        (next, state.limits.max_timers, state.active_doc)
     })?;
     let store = timer_store_mut(vm)?;
     if store.entries.len() >= max_timers {
@@ -556,6 +558,7 @@ fn schedule_timer(
         id,
         delay_ms,
         interval_ms: repeating.then_some(delay_ms),
+        doc_id,
         callback,
     });
     Ok(js_num(id as f64))
@@ -603,7 +606,7 @@ pub(crate) fn drain_due_timers(
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
 
     let mut fired_ids = HashSet::new();
-    let mut ready: Vec<(u64, u64, JsValue)> = Vec::new();
+    let mut ready: Vec<(u64, u64, Option<u32>, JsValue)> = Vec::new();
     if let Ok(store) = timer_store_mut(vm) {
         let old = std::mem::take(&mut store.entries);
         let mut remaining = Vec::with_capacity(old.len());
@@ -615,10 +618,11 @@ pub(crate) fn drain_due_timers(
                         id: entry.id,
                         delay_ms: interval,
                         interval_ms: Some(interval),
+                        doc_id: entry.doc_id,
                         callback: entry.callback,
                     });
                 }
-                ready.push((entry.delay_ms, entry.id, entry.callback));
+                ready.push((entry.delay_ms, entry.id, entry.doc_id, entry.callback));
             } else {
                 entry.delay_ms -= advance_ms;
                 remaining.push(entry);
@@ -627,9 +631,9 @@ pub(crate) fn drain_due_timers(
         store.entries = remaining;
     }
 
-    ready.sort_by_key(|(delay, id, _)| (*delay, *id));
+    ready.sort_by_key(|(delay, id, _, _)| (*delay, *id));
     let mut drains = 0usize;
-    for (_, _, callback) in ready {
+    for (_, _, doc_id, callback) in ready {
         if drains >= max_drains {
             return Ok(());
         }
@@ -637,7 +641,7 @@ pub(crate) fn drain_due_timers(
             wd.check()?;
         }
         drains = drains.saturating_add(1);
-        vm.call_value(callback, js_undef(), &[])
+        let _ = with_child_frame_globals(vm, doc_id, |vm| vm.call_value(callback, js_undef(), &[]))
             .map_err(|e| CoreEngineError::Script(e.to_string()))?;
         drain_mutation_observers(vm, watchdog)?;
     }
@@ -656,7 +660,7 @@ fn drain_zero_delay_timers(
         if let Some(wd) = watchdog {
             wd.check()?;
         }
-        let next_zero = {
+        let (doc_id, next_zero) = {
             let Ok(store) = timer_store_mut(vm) else {
                 return Ok(());
             };
@@ -676,14 +680,16 @@ fn drain_zero_delay_timers(
                     id: entry.id,
                     delay_ms: interval,
                     interval_ms: Some(interval),
+                    doc_id: entry.doc_id,
                     callback: entry.callback,
                 });
             }
-            entry.callback
+            (entry.doc_id, entry.callback)
         };
         *drains = drains.saturating_add(1);
-        vm.call_value(next_zero, js_undef(), &[])
-            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+        let _ =
+            with_child_frame_globals(vm, doc_id, |vm| vm.call_value(next_zero, js_undef(), &[]))
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
         drain_mutation_observers(vm, watchdog)?;
     }
     Ok(())
@@ -705,7 +711,7 @@ pub(crate) fn drain_timers(
         if let Some(wd) = watchdog {
             wd.check()?;
         }
-        let next_callback = {
+        let (doc_id, next_callback) = {
             let Ok(store) = timer_store_mut(vm) else {
                 return Ok(());
             };
@@ -724,13 +730,16 @@ pub(crate) fn drain_timers(
                     id: entry.id,
                     delay_ms: entry.delay_ms.saturating_add(interval),
                     interval_ms: Some(interval),
+                    doc_id: entry.doc_id,
                     callback: entry.callback,
                 });
             }
-            entry.callback
+            (entry.doc_id, entry.callback)
         };
-        vm.call_value(next_callback, js_undef(), &[])
-            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+        let _ = with_child_frame_globals(vm, doc_id, |vm| {
+            vm.call_value(next_callback, js_undef(), &[])
+        })
+        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
         drain_mutation_observers(vm, watchdog)?;
     }
     Ok(())

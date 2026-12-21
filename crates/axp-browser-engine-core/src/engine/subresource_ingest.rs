@@ -14,7 +14,7 @@ use crate::subresource::CompletedSubresource;
 
 use super::bench::{
     PendingScriptEntry, collect_ordered_scripts, is_tracked_script_url,
-    queue_module_static_imports, resolve_url_against_base,
+    queue_module_static_imports, resolve_url_against_base, strip_url_fragment,
 };
 use super::frame_state::{
     PendingIframeLoad, SubresourceKind, append_external_stylesheet, apply_script_to_frame,
@@ -248,6 +248,8 @@ impl CoreRenderer {
             return Vec::new();
         };
         let resolved_url = resolve_url_against_base(&frame.url, &raw_url);
+        let resolved_no_frag = strip_url_fragment(&resolved_url);
+        let raw_no_frag = strip_url_fragment(&raw_url);
         let matching_slots: Vec<(u32, u32)> = frame
             .dom
             .iter_slots()
@@ -256,26 +258,30 @@ impl CoreRenderer {
                     return None;
                 }
                 let src = slot.attr("src")?.trim();
-                if src.is_empty()
-                    || src.eq_ignore_ascii_case("about:blank")
-                    || src
-                        .get(..5)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
-                {
+                let is_blob = src
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("blob:"));
+                if src.is_empty() || src.eq_ignore_ascii_case("about:blank") || is_blob {
                     return None;
                 }
                 let slot_resolved = resolve_url_against_base(&frame.url, src);
-                (slot_resolved == resolved_url || src == raw_url)
+                (strip_url_fragment(&slot_resolved) == resolved_no_frag
+                    || strip_url_fragment(src) == raw_no_frag)
                     .then_some((slot.slot_index, slot.generation))
             })
             .collect();
 
         for (iframe_slot, generation) in matching_slots {
-            if frame
-                .child_frames
-                .get(&iframe_slot)
-                .is_some_and(|c| c.generation == generation && c.loaded && c.url == resolved_url)
-            {
+            let loaded = frame.child_frames.get(&iframe_slot).is_some_and(|c| {
+                c.generation == generation
+                    && c.loaded
+                    && strip_url_fragment(&c.url) == resolved_no_frag
+            });
+            let pending = frame.pending_iframes.get(&iframe_slot).is_some_and(|p| {
+                p.generation == generation
+                    && strip_url_fragment(&p.resolved_url) == resolved_no_frag
+            });
+            if loaded || pending {
                 continue;
             }
             let child_dom = parse_html_chunked(html);

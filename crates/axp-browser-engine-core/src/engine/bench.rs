@@ -189,19 +189,28 @@ fn should_skip_subresource_src(src: &str, is_iframe: bool) -> bool {
     is_data || (is_iframe && (is_blob || src.eq_ignore_ascii_case("about:blank")))
 }
 
+/// Return `url` without any `#fragment` component.
+pub(super) fn strip_url_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
 fn has_document_hint(
     hints: &[WireSubresourceHint],
     base_url: &str,
     src: &str,
     resolved: &str,
 ) -> bool {
+    let target = strip_url_fragment(resolved);
+    let src_no_frag = strip_url_fragment(src);
     hints.iter().any(|h| {
         h.kind == WireSubresourceKind::Document
-            && (h.raw_url == src || resolve_url_against_base(base_url, &h.raw_url) == resolved)
+            && (strip_url_fragment(&h.raw_url) == src_no_frag
+                || strip_url_fragment(&resolve_url_against_base(base_url, &h.raw_url)) == target)
     })
 }
 
-fn collect_nested_iframe_hints(frame: &FrameState, newly_found: &mut Vec<WireSubresourceHint>) {
+fn collect_nested_iframe_hints(frame: &mut FrameState, newly_found: &mut Vec<WireSubresourceHint>) {
+    let mut nested = Vec::new();
     for child in frame.child_frames.values() {
         for slot in child.dom.iter_slots() {
             if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")) {
@@ -213,24 +222,31 @@ fn collect_nested_iframe_hints(frame: &FrameState, newly_found: &mut Vec<WireSub
             if should_skip_subresource_src(src, true) {
                 continue;
             }
-            let resolved = resolve_url_against_base(&child.url, src);
-            let already_loaded = frame
-                .child_frames
-                .values()
-                .any(|c| c.loaded && c.url == resolved);
-            let already_pending = frame
-                .pending_iframes
-                .values()
-                .any(|p| p.resolved_url == resolved);
-            let already_queued =
-                has_document_hint(&frame.pending_tick_subresources, &frame.url, src, &resolved)
-                    || has_document_hint(newly_found, &frame.url, src, &resolved);
-            if !already_loaded && !already_pending && !already_queued {
-                newly_found.push(WireSubresourceHint::get(
-                    WireSubresourceKind::Document,
-                    resolved,
-                ));
-            }
+            nested.push((src.to_owned(), resolve_url_against_base(&child.url, src)));
+        }
+    }
+    for (src, resolved) in nested {
+        let no_frag = strip_url_fragment(&resolved);
+        let key = format!("iframe-nested:{no_frag}");
+        let loaded = frame
+            .child_frames
+            .values()
+            .any(|c| c.loaded && strip_url_fragment(&c.url) == no_frag);
+        let pending = frame
+            .pending_iframes
+            .values()
+            .any(|p| strip_url_fragment(&p.resolved_url) == no_frag);
+        let queued = has_document_hint(
+            &frame.pending_tick_subresources,
+            &frame.url,
+            &src,
+            &resolved,
+        ) || has_document_hint(newly_found, &frame.url, &src, &resolved);
+        if !loaded && !pending && !queued && frame.seen_subresource_urls.insert(key) {
+            newly_found.push(WireSubresourceHint::get(
+                WireSubresourceKind::Document,
+                resolved,
+            ));
         }
     }
 }
@@ -265,10 +281,7 @@ fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hints: usize) {
         };
         let is_script = tag.eq_ignore_ascii_case("script");
         let is_iframe = tag.eq_ignore_ascii_case("iframe");
-        if !is_script && !is_iframe {
-            continue;
-        }
-        if is_script && slot.attr("nomodule").is_some() {
+        if (!is_script && !is_iframe) || (is_script && slot.attr("nomodule").is_some()) {
             continue;
         }
         let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
@@ -279,18 +292,22 @@ fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hints: usize) {
         }
         let resolved = resolve_url_against_base(&frame.url, src);
         if is_iframe {
-            let already_loaded = frame
-                .child_frames
-                .get(&slot.slot_index)
-                .is_some_and(|c| c.generation == slot.generation && c.loaded && c.url == resolved);
-            let already_pending = frame
+            let no_frag = strip_url_fragment(&resolved);
+            let key = format!("iframe:{}:{}:{no_frag}", slot.slot_index, slot.generation);
+            let loaded = frame.child_frames.get(&slot.slot_index).is_some_and(|c| {
+                c.generation == slot.generation && c.loaded && strip_url_fragment(&c.url) == no_frag
+            });
+            let pending = frame
                 .pending_iframes
                 .get(&slot.slot_index)
-                .is_some_and(|p| p.generation == slot.generation && p.resolved_url == resolved);
-            let already_queued =
+                .is_some_and(|p| {
+                    p.generation == slot.generation
+                        && strip_url_fragment(&p.resolved_url) == no_frag
+                });
+            let queued =
                 has_document_hint(&frame.pending_tick_subresources, &frame.url, src, &resolved)
                     || has_document_hint(&newly_found, &frame.url, src, &resolved);
-            if !already_loaded && !already_pending && !already_queued {
+            if !loaded && !pending && !queued && frame.seen_subresource_urls.insert(key) {
                 newly_found.push(WireSubresourceHint::get(
                     WireSubresourceKind::Document,
                     src.to_owned(),
@@ -586,25 +603,21 @@ fn run_ordered_script_phases(
             PendingScriptEntry::ExternalClassic {
                 raw_url,
                 resolved_url,
-            } => {
-                if let Some(src) = frame
-                    .script_sources
-                    .get(resolved_url)
-                    .or_else(|| frame.script_sources.get(raw_url))
-                {
-                    classic_phase.push(src.clone());
-                }
             }
-            PendingScriptEntry::ExternalDefer {
+            | PendingScriptEntry::ExternalDefer {
                 raw_url,
                 resolved_url,
             } => {
-                if let Some(src) = frame
+                let src = frame
                     .script_sources
                     .get(resolved_url)
-                    .or_else(|| frame.script_sources.get(raw_url))
-                {
-                    defer_phase.push(src.clone());
+                    .or_else(|| frame.script_sources.get(raw_url));
+                if let Some(code) = src {
+                    if matches!(entry, PendingScriptEntry::ExternalClassic { .. }) {
+                        classic_phase.push(code.clone());
+                    } else {
+                        defer_phase.push(code.clone());
+                    }
                 }
             }
             PendingScriptEntry::InlineModule(src) => {
@@ -628,9 +641,6 @@ fn run_ordered_script_phases(
 
     let mut classic_scripts: Vec<String> = classic_phase.into_iter().chain(defer_phase).collect();
     if classic_scripts.len() > 1 {
-        // Combine into one script unit so forward references to top-level `class` / `let` / `const`
-        // declarations across separate classic/defer scripts resolve in one script unit.
-        // Do not re-run individual scripts on error, which would duplicate earlier side effects.
         let combined = classic_scripts.join("\n;\n");
         eval_classic_step(
             frame,

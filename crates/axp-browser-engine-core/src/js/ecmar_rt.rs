@@ -279,17 +279,32 @@ pub fn install_host_data_object(
     Ok(obj)
 }
 
-/// Downcast [`HostData`] attached to `this` when it is an object handle.
+fn unwrap_proxy_handle(vm: &Vm, mut val: JsValue) -> Option<Handle> {
+    for _ in 0..8 {
+        let h = val.as_handle()?;
+        if let Some(ecmar::heap::HeapObject::Proxy(p)) = vm.heap.get(h) {
+            if p.revoked {
+                return None;
+            }
+            val = p.target;
+        } else {
+            return Some(h);
+        }
+    }
+    None
+}
+
+/// Downcast [`HostData`] attached to `this` when it is an object handle (unwrapping `Proxy` targets).
 #[must_use]
 pub fn get_this_data<T: HostData + 'static>(vm: &Vm, this: JsValue) -> Option<&T> {
-    let handle = this.as_handle()?;
+    let handle = unwrap_proxy_handle(vm, this)?;
     vm.host_data::<T>(handle)
 }
 
-/// Mutably downcast [`HostData`] attached to `this` when it is an object handle.
+/// Mutably downcast [`HostData`] attached to `this` when it is an object handle (unwrapping `Proxy` targets).
 #[must_use]
 pub fn get_this_data_mut<T: HostData + 'static>(vm: &mut Vm, this: JsValue) -> Option<&mut T> {
-    let handle = this.as_handle()?;
+    let handle = unwrap_proxy_handle(vm, this)?;
     vm.host_data_mut::<T>(handle)
 }
 

@@ -351,6 +351,7 @@ fn schedule_deliveries(
             delay_ms: 0,
             interval_ms: None,
             callback,
+            doc_id: None,
         });
     }
     Ok(())
