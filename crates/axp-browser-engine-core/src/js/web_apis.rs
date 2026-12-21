@@ -78,6 +78,129 @@ pub(crate) fn classify_simple_selector(sel: &str) -> Option<SimpleSelector<'_>> 
     None
 }
 
+/// Lazy `mutation_epoch`-keyed lookup index for connected element nodes in document order.
+#[derive(Debug, Default)]
+pub(crate) struct DomLookupIndex {
+    epoch: u64,
+    doc_gen: Option<u32>,
+    doc_slot: u32,
+    built: bool,
+    pub(crate) head_slot: Option<u32>,
+    pub(crate) body_slot: Option<u32>,
+    pub(crate) title_slot: Option<u32>,
+    pub(crate) by_id: HashMap<String, Vec<u32>>,
+    pub(crate) by_tag: HashMap<String, Vec<u32>>,
+    pub(crate) by_class: HashMap<String, Vec<u32>>,
+}
+
+impl DomLookupIndex {
+    #[must_use]
+    pub(crate) fn is_fresh(&self, epoch: u64, doc_gen: Option<u32>, doc_slot: u32) -> bool {
+        self.built && self.epoch == epoch && self.doc_gen == doc_gen && self.doc_slot == doc_slot
+    }
+
+    fn index_element(&mut self, idx: u32, tag: &str, slot: &NodeSlot) {
+        let lower = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            tag.to_ascii_lowercase()
+        } else {
+            tag.to_owned()
+        };
+        if self.head_slot.is_none() && lower == "head" {
+            self.head_slot = Some(idx);
+        } else if self.body_slot.is_none() && lower == "body" {
+            self.body_slot = Some(idx);
+        } else if self.title_slot.is_none() && lower == "title" {
+            self.title_slot = Some(idx);
+        }
+        self.by_tag.entry(lower).or_default().push(idx);
+        if let Some(id) = slot.attr("id") {
+            self.by_id.entry(id.to_owned()).or_default().push(idx);
+        }
+        if let Some(cls) = slot.attr("class") {
+            for token in cls.split_ascii_whitespace() {
+                let list = self.by_class.entry(token.to_owned()).or_default();
+                if list.last() != Some(&idx) {
+                    list.push(idx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn rebuild(&mut self, dom: &SlabDom, doc_gen: Option<u32>) {
+        self.epoch = dom.mutation_epoch();
+        self.doc_gen = doc_gen;
+        self.doc_slot = dom.document_slot();
+        self.built = true;
+        self.head_slot = None;
+        self.body_slot = None;
+        self.title_slot = None;
+        self.by_id.clear();
+        self.by_tag.clear();
+        self.by_class.clear();
+
+        let mut stack = vec![self.doc_slot];
+        let mut visited = 0usize;
+        while let Some(idx) = stack.pop() {
+            if visited >= MAX_TRAVERSAL_NODES {
+                break;
+            }
+            let Some(slot) = dom.get(idx) else {
+                continue;
+            };
+            visited = visited.saturating_add(1);
+            if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
+                continue;
+            }
+            if let NodeKind::Element { tag } = &slot.kind {
+                self.index_element(idx, tag, slot);
+            }
+            for &child in slot.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn first_simple(&self, simple: SimpleSelector<'_>) -> Option<u32> {
+        self.all_simple(simple, 1).first().copied()
+    }
+
+    #[must_use]
+    pub(crate) fn all_simple(&self, simple: SimpleSelector<'_>, limit: usize) -> &[u32] {
+        let slice = match simple {
+            SimpleSelector::Id(id) => self.by_id.get(id).map(Vec::as_slice).unwrap_or(&[]),
+            SimpleSelector::Class(cls) => self.by_class.get(cls).map(Vec::as_slice).unwrap_or(&[]),
+            SimpleSelector::Tag(tag) => {
+                let key = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Cow::Owned(tag.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(tag)
+                };
+                self.by_tag
+                    .get(key.as_ref())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            }
+        };
+        &slice[..slice.len().min(limit)]
+    }
+}
+
+/// Convert a connected slot index into an [`ElementHandle`] scoped to `doc_id`.
+#[must_use]
+pub(crate) fn slot_to_handle(
+    dom: &SlabDom,
+    slot: u32,
+    doc_id: Option<u32>,
+) -> Option<ElementHandle> {
+    let node = dom.get(slot)?;
+    Some(ElementHandle {
+        slot: node.slot_index,
+        generation: node.generation,
+        doc_id,
+    })
+}
+
 /// Match an element slot directly against a [`SimpleSelector`].
 #[must_use]
 #[inline]
@@ -312,17 +435,13 @@ pub(crate) fn document_query_selector_all(
     check_string_limit(&selector, max_bytes, "selector")?;
     let handles = if let Some(simple) = classify_simple_selector(&selector) {
         with_doc_dom(vm, doc_id, |state| {
-            find_all_matching(
-                &state.dom,
-                |slot| simple_selector_matches(slot, simple),
-                MAX_QUERY_RESULTS,
-            )
-            .into_iter()
-            .map(|mut h| {
-                h.doc_id = doc_id;
-                h
+            state.with_dom_index(doc_id, |dom, index| {
+                index
+                    .all_simple(simple, MAX_QUERY_RESULTS)
+                    .iter()
+                    .filter_map(|&slot| slot_to_handle(dom, slot, doc_id))
+                    .collect::<Vec<_>>()
             })
-            .collect::<Vec<_>>()
         })?
     } else {
         let list = parse_selector_cached(&selector)

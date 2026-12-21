@@ -4,6 +4,7 @@ mod canvas2d;
 mod css;
 mod dom;
 mod dom_offsets;
+mod dom_ops;
 mod engine;
 mod error;
 mod font_face;

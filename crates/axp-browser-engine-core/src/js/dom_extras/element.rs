@@ -429,8 +429,10 @@ fn element_get_inner_html(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
 fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let html = arg_str(vm, args, 0);
+    let html = arg_str_cow(vm, args, 0);
     check_string_limit(&html, max_bytes, "innerHTML")?;
+    let is_empty = html.is_empty();
+    let is_plain_text = !is_empty && !html.contains('<') && !html.contains('&');
     let removed_iframes = with_doc_dom(vm, handle.doc_id, |state| {
         if state
             .dom
@@ -446,16 +448,18 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             .unwrap_or_default();
         let iframes =
             crate::js::iframe_globals::collect_removed_iframes(&state.dom, &existing_children);
-        for child in existing_children {
+        for child in existing_children.into_iter().rev() {
             state.dom.detach(child);
         }
-        if !html.is_empty() {
+        if is_plain_text {
+            let txt_slot = state
+                .dom
+                .alloc_slot(NodeKind::Text(html.into_owned()), Vec::new());
+            state.dom.append_child(handle.slot, txt_slot);
+        } else if !is_empty {
             let wrapped = format!("<!doctype html><html><body>{html}</body></html>");
             let parsed = parse_html_chunked(&wrapped);
-            if let Some(body_slot) = parsed
-                .iter_slots()
-                .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
-                .map(|s| s.slot_index)
+            if let Some(body_slot) = find_body_slot(&parsed)
                 && let Some(body) = parsed.get(body_slot)
             {
                 let top_children = body.children.clone();
@@ -468,10 +472,26 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         iframes
     })?;
     crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
-    if !html.is_empty() {
+    if !is_empty && !is_plain_text {
         upgrade_custom_elements_in_subtree(vm, handle)?;
     }
     Ok(js_undef())
+}
+
+/// Locate the `<body>` element via `document -> <html> -> <body>` without scanning the slab.
+pub(super) fn find_body_slot(dom: &SlabDom) -> Option<u32> {
+    let doc = dom.get(dom.document_slot())?;
+    let html_slot = doc.children.iter().copied().find(|&idx| {
+        dom.get(idx)
+            .and_then(|s| s.tag())
+            .is_some_and(|t| t.eq_ignore_ascii_case("html"))
+    })?;
+    let html = dom.get(html_slot)?;
+    html.children.iter().copied().find(|&idx| {
+        dom.get(idx)
+            .and_then(|s| s.tag())
+            .is_some_and(|t| t.eq_ignore_ascii_case("body"))
+    })
 }
 
 pub(super) fn clone_subtree_into(

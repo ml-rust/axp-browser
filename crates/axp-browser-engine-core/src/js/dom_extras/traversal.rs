@@ -1,5 +1,7 @@
 //! DOM element traversal, form, table, dataset, and focus/scroll helpers.
 
+use std::borrow::Cow;
+
 use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaResult, JsValue, Vm};
 
@@ -22,68 +24,54 @@ use crate::js::web_apis::{
 const MAX_DESCENDANT_VISITS: usize = 65_536;
 const MAX_DESCENDANT_RESULTS: usize = 4_096;
 const MAX_ANCESTOR_HOPS: usize = 512;
-const SVG_TAGS: &[&str] = &[
-    "svg",
-    "g",
-    "path",
-    "rect",
-    "circle",
-    "line",
-    "polyline",
-    "polygon",
-    "ellipse",
-    "text",
-    "tspan",
-    "defs",
-    "clippath",
-    "mask",
-    "lineargradient",
-    "radialgradient",
-    "stop",
-    "use",
-    "symbol",
-    "title",
-    "desc",
-    "foreignobject",
-    "marker",
-    "pattern",
-    "filter",
-    "image",
-];
-
 fn tag_ns(tag: &str) -> Option<&'static str> {
-    if SVG_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t)) {
-        Some("http://www.w3.org/2000/svg")
-    } else if tag.eq_ignore_ascii_case("math") {
-        Some("http://www.w3.org/1998/Math/MathML")
-    } else {
-        None
+    if tag.eq_ignore_ascii_case("math") {
+        return Some("http://www.w3.org/1998/Math/MathML");
+    }
+    let mut buf = [0u8; 16];
+    let bytes = tag.as_bytes();
+    if bytes.len() > buf.len() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    match &buf[..bytes.len()] {
+        b"svg" | b"g" | b"path" | b"rect" | b"circle" | b"line" | b"polyline" | b"polygon"
+        | b"ellipse" | b"text" | b"tspan" | b"defs" | b"clippath" | b"mask" | b"lineargradient"
+        | b"radialgradient" | b"stop" | b"use" | b"symbol" | b"title" | b"desc"
+        | b"foreignobject" | b"marker" | b"pattern" | b"filter" | b"image" => {
+            Some("http://www.w3.org/2000/svg")
+        }
+        _ => None,
     }
 }
 
-fn child_handles(
-    dom: &SlabDom,
-    slot: u32,
-    generation: u32,
-    doc_id: Option<u32>,
+fn el_child_handles_array(
+    vm: &mut Vm,
+    this: JsValue,
     tag_filter: Option<&str>,
-) -> Vec<ElementHandle> {
-    let Some(n) = dom.get_checked(slot, generation) else {
-        return Vec::new();
-    };
-    n.children
-        .iter()
-        .filter_map(|&idx| {
-            let c = dom.get(idx)?;
-            let keep =
-                tag_filter.is_none_or(|t| c.tag().is_some_and(|x| x.eq_ignore_ascii_case(t)));
-            keep.then_some(ElementHandle {
-                slot: c.slot_index,
-                generation: c.generation,
-                doc_id,
+) -> EcmaResult<JsValue> {
+    let h = require_live_handle(vm, this)?;
+    let list = with_doc_dom(vm, h.doc_id, |st| {
+        let Some(n) = st.dom.get_checked(h.slot, h.generation) else {
+            return Vec::new();
+        };
+        n.children
+            .iter()
+            .filter_map(|&idx| {
+                let c = st.dom.get(idx)?;
+                let keep =
+                    tag_filter.is_none_or(|t| c.tag().is_some_and(|x| x.eq_ignore_ascii_case(t)));
+                keep.then_some(ElementHandle {
+                    slot: c.slot_index,
+                    generation: c.generation,
+                    doc_id: h.doc_id,
+                })
             })
-        })
-        .collect()
+            .collect()
+    })?;
+    handles_to_js_array(vm, list)
 }
 
 fn handle_to_js_or_null(vm: &mut Vm, found: Option<ElementHandle>) -> EcmaResult<JsValue> {
@@ -234,11 +222,7 @@ pub(super) fn el_replace_child(
 }
 
 pub(super) fn el_get_tbodies(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    let list = with_doc_dom(vm, h.doc_id, |st| {
-        child_handles(&st.dom, h.slot, h.generation, h.doc_id, Some("tbody"))
-    })?;
-    handles_to_js_array(vm, list)
+    el_child_handles_array(vm, this, Some("tbody"))
 }
 
 fn el_insert_row_or_cell(vm: &mut Vm, this: JsValue, tag: &str) -> EcmaResult<JsValue> {
@@ -375,11 +359,7 @@ pub(crate) fn el_get_child_nodes(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    let list = with_doc_dom(vm, h.doc_id, |st| {
-        child_handles(&st.dom, h.slot, h.generation, h.doc_id, None)
-    })?;
-    handles_to_js_array(vm, list)
+    el_child_handles_array(vm, this, None)
 }
 
 pub(super) fn el_get_node_type(
@@ -547,11 +527,11 @@ pub(super) fn el_get_namespace_uri(
     ns.map_or_else(|| Ok(js_null()), |uri| js_str(vm, uri))
 }
 
-fn limited_arg_str(vm: &Vm, args: &[JsValue], idx: usize, label: &str) -> EcmaResult<String> {
-    let val = arg_str(vm, args, idx);
+fn check_arg_cow<'a>(vm: &'a Vm, args: &[JsValue], label: &str) -> EcmaResult<Cow<'a, str>> {
+    let raw = arg_str_cow(vm, args, 0);
     let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
-    check_string_limit(&val, max_bytes, label)?;
-    Ok(val)
+    check_string_limit(&raw, max_bytes, label)?;
+    Ok(raw)
 }
 
 pub(super) fn el_has_attribute(
@@ -560,9 +540,7 @@ pub(super) fn el_has_attribute(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let name = arg_str_cow(vm, args, 0);
-    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
-    check_string_limit(&name, max_bytes, "attribute name")?;
+    let name = check_arg_cow(vm, args, "attribute name")?;
     let has = with_doc_dom(vm, handle.doc_id, |st| {
         st.dom
             .get_checked(handle.slot, handle.generation)
@@ -620,18 +598,28 @@ fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<J
     Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
-fn query_array(
-    vm: &mut Vm,
+fn query_selector_handles(
+    vm: &Vm,
     this: JsValue,
-    pred: impl Fn(&SlabDom, &NodeSlot) -> bool,
-) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    let handles = with_doc_dom(vm, h.doc_id, |st| {
-        find_descendants(&st.dom, h.slot, h.doc_id, MAX_DESCENDANT_RESULTS, |s| {
-            pred(&st.dom, s)
+    args: &[JsValue],
+    limit: usize,
+) -> EcmaResult<Vec<ElementHandle>> {
+    let handle = require_live_handle(vm, this)?;
+    let selector = check_arg_cow(vm, args, "selector")?;
+    if let Some(simple) = classify_simple_selector(&selector) {
+        return with_doc_dom(vm, handle.doc_id, |st| {
+            find_descendants(&st.dom, handle.slot, handle.doc_id, limit, |slot| {
+                simple_selector_matches(slot, simple)
+            })
+        });
+    }
+    let list = parse_selector_cached(&selector)
+        .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+    with_doc_dom(vm, handle.doc_id, |st| {
+        find_descendants(&st.dom, handle.slot, handle.doc_id, limit, |slot| {
+            selector_list_matches(&st.dom, slot.slot_index, &list)
         })
-    })?;
-    handles_to_js_array(vm, handles)
+    })
 }
 
 pub(super) fn el_query_selector(
@@ -639,29 +627,9 @@ pub(super) fn el_query_selector(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let selector = arg_str_cow(vm, args, 0);
-    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
-    check_string_limit(&selector, max_bytes, "selector")?;
-    let found = if let Some(simple) = classify_simple_selector(&selector) {
-        with_doc_dom(vm, handle.doc_id, |st| {
-            find_descendants(&st.dom, handle.slot, handle.doc_id, 1, |slot| {
-                simple_selector_matches(slot, simple)
-            })
-            .into_iter()
-            .next()
-        })?
-    } else {
-        let list = parse_selector_cached(&selector)
-            .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
-        with_doc_dom(vm, handle.doc_id, |st| {
-            find_descendants(&st.dom, handle.slot, handle.doc_id, 1, |slot| {
-                selector_list_matches(&st.dom, slot.slot_index, &list)
-            })
-            .into_iter()
-            .next()
-        })?
-    };
+    let found = query_selector_handles(vm, this, args, 1)?
+        .into_iter()
+        .next();
     handle_to_js_or_null(vm, found)
 }
 
@@ -670,34 +638,47 @@ pub(super) fn el_query_selector_all(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let selector = arg_str_cow(vm, args, 0);
-    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
-    check_string_limit(&selector, max_bytes, "selector")?;
-    let handles = if let Some(simple) = classify_simple_selector(&selector) {
-        with_doc_dom(vm, handle.doc_id, |st| {
-            find_descendants(
-                &st.dom,
-                handle.slot,
-                handle.doc_id,
-                MAX_DESCENDANT_RESULTS,
-                |slot| simple_selector_matches(slot, simple),
-            )
-        })?
-    } else {
-        let list = parse_selector_cached(&selector)
-            .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
-        with_doc_dom(vm, handle.doc_id, |st| {
-            find_descendants(
-                &st.dom,
-                handle.slot,
-                handle.doc_id,
-                MAX_DESCENDANT_RESULTS,
-                |slot| selector_list_matches(&st.dom, slot.slot_index, &list),
-            )
-        })?
-    };
+    let handles = query_selector_handles(vm, this, args, MAX_DESCENDANT_RESULTS)?;
     handles_to_js_array(vm, handles)
+}
+
+fn el_matching_descendants(
+    vm: &Vm,
+    this: JsValue,
+    args: &[JsValue],
+    label: &str,
+    by_class: bool,
+) -> EcmaResult<Vec<ElementHandle>> {
+    let handle = require_live_handle(vm, this)?;
+    let raw = check_arg_cow(vm, args, label)?;
+    let wanted: Vec<&str> = if by_class {
+        raw.split_ascii_whitespace().collect()
+    } else {
+        Vec::new()
+    };
+    if by_class && wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let match_all = !by_class && raw.as_ref() == "*";
+    with_doc_dom(vm, handle.doc_id, |st| {
+        find_descendants(
+            &st.dom,
+            handle.slot,
+            handle.doc_id,
+            MAX_DESCENDANT_RESULTS,
+            |slot| {
+                if by_class {
+                    slot.attr("class").is_some_and(|cls| {
+                        wanted
+                            .iter()
+                            .all(|w| cls.split_ascii_whitespace().any(|c| c == *w))
+                    })
+                } else {
+                    match_all || slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(&raw))
+                }
+            },
+        )
+    })
 }
 
 pub(super) fn el_get_elements_by_tag_name(
@@ -705,11 +686,8 @@ pub(super) fn el_get_elements_by_tag_name(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let tag = limited_arg_str(vm, args, 0, "tag name")?;
-    let match_all = tag == "*";
-    query_array(vm, this, |_, slot| {
-        match_all || slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(&tag))
-    })
+    let handles = el_matching_descendants(vm, this, args, "tag name", false)?;
+    handles_to_js_array(vm, handles)
 }
 
 pub(super) fn el_get_elements_by_class_name(
@@ -717,18 +695,8 @@ pub(super) fn el_get_elements_by_class_name(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let raw = limited_arg_str(vm, args, 0, "class name")?;
-    let wanted: Vec<&str> = raw.split_ascii_whitespace().collect();
-    if wanted.is_empty() {
-        return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
-    }
-    query_array(vm, this, |_, slot| {
-        slot.attr("class").is_some_and(|cls| {
-            wanted
-                .iter()
-                .all(|w| cls.split_ascii_whitespace().any(|c| c == *w))
-        })
-    })
+    let handles = el_matching_descendants(vm, this, args, "class name", true)?;
+    handles_to_js_array(vm, handles)
 }
 
 pub(super) fn el_replace_children(

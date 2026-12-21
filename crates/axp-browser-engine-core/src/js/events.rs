@@ -1,6 +1,7 @@
 //! W3C 3-phase DOM event propagation (capture -> target -> bubble) and `contentEditable`.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
@@ -377,24 +378,67 @@ fn collect_ancestors_root_to_parent(
     })
 }
 
+enum ListenerSnapshot {
+    Empty,
+    One((u64, bool, JsValue)),
+    Many(Vec<(u64, bool, JsValue)>),
+}
+
+impl ListenerSnapshot {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+fn event_on_prop(event_type: &str) -> Cow<'static, str> {
+    match event_type {
+        "click" => Cow::Borrowed("onclick"),
+        "input" => Cow::Borrowed("oninput"),
+        "change" => Cow::Borrowed("onchange"),
+        "keydown" => Cow::Borrowed("onkeydown"),
+        "keyup" => Cow::Borrowed("onkeyup"),
+        "keypress" => Cow::Borrowed("onkeypress"),
+        "mousedown" => Cow::Borrowed("onmousedown"),
+        "mouseup" => Cow::Borrowed("onmouseup"),
+        "mousemove" => Cow::Borrowed("onmousemove"),
+        "focus" => Cow::Borrowed("onfocus"),
+        "blur" => Cow::Borrowed("onblur"),
+        "submit" => Cow::Borrowed("onsubmit"),
+        "dblclick" => Cow::Borrowed("ondblclick"),
+        "load" => Cow::Borrowed("onload"),
+        "error" => Cow::Borrowed("onerror"),
+        _ => Cow::Owned(format!("on{event_type}")),
+    }
+}
+
 fn snapshot_listeners(
     handle: &ElementHandle,
     event_type: &str,
     capture_filter: Option<bool>,
     vm: &Vm,
-) -> Vec<(u64, bool, JsValue)> {
+) -> ListenerSnapshot {
     let Some(store) = get_vm_data::<ListenerStore>(vm) else {
-        return Vec::new();
+        return ListenerSnapshot::Empty;
     };
     let Some(list) = store.by_handle.get(&handle_key(handle)) else {
-        return Vec::new();
+        return ListenerSnapshot::Empty;
     };
-    list.iter()
-        .filter(|entry| {
-            entry.event_type == event_type && capture_filter.is_none_or(|c| entry.capture == c)
-        })
-        .map(|entry| (entry.id, entry.once, entry.callback))
-        .collect()
+    let mut out = ListenerSnapshot::Empty;
+    for entry in list {
+        if entry.event_type != event_type || capture_filter.is_some_and(|c| entry.capture != c) {
+            continue;
+        }
+        let item = (entry.id, entry.once, entry.callback);
+        out = match out {
+            ListenerSnapshot::Empty => ListenerSnapshot::One(item),
+            ListenerSnapshot::One(first) => ListenerSnapshot::Many(vec![first, item]),
+            ListenerSnapshot::Many(mut vec) => {
+                vec.push(item);
+                ListenerSnapshot::Many(vec)
+            }
+        };
+    }
+    out
 }
 
 pub(super) fn is_valid_listener(v: JsValue) -> bool {
@@ -444,6 +488,25 @@ fn remove_listener_by_id(id: u64, vm: &mut Vm) {
     }
 }
 
+fn invoke_snapshot_entry(
+    entry: (u64, bool, JsValue),
+    current_target: JsValue,
+    event_obj: Handle,
+    event_val: JsValue,
+    vm: &mut Vm,
+) -> EcmaResult<bool> {
+    let (id, once, callback) = entry;
+    let (_, stop_immediate, _) = event_flags(vm, event_obj);
+    if stop_immediate {
+        return Ok(false);
+    }
+    if once {
+        remove_listener_by_id(id, vm);
+    }
+    invoke_event_listener(vm, callback, current_target, event_val)?;
+    Ok(true)
+}
+
 fn invoke_node_listeners(
     node_handle: &ElementHandle,
     event_type: &str,
@@ -482,15 +545,18 @@ fn invoke_node_listeners(
     let current_target = JsValue::from_handle(make_element_object(node_handle.clone(), vm)?);
     let event_val = JsValue::from_handle(event_obj);
     set_event_cursor(vm, event_obj, phase, current_target);
-    for (id, once, callback) in listeners {
-        let (_, stop_immediate, _) = event_flags(vm, event_obj);
-        if stop_immediate {
-            break;
+    match listeners {
+        ListenerSnapshot::Empty => {}
+        ListenerSnapshot::One(entry) => {
+            let _ = invoke_snapshot_entry(entry, current_target, event_obj, event_val, vm)?;
         }
-        if once {
-            remove_listener_by_id(id, vm);
+        ListenerSnapshot::Many(list) => {
+            for entry in list {
+                if !invoke_snapshot_entry(entry, current_target, event_obj, event_val, vm)? {
+                    break;
+                }
+            }
         }
-        invoke_event_listener(vm, callback, current_target, event_val)?;
     }
     if let Some(handler) = inline_handler {
         let (_, stop_immediate, _) = event_flags(vm, event_obj);
@@ -593,7 +659,7 @@ fn run_three_phases(
     bubbles: bool,
     event_obj: Handle,
 ) -> EcmaResult<bool> {
-    let on_prop = format!("on{event_type}");
+    let on_prop = event_on_prop(event_type);
     for anc in ancestors {
         invoke_node_listeners(
             anc,

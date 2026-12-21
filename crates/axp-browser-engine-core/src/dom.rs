@@ -277,25 +277,27 @@ impl SlabDom {
     /// Returns `false` if `child` is missing or `before` is not a direct child of `parent`,
     /// leaving the DOM unchanged.
     pub fn insert_before(&mut self, parent: u32, child: u32, before: u32) -> bool {
-        if self.get(child).is_none() {
-            return false;
-        }
-        let Some(before_is_child) = self.get(parent).map(|p| p.children.contains(&before)) else {
+        let Some(child_parent) = self.get(child).map(|c| c.parent) else {
             return false;
         };
-        if !before_is_child {
-            return false;
-        }
-        if child == before {
-            return true;
-        }
-        self.detach(child);
-        let Some(pos) = self
+        let Some(mut pos) = self
             .get(parent)
             .and_then(|p| p.children.iter().position(|&c| c == before))
         else {
             return false;
         };
+        if child == before {
+            return true;
+        }
+        if child_parent == parent
+            && self
+                .get(parent)
+                .and_then(|p| p.children.iter().position(|&c| c == child))
+                .is_some_and(|cp| cp < pos)
+        {
+            pos = pos.saturating_sub(1);
+        }
+        self.detach(child);
         self.insert_child_at(parent, child, pos);
         true
     }
@@ -329,9 +331,11 @@ impl SlabDom {
             next_slot.prev_sibling = child;
         }
         if let Some(child_slot) = self.get_mut(child) {
-            child_slot.parent = parent;
-            child_slot.prev_sibling = prev;
-            child_slot.next_sibling = next;
+            (
+                child_slot.parent,
+                child_slot.prev_sibling,
+                child_slot.next_sibling,
+            ) = (parent, prev, next);
         }
     }
 
@@ -354,13 +358,36 @@ impl SlabDom {
         if parent != NO_NODE
             && let Some(parent_slot) = self.get_mut(parent)
         {
-            parent_slot.children.retain(|&c| c != child);
+            if parent_slot.children.last() == Some(&child) {
+                parent_slot.children.pop();
+            } else {
+                parent_slot.children.retain(|&c| c != child);
+            }
         }
         if let Some(child_slot) = self.get_mut(child) {
-            child_slot.parent = NO_NODE;
-            child_slot.prev_sibling = NO_NODE;
-            child_slot.next_sibling = NO_NODE;
+            (
+                child_slot.parent,
+                child_slot.prev_sibling,
+                child_slot.next_sibling,
+            ) = (NO_NODE, NO_NODE, NO_NODE);
         }
+    }
+
+    /// Detach all direct children of `parent` in one pass and return their slot indices.
+    pub fn clear_children(&mut self, parent: u32) -> Vec<u32> {
+        let Some(p) = self.slots.get_mut(parent as usize).and_then(Option::as_mut) else {
+            return Vec::new();
+        };
+        let children = std::mem::take(&mut p.children);
+        for &child in &children {
+            if let Some(s) = self.slots.get_mut(child as usize).and_then(Option::as_mut) {
+                (s.parent, s.prev_sibling, s.next_sibling) = (NO_NODE, NO_NODE, NO_NODE);
+            }
+        }
+        if !children.is_empty() {
+            self.bump_mutation_epoch();
+        }
+        children
     }
 
     /// Detach and recursively free `root` and all descendants into the generational free-list.
@@ -393,152 +420,9 @@ impl SlabDom {
         removed
     }
 
-    /// Return the value of attribute `name` on `slot_index`.
-    #[must_use]
-    pub fn attr(&self, slot_index: u32, name: &str) -> Option<&str> {
-        self.get(slot_index)?.attr(name)
-    }
-
-    /// Update the live control value of `slot_index`.
-    pub fn set_value(&mut self, slot_index: u32, value: String) -> bool {
-        if let Some(slot) = self.get_mut(slot_index) {
-            slot.value = Some(value);
-            return true;
-        }
-        false
-    }
-
-    /// Walk up the parent chain looking for the nearest element with attribute `name`.
-    #[must_use]
-    pub fn ancestor_with_attr(&self, start: u32, name: &str) -> Option<u32> {
-        let mut current = start;
-        let mut hops = 0usize;
-        while current != NO_NODE && hops < 512 {
-            let slot = self.get(current)?;
-            if slot.attr(name).is_some() {
-                return Some(current);
-            }
-            current = slot.parent;
-            hops = hops.saturating_add(1);
-        }
-        None
-    }
-
-    /// Walk up the parent chain looking for the nearest element with `tag`.
-    #[must_use]
-    pub fn ancestor_with_tag(&self, start: u32, tag: &str) -> Option<u32> {
-        let mut current = start;
-        let mut hops = 0usize;
-        while current != NO_NODE && hops < 512 {
-            let slot = self.get(current)?;
-            if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
-                return Some(current);
-            }
-            current = slot.parent;
-            hops = hops.saturating_add(1);
-        }
-        None
-    }
-
-    /// Attach a shadow root with `mode` to `host_slot`.
-    ///
-    /// Returns `None` for the document root, non-element slots, or hosts that already
-    /// have an attached shadow root.
-    pub fn attach_shadow(&mut self, host_slot: u32, mode: ShadowMode) -> Option<u32> {
-        if host_slot == self.document_slot {
-            return None;
-        }
-        let host = self.get(host_slot)?;
-        if !matches!(host.kind, NodeKind::Element { .. }) || host.shadow_root.is_some() {
-            return None;
-        }
-        let root_slot = self.alloc_slot(NodeKind::ShadowRoot(mode), Vec::new());
-        if let Some(root) = self.get_mut(root_slot) {
-            root.shadow_host = Some(host_slot);
-        }
-        if let Some(host_mut) = self.get_mut(host_slot) {
-            host_mut.shadow_root = Some(root_slot);
-        }
-        Some(root_slot)
-    }
-
-    /// Return the attached shadow root slot and mode for `host_slot`, if any.
-    #[must_use]
-    pub fn shadow_root(&self, host_slot: u32) -> Option<(u32, ShadowMode)> {
-        let host = self.get(host_slot)?;
-        let root_idx = host.shadow_root?;
-        let root = self.get(root_idx)?;
-        match root.kind {
-            NodeKind::ShadowRoot(mode) => Some((root_idx, mode)),
-            _ => None,
-        }
-    }
-
-    /// Return `true` if `slot` is a closed shadow root or lies inside one.
-    #[must_use]
-    pub fn is_inside_closed_shadow(&self, slot: u32) -> bool {
-        const MAX_PARENT_HOPS: usize = 512;
-        let mut current = slot;
-        let mut hops = 0usize;
-        while current != NO_NODE {
-            if hops >= MAX_PARENT_HOPS {
-                return true;
-            }
-            let Some(node) = self.get(current) else {
-                return false;
-            };
-            if matches!(node.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
-                return true;
-            }
-            current = node.parent;
-            hops = hops.saturating_add(1);
-        }
-        false
-    }
-
-    /// Collect concatenated descendant text content for `slot_index`.
-    #[must_use]
-    pub fn text_content(&self, slot_index: u32) -> String {
-        let mut out = String::new();
-        let mut stack = vec![slot_index];
-        let mut visited = 0usize;
-        while let Some(idx) = stack.pop() {
-            if visited >= 65_536 {
-                break;
-            }
-            let Some(slot) = self.get(idx) else {
-                continue;
-            };
-            visited = visited.saturating_add(1);
-            match &slot.kind {
-                NodeKind::Text(text) => out.push_str(text),
-                NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
-                    for &child in slot.children.iter().rev() {
-                        stack.push(child);
-                    }
-                }
-                NodeKind::Comment(_) => {}
-            }
-        }
-        out
-    }
-
     /// Iterate over all live slots in ascending slot-index order.
     pub fn iter_slots(&self) -> impl Iterator<Item = &NodeSlot> {
         self.slots.iter().filter_map(Option::as_ref)
-    }
-
-    /// Find the last child of `parent` if it is a text node and append `text` to it.
-    fn try_merge_tail_text(&mut self, parent: u32, text: &str) -> bool {
-        let last_child = self.get(parent).and_then(|p| p.children.last().copied());
-        if let Some(last_idx) = last_child
-            && let Some(slot) = self.get_mut(last_idx)
-            && let NodeKind::Text(existing) = &mut slot.kind
-        {
-            existing.push_str(text);
-            return true;
-        }
-        false
     }
 
     fn insert_before_sibling(&mut self, sibling: u32, child: NodeOrText<DomHandle>) {
@@ -708,7 +592,14 @@ impl TreeSink for SlabTreeSink {
         match child {
             NodeOrText::AppendNode(handle) => dom.append_child(parent.slot, handle.slot),
             NodeOrText::AppendText(text) => {
-                if !dom.try_merge_tail_text(parent.slot, &text) {
+                if let Some(last) = dom
+                    .get(parent.slot)
+                    .and_then(|p| p.children.last().copied())
+                    && let Some(slot) = dom.get_mut(last)
+                    && let NodeKind::Text(existing) = &mut slot.kind
+                {
+                    existing.push_str(&text);
+                } else {
                     let slot = dom.alloc_slot(NodeKind::Text(text.to_string()), Vec::new());
                     dom.append_child(parent.slot, slot);
                 }

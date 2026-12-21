@@ -327,13 +327,15 @@ pub(crate) fn element_insert_before_impl(
     let new_child = adopt_node_into_doc(vm, new_child_val, new_child, parent.doc_id)?;
     let outcome = with_doc_dom(vm, parent.doc_id, |state| {
         if let Some(before) = &ref_child {
-            if before.doc_id != parent.doc_id {
-                return Err("NotFoundError: refChild is not a child of this node");
-            }
-            let is_child = state
-                .dom
-                .get_checked(parent.slot, parent.generation)
-                .is_some_and(|p| p.children.contains(&before.slot));
+            let is_child = before.doc_id == parent.doc_id
+                && state
+                    .dom
+                    .get_checked(parent.slot, parent.generation)
+                    .is_some()
+                && state
+                    .dom
+                    .get(before.slot)
+                    .is_some_and(|n| n.parent == parent.slot);
             if !is_child {
                 return Err("NotFoundError: refChild is not a child of this node");
             }
@@ -475,35 +477,47 @@ pub(crate) fn parse_offset_arg(vm: &Vm, args: &[JsValue], idx: usize) -> usize {
     }
 }
 
-fn ancestor_chain(dom: &SlabDom, start: u32) -> Vec<u32> {
-    let mut chain = Vec::new();
+fn node_depth(dom: &SlabDom, start: u32) -> usize {
+    let mut depth = 0usize;
     let mut cur = start;
     for _ in 0..MAX_ANCESTOR_HOPS {
-        if cur == NO_NODE {
+        let Some(node) = dom.get(cur) else {
+            break;
+        };
+        if node.parent == NO_NODE {
             break;
         }
-        chain.push(cur);
-        cur = dom.get(cur).map_or(NO_NODE, |n| n.parent);
+        cur = node.parent;
+        depth = depth.saturating_add(1);
     }
-    chain
+    depth
 }
 
 pub(crate) fn common_ancestor(dom: &SlabDom, a: u32, b: u32) -> Option<ElementHandle> {
-    let chain_a = ancestor_chain(dom, a);
-    let mut cur = b;
+    let (mut cur_a, mut cur_b) = (a, b);
+    let (mut depth_a, mut depth_b) = (node_depth(dom, a), node_depth(dom, b));
+    while depth_a > depth_b {
+        cur_a = dom.get(cur_a)?.parent;
+        depth_a -= 1;
+    }
+    while depth_b > depth_a {
+        cur_b = dom.get(cur_b)?.parent;
+        depth_b -= 1;
+    }
     for _ in 0..MAX_ANCESTOR_HOPS {
-        if cur == NO_NODE {
-            break;
+        if cur_a == NO_NODE || cur_b == NO_NODE {
+            return None;
         }
-        if chain_a.contains(&cur) {
-            let slot = dom.get(cur)?;
+        if cur_a == cur_b {
+            let slot = dom.get(cur_a)?;
             return Some(ElementHandle {
-                slot: cur,
+                slot: cur_a,
                 generation: slot.generation,
                 doc_id: None,
             });
         }
-        cur = dom.get(cur).map_or(NO_NODE, |n| n.parent);
+        cur_a = dom.get(cur_a)?.parent;
+        cur_b = dom.get(cur_b)?.parent;
     }
     None
 }

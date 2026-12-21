@@ -335,10 +335,7 @@ pub(crate) fn set_text_content(dom: &mut SlabDom, handle: ElementHandle, text: S
     if !matches!(node.kind, NodeKind::Element { .. }) {
         return false;
     }
-    let children = node.children.clone();
-    for child in children {
-        dom.detach(child);
-    }
+    let _ = dom.clear_children(handle.slot);
     if !text.is_empty() {
         let text_slot = dom.alloc_slot(NodeKind::Text(text), Vec::new());
         dom.append_child(handle.slot, text_slot);
@@ -382,11 +379,7 @@ pub(crate) fn collect_subtree_handles(dom: &SlabDom, root: u32) -> Vec<(u32, u32
     nodes
 }
 
-fn element_get_attribute_names(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
+fn element_get_attribute_names(vm: &mut Vm, this: JsValue, _: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let names: Vec<String> = with_doc_dom(vm, handle.doc_id, |state| {
         state
@@ -503,7 +496,9 @@ fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let text = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&text, max_bytes, "textContent")?;
-    crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
+    if with_bridge(vm, |state| !state.child_frames.is_empty())? {
+        crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
+    }
     with_doc_dom(vm, handle.doc_id, |state| {
         if set_text_content(&mut state.dom, handle, text) {
             state.dom_mutated = true;
@@ -592,11 +587,18 @@ fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<J
             state.dom.detach(handle.slot);
             state.dom_mutated = true;
         }
-        Ok(parent_handle)
+        Ok((parent_handle, !state.child_frames.is_empty()))
     })?;
-    let parent_handle = outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))?;
+    let (parent_handle, has_child_frames) =
+        outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))?;
     if let Some(parent) = parent_handle {
-        crate::js::iframe_globals::cleanup_iframes_in_subtree(vm, handle.doc_id, &[handle.slot]);
+        if has_child_frames {
+            crate::js::iframe_globals::cleanup_iframes_in_subtree(
+                vm,
+                handle.doc_id,
+                &[handle.slot],
+            );
+        }
         record_child_list_mutation(vm, parent, Vec::new(), vec![handle]);
     }
     Ok(JsValue::undefined())

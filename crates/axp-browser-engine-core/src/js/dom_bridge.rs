@@ -50,8 +50,8 @@ use crate::js::observer::{
 };
 use crate::js::shadow::install_custom_elements_api;
 use crate::js::web_apis::{
-    arg_str_cow, classify_simple_selector, document_query_selector_all, find_all_matching,
-    find_first_matching, install_window_web_apis, parse_selector_cached, simple_selector_matches,
+    DomLookupIndex, arg_str_cow, classify_simple_selector, document_query_selector_all,
+    find_all_matching, install_window_web_apis, parse_selector_cached, slot_to_handle,
 };
 use crate::js::web_std::install_web_std_apis;
 use crate::js::web_storage::install_web_storage;
@@ -127,6 +127,7 @@ pub(crate) struct DomBridgeState {
     pub(crate) local_storage: HashMap<String, String>,
     pub(crate) session_storage: HashMap<String, String>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
+    pub(crate) dom_indices: HashMap<Option<u32>, DomLookupIndex>,
     pub(crate) active_doc: Option<u32>,
     origin: Instant,
     time_origin_ms: f64,
@@ -163,6 +164,7 @@ impl DomBridgeState {
             local_storage,
             session_storage,
             child_frames: HashMap::new(),
+            dom_indices: HashMap::new(),
             active_doc: None,
             origin: Instant::now(),
             time_origin_ms,
@@ -175,6 +177,20 @@ impl DomBridgeState {
 
     pub(crate) fn time_origin_ms(&self) -> f64 {
         self.time_origin_ms
+    }
+
+    pub(crate) fn with_dom_index<R>(
+        &mut self,
+        doc_id: Option<u32>,
+        f: impl FnOnce(&SlabDom, &DomLookupIndex) -> R,
+    ) -> R {
+        let doc_gen = doc_id.and_then(|id| self.child_frames.get(&id).map(|c| c.generation));
+        let (epoch, doc_slot) = (self.dom.mutation_epoch(), self.dom.document_slot());
+        let index = self.dom_indices.entry(doc_id).or_default();
+        if !index.is_fresh(epoch, doc_gen, doc_slot) {
+            index.rebuild(&self.dom, doc_gen);
+        }
+        f(&self.dom, index)
     }
 
     pub(crate) fn lookup_or_record_fetch(
@@ -628,11 +644,14 @@ fn alloc_dom_node(
 
 fn document_get_element_by_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let id = read_str_arg(vm, args, 0);
+    let id = arg_str_cow(vm, args, 0);
     let found = with_doc_dom(vm, doc_id, |state| {
-        find_first_matching(&state.dom, |slot| slot.attr("id") == Some(id.as_str())).map(|mut h| {
-            h.doc_id = doc_id;
-            h
+        state.with_dom_index(doc_id, |dom, index| {
+            index
+                .by_id
+                .get(id.as_ref())
+                .and_then(|slots| slots.first().copied())
+                .and_then(|slot| slot_to_handle(dom, slot, doc_id))
         })
     })?;
     match found {
@@ -648,12 +667,11 @@ fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     check_string_limit(&selector, max_bytes, "selector")?;
     let found = if let Some(simple) = classify_simple_selector(&selector) {
         with_doc_dom(vm, doc_id, |state| {
-            find_first_matching(&state.dom, |slot| simple_selector_matches(slot, simple)).map(
-                |mut h| {
-                    h.doc_id = doc_id;
-                    h
-                },
-            )
+            state.with_dom_index(doc_id, |dom, index| {
+                index
+                    .first_simple(simple)
+                    .and_then(|slot| slot_to_handle(dom, slot, doc_id))
+            })
         })?
     } else {
         let list = parse_selector_cached(&selector)
@@ -726,12 +744,10 @@ fn create_data_node(
 fn document_get_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
     let found = with_doc_dom(vm, doc_id, |state| {
-        find_first_matching(&state.dom, |slot| {
-            slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("body"))
-        })
-        .map(|mut h| {
-            h.doc_id = doc_id;
-            h
+        state.with_dom_index(doc_id, |dom, index| {
+            index
+                .body_slot
+                .and_then(|slot| slot_to_handle(dom, slot, doc_id))
         })
     })?;
     match found {
@@ -743,10 +759,11 @@ fn document_get_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
 fn document_get_title(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
     let title = with_doc_dom(vm, doc_id, |state| {
-        find_first_matching(&state.dom, |slot| {
-            slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("title"))
+        state.with_dom_index(doc_id, |dom, index| {
+            index
+                .title_slot
+                .map_or_else(String::new, |slot| dom.text_content(slot))
         })
-        .map_or_else(String::new, |h| state.dom.text_content(h.slot))
     })?;
     js_str(vm, &title)
 }
@@ -757,9 +774,13 @@ fn document_set_title(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     let max_string_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&title, max_string_bytes, "document.title")?;
     with_doc_dom(vm, doc_id, |state| {
-        if let Some(handle) = find_first_matching(&state.dom, |s| {
-            s.tag().is_some_and(|t| t.eq_ignore_ascii_case("title"))
-        }) && set_text_content(&mut state.dom, handle, title)
+        let title_handle = state.with_dom_index(doc_id, |dom, index| {
+            index
+                .title_slot
+                .and_then(|slot| slot_to_handle(dom, slot, doc_id))
+        });
+        if let Some(handle) = title_handle
+            && set_text_content(&mut state.dom, handle, title)
         {
             state.dom_mutated = true;
         }

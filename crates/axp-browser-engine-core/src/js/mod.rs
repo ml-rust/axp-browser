@@ -35,6 +35,7 @@ mod media_mse;
 mod module_imports;
 mod modules;
 mod observer;
+mod observer_proto;
 mod performance;
 mod realm;
 mod realm_ops;
