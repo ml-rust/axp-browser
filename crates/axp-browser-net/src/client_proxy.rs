@@ -151,16 +151,14 @@ pub(crate) async fn connect_checked_tcp(
     })))
 }
 
-/// Parse, SSRF-filter, and open a TCP connection to `proxy_url`.
+/// SSRF-filter and open a TCP connection to a parsed [`ProxyConfig`].
 pub(crate) async fn dial_proxy_stream(
-    proxy_url: &str,
+    proxy: &ProxyConfig,
     ip_policy: IpFilterPolicy,
     connect_timeout: Duration,
-) -> Result<(TcpStream, ProxyConfig), NetError> {
-    let proxy = parse_proxy_url(proxy_url)?;
+) -> Result<TcpStream, NetError> {
     let addrs = resolve_and_filter_host(&proxy.host, proxy.port, ip_policy).await?;
-    let stream = connect_checked_tcp(&addrs, connect_timeout).await?;
-    Ok((stream, proxy))
+    connect_checked_tcp(&addrs, connect_timeout).await
 }
 
 /// Return a header list with `Proxy-Authorization` appended when configured and absent.
@@ -246,10 +244,10 @@ async fn read_connect_response_head(
 ) -> Result<Vec<u8>, NetError> {
     tokio::time::timeout(timeout, async {
         let mut buf = Vec::with_capacity(256);
-        let mut byte = [0u8; 1];
+        let mut peek_buf = [0u8; 512];
         while buf.len() < MAX_CONNECT_RESPONSE_BYTES {
             let n = stream
-                .read(&mut byte)
+                .peek(&mut peek_buf)
                 .await
                 .map_err(|err| NetError::Http(format!("proxy CONNECT read failed: {err}")))?;
             if n == 0 {
@@ -257,7 +255,26 @@ async fn read_connect_response_head(
                     "proxy closed connection before CONNECT response completed".to_owned(),
                 ));
             }
-            buf.push(byte[0]);
+            let overlap_len = buf.len().min(3);
+            let mut search = [0u8; 515];
+            search[..overlap_len].copy_from_slice(&buf[buf.len() - overlap_len..]);
+            search[overlap_len..overlap_len + n].copy_from_slice(&peek_buf[..n]);
+            let window = &search[..overlap_len + n];
+            let take = window
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map_or(n, |pos| (pos + 4 - overlap_len).min(n));
+            if buf.len().saturating_add(take) > MAX_CONNECT_RESPONSE_BYTES {
+                return Err(NetError::Http(format!(
+                    "proxy CONNECT response head exceeded {MAX_CONNECT_RESPONSE_BYTES} bytes"
+                )));
+            }
+            let start = buf.len();
+            buf.resize(start + take, 0);
+            let _ = stream
+                .read_exact(&mut buf[start..])
+                .await
+                .map_err(|err| NetError::Http(format!("proxy CONNECT read failed: {err}")))?;
             if buf.ends_with(b"\r\n\r\n") {
                 return Ok(buf);
             }
@@ -382,6 +399,32 @@ mod tests {
             build_connect_request(&target, Some("Basic abc\r\nX-Injected: 1")),
             Err(NetError::Http(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_connect_response_head_preserves_trailing_tls_bytes_across_split()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n")
+                    .await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = stream.write_all(b"\r\n\x16\x03\x03TAIL").await;
+            }
+        });
+        let mut client = TcpStream::connect(addr).await?;
+        let head = read_connect_response_head(&mut client, Duration::from_secs(2)).await?;
+        assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        let mut trailing = [0u8; 7];
+        let _ = client.read_exact(&mut trailing).await?;
+        assert_eq!(&trailing, b"\x16\x03\x03TAIL");
+        let _ = srv.await;
         Ok(())
     }
 }

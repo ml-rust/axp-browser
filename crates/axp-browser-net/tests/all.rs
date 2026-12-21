@@ -1742,6 +1742,28 @@ async fn proxy_loopback_rejected_under_public_only() -> Result<(), Box<dyn std::
 }
 
 #[tokio::test]
+async fn proxy_literal_private_ip_target_rejected_under_public_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::PublicOnly,
+        proxy_url: Some("http://93.184.216.34:8080".to_owned()),
+        ..NetworkClientConfig::default()
+    })?;
+    for url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1/",
+        "http://[::1]/",
+    ] {
+        let err = client.get(url).await;
+        assert!(
+            matches!(err, Err(NetError::SsrfBlocked { .. })),
+            "expected SsrfBlocked for {url} with proxy configured, got {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn proxy_forwards_http_absolute_uri_with_auth_and_handles_rejections()
 -> Result<(), Box<dyn std::error::Error>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

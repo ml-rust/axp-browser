@@ -25,7 +25,7 @@ use crate::client_privacy::{
     apply_redirect_method_rewrite, find_header_value, is_hsts_host,
 };
 use crate::client_proxy::{
-    connect_checked_tcp, dial_proxy_stream, establish_connect_tunnel, parse_proxy_url,
+    ProxyConfig, connect_checked_tcp, dial_proxy_stream, establish_connect_tunnel, parse_proxy_url,
     with_proxy_auth,
 };
 use crate::content_encoding::decode_response_headers_and_body;
@@ -144,6 +144,7 @@ pub struct NetworkResponse {
 #[derive(Debug, Clone)]
 pub struct NetworkClient {
     config: NetworkClientConfig,
+    proxy: Option<ProxyConfig>,
     root_store: Arc<RootCertStore>,
     tls_config: Arc<rustls::ClientConfig>,
     cookie_jar: Option<Arc<Mutex<CookieJar>>>,
@@ -170,9 +171,10 @@ impl NetworkClient {
         config: NetworkClientConfig,
         root_store: RootCertStore,
     ) -> Result<Self, NetError> {
-        if let Some(proxy_url) = config.proxy_url.as_deref() {
-            let _ = parse_proxy_url(proxy_url)?;
-        }
+        let proxy = match config.proxy_url.as_deref() {
+            Some(proxy_url) => Some(parse_proxy_url(proxy_url)?),
+            None => None,
+        };
         let root_store = Arc::new(root_store);
         // `ring` is retained to avoid a CMake build dependency until `aws-lc-rs` is enabled.
         #[allow(deprecated)]
@@ -185,6 +187,7 @@ impl NetworkClient {
         tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(Self {
             config,
+            proxy,
             root_store,
             tls_config: Arc::new(tls_config),
             cookie_jar: None,
@@ -509,9 +512,9 @@ impl NetworkClient {
         max_body_bytes: usize,
         profile_id: Option<&str>,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
-        if let Some(proxy_url) = self.config.proxy_url.as_deref() {
+        if let Some(proxy) = self.proxy.as_ref() {
             return self
-                .execute_proxy_hop(proxy_url, target, method, headers, body, max_body_bytes)
+                .execute_proxy_hop(proxy, target, method, headers, body, max_body_bytes)
                 .await;
         }
         let checked_addrs =
@@ -565,19 +568,23 @@ impl NetworkClient {
 
     async fn execute_proxy_hop(
         &self,
-        proxy_url: &str,
+        proxy: &ProxyConfig,
         target: &TargetUrl,
         method: &Method,
         headers: &[(String, String)],
         body: Option<&[u8]>,
         max_body_bytes: usize,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
-        let (mut tcp, proxy) = dial_proxy_stream(
-            proxy_url,
-            self.config.ip_policy,
-            self.config.connect_timeout,
-        )
-        .await?;
+        let host = target
+            .host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&target.host);
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let _ = crate::ssrf::check_ip_allowed(ip, self.config.ip_policy)?;
+        }
+        let mut tcp =
+            dial_proxy_stream(proxy, self.config.ip_policy, self.config.connect_timeout).await?;
         if target.is_tls {
             establish_connect_tunnel(
                 &mut tcp,
