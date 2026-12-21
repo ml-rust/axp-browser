@@ -10,7 +10,7 @@ mod style;
 mod traversal;
 mod window;
 
-pub(crate) use element::attach_extra_element_apis;
+pub(crate) use element::{attach_extra_element_apis, element_append, element_remove_child};
 pub(crate) use media_query::current_media_env;
 #[cfg(test)]
 pub(crate) use media_query::{notify_media_query_changes, set_viewport_media};

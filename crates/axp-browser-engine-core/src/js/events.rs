@@ -11,7 +11,9 @@ use crate::js::ecmar_rt::{
     arg, arg_str, dom_exception, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_str,
     js_undef, range_error, type_error,
 };
-use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
+use crate::js::element::{
+    ElementHandle, make_element_object, read_element_handle, require_live_handle,
+};
 use crate::js::event_ctors::{
     EVENT_PHASE_NONE, build_event_object, copy_custom_event_props, event_flags, set_event_cursor,
     sync_source_event,
@@ -100,12 +102,174 @@ fn parse_listener_options(vm: &mut Vm, val: JsValue) -> (bool, bool) {
     (vm.is_truthy(val), false)
 }
 
+/// Event listeners attached directly to a plain `EventTarget` JS object.
+#[derive(Default)]
+struct PlainEventTargetListeners {
+    entries: Vec<(String, bool, bool, JsValue)>,
+}
+
+impl HostData for PlainEventTargetListeners {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for &(_, _, _, cb) in &self.entries {
+            visitor(cb);
+        }
+    }
+}
+
+fn plain_target_handle(this: JsValue) -> Option<Handle> {
+    this.as_handle().filter(|h| h.kind() == HeapKind::Object)
+}
+
+fn plain_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target =
+        plain_target_handle(this).ok_or_else(|| type_error("invalid EventTarget object"))?;
+    let event_type = arg_str(vm, args, 0);
+    let (max_string, max_per_el) = with_bridge(vm, |state| {
+        (
+            state.limits.max_string_bytes,
+            state.limits.max_event_listeners_per_element,
+        )
+    })?;
+    check_string_limit(&event_type, max_string, "event type")?;
+    let callback = arg(args, 1);
+    if !is_callable(callback) {
+        return Err(type_error("addEventListener requires a callable listener"));
+    }
+    let (capture, once) = parse_listener_options(vm, arg(args, 2));
+    if vm
+        .host_data_mut::<PlainEventTargetListeners>(target)
+        .is_none()
+    {
+        vm.set_host_data(target, Box::new(PlainEventTargetListeners::default()))?;
+    }
+    let Some(data) = vm.host_data_mut::<PlainEventTargetListeners>(target) else {
+        return Err(type_error("invalid EventTarget listener store"));
+    };
+    if data.entries.len() >= max_per_el {
+        return Err(range_error("maximum event listeners per element exceeded"));
+    }
+    data.entries.push((event_type, capture, once, callback));
+    Ok(js_undef())
+}
+
+fn plain_remove_event_listener(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let target =
+        plain_target_handle(this).ok_or_else(|| type_error("invalid EventTarget object"))?;
+    let event_type = arg_str(vm, args, 0);
+    let callback = arg(args, 1);
+    if callback.as_handle().is_none() {
+        return Ok(js_undef());
+    }
+    let (capture, _) = parse_listener_options(vm, arg(args, 2));
+    if let Some(data) = vm.host_data_mut::<PlainEventTargetListeners>(target)
+        && let Some(pos) = data
+            .entries
+            .iter()
+            .position(|(t, c, _, cb)| *t == event_type && *c == capture && *cb == callback)
+    {
+        data.entries.remove(pos);
+    }
+    Ok(js_undef())
+}
+
+fn parse_dispatch_event_args(
+    vm: &mut Vm,
+    args: &[JsValue],
+) -> EcmaResult<(String, bool, bool, Option<Handle>)> {
+    let first = arg(args, 0);
+    let source_obj = first.as_handle();
+    let (event_type, bubbles, cancelable) = match source_obj {
+        Some(obj) => {
+            let type_val = get_prop(vm, obj, "type")?;
+            let name = vm.format_value(type_val);
+            let bubbles = get_prop(vm, obj, "bubbles").is_ok_and(|v| vm.is_truthy(v));
+            let cancelable = get_prop(vm, obj, "cancelable").is_ok_and(|v| vm.is_truthy(v));
+            (name, bubbles, cancelable)
+        }
+        None => (vm.format_value(first), false, false),
+    };
+    Ok((event_type, bubbles, cancelable, source_obj))
+}
+
+fn plain_dispatch_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target =
+        plain_target_handle(this).ok_or_else(|| type_error("invalid EventTarget object"))?;
+    let (event_type, bubbles, cancelable, source_obj) = parse_dispatch_event_args(vm, args)?;
+    let listeners: Vec<(bool, bool, JsValue)> = vm
+        .host_data_mut::<PlainEventTargetListeners>(target)
+        .map(|data| {
+            data.entries
+                .iter()
+                .filter(|(t, _, _, _)| *t == event_type)
+                .map(|(_, capture, once, cb)| (*capture, *once, *cb))
+                .collect()
+        })
+        .unwrap_or_default();
+    let event_obj = build_event_object(vm, &event_type, bubbles, cancelable, None, this)?;
+    if let Some(src) = source_obj {
+        copy_custom_event_props(vm, src, event_obj)?;
+    }
+    let entered = with_bridge(vm, |state| {
+        if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
+            return false;
+        }
+        state.event_dispatch_depth = state.event_dispatch_depth.saturating_add(1);
+        true
+    })?;
+    if !entered {
+        return Err(range_error("event dispatch re-entrancy depth exceeded"));
+    }
+    let event_val = JsValue::from_handle(event_obj);
+    set_event_cursor(vm, event_obj, EVENT_PHASE_AT_TARGET, this);
+    let mut call_result = Ok(());
+    for (capture, once, callback) in listeners {
+        if event_flags(vm, event_obj).1 {
+            break;
+        }
+        if once
+            && let Some(data) = vm.host_data_mut::<PlainEventTargetListeners>(target)
+            && let Some(pos) = data.entries.iter().position(|(t, c, o, cb)| {
+                *t == event_type && *c == capture && *o && *cb == callback
+            })
+        {
+            data.entries.remove(pos);
+        }
+        if let Err(err) = vm.call_value(callback, this, &[event_val]) {
+            call_result = Err(err);
+            break;
+        }
+    }
+    let prevented = event_flags(vm, event_obj).2;
+    set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
+    sync_source_event(vm, source_obj, event_obj, this);
+    let _ = with_bridge(vm, |state| {
+        state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
+    });
+    call_result?;
+    Ok(js_bool(!prevented))
+}
+
 /// Register a DOM event listener on `this` with optional boolean or `{ capture, once }`.
 pub(crate) fn element_add_event_listener(
     vm: &mut Vm,
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    if read_element_handle(vm, this).is_none() {
+        return plain_add_event_listener(vm, this, args);
+    }
     let handle = require_live_handle(vm, this)?;
     let event_type = arg_str(vm, args, 0);
     let (max_string, max_total, max_per_el) = with_bridge(vm, |state| {
@@ -153,6 +317,9 @@ pub(crate) fn element_remove_event_listener(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    if read_element_handle(vm, this).is_none() {
+        return plain_remove_event_listener(vm, this, args);
+    }
     let handle = require_live_handle(vm, this)?;
     let event_type = arg_str(vm, args, 0);
     let callback = arg(args, 1);
@@ -463,19 +630,11 @@ pub(crate) fn element_dispatch_event(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    if read_element_handle(vm, this).is_none() {
+        return plain_dispatch_event(vm, this, args);
+    }
     let handle = require_live_handle(vm, this)?;
-    let first = arg(args, 0);
-    let source_obj = first.as_handle();
-    let (event_type, bubbles, cancelable) = match source_obj {
-        Some(obj) => {
-            let type_val = get_prop(vm, obj, "type")?;
-            let name = vm.format_value(type_val);
-            let bubbles = get_prop(vm, obj, "bubbles").is_ok_and(|v| vm.is_truthy(v));
-            let cancelable = get_prop(vm, obj, "cancelable").is_ok_and(|v| vm.is_truthy(v));
-            (name, bubbles, cancelable)
-        }
-        None => (vm.format_value(first), false, false),
-    };
+    let (event_type, bubbles, cancelable, source_obj) = parse_dispatch_event_args(vm, args)?;
     let entered = with_bridge(vm, |state| {
         if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
             return false;

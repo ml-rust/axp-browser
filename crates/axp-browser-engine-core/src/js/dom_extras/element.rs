@@ -294,7 +294,11 @@ fn element_set_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(js_undef())
 }
 
-fn element_remove_child(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn element_remove_child(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let parent = require_live_handle(vm, this)?;
     let child_val = arg(args, 0);
     let child = read_handle_from_value(vm, child_val)
@@ -320,7 +324,7 @@ fn element_remove_child(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     Ok(child_val)
 }
 
-fn element_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn element_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let parent = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     for &item in args {

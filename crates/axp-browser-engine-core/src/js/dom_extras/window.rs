@@ -90,11 +90,42 @@ pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<(
 
 /// Attach `error`, `warn`, `info`, `debug`, and `assert` onto `console_obj`.
 pub(crate) fn install_console_extras(vm: &mut Vm, console_obj: Handle) -> EcmaResult<()> {
-    for name in ["error", "warn", "info", "debug"] {
+    define_method(vm, console_obj, "error", Box::new(console_error))?;
+    define_method(vm, console_obj, "warn", Box::new(console_warn))?;
+    for name in ["info", "debug"] {
         define_method(vm, console_obj, name, Box::new(console_noop))?;
     }
     define_method(vm, console_obj, "assert", Box::new(console_assert))?;
     Ok(())
+}
+
+fn console_error(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    record_console_entry(vm, "error", args)
+}
+
+fn console_warn(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    record_console_entry(vm, "warn", args)
+}
+
+fn record_console_entry(vm: &mut Vm, level: &str, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let max_string_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let mut parts = Vec::with_capacity(args.len());
+    let mut total_bytes = level.len().saturating_add(3);
+    for arg in args {
+        let part = vm.format_value(*arg);
+        total_bytes = total_bytes.saturating_add(part.len()).saturating_add(1);
+        if total_bytes > max_string_bytes {
+            break;
+        }
+        parts.push(part);
+    }
+    let line = format!("[{level}] {}", parts.join(" "));
+    with_bridge(vm, |state| {
+        if state.console_logs.len() < state.limits.max_console_logs {
+            state.console_logs.push(line);
+        }
+    })?;
+    Ok(js_undef())
 }
 
 fn console_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

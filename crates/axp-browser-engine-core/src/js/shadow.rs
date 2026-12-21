@@ -97,7 +97,37 @@ pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> Ecm
     let adopted = alloc_array(vm, Vec::new())?;
     let obj = install_host_data_object(vm, vm.object_proto(), handle)?;
     define_method(vm, obj, "appendChild", Box::new(element_append_child))?;
+    define_method(
+        vm,
+        obj,
+        "append",
+        Box::new(crate::js::dom_extras::element_append),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "removeChild",
+        Box::new(crate::js::dom_extras::element_remove_child),
+    )?;
     define_method(vm, obj, "insertBefore", Box::new(element_insert_before))?;
+    define_method(
+        vm,
+        obj,
+        "addEventListener",
+        Box::new(crate::js::events::element_add_event_listener),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "removeEventListener",
+        Box::new(crate::js::events::element_remove_event_listener),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "dispatchEvent",
+        Box::new(crate::js::events::element_dispatch_event),
+    )?;
     define_method(vm, obj, "querySelector", Box::new(shadow_query_selector))?;
     define_method(
         vm,

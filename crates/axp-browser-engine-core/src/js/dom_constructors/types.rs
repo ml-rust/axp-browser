@@ -86,6 +86,18 @@ fn illegal_dom_ctor(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResu
     Err(type_error("Illegal constructor"))
 }
 
+fn event_target_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Object)
+    {
+        return Ok(this);
+    }
+    let proto = crate::js::element::dom_prototypes(vm).map(|p| p.event_target_proto);
+    let obj = vm.heap.alloc_object(proto)?;
+    Ok(JsValue::from_handle(obj))
+}
+
 const DOM_CTORS: &[(&str, Option<&str>)] = &[
     ("EventTarget", None),
     ("Window", Some("EventTarget")),
@@ -198,10 +210,10 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
     let dom_protos = crate::js::element::dom_prototypes(vm);
     let mut protos: HashMap<&'static str, Handle> = HashMap::with_capacity(DOM_CTORS.len());
     for &(name, parent_name) in DOM_CTORS {
-        let ctor_fn: HostMethodFn = if name == "HTMLElement" {
-            Box::new(html_element_ctor)
-        } else {
-            Box::new(illegal_dom_ctor)
+        let ctor_fn: HostMethodFn = match name {
+            "HTMLElement" => Box::new(html_element_ctor),
+            "EventTarget" => Box::new(event_target_ctor),
+            _ => Box::new(illegal_dom_ctor),
         };
         let (ctor, fresh_proto) = vm.create_constructor(ctor_fn)?;
         let shared = dom_protos.and_then(|dp| match name {
