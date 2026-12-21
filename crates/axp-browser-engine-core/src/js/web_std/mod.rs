@@ -11,6 +11,7 @@ mod eme;
 mod helpers;
 mod url;
 mod webgl2;
+mod webgl2_ext;
 
 pub(crate) use abort_sched::{
     cancel_doc_raf_and_microtasks, drain_animation_frames, drain_animation_frames_with_mode,

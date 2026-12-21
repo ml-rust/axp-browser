@@ -101,7 +101,7 @@ pub(crate) fn element_get_context(
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let kind = arg_str(vm, args, 0);
-    let is_webgl = kind == "webgl2" || kind == "webgl";
+    let is_webgl = kind == "webgl2" || kind == "webgl" || kind == "experimental-webgl";
     if kind != "2d" && !is_webgl {
         return Ok(js_null());
     }
@@ -125,6 +125,7 @@ pub(crate) fn element_get_context(
         }
         return super::webgl2::get_webgl2_context(
             vm,
+            this,
             handle.slot,
             handle.generation,
             width,

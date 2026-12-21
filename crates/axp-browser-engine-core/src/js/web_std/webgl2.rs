@@ -1,4 +1,5 @@
-//! Lazy `<canvas>.getContext('webgl2')` / `('webgl')` JS bindings backed by [`WebGl2Context`] for `ecmar`.
+//! Lazy `<canvas>.getContext('webgl2')` / `('webgl')` / `('experimental-webgl')` JS bindings
+//! backed by [`WebGl2Context`] for `ecmar`.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -8,19 +9,55 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::canvas2d::MAX_TOTAL_CANVAS_BYTES;
 use crate::js::ecmar_rt::{
-    arg, arg_f64, define_method, define_readonly_prop, get_prop, get_this_data, get_vm_data,
-    get_vm_data_mut, install_host_data_object, js_bool, js_null, js_num, js_undef, range_error,
-    set_prop, set_vm_data, type_error,
+    StatelessMethodFn, arg, arg_f64, define_readonly_prop, define_stateless_method, get_prop,
+    get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_null,
+    js_num, js_undef, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::webgl2::{
-    ARRAY_BUFFER, COLOR_BUFFER_BIT, COMPILE_STATUS, DEPTH_BUFFER_BIT, DYNAMIC_DRAW,
-    ELEMENT_ARRAY_BUFFER, FLOAT, FRAGMENT_SHADER, LINK_STATUS, MAX_BUFFER_FLOATS, RGBA,
-    STATIC_DRAW, TRIANGLES, UNSIGNED_BYTE, VERTEX_SHADER, WebGl2Context,
+    COMPILE_STATUS, LINK_STATUS, MAX_BUFFER_FLOATS, MAX_VERTICES, TRIANGLES, UNSIGNED_INT,
+    UNSIGNED_SHORT, WebGl2Context,
 };
 
 use super::helpers::{alloc_typed_array, read_str_arg};
+use super::webgl2_ext::{
+    ACTIVE_ATTRIBUTES, ACTIVE_UNIFORMS, DELETE_STATUS, VALIDATE_STATUS, attach_gl_constants,
+    attach_gl_ext_methods,
+};
 
 const MAX_WEBGL_SURFACES: usize = 16;
+const WEBGL_PROTO_CACHE_GLOBAL: &str = "__axp_webgl_proto_cache__";
+
+struct WebGlProtoCacheRoot(Handle);
+
+#[derive(Default)]
+struct WebGlProtoCache {
+    gl1_ctor: Option<Handle>,
+    gl2_ctor: Option<Handle>,
+    proto: Option<Handle>,
+    contexts: HashMap<(u32, u32), Handle>,
+}
+
+impl HostData for WebGlProtoCache {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for h in [self.gl1_ctor, self.gl2_ctor, self.proto]
+            .into_iter()
+            .flatten()
+        {
+            visitor(JsValue::from_handle(h));
+        }
+        for &ctx in self.contexts.values() {
+            visitor(JsValue::from_handle(ctx));
+        }
+    }
+}
 
 #[derive(Default)]
 struct WebGl2Store {
@@ -58,8 +95,33 @@ impl HostData for WebGl2ObjectId {
     }
 }
 
+const CORE_METHODS: &[(&str, StatelessMethodFn)] = &[
+    ("clearColor", gl_clear_color),
+    ("clear", gl_clear),
+    ("viewport", gl_viewport),
+    ("createBuffer", gl_create_buffer),
+    ("bindBuffer", gl_bind_buffer),
+    ("bufferData", gl_buffer_data),
+    ("createShader", gl_create_shader),
+    ("shaderSource", gl_shader_source),
+    ("compileShader", gl_compile_shader),
+    ("getShaderParameter", gl_get_shader_parameter),
+    ("createProgram", gl_create_program),
+    ("attachShader", gl_attach_shader),
+    ("linkProgram", gl_link_program),
+    ("getProgramParameter", gl_get_program_parameter),
+    ("useProgram", gl_use_program),
+    ("getAttribLocation", gl_get_attrib_location),
+    ("enableVertexAttribArray", gl_enable_vertex_attrib_array),
+    ("vertexAttribPointer", gl_vertex_attrib_pointer),
+    ("drawArrays", gl_draw_arrays),
+    ("drawElements", gl_draw_elements),
+    ("readPixels", gl_read_pixels),
+];
+
 pub(super) fn install_webgl2_store(vm: &mut Vm) {
     set_vm_data(vm, WebGl2Store::default());
+    let _ = ensure_webgl_globals(vm);
 }
 
 pub(super) fn has_webgl2_context(vm: &Vm, slot: u32, generation: u32) -> bool {
@@ -82,6 +144,7 @@ pub(super) fn snapshot_webgl2_frames(vm: &Vm) -> HashMap<u32, (u32, u32, Vec<u8>
 
 pub(super) fn get_webgl2_context(
     vm: &mut Vm,
+    canvas_val: JsValue,
     slot: u32,
     generation: u32,
     width: u32,
@@ -104,105 +167,83 @@ pub(super) fn get_webgl2_context(
         }
         store.surfaces.insert(key, surface);
     }
-    let obj = build_webgl2_object(vm, WebGl2CtxHandle { slot, generation })?;
+    let holder = ensure_webgl_globals(vm)?;
+    if let Some(cached) = vm
+        .host_data::<WebGlProtoCache>(holder)
+        .and_then(|c| c.contexts.get(&key).copied())
+    {
+        return Ok(JsValue::from_handle(cached));
+    }
+    let proto = vm
+        .host_data::<WebGlProtoCache>(holder)
+        .and_then(|c| c.proto);
+    let obj = install_host_data_object(vm, proto, WebGl2CtxHandle { slot, generation })?;
+    define_readonly_prop(vm, obj, "canvas", canvas_val)?;
+    define_readonly_prop(vm, obj, "drawingBufferWidth", js_num(f64::from(width)))?;
+    define_readonly_prop(vm, obj, "drawingBufferHeight", js_num(f64::from(height)))?;
+    if let Some(cache) = vm.host_data_mut::<WebGlProtoCache>(holder) {
+        cache.contexts.insert(key, obj);
+    }
     Ok(JsValue::from_handle(obj))
 }
 
-fn build_webgl2_object(vm: &mut Vm, handle: WebGl2CtxHandle) -> EcmaResult<Handle> {
-    let obj = install_host_data_object(vm, vm.object_proto(), handle)?;
-    attach_gl_constants(vm, obj)?;
-    attach_gl_methods(vm, obj)?;
-    Ok(obj)
+fn webgl_illegal_ctor(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Err(type_error("Illegal constructor"))
 }
 
-fn attach_gl_constants(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
-    define_readonly_prop(
+fn ensure_webgl_globals(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<WebGlProtoCacheRoot>(vm) {
+        let holder = root.0;
+        if let Some(cache) = vm.host_data::<WebGlProtoCache>(holder)
+            && let (Some(gl1), Some(gl2)) = (cache.gl1_ctor, cache.gl2_ctor)
+        {
+            expose_webgl_ctors(vm, gl1, gl2)?;
+            return Ok(holder);
+        }
+    }
+    let (gl1_ctor, shared_proto) = vm.create_constructor(Box::new(webgl_illegal_ctor))?;
+    let (gl2_ctor, _) = vm.create_constructor(Box::new(webgl_illegal_ctor))?;
+    attach_gl_constants(vm, shared_proto)?;
+    attach_gl_constants(vm, gl1_ctor)?;
+    attach_gl_constants(vm, gl2_ctor)?;
+    for &(name, f) in CORE_METHODS {
+        define_stateless_method(vm, shared_proto, name, f)?;
+    }
+    attach_gl_ext_methods(vm, shared_proto)?;
+    set_prop(
         vm,
-        obj,
-        "COLOR_BUFFER_BIT",
-        js_num(f64::from(COLOR_BUFFER_BIT)),
+        gl2_ctor,
+        "prototype",
+        JsValue::from_handle(shared_proto),
     )?;
-    define_readonly_prop(
-        vm,
-        obj,
-        "DEPTH_BUFFER_BIT",
-        js_num(f64::from(DEPTH_BUFFER_BIT)),
-    )?;
-    define_readonly_prop(vm, obj, "ARRAY_BUFFER", js_num(f64::from(ARRAY_BUFFER)))?;
-    define_readonly_prop(
-        vm,
-        obj,
-        "ELEMENT_ARRAY_BUFFER",
-        js_num(f64::from(ELEMENT_ARRAY_BUFFER)),
-    )?;
-    define_readonly_prop(vm, obj, "TRIANGLES", js_num(f64::from(TRIANGLES)))?;
-    define_readonly_prop(vm, obj, "VERTEX_SHADER", js_num(f64::from(VERTEX_SHADER)))?;
-    define_readonly_prop(
-        vm,
-        obj,
-        "FRAGMENT_SHADER",
-        js_num(f64::from(FRAGMENT_SHADER)),
-    )?;
-    define_readonly_prop(vm, obj, "STATIC_DRAW", js_num(f64::from(STATIC_DRAW)))?;
-    define_readonly_prop(vm, obj, "DYNAMIC_DRAW", js_num(f64::from(DYNAMIC_DRAW)))?;
-    define_readonly_prop(vm, obj, "FLOAT", js_num(f64::from(FLOAT)))?;
-    define_readonly_prop(vm, obj, "RGBA", js_num(f64::from(RGBA)))?;
-    define_readonly_prop(vm, obj, "UNSIGNED_BYTE", js_num(f64::from(UNSIGNED_BYTE)))?;
-    define_readonly_prop(vm, obj, "COMPILE_STATUS", js_num(f64::from(COMPILE_STATUS)))?;
-    define_readonly_prop(vm, obj, "LINK_STATUS", js_num(f64::from(LINK_STATUS)))?;
+    let cache = WebGlProtoCache {
+        gl1_ctor: Some(gl1_ctor),
+        gl2_ctor: Some(gl2_ctor),
+        proto: Some(shared_proto),
+        contexts: HashMap::new(),
+    };
+    let holder = install_host_data_object(vm, None, cache)?;
+    vm.set_global(WEBGL_PROTO_CACHE_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, WebGlProtoCacheRoot(holder));
+    expose_webgl_ctors(vm, gl1_ctor, gl2_ctor)?;
+    Ok(holder)
+}
+
+fn expose_webgl_ctors(vm: &mut Vm, gl1_ctor: Handle, gl2_ctor: Handle) -> EcmaResult<()> {
+    let gl1_val = JsValue::from_handle(gl1_ctor);
+    let gl2_val = JsValue::from_handle(gl2_ctor);
+    vm.set_global("WebGLRenderingContext", gl1_val);
+    vm.set_global("WebGL2RenderingContext", gl2_val);
+    for global_name in ["window", "globalThis"] {
+        if let Some(target) = vm.get_global(global_name).and_then(|v| v.as_handle()) {
+            set_prop(vm, target, "WebGLRenderingContext", gl1_val)?;
+            set_prop(vm, target, "WebGL2RenderingContext", gl2_val)?;
+        }
+    }
     Ok(())
 }
 
-fn attach_gl_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
-    define_method(vm, obj, "clearColor", Box::new(gl_clear_color))?;
-    define_method(vm, obj, "clear", Box::new(gl_clear))?;
-    define_method(vm, obj, "viewport", Box::new(gl_viewport))?;
-    define_method(vm, obj, "createBuffer", Box::new(gl_create_buffer))?;
-    define_method(vm, obj, "bindBuffer", Box::new(gl_bind_buffer))?;
-    define_method(vm, obj, "bufferData", Box::new(gl_buffer_data))?;
-    define_method(vm, obj, "createShader", Box::new(gl_create_shader))?;
-    define_method(vm, obj, "shaderSource", Box::new(gl_shader_source))?;
-    define_method(vm, obj, "compileShader", Box::new(gl_compile_shader))?;
-    define_method(
-        vm,
-        obj,
-        "getShaderParameter",
-        Box::new(gl_get_shader_parameter),
-    )?;
-    define_method(vm, obj, "createProgram", Box::new(gl_create_program))?;
-    define_method(vm, obj, "attachShader", Box::new(gl_attach_shader))?;
-    define_method(vm, obj, "linkProgram", Box::new(gl_link_program))?;
-    define_method(
-        vm,
-        obj,
-        "getProgramParameter",
-        Box::new(gl_get_program_parameter),
-    )?;
-    define_method(vm, obj, "useProgram", Box::new(gl_use_program))?;
-    define_method(
-        vm,
-        obj,
-        "getAttribLocation",
-        Box::new(gl_get_attrib_location),
-    )?;
-    define_method(
-        vm,
-        obj,
-        "enableVertexAttribArray",
-        Box::new(gl_enable_vertex_attrib_array),
-    )?;
-    define_method(
-        vm,
-        obj,
-        "vertexAttribPointer",
-        Box::new(gl_vertex_attrib_pointer),
-    )?;
-    define_method(vm, obj, "drawArrays", Box::new(gl_draw_arrays))?;
-    define_method(vm, obj, "readPixels", Box::new(gl_read_pixels))?;
-    Ok(())
-}
-
-fn with_gl_mut<R>(
+pub(super) fn with_gl_mut<R>(
     vm: &mut Vm,
     this: JsValue,
     f: impl FnOnce(&mut WebGl2Context) -> EcmaResult<R>,
@@ -219,12 +260,12 @@ fn with_gl_mut<R>(
     f(gl)
 }
 
-fn wrap_id(vm: &mut Vm, id: u32) -> EcmaResult<JsValue> {
+pub(super) fn wrap_id(vm: &mut Vm, id: u32) -> EcmaResult<JsValue> {
     let obj = install_host_data_object(vm, vm.object_proto(), WebGl2ObjectId { id })?;
     Ok(JsValue::from_handle(obj))
 }
 
-fn read_opt_id(vm: &Vm, val: JsValue) -> Option<u32> {
+pub(super) fn read_opt_id(vm: &Vm, val: JsValue) -> Option<u32> {
     if val.is_nullish() {
         return None;
     }
@@ -232,7 +273,7 @@ fn read_opt_id(vm: &Vm, val: JsValue) -> Option<u32> {
         .and_then(|h| vm.host_data::<WebGl2ObjectId>(h).map(|d| d.id))
 }
 
-fn require_id(vm: &Vm, val: JsValue, label: &str) -> EcmaResult<u32> {
+pub(super) fn require_id(vm: &Vm, val: JsValue, label: &str) -> EcmaResult<u32> {
     read_opt_id(vm, val).ok_or_else(|| type_error(&format!("expected {label}")))
 }
 
@@ -345,6 +386,9 @@ fn gl_get_shader_parameter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         let ok = with_gl_mut(vm, this, |gl| Ok(gl.get_shader_compiled(shader)))?;
         return Ok(js_bool(ok));
     }
+    if pname == DELETE_STATUS {
+        return Ok(js_bool(false));
+    }
     Ok(js_null())
 }
 
@@ -377,11 +421,16 @@ fn gl_link_program(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 fn gl_get_program_parameter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let program = require_id(vm, arg(args, 0), "WebGLProgram")?;
     let pname = arg_f64(vm, args, 1).unwrap_or(0.0) as u32;
-    if pname == LINK_STATUS {
-        let ok = with_gl_mut(vm, this, |gl| Ok(gl.get_program_linked(program)))?;
-        return Ok(js_bool(ok));
+    match pname {
+        LINK_STATUS => {
+            let ok = with_gl_mut(vm, this, |gl| Ok(gl.get_program_linked(program)))?;
+            Ok(js_bool(ok))
+        }
+        VALIDATE_STATUS => Ok(js_bool(true)),
+        DELETE_STATUS => Ok(js_bool(false)),
+        ACTIVE_ATTRIBUTES | ACTIVE_UNIFORMS => Ok(js_num(0.0)),
+        _ => Ok(js_null()),
     }
-    Ok(js_null())
 }
 
 fn gl_use_program(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -430,12 +479,39 @@ fn gl_vertex_attrib_pointer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
 
 fn gl_draw_arrays(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let mode = arg_f64(vm, args, 0).unwrap_or(0.0) as u32;
-    let first = arg_f64(vm, args, 1).unwrap_or(0.0) as usize;
-    let count = arg_f64(vm, args, 2).unwrap_or(0.0) as usize;
-    with_gl_mut(vm, this, |gl| {
-        gl.draw_arrays(mode, first, count)
-            .map_err(|e| type_error(&e.to_string()))
-    })?;
+    let first = arg_f64(vm, args, 1).unwrap_or(0.0).max(0.0) as usize;
+    let count = arg_f64(vm, args, 2).unwrap_or(0.0).max(0.0) as usize;
+    if count > MAX_VERTICES {
+        return Err(range_error(&format!(
+            "drawArrays count {count} exceeds maximum ({MAX_VERTICES})"
+        )));
+    }
+    if mode == TRIANGLES {
+        with_gl_mut(vm, this, |gl| {
+            gl.draw_arrays(mode, first, count)
+                .map_err(|e| type_error(&e.to_string()))
+        })?;
+    }
+    Ok(js_undef())
+}
+
+fn gl_draw_elements(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let mode = arg_f64(vm, args, 0).unwrap_or(0.0) as u32;
+    let count = arg_f64(vm, args, 1).unwrap_or(0.0).max(0.0) as usize;
+    let index_type = arg_f64(vm, args, 2).unwrap_or(0.0) as u32;
+    let offset = arg_f64(vm, args, 3).unwrap_or(0.0).max(0.0) as usize;
+    if count > MAX_VERTICES {
+        return Err(range_error(&format!(
+            "drawElements count {count} exceeds maximum ({MAX_VERTICES})"
+        )));
+    }
+    let supported_index = index_type == UNSIGNED_SHORT || index_type == UNSIGNED_INT;
+    if mode == TRIANGLES && supported_index {
+        with_gl_mut(vm, this, |gl| {
+            gl.draw_elements(mode, count, index_type, offset)
+                .map_err(|e| type_error(&e.to_string()))
+        })?;
+    }
     Ok(js_undef())
 }
 
@@ -464,4 +540,99 @@ fn gl_read_pixels(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     }
     let arr = alloc_typed_array(vm, TypedArrayKind::Uint8, bytes)?;
     Ok(JsValue::from_handle(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::ecmar_rt::alloc_object;
+    use ecmar::Realm;
+
+    fn setup_webgl_realm() -> EcmaResult<Realm> {
+        let mut realm = Realm::new()?;
+        let window = realm
+            .vm()
+            .get_global("globalThis")
+            .and_then(|v| v.as_handle())
+            .map_or_else(|| alloc_object(realm.vm_mut()), Ok)?;
+        realm
+            .vm_mut()
+            .set_global("window", JsValue::from_handle(window));
+        install_webgl2_store(realm.vm_mut());
+        Ok(realm)
+    }
+
+    #[test]
+    fn exposes_webgl_constructors_and_instanceof() -> EcmaResult<()> {
+        let mut realm = setup_webgl_realm()?;
+        let canvas = JsValue::from_handle(alloc_object(realm.vm_mut())?);
+        let gl = get_webgl2_context(realm.vm_mut(), canvas, 1, 1, 64, 32)?;
+        realm.vm_mut().set_global("__gl", gl);
+        let ok = realm.eval(
+            "typeof window.WebGLRenderingContext === 'function' \
+             && typeof window.WebGL2RenderingContext === 'function' \
+             && __gl instanceof WebGLRenderingContext \
+             && __gl instanceof WebGL2RenderingContext \
+             && __gl.drawingBufferWidth === 64 \
+             && __gl.drawingBufferHeight === 32 \
+             && __gl.canvas !== undefined \
+             && WebGLRenderingContext.TRIANGLES === 4 \
+             && WebGL2RenderingContext.FRAMEBUFFER_COMPLETE === 0x8CD5",
+        )?;
+        assert!(realm.vm().is_truthy(ok));
+        Ok(())
+    }
+
+    #[test]
+    fn supports_queries_uniforms_textures_fbos_and_draw_elements() {
+        let html = r#"<!doctype html><html><body><canvas id="c" width="16" height="16"></canvas><div id="out"></div><script>
+            var gl = document.getElementById('c').getContext('experimental-webgl');
+            var ok = gl instanceof WebGLRenderingContext
+                && gl.getParameter(gl.MAX_TEXTURE_SIZE) >= 2048
+                && gl.getError() === gl.NO_ERROR
+                && gl.getExtension('WEBGL_debug_renderer_info') === null
+                && gl.getSupportedExtensions().length === 0
+                && gl.isContextLost() === false
+                && gl.getContextAttributes().alpha === true
+                && gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT).precision === 23
+                && gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_INT).precision === 0
+                && gl.getShaderInfoLog(null) === '' && gl.getProgramInfoLog(null) === '';
+            var vs = gl.createShader(gl.VERTEX_SHADER);
+            gl.shaderSource(vs, 'void main() {}');
+            gl.compileShader(vs);
+            var fs = gl.createShader(gl.FRAGMENT_SHADER);
+            gl.shaderSource(fs, 'void main() { fragColor = vec4(1.0, 0.0, 0.0, 1.0); }');
+            gl.compileShader(fs);
+            var prog = gl.createProgram();
+            gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog); gl.useProgram(prog);
+            var loc = gl.getUniformLocation(prog, 'uMVP');
+            gl.uniformMatrix4fv(loc, false, [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+            gl.uniform1f(loc, 1.0); gl.uniform2f(loc, 1, 2); gl.uniform3f(loc, 1, 2, 3); gl.uniform4f(loc, 1, 2, 3, 4);
+            var tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, [255,0,0,255]);
+            var fbo = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+            ok = ok && !!loc && gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+            var rbo = gl.createRenderbuffer();
+            gl.bindRenderbuffer(gl.RENDERBUFFER, rbo);
+            gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, 16, 16);
+            var vbo = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+            gl.bufferData(gl.ARRAY_BUFFER, [-1,-1, 1,-1, 0,1], gl.STATIC_DRAW);
+            var ebo = gl.createBuffer();
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, [0, 1, 2], gl.STATIC_DRAW);
+            gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0);
+            gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.disable(gl.BLEND);
+            gl.finish(); gl.flush();
+            document.getElementById('out').textContent = String(ok);
+        </script></body></html>"#;
+        let mut dom = crate::dom::parse_html_chunked(html);
+        crate::js::execute_document_scripts(&mut dom, crate::js::JsLimits::default())
+            .expect("WebGL script should succeed");
+        assert!(dom.text_content(dom.document_slot()).contains("true"));
+    }
 }
