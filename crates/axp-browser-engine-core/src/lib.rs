@@ -5,13 +5,17 @@ mod css;
 mod dom;
 mod engine;
 mod error;
+mod font_face;
+mod font_fallback;
 mod fonts;
 mod images;
 mod js;
 mod layout;
+mod line_break;
 mod pdf_viewer;
 mod project;
 mod raster;
+mod shaping_metrics;
 mod subresource;
 mod text_shaping;
 mod webgl2;
@@ -21,10 +25,14 @@ pub use canvas2d::{
     Canvas2D, CanvasImageData, MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES,
 };
 pub use css::{
-    AlignItems, BoxEdges, Color, ColorScheme, ComputedStyle, Display, FlexDirection, FlexWrap,
-    GridLine, GridPlacement, GridTrack, GridTracks, JustifyContent, Length, MAX_GRID_TRACKS,
-    MediaEnv, Position, StyleMap, Visibility, compute_styles, compute_styles_with_cosmetic,
-    compute_styles_with_media,
+    AlignItems, BoxEdges, Color, ColorScheme, ComputedStyle, ContainerQuery, ContainerSize,
+    Display, FlexDirection, FlexWrap, GridLine, GridPlacement, GridTrack, GridTracks,
+    ImageSetCandidate, ImportRule, JustifyContent, Length, MAX_GRID_TRACKS, MediaEnv, Position,
+    PropertyRegistry, PropertySyntax, RegisteredProperty, SafeAreaInsets, ScopeRule, StyleMap,
+    Visibility, compute_styles, compute_styles_with_cosmetic, compute_styles_with_media,
+    eval_container_query, eval_supports_query, parse_container_prelude, parse_image_set,
+    parse_import_rule, parse_scope_prelude, resolve_env_references, resolve_image_set,
+    validate_syntax_value,
 };
 pub use dom::{
     HTML_CHUNK_BYTES, NO_NODE, NodeKind, NodeSlot, ShadowMode, ShadowRootMeta, SlabDom,
@@ -35,6 +43,11 @@ pub use engine::{
     MAX_REPL_RESULT_BYTES,
 };
 pub use error::CoreEngineError;
+pub use font_face::{
+    FontFaceLoadState, FontFaceRegistry, FontFaceRule, FontFaceSrc, UnicodeRange,
+    parse_font_face_rule, parse_unicode_range,
+};
+pub use font_fallback::{GenericFontFamily, SystemFontEntry, SystemFontFallback};
 #[cfg(target_os = "linux")]
 pub use fonts::build_bundled_orlo_font_slab;
 pub use fonts::{BUNDLED_ORLO_FONTS, BundledFontFace, resolve_bundled_orlo_font};
@@ -51,8 +64,9 @@ pub use js::{
 };
 pub use layout::{
     HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport, compute_layout,
-    measure_text_block, wrap_text_lines,
+    measure_text_block, render_wrapped_line, wrap_text_lines, wrap_text_lines_with_mode,
 };
+pub use line_break::{BreakOpportunity, WhiteSpaceMode, find_line_breaks, wrap_with_uax14};
 pub use pdf_viewer::{
     MAX_PDF_BYTES, MAX_PDF_PAGES, PdfDocumentSummary, PdfPageSummary, is_pdf_bytes,
     parse_pdf_document, render_pdf_viewer_html,
@@ -64,8 +78,12 @@ pub use project::{
 pub use raster::{
     MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, PaintContext, RasterFrame, render_rgba_with_resources,
 };
+pub use shaping_metrics::{
+    ShapedCluster, VariableAxisConfig, measure_shaped_width, shape_clusters,
+};
 pub use text_shaping::{
-    ScriptKind, ShapedRun, TextDirection, detect_base_direction, needs_shaping, shape_paragraph,
+    ScriptKind, ShapedRun, TextDirection, detect_base_direction, mirror_paired_bracket,
+    needs_shaping, shape_paragraph,
 };
 pub use webgl2::{
     ARRAY_BUFFER, COLOR_BUFFER_BIT, COMPILE_STATUS, DEPTH_BUFFER_BIT, DYNAMIC_DRAW,

@@ -106,6 +106,16 @@ enum BidiClass {
     StrongR,
     Numeric,
     Neutral,
+    Lri,
+    Rli,
+    Fsi,
+    Pdi,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IsolateEntry {
+    scope_id: usize,
+    level: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -137,10 +147,51 @@ pub fn detect_base_direction(text: &str) -> TextDirection {
         match classify_bidi(ch, classify_char(ch)) {
             BidiClass::StrongR => return TextDirection::Rtl,
             BidiClass::StrongL => return TextDirection::Ltr,
-            BidiClass::Numeric | BidiClass::Neutral => {}
+            BidiClass::Numeric
+            | BidiClass::Neutral
+            | BidiClass::Lri
+            | BidiClass::Rli
+            | BidiClass::Fsi
+            | BidiClass::Pdi => {}
         }
     }
     TextDirection::Ltr
+}
+
+/// Mirror a paired Unicode bracket character inside an RTL run (UAX #9 L4).
+#[must_use]
+pub fn mirror_paired_bracket(ch: char) -> char {
+    match ch {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        '«' => '»',
+        '»' => '«',
+        '‹' => '›',
+        '›' => '‹',
+        '（' => '）',
+        '）' => '（',
+        '［' => '］',
+        '］' => '［',
+        '｛' => '｝',
+        '｝' => '｛',
+        '《' => '》',
+        '》' => '《',
+        '〈' => '〉',
+        '〉' => '〈',
+        '「' => '」',
+        '」' => '「',
+        '『' => '』',
+        '』' => '『',
+        '【' => '】',
+        '】' => '【',
+        _ => ch,
+    }
 }
 
 /// Itemize, shape, and visually reorder a paragraph according to UAX #9 rules.
@@ -165,8 +216,8 @@ pub fn shape_paragraph(text: &str, base_dir: TextDirection, font_size: f32) -> V
         TextDirection::Ltr => 0u8,
         TextDirection::Rtl => 1u8,
     };
-    let levels = resolve_levels(&classes, base_level);
-    let mut runs = group_runs(&chars, &scripts, &levels);
+    let levels = resolve_levels(&chars, &classes, base_level);
+    let mut runs = group_runs(&chars, &scripts, &levels, &classes);
     reorder_visual(&mut runs);
 
     runs.into_iter()
@@ -176,10 +227,18 @@ pub fn shape_paragraph(text: &str, base_dir: TextDirection, font_size: f32) -> V
             } else {
                 TextDirection::Ltr
             };
-            let shaped_text = if run.script == ScriptKind::Arabic {
-                shape_arabic_chars(&run.chars)
+            let run_chars: Vec<char> = if direction == TextDirection::Rtl {
+                run.chars
+                    .iter()
+                    .map(|&c| mirror_paired_bracket(c))
+                    .collect()
             } else {
-                run.chars.iter().collect()
+                run.chars
+            };
+            let shaped_text = if run.script == ScriptKind::Arabic {
+                shape_arabic_chars(&run_chars)
+            } else {
+                run_chars.into_iter().collect()
             };
             let advance_px = estimate_run_advance(&shaped_text, run.script, size);
             ShapedRun {
@@ -220,6 +279,13 @@ fn classify_char(ch: char) -> ScriptKind {
 }
 
 fn classify_bidi(ch: char, script: ScriptKind) -> BidiClass {
+    match ch {
+        '\u{2066}' => return BidiClass::Lri,
+        '\u{2067}' => return BidiClass::Rli,
+        '\u{2068}' => return BidiClass::Fsi,
+        '\u{2069}' => return BidiClass::Pdi,
+        _ => {}
+    }
     match script {
         ScriptKind::Arabic | ScriptKind::Hebrew => BidiClass::StrongR,
         ScriptKind::Latin | ScriptKind::Cjk | ScriptKind::Devanagari | ScriptKind::Emoji => {
@@ -235,49 +301,185 @@ fn classify_bidi(ch: char, script: ScriptKind) -> BidiClass {
     }
 }
 
-fn resolve_levels(classes: &[BidiClass], base_level: u8) -> Vec<u8> {
+fn is_isolate_control(cls: BidiClass) -> bool {
+    matches!(
+        cls,
+        BidiClass::Lri | BidiClass::Rli | BidiClass::Fsi | BidiClass::Pdi
+    )
+}
+
+fn detect_fsi_dir(classes: &[BidiClass], start: usize) -> TextDirection {
+    let mut depth = 0usize;
+    for &cls in &classes[start..] {
+        match cls {
+            BidiClass::Lri | BidiClass::Rli | BidiClass::Fsi => depth = depth.saturating_add(1),
+            BidiClass::Pdi => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            BidiClass::StrongR if depth == 0 => return TextDirection::Rtl,
+            BidiClass::StrongL if depth == 0 => return TextDirection::Ltr,
+            _ => {}
+        }
+    }
+    TextDirection::Ltr
+}
+
+fn next_isolate_level(current_level: u8, dir: TextDirection) -> u8 {
+    let candidate = match dir {
+        TextDirection::Ltr => {
+            if current_level.is_multiple_of(2) {
+                current_level.saturating_add(2)
+            } else {
+                current_level.saturating_add(1)
+            }
+        }
+        TextDirection::Rtl => {
+            if !current_level.is_multiple_of(2) {
+                current_level.saturating_add(2)
+            } else {
+                current_level.saturating_add(1)
+            }
+        }
+    };
+    candidate.min(125)
+}
+
+fn resolve_levels(_chars: &[char], classes: &[BidiClass], base_level: u8) -> Vec<u8> {
     let n = classes.len();
     let mut levels = vec![base_level; n];
+    let mut scope_ids = vec![0usize; n];
+    let mut scope_levels = vec![base_level; n];
+    let mut next_scope_id = 1usize;
+    let base_entry = IsolateEntry {
+        scope_id: 0,
+        level: base_level,
+    };
+    let mut stack: Vec<IsolateEntry> = vec![base_entry];
+
     for (i, &cls) in classes.iter().enumerate() {
-        levels[i] = match (base_level, cls) {
-            (0, BidiClass::StrongR) => 1,
-            (0, BidiClass::StrongL | BidiClass::Numeric) => 0,
-            (1, BidiClass::StrongL | BidiClass::Numeric) => 2,
-            (1, BidiClass::StrongR) => 1,
-            _ => base_level,
-        };
+        let cur = stack.last().copied().unwrap_or(base_entry);
+        scope_ids[i] = cur.scope_id;
+        scope_levels[i] = cur.level;
+        match cls {
+            BidiClass::Lri | BidiClass::Rli | BidiClass::Fsi => {
+                levels[i] = cur.level;
+                if stack.len() < 125 {
+                    let dir = match cls {
+                        BidiClass::Lri => TextDirection::Ltr,
+                        BidiClass::Rli => TextDirection::Rtl,
+                        _ => detect_fsi_dir(classes, i + 1),
+                    };
+                    stack.push(IsolateEntry {
+                        scope_id: next_scope_id,
+                        level: next_isolate_level(cur.level, dir),
+                    });
+                    next_scope_id = next_scope_id.saturating_add(1);
+                }
+            }
+            BidiClass::Pdi => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                let parent = stack.last().copied().unwrap_or(base_entry);
+                scope_ids[i] = parent.scope_id;
+                scope_levels[i] = parent.level;
+                levels[i] = parent.level;
+            }
+            BidiClass::StrongR => {
+                levels[i] = if cur.level % 2 == 1 {
+                    cur.level
+                } else {
+                    cur.level.saturating_add(1).min(125)
+                };
+            }
+            BidiClass::StrongL | BidiClass::Numeric => {
+                levels[i] = if cur.level % 2 == 0 {
+                    cur.level
+                } else {
+                    cur.level.saturating_add(1).min(126)
+                };
+            }
+            BidiClass::Neutral => {
+                levels[i] = cur.level;
+            }
+        }
     }
+    resolve_neutral_levels(
+        classes,
+        &mut levels,
+        &scope_ids,
+        &scope_levels,
+        next_scope_id,
+    );
+    levels
+}
+
+fn resolve_neutral_levels(
+    classes: &[BidiClass],
+    levels: &mut [u8],
+    scope_ids: &[usize],
+    scope_levels: &[u8],
+    scope_count: usize,
+) {
+    let n = classes.len();
     let mut prev_strong = vec![None; n];
-    let mut last = None;
+    let mut last_in_scope: Vec<Option<u8>> = vec![None; scope_count];
     for (i, &cls) in classes.iter().enumerate() {
-        prev_strong[i] = last;
-        if cls != BidiClass::Neutral {
-            last = Some(levels[i]);
+        let sid = scope_ids[i];
+        prev_strong[i] = last_in_scope[sid];
+        if !is_isolate_control(cls)
+            && matches!(
+                cls,
+                BidiClass::StrongL | BidiClass::StrongR | BidiClass::Numeric
+            )
+        {
+            last_in_scope[sid] = Some(levels[i]);
         }
     }
     let mut next_strong = vec![None; n];
-    let mut next = None;
+    let mut next_in_scope: Vec<Option<u8>> = vec![None; scope_count];
     for (i, &cls) in classes.iter().enumerate().rev() {
-        next_strong[i] = next;
-        if cls != BidiClass::Neutral {
-            next = Some(levels[i]);
+        let sid = scope_ids[i];
+        next_strong[i] = next_in_scope[sid];
+        if !is_isolate_control(cls)
+            && matches!(
+                cls,
+                BidiClass::StrongL | BidiClass::StrongR | BidiClass::Numeric
+            )
+        {
+            next_in_scope[sid] = Some(levels[i]);
         }
     }
     for i in 0..n {
-        if classes[i] != BidiClass::Neutral {
+        if classes[i] != BidiClass::Neutral || is_isolate_control(classes[i]) {
             continue;
         }
         levels[i] = match (prev_strong[i], next_strong[i]) {
             (Some(p), Some(nx)) if p == nx => p,
-            _ => base_level,
+            _ => scope_levels[i],
         };
     }
-    levels
 }
 
-fn group_runs(chars: &[char], scripts: &[ScriptKind], levels: &[u8]) -> Vec<RawRun> {
+fn group_runs(
+    chars: &[char],
+    scripts: &[ScriptKind],
+    levels: &[u8],
+    classes: &[BidiClass],
+) -> Vec<RawRun> {
     let mut runs: Vec<RawRun> = Vec::new();
-    for (&ch, (&script, &level)) in chars.iter().zip(scripts.iter().zip(levels.iter())) {
+    for (((&ch, &script), &level), &cls) in chars
+        .iter()
+        .zip(scripts.iter())
+        .zip(levels.iter())
+        .zip(classes.iter())
+    {
+        if is_isolate_control(cls) {
+            continue;
+        }
         let is_joiner = matches!(ch, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}');
         let effective_script = if script == ScriptKind::Common {
             if let Some(last) = runs.last() {
@@ -500,4 +702,70 @@ fn estimate_run_advance(text: &str, script: ScriptKind, font_size: f32) -> f32 {
         }
     }
     advance
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirrors_paired_brackets_in_rtl_runs() {
+        assert_eq!(mirror_paired_bracket('('), ')');
+        assert_eq!(mirror_paired_bracket(')'), '(');
+        assert_eq!(mirror_paired_bracket('['), ']');
+        assert_eq!(mirror_paired_bracket(']'), '[');
+        assert_eq!(mirror_paired_bracket('{'), '}');
+        assert_eq!(mirror_paired_bracket('}'), '{');
+        assert_eq!(mirror_paired_bracket('<'), '>');
+        assert_eq!(mirror_paired_bracket('>'), '<');
+        assert_eq!(mirror_paired_bracket('«'), '»');
+        assert_eq!(mirror_paired_bracket('「'), '」');
+        assert_eq!(mirror_paired_bracket('a'), 'a');
+
+        let runs = shape_paragraph("(שלום)", TextDirection::Rtl, 16.0);
+        assert!(!runs.is_empty());
+        assert_eq!(runs[0].direction, TextDirection::Rtl);
+        assert!(runs[0].text.starts_with(')'));
+        assert!(runs[0].text.ends_with('('));
+    }
+
+    #[test]
+    fn handles_explicit_bidi_isolates_and_strips_controls() {
+        // LTR sentence embedding an RLI Hebrew isolate and an FSI Arabic isolate.
+        let text = "Hello \u{2067}שלום\u{2069} and \u{2068}مرحبا\u{2069}!";
+        let runs = shape_paragraph(text, TextDirection::Ltr, 16.0);
+        assert!(runs.iter().any(|r| r.direction == TextDirection::Rtl));
+        assert!(runs.iter().any(|r| r.direction == TextDirection::Ltr));
+        // Isolate control characters must not leak into shaped output.
+        for run in &runs {
+            assert!(!run.text.contains('\u{2066}'));
+            assert!(!run.text.contains('\u{2067}'));
+            assert!(!run.text.contains('\u{2068}'));
+            assert!(!run.text.contains('\u{2069}'));
+        }
+    }
+
+    #[test]
+    fn lri_keeps_embedded_latin_ltr_inside_rtl_paragraph() {
+        let text = "مرحبا \u{2066}ABC\u{2069} عالم";
+        let runs = shape_paragraph(text, TextDirection::Rtl, 16.0);
+        let abc = runs
+            .iter()
+            .find(|r| r.text.contains("ABC"))
+            .expect("ABC run");
+        assert_eq!(abc.direction, TextDirection::Ltr);
+    }
+
+    #[test]
+    fn neutral_exclamation_inside_rli_isolate_stays_rtl() {
+        let text = "Hello \u{2067}שלום!\u{2069} world";
+        let chars: Vec<char> = text.chars().collect();
+        let classes: Vec<BidiClass> = chars
+            .iter()
+            .map(|&ch| classify_bidi(ch, classify_char(ch)))
+            .collect();
+        let levels = resolve_levels(&chars, &classes, 0);
+        let bang_idx = chars.iter().position(|&c| c == '!').expect("bang");
+        assert_eq!(levels[bang_idx], 1);
+    }
 }

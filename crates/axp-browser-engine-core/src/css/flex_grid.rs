@@ -39,6 +39,31 @@ pub(super) fn apply_flex_grid_declaration(style: &mut ComputedStyle, property: &
         "column-gap" => style.column_gap = parse_px(v).max(0.0),
         "grid-template-columns" => apply_grid_template(style, v, true),
         "grid-template-rows" => apply_grid_template(style, v, false),
+        "container-type" => {
+            style.container_type = if v == "normal" || v == "none" {
+                None
+            } else {
+                Some(v.to_owned())
+            };
+        }
+        "container-name" => {
+            style.container_name = if v == "none" {
+                None
+            } else {
+                Some(v.to_owned())
+            };
+        }
+        "container" => {
+            if let Some((name, ctype)) = v.split_once('/') {
+                let n = name.trim();
+                let t = ctype.trim();
+                style.container_name = (!n.is_empty() && n != "none").then(|| n.to_owned());
+                style.container_type =
+                    (!t.is_empty() && t != "normal" && t != "none").then(|| t.to_owned());
+            } else if !v.is_empty() && v != "none" {
+                style.container_name = Some(v.to_owned());
+            }
+        }
         _ => {}
     }
 }

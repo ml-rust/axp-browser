@@ -7,5 +7,7 @@ mod tree;
 
 pub use taffy_bridge::compute_layout;
 pub(crate) use text_measure::line_height_px;
-pub use text_measure::{measure_text_block, wrap_text_lines};
+pub use text_measure::{
+    measure_text_block, render_wrapped_line, wrap_text_lines, wrap_text_lines_with_mode,
+};
 pub use tree::{HitLayer, HitTestOutcome, LayoutBox, LayoutTree, Rect, Viewport};

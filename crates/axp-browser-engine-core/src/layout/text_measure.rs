@@ -3,6 +3,8 @@
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 
+use crate::line_break::{WhiteSpaceMode, wrap_with_uax14};
+use crate::shaping_metrics::{VariableAxisConfig, measure_shaped_width};
 use crate::text_shaping::{
     ScriptKind, ShapedRun, detect_base_direction, estimate_char_advance, needs_shaping,
     shape_paragraph,
@@ -69,7 +71,7 @@ fn measure_line_width(font: Option<&FontRef<'_>>, line: &str, font_px: f32) -> f
             .map(|run| shaped_run_width(font, run, font_px))
             .sum();
     }
-    line.chars().map(|ch| char_advance(font, ch, font_px)).sum()
+    measure_shaped_width(line, font, font_px, VariableAxisConfig::default())
 }
 
 fn shaped_run_width(font: Option<&FontRef<'_>>, run: &ShapedRun, font_px: f32) -> f32 {
@@ -218,6 +220,39 @@ fn wrap_paragraph<'a>(
             out.push(tail);
         }
     }
+}
+
+/// Render a wrapped line by stripping soft hyphens (`\u{00AD}`) and appending `'-'`
+/// when the line broke at a soft hyphen.
+#[must_use]
+pub fn render_wrapped_line(line: &str, ended_with_soft_hyphen: bool) -> String {
+    let mut rendered: String = line.chars().filter(|&ch| ch != '\u{00AD}').collect();
+    if ended_with_soft_hyphen {
+        rendered.push('-');
+    }
+    rendered
+}
+
+/// Wrap `text` into borrowed line slices using UAX #14 break opportunities and `white_space`.
+#[must_use]
+pub fn wrap_text_lines_with_mode<'a>(
+    font: Option<&FontRef<'_>>,
+    text: &'a str,
+    font_px: f32,
+    max_width: f64,
+    white_space: WhiteSpaceMode,
+) -> Vec<&'a str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let effective_max = if max_width.is_finite() && max_width > 0.0 {
+        max_width as f32
+    } else {
+        f32::INFINITY
+    };
+    wrap_with_uax14(text, effective_max, white_space, |slice| {
+        measure_line_width(font, slice, font_px)
+    })
 }
 
 /// Measure `(width, height)` in CSS pixels for a text block under optional `max_width`.

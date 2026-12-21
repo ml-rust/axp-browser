@@ -2,8 +2,16 @@
 
 use cssparser::{ParseError, Parser, Token};
 
+use crate::font_face::FontFaceRegistry;
+
 use super::at_rules::{LayerRegistry, MediaEnv, join_layer_name, media_query_matches};
+use super::at_rules_ext::{
+    ContainerQuery, ImportRule, ScopeRule, eval_supports_query, parse_container_prelude,
+    parse_import_rule, parse_scope_prelude,
+};
 use super::flex_grid::{apply_flex_grid_declaration, split_top_level_whitespace};
+use super::nesting::{resolve_nested_selector, split_style_block};
+use super::property_registry::PropertyRegistry;
 use super::selector::parse_selector_list;
 use super::types::{
     BoxEdges, Color, ComputedStyle, Declaration, Display, InheritedFlags, Length, Position,
@@ -12,31 +20,42 @@ use super::types::{
 use super::values::{
     parse_border_radii, parse_box_shadow, parse_linear_gradient, parse_math_length, parse_transform,
 };
+use super::values_ext::{SafeAreaInsets, resolve_env_references, resolve_image_set};
 
 const MAX_AT_RULE_DEPTH: usize = 16;
 
-pub(super) fn parse_stylesheet(
-    css: &str,
-    env: &MediaEnv,
-    layers: &mut LayerRegistry,
-    out: &mut Vec<StyleRule>,
-    next_order: &mut usize,
-) {
-    parse_stylesheet_inner(css, env, layers, None, None, 0, out, next_order);
+pub(super) struct ParseContext<'a> {
+    pub(super) env: &'a MediaEnv,
+    pub(super) layers: &'a mut LayerRegistry,
+    pub(super) properties: &'a mut PropertyRegistry,
+    pub(super) font_faces: &'a mut FontFaceRegistry,
+    pub(super) imports: &'a mut Vec<ImportRule>,
+    pub(super) out: &'a mut Vec<StyleRule>,
+    pub(super) next_order: &'a mut usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_stylesheet_inner(
-    css: &str,
-    env: &MediaEnv,
-    layers: &mut LayerRegistry,
-    layer_prefix: Option<&str>,
+#[derive(Clone)]
+struct RuleContext {
+    layer_prefix: Option<String>,
     layer_rank: Option<usize>,
+    container_query: Option<ContainerQuery>,
+    scope: Option<ScopeRule>,
     depth: usize,
-    out: &mut Vec<StyleRule>,
-    next_order: &mut usize,
-) {
-    if depth > MAX_AT_RULE_DEPTH {
+}
+
+pub(super) fn parse_stylesheet(css: &str, ctx: &mut ParseContext<'_>) {
+    let root_rule_ctx = RuleContext {
+        layer_prefix: None,
+        layer_rank: None,
+        container_query: None,
+        scope: None,
+        depth: 0,
+    };
+    parse_stylesheet_inner(css, ctx, &root_rule_ctx);
+}
+
+fn parse_stylesheet_inner(css: &str, ctx: &mut ParseContext<'_>, rule_ctx: &RuleContext) {
+    if rule_ctx.depth > MAX_AT_RULE_DEPTH {
         return;
     }
     let mut parser = Parser::new(css);
@@ -59,9 +78,7 @@ fn parse_stylesheet_inner(
                     found_block = true;
                     break;
                 }
-                Ok(Token::Semicolon) => {
-                    break;
-                }
+                Ok(Token::Semicolon) => break,
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -71,12 +88,7 @@ fn parse_stylesheet_inner(
         let prelude = raw_prelude.trim_end_matches(['{', ';']).trim();
 
         if !found_block {
-            if let Some(kw) = at_keyword.as_deref()
-                && kw == "layer"
-            {
-                let rest = strip_at_keyword(prelude, "layer");
-                layers.register_list(rest, layer_prefix);
-            }
+            handle_at_rule_statement(at_keyword.as_deref(), prelude, ctx, rule_ctx);
             continue;
         }
 
@@ -89,86 +101,134 @@ fn parse_stylesheet_inner(
             .unwrap_or_default();
 
         if let Some(kw) = at_keyword.as_deref() {
-            handle_at_rule_block(
-                kw,
-                prelude,
-                &block_text,
-                env,
-                layers,
-                layer_prefix,
-                layer_rank,
-                depth,
-                out,
-                next_order,
-            );
+            handle_at_rule_block(kw, prelude, &block_text, ctx, rule_ctx);
             continue;
         }
 
-        let decls = parse_declaration_list(&block_text);
-        if decls.is_empty() {
-            continue;
+        emit_style_rule(prelude, &block_text, ctx, rule_ctx);
+    }
+}
+
+fn handle_at_rule_statement(
+    kw: Option<&str>,
+    prelude: &str,
+    ctx: &mut ParseContext<'_>,
+    rule_ctx: &RuleContext,
+) {
+    match kw {
+        Some("layer") => {
+            let rest = strip_at_keyword(prelude, "layer");
+            ctx.layers
+                .register_list(rest, rule_ctx.layer_prefix.as_deref());
         }
-        let selector_list = parse_selector_list(prelude);
+        Some("import") => {
+            let rest = strip_at_keyword(prelude, "import");
+            if let Some(import_rule) = parse_import_rule(rest) {
+                ctx.imports.push(import_rule);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn emit_style_rule(
+    selector_str: &str,
+    block_text: &str,
+    ctx: &mut ParseContext<'_>,
+    rule_ctx: &RuleContext,
+) {
+    let (direct_decls, nested_blocks) = split_style_block(block_text);
+    let decls = parse_declaration_list(&direct_decls);
+    if !decls.is_empty() {
+        let selector_list = parse_selector_list(selector_str);
         for selector in selector_list.selectors {
-            out.push(StyleRule {
+            ctx.out.push(StyleRule {
                 selector,
                 declarations: decls.clone(),
-                layer_rank,
-                order: *next_order,
+                layer_rank: rule_ctx.layer_rank,
+                container_query: rule_ctx.container_query.clone(),
+                scope: rule_ctx.scope.clone(),
+                order: *ctx.next_order,
             });
-            *next_order = next_order.saturating_add(1);
+            *ctx.next_order = ctx.next_order.saturating_add(1);
+        }
+    }
+    if nested_blocks.is_empty() || rule_ctx.depth >= MAX_AT_RULE_DEPTH {
+        return;
+    }
+    let mut nested_ctx = rule_ctx.clone();
+    nested_ctx.depth = rule_ctx.depth.saturating_add(1);
+    for (nested_prelude, nested_body) in nested_blocks {
+        if let Some(after_at) = nested_prelude.strip_prefix('@') {
+            let kw = after_at
+                .split(|c: char| c.is_ascii_whitespace() || c == '(')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let wrapped = format!("{selector_str} {{ {nested_body} }}");
+            handle_at_rule_block(&kw, &nested_prelude, &wrapped, ctx, &nested_ctx);
+        } else {
+            let flat_sel = resolve_nested_selector(selector_str, &nested_prelude);
+            emit_style_rule(&flat_sel, &nested_body, ctx, &nested_ctx);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_at_rule_block(
     kw: &str,
     prelude: &str,
     block_text: &str,
-    env: &MediaEnv,
-    layers: &mut LayerRegistry,
-    layer_prefix: Option<&str>,
-    layer_rank: Option<usize>,
-    depth: usize,
-    out: &mut Vec<StyleRule>,
-    next_order: &mut usize,
+    ctx: &mut ParseContext<'_>,
+    rule_ctx: &RuleContext,
 ) {
+    let mut next_ctx = rule_ctx.clone();
+    next_ctx.depth = rule_ctx.depth.saturating_add(1);
     match kw {
         "media" => {
             let query = strip_at_keyword(prelude, "media");
-            if media_query_matches(query, env) {
-                parse_stylesheet_inner(
-                    block_text,
-                    env,
-                    layers,
-                    layer_prefix,
-                    layer_rank,
-                    depth.saturating_add(1),
-                    out,
-                    next_order,
-                );
+            if media_query_matches(query, ctx.env) {
+                parse_stylesheet_inner(block_text, ctx, &next_ctx);
             }
+        }
+        "supports" => {
+            let query = strip_at_keyword(prelude, "supports");
+            if eval_supports_query(query) {
+                parse_stylesheet_inner(block_text, ctx, &next_ctx);
+            }
+        }
+        "container" => {
+            let query = strip_at_keyword(prelude, "container");
+            if let Some(parsed) = parse_container_prelude(query) {
+                next_ctx.container_query = Some(parsed);
+                parse_stylesheet_inner(block_text, ctx, &next_ctx);
+            }
+        }
+        "scope" => {
+            let scope_prelude = strip_at_keyword(prelude, "scope");
+            if let Some(parsed) = parse_scope_prelude(scope_prelude) {
+                next_ctx.scope = Some(parsed);
+                parse_stylesheet_inner(block_text, ctx, &next_ctx);
+            }
+        }
+        "font-face" => {
+            let _ = ctx.font_faces.register_from_block(block_text);
+        }
+        "property" => {
+            let prop_name = strip_at_keyword(prelude, "property");
+            let _ = ctx.properties.parse_and_register(prop_name, block_text);
         }
         "layer" => {
             let name = strip_at_keyword(prelude, "layer").trim();
-            let (next_prefix, next_rank) = if name.is_empty() {
-                (None, layers.register_anon())
+            if name.is_empty() {
+                next_ctx.layer_prefix = None;
+                next_ctx.layer_rank = Some(ctx.layers.register_anon());
             } else {
-                let full = join_layer_name(layer_prefix, name);
-                let rank = layers.register_named(&full);
-                (Some(full), rank)
-            };
-            parse_stylesheet_inner(
-                block_text,
-                env,
-                layers,
-                next_prefix.as_deref(),
-                Some(next_rank),
-                depth.saturating_add(1),
-                out,
-                next_order,
-            );
+                let full = join_layer_name(rule_ctx.layer_prefix.as_deref(), name);
+                let rank = ctx.layers.register_named(&full);
+                next_ctx.layer_prefix = Some(full);
+                next_ctx.layer_rank = Some(rank);
+            }
+            parse_stylesheet_inner(block_text, ctx, &next_ctx);
         }
         _ => {}
     }
@@ -259,7 +319,12 @@ pub(super) fn apply_declaration(
     property: &str,
     value: &str,
 ) {
-    let v = value.trim().to_ascii_lowercase();
+    let env_resolved = if value.contains("env(") || value.contains("ENV(") {
+        resolve_env_references(value, SafeAreaInsets::default())
+    } else {
+        value.to_owned()
+    };
+    let v = env_resolved.trim().to_ascii_lowercase();
     match property {
         "display" => style.display = parse_display(&v, style.display),
         "visibility" => {
@@ -345,6 +410,12 @@ pub(super) fn apply_declaration(
         }
         _ => apply_flex_grid_declaration(style, property, &v),
     }
+}
+
+/// Resolve an `image-set(...)` URL candidate from a CSS `background` or `background-image` value.
+#[allow(dead_code)]
+pub(super) fn resolve_background_image_set(value: &str, device_pixel_ratio: f32) -> Option<String> {
+    resolve_image_set(value, device_pixel_ratio)
 }
 
 fn apply_decoration_declaration(style: &mut ComputedStyle, property: &str, v: &str) {

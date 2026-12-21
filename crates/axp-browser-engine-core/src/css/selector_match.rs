@@ -3,8 +3,8 @@
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 
 use super::selector::{
-    AttrOp, AttrSelector, Combinator, CompoundSelector, MAX_SELECTOR_DEPTH, PseudoClass, Selector,
-    SelectorList, parse_selector_list_strict,
+    AttrOp, AttrSelector, Combinator, CompoundSelector, MAX_SELECTOR_DEPTH, PseudoClass,
+    RelativeSelector, Selector, SelectorList, parse_selector_list_strict,
 };
 use super::types::InteractionState;
 
@@ -287,6 +287,9 @@ fn pseudo_matches(
         PseudoClass::Not(list) => !list.iter().any(|sel| {
             selector_matches_at_depth(dom, slot.slot_index, sel, state, depth + 1, remaining_steps)
         }),
+        PseudoClass::Has(rel_list) => rel_list.iter().any(|rel| {
+            matches_has_relative(dom, slot.slot_index, rel, state, depth + 1, remaining_steps)
+        }),
         PseudoClass::FirstChild => sibling_element_index(dom, slot.slot_index) == Some((1, true)),
         PseudoClass::LastChild => {
             if sibling_element_index(dom, slot.slot_index).is_none() {
@@ -315,6 +318,108 @@ fn pseudo_matches(
         PseudoClass::Active => is_same_or_ancestor(dom, state.active_slot, slot.slot_index),
         PseudoClass::Checked => slot.attr("checked").is_some(),
     }
+}
+
+fn matches_has_relative(
+    dom: &SlabDom,
+    anchor_slot: u32,
+    rel: &RelativeSelector,
+    state: &InteractionState,
+    depth: usize,
+    remaining_steps: &mut usize,
+) -> bool {
+    if depth > MAX_SELECTOR_DEPTH || !take_step(remaining_steps) {
+        return false;
+    }
+    let Some(anchor) = dom.get(anchor_slot) else {
+        return false;
+    };
+    match rel.leading_combinator {
+        Combinator::Child => anchor.children.iter().any(|&child_idx| {
+            dom.get(child_idx)
+                .is_some_and(|c| matches!(c.kind, NodeKind::Element { .. }))
+                && selector_matches_at_depth(
+                    dom,
+                    child_idx,
+                    &rel.selector,
+                    state,
+                    depth,
+                    remaining_steps,
+                )
+        }),
+        Combinator::Descendant => has_descendant_match(
+            dom,
+            anchor_slot,
+            &rel.selector,
+            state,
+            depth,
+            remaining_steps,
+        ),
+        Combinator::NextSibling => next_element_sibling(dom, anchor_slot).is_some_and(|sib| {
+            selector_matches_at_depth(dom, sib, &rel.selector, state, depth, remaining_steps)
+        }),
+        Combinator::SubsequentSibling => {
+            let mut cur = next_element_sibling(dom, anchor_slot);
+            while let Some(sib) = cur {
+                if !take_step(remaining_steps) {
+                    return false;
+                }
+                if selector_matches_at_depth(dom, sib, &rel.selector, state, depth, remaining_steps)
+                {
+                    return true;
+                }
+                cur = next_element_sibling(dom, sib);
+            }
+            false
+        }
+    }
+}
+
+fn has_descendant_match(
+    dom: &SlabDom,
+    parent_slot: u32,
+    selector: &Selector,
+    state: &InteractionState,
+    depth: usize,
+    remaining_steps: &mut usize,
+) -> bool {
+    let Some(parent) = dom.get(parent_slot) else {
+        return false;
+    };
+    let mut stack: Vec<u32> = parent.children.iter().rev().copied().collect();
+    while let Some(cur) = stack.pop() {
+        if !take_step(remaining_steps) {
+            return false;
+        }
+        let Some(slot) = dom.get(cur) else {
+            continue;
+        };
+        if matches!(slot.kind, NodeKind::Element { .. })
+            && selector_matches_at_depth(dom, cur, selector, state, depth, remaining_steps)
+        {
+            return true;
+        }
+        for &child in slot.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn next_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
+    let slot = dom.get(slot_idx)?;
+    if slot.parent == NO_NODE {
+        return None;
+    }
+    let parent = dom.get(slot.parent)?;
+    let pos = parent.children.iter().position(|&c| c == slot_idx)?;
+    parent.children[pos + 1..]
+        .iter()
+        .find(|&&cand| {
+            dom.get(cand)
+                .is_some_and(|s| matches!(s.kind, NodeKind::Element { .. }))
+        })
+        .copied()
 }
 
 fn sibling_element_index(dom: &SlabDom, slot_idx: u32) -> Option<(i32, bool)> {

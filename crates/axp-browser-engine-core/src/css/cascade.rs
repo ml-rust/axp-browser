@@ -3,14 +3,25 @@
 use std::collections::HashMap;
 
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
+use crate::font_face::FontFaceRegistry;
 
 use super::at_rules::{LayerRegistry, MediaEnv};
+use super::at_rules_ext::{ContainerSize, element_in_scope, eval_container_query};
 use super::custom_props::{contains_var_call, resolve_var_references};
-use super::parser::{apply_declaration, parse_declaration_list, parse_stylesheet};
+use super::parser::{ParseContext, apply_declaration, parse_declaration_list, parse_stylesheet};
+use super::property_registry::{PropertyRegistry, validate_syntax_value};
 use super::selector::selector_matches_slot_with_state;
 use super::types::{
-    ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, StyleMap, StyleRule,
+    ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, Length, StyleMap,
+    StyleRule,
 };
+
+struct CascadeContext<'a> {
+    rules: &'a [StyleRule],
+    properties: &'a PropertyRegistry,
+    state: &'a InteractionState,
+    env: &'a MediaEnv,
+}
 
 /// Compute cascaded styles for every live node in `dom` using default media values.
 #[must_use]
@@ -46,22 +57,41 @@ pub fn compute_styles_with_state(
 ) -> StyleMap {
     let mut rules = Vec::new();
     let mut layers = LayerRegistry::default();
+    let mut properties = PropertyRegistry::new();
+    let mut font_faces = FontFaceRegistry::new();
+    let mut imports = Vec::new();
     let mut next_order = 0usize;
     let mut style_texts = Vec::new();
     collect_style_texts(dom, dom.document_slot(), &mut style_texts, 0);
     for css in style_texts {
-        parse_stylesheet(&css, env, &mut layers, &mut rules, &mut next_order);
+        let mut pctx = ParseContext {
+            env,
+            layers: &mut layers,
+            properties: &mut properties,
+            font_faces: &mut font_faces,
+            imports: &mut imports,
+            out: &mut rules,
+            next_order: &mut next_order,
+        };
+        parse_stylesheet(&css, &mut pctx);
     }
 
+    let cctx = CascadeContext {
+        rules: &rules,
+        properties: &properties,
+        state,
+        env,
+    };
     let mut styles: StyleMap = HashMap::with_capacity(dom.len().min(65_536));
     let root_style = ComputedStyle::default();
+    let mut containers: Vec<ContainerSize> = Vec::new();
     walk_cascade(
         dom,
         dom.document_slot(),
         &root_style,
         None,
-        &rules,
-        state,
+        &cctx,
+        &mut containers,
         &mut styles,
         0,
     );
@@ -136,8 +166,8 @@ fn walk_cascade(
     slot_idx: u32,
     parent_style: &ComputedStyle,
     parent_props: Option<&HashMap<String, String>>,
-    rules: &[StyleRule],
-    state: &InteractionState,
+    cctx: &CascadeContext<'_>,
+    containers: &mut Vec<ContainerSize>,
     out: &mut StyleMap,
     depth: usize,
 ) {
@@ -150,29 +180,13 @@ fn walk_cascade(
 
     let (style, own_props) = match &slot.kind {
         NodeKind::Document | NodeKind::ShadowRoot(_) => (ComputedStyle::default(), None),
-        NodeKind::Comment(_) => {
-            return;
-        }
+        NodeKind::Comment(_) => return,
         NodeKind::Text(_) => {
-            out.insert(
-                slot_idx,
-                ComputedStyle {
-                    display: Display::Inline,
-                    visibility: parent_style.visibility,
-                    pointer_events_none: parent_style.pointer_events_none,
-                    webkit_text_security: parent_style.webkit_text_security,
-                    color: parent_style.color,
-                    font_size: parent_style.font_size,
-                    font_family: parent_style.font_family.clone(),
-                    font_weight: parent_style.font_weight,
-                    font_italic: parent_style.font_italic,
-                    ..ComputedStyle::default()
-                },
-            );
+            out.insert(slot_idx, text_child_style(parent_style));
             return;
         }
         NodeKind::Element { tag } => {
-            resolve_element_style(dom, slot, tag, parent_style, parent_props, rules, state)
+            resolve_element_style(dom, slot, tag, parent_style, parent_props, cctx, containers)
         }
     };
 
@@ -185,9 +199,17 @@ fn walk_cascade(
         return;
     }
 
+    let pushed_container = if style.container_type.is_some() {
+        containers.insert(0, compute_container_size(&style, cctx.env, containers));
+        true
+    } else {
+        false
+    };
+
     let child_parent = style.clone();
     out.insert(slot_idx, style);
     let child_props = own_props.as_ref().or(parent_props);
+    let next_depth = depth.saturating_add(1);
 
     for &child in &slot.children {
         walk_cascade(
@@ -195,10 +217,10 @@ fn walk_cascade(
             child,
             &child_parent,
             child_props,
-            rules,
-            state,
+            cctx,
+            containers,
             out,
-            depth.saturating_add(1),
+            next_depth,
         );
     }
     if matches!(slot.kind, NodeKind::Element { .. })
@@ -209,11 +231,54 @@ fn walk_cascade(
             sr_slot,
             &child_parent,
             child_props,
-            rules,
-            state,
+            cctx,
+            containers,
             out,
-            depth.saturating_add(1),
+            next_depth,
         );
+    }
+
+    if pushed_container {
+        let _ = containers.remove(0);
+    }
+}
+
+fn text_child_style(parent_style: &ComputedStyle) -> ComputedStyle {
+    ComputedStyle {
+        display: Display::Inline,
+        visibility: parent_style.visibility,
+        pointer_events_none: parent_style.pointer_events_none,
+        webkit_text_security: parent_style.webkit_text_security,
+        color: parent_style.color,
+        font_size: parent_style.font_size,
+        font_family: parent_style.font_family.clone(),
+        font_weight: parent_style.font_weight,
+        font_italic: parent_style.font_italic,
+        ..ComputedStyle::default()
+    }
+}
+
+fn compute_container_size(
+    style: &ComputedStyle,
+    env: &MediaEnv,
+    containers: &[ContainerSize],
+) -> ContainerSize {
+    let width = match style.width {
+        Length::Px(px) => px,
+        Length::Percent(pct) => env.viewport_width * pct / 100.0,
+        Length::Calc { px, pct } => env.viewport_width * pct / 100.0 + px,
+        Length::Auto => containers.first().map_or(env.viewport_width, |c| c.width),
+    };
+    let height = match style.height {
+        Length::Px(px) => px,
+        Length::Percent(pct) => env.viewport_height * pct / 100.0,
+        Length::Calc { px, pct } => env.viewport_height * pct / 100.0 + px,
+        Length::Auto => env.viewport_height,
+    };
+    ContainerSize {
+        name: style.container_name.clone(),
+        width,
+        height,
     }
 }
 
@@ -245,22 +310,84 @@ fn resolve_element_style(
     tag: &str,
     parent_style: &ComputedStyle,
     parent_props: Option<&HashMap<String, String>>,
-    rules: &[StyleRule],
-    state: &InteractionState,
+    cctx: &CascadeContext<'_>,
+    containers: &[ContainerSize],
 ) -> (ComputedStyle, Option<HashMap<String, String>>) {
     let mut style = ua_default_style(tag, slot, parent_style);
     let mut flags = InheritedFlags::default();
 
-    let mut matched_rules: Vec<&StyleRule> = Vec::new();
-    for rule in rules {
-        if selector_matches_slot_with_state(dom, slot.slot_index, &rule.selector, state) {
-            matched_rules.push(rule);
+    let matched_rules = collect_matching_rules(dom, slot.slot_index, cctx, containers);
+    let (normal_sheet, important_sheet) = partition_rule_decls(&matched_rules);
+
+    let inline_decls = slot
+        .attr("style")
+        .map(parse_declaration_list)
+        .unwrap_or_default();
+    let (normal_inline, important_inline) = partition_inline_decls(&inline_decls);
+
+    let own_props = collect_custom_props(
+        parent_props,
+        cctx.properties,
+        normal_sheet.iter().map(|(_, d)| *d),
+        normal_inline.iter().copied(),
+        important_sheet.iter().map(|(_, d)| *d),
+        important_inline.iter().copied(),
+    );
+    let effective_props = own_props.as_ref().or(parent_props);
+
+    apply_non_custom_decls(
+        &mut style,
+        &mut flags,
+        normal_sheet.into_iter().map(|(_, d)| d),
+        effective_props,
+    );
+    apply_non_custom_decls(&mut style, &mut flags, normal_inline, effective_props);
+    apply_non_custom_decls(
+        &mut style,
+        &mut flags,
+        important_sheet.into_iter().map(|(_, d)| d),
+        effective_props,
+    );
+    apply_non_custom_decls(&mut style, &mut flags, important_inline, effective_props);
+
+    apply_inherited_fallbacks(&mut style, flags, parent_style);
+    (style, own_props)
+}
+
+fn collect_matching_rules<'a>(
+    dom: &SlabDom,
+    slot_idx: u32,
+    cctx: &'a CascadeContext<'_>,
+    containers: &[ContainerSize],
+) -> Vec<&'a StyleRule> {
+    let mut matched = Vec::new();
+    for rule in cctx.rules {
+        if let Some(ref cq) = rule.container_query
+            && !eval_container_query(cq, containers)
+        {
+            continue;
+        }
+        if let Some(ref scope) = rule.scope
+            && !element_in_scope(dom, slot_idx, scope)
+        {
+            continue;
+        }
+        if selector_matches_slot_with_state(dom, slot_idx, &rule.selector, cctx.state) {
+            matched.push(rule);
         }
     }
+    matched
+}
 
-    let mut normal_sheet: Vec<(NormalSortKey, &Declaration)> = Vec::new();
-    let mut important_sheet: Vec<(ImportantSortKey, &Declaration)> = Vec::new();
-    for rule in &matched_rules {
+type PartitionedDecls<'a> = (
+    Vec<(NormalSortKey, &'a Declaration)>,
+    Vec<(ImportantSortKey, &'a Declaration)>,
+);
+
+fn partition_rule_decls<'a>(matched_rules: &[&'a StyleRule]) -> PartitionedDecls<'a> {
+    let mut normal_sheet = Vec::new();
+    let mut important_sheet = Vec::new();
+    for rule in matched_rules {
         let n_key = normal_sort_key(rule);
         let i_key = important_sort_key(rule);
         for decl in &rule.declarations {
@@ -273,51 +400,40 @@ fn resolve_element_style(
     }
     normal_sheet.sort_by_key(|(key, _)| *key);
     important_sheet.sort_by_key(|(key, _)| *key);
+    (normal_sheet, important_sheet)
+}
 
-    let inline_decls = slot
-        .attr("style")
-        .map(parse_declaration_list)
-        .unwrap_or_default();
-    let mut normal_inline: Vec<&Declaration> = Vec::new();
-    let mut important_inline: Vec<&Declaration> = Vec::new();
-    for decl in &inline_decls {
+fn partition_inline_decls(inline_decls: &[Declaration]) -> (Vec<&Declaration>, Vec<&Declaration>) {
+    let mut normal = Vec::new();
+    let mut important = Vec::new();
+    for decl in inline_decls {
         if decl.important {
-            important_inline.push(decl);
+            important.push(decl);
         } else {
-            normal_inline.push(decl);
+            normal.push(decl);
         }
     }
+    (normal, important)
+}
 
-    let own_props = collect_custom_props(
-        parent_props,
-        normal_sheet.iter().map(|(_, d)| *d),
-        normal_inline.iter().copied(),
-        important_sheet.iter().map(|(_, d)| *d),
-        important_inline.iter().copied(),
-    );
-    let effective_props = own_props.as_ref().or(parent_props);
+fn apply_non_custom_decls<'a>(
+    style: &mut ComputedStyle,
+    flags: &mut InheritedFlags,
+    decls: impl IntoIterator<Item = &'a Declaration>,
+    props: Option<&HashMap<String, String>>,
+) {
+    for decl in decls {
+        if !decl.property.starts_with("--") {
+            apply_with_vars(style, flags, decl, props);
+        }
+    }
+}
 
-    for (_, decl) in normal_sheet {
-        if !decl.property.starts_with("--") {
-            apply_with_vars(&mut style, &mut flags, decl, effective_props);
-        }
-    }
-    for decl in normal_inline {
-        if !decl.property.starts_with("--") {
-            apply_with_vars(&mut style, &mut flags, decl, effective_props);
-        }
-    }
-    for (_, decl) in important_sheet {
-        if !decl.property.starts_with("--") {
-            apply_with_vars(&mut style, &mut flags, decl, effective_props);
-        }
-    }
-    for decl in important_inline {
-        if !decl.property.starts_with("--") {
-            apply_with_vars(&mut style, &mut flags, decl, effective_props);
-        }
-    }
-
+fn apply_inherited_fallbacks(
+    style: &mut ComputedStyle,
+    flags: InheritedFlags,
+    parent_style: &ComputedStyle,
+) {
     if !flags.visibility_set {
         style.visibility = parent_style.visibility;
     }
@@ -333,20 +449,45 @@ fn resolve_element_style(
     if !flags.font_size_set {
         style.font_size = parent_style.font_size;
     }
-    (style, own_props)
 }
 
 fn collect_custom_props<'a>(
     parent_props: Option<&HashMap<String, String>>,
+    registry: &PropertyRegistry,
     normal_sheet: impl Iterator<Item = &'a Declaration>,
     normal_inline: impl Iterator<Item = &'a Declaration>,
     important_sheet: impl Iterator<Item = &'a Declaration>,
     important_inline: impl Iterator<Item = &'a Declaration>,
 ) -> Option<HashMap<String, String>> {
     let mut own: Option<HashMap<String, String>> = None;
+    let init_map = |parent: Option<&HashMap<String, String>>, reg: &PropertyRegistry| {
+        let mut map = HashMap::new();
+        if let Some(p) = parent {
+            for (k, v) in p {
+                let inherits = reg.get(k).is_none_or(|def| def.inherits);
+                if inherits {
+                    map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        for (name, def) in reg.iter() {
+            if !map.contains_key(name)
+                && let Some(ref init) = def.initial_value
+            {
+                map.insert(name.clone(), init.clone());
+            }
+        }
+        map
+    };
+
     let mut record = |decl: &'a Declaration| {
         if decl.property.starts_with("--") {
-            let map = own.get_or_insert_with(|| parent_props.cloned().unwrap_or_default());
+            if let Some(def) = registry.get(&decl.property)
+                && !validate_syntax_value(def.syntax, &decl.value)
+            {
+                return;
+            }
+            let map = own.get_or_insert_with(|| init_map(parent_props, registry));
             map.insert(decl.property.clone(), decl.value.clone());
         }
     };
@@ -361,6 +502,9 @@ fn collect_custom_props<'a>(
     }
     for decl in important_inline {
         record(decl);
+    }
+    if own.is_none() && !registry.is_empty() {
+        own = Some(init_map(parent_props, registry));
     }
     own
 }
@@ -731,6 +875,75 @@ mod tests {
         assert_eq!(
             wide_styles[&find_slot_by_id(&dom, "e")].display,
             Display::None
+        );
+    }
+
+    #[test]
+    fn nesting_supports_container_scope_and_property_work_end_to_end() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --brand {
+                syntax: "<color>";
+                inherits: false;
+                initial-value: #00aa00;
+            }
+            @supports (display: grid) {
+                .card {
+                    color: var(--brand);
+                    & .title { font-weight: 700; }
+                }
+            }
+            @supports (display: masonry) {
+                .card { color: red; }
+            }
+            @scope (.scoped) to (.hole) {
+                p { color: blue; }
+            }
+            #box { container-type: inline-size; container-name: panel; width: 500px; }
+            @container panel (min-width: 400px) {
+                #box-child { color: orange; }
+            }
+            @container panel (max-width: 300px) {
+                #box-child { color: red; }
+            }
+        </style></head><body>
+            <div id="card" class="card"><span id="title" class="title">T</span></div>
+            <div class="scoped">
+                <p id="in-scope">in</p>
+                <div class="hole"><p id="in-hole">out</p></div>
+            </div>
+            <div id="box"><div id="box-child">c</div></div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+
+        assert_eq!(
+            styles[&find_slot_by_id(&dom, "card")].color,
+            Some(super::super::types::Color {
+                r: 0,
+                g: 0xaa,
+                b: 0,
+                a: 255
+            })
+        );
+        assert_eq!(styles[&find_slot_by_id(&dom, "title")].font_weight, 700);
+        assert_eq!(
+            styles[&find_slot_by_id(&dom, "in-scope")].color,
+            Some(super::super::types::Color {
+                r: 0,
+                g: 0,
+                b: 255,
+                a: 255
+            })
+        );
+        assert_eq!(styles[&find_slot_by_id(&dom, "in-hole")].color, None);
+        assert_eq!(
+            styles[&find_slot_by_id(&dom, "box-child")].color,
+            Some(super::super::types::Color {
+                r: 255,
+                g: 165,
+                b: 0,
+                a: 255
+            })
         );
     }
 }

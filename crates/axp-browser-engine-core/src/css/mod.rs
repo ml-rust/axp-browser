@@ -1,19 +1,30 @@
 //! CSS stylesheet parser, selector matcher, and style cascade over `SlabDom`.
 
 mod at_rules;
+mod at_rules_ext;
 mod cascade;
 mod custom_props;
 mod flex_grid;
+mod nesting;
 mod parser;
+mod property_registry;
 mod selector;
 mod selector_match;
 mod types;
 mod values;
+mod values_ext;
 
 pub use at_rules::{ColorScheme, MediaEnv};
+pub use at_rules_ext::{
+    ContainerQuery, ContainerSize, ImportRule, ScopeRule, eval_container_query,
+    eval_supports_query, parse_container_prelude, parse_import_rule, parse_scope_prelude,
+};
 pub use cascade::{
     compute_styles, compute_styles_with_cosmetic, compute_styles_with_media,
     compute_styles_with_state,
+};
+pub use property_registry::{
+    PropertyRegistry, PropertySyntax, RegisteredProperty, validate_syntax_value,
 };
 pub(crate) use selector::{
     SelectorList, matches_selector_str, parse_selector_list_strict, selector_list_matches,
@@ -22,4 +33,7 @@ pub use types::{
     AlignItems, BorderRadii, BoxEdges, BoxShadow, Color, ComputedStyle, Display, FlexDirection,
     FlexWrap, GridLine, GridPlacement, GridTrack, GridTracks, InteractionState, JustifyContent,
     Length, LinearGradient, MAX_GRID_TRACKS, Position, StyleMap, Transform2D, Visibility,
+};
+pub use values_ext::{
+    ImageSetCandidate, SafeAreaInsets, parse_image_set, resolve_env_references, resolve_image_set,
 };

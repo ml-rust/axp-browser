@@ -41,12 +41,20 @@ pub(crate) struct AttrSelector {
     pub(crate) case_insensitive: bool,
 }
 
+/// Relative selector inside `:has(...)` carrying its leading combinator.
+#[derive(Debug, Clone)]
+pub(crate) struct RelativeSelector {
+    pub(crate) leading_combinator: Combinator,
+    pub(crate) selector: Selector,
+}
+
 /// Supported CSS pseudo-class predicates.
 #[derive(Debug, Clone)]
 pub(crate) enum PseudoClass {
     Is(Vec<Selector>),
     Where(Vec<Selector>),
     Not(Vec<Selector>),
+    Has(Vec<RelativeSelector>),
     FirstChild,
     LastChild,
     Empty,
@@ -445,6 +453,41 @@ fn parse_functional_pseudo(
             current.pseudos.push(pseudo);
             Some(spec)
         }
+        "has" => {
+            if depth >= MAX_SELECTOR_DEPTH {
+                return None;
+            }
+            let mut rel_sels = Vec::new();
+            for raw in split_selector_list(&raw_inner) {
+                let part = raw.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                let (leading, body) = if let Some(rest) = part.strip_prefix('>') {
+                    (Combinator::Child, rest.trim())
+                } else if let Some(rest) = part.strip_prefix('+') {
+                    (Combinator::NextSibling, rest.trim())
+                } else if let Some(rest) = part.strip_prefix('~') {
+                    (Combinator::SubsequentSibling, rest.trim())
+                } else {
+                    (Combinator::Descendant, part)
+                };
+                rel_sels.push(RelativeSelector {
+                    leading_combinator: leading,
+                    selector: parse_selector(body, depth + 1)?,
+                });
+            }
+            if rel_sels.is_empty() {
+                return None;
+            }
+            let spec = rel_sels
+                .iter()
+                .map(|r| r.selector.specificity)
+                .max()
+                .unwrap_or((0, 0, 0));
+            current.pseudos.push(PseudoClass::Has(rel_sels));
+            Some(spec)
+        }
         "nth-child" => {
             let (a, b) = parse_an_plus_b(&raw_inner)?;
             current.pseudos.push(PseudoClass::NthChild(a, b));
@@ -655,6 +698,41 @@ mod tests {
         assert_eq!(where_sel[0].specificity, (0, 0, 0));
         let not_sel = parse_selector_list("li:not(.skip, #x)").selectors;
         assert_eq!(not_sel[0].specificity, (1, 0, 1));
+    }
+
+    #[test]
+    fn has_relational_selector_matches_descendants_children_and_siblings() {
+        let html = r#"<div id="wrap">
+            <article id="card"><h2 id="title">Hi</h2><div id="body"><img id="pic" /></div></article>
+            <p id="after-card" class="lead">next</p>
+            <span id="later">later</span>
+            <article id="empty-card"><p>text only</p></article>
+        </div>"#;
+        let dom = parse_html_chunked(html);
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "card"), "article:has(img)"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "card"), "article:has(> h2)"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "card"), "article:has(> img)"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "card"), "article:has(+ p.lead)"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "card"), "article:has(~ span#later)"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "empty-card"), "article:has(img)"),
+            Ok(false)
+        );
     }
 
     #[test]

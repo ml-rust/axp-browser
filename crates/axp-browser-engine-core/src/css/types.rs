@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use super::at_rules_ext::{ContainerQuery, ScopeRule};
 use super::selector::Selector;
 
 /// CSS `display` keyword supported by the core layout engine.
@@ -412,6 +413,10 @@ pub struct ComputedStyle {
     pub grid_column: GridPlacement,
     /// CSS Grid item row placement (`grid-row`).
     pub grid_row: GridPlacement,
+    /// Optional CSS `container-type` (`normal`, `size`, `inline-size`).
+    pub container_type: Option<String>,
+    /// Optional CSS `container-name` identifier.
+    pub container_name: Option<String>,
 }
 
 impl ComputedStyle {
@@ -483,6 +488,8 @@ impl Default for ComputedStyle {
             grid_tracks: None,
             grid_column: GridPlacement::default(),
             grid_row: GridPlacement::default(),
+            container_type: None,
+            container_name: None,
         }
     }
 }
@@ -511,5 +518,7 @@ pub(super) struct StyleRule {
     pub(super) selector: Selector,
     pub(super) declarations: Vec<Declaration>,
     pub(super) layer_rank: Option<usize>,
+    pub(super) container_query: Option<ContainerQuery>,
+    pub(super) scope: Option<ScopeRule>,
     pub(super) order: usize,
 }
