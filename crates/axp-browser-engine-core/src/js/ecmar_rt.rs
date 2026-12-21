@@ -237,6 +237,17 @@ pub fn define_method(vm: &mut Vm, obj: Handle, name: &str, f: HostMethodFn) -> E
     vm.register_host_method(obj, name, f)
 }
 
+/// Attach a re-entrancy-safe stateless `this`-receiving method onto `obj`.
+pub fn define_stateless_method(
+    vm: &mut Vm,
+    obj: Handle,
+    name: &str,
+    f: fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+) -> EcmaResult<()> {
+    let val = vm.alloc_stateless_method(f)?;
+    set_prop(vm, obj, name, val)
+}
+
 /// Attach a host function (ignoring `this`) onto `obj`.
 pub fn define_fn(vm: &mut Vm, obj: Handle, name: &str, f: HostFn) -> EcmaResult<()> {
     let val = vm.alloc_host_fn(f)?;
@@ -257,6 +268,34 @@ pub fn define_accessor(
     };
     let setter_val = match setter {
         Some(f) => Some(vm.alloc_host_method(f)?),
+        None => None,
+    };
+    vm.define_accessor(
+        obj,
+        name,
+        getter_val,
+        setter_val,
+        PropertyAttributes::ACCESSOR_DEFAULT,
+    )
+}
+
+/// Function pointer type for re-entrancy-safe stateless JS methods and accessors.
+pub type StatelessMethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+
+/// Define a re-entrancy-safe stateless getter and/or setter accessor property on `obj`.
+pub fn define_stateless_accessor(
+    vm: &mut Vm,
+    obj: Handle,
+    name: &str,
+    getter: Option<StatelessMethodFn>,
+    setter: Option<StatelessMethodFn>,
+) -> EcmaResult<()> {
+    let getter_val = match getter {
+        Some(f) => Some(vm.alloc_stateless_method(f)?),
+        None => None,
+    };
+    let setter_val = match setter {
+        Some(f) => Some(vm.alloc_stateless_method(f)?),
         None => None,
     };
     vm.define_accessor(

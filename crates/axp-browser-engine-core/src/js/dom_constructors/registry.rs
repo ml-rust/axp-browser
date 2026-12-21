@@ -10,10 +10,10 @@ use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{cache_element_wrapper, check_string_limit, with_bridge};
 use crate::js::dom_constructors::types::is_callable;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_str, define_method, define_readonly_prop, dom_exception,
-    get_prop, get_vm_data, get_vm_data_mut, install_host_data_object, js_num, js_str, js_undef,
-    make_pending_promise, make_rejected_promise, make_resolved_promise, range_error, set_prop,
-    set_vm_data, type_error,
+    alloc_array, alloc_object, arg, arg_str, define_method, define_readonly_prop,
+    define_stateless_method, dom_exception, get_prop, get_vm_data, get_vm_data_mut,
+    install_host_data_object, js_num, js_str, js_undef, make_pending_promise,
+    make_rejected_promise, make_resolved_promise, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::iframe::with_doc_dom;
@@ -390,7 +390,7 @@ fn ensure_ce_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
 pub(crate) fn install_custom_elements_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     set_vm_data(vm, CustomElementRegistry::default());
     let reg = alloc_object(vm)?;
-    define_method(vm, reg, "define", Box::new(ce_define))?;
+    define_stateless_method(vm, reg, "define", ce_define)?;
     define_method(vm, reg, "get", Box::new(ce_get))?;
     define_method(vm, reg, "whenDefined", Box::new(ce_when_defined))?;
     define_method(vm, reg, "upgrade", Box::new(ce_upgrade))?;

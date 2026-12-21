@@ -7,9 +7,9 @@ use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, evict_element_wrappers, with_bridge};
 pub(crate) use crate::js::dom_constructors::install_custom_elements_api;
 use crate::js::ecmar_rt::{
-    alloc_array, arg, arg_str, define_accessor, define_method, define_readonly_prop, dom_exception,
-    get_prop, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, range_error,
-    set_prop, type_error,
+    alloc_array, arg, arg_str, define_accessor, define_readonly_prop, define_stateless_method,
+    dom_exception, get_prop, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef,
+    range_error, set_prop, type_error,
 };
 use crate::js::element::{
     ElementHandle, collect_subtree_handles, dom_prototypes, element_append_child,
@@ -143,7 +143,7 @@ fn attach_shadow_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
         ("querySelectorAll", shadow_query_selector_all),
     ];
     for (name, f) in methods {
-        define_method(vm, obj, name, Box::new(f))?;
+        define_stateless_method(vm, obj, name, f)?;
     }
     Ok(())
 }

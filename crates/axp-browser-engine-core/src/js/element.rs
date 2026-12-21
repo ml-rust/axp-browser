@@ -14,8 +14,9 @@ use crate::js::dom_extras::attach_extra_element_apis;
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
 use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object_with_proto, arg_bool, arg_str, define_accessor, define_method,
-    dom_exception, get_this_data, get_vm_data, js_bool, js_str, set_prop, set_vm_data, type_error,
+    alloc_array, alloc_object_with_proto, arg_bool, arg_f64, arg_str, define_accessor,
+    define_method, define_stateless_method, dom_exception, get_this_data, get_vm_data, js_bool,
+    js_num, js_str, set_prop, set_vm_data, type_error,
 };
 use crate::js::events::{
     dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
@@ -92,38 +93,28 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
     );
 
     // EventTarget.prototype
-    define_method(
+    define_stateless_method(
         vm,
         event_target_proto,
         "addEventListener",
-        Box::new(element_add_event_listener),
+        element_add_event_listener,
     )?;
-    define_method(
+    define_stateless_method(
         vm,
         event_target_proto,
         "removeEventListener",
-        Box::new(element_remove_event_listener),
+        element_remove_event_listener,
     )?;
-    define_method(
+    define_stateless_method(
         vm,
         event_target_proto,
         "dispatchEvent",
-        Box::new(element_dispatch_event),
+        element_dispatch_event,
     )?;
 
     // Node.prototype
-    define_method(
-        vm,
-        node_proto,
-        "appendChild",
-        Box::new(element_append_child),
-    )?;
-    define_method(
-        vm,
-        node_proto,
-        "insertBefore",
-        Box::new(element_insert_before_impl),
-    )?;
+    define_stateless_method(vm, node_proto, "appendChild", element_append_child)?;
+    define_stateless_method(vm, node_proto, "insertBefore", element_insert_before_impl)?;
     define_accessor(
         vm,
         node_proto,
@@ -215,7 +206,7 @@ fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "getAttributeNames",
         Box::new(element_get_attribute_names),
     )?;
-    define_method(vm, proto, "setAttribute", Box::new(element_set_attribute))?;
+    define_stateless_method(vm, proto, "setAttribute", element_set_attribute)?;
     define_method(
         vm,
         proto,
@@ -229,9 +220,9 @@ fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_method(vm, proto, "isDisabled", Box::new(element_is_disabled))?;
     define_method(vm, proto, "setDisabled", Box::new(element_set_disabled))?;
     define_method(vm, proto, "remove", Box::new(element_remove))?;
-    define_method(vm, proto, "click", Box::new(element_click))?;
+    define_stateless_method(vm, proto, "click", element_click)?;
     define_method(vm, proto, "submit", Box::new(element_submit))?;
-    define_method(vm, proto, "attachShadow", Box::new(element_attach_shadow))?;
+    define_stateless_method(vm, proto, "attachShadow", element_attach_shadow)?;
     define_method(vm, proto, "getContext", Box::new(element_get_context))?;
     define_method(vm, proto, "matches", Box::new(element_matches))?;
     define_method(vm, proto, "closest", Box::new(element_closest))?;
@@ -239,76 +230,50 @@ fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 }
 
 fn attach_element_proto_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    define_accessor(
-        vm,
-        proto,
-        "value",
-        Some(Box::new(element_get_value)),
-        Some(Box::new(element_set_value)),
-    )?;
-    define_accessor(
-        vm,
-        proto,
-        "disabled",
-        Some(Box::new(element_is_disabled)),
-        Some(Box::new(element_set_disabled)),
-    )?;
-    define_accessor(
-        vm,
-        proto,
-        "classList",
-        Some(Box::new(element_get_class_list)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        proto,
-        "children",
-        Some(Box::new(element_get_children)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        proto,
-        "firstElementChild",
-        Some(Box::new(element_get_first_element_child)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        proto,
-        "tagName",
-        Some(Box::new(element_get_tag_name)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        proto,
-        "id",
-        Some(Box::new(element_get_id)),
-        Some(Box::new(element_set_id)),
-    )?;
-    define_accessor(
-        vm,
-        proto,
-        "shadowRoot",
-        Some(Box::new(element_get_shadow_root)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        proto,
-        "contentEditable",
-        Some(Box::new(element_get_content_editable)),
-        Some(Box::new(element_set_content_editable)),
-    )?;
-    define_accessor(
-        vm,
-        proto,
-        "isContentEditable",
-        Some(Box::new(element_is_content_editable)),
-        None,
-    )?;
+    type AccFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+    let accessors: &[(&str, AccFn, Option<AccFn>)] = &[
+        ("value", element_get_value, Some(element_set_value)),
+        ("disabled", element_is_disabled, Some(element_set_disabled)),
+        ("classList", element_get_class_list, None),
+        ("children", element_get_children, None),
+        ("firstElementChild", element_get_first_element_child, None),
+        ("tagName", element_get_tag_name, None),
+        ("id", element_get_id, Some(element_set_id)),
+        ("shadowRoot", element_get_shadow_root, None),
+        (
+            "contentEditable",
+            element_get_content_editable,
+            Some(element_set_content_editable),
+        ),
+        ("isContentEditable", element_is_content_editable, None),
+        ("options", element_get_options, None),
+        (
+            "selectedIndex",
+            element_get_selected_index,
+            Some(element_set_selected_index),
+        ),
+    ];
+    for &(name, get, set) in accessors {
+        let setter = set.map(|f| Box::new(f) as ecmar::HostMethodFn);
+        define_accessor(vm, proto, name, Some(Box::new(get)), setter)?;
+    }
+    for (name, tag, attr) in [
+        ("multiple", "select", "multiple"),
+        ("selected", "option", "selected"),
+        ("defaultSelected", "option", "selected"),
+    ] {
+        define_accessor(
+            vm,
+            proto,
+            name,
+            Some(Box::new(move |vm, this, _| {
+                get_bool_attr(vm, this, tag, attr)
+            })),
+            Some(Box::new(move |vm, this, args| {
+                set_bool_attr(vm, this, args, tag, attr)
+            })),
+        )?;
+    }
     Ok(())
 }
 
@@ -677,4 +642,136 @@ fn element_closest(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
         None => Ok(JsValue::null()),
     }
+}
+
+fn collect_select_options(dom: &SlabDom, root: u32, doc_id: Option<u32>) -> Vec<ElementHandle> {
+    let mut out = Vec::new();
+    let Some(start) = dom.get(root) else {
+        return out;
+    };
+    let mut stack: Vec<u32> = start.children.iter().rev().copied().collect();
+    while let Some(idx) = stack.pop() {
+        let Some(node) = dom.get(idx) else { continue };
+        if node.tag().is_some_and(|t| t.eq_ignore_ascii_case("option")) {
+            out.push(ElementHandle {
+                slot: node.slot_index,
+                generation: node.generation,
+                doc_id,
+            });
+        }
+        stack.extend(node.children.iter().rev().copied());
+    }
+    out
+}
+
+fn select_state(vm: &mut Vm, this: JsValue) -> EcmaResult<Option<(Vec<ElementHandle>, i32)>> {
+    let handle = require_live_handle(vm, this)?;
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        if !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("select")) {
+            return None;
+        }
+        let multiple = node.attr("multiple").is_some();
+        let opts = collect_select_options(&state.dom, handle.slot, handle.doc_id);
+        let sel = if opts.is_empty() {
+            -1
+        } else {
+            opts.iter()
+                .position(|h| {
+                    state
+                        .dom
+                        .get_checked(h.slot, h.generation)
+                        .is_some_and(|n| n.attr("selected").is_some())
+                })
+                .and_then(|i| i32::try_from(i).ok())
+                .unwrap_or(if multiple { -1 } else { 0 })
+        };
+        Some((opts, sel))
+    })
+}
+
+fn element_get_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some((opts, sel)) = select_state(vm, this)? else {
+        return Ok(JsValue::undefined());
+    };
+    let mut vals = Vec::with_capacity(opts.len());
+    for h in opts {
+        vals.push(JsValue::from_handle(make_element_object(h, vm)?));
+    }
+    let arr = alloc_array(vm, vals)?;
+    set_prop(vm, arr, "selectedIndex", js_num(f64::from(sel)))?;
+    Ok(JsValue::from_handle(arr))
+}
+
+fn element_get_selected_index(vm: &mut Vm, this: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(select_state(vm, this)?.map_or_else(JsValue::undefined, |(_, i)| js_num(f64::from(i))))
+}
+
+fn element_set_selected_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let raw = arg_f64(vm, args, 0).unwrap_or(-1.0);
+    let target = (raw.is_finite() && raw >= 0.0).then_some(raw.trunc() as usize);
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let is_select = state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.tag())
+            .is_some_and(|t| t.eq_ignore_ascii_case("select"));
+        if !is_select {
+            return;
+        }
+        for (i, h) in collect_select_options(&state.dom, handle.slot, handle.doc_id)
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(node) = state.dom.get_mut(h.slot)
+                && node.generation == h.generation
+            {
+                if target == Some(i) {
+                    node.set_attr("selected", String::new());
+                } else {
+                    node.remove_attr("selected");
+                }
+            }
+        }
+        state.dom_mutated = true;
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn get_bool_attr(vm: &mut Vm, this: JsValue, tag: &str, attr: &str) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .filter(|n| n.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)))
+            .is_some_and(|n| n.attr(attr).is_some())
+    })?;
+    Ok(js_bool(val))
+}
+
+fn set_bool_attr(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    tag: &str,
+    attr: &str,
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let on = arg_bool(vm, args, 0);
+    with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+            && node.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag))
+        {
+            if on {
+                node.set_attr(attr, String::new());
+            } else {
+                node.remove_attr(attr);
+            }
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(JsValue::undefined())
 }

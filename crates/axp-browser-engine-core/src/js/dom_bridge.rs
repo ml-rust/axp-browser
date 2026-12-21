@@ -27,8 +27,9 @@ use crate::js::dom_extras::{
 };
 use crate::js::ecmar_rt::{
     alloc_object, arg_str, cache_wrapper, define_accessor, define_method, define_readonly_prop,
-    dom_exception, evict_wrappers, get_cached_wrapper, get_vm_data, install_host_data_object,
-    js_bool, js_num, js_str, js_undef, range_error, set_prop, set_vm_data,
+    define_stateless_method, dom_exception, evict_wrappers, get_cached_wrapper, get_vm_data,
+    install_host_data_object, js_bool, js_num, js_str, js_undef, range_error, set_prop,
+    set_vm_data,
 };
 use crate::js::element::{
     ElementHandle, install_dom_prototypes, make_element_object, set_text_content,
@@ -287,24 +288,19 @@ pub(crate) fn install_dom_globals(
         None => alloc_object(vm)?,
     };
     define_method(vm, window_obj, "scrollTo", Box::new(window_scroll_to))?;
-    define_method(
+    define_stateless_method(
         vm,
         window_obj,
         "addEventListener",
-        Box::new(window_add_event_listener),
+        window_add_event_listener,
     )?;
-    define_method(
+    define_stateless_method(
         vm,
         window_obj,
         "removeEventListener",
-        Box::new(window_remove_event_listener),
+        window_remove_event_listener,
     )?;
-    define_method(
-        vm,
-        window_obj,
-        "dispatchEvent",
-        Box::new(window_dispatch_event),
-    )?;
+    define_stateless_method(vm, window_obj, "dispatchEvent", window_dispatch_event)?;
     define_method(vm, window_obj, "postMessage", Box::new(window_post_message))?;
     set_prop(vm, window_obj, "screenX", js_num(0.0))?;
     set_prop(vm, window_obj, "screenY", js_num(0.0))?;
@@ -349,18 +345,17 @@ pub(crate) fn install_dom_globals(
         "scrollTo",
         Box::new(|vm, args| window_scroll_to(vm, js_undef(), args)),
     )?;
-    vm.register_host_fn(
-        "addEventListener",
-        Box::new(|vm, args| window_add_event_listener(vm, js_undef(), args)),
-    )?;
-    vm.register_host_fn(
-        "removeEventListener",
-        Box::new(|vm, args| window_remove_event_listener(vm, js_undef(), args)),
-    )?;
-    vm.register_host_fn(
-        "dispatchEvent",
-        Box::new(|vm, args| window_dispatch_event(vm, js_undef(), args)),
-    )?;
+    let add_ev = vm.alloc_stateless_method(|vm, _this, args| {
+        window_add_event_listener(vm, js_undef(), args)
+    })?;
+    vm.set_global("addEventListener", add_ev);
+    let remove_ev = vm.alloc_stateless_method(|vm, _this, args| {
+        window_remove_event_listener(vm, js_undef(), args)
+    })?;
+    vm.set_global("removeEventListener", remove_ev);
+    let dispatch_ev =
+        vm.alloc_stateless_method(|vm, _this, args| window_dispatch_event(vm, js_undef(), args))?;
+    vm.set_global("dispatchEvent", dispatch_ev);
     vm.register_host_fn(
         "postMessage",
         Box::new(|vm, args| window_post_message(vm, js_undef(), args)),
@@ -544,7 +539,7 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("removeEventListener", document_remove_event_listener),
     ];
     for (name, f) in methods {
-        define_method(vm, doc_obj, name, Box::new(f))?;
+        define_stateless_method(vm, doc_obj, name, f)?;
     }
     Ok(())
 }

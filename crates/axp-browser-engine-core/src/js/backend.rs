@@ -101,7 +101,7 @@ impl JsLimits {
     #[must_use]
     pub fn benchmark() -> Self {
         Self {
-            max_loop_iterations: 100_000_000,
+            max_loop_iterations: 10_000_000_000,
             max_recursion_depth: 1_024,
             max_stack_size: 100_000,
             max_created_elements: 250_000,

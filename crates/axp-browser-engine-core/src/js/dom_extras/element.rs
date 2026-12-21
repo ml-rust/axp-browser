@@ -1,20 +1,22 @@
 //! Extra DOM element accessors and methods (`className`, `innerHTML`, `append`,
 //! `removeChild`, `firstChild`, `setAttributeNS`, `width`, `height`, layout metrics,
-//! and `getBoundingClientRect`).
+//! and `getBoundingClientRect` / `getClientRects`).
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
+use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_ranges::element_append_child_impl;
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
-    dom_exception, js_null, js_num, js_str, js_undef, type_error,
+    alloc_array, alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
+    define_stateless_accessor, define_stateless_method, dom_exception, get_prop, js_null, js_num,
+    js_str, js_undef, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
 use crate::js::iframe::with_doc_dom;
+use crate::js::iframe_lifecycle::is_callable;
 
 use super::node_ops::{el_clone_node, el_compare_document_position, el_contains};
 use super::style::element_get_style;
@@ -45,12 +47,12 @@ fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Some(Box::new(element_get_class_name)),
         Some(Box::new(element_set_class_name)),
     )?;
-    define_accessor(
+    define_stateless_accessor(
         vm,
         proto,
         "innerHTML",
-        Some(Box::new(element_get_inner_html)),
-        Some(Box::new(element_set_inner_html)),
+        Some(element_get_inner_html),
+        Some(element_set_inner_html),
     )?;
     define_accessor(vm, proto, "style", Some(Box::new(element_get_style)), None)?;
     define_accessor(
@@ -135,10 +137,10 @@ fn attach_layout_and_relation_accessors(vm: &mut Vm, proto: Handle) -> EcmaResul
 }
 
 fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    define_method(vm, proto, "focus", Box::new(el_noop))?;
-    define_method(vm, proto, "blur", Box::new(el_noop))?;
+    define_stateless_method(vm, proto, "focus", el_noop)?;
+    define_stateless_method(vm, proto, "blur", el_noop)?;
     define_method(vm, proto, "scrollIntoView", Box::new(el_noop))?;
-    define_method(vm, proto, "replaceChild", Box::new(el_replace_child))?;
+    define_stateless_method(vm, proto, "replaceChild", el_replace_child)?;
     define_method(vm, proto, "insertRow", Box::new(el_insert_row))?;
     define_method(vm, proto, "insertCell", Box::new(el_insert_cell))?;
     define_method(
@@ -147,8 +149,14 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "getBoundingClientRect",
         Box::new(element_get_bounding_client_rect),
     )?;
-    define_method(vm, proto, "append", Box::new(element_append))?;
-    define_method(vm, proto, "removeChild", Box::new(element_remove_child))?;
+    define_method(
+        vm,
+        proto,
+        "getClientRects",
+        Box::new(element_get_client_rects),
+    )?;
+    define_stateless_method(vm, proto, "append", element_append)?;
+    define_stateless_method(vm, proto, "removeChild", element_remove_child)?;
     define_method(
         vm,
         proto,
@@ -549,6 +557,42 @@ fn element_get_bounding_client_rect(
     Ok(JsValue::from_handle(rect))
 }
 
+fn element_is_hidden_or_detached(vm: &Vm, handle: &ElementHandle) -> bool {
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return true;
+        };
+        if node.parent == NO_NODE && !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("html")) {
+            return true;
+        }
+        node.attr("style").is_some_and(|style| {
+            style.split(';').any(|decl| {
+                decl.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("display")
+                        && v.trim().eq_ignore_ascii_case("none")
+                })
+            })
+        })
+    })
+    .unwrap_or(true)
+}
+
+fn element_get_client_rects(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    if element_is_hidden_or_detached(vm, &handle) {
+        return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
+    }
+    let rect = match this
+        .as_handle()
+        .and_then(|h| get_prop(vm, h, "getBoundingClientRect").ok())
+        .filter(|v| is_callable(*v))
+    {
+        Some(f) => vm.call_value(f, this, &[])?,
+        None => element_get_bounding_client_rect(vm, this, args)?,
+    };
+    Ok(JsValue::from_handle(alloc_array(vm, vec![rect])?))
+}
+
 fn element_set_dim(
     vm: &mut Vm,
     this: JsValue,
@@ -603,7 +647,13 @@ mod tests {
                 var m2 = window.matchMedia("(max-width: 760px)").matches;
                 var bg = box.style.backgroundColor;
                 var rect = box.getBoundingClientRect();
-                var out = [box.className, bg, m1, m2, !!document.documentElement, !!box.firstChild, rect.width, rect.height].join("|");
+                var rects = box.getClientRects();
+                var detached = document.createElement("div");
+                var hidden = document.createElement("div");
+                hidden.setAttribute("style", "display: none");
+                document.body.appendChild(hidden);
+                var rectChecks = rects.length === 1 && rects[0].width === rect.width && rects[0].height === rect.height && detached.getClientRects().length === 0 && hidden.getClientRects().length === 0;
+                var out = [box.className, bg, m1, m2, !!document.documentElement, !!box.firstChild, rect.width, rect.height, rectChecks].join("|");
                 document.getElementById("out").textContent = out;
                 "##,
                 JsLimits::default(),
@@ -618,7 +668,7 @@ mod tests {
             .expect("out div");
         assert_eq!(
             dom.text_content(out_slot.slot_index),
-            "alpha beta|red|true|false|true|true|1280|20"
+            "alpha beta|red|true|false|true|true|1280|20|true"
         );
     }
 
