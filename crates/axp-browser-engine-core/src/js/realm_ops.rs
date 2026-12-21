@@ -84,6 +84,9 @@ impl FrameJsRealm {
         })();
         let pending_timers = pending_timer_count(vm);
         let pending_raf = pending_raf_count(vm);
+        if realm.live_bytes().saturating_mul(2) >= realm.max_heap_bytes() {
+            let _ = realm.collect_garbage();
+        }
         match self.take_turn_outcome_no_canvas(dom, &mut storage, 0, false) {
             Ok(outcome) => (
                 TickOutcome {

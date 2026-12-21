@@ -165,7 +165,7 @@ async fn step_tick(
     st.ticks = st.ticks.saturating_add(1);
     st.pending_timers = tick.pending_timers;
     st.pending_raf = tick.pending_raf;
-    if tick.last_script_error.is_some() {
+    if st.last_script_error.is_none() && tick.last_script_error.is_some() {
         st.last_script_error = tick.last_script_error;
     }
     if !tick.pending_subresources.is_empty() {
@@ -198,6 +198,7 @@ async fn drive_bench_session(
         .map_err(|err| err.to_string())?;
 
     let mut st = BenchState::new(started, deadline);
+    step_tick(adapter, frame_id, &mut st).await?;
     if let Some(ref click_sel) = opts.click
         && !wait_and_click(adapter, frame_id, click_sel, &mut st).await?
     {
@@ -232,7 +233,7 @@ async fn wait_and_click(
             .click_selector(frame_id, selector)
             .await
             .map_err(|err| err.to_string())?;
-        if click.last_script_error.is_some() {
+        if st.last_script_error.is_none() && click.last_script_error.is_some() {
             st.last_script_error = click.last_script_error;
         }
         if click.clicked {

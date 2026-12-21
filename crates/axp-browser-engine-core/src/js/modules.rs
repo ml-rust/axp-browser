@@ -1,7 +1,7 @@
 //! ES Modules (`<script type="module">`) and `<script type="importmap">` support for `ecmar`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use ecmar::{EcmaError, EcmaResult, ModuleLoader, Vm};
@@ -250,7 +250,6 @@ fn resolve_target_url(target: &str, referrer_url: Option<&str>) -> String {
 pub(crate) struct ImportMapModuleLoader {
     import_map: Rc<RefCell<ImportMap>>,
     sources: Rc<RefCell<HashMap<String, ModuleFetchResponse>>>,
-    in_progress: Rc<RefCell<HashSet<String>>>,
     fetched_count: Rc<RefCell<usize>>,
     fetcher: Option<Rc<dyn ModuleFetcher>>,
     base_url: Option<String>,
@@ -262,7 +261,6 @@ impl ImportMapModuleLoader {
         Self {
             import_map: Rc::new(RefCell::new(ImportMap::new())),
             sources: Rc::new(RefCell::new(HashMap::new())),
-            in_progress: Rc::new(RefCell::new(HashSet::new())),
             fetched_count: Rc::new(RefCell::new(0)),
             fetcher: None,
             base_url,
@@ -322,19 +320,8 @@ impl ImportMapModuleLoader {
             })
     }
 
-    /// Return source text for `resolved`, enforcing cycle detection, fetch cap, and CORS.
+    /// Return source text for `resolved`, enforcing fetch cap and CORS.
     pub(crate) fn fetch_module_source(&self, resolved: &str) -> Result<String, CoreEngineError> {
-        if self
-            .in_progress
-            .try_borrow()
-            .map_err(|_| CoreEngineError::Script("module cycle set re-entrancy error".to_owned()))?
-            .contains(resolved)
-        {
-            return Err(CoreEngineError::Script(format!(
-                "cyclic module dependency detected: `{resolved}`"
-            )));
-        }
-
         if let Some(entry) = self
             .sources
             .try_borrow()
@@ -387,18 +374,6 @@ impl ImportMapModuleLoader {
         }
         Ok(source)
     }
-
-    fn mark_in_progress(&self, url: &str) {
-        if let Ok(mut guard) = self.in_progress.try_borrow_mut() {
-            guard.insert(url.to_owned());
-        }
-    }
-
-    fn clear_in_progress(&self) {
-        if let Ok(mut guard) = self.in_progress.try_borrow_mut() {
-            guard.clear();
-        }
-    }
 }
 
 impl ModuleLoader for ImportMapModuleLoader {
@@ -418,11 +393,11 @@ impl ModuleLoader for ImportMapModuleLoader {
     }
 }
 
-/// Parse, load, link, and evaluate an ES module source string with explicit cycle tracking.
+/// Parse, load, link, and evaluate an ES module source string (supporting cyclic graphs).
 pub(crate) fn evaluate_module_source_with_loader(
     source: &str,
     path: Option<&str>,
-    loader: Option<&Rc<ImportMapModuleLoader>>,
+    _loader: Option<&Rc<ImportMapModuleLoader>>,
     state: &Rc<RefCell<DomBridgeState>>,
     vm: &mut Vm,
     watchdog: Option<&WatchdogTimer>,
@@ -431,127 +406,12 @@ pub(crate) fn evaluate_module_source_with_loader(
         wd.check()?;
     }
     let entry_url = path.unwrap_or("inline://module.js");
-    if let Some(ldr) = loader {
-        let mut visiting = HashSet::new();
-        let mut visited = HashSet::new();
-        detect_module_cycle(ldr, entry_url, source, &mut visiting, &mut visited)?;
-        ldr.mark_in_progress(entry_url);
-    }
     let eval_res = vm
         .eval_module(entry_url, source)
         .map(|_| ())
         .map_err(|err| CoreEngineError::Script(err.to_string()));
     let drain_res = drain_all_microtasks_watched(state, vm, watchdog);
-    if let Some(ldr) = loader {
-        ldr.clear_in_progress();
-    }
     eval_res?;
     drain_res?;
     Ok(())
-}
-
-fn detect_module_cycle(
-    loader: &ImportMapModuleLoader,
-    url: &str,
-    source: &str,
-    visiting: &mut HashSet<String>,
-    visited: &mut HashSet<String>,
-) -> Result<(), CoreEngineError> {
-    if !visiting.insert(url.to_owned()) {
-        return Err(CoreEngineError::Script(format!(
-            "cyclic module dependency detected: `{url}`"
-        )));
-    }
-    for specifier in parse_static_module_imports(source) {
-        let Ok(resolved) = loader.resolve_specifier(&specifier, Some(url)) else {
-            continue;
-        };
-        if visiting.contains(&resolved) {
-            return Err(CoreEngineError::Script(format!(
-                "cyclic module dependency detected: `{resolved}`"
-            )));
-        }
-        if visited.contains(&resolved) {
-            continue;
-        }
-        if let Ok(dep_src) = loader.fetch_module_source(&resolved) {
-            detect_module_cycle(loader, &resolved, &dep_src, visiting, visited)?;
-        }
-    }
-    visiting.remove(url);
-    visited.insert(url.to_owned());
-    Ok(())
-}
-
-fn parse_static_module_imports(source: &str) -> Vec<String> {
-    let mut specs = Vec::new();
-    let bytes = source.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        let rest = &source[i..];
-        let matched = match_keyword_boundary(source, i, "from").or_else(|| {
-            match_keyword_boundary(source, i, "import")
-                .filter(|&after| bytes[after..].iter().any(|b| !b.is_ascii_whitespace()))
-        });
-        if let Some(after) = matched {
-            let mut j = after;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
-                let quote = bytes[j];
-                j += 1;
-                let start = j;
-                while j < bytes.len() && bytes[j] != quote && bytes[j] != b'\n' {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == quote {
-                    if let Some(spec) = source.get(start..j) {
-                        specs.push(spec.to_owned());
-                    }
-                    i = j + 1;
-                    continue;
-                }
-            }
-        }
-        let ch_len = rest.chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
-    }
-    specs
-}
-
-fn match_keyword_boundary(source: &str, idx: usize, kw: &str) -> Option<usize> {
-    let bytes = source.as_bytes();
-    if !source[idx..].starts_with(kw) {
-        return None;
-    }
-    if idx > 0 {
-        let prev = bytes[idx - 1];
-        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
-            return None;
-        }
-    }
-    let after = idx + kw.len();
-    if after < bytes.len() {
-        let next = bytes[after];
-        if next.is_ascii_alphanumeric() || next == b'_' || next == b'$' {
-            return None;
-        }
-    }
-    Some(after)
 }

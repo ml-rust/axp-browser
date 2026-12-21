@@ -55,34 +55,31 @@ fn external_module_import_map_and_cycle() {
     assert!(outcome.dom_mutated);
     assert_eq!(text_by_id(&dom, "out"), "hello-axp");
 
-    // Verify explicit cycle rejection (a.js -> b.js -> a.js).
+    // Verify cyclic ES module linking succeeds per ES2015+ spec (a.js -> b.js -> a.js).
     let cycle_html = r#"<!doctype html><html><body>
+        <div id="cyc"></div>
         <script type="module" src="/a.js"></script>
     </body></html>"#;
     let mut cycle_fetcher = MapModuleFetcher::new();
     cycle_fetcher.insert(
         "https://app.example.test/a.js",
-        "import { b } from './b.js'; export const a = b;",
+        "import { b } from './b.js'; export const a = 'from-a'; document.getElementById('cyc').textContent = a + ':' + b();",
         None,
     );
     cycle_fetcher.insert(
         "https://app.example.test/b.js",
-        "import { a } from './a.js'; export const b = a;",
+        "import { a } from './a.js'; export function b() { return a; }",
         None,
     );
     let mut cycle_dom = parse_html_chunked(cycle_html);
-    let err = execute_document_scripts_with_modules(
+    let cyc_res = execute_document_scripts_with_modules(
         &mut cycle_dom,
         Some("https://app.example.test/index.html"),
         JsLimits::default(),
         Rc::new(cycle_fetcher),
     );
-    assert!(err.is_err(), "expected cyclic module dependency error");
-    let msg = err.unwrap_err().to_string();
-    assert!(
-        msg.contains("cyclic"),
-        "expected cycle error message, got: {msg}"
-    );
+    assert!(cyc_res.is_ok(), "cyclic ES modules must link: {cyc_res:?}");
+    assert_eq!(text_by_id(&cycle_dom, "cyc"), "from-a:from-a");
 }
 
 #[test]

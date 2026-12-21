@@ -464,10 +464,15 @@ pub fn rejected_promise_reason(vm: &Vm, val: JsValue) -> Option<String> {
 pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmConfig {
     let watchdog_fn =
         watchdog.map(|timer| -> Box<dyn Fn() -> bool> { Box::new(move || timer.check().is_err()) });
+    let max_heap_bytes = if limits.max_loop_iterations > JsLimits::default().max_loop_iterations {
+        256 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
     VmConfig {
         fuel: limits.max_loop_iterations,
         max_call_depth: limits.max_recursion_depth,
-        max_heap_bytes: 32 * 1024 * 1024,
+        max_heap_bytes,
         watchdog: watchdog_fn,
         ..VmConfig::default()
     }
