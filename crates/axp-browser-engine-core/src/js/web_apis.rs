@@ -52,30 +52,18 @@ pub(crate) enum SimpleSelector<'a> {
 /// Classify `sel` as a single simple selector when it contains only ASCII identifier chars.
 #[must_use]
 pub(crate) fn classify_simple_selector(sel: &str) -> Option<SimpleSelector<'_>> {
+    let is_ident = |s: &str, allow_underscore: bool| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || (allow_underscore && b == b'_'))
+    };
     if let Some(id) = sel.strip_prefix('#') {
-        if !id.is_empty()
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Some(SimpleSelector::Id(id));
-        }
-        return None;
+        return is_ident(id, true).then_some(SimpleSelector::Id(id));
     }
     if let Some(cls) = sel.strip_prefix('.') {
-        if !cls.is_empty()
-            && cls
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Some(SimpleSelector::Class(cls));
-        }
-        return None;
+        return is_ident(cls, true).then_some(SimpleSelector::Class(cls));
     }
-    if !sel.is_empty() && sel.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return Some(SimpleSelector::Tag(sel));
-    }
-    None
+    is_ident(sel, false).then_some(SimpleSelector::Tag(sel))
 }
 
 /// Lazy `mutation_epoch`-keyed lookup index for connected element nodes in document order.
@@ -85,12 +73,21 @@ pub(crate) struct DomLookupIndex {
     doc_gen: Option<u32>,
     doc_slot: u32,
     built: bool,
-    pub(crate) head_slot: Option<u32>,
-    pub(crate) body_slot: Option<u32>,
-    pub(crate) title_slot: Option<u32>,
+    last_query_epoch: u64,
+    queries_on_epoch: u32,
     pub(crate) by_id: HashMap<String, Vec<u32>>,
     pub(crate) by_tag: HashMap<String, Vec<u32>>,
     pub(crate) by_class: HashMap<String, Vec<u32>>,
+}
+
+fn push_index_entry(map: &mut HashMap<String, Vec<u32>>, key: &str, idx: u32, dedup_last: bool) {
+    if let Some(list) = map.get_mut(key) {
+        if !dedup_last || list.last() != Some(&idx) {
+            list.push(idx);
+        }
+    } else {
+        map.insert(key.to_owned(), vec![idx]);
+    }
 }
 
 impl DomLookupIndex {
@@ -99,29 +96,39 @@ impl DomLookupIndex {
         self.built && self.epoch == epoch && self.doc_gen == doc_gen && self.doc_slot == doc_slot
     }
 
-    fn index_element(&mut self, idx: u32, tag: &str, slot: &NodeSlot) {
-        let lower = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
-            tag.to_ascii_lowercase()
-        } else {
-            tag.to_owned()
-        };
-        if self.head_slot.is_none() && lower == "head" {
-            self.head_slot = Some(idx);
-        } else if self.body_slot.is_none() && lower == "body" {
-            self.body_slot = Some(idx);
-        } else if self.title_slot.is_none() && lower == "title" {
-            self.title_slot = Some(idx);
+    pub(crate) fn prepare_query(&mut self, dom: &SlabDom, doc_gen: Option<u32>) -> bool {
+        let (epoch, doc_slot) = (dom.mutation_epoch(), dom.document_slot());
+        if self.is_fresh(epoch, doc_gen, doc_slot) {
+            return true;
         }
-        self.by_tag.entry(lower).or_default().push(idx);
+        if self.last_query_epoch == epoch && self.doc_gen == doc_gen && self.doc_slot == doc_slot {
+            self.queries_on_epoch = self.queries_on_epoch.saturating_add(1);
+        } else {
+            self.last_query_epoch = epoch;
+            self.doc_gen = doc_gen;
+            self.doc_slot = doc_slot;
+            self.queries_on_epoch = 1;
+        }
+        if self.queries_on_epoch < 2 {
+            return false;
+        }
+        self.rebuild(dom, doc_gen);
+        true
+    }
+
+    fn index_element(&mut self, idx: u32, tag: &str, slot: &NodeSlot) {
+        let lower: Cow<'_, str> = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(tag.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(tag)
+        };
+        push_index_entry(&mut self.by_tag, lower.as_ref(), idx, false);
         if let Some(id) = slot.attr("id") {
-            self.by_id.entry(id.to_owned()).or_default().push(idx);
+            push_index_entry(&mut self.by_id, id, idx, false);
         }
         if let Some(cls) = slot.attr("class") {
             for token in cls.split_ascii_whitespace() {
-                let list = self.by_class.entry(token.to_owned()).or_default();
-                if list.last() != Some(&idx) {
-                    list.push(idx);
-                }
+                push_index_entry(&mut self.by_class, token, idx, true);
             }
         }
     }
@@ -131,12 +138,9 @@ impl DomLookupIndex {
         self.doc_gen = doc_gen;
         self.doc_slot = dom.document_slot();
         self.built = true;
-        self.head_slot = None;
-        self.body_slot = None;
-        self.title_slot = None;
-        self.by_id.clear();
-        self.by_tag.clear();
-        self.by_class.clear();
+        self.by_id.values_mut().for_each(Vec::clear);
+        self.by_tag.values_mut().for_each(Vec::clear);
+        self.by_class.values_mut().for_each(Vec::clear);
 
         let mut stack = vec![self.doc_slot];
         let mut visited = 0usize;
@@ -311,42 +315,19 @@ pub(crate) fn install_window_web_apis(vm: &mut Vm, window_obj: Handle) -> EcmaRe
     install_realtime_apis(vm, window_obj)?;
     crate::js::webtransport::install_webtransport_api(vm, window_obj)?;
 
-    define_method(vm, window_obj, "setTimeout", Box::new(global_set_timeout))?;
-    define_method(
-        vm,
-        window_obj,
-        "clearTimeout",
-        Box::new(global_clear_timeout),
-    )?;
-    define_method(vm, window_obj, "setInterval", Box::new(global_set_interval))?;
-    define_method(
-        vm,
-        window_obj,
-        "clearInterval",
-        Box::new(global_clear_timeout),
-    )?;
-    define_method(vm, window_obj, "fetch", Box::new(global_fetch))?;
-
-    vm.register_host_fn(
-        "setTimeout",
-        Box::new(|vm, args| global_set_timeout(vm, js_undef(), args)),
-    )?;
-    vm.register_host_fn(
-        "clearTimeout",
-        Box::new(|vm, args| global_clear_timeout(vm, js_undef(), args)),
-    )?;
-    vm.register_host_fn(
-        "setInterval",
-        Box::new(|vm, args| global_set_interval(vm, js_undef(), args)),
-    )?;
-    vm.register_host_fn(
-        "clearInterval",
-        Box::new(|vm, args| global_clear_timeout(vm, js_undef(), args)),
-    )?;
-    vm.register_host_fn(
-        "fetch",
-        Box::new(|vm, args| global_fetch(vm, js_undef(), args)),
-    )?;
+    for (name, f) in [
+        (
+            "setTimeout",
+            global_set_timeout as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+        ),
+        ("clearTimeout", global_clear_timeout),
+        ("setInterval", global_set_interval),
+        ("clearInterval", global_clear_timeout),
+        ("fetch", global_fetch),
+    ] {
+        define_method(vm, window_obj, name, Box::new(f))?;
+        vm.register_host_fn(name, Box::new(move |vm, args| f(vm, js_undef(), args)))?;
+    }
 
     install_dom_exception(vm, window_obj)?;
     install_xml_http_request(vm, window_obj)?;
@@ -423,6 +404,37 @@ pub(crate) fn find_all_matching(
     results
 }
 
+/// Find the first element matching `simple` via early-exit DFS without building the index.
+#[must_use]
+pub(crate) fn find_first_simple(
+    dom: &SlabDom,
+    simple: SimpleSelector<'_>,
+    doc_id: Option<u32>,
+) -> Option<ElementHandle> {
+    find_all_simple(dom, simple, 1, doc_id).into_iter().next()
+}
+
+/// Find the first element with matching `id` via early-exit DFS without building the index.
+#[must_use]
+pub(crate) fn find_by_id(dom: &SlabDom, id: &str, doc_id: Option<u32>) -> Option<ElementHandle> {
+    find_first_simple(dom, SimpleSelector::Id(id), doc_id)
+}
+
+/// Find up to `limit` elements matching `simple` via early-exit DFS without building the index.
+#[must_use]
+pub(crate) fn find_all_simple(
+    dom: &SlabDom,
+    simple: SimpleSelector<'_>,
+    limit: usize,
+    doc_id: Option<u32>,
+) -> Vec<ElementHandle> {
+    let mut results = find_all_matching(dom, |slot| simple_selector_matches(slot, simple), limit);
+    for h in &mut results {
+        h.doc_id = doc_id;
+    }
+    results
+}
+
 /// Implementation of `document.querySelectorAll(selector)`.
 pub(crate) fn document_query_selector_all(
     vm: &mut Vm,
@@ -435,13 +447,15 @@ pub(crate) fn document_query_selector_all(
     check_string_limit(&selector, max_bytes, "selector")?;
     let handles = if let Some(simple) = classify_simple_selector(&selector) {
         with_doc_dom(vm, doc_id, |state| {
-            state.with_dom_index(doc_id, |dom, index| {
-                index
-                    .all_simple(simple, MAX_QUERY_RESULTS)
-                    .iter()
-                    .filter_map(|&slot| slot_to_handle(dom, slot, doc_id))
-                    .collect::<Vec<_>>()
-            })
+            state
+                .with_dom_index_if_ready(doc_id, |dom, index| {
+                    index
+                        .all_simple(simple, MAX_QUERY_RESULTS)
+                        .iter()
+                        .filter_map(|&slot| slot_to_handle(dom, slot, doc_id))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| find_all_simple(&state.dom, simple, MAX_QUERY_RESULTS, doc_id))
         })?
     } else {
         let list = parse_selector_cached(&selector)
