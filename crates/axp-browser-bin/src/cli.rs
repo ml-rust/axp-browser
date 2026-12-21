@@ -53,6 +53,12 @@ pub enum Command {
         /// Allow host fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
+        #[arg(long)]
+        proxy: Option<String>,
+        /// Emit standard browser `User-Agent`, `Accept`, `Accept-Language`, and `sec-ch-ua*` headers.
+        #[arg(long)]
+        browser_headers: bool,
         /// Optional directory for per-profile persistent storage (`profiles/<profile>/cookies.redb`, `receipts.redb`, `transfers/`).
         #[arg(long)]
         data_dir: Option<PathBuf>,
@@ -356,6 +362,8 @@ fn dispatch_command(command: Command) -> ExitCode {
             allow_degraded_sandbox,
             allow_jit,
             allow_loopback,
+            proxy,
+            browser_headers,
             data_dir,
             profile,
             enforce_agent_grants,
@@ -368,6 +376,8 @@ fn dispatch_command(command: Command) -> ExitCode {
             allow_degraded_sandbox,
             allow_jit,
             allow_loopback,
+            proxy,
+            browser_headers,
             data_dir,
             profile,
             enforce_agent_grants,
@@ -548,6 +558,8 @@ mod tests {
                 allow_degraded_sandbox: false,
                 allow_jit: false,
                 allow_loopback: false,
+                proxy: None,
+                browser_headers: false,
                 data_dir: None,
                 profile: "default".to_owned(),
                 enforce_agent_grants: true,
@@ -579,6 +591,8 @@ mod tests {
                 allow_degraded_sandbox: true,
                 allow_jit: false,
                 allow_loopback: true,
+                proxy: None,
+                browser_headers: false,
                 data_dir: Some(PathBuf::from("/tmp/axp-data")),
                 profile: "work".to_owned(),
                 enforce_agent_grants: false,
@@ -599,6 +613,31 @@ mod tests {
             Command::BenchCore {
                 portal: "http://127.0.0.1:9999".to_owned(),
                 fixture: "B01".to_owned(),
+            }
+        );
+        let serve_proxy = Cli::try_parse_from([
+            "axp-browser",
+            "serve",
+            "--proxy",
+            "http://127.0.0.1:8080",
+            "--browser-headers",
+        ])?;
+        assert_eq!(
+            serve_proxy.command,
+            Command::Serve {
+                socket: None,
+                multiprocess: false,
+                sandbox: false,
+                allow_degraded_sandbox: false,
+                allow_jit: false,
+                allow_loopback: false,
+                proxy: Some("http://127.0.0.1:8080".to_owned()),
+                browser_headers: true,
+                data_dir: None,
+                profile: "default".to_owned(),
+                enforce_agent_grants: true,
+                mcp: false,
+                mcp_bootstrap_token: None,
             }
         );
         Ok(())

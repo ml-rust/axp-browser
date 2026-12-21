@@ -29,6 +29,8 @@ pub fn run_serve(
     allow_degraded_sandbox: bool,
     allow_jit: bool,
     allow_loopback: bool,
+    proxy: Option<String>,
+    browser_headers: bool,
     data_dir: Option<PathBuf>,
     profile: String,
     enforce_agent_grants: bool,
@@ -90,6 +92,8 @@ pub fn run_serve(
         allow_degraded_sandbox,
         allow_jit,
         allow_loopback,
+        proxy,
+        browser_headers,
         data_dir,
         profile,
         effective_grants,
@@ -200,6 +204,8 @@ async fn serve_until_ctrl_c(
     allow_degraded_sandbox: bool,
     allow_jit: bool,
     allow_loopback: bool,
+    proxy: Option<String>,
+    browser_headers: bool,
     data_dir: Option<PathBuf>,
     profile: String,
     enforce_agent_grants: bool,
@@ -213,6 +219,8 @@ async fn serve_until_ctrl_c(
             allow_degraded_sandbox,
             allow_jit,
             allow_loopback,
+            proxy,
+            browser_headers,
             data_dir,
             profile,
             enforce_agent_grants,
@@ -224,6 +232,8 @@ async fn serve_until_ctrl_c(
         serve_in_process(
             socket_path,
             allow_loopback,
+            proxy,
+            browser_headers,
             data_dir,
             profile,
             enforce_agent_grants,
@@ -234,9 +244,12 @@ async fn serve_until_ctrl_c(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_in_process(
     socket_path: PathBuf,
     allow_loopback: bool,
+    proxy: Option<String>,
+    browser_headers: bool,
     data_dir: Option<PathBuf>,
     profile: String,
     enforce_agent_grants: bool,
@@ -259,8 +272,26 @@ async fn serve_in_process(
 
     let adapter_res = match cookie_jar {
         Some(jar) => {
-            SocketPairAdapter::connect_with_cookie_jar(host_tx, SERVE_BUILD_ID, allow_loopback, jar)
-                .await
+            SocketPairAdapter::connect_with_cookie_jar_and_options(
+                host_tx,
+                SERVE_BUILD_ID,
+                allow_loopback,
+                jar,
+                proxy.as_deref(),
+                browser_headers,
+            )
+            .await
+        }
+        None if proxy.is_some() || browser_headers => {
+            SocketPairAdapter::connect_with_cookie_jar_and_options(
+                host_tx,
+                SERVE_BUILD_ID,
+                allow_loopback,
+                Arc::new(std::sync::Mutex::new(CookieJar::new())),
+                proxy.as_deref(),
+                browser_headers,
+            )
+            .await
         }
         None if allow_loopback => {
             SocketPairAdapter::connect_loopback(host_tx, SERVE_BUILD_ID).await
@@ -308,6 +339,8 @@ async fn serve_multiprocess(
     allow_degraded_sandbox: bool,
     allow_jit: bool,
     allow_loopback: bool,
+    proxy: Option<String>,
+    browser_headers: bool,
     data_dir: Option<PathBuf>,
     profile: String,
     enforce_agent_grants: bool,
@@ -328,6 +361,8 @@ async fn serve_multiprocess(
         allow_jit,
         open_timeout: MULTIPROCESS_OPEN_TIMEOUT,
         allow_loopback,
+        proxy_url: proxy,
+        browser_headers,
     };
     let (layout, mut server_options) = open_profile_storage(
         data_dir.as_deref(),
@@ -410,6 +445,8 @@ async fn serve_multiprocess(
     _allow_degraded_sandbox: bool,
     _allow_jit: bool,
     _allow_loopback: bool,
+    _proxy: Option<String>,
+    _browser_headers: bool,
     _data_dir: Option<PathBuf>,
     _profile: String,
     _enforce_agent_grants: bool,
@@ -444,6 +481,8 @@ mod tests {
             false,
             false,
             None,
+            false,
+            None,
             "default".to_owned(),
             true,
             false,
@@ -460,6 +499,8 @@ mod tests {
             false,
             false,
             false,
+            false,
+            None,
             false,
             None,
             "default".to_owned(),

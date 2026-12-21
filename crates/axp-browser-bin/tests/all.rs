@@ -832,6 +832,8 @@ async fn multiprocess_renderer_child_executes_js_handles_actions_and_exits_clean
         allow_jit: false,
         open_timeout: Duration::from_secs(5),
         allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
     };
     let (adapter, mut child) = spawn_renderer_child(&config).await?;
     assert_ne!(child.pid(), std::process::id());
@@ -905,6 +907,8 @@ async fn supervised_renderer_recovers_from_crash_and_reconciles_receipt_ledger()
         allow_jit: false,
         open_timeout: Duration::from_secs(5),
         allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
     };
     let supervisor = SupervisedRenderer::start(config).await?;
     let old_pid = supervisor.pid().await.ok_or("missing initial child pid")?;
@@ -1028,6 +1032,8 @@ async fn multiprocess_cross_origin_isolates_pids_and_renders_shared_font_slab() 
         allow_jit: false,
         open_timeout: Duration::from_secs(5),
         allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
     };
     let engine = MultiProcessEngine::new(config);
 
@@ -1210,6 +1216,8 @@ async fn multiprocess_sandboxed_two_origin_isolation_e2e() -> TestResult {
         allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
     };
     let engine = MultiProcessEngine::new(config);
 
@@ -1575,6 +1583,8 @@ async fn multiprocess_sideband_takeover_streams_memfd_and_preserves_live_state()
         allow_jit: false,
         open_timeout: Duration::from_secs(5),
         allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
     };
     let supervisor = SupervisedRenderer::start(config).await?;
     assert_ne!(
@@ -1897,6 +1907,8 @@ async fn multiprocess_cookie_persists_across_engine_restart_e2e() -> TestResult 
         allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
     };
 
     {
@@ -2105,6 +2117,8 @@ async fn multiprocess_sandboxed_cookie_persists_across_restart_e2e() -> TestResu
         allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
     };
 
     {
@@ -2658,6 +2672,8 @@ async fn open_live_fetch_engine(
             allow_jit: false,
             open_timeout: Duration::from_secs(10),
             allow_loopback: true,
+            proxy_url: None,
+            browser_headers: false,
         });
         match sandboxed.open_url(1, url).await {
             Ok(nav) => return Ok((sandboxed, nav)),
@@ -2683,6 +2699,8 @@ async fn open_live_fetch_engine(
         allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
     });
     let nav = unsandboxed.open_url(1, url).await?;
     Ok((unsandboxed, nav))
@@ -3163,6 +3181,8 @@ async fn open_persistent_live_engine(
                 allow_jit: false,
                 open_timeout: Duration::from_secs(10),
                 allow_loopback: true,
+                proxy_url: None,
+                browser_headers: false,
             },
             "default",
             storage_path,
@@ -3192,6 +3212,8 @@ async fn open_persistent_live_engine(
             allow_jit: false,
             open_timeout: Duration::from_secs(10),
             allow_loopback: true,
+            proxy_url: None,
+            browser_headers: false,
         },
         "default",
         storage_path,
@@ -4506,6 +4528,8 @@ async fn multiprocess_two_profiles_isolate_pids_cookies_and_storage() -> TestRes
         allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
     };
     let engine = MultiProcessEngine::with_profile_registry(config, registry);
 
@@ -4600,6 +4624,8 @@ async fn navigate_in_profile_rejects_mismatched_profile_id() -> TestResult {
         allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
     };
     let engine = MultiProcessEngine::new(cfg);
     let url = format!("{base_url}/read");
