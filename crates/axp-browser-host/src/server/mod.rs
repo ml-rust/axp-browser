@@ -8,6 +8,7 @@ mod state;
 mod state_provider;
 mod subsystem_hooks;
 mod subsystems;
+mod tab_history;
 mod transport;
 
 pub use options::BrowserServerOptions;

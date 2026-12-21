@@ -158,6 +158,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     rev: AtomicU64,
     state_store: StdMutex<Option<HostStateStore>>,
     pub(super) approved_uploads: StdMutex<crate::server::approved_uploads::ApprovedUploadStore>,
+    pub(super) tab_history: StdMutex<crate::server::tab_history::TabHistoryStore>,
 }
 
 impl<A: EngineAdapter + 'static> BrowserServerState<A> {
@@ -237,6 +238,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             approved_uploads: StdMutex::new(
                 crate::server::approved_uploads::ApprovedUploadStore::default(),
             ),
+            tab_history: StdMutex::new(crate::server::tab_history::TabHistoryStore::default()),
         })
     }
 
@@ -645,6 +647,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             .map(|tab| tab.root_frame_id);
         if let Ok(mut snaps) = self.snapshots.lock() {
             snaps.remove(&tab_id);
+        }
+        if let Ok(mut history) = self.tab_history.lock() {
+            history.remove_tab(tab_id);
         }
         if let Some(root_frame_id) = removed_root_frame {
             if let Ok(mut activation) = self.activation.lock() {

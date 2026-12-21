@@ -6578,6 +6578,142 @@ async fn unit5_navigate_and_tabs_list() -> TestResult {
     shutdown_test_unix_server(srv).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn navigate_history_back_forward_reload_and_truncation() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let nav = |params| run_cap_job(&srv.socket_path, &sid, &token, "browser.navigate", params);
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://a.test/" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited", "open failed: {opened}");
+    let tab_a = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+
+    // Mutual exclusion and empty-boundary errors.
+    assert_eq!(
+        nav(json!({ "tab_id": tab_a, "url": "https://b.test/", "history": "back" })).await?["status"],
+        "failed"
+    );
+    assert_eq!(nav(json!({ "tab_id": tab_a })).await?["status"], "failed");
+    assert_eq!(
+        nav(json!({ "tab_id": tab_a, "history": "back" })).await?["status"],
+        "failed"
+    );
+
+    // open(A) -> nav(B) -> nav(C) -> back(B) -> back(A) -> forward(B) -> reload(B) -> nav(D)
+    let nav_b = nav(json!({ "tab_id": tab_a, "url": "https://b.test/" })).await?;
+    assert_eq!(nav_b["result"]["history_index"], 1);
+    assert_eq!(nav_b["result"]["history_len"], 2);
+    assert_eq!(nav_b["result"]["can_go_back"], true);
+    assert_eq!(nav_b["result"]["can_go_forward"], false);
+
+    let nav_c = nav(json!({ "tab_id": tab_a, "url": "https://c.test/" })).await?;
+    assert_eq!(nav_c["result"]["history_index"], 2);
+    assert_eq!(nav_c["result"]["history_len"], 3);
+    assert_eq!(
+        nav(json!({ "tab_id": tab_a, "history": "forward" })).await?["status"],
+        "failed"
+    );
+
+    let back_b = nav(json!({ "tab_id": tab_a, "history": "back" })).await?;
+    assert_eq!(back_b["result"]["url"], "https://b.test/");
+    assert_eq!(back_b["result"]["history_index"], 1);
+    assert_eq!(back_b["result"]["can_go_forward"], true);
+
+    let back_a = nav(json!({ "tab_id": tab_a, "history": "back" })).await?;
+    assert_eq!(back_a["result"]["url"], "https://a.test/");
+    assert_eq!(back_a["result"]["history_index"], 0);
+    assert_eq!(back_a["result"]["can_go_back"], false);
+
+    let fwd_b = nav(json!({ "tab_id": tab_a, "history": "forward" })).await?;
+    assert_eq!(fwd_b["result"]["url"], "https://b.test/");
+    assert_eq!(fwd_b["result"]["history_index"], 1);
+
+    let reload_b = nav(json!({ "tab_id": tab_a, "history": "reload" })).await?;
+    assert_eq!(reload_b["result"]["url"], "https://b.test/");
+    assert_eq!(reload_b["result"]["history_index"], 1);
+    assert_eq!(reload_b["result"]["history_len"], 3);
+
+    let nav_d = nav(json!({ "tab_id": tab_a, "url": "https://d.test/" })).await?;
+    assert_eq!(nav_d["result"]["url"], "https://d.test/");
+    assert_eq!(nav_d["result"]["history_index"], 2);
+    assert_eq!(nav_d["result"]["history_len"], 3);
+    assert_eq!(nav_d["result"]["can_go_forward"], false);
+
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tabs_list_new_switch_and_close_active_tab() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let tabs = |params| run_cap_job(&srv.socket_path, &sid, &token, "browser.tabs", params);
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://a.test/" }),
+    )
+    .await?;
+    assert_eq!(opened["status"], "exited", "open failed: {opened}");
+    let tab_a = opened["result"]["tab_id"].as_u64().ok_or("missing tab_a")?;
+
+    let new_blank = tabs(json!({ "action": "new" })).await?;
+    assert_eq!(
+        new_blank["status"], "exited",
+        "tabs new failed: {new_blank}"
+    );
+    assert_eq!(new_blank["result"]["url"], "about:blank");
+    let tab_b = new_blank["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_b")?;
+
+    let new_explicit = tabs(json!({ "action": "new", "url": "https://new.test/" })).await?;
+    assert_eq!(new_explicit["status"], "exited");
+    assert_eq!(new_explicit["result"]["url"], "https://new.test/");
+    let tab_c = new_explicit["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_c")?;
+
+    let listed = tabs(json!({ "action": "list" })).await?;
+    assert_eq!(listed["result"]["total_count"], 3);
+    assert_eq!(listed["result"]["active_tab_id"], tab_c);
+
+    let switched = tabs(json!({ "action": "switch", "tab_id": tab_b })).await?;
+    assert_eq!(switched["status"], "exited", "switch failed: {switched}");
+    assert_eq!(switched["result"]["active_tab_id"], tab_b);
+    assert_eq!(switched["result"]["tab"]["tab_id"], tab_b);
+
+    let closed = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.close",
+        json!({ "tab_id": tab_b }),
+    )
+    .await?;
+    assert_eq!(closed["status"], "exited");
+    let listed_after = tabs(json!({ "action": "list" })).await?;
+    assert_eq!(listed_after["result"]["total_count"], 2);
+    assert_eq!(listed_after["result"]["active_tab_id"], tab_a);
+
+    shutdown_test_unix_server(srv).await
+}
+
 async fn set_test_cookie(
     socket_path: &std::path::Path,
     sid: &str,

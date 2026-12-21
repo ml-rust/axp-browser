@@ -483,15 +483,16 @@ fn register_navigate<A: EngineAdapter + 'static>(
         "type": "object",
         "properties": {
             "tab_id": { "type": "integer", "minimum": 1 },
-            "url": { "type": "string" }
+            "url": { "type": "string" },
+            "history": { "type": "string", "enum": ["back", "forward", "reload"] }
         },
-        "required": ["tab_id", "url"],
+        "required": ["tab_id"],
         "additionalProperties": false
     });
     builder.capability(
         BROWSER_NAVIGATE,
-        "Navigate an existing open browser tab to a new URL.",
-        "browser.navigate(tab_id: integer, url: string): object",
+        "Navigate an existing open browser tab to a new URL or step its session history.",
+        "browser.navigate(tab_id: integer, url?: string, history?: string): object",
         schema,
         move |params, _ctx| {
             let state = Arc::clone(&state);
@@ -507,15 +508,18 @@ fn register_tabs<A: EngineAdapter + 'static>(
     let schema = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["list"] }
+            "action": { "type": "string", "enum": ["list", "switch", "new"] },
+            "tab_id": { "type": "integer", "minimum": 1 },
+            "url": { "type": "string" },
+            "profile_id": { "type": "string" }
         },
         "required": ["action"],
         "additionalProperties": false
     });
     builder.capability(
         BROWSER_TABS,
-        "List open browser tabs and their live frame metadata.",
-        "browser.tabs(action: string): object",
+        "List, switch, or open browser tabs and inspect their live frame metadata.",
+        "browser.tabs(action: string, tab_id?: integer, url?: string, profile_id?: string): object",
         schema,
         move |params, _ctx| {
             let state = Arc::clone(&state);

@@ -104,6 +104,9 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
         discard_blockers: axp_browser_proto::DiscardBlockers::empty(),
     };
     state.upsert_tab(record).await;
+    if let Ok(mut history) = state.tab_history.lock() {
+        history.init_tab(nav.tab_id, nav.url.clone());
+    }
     InProcessOutput::json(&json!({
         "tab_id": nav.tab_id,
         "profile_id": profile_id,
