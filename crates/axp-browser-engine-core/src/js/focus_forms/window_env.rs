@@ -15,8 +15,8 @@ use super::intersection::install_intersection_observer;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_f64, arg_str, define_accessor, define_method,
     define_readonly_prop, get_prop, get_this_data, get_vm_data, get_vm_data_mut,
-    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, make_rejected_promise,
-    make_resolved_promise, set_prop, set_vm_data, type_error,
+    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, make_dom_exception_obj,
+    make_rejected_promise, make_resolved_promise, set_prop, set_vm_data, type_error,
 };
 use crate::js::media_api::can_play_mime;
 
@@ -451,7 +451,7 @@ fn scheduler_post_task(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
         && let Some(sh) = sig.as_handle()
         && get_prop(vm, sh, "aborted").is_ok_and(|v| vm.is_truthy(v))
     {
-        let reason = js_str(vm, "AbortError: task aborted")?;
+        let reason = make_dom_exception_obj(vm, "AbortError", "task aborted")?;
         return make_rejected_promise(vm, reason);
     }
     match vm.call_value(cb, js_undef(), &[]) {

@@ -332,6 +332,21 @@ pub fn arg_bool(vm: &Vm, args: &[JsValue], idx: usize) -> bool {
     args.get(idx).copied().is_some_and(|val| vm.is_truthy(val))
 }
 
+/// Populate `.name`, `.message`, and `toString()` on an existing `DOMException` object handle.
+pub fn populate_dom_exception_obj(
+    vm: &mut Vm,
+    obj: Handle,
+    name: &str,
+    msg: &str,
+) -> EcmaResult<()> {
+    let name_val = js_str(vm, name)?;
+    let msg_val = js_str(vm, msg)?;
+    set_prop(vm, obj, "name", name_val)?;
+    set_prop(vm, obj, "message", msg_val)?;
+    define_method(vm, obj, "toString", Box::new(dom_exception_to_string))?;
+    Ok(())
+}
+
 /// Build a structured `DOMException`-shaped JS object with `.name`, `.message`, and `toString()`.
 pub fn make_dom_exception_obj(vm: &mut Vm, name: &str, msg: &str) -> EcmaResult<JsValue> {
     let proto = vm
@@ -342,11 +357,7 @@ pub fn make_dom_exception_obj(vm: &mut Vm, name: &str, msg: &str) -> EcmaResult<
         .filter(|h| h.kind() == ecmar::HeapKind::Object)
         .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
-    let name_val = js_str(vm, name)?;
-    let msg_val = js_str(vm, msg)?;
-    set_prop(vm, obj, "name", name_val)?;
-    set_prop(vm, obj, "message", msg_val)?;
-    define_method(vm, obj, "toString", Box::new(dom_exception_to_string))?;
+    populate_dom_exception_obj(vm, obj, name, msg)?;
     Ok(JsValue::from_handle(obj))
 }
 
