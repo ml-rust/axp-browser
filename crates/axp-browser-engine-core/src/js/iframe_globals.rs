@@ -1,7 +1,7 @@
 //! Child `<iframe>` window-global swap and restore for isolated script evaluation.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use ecmar::heap::{DictProperties, HeapObject};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyDescriptor, PropertyKind, ShapeId, Vm};
@@ -61,7 +61,7 @@ struct ProtoSnapshotEntry {
     handle: Handle,
     shape: ShapeId,
     slots: Vec<JsValue>,
-    descriptors: Option<HashMap<u32, PropertyDescriptor>>,
+    descriptors: Option<Vec<(u32, PropertyDescriptor)>>,
     dict: Option<Box<DictProperties>>,
     frozen: bool,
     extensible: bool,
@@ -120,7 +120,7 @@ impl HostData for PristinePrototypes {
                 visitor(val);
             }
             if let Some(descs) = entry.descriptors.as_ref() {
-                for desc in descs.values() {
+                for (_, desc) in descs {
                     trace_descriptor(desc, visitor);
                 }
             }
@@ -163,7 +163,10 @@ pub(crate) fn snapshot_pristine_prototypes(vm: &mut Vm) -> EcmaResult<()> {
             handle: proto_handle,
             shape: obj.shape,
             slots: obj.slots.clone(),
-            descriptors: obj.descriptors.as_deref().cloned(),
+            descriptors: obj
+                .descriptors
+                .as_deref()
+                .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect()),
             dict: obj
                 .dict
                 .as_deref()
@@ -197,7 +200,7 @@ pub(crate) fn restore_pristine_prototypes(vm: &mut Vm) {
         if let Some(HeapObject::Object(obj)) = vm.heap.get_mut(entry.handle) {
             obj.shape = entry.shape;
             obj.slots = entry.slots;
-            obj.descriptors = entry.descriptors.map(Box::new);
+            obj.descriptors = entry.descriptors.map(|v| Box::new(v.into_iter().collect()));
             obj.dict = entry.dict;
             obj.frozen = entry.frozen;
             obj.extensible = entry.extensible;
