@@ -437,12 +437,17 @@ pub(super) fn el_get_owner_doc(
 
 fn el_parent_step(vm: &mut Vm, this: JsValue, elements_only: bool) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
+    let mut is_doc_parent = false;
     let found = with_doc_dom(vm, h.doc_id, |st| {
         let node = st.dom.get_checked(h.slot, h.generation)?;
         if node.parent == NO_NODE {
             return None;
         }
         let parent = st.dom.get(node.parent)?;
+        if !elements_only && matches!(parent.kind, NodeKind::Document) {
+            is_doc_parent = true;
+            return None;
+        }
         (!elements_only || matches!(parent.kind, NodeKind::Element { .. })).then_some(
             ElementHandle {
                 slot: parent.slot_index,
@@ -451,6 +456,9 @@ fn el_parent_step(vm: &mut Vm, this: JsValue, elements_only: bool) -> EcmaResult
             },
         )
     })?;
+    if is_doc_parent {
+        return el_get_owner_doc(vm, this, &[]);
+    }
     handle_to_js_or_null(vm, found)
 }
 

@@ -509,18 +509,33 @@ pub(crate) fn element_get_parent_node(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    let mut is_doc_parent = false;
     let parent = with_doc_dom(vm, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         if node.parent == NO_NODE {
             return None;
         }
         let parent_slot = state.dom.get(node.parent)?;
+        if matches!(parent_slot.kind, NodeKind::Document) {
+            is_doc_parent = true;
+            return None;
+        }
         Some(ElementHandle {
             slot: parent_slot.slot_index,
             generation: parent_slot.generation,
             doc_id: handle.doc_id,
         })
     })?;
+    if is_doc_parent {
+        if let Some(doc_id) = handle.doc_id {
+            let frame_gen =
+                with_bridge(vm, |st| st.child_frames.get(&doc_id).map(|c| c.generation))?
+                    .unwrap_or(0);
+            let doc = crate::js::iframe::get_or_create_child_document(vm, doc_id, frame_gen)?;
+            return Ok(JsValue::from_handle(doc));
+        }
+        return Ok(vm.get_global("document").unwrap_or_else(js_null));
+    }
     match parent {
         Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
         None => Ok(js_null()),
