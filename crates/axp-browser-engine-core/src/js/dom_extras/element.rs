@@ -14,7 +14,8 @@ use crate::js::ecmar_rt::{
     get_prop, js_null, js_num, js_str, js_undef, type_error,
 };
 use crate::js::element::{
-    ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
+    ElementHandle, make_element_object, read_handle_from_value, reclaim_unwrapped_subtrees,
+    require_live_handle,
 };
 use crate::js::iframe::with_doc_dom;
 use crate::js::iframe_lifecycle::is_callable;
@@ -450,6 +451,9 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         } else {
             Vec::new()
         };
+        if !existing_children.is_empty() {
+            reclaim_unwrapped_subtrees(vm, &mut state.dom, handle.doc_id, &existing_children);
+        }
         if is_plain_text {
             let txt_slot = state
                 .dom
@@ -961,6 +965,44 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "2|class|true|auto|auto|dir|0|false"
+        );
+    }
+
+    #[test]
+    fn inner_html_reclaims_unwrapped_subtrees_and_preserves_wrapped_detached_nodes() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="root"><span>keep</span></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var root = document.getElementById("root");
+                var saved = root.firstChild;
+                root.innerHTML = "";
+                var kept = saved.textContent;
+                for (var i = 0; i < 500; i++) {
+                    root.innerHTML = "<div class='item'><span>row " + i + "</span></div>";
+                }
+                document.getElementById("out").textContent = kept + "|" + root.firstChild.textContent;
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval innerHTML reclamation");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "keep|row 499");
+        assert!(
+            dom.slot_capacity() < 32,
+            "expected slot_capacity to reuse freed slots, got {}",
+            dom.slot_capacity()
         );
     }
 }

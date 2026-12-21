@@ -20,8 +20,9 @@ pub(crate) use node_ops::{
     document_get_elements_by_tag_name, document_get_head, element_get_content_editable,
     element_is_content_editable, element_set_content_editable,
 };
-pub(crate) use traversal::el_get_child_nodes;
+pub(crate) use style::evict_doc_style_proxies;
+pub(crate) use traversal::{el_get_child_nodes, evict_doc_dataset_proxies};
 pub(crate) use window::{
     document_create_element_ns, document_get_document_element, format_console_arg,
-    install_console_extras, install_window_extras,
+    install_console_extras, install_window_extras, invalidate_computed_style_cache,
 };

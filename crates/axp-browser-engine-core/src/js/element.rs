@@ -360,31 +360,39 @@ pub(crate) fn with_live_handle_mut<R>(
     .ok_or_else(|| type_error("stale or removed DOM element handle"))
 }
 
+pub(crate) use crate::js::observer_proto::reclaim_unwrapped_subtrees;
+
 /// Replace all children of an element node with a single text node.
 ///
 /// Rejects the document root, stale handles, and non-element targets.
 pub(crate) fn set_text_content(dom: &mut SlabDom, handle: ElementHandle, text: String) -> bool {
+    set_text_content_detached(dom, handle, text).is_some()
+}
+
+fn set_text_content_detached(
+    dom: &mut SlabDom,
+    handle: ElementHandle,
+    text: String,
+) -> Option<Vec<u32>> {
     if handle.slot == dom.document_slot() {
-        return false;
+        return None;
     }
-    let Some(node) = dom.get_checked(handle.slot, handle.generation) else {
-        return false;
-    };
+    let node = dom.get_checked(handle.slot, handle.generation)?;
     if matches!(node.kind, NodeKind::Text(_)) {
-        return dom.get_mut(handle.slot).is_some_and(|slot| {
+        return dom.get_mut(handle.slot).map(|slot| {
             slot.kind = NodeKind::Text(text);
-            true
+            Vec::new()
         });
     }
     if !matches!(node.kind, NodeKind::Element { .. }) {
-        return false;
+        return None;
     }
-    let _ = dom.clear_children(handle.slot);
+    let detached = dom.clear_children(handle.slot);
     if !text.is_empty() {
         let text_slot = dom.alloc_slot(NodeKind::Text(text), Vec::new());
         dom.append_child(handle.slot, text_slot);
     }
-    true
+    Some(detached)
 }
 
 pub(crate) fn is_ancestor_or_too_deep(dom: &SlabDom, candidate: u32, node: u32) -> bool {
@@ -408,9 +416,7 @@ pub(crate) fn collect_subtree_handles(dom: &SlabDom, root: u32) -> Vec<(u32, u32
     let mut nodes = Vec::new();
     let mut stack = vec![root];
     while let Some(idx) = stack.pop() {
-        let Some(slot) = dom.get(idx) else {
-            continue;
-        };
+        let Some(slot) = dom.get(idx) else { continue };
         nodes.push((slot.slot_index, slot.generation));
         stack.extend(slot.shadow_root);
         stack.extend(slot.children.iter().copied());
@@ -521,8 +527,10 @@ fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     if has_frames {
         crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
     }
-    with_target_dom_mut(vm, handle.doc_id, |dom, mutated, _, _| {
-        if set_text_content(dom, handle, text) {
+    let doc_id = handle.doc_id;
+    with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
+        if let Some(detached) = set_text_content_detached(dom, handle, text) {
+            reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
             *mutated = true;
         }
     })?;
@@ -530,14 +538,14 @@ fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn element_get_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let value = with_live_node(vm, this, |_, _, n| {
+    let val = with_live_node(vm, this, |_, _, n| {
         n.value
             .as_deref()
             .or_else(|| n.attr("value"))
             .unwrap_or_default()
             .to_owned()
     })?;
-    js_str(vm, &value)
+    js_str(vm, &val)
 }
 
 fn element_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -762,12 +770,12 @@ fn set_bool_attr(
     attr: &str,
 ) -> EcmaResult<JsValue> {
     let on = arg_bool(vm, args, 0);
-    with_live_node_mut(vm, this, |dom, mutated, _, _, handle| {
-        if let Some(node) = dom
-            .get_mut(handle.slot)
-            .filter(|n| n.generation == handle.generation && has_tag(n, tag))
+    with_live_node_mut(vm, this, |dom, mutated, _, _, h| {
+        if let Some(n) = dom
+            .get_mut(h.slot)
+            .filter(|n| n.generation == h.generation && has_tag(n, tag))
         {
-            *mutated |= set_presence_attr(node, attr, on);
+            *mutated |= set_presence_attr(n, attr, on);
         }
     })?;
     Ok(JsValue::undefined())

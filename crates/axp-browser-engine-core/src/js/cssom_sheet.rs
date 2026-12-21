@@ -139,6 +139,18 @@ pub(crate) fn active_adopted_css_for_doc(vm: &Vm, doc_id: Option<u32>) -> Vec<St
     out
 }
 
+/// Remove adopted stylesheets and cached layout tree belonging to child iframe `doc_id`.
+pub(crate) fn cleanup_doc_cssom(vm: &mut Vm, doc_id: u32) {
+    if let Some(root) = get_vm_data::<AdoptedSheetsState>(vm).and_then(|s| s.gc_root)
+        && let Some(gc) = vm.host_data_mut::<AdoptedSheetsGcRoot>(root)
+    {
+        gc.sheets.remove(&Some(doc_id));
+    }
+    if let Some(cache) = get_vm_data_mut::<DocLayoutCache>(vm) {
+        cache.entries.remove(&Some(doc_id));
+    }
+}
+
 fn ensure_adopted_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = get_vm_data::<AdoptedSheetsState>(vm).and_then(|s| s.gc_root) {
         return Ok(root);

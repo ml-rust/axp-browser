@@ -230,6 +230,12 @@ pub fn get_cached_wrapper(vm: &Vm, key: WrapperCacheKey) -> Option<Handle> {
     vm.host_data::<EcmarWrapperCache>(root.0)?.get(&key)
 }
 
+/// Return `true` when `(doc_id, slot, generation)` has a cached JS wrapper.
+#[must_use]
+pub(crate) fn has_cached_wrapper(vm: &Vm, doc_id: Option<u32>, slot: u32, generation: u32) -> bool {
+    get_cached_wrapper(vm, (doc_id, slot, generation)).is_some()
+}
+
 /// Insert or overwrite a wrapper handle for `key` in the VM's wrapper cache.
 pub fn cache_wrapper(vm: &mut Vm, key: WrapperCacheKey, wrapper: Handle) -> EcmaResult<()> {
     let root = ensure_wrapper_cache(vm)?;
@@ -614,7 +620,7 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
     let watchdog_fn =
         watchdog.map(|timer| -> Box<dyn Fn() -> bool> { Box::new(move || timer.check().is_err()) });
     let max_heap_bytes = if limits.max_loop_iterations > JsLimits::default().max_loop_iterations {
-        1024 * 1024 * 1024
+        256 * 1024 * 1024
     } else {
         64 * 1024 * 1024
     };

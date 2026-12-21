@@ -34,6 +34,15 @@ fn ensure_style_proxy_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(holder)
 }
 
+/// Evict cached inline `style` proxies belonging to child iframe `doc_id`.
+pub(crate) fn evict_doc_style_proxies(vm: &mut Vm, doc_id: u32) {
+    if let Some(root) = get_vm_data::<StyleProxyCacheRoot>(vm).copied()
+        && let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root.0)
+    {
+        cache.evict(|(d, _, _)| *d == Some(doc_id));
+    }
+}
+
 #[derive(Clone, Copy)]
 struct StyleShared {
     proto: Handle,

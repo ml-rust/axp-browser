@@ -162,6 +162,9 @@ impl DomLookupIndex {
                 stack.push(child);
             }
         }
+        self.by_id.retain(|_, v| !v.is_empty());
+        self.by_tag.retain(|_, v| !v.is_empty());
+        self.by_class.retain(|_, v| !v.is_empty());
     }
 
     #[must_use]

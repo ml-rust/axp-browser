@@ -459,6 +459,36 @@ fn observer_disconnect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     Ok(js_undef())
 }
 
+/// Remove `MutationObserver` entries targeting child iframe `doc_id` and evict their GC roots.
+pub(crate) fn remove_doc_observers(vm: &mut Vm, doc_id: u32) {
+    let (removed_ids, gc_root) = {
+        let Some(store) = get_vm_data_mut::<ObserverStore>(vm) else {
+            return;
+        };
+        let mut removed = Vec::new();
+        store.entries.retain(|entry| {
+            let drop = entry
+                .target
+                .as_ref()
+                .is_some_and(|t| t.doc_id == Some(doc_id));
+            if drop {
+                removed.push(entry.id);
+            }
+            !drop
+        });
+        (removed, store.gc_root)
+    };
+    if !removed_ids.is_empty()
+        && let Some(root) = gc_root
+        && let Some(roots) = vm.host_data_mut::<ObserverGcRoots>(root)
+    {
+        for id in removed_ids {
+            roots.callbacks.remove(&id);
+            roots.wrappers.remove(&id);
+        }
+    }
+}
+
 fn record_kind_matches(entry: &ObserverEntry, record_type: &str) -> bool {
     match record_type {
         "childList" => entry.child_list,

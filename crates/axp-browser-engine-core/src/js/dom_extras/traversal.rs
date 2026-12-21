@@ -220,6 +220,15 @@ fn ensure_dataset_proxy_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(holder)
 }
 
+/// Evict cached `dataset` proxies belonging to child iframe `doc_id`.
+pub(crate) fn evict_doc_dataset_proxies(vm: &mut Vm, doc_id: u32) {
+    if let Some(root) = get_vm_data::<DatasetProxyCacheRoot>(vm).copied()
+        && let Some(cache) = vm.host_data_mut::<DatasetProxyCache>(root.0)
+    {
+        cache.entries.retain(|(d, _, _), _| *d != Some(doc_id));
+    }
+}
+
 pub(super) fn el_get_dataset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let key: WrapperCacheKey = (handle.doc_id, handle.slot, handle.generation);

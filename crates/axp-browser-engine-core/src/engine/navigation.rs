@@ -43,7 +43,9 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.tab_id = commit.tab_id;
     frame.origin_id = commit.origin_id;
     frame.document_epoch = frame.document_epoch.saturating_add(1);
-    frame.reset_js_realm();
+    if commit.built.js_actor.is_none() {
+        frame.reset_js_realm();
+    }
     frame.js_actor = commit.built.js_actor;
     frame.cosmetic_selectors.clear();
     frame.url = commit.url.to_owned();

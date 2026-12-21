@@ -18,8 +18,8 @@ use crate::js::cssom_sheet::active_adopted_css_for_doc;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop, get_this_data,
-    get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, set_prop,
-    set_vm_data,
+    get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_null, js_num, js_str,
+    js_undef, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, make_element_object, read_handle_from_value};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
@@ -277,6 +277,17 @@ struct ComputedStyleCache {
     adopted_hash: u64,
     styles: StyleMap,
     custom_css_blocks: Vec<String>,
+}
+
+/// Invalidate the cached computed style map if cached for child iframe `doc_id`.
+pub(crate) fn invalidate_computed_style_cache(vm: &mut Vm, doc_id: u32) {
+    if let Some(cache) = get_vm_data_mut::<ComputedStyleCache>(vm)
+        && cache.doc_id == Some(doc_id)
+    {
+        cache.styles = StyleMap::default();
+        cache.custom_css_blocks.clear();
+        cache.mutation_epoch = u64::MAX;
+    }
 }
 
 fn hash_adopted_styles(adopted: &[String]) -> u64 {

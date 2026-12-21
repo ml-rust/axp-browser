@@ -33,6 +33,15 @@ fn ensure_class_list_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(holder)
 }
 
+/// Evict cached `classList` wrappers belonging to child iframe `doc_id`.
+pub(crate) fn evict_doc_class_lists(vm: &mut Vm, doc_id: u32) {
+    if let Some(root) = get_vm_data::<ClassListCacheRoot>(vm).copied()
+        && let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root.0)
+    {
+        cache.evict(|(d, _, _)| *d == Some(doc_id));
+    }
+}
+
 fn define_stateless_symbol_iterator(
     vm: &mut Vm,
     obj: Handle,

@@ -216,3 +216,31 @@ pub(crate) fn element_submit(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     })?;
     Ok(js_undef())
 }
+
+/// Free detached subtrees into `dom`'s free-list when no node has a cached JS wrapper.
+pub(crate) fn reclaim_unwrapped_subtrees(
+    vm: &Vm,
+    dom: &mut crate::dom::SlabDom,
+    doc_id: Option<u32>,
+    roots: &[u32],
+) {
+    let mut stack = Vec::new();
+    for &root in roots {
+        stack.clear();
+        stack.push(root);
+        let mut wrapped = false;
+        while let Some(idx) = stack.pop() {
+            let Some(slot) = dom.get(idx) else { continue };
+            if crate::js::ecmar_rt::has_cached_wrapper(vm, doc_id, slot.slot_index, slot.generation)
+            {
+                wrapped = true;
+                break;
+            }
+            stack.extend(slot.shadow_root);
+            stack.extend(slot.children.iter().copied());
+        }
+        if !wrapped {
+            dom.remove_subtree(root);
+        }
+    }
+}

@@ -191,6 +191,12 @@ impl SlabDom {
         self.live_count
     }
 
+    /// Return the total number of backing slot entries, including freed slots.
+    #[must_use]
+    pub fn slot_capacity(&self) -> usize {
+        self.slots.len()
+    }
+
     /// Return `true` when zero live nodes are stored.
     #[must_use]
     pub fn is_empty(&self) -> bool {

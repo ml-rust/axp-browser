@@ -91,7 +91,7 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
     };
 
     let root_slot = dom.document_slot();
-    let mut visiting = vec![false; dom.len()];
+    let mut visiting = vec![false; dom.slot_capacity()];
     let Some(root_id) = bridge.build_node(root_slot, None, 0, &mut visiting) else {
         return LayoutTree::new(safe_viewport, Vec::new(), 0);
     };
