@@ -1491,6 +1491,7 @@ fn make_test_batch_step(
         action,
         expected_doc_epoch: nav.document_epoch,
         irreversible,
+        redact_detail: false,
     }
 }
 
@@ -1606,6 +1607,7 @@ async fn bounded_batch_rejects_over_limit_and_irreversible_multi_step() -> TestR
         action: WireActionOp::Activate,
         expected_doc_epoch: nav.document_epoch,
         irreversible: false,
+        redact_detail: false,
     };
 
     let empty_err = execute_bounded_batch(&adapter, &ledger, &arbiter, "b-empty", 1, 0, &[])
@@ -7075,6 +7077,174 @@ async fn fill_secret_fails_closed_on_http_and_origin_mismatch() -> TestResult {
         http_res["status"], "failed",
         "http origin must fail: {http_res}"
     );
+
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn act_upload_file_consumes_approved_upload_fd_once_and_rejects_missing() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::BrowserServerOptions;
+    use serde_json::json;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let root = std::env::temp_dir().join(format!("axp-act-upload-{}-{nonce}", std::process::id()));
+    let uploads = root.join("uploads");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&uploads)?;
+    std::fs::write(uploads.join("note.txt"), b"approved-content")?;
+
+    let (srv, _state) = spawn_test_unix_server_with_options(BrowserServerOptions {
+        transfer_root: Some(root.clone()),
+        ..BrowserServerOptions::default()
+    })
+    .await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let elem_ref =
+        open_and_observe_first_ref(&srv.socket_path, &sid, &token, "https://upload.test/").await?;
+
+    let staged = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.transfer",
+        json!({ "action": "check_upload", "rel_path": "note.txt" }),
+    )
+    .await?;
+    assert_eq!(staged["status"], "exited", "check_upload failed: {staged}");
+    let transfer_id = staged["result"]["transfer_id"]
+        .as_str()
+        .ok_or("missing transfer_id")?
+        .to_owned();
+
+    let first = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "upload_file",
+            "transfer_id": transfer_id
+        }),
+    )
+    .await?;
+    assert_eq!(first["status"], "exited", "upload_file failed: {first}");
+    assert_eq!(first["result"]["applied"], true);
+
+    // Second consume of the same transfer_id must fail closed.
+    let replay = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "upload_file",
+            "transfer_id": transfer_id
+        }),
+    )
+    .await?;
+    assert_eq!(
+        replay["status"], "failed",
+        "reused transfer_id must fail: {replay}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_invalidates_cache_supports_drag_and_redacts_fill_secret() -> TestResult {
+    use std::sync::Arc;
+
+    use axp_browser_host::{BrowserServerOptions, CredentialVault};
+    use serde_json::json;
+    use zeroize::Zeroizing;
+
+    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let vault = Arc::new(CredentialVault::in_memory(Zeroizing::new([0x77u8; 32]))?);
+    let secret_pw = "batch-super-secret-42!";
+    vault.put(
+        state.default_profile_id(),
+        "https://batch.test",
+        "entry-batch",
+        "alice",
+        secret_pw,
+    )?;
+    state.subsystems().set_vault(Some(vault))?;
+
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://batch.test/form" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let frame_id = opened["result"]["frame_id"]
+        .as_u64()
+        .ok_or("missing frame_id")?;
+    let obs = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let elem_ref = obs["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+    let batch = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.batch",
+        json!({
+            "batch_op_id": "batch-hardening-1",
+            "op_seq": 1,
+            "control_gen": 0,
+            "steps": [
+                {
+                    "tab": tab_id,
+                    "ref": elem_ref,
+                    "action": "fill_secret",
+                    "vault_entry_id": "entry-batch"
+                },
+                {
+                    "tab": tab_id,
+                    "ref": elem_ref,
+                    "action": "drag_and_drop",
+                    "target_opaque_ref": elem_ref
+                }
+            ]
+        }),
+    )
+    .await?;
+    assert_eq!(batch["status"], "exited", "batch failed: {batch}");
+    assert_eq!(batch["result"]["stopped_early"], false);
+    assert_eq!(batch["result"]["steps"][0]["reason"], "secret filled");
+    assert!(!batch.to_string().contains(secret_pw));
+    {
+        let cache = state
+            .observation_cache()
+            .lock()
+            .map_err(|_| "cache lock poisoned")?;
+        assert!(
+            cache.lookup(frame_id).is_none(),
+            "browser.batch must invalidate observation cache for touched frames"
+        );
+    }
 
     shutdown_test_unix_server(srv).await
 }

@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use crate::adapter::EngineAdapter;
 use crate::batch::{BatchStep, MAX_BATCH_STEPS, execute_bounded_batch_with_guard};
 use crate::control::InFlightOp;
-use crate::server::provider::action_parse::parse_batch_action;
+use crate::server::provider::fill_secret::resolve_batch_act_op;
+use crate::server::provider::observe_cache::invalidate_frame_cache;
 use crate::server::provider::schemas::{invalid_params, map_host_err, require_str, require_u64};
 use crate::server::state::{BrowserServerState, decode_hex_opaque_ref};
 
@@ -89,6 +90,13 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
     .await
     .map_err(map_host_err)?;
 
+    let mut invalidated = std::collections::HashSet::new();
+    for step in &steps {
+        if invalidated.insert(step.frame_id) {
+            invalidate_frame_cache(state, step.frame_id);
+        }
+    }
+
     InProcessOutput::json(&json!({
         "batch_op_id": result.batch_op_id,
         "control_generation": result.control_generation,
@@ -105,7 +113,6 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
 ) -> Result<(BatchStep, u64, String), AxpError> {
     let tab_id = require_u64(item, "tab")?;
     let ref_hex = require_str(item, "ref")?;
-    let action = parse_batch_action(item)?;
     let irreversible = optional_bool(item, "irreversible")?.unwrap_or(false);
 
     let token = decode_hex_opaque_ref(ref_hex).map_err(map_host_err)?;
@@ -142,6 +149,7 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
         .check_agent_dispatch(Some(control_gen))
         .map_err(map_host_err)?;
 
+    let (action, redact_detail) = resolve_batch_act_op(state, &tab, &payload, item)?;
     let step = BatchStep {
         frame_id: payload.frame_id,
         origin_id: payload.origin_id,
@@ -150,6 +158,7 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
         action,
         expected_doc_epoch: payload.document_epoch,
         irreversible,
+        redact_detail,
     };
     Ok((step, tab_id, tab.profile_id))
 }

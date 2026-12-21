@@ -31,6 +31,8 @@ pub struct BatchStep {
     pub expected_doc_epoch: u64,
     /// Marks steps that cross an irreversible approval boundary and must run alone.
     pub irreversible: bool,
+    /// When `true`, redact `outcome.detail` and persisted `ActionReceipt.reason`.
+    pub redact_detail: bool,
 }
 
 /// Terminal or stopped-early result returned by [`execute_bounded_batch`].
@@ -132,7 +134,11 @@ async fn dispatch_fresh_step<E: EngineAdapter>(
                 op_id: step_op_id,
                 op_seq: step_op_seq,
                 status: ActionStatus::Verified,
-                reason: outcome.detail,
+                reason: if step.redact_detail {
+                    Some("secret filled".to_owned())
+                } else {
+                    outcome.detail
+                },
                 document_epoch: step.expected_doc_epoch,
             },
             None,
@@ -142,9 +148,13 @@ async fn dispatch_fresh_step<E: EngineAdapter>(
                 op_id: step_op_id,
                 op_seq: step_op_seq,
                 status: ActionStatus::Failed,
-                reason: outcome
-                    .detail
-                    .or_else(|| Some("action_not_applied".to_owned())),
+                reason: if step.redact_detail {
+                    Some("secret fill failed".to_owned())
+                } else {
+                    outcome
+                        .detail
+                        .or_else(|| Some("action_not_applied".to_owned()))
+                },
                 document_epoch: step.expected_doc_epoch,
             },
             Some(format!("step_{step_idx}_failed")),
@@ -154,7 +164,11 @@ async fn dispatch_fresh_step<E: EngineAdapter>(
                 op_id: step_op_id,
                 op_seq: step_op_seq,
                 status: ActionStatus::OutcomeUnknown,
-                reason: Some(err.to_string()),
+                reason: if step.redact_detail {
+                    Some("secret fill failed".to_owned())
+                } else {
+                    Some(err.to_string())
+                },
                 document_epoch: step.expected_doc_epoch,
             },
             Some(format!("step_{step_idx}_outcome_unknown")),

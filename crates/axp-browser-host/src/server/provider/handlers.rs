@@ -469,7 +469,7 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
         .check_tab_subtree_frame_isolation(tab.tab_id, tab.root_frame_id, payload.frame_id)
         .map_err(map_host_err)?;
     check_cap(state, &tab.profile_id, BROWSER_ACT)?;
-    let (op, is_secret_fill) = resolve_act_op(state, &tab, &payload, params)?;
+    let (op, is_secret_fill) = resolve_act_op(state, &tab, &payload, params).await?;
 
     let request = ActRequest {
         frame_id: payload.frame_id,

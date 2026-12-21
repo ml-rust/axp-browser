@@ -227,7 +227,8 @@ fn register_act<A: EngineAdapter + 'static>(
                     "select_option",
                     "key_down",
                     "drag_and_drop",
-                    "fill_secret"
+                    "fill_secret",
+                    "upload_file"
                 ]
             },
             "text": { "type": "string" },
@@ -235,6 +236,7 @@ fn register_act<A: EngineAdapter + 'static>(
             "key": { "type": "string", "minLength": 1, "maxLength": 64 },
             "target_opaque_ref": { "type": "string" },
             "vault_entry_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "transfer_id": { "type": "string", "minLength": 1, "maxLength": 128 },
             "dx": { "type": "number" },
             "dy": { "type": "number" },
             "expected_control_generation": { "type": "integer", "minimum": 0 },
@@ -286,12 +288,16 @@ fn register_batch<A: EngineAdapter + 'static>(
                                 "double_click",
                                 "right_click",
                                 "select_option",
-                                "key_down"
+                                "key_down",
+                                "drag_and_drop",
+                                "fill_secret"
                             ]
                         },
                         "payload": { "type": "string" },
                         "value": { "type": "string" },
                         "key": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "target_opaque_ref": { "type": "string" },
+                        "vault_entry_id": { "type": "string", "minLength": 1, "maxLength": 256 },
                         "dx": { "type": "number" },
                         "dy": { "type": "number" },
                         "irreversible": { "type": "boolean" }

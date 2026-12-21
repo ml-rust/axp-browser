@@ -1,6 +1,8 @@
-//! Host-mediated `fill_secret` and same-frame `drag_and_drop` resolution for `browser.act`.
+//! Host-mediated `fill_secret`, `upload_file`, and same-frame `drag_and_drop` resolution.
 
-use axp_browser_ipc::WireActionOp;
+use std::io::Read as _;
+
+use axp_browser_ipc::{MAX_UPLOAD_FILE_BYTES, WireActionOp};
 use axp_browser_proto::OpaqueRefPayload;
 use axp_core::Error as AxpError;
 use serde_json::Value;
@@ -22,7 +24,7 @@ pub(super) const REDACTED_SECRET_FAILED_DETAIL: &str = "secret fill failed";
 ///
 /// Returns `(op, is_secret_fill)`. When `is_secret_fill` is `true`, callers must redact
 /// both the response `detail` and durable `ActionReceipt.reason`.
-pub(super) fn resolve_act_op<A: EngineAdapter + 'static>(
+pub(super) async fn resolve_act_op<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab: &TabRecord,
     source_payload: &OpaqueRefPayload,
@@ -44,11 +46,77 @@ pub(super) fn resolve_act_op<A: EngineAdapter + 'static>(
                 true,
             ))
         }
+        "upload_file" => {
+            let transfer_id = require_str(params, "transfer_id")?;
+            let op = resolve_upload_file(state, tab, transfer_id).await?;
+            Ok((op, false))
+        }
         _ => {
             let op = crate::server::provider::action_parse::parse_action_op(params)?;
             Ok((op, false))
         }
     }
+}
+
+/// Resolve a `browser.batch` step operation against the verified source `OpaqueRef` payload.
+///
+/// Supports `drag_and_drop` and `fill_secret` alongside standard batch actions.
+pub(super) fn resolve_batch_act_op<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    source_payload: &OpaqueRefPayload,
+    item: &Value,
+) -> Result<(WireActionOp, bool), AxpError> {
+    match require_str(item, "action")? {
+        "drag_and_drop" => {
+            let target_hex = require_str(item, "target_opaque_ref")?;
+            let op = resolve_drag_and_drop(state, source_payload, target_hex)?;
+            Ok((op, false))
+        }
+        "fill_secret" => {
+            let entry_id = require_str(item, "vault_entry_id")?;
+            let secret = resolve_fill_secret(state, tab, source_payload, entry_id)?;
+            Ok((
+                WireActionOp::InputText {
+                    text: secret.to_string(),
+                },
+                true,
+            ))
+        }
+        _ => {
+            let op = crate::server::provider::action_parse::parse_batch_action(item)?;
+            Ok((op, false))
+        }
+    }
+}
+
+async fn resolve_upload_file<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    transfer_id: &str,
+) -> Result<WireActionOp, AxpError> {
+    if transfer_id.is_empty() || transfer_id.len() > 128 {
+        return Err(invalid_params("field `transfer_id` must be 1..=128 bytes"));
+    }
+    let (filename, file) = state
+        .take_approved_upload_with_name(&tab.profile_id, transfer_id)
+        .await
+        .ok_or_else(|| {
+            invalid_params("transfer_id not found or does not belong to target profile")
+        })?;
+    let mut bytes = Vec::new();
+    let max_read = (MAX_UPLOAD_FILE_BYTES as u64).saturating_add(1);
+    file.take(max_read)
+        .read_to_end(&mut bytes)
+        .map_err(|err| AxpError::ExecutionFailed {
+            reason: format!("failed reading approved upload descriptor: {err}"),
+        })?;
+    if bytes.len() > MAX_UPLOAD_FILE_BYTES {
+        return Err(invalid_params(format!(
+            "approved upload exceeds MAX_UPLOAD_FILE_BYTES ({MAX_UPLOAD_FILE_BYTES})"
+        )));
+    }
+    Ok(WireActionOp::UploadFile { filename, bytes })
 }
 
 fn resolve_drag_and_drop<A: EngineAdapter + 'static>(
