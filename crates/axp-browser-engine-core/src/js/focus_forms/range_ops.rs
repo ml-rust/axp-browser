@@ -159,7 +159,7 @@ pub(crate) fn range_delete_contents(
                     })
                     .unwrap_or_default();
                 for child in to_remove {
-                    state.dom.remove_subtree(child);
+                    state.dom.detach(child);
                     state.dom_mutated = true;
                 }
             }

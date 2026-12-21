@@ -7,8 +7,7 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use crate::css::{matches_selector_str, parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{
-    cache_element_wrapper, check_string_limit, evict_element_wrappers, get_cached_element_wrapper,
-    with_bridge,
+    cache_element_wrapper, check_string_limit, get_cached_element_wrapper, with_bridge,
 };
 use crate::js::dom_extras::attach_extra_element_apis;
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
@@ -586,19 +585,16 @@ fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<J
                     doc_id: handle.doc_id,
                 })
             });
-        let removed_nodes = collect_subtree_handles(&state.dom, handle.slot);
-        if state.dom.remove_subtree(handle.slot) > 0 {
+        if parent_handle.is_some() {
+            state.dom.detach(handle.slot);
             state.dom_mutated = true;
-            return Ok((parent_handle, removed_nodes));
         }
-        Ok((None, Vec::new()))
+        Ok(parent_handle)
     })?;
-    let (parent_handle, removed_nodes) =
-        outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))?;
+    let parent_handle = outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))?;
     if let Some(parent) = parent_handle {
-        record_child_list_mutation(vm, parent, Vec::new(), vec![handle.clone()]);
+        record_child_list_mutation(vm, parent, Vec::new(), vec![handle]);
     }
-    evict_element_wrappers(vm, handle.doc_id, &removed_nodes);
     Ok(JsValue::undefined())
 }
 

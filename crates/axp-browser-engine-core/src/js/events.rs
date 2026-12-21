@@ -189,20 +189,21 @@ fn plain_remove_event_listener(
 fn parse_dispatch_event_args(
     vm: &mut Vm,
     args: &[JsValue],
-) -> EcmaResult<(String, bool, bool, Option<Handle>)> {
+) -> EcmaResult<(String, bool, bool, bool, Option<Handle>)> {
     let first = arg(args, 0);
     let source_obj = first.as_handle();
-    let (event_type, bubbles, cancelable) = match source_obj {
+    let (event_type, bubbles, cancelable, composed) = match source_obj {
         Some(obj) => {
             let type_val = get_prop(vm, obj, "type")?;
             let name = vm.format_value(type_val);
             let bubbles = get_prop(vm, obj, "bubbles").is_ok_and(|v| vm.is_truthy(v));
             let cancelable = get_prop(vm, obj, "cancelable").is_ok_and(|v| vm.is_truthy(v));
-            (name, bubbles, cancelable)
+            let composed = get_prop(vm, obj, "composed").is_ok_and(|v| vm.is_truthy(v));
+            (name, bubbles, cancelable, composed)
         }
-        None => (vm.format_value(first), false, false),
+        None => (vm.format_value(first), false, false, false),
     };
-    Ok((event_type, bubbles, cancelable, source_obj))
+    Ok((event_type, bubbles, cancelable, composed, source_obj))
 }
 
 fn build_dispatched_event_object(
@@ -262,7 +263,8 @@ fn exit_dispatch(vm: &mut Vm) {
 fn plain_dispatch_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target =
         plain_target_handle(this).ok_or_else(|| type_error("invalid EventTarget object"))?;
-    let (event_type, bubbles, cancelable, source_obj) = parse_dispatch_event_args(vm, args)?;
+    let (event_type, bubbles, cancelable, _composed, source_obj) =
+        parse_dispatch_event_args(vm, args)?;
     let listeners: Vec<(bool, bool, JsValue)> = vm
         .host_data_mut::<PlainEventTargetListeners>(target)
         .map(|data| {
@@ -424,14 +426,24 @@ pub(crate) fn element_remove_event_listener(
 
 fn collect_ancestors_root_to_parent(
     handle: ElementHandle,
+    composed: bool,
     vm: &Vm,
 ) -> EcmaResult<Vec<ElementHandle>> {
+    let next_parent = |parent: u32, shadow_host: Option<u32>| {
+        if parent != NO_NODE {
+            parent
+        } else if composed {
+            shadow_host.unwrap_or(NO_NODE)
+        } else {
+            NO_NODE
+        }
+    };
     with_doc_dom(vm, handle.doc_id, |state| {
         let mut ancestors = Vec::new();
         let mut cur = state
             .dom
             .get_checked(handle.slot, handle.generation)
-            .map_or(NO_NODE, |node| node.parent);
+            .map_or(NO_NODE, |node| next_parent(node.parent, node.shadow_host));
         let mut hops = 0usize;
         while cur != NO_NODE && hops < MAX_PARENT_HOPS {
             let Some(node) = state.dom.get(cur) else {
@@ -442,7 +454,7 @@ fn collect_ancestors_root_to_parent(
                 generation: node.generation,
                 doc_id: handle.doc_id,
             });
-            cur = node.parent;
+            cur = next_parent(node.parent, node.shadow_host);
             hops = hops.saturating_add(1);
         }
         ancestors.reverse();
@@ -583,7 +595,7 @@ pub(crate) fn dispatch_event_with_key(
     vm: &mut Vm,
 ) -> EcmaResult<bool> {
     enter_dispatch(vm)?;
-    let result = dispatch_three_phase(handle, event_type, bubbles, cancelable, key, None, vm);
+    let result = dispatch_three_phase(handle, event_type, bubbles, cancelable, true, key, None, vm);
     exit_dispatch(vm);
     result
 }
@@ -601,16 +613,18 @@ pub(crate) fn dispatch_event_with_options(
     Ok(js_bool(!default_prevented))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_three_phase(
     handle: ElementHandle,
     event_type: &str,
     bubbles: bool,
     cancelable: bool,
+    composed: bool,
     key: Option<&str>,
     source_obj: Option<Handle>,
     vm: &mut Vm,
 ) -> EcmaResult<bool> {
-    let ancestors = collect_ancestors_root_to_parent(handle.clone(), vm)?;
+    let ancestors = collect_ancestors_root_to_parent(handle.clone(), composed, vm)?;
     let target_obj = JsValue::from_handle(make_element_object(handle.clone(), vm)?);
     let event_obj = build_dispatched_event_object(
         vm, event_type, bubbles, cancelable, key, target_obj, source_obj,
@@ -713,13 +727,15 @@ pub(crate) fn element_dispatch_event(
         return plain_dispatch_event(vm, this, args);
     }
     let handle = require_live_handle(vm, this)?;
-    let (event_type, bubbles, cancelable, source_obj) = parse_dispatch_event_args(vm, args)?;
+    let (event_type, bubbles, cancelable, composed, source_obj) =
+        parse_dispatch_event_args(vm, args)?;
     enter_dispatch(vm)?;
     let result = dispatch_three_phase(
         handle,
         &event_type,
         bubbles,
         cancelable,
+        composed,
         None,
         source_obj,
         vm,

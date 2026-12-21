@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use axp_browser_engine_core::{
     Color, ColorScheme, CoreEngineError, CoreRenderer, Display, FindQuery, HTML_CHUNK_BYTES,
-    HitTestOutcome, JsLimits, MediaEnv, NodeKind, SlabDom, Viewport, compute_layout,
+    HitTestOutcome, JsLimits, MediaEnv, NO_NODE, NodeKind, SlabDom, Viewport, compute_layout,
     compute_styles, compute_styles_with_media, execute_document_scripts, find_nodes,
     find_wire_refs_with_layout, parse_html_chunked, project_snapshot, project_snapshot_with_layout,
     utf8_to_utf16_offset, utf16_to_utf8_offset,
@@ -765,17 +765,22 @@ fn dom_bridge_rejects_forged_stale_and_cyclic_handles() {
     );
     assert!(matches!(forged, Err(CoreEngineError::Script(_))));
 
-    let stale = execute_document_scripts(
+    let detached = execute_document_scripts(
         &mut parse_html_chunked(
             "<!doctype html><html><body><div id=\"d\">x</div><script>\
             const el = document.getElementById('d');\
             el.remove();\
             el.setText('after-remove');\
+            console.log(el.parentNode === null, document.getElementById('d') === null, el.textContent);\
             </script></body></html>",
         ),
         JsLimits::default(),
     );
-    assert!(matches!(stale, Err(CoreEngineError::Script(_))));
+    assert!(detached.is_ok());
+    assert_eq!(
+        detached.unwrap_or_default().console_logs,
+        vec!["true true after-remove".to_owned()]
+    );
 
     let self_cycle = execute_document_scripts(
         &mut parse_html_chunked(
@@ -1078,20 +1083,26 @@ fn class_list_remove_attribute_and_remove_enforce_live_handles() {
     let box_slot = find_slot_by_id(&dom, "box").unwrap_or(0);
     assert_eq!(dom.attr(box_slot, "class"), Some("alpha gamma"));
     assert_eq!(dom.attr(box_slot, "data-temp"), None);
-    assert_eq!(find_slot_by_id(&dom, "victim"), None);
+    let victim_slot = find_slot_by_id(&dom, "victim").unwrap_or(0);
+    assert_eq!(dom.get(victim_slot).map(|s| s.parent), Some(NO_NODE));
 
-    let stale_class_list = execute_document_scripts(
+    let detached_class_list = execute_document_scripts(
         &mut parse_html_chunked(
             "<!doctype html><html><body><div id=\"x\">x</div><script>\
             const x = document.getElementById('x');\
             const cl = x.classList;\
             x.remove();\
-            cl.add('boom');\
+            cl.add('kept');\
+            console.log(x.parentNode === null, cl.contains('kept'));\
             </script></body></html>",
         ),
         JsLimits::default(),
     );
-    assert!(matches!(stale_class_list, Err(CoreEngineError::Script(_))));
+    assert!(detached_class_list.is_ok());
+    assert_eq!(
+        detached_class_list.unwrap_or_default().console_logs,
+        vec!["true true".to_owned()]
+    );
 }
 
 #[test]

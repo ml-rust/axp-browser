@@ -5,8 +5,7 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{
-    cache_element_wrapper, check_string_limit, evict_element_wrappers, get_cached_element_wrapper,
-    with_bridge,
+    cache_element_wrapper, check_string_limit, get_cached_element_wrapper, with_bridge,
 };
 pub(crate) use crate::js::dom_constructors::install_custom_elements_api;
 use crate::js::ecmar_rt::{
@@ -15,8 +14,8 @@ use crate::js::ecmar_rt::{
     range_error, set_prop, type_error,
 };
 use crate::js::element::{
-    ElementHandle, collect_subtree_handles, dom_prototypes, element_append_child,
-    make_element_object, read_handle_from_value, require_live_handle,
+    ElementHandle, dom_prototypes, element_append_child, make_element_object,
+    read_handle_from_value, require_live_handle,
 };
 use crate::js::iframe::with_doc_dom;
 use crate::js::observer::element_get_children;
@@ -364,14 +363,12 @@ fn shadow_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let text = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&text, max_bytes, "textContent")?;
-    let removed = with_doc_dom(vm, handle.doc_id, |state| {
-        let removed = clear_children(&mut state.dom, handle.slot);
+    with_doc_dom(vm, handle.doc_id, |state| {
+        clear_children(&mut state.dom, handle.slot);
         let text_slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
         state.dom.append_child(handle.slot, text_slot);
         state.dom_mutated = true;
-        removed
     })?;
-    evict_element_wrappers(vm, handle.doc_id, &removed);
     Ok(js_undef())
 }
 
@@ -404,9 +401,9 @@ fn shadow_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             .max_created_elements
             .saturating_sub(state.created_elements);
         if total_nodes > remaining {
-            return Err(Vec::new());
+            return Err(());
         }
-        let removed = clear_children(&mut state.dom, handle.slot);
+        clear_children(&mut state.dom, handle.slot);
         let mut budget = remaining;
         let mut cloned = 0usize;
         for src_child in body_children {
@@ -418,23 +415,18 @@ fn shadow_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
                 &mut budget,
             ) {
                 Ok(count) => cloned = cloned.saturating_add(count),
-                Err(()) => return Err(removed),
+                Err(()) => return Err(()),
             }
         }
         state.created_elements = state.created_elements.saturating_add(cloned);
         state.dom_mutated = true;
-        Ok(removed)
+        Ok(())
     })?;
-    let removed = match outcome {
-        Ok(removed) => removed,
-        Err(removed) => {
-            evict_element_wrappers(vm, handle.doc_id, &removed);
-            return Err(range_error(
-                "innerHTML exceeded max_created_elements budget",
-            ));
-        }
-    };
-    evict_element_wrappers(vm, handle.doc_id, &removed);
+    if outcome.is_err() {
+        return Err(range_error(
+            "innerHTML exceeded max_created_elements budget",
+        ));
+    }
     Ok(js_undef())
 }
 
@@ -523,18 +515,13 @@ fn find_in_subtree(
     results
 }
 
-fn clear_children(dom: &mut SlabDom, parent: u32) -> Vec<(u32, u32)> {
+fn clear_children(dom: &mut SlabDom, parent: u32) {
     let children = dom
         .get(parent)
         .map_or_else(Vec::new, |node| node.children.clone());
-    let mut removed = Vec::new();
     for child in children {
-        let subtree = collect_subtree_handles(dom, child);
-        if dom.remove_subtree(child) > 0 {
-            removed.extend(subtree);
-        }
+        dom.detach(child);
     }
-    removed
 }
 
 fn find_body_children(dom: &SlabDom) -> Vec<u32> {

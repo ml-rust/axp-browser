@@ -639,7 +639,7 @@ fn table_delete_row(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     };
     let target = &rows[idx];
     with_doc_dom(vm, target.doc_id, |state| {
-        state.dom.remove_subtree(target.slot);
+        state.dom.detach(target.slot);
         state.dom_mutated = true;
     })?;
     Ok(js_undef())
