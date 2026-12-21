@@ -22,6 +22,7 @@ mod os_keyring;
 mod permissions;
 mod process_pool;
 mod profile_registry;
+mod realtime_bridge;
 mod receipts;
 mod security_policy;
 mod server;
@@ -87,6 +88,7 @@ pub use process_pool::{
 pub use profile_registry::{
     ProfileContext, ProfileKind, ProfileRegistry, validate_profile_id_or_ephemeral,
 };
+pub use realtime_bridge::*;
 pub use receipts::{DispatchDecision, HOT_RECEIPT_CAPACITY, OutcomeWrite, ReceiptLedger};
 pub use security_policy::{ChildProcessSecurityPolicy, PostMessageRequest, StampedPostMessage};
 pub use server::{

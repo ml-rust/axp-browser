@@ -44,6 +44,7 @@ mod web_modern;
 mod web_std;
 mod web_storage;
 mod webaudio;
+mod webtransport;
 mod worker;
 mod xhr;
 

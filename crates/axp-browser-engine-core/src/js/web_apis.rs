@@ -99,6 +99,7 @@ pub(crate) fn install_window_web_apis(vm: &mut Vm, window_obj: Handle) -> EcmaRe
     install_location_api(vm, window_obj)?;
     install_performance_api(vm, window_obj)?;
     install_realtime_apis(vm, window_obj)?;
+    crate::js::webtransport::install_webtransport_api(vm, window_obj)?;
 
     define_method(vm, window_obj, "setTimeout", Box::new(global_set_timeout))?;
     define_method(

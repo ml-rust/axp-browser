@@ -12,6 +12,7 @@ mod error;
 mod live_pump;
 mod pdf;
 mod playback;
+mod range_stream;
 mod video;
 mod video_frame;
 
@@ -40,5 +41,6 @@ pub use pdf::encode_rgba_to_pdf;
 pub use playback::{
     DEFAULT_MAX_VIDEO_QUEUE, HwDecodeCapability, MediaPlaybackSession, probe_hw_decode_capabilities,
 };
+pub use range_stream::*;
 pub use video::{encode_y4m_frame_from_rgba, encode_y4m_header};
 pub use video_frame::{ColorMatrix, VideoPixelFormat, VideoPlaneFrame};

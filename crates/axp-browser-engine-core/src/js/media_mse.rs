@@ -18,6 +18,9 @@ use crate::js::media_api::{MediaStore, can_play_mime};
 
 /// Aggregate byte quota for all `SourceBuffer` appends within one `MediaSource` (`16 MiB`).
 const MAX_MSE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MSE_PENDING_CHUNKS: usize = 256;
+const MAX_BUFFERED_RANGES: usize = 64;
+const INITIAL_RANGE_BYTES: u64 = 65_536;
 const MAX_SOURCE_BUFFERS: usize = 16;
 const MAX_SB_LISTENERS: usize = 32;
 const MAX_SB_EVENT_TYPE_BYTES: usize = 64;
@@ -26,6 +29,110 @@ const MAX_OBJECT_URLS: usize = 256;
 const BYTES_PER_SECOND_ESTIMATE: f64 = 65_536.0;
 const HAVE_CURRENT_DATA: u32 = 2;
 const HAVE_ENOUGH_DATA: u32 = 4;
+
+/// Return `true` if `url` uses `http://` or `https://` (never `blob:` or `data:`).
+#[must_use]
+pub(crate) fn is_http_media_url(url: &str) -> bool {
+    (url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://"))
+        || (url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://"))
+}
+
+/// Estimate an HTTP `206` byte range `(start, end)` for seeking to `target_secs`.
+#[must_use]
+pub(crate) fn estimate_seek_range(
+    total_bytes: Option<u64>,
+    duration: f64,
+    target_secs: f64,
+) -> (u64, u64) {
+    let raw_start = if let Some(total) = total_bytes
+        && total > 0
+        && duration.is_finite()
+        && duration > 0.0
+    {
+        let ratio = (target_secs / duration).clamp(0.0, 1.0);
+        (ratio * total as f64).floor() as u64
+    } else {
+        (target_secs.max(0.0) * BYTES_PER_SECOND_ESTIMATE).round() as u64
+    };
+    let start = match total_bytes {
+        Some(total) if total > 0 => raw_start.min(total - 1),
+        _ => raw_start,
+    };
+    let end = start.saturating_add(INITIAL_RANGE_BYTES - 1);
+    let clamped_end = match total_bytes {
+        Some(total) if total > 0 => end.min(total - 1),
+        _ => end,
+    };
+    (start, clamped_end)
+}
+
+/// Merge a half-open byte interval `[start, end)` into a sorted, bounded range list.
+pub(crate) fn merge_byte_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    ranges.push((start, end));
+    ranges.sort_by_key(|r| (r.0, r.1));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    if merged.len() > MAX_BUFFERED_RANGES {
+        merged.truncate(MAX_BUFFERED_RANGES);
+    }
+    *ranges = merged;
+}
+
+/// Convert half-open byte intervals into estimated time intervals in seconds.
+#[must_use]
+pub(crate) fn byte_ranges_to_time_ranges(
+    byte_ranges: &[(u64, u64)],
+    total_bytes: Option<u64>,
+    duration: f64,
+) -> Vec<(f64, f64)> {
+    byte_ranges
+        .iter()
+        .map(|&(s, e)| {
+            if let Some(total) = total_bytes
+                && total > 0
+                && duration.is_finite()
+                && duration > 0.0
+            {
+                let start_s = (s as f64 / total as f64) * duration;
+                let end_s = (e as f64 / total as f64) * duration;
+                (start_s, end_s.max(start_s))
+            } else {
+                let start_s = s as f64 / BYTES_PER_SECOND_ESTIMATE;
+                let end_s = e as f64 / BYTES_PER_SECOND_ESTIMATE;
+                (start_s, end_s.max(start_s))
+            }
+        })
+        .collect()
+}
+
+/// Raw chunk appended to an MSE `SourceBuffer`, queued for demux/decode pumping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct MseAppendedChunk {
+    pub(crate) mime_type: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Drain all queued MSE `SourceBuffer.appendBuffer` chunks from `vm`'s [`MediaStore`].
+#[allow(dead_code)]
+pub(crate) fn take_mse_appended_chunks(vm: &mut Vm) -> Vec<MseAppendedChunk> {
+    let Some(store) = get_vm_data_mut::<MediaStore>(vm) else {
+        return Vec::new();
+    };
+    store.mse_chunk_bytes = 0;
+    std::mem::take(&mut store.mse_chunks)
+}
 
 /// Internal state for a single `SourceBuffer`.
 #[derive(Debug, Clone)]
@@ -554,8 +661,33 @@ fn buffer_byte_length(vm: &Vm, val: JsValue) -> EcmaResult<usize> {
     }
 }
 
+fn extract_buffer_bytes(vm: &Vm, val: JsValue) -> EcmaResult<Vec<u8>> {
+    let handle = val
+        .as_handle()
+        .ok_or_else(|| type_error("appendBuffer requires ArrayBuffer or TypedArray"))?;
+    match vm.heap.get(handle) {
+        Some(HeapObject::ArrayBuffer(ab)) => Ok(ab.data.clone()),
+        Some(HeapObject::TypedArray(ta)) => {
+            let backing = vm
+                .heap
+                .buffer_bytes(ta.buffer)
+                .ok_or_else(|| type_error("ArrayBuffer is detached"))?;
+            let byte_len = ta.length.saturating_mul(ta.kind.byte_width());
+            let end = ta.byte_offset.saturating_add(byte_len);
+            let slice = backing
+                .get(ta.byte_offset..end)
+                .ok_or_else(|| type_error("TypedArray view exceeds ArrayBuffer bounds"))?;
+            Ok(slice.to_vec())
+        }
+        _ => Err(type_error(
+            "appendBuffer requires ArrayBuffer or TypedArray",
+        )),
+    }
+}
+
 fn sb_append_buffer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let add_len = buffer_byte_length(vm, arg(args, 0))?;
+    let data_arg = arg(args, 0);
+    let add_len = buffer_byte_length(vm, data_arg)?;
     let (parent_rc, sb_rc) = {
         let handle = get_this_data::<SourceBufferHandle>(vm, this)
             .ok_or_else(|| type_error("invalid SourceBuffer receiver"))?;
@@ -571,10 +703,11 @@ fn sb_append_buffer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             "SourceBuffer byte quota (16 MiB) exceeded",
         ));
     }
+    let chunk_bytes = extract_buffer_bytes(vm, data_arg)?;
     let sb_obj = this
         .as_handle()
         .ok_or_else(|| type_error("invalid SourceBuffer receiver"))?;
-    {
+    let mime_type = {
         let mut sb = sb_rc
             .try_borrow_mut()
             .map_err(|_| type_error("SourceBuffer re-entrancy error"))?;
@@ -583,6 +716,17 @@ fn sb_append_buffer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             let end = (sb.byte_len as f64 / BYTES_PER_SECOND_ESTIMATE).max(0.001);
             sb.buffered = vec![(0.0, end)];
         }
+        sb._mime.clone()
+    };
+    if let Some(store) = get_vm_data_mut::<MediaStore>(vm)
+        && store.mse_chunks.len() < MAX_MSE_PENDING_CHUNKS
+        && store.mse_chunk_bytes.saturating_add(chunk_bytes.len()) <= MAX_MSE_TOTAL_BYTES
+    {
+        store.mse_chunk_bytes = store.mse_chunk_bytes.saturating_add(chunk_bytes.len());
+        store.mse_chunks.push(MseAppendedChunk {
+            mime_type,
+            bytes: chunk_bytes,
+        });
     }
     sync_attached_elements_ready_state(&parent_rc, vm);
     sb_fire_event(sb_obj, &sb_rc, "updateend", vm)?;

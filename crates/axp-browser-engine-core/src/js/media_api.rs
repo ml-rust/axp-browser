@@ -4,18 +4,22 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use axp_browser_ipc::WireCredentialsMode;
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_bridge::{JsPendingFetch, check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    arg, arg_bool, arg_f64, arg_str, define_accessor, define_method, get_prop, get_vm_data,
-    get_vm_data_mut, js_bool, js_null, js_num, js_str, js_undef, make_rejected_promise,
-    make_resolved_promise, set_prop, set_vm_data, type_error,
+    arg, arg_bool, arg_f64, arg_str, define_accessor, define_method, dom_exception, get_prop,
+    get_vm_data, get_vm_data_mut, js_bool, js_null, js_num, js_str, js_undef,
+    make_rejected_promise, make_resolved_promise, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::with_doc_dom;
-use crate::js::media_mse::{MediaSourceState, build_time_ranges_object};
+use crate::js::media_mse::{
+    MediaSourceState, MseAppendedChunk, build_time_ranges_object, byte_ranges_to_time_ranges,
+    estimate_seek_range, is_http_media_url, merge_byte_range,
+};
 
 const MIN_PLAYBACK_RATE: f64 = 0.25;
 const MAX_PLAYBACK_RATE: f64 = 4.0;
@@ -24,7 +28,14 @@ const NETWORK_IDLE: u32 = 1;
 const HAVE_NOTHING: u32 = 0;
 const HAVE_METADATA: u32 = 1;
 const HAVE_CURRENT_DATA: u32 = 2;
+const HAVE_FUTURE_DATA: u32 = 3;
 const HAVE_ENOUGH_DATA: u32 = 4;
+const INITIAL_RANGE_BYTES: u64 = 65_536;
+const MAX_RANGE_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PENDING_MEDIA_FETCHES: usize = 16;
+const BYTES_PER_SECOND_ESTIMATE: f64 = 65_536.0;
+const FUTURE_DATA_MIN_SECS: f64 = 0.25;
+const ENOUGH_DATA_MIN_SECS: f64 = 1.0;
 
 /// Per-element state for `<video>` and `<audio>` nodes.
 #[derive(Debug, Clone)]
@@ -43,6 +54,9 @@ pub(crate) struct MediaElementState {
     pub(crate) video_width: u32,
     pub(crate) video_height: u32,
     pub(crate) buffered: Vec<(f64, f64)>,
+    pub(crate) buffered_bytes: Vec<(u64, u64)>,
+    pub(crate) total_bytes: Option<u64>,
+    pub(crate) metadata_loaded: bool,
 }
 
 impl Default for MediaElementState {
@@ -62,6 +76,9 @@ impl Default for MediaElementState {
             video_width: 0,
             video_height: 0,
             buffered: Vec::new(),
+            buffered_bytes: Vec::new(),
+            total_bytes: None,
+            metadata_loaded: false,
         }
     }
 }
@@ -72,6 +89,8 @@ pub(crate) struct MediaStore {
     pub(crate) elements: HashMap<u32, MediaElementState>,
     pub(crate) object_urls: HashMap<String, Rc<RefCell<MediaSourceState>>>,
     pub(crate) next_url_id: u64,
+    pub(crate) mse_chunks: Vec<MseAppendedChunk>,
+    pub(crate) mse_chunk_bytes: usize,
 }
 
 /// Insert a fresh [`MediaStore`] into `vm`.
@@ -307,6 +326,132 @@ fn media_pause(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
     Ok(js_undef())
 }
 
+fn queue_media_range_fetch(vm: &mut Vm, url: &str, start_byte: u64, end_byte: u64) {
+    if !is_http_media_url(url) || end_byte < start_byte {
+        return;
+    }
+    let range_val = format!("bytes={start_byte}-{end_byte}");
+    let _ = with_bridge(vm, |state| {
+        if state.pending_fetches.len() >= MAX_PENDING_MEDIA_FETCHES {
+            return;
+        }
+        let already_queued = state.pending_fetches.iter().any(|pf| {
+            pf.url == url
+                && pf.method == "GET"
+                && pf
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("range") && v == &range_val)
+        });
+        if !already_queued {
+            state.pending_fetches.push(JsPendingFetch {
+                url: url.to_owned(),
+                method: "GET".to_owned(),
+                headers: vec![("Range".to_owned(), range_val)],
+                body: None,
+                credentials: WireCredentialsMode::SameOrigin,
+                timeout_ms: None,
+            });
+        }
+    });
+}
+
+/// Apply an HTTP `206` byte-range chunk response to an `HTMLMediaElement`, updating
+/// buffered ranges, advancing `readyState`, and dispatching media lifecycle events.
+#[allow(dead_code)]
+pub(crate) fn ingest_media_range_response(
+    vm: &mut Vm,
+    doc_id: Option<u32>,
+    slot: u32,
+    start_byte: u64,
+    total_bytes: Option<u64>,
+    chunk: &[u8],
+) -> EcmaResult<()> {
+    if chunk.len() > MAX_RANGE_CHUNK_BYTES {
+        return Err(dom_exception(
+            "QuotaExceededError",
+            "media range chunk exceeds maximum size (16 MiB)",
+        ));
+    }
+    let Some(generation) = with_doc_dom(vm, doc_id, |state| {
+        state.dom.get(slot).map(|node| node.generation)
+    })?
+    else {
+        return Ok(());
+    };
+    let handle = ElementHandle {
+        doc_id,
+        slot,
+        generation,
+    };
+    let mut fire_loadedmetadata = false;
+    let mut fire_canplay = false;
+    let mut fire_canplaythrough = false;
+    let has_bytes = !chunk.is_empty();
+
+    ensure_media_state(&handle, vm, |st| {
+        let prev_ready = st.ready_state;
+        let had_metadata = st.metadata_loaded;
+        if let Some(total) = total_bytes {
+            st.total_bytes = Some(total);
+        }
+        if has_bytes {
+            let end_byte = start_byte.saturating_add(chunk.len() as u64);
+            merge_byte_range(&mut st.buffered_bytes, start_byte, end_byte);
+        }
+        let max_byte_end = st.buffered_bytes.iter().map(|&(_, e)| e).max().unwrap_or(0);
+        if !st.duration.is_finite()
+            && let Some(total) = st.total_bytes
+            && total > 0
+        {
+            st.duration = (total as f64 / BYTES_PER_SECOND_ESTIMATE)
+                .max(max_byte_end as f64 / BYTES_PER_SECOND_ESTIMATE);
+        }
+        st.buffered = byte_ranges_to_time_ranges(&st.buffered_bytes, st.total_bytes, st.duration);
+        let max_secs = st.buffered.iter().map(|&(_, e)| e).fold(0.0_f64, f64::max);
+        let covers_all = st.total_bytes.is_some_and(|total| {
+            total > 0 && st.buffered_bytes.iter().any(|&(s, e)| s == 0 && e >= total)
+        });
+        let computed_ready = if covers_all || max_secs >= ENOUGH_DATA_MIN_SECS {
+            HAVE_ENOUGH_DATA
+        } else if max_secs >= FUTURE_DATA_MIN_SECS {
+            HAVE_FUTURE_DATA
+        } else if has_bytes || max_secs > 0.0 {
+            HAVE_CURRENT_DATA
+        } else if st.total_bytes.is_some() {
+            HAVE_METADATA
+        } else {
+            HAVE_NOTHING
+        };
+        st.ready_state = st.ready_state.max(computed_ready);
+        st.network_state = NETWORK_IDLE;
+        if !had_metadata && st.ready_state >= HAVE_METADATA {
+            st.metadata_loaded = true;
+            fire_loadedmetadata = true;
+        }
+        if prev_ready < HAVE_FUTURE_DATA && st.ready_state >= HAVE_FUTURE_DATA {
+            fire_canplay = true;
+        }
+        if prev_ready < HAVE_ENOUGH_DATA && st.ready_state >= HAVE_ENOUGH_DATA {
+            fire_canplaythrough = true;
+        }
+    })?;
+
+    if fire_loadedmetadata {
+        let _ = dispatch_event_on_handle(handle.clone(), "loadedmetadata", vm)?;
+    }
+    if fire_canplay {
+        let _ = dispatch_event_on_handle(handle.clone(), "canplay", vm)?;
+    }
+    if fire_canplaythrough {
+        let _ = dispatch_event_on_handle(handle.clone(), "canplaythrough", vm)?;
+    }
+    if has_bytes {
+        let _ = dispatch_event_on_handle(handle, "timeupdate", vm)?;
+    }
+    Ok(())
+}
+
 fn media_load(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let dom_src = with_doc_dom(vm, handle.doc_id, |state| {
@@ -315,10 +460,15 @@ fn media_load(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
             .get_checked(handle.slot, handle.generation)
             .and_then(|n| n.attr("src").map(str::to_owned))
     })?;
+    let mut range_url = None;
     ensure_media_state(&handle, vm, |st| {
         st.paused = true;
         st.ended = false;
         st.current_time = 0.0;
+        st.buffered.clear();
+        st.buffered_bytes.clear();
+        st.total_bytes = None;
+        st.metadata_loaded = false;
         if let Some(src) = dom_src {
             st.current_src.clone_from(&src);
             st.src = src;
@@ -326,11 +476,17 @@ fn media_load(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
         if !st.src.is_empty() {
             st.ready_state = HAVE_METADATA;
             st.network_state = NETWORK_IDLE;
+            if is_http_media_url(&st.src) {
+                range_url = Some(st.src.clone());
+            }
         } else {
             st.ready_state = HAVE_NOTHING;
             st.network_state = NETWORK_EMPTY;
         }
     })?;
+    if let Some(url) = range_url {
+        queue_media_range_fetch(vm, &url, 0, INITIAL_RANGE_BYTES - 1);
+    }
     let _ = dispatch_event_on_handle(handle, "loadstart", vm)?;
     Ok(js_undef())
 }
@@ -360,17 +516,28 @@ fn media_set_src(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             state.dom_mutated = true;
         }
     })?;
+    let mut range_url = None;
     ensure_media_state(&handle, vm, |st| {
         st.current_src.clone_from(&src);
         st.src = src;
+        st.buffered.clear();
+        st.buffered_bytes.clear();
+        st.total_bytes = None;
+        st.metadata_loaded = false;
         if !st.src.is_empty() {
             st.ready_state = HAVE_METADATA;
             st.network_state = NETWORK_IDLE;
+            if is_http_media_url(&st.src) {
+                range_url = Some(st.src.clone());
+            }
         } else {
             st.ready_state = HAVE_NOTHING;
             st.network_state = NETWORK_EMPTY;
         }
     })?;
+    if let Some(url) = range_url {
+        queue_media_range_fetch(vm, &url, 0, INITIAL_RANGE_BYTES - 1);
+    }
     Ok(js_undef())
 }
 
@@ -455,9 +622,17 @@ fn media_set_current_time(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     } else {
         raw.max(0.0)
     };
+    let mut seek_fetch = None;
     ensure_media_state(&handle, vm, |st| {
         st.current_time = clamped;
+        if is_http_media_url(&st.src) {
+            let (start, end) = estimate_seek_range(st.total_bytes, st.duration, clamped);
+            seek_fetch = Some((st.src.clone(), start, end));
+        }
     })?;
+    if let Some((url, start, end)) = seek_fetch {
+        queue_media_range_fetch(vm, &url, start, end);
+    }
     let _ = dispatch_event_on_handle(handle.clone(), "seeking", vm)?;
     let _ = dispatch_event_on_handle(handle.clone(), "seeked", vm)?;
     let _ = dispatch_event_on_handle(handle, "timeupdate", vm)?;
@@ -683,5 +858,145 @@ mod tests {
             None,
         );
         assert!(err.is_none(), "unexpected JS error: {err:?}");
+    }
+
+    fn make_video_test_realm() -> (
+        std::rc::Rc<std::cell::RefCell<crate::js::dom_bridge::DomBridgeState>>,
+        ecmar::Realm,
+        u32,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use ecmar::Realm;
+
+        use crate::js::dom_bridge::{DomBridgeState, install_dom_globals};
+        use crate::js::ecmar_rt::make_vm_config;
+
+        let html = r#"<!doctype html><html><body><video id="v"></video></body></html>"#;
+        let dom = parse_html_chunked(html);
+        let state = Rc::new(RefCell::new(DomBridgeState::new(
+            dom,
+            JsLimits::default(),
+            Some("https://example.com/".to_owned()),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        )));
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None)).unwrap();
+        let _window = install_dom_globals(realm.vm_mut(), Rc::clone(&state)).unwrap();
+        let video_slot = {
+            let guard = state.borrow();
+            (0..guard.dom.len() as u32)
+                .find(|&slot| guard.dom.get(slot).and_then(|n| n.attr("id")) == Some("v"))
+                .expect("video node slot")
+        };
+        (state, realm, video_slot)
+    }
+
+    #[test]
+    fn http_range_fetch_queuing_and_ready_state_progression() {
+        let (state, mut realm, video_slot) = make_video_test_realm();
+
+        let setup_js = r#"
+            var v = document.getElementById('v');
+            var events = [];
+            v.addEventListener('loadedmetadata', function() { events.push('loadedmetadata'); });
+            v.addEventListener('canplay', function() { events.push('canplay'); });
+            v.addEventListener('canplaythrough', function() { events.push('canplaythrough'); });
+            v.addEventListener('timeupdate', function() { events.push('timeupdate'); });
+            v.src = 'https://example.com/stream.mp4';
+            v.load();
+            v.currentTime = 2.0;
+        "#;
+        realm.eval(setup_js).unwrap();
+
+        {
+            let guard = state.borrow();
+            assert!(
+                guard.pending_fetches.len() >= 2,
+                "expected initial and seek range fetches, got {:?}",
+                guard.pending_fetches
+            );
+            assert!(guard.pending_fetches.iter().any(|pf| {
+                pf.url == "https://example.com/stream.mp4"
+                    && pf
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k == "Range" && v == "bytes=0-65535")
+            }));
+            assert!(guard.pending_fetches.iter().any(|pf| {
+                pf.url == "https://example.com/stream.mp4"
+                    && pf
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k == "Range" && v == "bytes=131072-196607")
+            }));
+        }
+
+        let chunks = [
+            (0_u64, vec![0xAA_u8; 4096], "2"),
+            (4096_u64, vec![0xBB_u8; 20_000], "3"),
+            (24_096_u64, vec![0xCC_u8; 60_000], "4"),
+        ];
+        for (offset, bytes, expected_state) in chunks {
+            super::ingest_media_range_response(
+                realm.vm_mut(),
+                None,
+                video_slot,
+                offset,
+                Some(131_072),
+                &bytes,
+            )
+            .unwrap();
+            let rs = realm.eval("v.readyState").unwrap();
+            assert_eq!(realm.format_value(rs), expected_state);
+        }
+
+        let buf_len = realm.eval("v.buffered.length").unwrap();
+        assert_eq!(realm.format_value(buf_len), "1");
+        let buf_end = realm.eval("v.buffered.end(0)").unwrap();
+        let buf_end_f64: f64 = realm.format_value(buf_end).parse().unwrap();
+        assert!(
+            buf_end_f64 >= 1.0,
+            "expected buffered end >= 1.0, got {buf_end_f64}"
+        );
+
+        let events_val = realm.eval("events.join(',')").unwrap();
+        let events_str = realm.format_value(events_val);
+        for name in ["loadedmetadata", "canplay", "canplaythrough", "timeupdate"] {
+            assert!(events_str.contains(name), "missing {name} in {events_str}");
+        }
+    }
+
+    #[test]
+    fn mse_blob_url_skips_http_range_and_drains_chunks() {
+        use crate::js::media_mse::take_mse_appended_chunks;
+
+        let (state, mut realm, _video_slot) = make_video_test_realm();
+        let mse_js = r#"
+            var v = document.getElementById('v');
+            var ms = new MediaSource();
+            var sb = ms.addSourceBuffer('audio/wav');
+            sb.appendBuffer(new Uint8Array([1, 2, 3, 4]));
+            v.src = URL.createObjectURL(ms);
+            v.load();
+        "#;
+        realm.eval(mse_js).unwrap();
+        {
+            let guard = state.borrow();
+            assert!(
+                !guard
+                    .pending_fetches
+                    .iter()
+                    .any(|pf| pf.url.starts_with("blob:")),
+                "blob: MSE URL must never queue HTTP range fetch"
+            );
+        }
+        let chunks = take_mse_appended_chunks(realm.vm_mut());
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].mime_type, "audio/wav");
+        assert_eq!(chunks[0].bytes, vec![1, 2, 3, 4]);
+        assert!(take_mse_appended_chunks(realm.vm_mut()).is_empty());
     }
 }
