@@ -6,14 +6,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axp_browser_proto::{ShieldMode, TlsCertSummary};
-use bytes::{Bytes, BytesMut};
-use http::{HeaderMap, Method, Request};
-use http_body_util::{BodyExt, Full};
-use hyper::client::conn::{http1, http2};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use bytes::Bytes;
+use http::{Method, Request};
 use rustls::RootCertStore;
 use rustls_pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -21,10 +17,16 @@ use crate::broker::sanitize_redirect_headers;
 use crate::client_cache::{
     cache_key_for_request, finalize_cache_response, pre_check_cache, unix_now_secs,
 };
-use crate::client_http::{TargetUrl, build_request, parse_target_url};
+use crate::client_http::{
+    RequestOptions, TargetUrl, build_request, parse_target_url, send_http1, send_http2,
+};
 use crate::client_privacy::{
     apply_cors_set_cookie_policy, apply_post_response_privacy, apply_pre_resolve_privacy,
     apply_redirect_method_rewrite, find_header_value, is_hsts_host,
+};
+use crate::client_proxy::{
+    connect_checked_tcp, dial_proxy_stream, establish_connect_tunnel, parse_proxy_url,
+    with_proxy_auth,
 };
 use crate::content_encoding::decode_response_headers_and_body;
 use crate::cookies::{ClearSiteDataDirective, Cookie, CookieJar};
@@ -63,6 +65,10 @@ pub struct NetworkClientConfig {
     pub request_timeout: Duration,
     /// `User-Agent` header value sent when callers omit one.
     pub user_agent: String,
+    /// When `true`, emit standard browser `User-Agent`, `Accept`, `Accept-Language`, and `sec-ch-ua*` headers if absent.
+    pub browser_headers: bool,
+    /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
+    pub proxy_url: Option<String>,
 }
 
 impl Default for NetworkClientConfig {
@@ -74,6 +80,8 @@ impl Default for NetworkClientConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             user_agent: DEFAULT_USER_AGENT.to_owned(),
+            browser_headers: false,
+            proxy_url: None,
         }
     }
 }
@@ -162,6 +170,9 @@ impl NetworkClient {
         config: NetworkClientConfig,
         root_store: RootCertStore,
     ) -> Result<Self, NetError> {
+        if let Some(proxy_url) = config.proxy_url.as_deref() {
+            let _ = parse_proxy_url(proxy_url)?;
+        }
         let root_store = Arc::new(root_store);
         // `ring` is retained to avoid a CMake build dependency until `aws-lc-rs` is enabled.
         #[allow(deprecated)]
@@ -480,6 +491,15 @@ impl NetworkClient {
         Ok(next_target)
     }
 
+    fn request_options(&self, is_http2: bool, use_absolute_uri: bool) -> RequestOptions<'_> {
+        RequestOptions {
+            default_user_agent: &self.config.user_agent,
+            is_http2,
+            browser_headers: self.config.browser_headers,
+            use_absolute_uri,
+        }
+    }
+
     async fn execute_hop(
         &self,
         target: &TargetUrl,
@@ -489,6 +509,11 @@ impl NetworkClient {
         max_body_bytes: usize,
         profile_id: Option<&str>,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
+        if let Some(proxy_url) = self.config.proxy_url.as_deref() {
+            return self
+                .execute_proxy_hop(proxy_url, target, method, headers, body, max_body_bytes)
+                .await;
+        }
         let checked_addrs =
             resolve_and_filter_host(&target.host, target.port, self.config.ip_policy).await?;
         let tcp_hop = || {
@@ -511,9 +536,14 @@ impl NetworkClient {
         let Some(port) = lookup_alt_svc_port(&self.alt_svc, profile_id, &target.origin) else {
             return tcp_hop().await;
         };
-        let (parts, _) =
-            build_request(target, method, headers, None, &self.config.user_agent, true)?
-                .into_parts();
+        let (parts, _) = build_request(
+            target,
+            method,
+            headers,
+            None,
+            self.request_options(true, false),
+        )?
+        .into_parts();
         let h3_req =
             Request::from_parts(parts, body.map(Bytes::copy_from_slice).unwrap_or_default());
         let h3_fut = async {
@@ -533,6 +563,45 @@ impl NetworkClient {
         race_h3_and_tcp(h3_fut, tcp_hop, DEFAULT_H3_FALLBACK_DELAY).await
     }
 
+    async fn execute_proxy_hop(
+        &self,
+        proxy_url: &str,
+        target: &TargetUrl,
+        method: &Method,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        max_body_bytes: usize,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
+        let (mut tcp, proxy) = dial_proxy_stream(
+            proxy_url,
+            self.config.ip_policy,
+            self.config.connect_timeout,
+        )
+        .await?;
+        if target.is_tls {
+            establish_connect_tunnel(
+                &mut tcp,
+                target,
+                proxy.auth_header.as_deref(),
+                self.config.connect_timeout,
+            )
+            .await?;
+            return self
+                .execute_tls_stream(tcp, target, method, headers, body, max_body_bytes)
+                .await;
+        }
+        let proxy_headers = with_proxy_auth(headers, proxy.auth_header.as_deref());
+        let req = build_request(
+            target,
+            method,
+            &proxy_headers,
+            body,
+            self.request_options(false, true),
+        )?;
+        let (status, resp_headers, resp_body) = send_http1(tcp, req, max_body_bytes).await?;
+        Ok((status, resp_headers, resp_body, None))
+    }
+
     async fn execute_tcp_hop(
         &self,
         checked_addrs: &[SocketAddr],
@@ -543,63 +612,69 @@ impl NetworkClient {
         max_body_bytes: usize,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
         let tcp = connect_checked_tcp(checked_addrs, self.config.connect_timeout).await?;
-
         if target.is_tls {
-            let server_name =
-                ServerName::try_from(target.host.clone()).map_err(|err| NetError::InvalidUrl {
-                    url: target.url.to_string(),
-                    reason: format!("invalid TLS server name: {err}"),
-                })?;
-            let connector = TlsConnector::from(Arc::clone(&self.tls_config));
-            let tls_stream = tokio::time::timeout(
-                self.config.connect_timeout,
-                connector.connect(server_name, tcp),
-            )
-            .await
-            .map_err(|_| NetError::Http("TLS handshake timed out".to_owned()))?
-            .map_err(|err| {
-                let message = format!("TLS handshake failed: {err}");
-                if is_hsts_host(self.hsts_store.as_ref(), &target.host) {
-                    NetError::HstsTlsError {
-                        host: target.host.clone(),
-                        message,
-                    }
-                } else {
-                    NetError::Http(message)
-                }
-            })?;
-
-            let tls_summary = extract_tls_summary(tls_stream.get_ref().1);
-            let (status, resp_headers, resp_body) = if tls_stream.get_ref().1.alpn_protocol()
-                == Some(b"h2")
-            {
-                let req =
-                    build_request(target, method, headers, body, &self.config.user_agent, true)?;
-                send_http2(tls_stream, req, max_body_bytes).await?
-            } else {
-                let req = build_request(
-                    target,
-                    method,
-                    headers,
-                    body,
-                    &self.config.user_agent,
-                    false,
-                )?;
-                send_http1(tls_stream, req, max_body_bytes).await?
-            };
-            return Ok((status, resp_headers, resp_body, tls_summary));
+            return self
+                .execute_tls_stream(tcp, target, method, headers, body, max_body_bytes)
+                .await;
         }
-
         let req = build_request(
             target,
             method,
             headers,
             body,
-            &self.config.user_agent,
-            false,
+            self.request_options(false, false),
         )?;
         let (status, resp_headers, resp_body) = send_http1(tcp, req, max_body_bytes).await?;
         Ok((status, resp_headers, resp_body, None))
+    }
+
+    async fn execute_tls_stream(
+        &self,
+        tcp: TcpStream,
+        target: &TargetUrl,
+        method: &Method,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        max_body_bytes: usize,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
+        let server_name =
+            ServerName::try_from(target.host.clone()).map_err(|err| NetError::InvalidUrl {
+                url: target.url.to_string(),
+                reason: format!("invalid TLS server name: {err}"),
+            })?;
+        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+        let tls_stream = tokio::time::timeout(
+            self.config.connect_timeout,
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| NetError::Http("TLS handshake timed out".to_owned()))?
+        .map_err(|err| {
+            let message = format!("TLS handshake failed: {err}");
+            if is_hsts_host(self.hsts_store.as_ref(), &target.host) {
+                NetError::HstsTlsError {
+                    host: target.host.clone(),
+                    message,
+                }
+            } else {
+                NetError::Http(message)
+            }
+        })?;
+        let tls_summary = extract_tls_summary(tls_stream.get_ref().1);
+        let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+        let req = build_request(
+            target,
+            method,
+            headers,
+            body,
+            self.request_options(is_h2, false),
+        )?;
+        let (status, resp_headers, resp_body) = if is_h2 {
+            send_http2(tls_stream, req, max_body_bytes).await?
+        } else {
+            send_http1(tls_stream, req, max_body_bytes).await?
+        };
+        Ok((status, resp_headers, resp_body, tls_summary))
     }
 
     fn headers_with_jar_cookies(
@@ -663,99 +738,6 @@ impl NetworkClient {
             }
         }
     }
-}
-
-async fn connect_checked_tcp(
-    addrs: &[SocketAddr],
-    timeout: Duration,
-) -> Result<TcpStream, NetError> {
-    let mut last_err = None;
-    for &addr in addrs {
-        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(err)) => last_err = Some(err.to_string()),
-            Err(_) => last_err = Some("TCP connect timed out".to_owned()),
-        }
-    }
-    Err(NetError::Http(last_err.unwrap_or_else(|| {
-        "no reachable checked addresses".to_owned()
-    })))
-}
-
-async fn send_http1<S>(
-    stream: S,
-    request: Request<Full<Bytes>>,
-    max_body_bytes: usize,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|err| NetError::Http(format!("HTTP/1.1 handshake failed: {err}")))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|err| NetError::Http(format!("HTTP/1.1 request failed: {err}")))?;
-    let status = response.status().as_u16();
-    let headers = collect_response_headers(response.headers());
-    let body = read_bounded_body(response.into_body(), max_body_bytes).await?;
-    Ok((status, headers, body))
-}
-
-async fn send_http2<S>(
-    stream: S,
-    request: Request<Full<Bytes>>,
-    max_body_bytes: usize,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-        .await
-        .map_err(|err| NetError::Http(format!("HTTP/2 handshake failed: {err}")))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|err| NetError::Http(format!("HTTP/2 request failed: {err}")))?;
-    let status = response.status().as_u16();
-    let headers = collect_response_headers(response.headers());
-    let body = read_bounded_body(response.into_body(), max_body_bytes).await?;
-    Ok((status, headers, body))
-}
-
-fn collect_response_headers(map: &HeaderMap) -> Vec<(String, String)> {
-    map.iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|val| (name.as_str().to_owned(), val.to_owned()))
-        })
-        .collect()
-}
-
-async fn read_bounded_body(
-    mut body: hyper::body::Incoming,
-    max_bytes: usize,
-) -> Result<Vec<u8>, NetError> {
-    let mut out = BytesMut::new();
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|err| NetError::Http(err.to_string()))?;
-        if let Ok(chunk) = frame.into_data() {
-            if out.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(NetError::ResponseTooLarge { limit: max_bytes });
-            }
-            out.extend_from_slice(&chunk);
-        }
-    }
-    Ok(out.to_vec())
 }
 
 fn cached_network_response(

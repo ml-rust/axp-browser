@@ -1,13 +1,59 @@
 //! HTTP target URL parsing and request construction helpers for [`crate::NetworkClient`].
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::header::{HeaderName, HeaderValue};
-use http::{Method, Request, header};
-use http_body_util::Full;
+use http::{HeaderMap, Method, Request, header};
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::{http1, http2};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::{AsyncRead, AsyncWrite};
 use url::{Host, Url};
 
+use crate::client::DEFAULT_USER_AGENT;
 use crate::content_encoding::DEFAULT_ACCEPT_ENCODING;
 use crate::error::NetError;
+
+pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub(crate) const BROWSER_ACCEPT: &str =
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+pub(crate) const BROWSER_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
+pub(crate) const BROWSER_SEC_CH_UA: &str = "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"";
+pub(crate) const BROWSER_SEC_CH_UA_MOBILE: &str = "?0";
+pub(crate) const BROWSER_SEC_CH_UA_PLATFORM: &str = "\"Linux\"";
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestOptions<'a> {
+    pub(crate) default_user_agent: &'a str,
+    pub(crate) is_http2: bool,
+    pub(crate) browser_headers: bool,
+    pub(crate) use_absolute_uri: bool,
+}
+
+#[derive(Debug, Default)]
+struct PresentHeaders {
+    user_agent: bool,
+    accept: bool,
+    accept_language: bool,
+    accept_encoding: bool,
+    sec_ch_ua: bool,
+    sec_ch_ua_mobile: bool,
+    sec_ch_ua_platform: bool,
+}
+
+impl PresentHeaders {
+    fn record(&mut self, lower_name: &str) {
+        match lower_name {
+            "user-agent" => self.user_agent = true,
+            "accept" => self.accept = true,
+            "accept-language" => self.accept_language = true,
+            "accept-encoding" => self.accept_encoding = true,
+            "sec-ch-ua" => self.sec_ch_ua = true,
+            "sec-ch-ua-mobile" => self.sec_ch_ua_mobile = true,
+            "sec-ch-ua-platform" => self.sec_ch_ua_platform = true,
+            _ => {}
+        }
+    }
+}
 
 pub(crate) struct TargetUrl {
     pub(crate) url: Url,
@@ -96,43 +142,46 @@ pub(crate) fn build_request(
     method: &Method,
     headers: &[(String, String)],
     body: Option<&[u8]>,
-    default_user_agent: &str,
-    is_http2: bool,
+    opts: RequestOptions<'_>,
 ) -> Result<Request<Full<Bytes>>, NetError> {
-    let uri = if is_http2 {
+    let uri = if opts.is_http2 || opts.use_absolute_uri {
         target.h2_uri.as_str()
     } else {
         target.path_and_query.as_str()
     };
     let mut builder = Request::builder().method(method.clone()).uri(uri);
-    if !is_http2 {
+    if !opts.is_http2 {
         builder = builder
             .header(header::HOST, &target.host_header)
             .header(header::CONNECTION, "close");
     }
 
-    let mut has_user_agent = false;
-    let mut has_accept_encoding = false;
+    let mut present = PresentHeaders::default();
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
         if lower == "host" || lower == "connection" {
             continue;
         }
-        if lower == "user-agent" {
-            has_user_agent = true;
-        } else if lower == "accept-encoding" {
-            has_accept_encoding = true;
-        }
+        present.record(&lower);
         let header_name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|err| NetError::Http(format!("invalid header name `{name}`: {err}")))?;
         let header_value = HeaderValue::from_str(value)
             .map_err(|err| NetError::Http(format!("invalid header value for `{name}`: {err}")))?;
         builder = builder.header(header_name, header_value);
     }
-    if !has_user_agent {
-        builder = builder.header(header::USER_AGENT, default_user_agent);
+
+    if !present.user_agent {
+        let ua = if opts.browser_headers && opts.default_user_agent == DEFAULT_USER_AGENT {
+            BROWSER_USER_AGENT
+        } else {
+            opts.default_user_agent
+        };
+        builder = builder.header(header::USER_AGENT, ua);
     }
-    if !has_accept_encoding {
+    if opts.browser_headers {
+        builder = append_browser_defaults(builder, &present);
+    }
+    if !present.accept_encoding {
         builder = builder.header(header::ACCEPT_ENCODING, DEFAULT_ACCEPT_ENCODING);
     }
 
@@ -142,19 +191,129 @@ pub(crate) fn build_request(
         .map_err(|err| NetError::Http(format!("failed to build request: {err}")))
 }
 
+fn append_browser_defaults(
+    mut builder: http::request::Builder,
+    present: &PresentHeaders,
+) -> http::request::Builder {
+    if !present.accept {
+        builder = builder.header(header::ACCEPT, BROWSER_ACCEPT);
+    }
+    if !present.accept_language {
+        builder = builder.header(header::ACCEPT_LANGUAGE, BROWSER_ACCEPT_LANGUAGE);
+    }
+    if !present.sec_ch_ua {
+        builder = builder.header("sec-ch-ua", BROWSER_SEC_CH_UA);
+    }
+    if !present.sec_ch_ua_mobile {
+        builder = builder.header("sec-ch-ua-mobile", BROWSER_SEC_CH_UA_MOBILE);
+    }
+    if !present.sec_ch_ua_platform {
+        builder = builder.header("sec-ch-ua-platform", BROWSER_SEC_CH_UA_PLATFORM);
+    }
+    builder
+}
+
+pub(crate) async fn send_http1<S>(
+    stream: S,
+    request: Request<Full<Bytes>>,
+    max_body_bytes: usize,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|err| NetError::Http(format!("HTTP/1.1 handshake failed: {err}")))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|err| NetError::Http(format!("HTTP/1.1 request failed: {err}")))?;
+    let status = response.status().as_u16();
+    let headers = collect_response_headers(response.headers());
+    let body = read_bounded_body(response.into_body(), max_body_bytes).await?;
+    Ok((status, headers, body))
+}
+
+pub(crate) async fn send_http2<S>(
+    stream: S,
+    request: Request<Full<Bytes>>,
+    max_body_bytes: usize,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+        .await
+        .map_err(|err| NetError::Http(format!("HTTP/2 handshake failed: {err}")))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|err| NetError::Http(format!("HTTP/2 request failed: {err}")))?;
+    let status = response.status().as_u16();
+    let headers = collect_response_headers(response.headers());
+    let body = read_bounded_body(response.into_body(), max_body_bytes).await?;
+    Ok((status, headers, body))
+}
+
+fn collect_response_headers(map: &HeaderMap) -> Vec<(String, String)> {
+    map.iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|val| (name.as_str().to_owned(), val.to_owned()))
+        })
+        .collect()
+}
+
+async fn read_bounded_body(
+    mut body: hyper::body::Incoming,
+    max_bytes: usize,
+) -> Result<Vec<u8>, NetError> {
+    let mut out = BytesMut::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|err| NetError::Http(err.to_string()))?;
+        if let Ok(chunk) = frame.into_data() {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(NetError::ResponseTooLarge { limit: max_bytes });
+            }
+            out.extend_from_slice(&chunk);
+        }
+    }
+    Ok(out.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::DEFAULT_USER_AGENT;
+
+    fn opts(
+        is_http2: bool,
+        browser_headers: bool,
+        use_absolute_uri: bool,
+    ) -> RequestOptions<'static> {
+        RequestOptions {
+            default_user_agent: DEFAULT_USER_AGENT,
+            is_http2,
+            browser_headers,
+            use_absolute_uri,
+        }
+    }
 
     #[test]
     fn h2_request_uri_strips_fragment() -> Result<(), NetError> {
         let target = parse_target_url("https://example.test/docs/page?q=1#section-2")?;
-        let req = build_request(&target, &Method::GET, &[], None, DEFAULT_USER_AGENT, true)?;
+        let req = build_request(&target, &Method::GET, &[], None, opts(true, false, false))?;
         assert_eq!(req.uri().to_string(), "https://example.test/docs/page?q=1");
         assert!(!req.uri().to_string().contains('#'));
 
-        let h1_req = build_request(&target, &Method::GET, &[], None, DEFAULT_USER_AGENT, false)?;
+        let h1_req = build_request(&target, &Method::GET, &[], None, opts(false, false, false))?;
         assert_eq!(h1_req.uri().to_string(), "/docs/page?q=1");
         assert_eq!(
             h1_req
@@ -163,6 +322,14 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(DEFAULT_ACCEPT_ENCODING)
         );
+        assert_eq!(
+            h1_req
+                .headers()
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some(DEFAULT_USER_AGENT)
+        );
+        assert!(h1_req.headers().get("sec-ch-ua").is_none());
 
         let custom = vec![("Accept-Encoding".to_owned(), "identity".to_owned())];
         let override_req = build_request(
@@ -170,8 +337,7 @@ mod tests {
             &Method::GET,
             &custom,
             None,
-            DEFAULT_USER_AGENT,
-            false,
+            opts(false, false, false),
         )?;
         assert_eq!(
             override_req
@@ -180,6 +346,105 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("identity")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn browser_headers_emit_defaults_without_clobbering_overrides() -> Result<(), NetError> {
+        let target = parse_target_url("https://example.test/page")?;
+        let req = build_request(&target, &Method::GET, &[], None, opts(false, true, false))?;
+        assert_eq!(
+            req.headers()
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_USER_AGENT)
+        );
+        assert_eq!(
+            req.headers()
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_ACCEPT)
+        );
+        assert_eq!(
+            req.headers()
+                .get(header::ACCEPT_LANGUAGE)
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_ACCEPT_LANGUAGE)
+        );
+        assert_eq!(
+            req.headers().get("sec-ch-ua").and_then(|v| v.to_str().ok()),
+            Some(BROWSER_SEC_CH_UA)
+        );
+        assert_eq!(
+            req.headers()
+                .get("sec-ch-ua-mobile")
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_SEC_CH_UA_MOBILE)
+        );
+        assert_eq!(
+            req.headers()
+                .get("sec-ch-ua-platform")
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_SEC_CH_UA_PLATFORM)
+        );
+
+        let caller_headers = vec![
+            ("User-Agent".to_owned(), "custom-agent/2.0".to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+            ("sec-ch-ua-platform".to_owned(), "\"macOS\"".to_owned()),
+        ];
+        let custom_req = build_request(
+            &target,
+            &Method::GET,
+            &caller_headers,
+            None,
+            opts(false, true, false),
+        )?;
+        assert_eq!(
+            custom_req
+                .headers()
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("custom-agent/2.0")
+        );
+        assert_eq!(
+            custom_req
+                .headers()
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            custom_req
+                .headers()
+                .get("sec-ch-ua-platform")
+                .and_then(|v| v.to_str().ok()),
+            Some("\"macOS\"")
+        );
+        assert_eq!(
+            custom_req
+                .headers()
+                .get(header::ACCEPT_LANGUAGE)
+                .and_then(|v| v.to_str().ok()),
+            Some(BROWSER_ACCEPT_LANGUAGE)
+        );
+
+        let custom_cfg_ua = RequestOptions {
+            default_user_agent: "configured-agent/3.0",
+            is_http2: false,
+            browser_headers: true,
+            use_absolute_uri: true,
+        };
+        let proxy_req = build_request(&target, &Method::GET, &[], None, custom_cfg_ua)?;
+        assert_eq!(proxy_req.uri().to_string(), "https://example.test/page");
+        assert_eq!(
+            proxy_req
+                .headers()
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("configured-agent/3.0")
+        );
+        assert!(proxy_req.headers().get(header::HOST).is_some());
         Ok(())
     }
 }

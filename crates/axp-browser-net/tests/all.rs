@@ -1725,3 +1725,99 @@ async fn http3_fallback_to_tcp_and_ssrf_blocks_before_udp_dial()
     srv.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn proxy_loopback_rejected_under_public_only() -> Result<(), Box<dyn std::error::Error>> {
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::PublicOnly,
+        proxy_url: Some("http://127.0.0.1:8080".to_owned()),
+        ..NetworkClientConfig::default()
+    })?;
+    let err = client.get("http://example.test/resource").await;
+    assert!(
+        matches!(err, Err(NetError::SsrfBlocked { .. })),
+        "expected SsrfBlocked for loopback proxy under PublicOnly, got {err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn proxy_forwards_http_absolute_uri_with_auth_and_handles_rejections()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let expected_auth = format!("Basic {}", axp_browser_net::base64_encode(b"alice:secret"));
+
+    let ok_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let ok_addr = ok_listener.local_addr()?;
+    let (req_tx, req_rx) = tokio::sync::oneshot::channel::<String>();
+    let ok_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = ok_listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = req_tx.send(String::from_utf8_lossy(&buf).into_owned());
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp).await;
+        }
+    });
+
+    let client = NetworkClient::new(NetworkClientConfig {
+        ip_policy: IpFilterPolicy::AllowLoopback,
+        proxy_url: Some(format!("http://alice:secret@{ok_addr}")),
+        ..NetworkClientConfig::default()
+    })?;
+    let resp = client.get("http://origin.example/hello?x=1#frag").await?;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"ok");
+    let raw_req = req_rx.await?;
+    assert!(
+        raw_req.starts_with("GET http://origin.example/hello?x=1 HTTP/1.1\r\n"),
+        "expected absolute-URI request line, got: {raw_req}"
+    );
+    let lower = raw_req.to_ascii_lowercase();
+    assert!(
+        lower.contains(&format!(
+            "proxy-authorization: {}",
+            expected_auth.to_ascii_lowercase()
+        )),
+        "expected Proxy-Authorization header, got: {raw_req}"
+    );
+    let _ = ok_srv.await;
+
+    for status_line in [
+        "HTTP/1.1 407 Proxy Authentication Required",
+        "HTTP/1.1 502 Bad Gateway",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let line = status_line.to_owned();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!("{line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let err_client = NetworkClient::new(NetworkClientConfig {
+            ip_policy: IpFilterPolicy::AllowLoopback,
+            proxy_url: Some(format!("http://{addr}")),
+            ..NetworkClientConfig::default()
+        })?;
+        let err = err_client.get("https://origin.example/secure").await;
+        assert!(
+            matches!(err, Err(NetError::Http(_))),
+            "expected NetError::Http for CONNECT {status_line}, got {err:?}"
+        );
+        let _ = srv.await;
+    }
+
+    Ok(())
+}
