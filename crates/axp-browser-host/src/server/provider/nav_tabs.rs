@@ -5,12 +5,24 @@ use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
-use crate::server::provider::observe_cache::invalidate_frame_cache;
+use crate::server::provider::observe_cache::invalidate_tab_cache;
 use crate::server::provider::schemas::{invalid_params, map_host_err, require_str, require_u64};
 use crate::server::state::BrowserServerState;
 
+fn validate_navigation_url_scheme(url_str: &str, display_url: &str) -> Result<(), AxpError> {
+    let parsed = url::Url::parse(url_str)
+        .map_err(|err| invalid_params(format!("invalid navigation URL `{display_url}`: {err}")))?;
+    if !matches!(parsed.scheme(), "http" | "https" | "about") {
+        return Err(invalid_params(format!(
+            "unsupported navigation scheme `{}`; expected http, https, or about",
+            parsed.scheme()
+        )));
+    }
+    Ok(())
+}
+
 /// Navigate an existing tab's root frame to a new validated URL (`browser.navigate`).
-pub(super) async fn handle_navigate<A: EngineAdapter + 'static>(
+pub(crate) async fn handle_navigate<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
@@ -22,18 +34,12 @@ pub(super) async fn handle_navigate<A: EngineAdapter + 'static>(
         .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_NAVIGATE)
         .map_err(map_host_err)?;
 
+    validate_navigation_url_scheme(raw_url, raw_url)?;
     let plan = state
         .subsystems()
         .prepare_navigation(raw_url, Some(&tab.profile_id))
         .map_err(map_host_err)?;
-    let parsed = url::Url::parse(&plan.sanitized_url)
-        .map_err(|err| invalid_params(format!("invalid navigation URL `{raw_url}`: {err}")))?;
-    if !matches!(parsed.scheme(), "http" | "https" | "about") {
-        return Err(invalid_params(format!(
-            "unsupported navigation scheme `{}`; expected http, https, or about",
-            parsed.scheme()
-        )));
-    }
+    validate_navigation_url_scheme(&plan.sanitized_url, raw_url)?;
     let nav = state
         .adapter()
         .navigate_in_profile(
@@ -55,10 +61,7 @@ pub(super) async fn handle_navigate<A: EngineAdapter + 'static>(
             &nav.url,
         )
         .map_err(map_host_err)?;
-    invalidate_frame_cache(state, tab.root_frame_id);
-    if nav.frame_id != tab.root_frame_id {
-        invalidate_frame_cache(state, nav.frame_id);
-    }
+    invalidate_tab_cache(state, tab_id);
 
     let viewport_rev = state
         .update_tab_navigation(

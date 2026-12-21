@@ -7,7 +7,7 @@ pub(crate) mod control_transfer;
 mod cookies;
 mod fill_secret;
 pub(crate) mod handlers;
-mod nav_tabs;
+pub(crate) mod nav_tabs;
 mod observe_cache;
 pub(crate) mod query;
 mod schemas;

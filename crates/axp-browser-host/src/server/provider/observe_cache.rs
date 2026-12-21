@@ -23,6 +23,15 @@ pub(super) fn cache_if_patch<A: EngineAdapter + 'static>(
     }
 }
 
+pub(super) fn invalidate_tab_cache<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab_id: u64,
+) {
+    if let Ok(mut cache) = state.observation_cache().lock() {
+        cache.invalidate_tab(tab_id);
+    }
+}
+
 pub(super) fn invalidate_frame_cache<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     frame_id: u64,
