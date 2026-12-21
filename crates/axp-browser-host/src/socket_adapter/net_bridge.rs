@@ -43,6 +43,7 @@ const CORS_SAFELISTED_RESPONSE_HEADERS: &[&str] = &[
 pub(crate) struct FetchedDocument {
     pub(crate) html: String,
     pub(crate) status: u16,
+    pub(crate) final_url: String,
 }
 
 pub(crate) struct FetchedSubresource {
@@ -163,6 +164,7 @@ pub(crate) async fn fetch_document_html(
     Ok(Some(FetchedDocument {
         html,
         status: resp.status,
+        final_url: resp.final_url.clone(),
     }))
 }
 
@@ -2134,6 +2136,56 @@ mod tests {
             let err = fetch_document_html(&client, &url, false, "default").await;
             assert!(err.is_err(), "expected Err for {path}, got: {err:?}");
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_document_html_returns_redirected_final_url() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect listener");
+        let addr = listener.local_addr().expect("redirect addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let raw = read_full_http_request(&mut stream).await;
+                    let req = String::from_utf8_lossy(&raw);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/start" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/brands/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/brands/target" => {
+                            let body = "<!DOCTYPE html><html><body>Redirected</body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned(),
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let start_url = format!("http://{addr}/start");
+        let expected_final = format!("http://{addr}/brands/target");
+        let doc = fetch_document_html(&client, &start_url, false, "default")
+            .await
+            .expect("redirect fetch succeeds")
+            .expect("expected Some(doc)");
+        assert_eq!(doc.status, 200);
+        assert_eq!(doc.final_url, expected_final);
+        assert!(doc.html.contains("Redirected"));
 
         server.abort();
     }

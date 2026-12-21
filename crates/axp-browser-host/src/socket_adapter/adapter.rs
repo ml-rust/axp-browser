@@ -372,22 +372,25 @@ impl SocketPairAdapter {
         Ok(writes)
     }
 
-    async fn fetch_html_for_url(&self, url: &str) -> Result<Option<String>, HostError> {
+    async fn fetch_html_for_url(&self, url: &str) -> Result<(String, Option<String>), HostError> {
         if !should_fetch_url(url, self.fetch_https) {
             self.last_http_status.store(0, Ordering::Relaxed);
-            return Ok(None);
+            return Ok((url.to_owned(), None));
         }
         let client = require_network_client(&self.net_client)?;
-        match fetch_document_html(client, url, self.fetch_https, &self.profile_id).await? {
-            Some(doc) => {
-                self.last_http_status.store(doc.status, Ordering::Relaxed);
-                Ok(Some(doc.html))
-            }
-            None => {
-                self.last_http_status.store(0, Ordering::Relaxed);
-                Ok(None)
-            }
-        }
+        let Some(doc) =
+            fetch_document_html(client, url, self.fetch_https, &self.profile_id).await?
+        else {
+            self.last_http_status.store(0, Ordering::Relaxed);
+            return Ok((url.to_owned(), None));
+        };
+        self.last_http_status.store(doc.status, Ordering::Relaxed);
+        let final_url = if doc.final_url.is_empty() {
+            url.to_owned()
+        } else {
+            doc.final_url
+        };
+        Ok((final_url, Some(doc.html)))
     }
 
     pub(super) async fn call(&self, command: HostToRenderer) -> Result<RendererToHost, HostError> {
@@ -524,12 +527,12 @@ impl SocketPairAdapter {
 
 impl EngineAdapter for SocketPairAdapter {
     async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
-        let html = self.fetch_html_for_url(url).await?;
-        let local_storage_seed = self.load_local_storage_seed(url);
+        let (effective_url, html) = self.fetch_html_for_url(url).await?;
+        let local_storage_seed = self.load_local_storage_seed(&effective_url);
         let reply = self
             .call(HostToRenderer::OpenUrl {
                 tab_id,
-                url: url.to_string(),
+                url: effective_url,
                 html,
                 local_storage_seed,
             })
@@ -543,13 +546,13 @@ impl EngineAdapter for SocketPairAdapter {
         frame_id: u64,
         url: &str,
     ) -> Result<NavigatedState, HostError> {
-        let html = self.fetch_html_for_url(url).await?;
-        let local_storage_seed = self.load_local_storage_seed(url);
+        let (effective_url, html) = self.fetch_html_for_url(url).await?;
+        let local_storage_seed = self.load_local_storage_seed(&effective_url);
         let reply = self
             .call(HostToRenderer::Navigate {
                 tab_id,
                 frame_id,
-                url: url.to_string(),
+                url: effective_url,
                 html,
                 local_storage_seed,
             })
