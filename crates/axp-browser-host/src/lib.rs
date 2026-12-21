@@ -117,6 +117,7 @@ pub use validity::{MAX_VALIDITY_NODES, NO_PARENT, NodeValidityTable, ValidityEnt
 pub use vault::{CredentialVault, VaultSecret, derive_key_pbkdf2};
 #[cfg(target_os = "linux")]
 pub use viewer::{
-    TakeoverSnapshot, ViewerBridge, attach_and_takeover, publish_live_frame, release_to_agent,
+    TakeoverSnapshot, ViewerBridge, attach_and_takeover, dispatch_viewer_input, publish_live_frame,
+    release_to_agent, translate_viewer_input,
 };
 pub use webauthn::{ValidatedWebAuthnRequest, WebAuthnBroker, WebAuthnRequest};

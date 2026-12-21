@@ -2,10 +2,12 @@
 
 use std::time::Instant;
 
+use axp_browser_ipc::WireInputEvent;
 use axp_browser_present::{DamageRect, SidebandFrameMeta, SidebandServer, ViewerInputEvent};
+use axp_browser_proto::ControlOwner;
 use tokio::net::UnixStream;
 
-use crate::adapter::EngineAdapter;
+use crate::adapter::{EngineAdapter, InputResult};
 use crate::control::ControlArbiter;
 use crate::error::HostError;
 
@@ -215,6 +217,81 @@ impl ViewerBridge {
             .await
             .map_err(|err| HostError::Ipc(err.to_string()))
     }
+
+    /// Translate and forward a viewer input event when human takeover is active at `expected_generation`.
+    pub async fn dispatch_input<E: EngineAdapter>(
+        &self,
+        engine: &E,
+        arbiter: &ControlArbiter,
+        frame_id: u64,
+        expected_generation: u64,
+        event: ViewerInputEvent,
+    ) -> Result<Option<InputResult>, HostError> {
+        dispatch_viewer_input(engine, arbiter, frame_id, expected_generation, event).await
+    }
+}
+
+/// Translate a sideband [`ViewerInputEvent`] into an IPC [`WireInputEvent`].
+///
+/// Returns `Ok(None)` for `AckFrame`, and rejects non-finite wheel deltas or
+/// invalid `KeyDown` key lengths (`1..=64` bytes).
+pub fn translate_viewer_input(
+    event: ViewerInputEvent,
+) -> Result<Option<WireInputEvent>, HostError> {
+    match event {
+        ViewerInputEvent::PointerMove { x, y } => Ok(Some(WireInputEvent::PointerMove { x, y })),
+        ViewerInputEvent::PointerDown { x, y, button } => {
+            Ok(Some(WireInputEvent::PointerDown { x, y, button }))
+        }
+        ViewerInputEvent::PointerUp { x, y, button } => {
+            Ok(Some(WireInputEvent::PointerUp { x, y, button }))
+        }
+        ViewerInputEvent::Wheel { dx, dy } => {
+            if !dx.is_finite() || !dy.is_finite() {
+                return Err(HostError::InvalidParams(
+                    "viewer wheel delta must be finite".to_owned(),
+                ));
+            }
+            Ok(Some(WireInputEvent::Wheel { dx, dy }))
+        }
+        ViewerInputEvent::KeyDown { key } => {
+            if key.is_empty() || key.len() > 64 {
+                return Err(HostError::InvalidParams(
+                    "viewer KeyDown key must be 1..=64 bytes".to_owned(),
+                ));
+            }
+            Ok(Some(WireInputEvent::KeyDown { key }))
+        }
+        ViewerInputEvent::TextInput { text } => Ok(Some(WireInputEvent::TextInput { text })),
+        ViewerInputEvent::AckFrame { .. } => Ok(None),
+    }
+}
+
+/// Dispatch a viewer input event to `engine` only while human takeover is active
+/// and `expected_generation` matches `arbiter.control_generation()`.
+pub async fn dispatch_viewer_input<E: EngineAdapter>(
+    engine: &E,
+    arbiter: &ControlArbiter,
+    frame_id: u64,
+    expected_generation: u64,
+    event: ViewerInputEvent,
+) -> Result<Option<InputResult>, HostError> {
+    if arbiter.owner() != ControlOwner::Human {
+        return Err(HostError::Unauthorized(
+            "human takeover not active; viewer input rejected".to_owned(),
+        ));
+    }
+    let live_gen = arbiter.control_generation();
+    if live_gen != expected_generation {
+        return Err(HostError::StaleControlGeneration {
+            expected: live_gen,
+            actual: expected_generation,
+        });
+    }
+    let Some(wire_event) = translate_viewer_input(event)? else {
+        return Ok(None);
+    };
+    engine.send_input(frame_id, wire_event).await.map(Some)
 }
 
 #[cfg(test)]
@@ -301,6 +378,103 @@ mod tests {
         assert_eq!(arbiter.mode(), PresentationMode::Unwatched);
         assert_eq!(engine.live_control_generation(), 2);
         arbiter.check_agent_dispatch(Some(2))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dispatch_viewer_input_fences_owner_and_generation() -> Result<(), HostError> {
+        let engine = InProcessTestAdapter::new();
+        let nav = engine.open_url(1, "http://example.invalid").await?;
+        let mut arbiter = ControlArbiter::default();
+
+        // Reject when agent owns control.
+        let agent_err = dispatch_viewer_input(
+            &engine,
+            &arbiter,
+            nav.frame_id,
+            0,
+            ViewerInputEvent::PointerMove { x: 10, y: 20 },
+        )
+        .await;
+        assert!(matches!(agent_err, Err(HostError::Unauthorized(_))));
+
+        // Take human control (generation 1).
+        let human_gen = arbiter.request_human_control();
+        let stale_err = dispatch_viewer_input(
+            &engine,
+            &arbiter,
+            nav.frame_id,
+            0,
+            ViewerInputEvent::PointerMove { x: 10, y: 20 },
+        )
+        .await;
+        assert_eq!(
+            stale_err,
+            Err(HostError::StaleControlGeneration {
+                expected: human_gen,
+                actual: 0,
+            })
+        );
+
+        // AckFrame returns Ok(None).
+        assert_eq!(
+            dispatch_viewer_input(
+                &engine,
+                &arbiter,
+                nav.frame_id,
+                human_gen,
+                ViewerInputEvent::AckFrame {
+                    frame_id: nav.frame_id
+                },
+            )
+            .await?,
+            None
+        );
+
+        // Valid events forward cleanly.
+        for event in [
+            ViewerInputEvent::PointerMove { x: 5, y: 6 },
+            ViewerInputEvent::PointerDown {
+                x: 5,
+                y: 6,
+                button: 0,
+            },
+            ViewerInputEvent::PointerUp {
+                x: 5,
+                y: 6,
+                button: 0,
+            },
+            ViewerInputEvent::Wheel { dx: 0.0, dy: 24.0 },
+            ViewerInputEvent::KeyDown {
+                key: "Enter".to_owned(),
+            },
+            ViewerInputEvent::TextInput {
+                text: "ok".to_owned(),
+            },
+        ] {
+            let res =
+                dispatch_viewer_input(&engine, &arbiter, nav.frame_id, human_gen, event).await?;
+            assert!(res.is_some());
+        }
+
+        // Invalid wheel delta and invalid key length are rejected.
+        assert!(matches!(
+            translate_viewer_input(ViewerInputEvent::Wheel {
+                dx: f32::NAN,
+                dy: 0.0
+            }),
+            Err(HostError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            translate_viewer_input(ViewerInputEvent::KeyDown { key: String::new() }),
+            Err(HostError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            translate_viewer_input(ViewerInputEvent::KeyDown {
+                key: "k".repeat(65)
+            }),
+            Err(HostError::InvalidParams(_))
+        ));
         Ok(())
     }
 }
