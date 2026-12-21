@@ -71,7 +71,7 @@ pub fn project_snapshot(
     let mut stack: Vec<(u32, u32, usize)> = vec![(dom.document_slot(), NO_PARENT_SLOT, 1)];
 
     while let Some((slot_idx, parent_slot, depth)) = stack.pop() {
-        if nodes.len() >= cap || depth > MAX_TREE_DEPTH {
+        if nodes.len() >= MAX_NODES_PER_PATCH || depth > MAX_TREE_DEPTH {
             continue;
         }
         let Some(slot) = dom.get(slot_idx) else {
@@ -103,6 +103,8 @@ pub fn project_snapshot(
             );
         }
     }
+
+    let (nodes, _dropped) = crate::project_budget::apply_head_tail_budget(nodes, cap);
 
     WireProjectionPatch {
         frame_id,
@@ -141,7 +143,7 @@ pub fn project_snapshot_with_layout(
     let mut stack: Vec<(u32, u32, usize)> = vec![(dom.document_slot(), NO_PARENT_SLOT, 1)];
 
     while let Some((slot_idx, parent_slot, depth)) = stack.pop() {
-        if nodes.len() >= cap || depth > MAX_TREE_DEPTH {
+        if nodes.len() >= MAX_NODES_PER_PATCH || depth > MAX_TREE_DEPTH {
             continue;
         }
         let Some(slot) = dom.get(slot_idx) else {
@@ -185,6 +187,7 @@ pub fn project_snapshot_with_layout(
         }
     }
 
+    let (nodes, _dropped) = crate::project_budget::apply_head_tail_budget(nodes, cap);
     let vp = layout.viewport();
     let geometry_scroll_deltas = layout.geometry_scroll_deltas(vp.scroll_x, vp.scroll_y);
 
@@ -750,6 +753,26 @@ fn build_wire_entry(
     } else {
         slot.value.clone()
     };
+    let aria_disabled = slot
+        .attr("aria-disabled")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let enabled =
+        matches!(slot.kind, NodeKind::Element { .. }).then_some(!slot.disabled && !aria_disabled);
+    let selected = if slot.attr("selected").is_some()
+        || slot.attr("checked").is_some()
+        || slot
+            .attr("aria-selected")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        Some(true)
+    } else {
+        None
+    };
+    let expanded = match slot.attr("aria-expanded") {
+        Some(v) if v.eq_ignore_ascii_case("true") => Some(true),
+        Some(v) if v.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    };
     WireNodeEntry {
         slot_index: slot.slot_index,
         slot_generation: slot.generation,
@@ -758,5 +781,9 @@ fn build_wire_entry(
         label: accessible_label(dom, slot, label_map),
         value,
         bounds: [0.0, y, 800.0, 20.0],
+        enabled,
+        focused: None,
+        selected,
+        expanded,
     }
 }

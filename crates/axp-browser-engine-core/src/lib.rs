@@ -15,6 +15,7 @@ mod line_break;
 mod multipart;
 mod pdf_viewer;
 mod project;
+mod project_budget;
 mod raster;
 mod shaping_metrics;
 mod storage_engine;
@@ -86,6 +87,7 @@ pub use project::{
     FindPage, FindQuery, NodeSlotRef, find_nodes, find_wire_refs, find_wire_refs_with_layout,
     project_snapshot, project_snapshot_with_layout,
 };
+pub use project_budget::apply_head_tail_budget;
 pub use raster::{
     MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, PaintContext, RasterFrame, render_rgba_with_resources,
 };

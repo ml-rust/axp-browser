@@ -3481,3 +3481,50 @@ async fn unit3_js_dialogs_record_bounded_events_and_auto_dismiss()
     }
     Ok(())
 }
+
+#[test]
+fn unit4_project_state_flags_and_head_tail_budget() {
+    let mut rows = String::new();
+    for i in 0..25 {
+        rows.push_str(&format!("<p>Row {i}</p>"));
+    }
+    let html = format!(
+        r#"<!doctype html><html><body>
+            <button disabled>Locked</button>
+            <button aria-expanded="true">Menu</button>
+            <input type="checkbox" checked>
+            {rows}
+            <button id="footer-submit">Submit</button>
+        </body></html>"#
+    );
+    let dom = axp_browser_engine_core::parse_html_chunked(&html);
+    let patch = axp_browser_engine_core::project_snapshot(&dom, 1, 1, 1, 1, 1, 14);
+    assert_eq!(patch.nodes.len(), 14);
+
+    let locked = patch
+        .nodes
+        .iter()
+        .find(|n| n.label == "Locked")
+        .expect("head Locked button retained");
+    assert_eq!(locked.enabled, Some(false));
+
+    let menu = patch
+        .nodes
+        .iter()
+        .find(|n| n.label == "Menu")
+        .expect("head Menu button retained");
+    assert_eq!(menu.expanded, Some(true));
+
+    let cb = patch
+        .nodes
+        .iter()
+        .find(|n| n.role == "textbox")
+        .expect("head checked input retained");
+    assert_eq!(cb.selected, Some(true));
+
+    assert!(
+        patch.nodes.iter().any(|n| n.label == "Submit"),
+        "tail footer Submit button must survive 80/20 head/tail budget: {:?}",
+        patch.nodes.iter().map(|n| &n.label).collect::<Vec<_>>()
+    );
+}
