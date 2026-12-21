@@ -50,5 +50,7 @@ pub use serve::{resolve_socket_path, run_serve};
 #[cfg(feature = "sync")]
 pub use sync_cli::{SyncAction, SyncArgs, SyncBackendKind, run_sync};
 pub use viewer::{
-    MAX_VIEWER_FRAMES, ViewerSummary, encode_rgba_to_ppm, run_viewer, run_viewer_async,
+    MAX_VIEWER_FRAMES, MAX_VIEWER_INPUT_EVENTS, MAX_VIEWER_INPUT_FILE_BYTES, ViewerSummary,
+    encode_rgba_to_ppm, parse_click_coords, parse_viewer_input_file, parse_viewer_input_str,
+    run_viewer, run_viewer_async, run_viewer_async_with_input, run_viewer_with_input,
 };

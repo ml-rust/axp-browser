@@ -3,10 +3,15 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use axp_browser_present::ViewerInputEvent;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of frames a single `axp-browser viewer` invocation will receive.
 pub const MAX_VIEWER_FRAMES: u32 = 100;
+/// Maximum number of input events a single `axp-browser viewer` invocation will send.
+pub const MAX_VIEWER_INPUT_EVENTS: usize = 256;
+/// Maximum byte size accepted for `--input-events` files.
+pub const MAX_VIEWER_INPUT_FILE_BYTES: u64 = 1_048_576;
 
 /// Compact JSON summary emitted by `axp-browser viewer` after receiving frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +28,9 @@ pub struct ViewerSummary {
     pub byte_len: u64,
     /// Output path where the last frame was written as binary `P6` PPM, if requested.
     pub dumped_to: Option<String>,
+    /// Number of scripted viewer input events transmitted after frame acknowledgment.
+    #[serde(default)]
+    pub input_events_sent: usize,
 }
 
 /// Run the presentation sideband viewer CLI command.
@@ -32,12 +40,30 @@ pub fn run_viewer(
     dump_ppm: Option<PathBuf>,
     max_frames: u32,
 ) -> ExitCode {
+    run_viewer_with_input(sideband, token, dump_ppm, max_frames, Vec::new())
+}
+
+/// Run the presentation sideband viewer CLI command and replay `input_events` after frame acks.
+pub fn run_viewer_with_input(
+    sideband: PathBuf,
+    token: String,
+    dump_ppm: Option<PathBuf>,
+    max_frames: u32,
+    input_events: Vec<ViewerInputEvent>,
+) -> ExitCode {
     if token.is_empty() {
         eprintln!("axp-browser viewer: --token must not be empty");
         return ExitCode::from(2);
     }
     if max_frames == 0 {
         eprintln!("axp-browser viewer: --max-frames must be >= 1");
+        return ExitCode::from(2);
+    }
+    if input_events.len() > MAX_VIEWER_INPUT_EVENTS {
+        eprintln!(
+            "axp-browser viewer: too many input events ({} > {MAX_VIEWER_INPUT_EVENTS})",
+            input_events.len()
+        );
         return ExitCode::from(2);
     }
 
@@ -52,11 +78,12 @@ pub fn run_viewer(
         }
     };
 
-    match runtime.block_on(run_viewer_async(
+    match runtime.block_on(run_viewer_async_with_input(
         &sideband,
         &token,
         dump_ppm.as_deref(),
         max_frames,
+        &input_events,
     )) {
         Ok(summary) => match serde_json::to_string(&summary) {
             Ok(json) => {
@@ -84,14 +111,106 @@ pub async fn run_viewer_async(
     dump_ppm: Option<&Path>,
     max_frames: u32,
 ) -> Result<ViewerSummary, String> {
+    run_viewer_async_with_input(sideband, token, dump_ppm, max_frames, &[]).await
+}
+
+/// Connect to a live `SidebandServer`, receive and ack up to `max_frames` frames,
+/// then send each event in `inputs` over the authenticated sideband channel.
+pub async fn run_viewer_async_with_input(
+    sideband: &Path,
+    token: &str,
+    dump_ppm: Option<&Path>,
+    max_frames: u32,
+    inputs: &[ViewerInputEvent],
+) -> Result<ViewerSummary, String> {
     if token.is_empty() {
         return Err("--token must not be empty".to_owned());
     }
     if max_frames == 0 {
         return Err("--max-frames must be >= 1".to_owned());
     }
+    if inputs.len() > MAX_VIEWER_INPUT_EVENTS {
+        return Err(format!(
+            "too many input events ({} > {MAX_VIEWER_INPUT_EVENTS})",
+            inputs.len()
+        ));
+    }
     let target_frames = max_frames.min(MAX_VIEWER_FRAMES);
-    receive_frames_platform(sideband, token, dump_ppm, target_frames).await
+    receive_frames_platform(sideband, token, dump_ppm, target_frames, inputs).await
+}
+
+/// Parse a `"x,y"` click coordinate string into integer pixel coordinates.
+pub fn parse_click_coords(raw: &str) -> Result<(u32, u32), String> {
+    let (x_str, y_str) = raw
+        .split_once(',')
+        .ok_or_else(|| format!("invalid --click value `{raw}`; expected x,y"))?;
+    if y_str.contains(',') {
+        return Err(format!("invalid --click value `{raw}`; expected x,y"));
+    }
+    let x = x_str
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --click x coordinate in `{raw}`"))?;
+    let y = y_str
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --click y coordinate in `{raw}`"))?;
+    Ok((x, y))
+}
+
+/// Parse a JSON array or JSONL string of [`ViewerInputEvent`] values.
+pub fn parse_viewer_input_str(raw: &str) -> Result<Vec<ViewerInputEvent>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let events: Vec<ViewerInputEvent> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed)
+            .map_err(|err| format!("invalid viewer input JSON array: {err}"))?
+    } else {
+        let mut parsed = Vec::new();
+        for (idx, line) in trimmed.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let event: ViewerInputEvent = serde_json::from_str(line).map_err(|err| {
+                format!(
+                    "invalid viewer input JSONL at line {}: {err}",
+                    idx.saturating_add(1)
+                )
+            })?;
+            parsed.push(event);
+            if parsed.len() > MAX_VIEWER_INPUT_EVENTS {
+                return Err(format!(
+                    "too many viewer input events (max {MAX_VIEWER_INPUT_EVENTS})"
+                ));
+            }
+        }
+        parsed
+    };
+    if events.len() > MAX_VIEWER_INPUT_EVENTS {
+        return Err(format!(
+            "too many viewer input events ({} > {MAX_VIEWER_INPUT_EVENTS})",
+            events.len()
+        ));
+    }
+    Ok(events)
+}
+
+/// Read and parse a size-bounded JSON/JSONL file of [`ViewerInputEvent`] values.
+pub fn parse_viewer_input_file(path: &Path) -> Result<Vec<ViewerInputEvent>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("failed to stat viewer input file {}: {err}", path.display()))?;
+    if meta.len() > MAX_VIEWER_INPUT_FILE_BYTES {
+        return Err(format!(
+            "viewer input file {} exceeds {MAX_VIEWER_INPUT_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let content = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed to read viewer input file {}: {err}", path.display()))?;
+    parse_viewer_input_str(&content)
 }
 
 /// Encode packed RGBA8 pixels into a binary `P6` PPM image buffer.
@@ -131,8 +250,9 @@ async fn receive_frames_platform(
     token: &str,
     dump_ppm: Option<&Path>,
     target_frames: u32,
+    inputs: &[ViewerInputEvent],
 ) -> Result<ViewerSummary, String> {
-    use axp_browser_present::{SidebandClient, ViewerInputEvent};
+    use axp_browser_present::SidebandClient;
     use tokio::net::UnixStream;
 
     let stream = UnixStream::connect(sideband)
@@ -159,6 +279,13 @@ async fn receive_frames_platform(
         last_frame = Some((meta, rgba));
     }
 
+    for event in inputs {
+        client
+            .send_input(event)
+            .await
+            .map_err(|err| format!("failed to send viewer input event: {err}"))?;
+    }
+
     let (meta, rgba) = last_frame.ok_or_else(|| "no frames received".to_owned())?;
     let dumped_to = if let Some(path) = dump_ppm {
         let ppm = encode_rgba_to_ppm(meta.width, meta.height, &rgba)?;
@@ -176,6 +303,7 @@ async fn receive_frames_platform(
         viewport_revision: meta.viewport_revision,
         byte_len: meta.byte_len,
         dumped_to,
+        input_events_sent: inputs.len(),
     })
 }
 
@@ -201,6 +329,7 @@ async fn receive_frames_platform(
     _token: &str,
     _dump_ppm: Option<&Path>,
     _target_frames: u32,
+    _inputs: &[ViewerInputEvent],
 ) -> Result<ViewerSummary, String> {
     Err("axp-browser viewer is only supported on Linux".to_owned())
 }
@@ -223,5 +352,45 @@ mod tests {
         assert!(encode_rgba_to_ppm(0, 1, &[]).is_err());
         assert!(encode_rgba_to_ppm(1, 0, &[]).is_err());
         assert!(encode_rgba_to_ppm(2, 2, &[0u8; 8]).is_err());
+    }
+
+    #[test]
+    fn parses_click_coordinates() {
+        assert_eq!(parse_click_coords("10,20"), Ok((10, 20)));
+        assert_eq!(parse_click_coords(" 0 , 640 "), Ok((0, 640)));
+        assert!(parse_click_coords("10").is_err());
+        assert!(parse_click_coords("10,20,30").is_err());
+        assert!(parse_click_coords("abc,20").is_err());
+        assert!(parse_click_coords("-1,20").is_err());
+    }
+
+    #[test]
+    fn parses_viewer_input_json_and_jsonl() -> Result<(), String> {
+        let evs = vec![
+            ViewerInputEvent::KeyDown {
+                key: "Enter".to_owned(),
+            },
+            ViewerInputEvent::TextInput {
+                text: "hello".to_owned(),
+            },
+        ];
+        let array_json = serde_json::to_string(&evs).map_err(|e| e.to_string())?;
+        assert_eq!(parse_viewer_input_str(&array_json)?, evs);
+
+        let line1 = serde_json::to_string(&evs[0]).map_err(|e| e.to_string())?;
+        let line2 = serde_json::to_string(&evs[1]).map_err(|e| e.to_string())?;
+        let jsonl = format!("{line1}\n\n{line2}\n");
+        assert_eq!(parse_viewer_input_str(&jsonl)?, evs);
+
+        assert!(parse_viewer_input_str("{bad json").is_err());
+        let too_many = vec![
+            ViewerInputEvent::KeyDown {
+                key: "a".to_owned(),
+            };
+            MAX_VIEWER_INPUT_EVENTS + 1
+        ];
+        let too_many_json = serde_json::to_string(&too_many).map_err(|e| e.to_string())?;
+        assert!(parse_viewer_input_str(&too_many_json).is_err());
+        Ok(())
     }
 }

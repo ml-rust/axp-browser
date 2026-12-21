@@ -136,6 +136,18 @@ pub enum Command {
         /// Number of frames to receive and acknowledge (`1..=100`).
         #[arg(long, default_value_t = 1)]
         max_frames: u32,
+        /// Optional JSON array or JSONL file of `ViewerInputEvent` values to replay after frame acks.
+        #[arg(long)]
+        input_events: Option<PathBuf>,
+        /// Key names to send as `KeyDown` events after frame acks.
+        #[arg(long)]
+        send_key: Vec<String>,
+        /// Text payloads to send as `TextInput` events after frame acks.
+        #[arg(long)]
+        send_text: Vec<String>,
+        /// Pixel coordinates (`x,y`) to click (`PointerDown` + `PointerUp`) after frame acks.
+        #[arg(long)]
+        click: Vec<String>,
     },
     /// Extract semantic page content without triggering visual paint or capture.
     Extract {
@@ -384,12 +396,6 @@ fn dispatch_command(command: Command) -> ExitCode {
             mcp,
             mcp_bootstrap_token,
         ),
-        Command::Viewer {
-            sideband,
-            token,
-            dump_ppm,
-            max_frames,
-        } => crate::viewer::run_viewer(sideband, token, dump_ppm, max_frames),
         Command::Extract {
             url,
             format,
@@ -432,8 +438,69 @@ fn dispatch_command(command: Command) -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_viewer(
+    sideband: PathBuf,
+    token: String,
+    dump_ppm: Option<PathBuf>,
+    max_frames: u32,
+    input_events: Option<PathBuf>,
+    send_key: Vec<String>,
+    send_text: Vec<String>,
+    click: Vec<String>,
+) -> ExitCode {
+    let mut events = Vec::new();
+    if let Some(path) = input_events {
+        match crate::viewer::parse_viewer_input_file(&path) {
+            Ok(parsed) => events.extend(parsed),
+            Err(err) => {
+                eprintln!("axp-browser viewer: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    for coord in click {
+        match crate::viewer::parse_click_coords(&coord) {
+            Ok((x, y)) => {
+                events.push(axp_browser_present::ViewerInputEvent::PointerDown { x, y, button: 0 });
+                events.push(axp_browser_present::ViewerInputEvent::PointerUp { x, y, button: 0 });
+            }
+            Err(err) => {
+                eprintln!("axp-browser viewer: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    for key in send_key {
+        events.push(axp_browser_present::ViewerInputEvent::KeyDown { key });
+    }
+    for text in send_text {
+        events.push(axp_browser_present::ViewerInputEvent::TextInput { text });
+    }
+    crate::viewer::run_viewer_with_input(sideband, token, dump_ppm, max_frames, events)
+}
+
 fn dispatch_media(command: Command) -> ExitCode {
     match command {
+        Command::Viewer {
+            sideband,
+            token,
+            dump_ppm,
+            max_frames,
+            input_events,
+            send_key,
+            send_text,
+            click,
+        } => dispatch_viewer(
+            sideband,
+            token,
+            dump_ppm,
+            max_frames,
+            input_events,
+            send_key,
+            send_text,
+            click,
+        ),
         Command::BenchUrl {
             url,
             click,
@@ -660,6 +727,10 @@ mod tests {
                 token: "tok-123".to_owned(),
                 dump_ppm: None,
                 max_frames: 1,
+                input_events: None,
+                send_key: Vec::new(),
+                send_text: Vec::new(),
+                click: Vec::new(),
             }
         );
         let viewer_full = Cli::try_parse_from([
@@ -673,6 +744,14 @@ mod tests {
             "/tmp/frame.ppm",
             "--max-frames",
             "5",
+            "--input-events",
+            "/tmp/events.jsonl",
+            "--send-key",
+            "Enter",
+            "--send-text",
+            "hi",
+            "--click",
+            "10,20",
         ])?;
         assert_eq!(
             viewer_full.command,
@@ -681,6 +760,10 @@ mod tests {
                 token: "tok-123".to_owned(),
                 dump_ppm: Some(PathBuf::from("/tmp/frame.ppm")),
                 max_frames: 5,
+                input_events: Some(PathBuf::from("/tmp/events.jsonl")),
+                send_key: vec!["Enter".to_owned()],
+                send_text: vec!["hi".to_owned()],
+                click: vec!["10,20".to_owned()],
             }
         );
         Ok(())

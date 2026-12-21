@@ -138,6 +138,10 @@ fn viewer_cli_parses_and_rejects_empty_token_or_zero_frames() -> TestResult {
             token: "viewer-token".to_owned(),
             dump_ppm: Some(PathBuf::from("/tmp/axp-viewer.ppm")),
             max_frames: 2,
+            input_events: None,
+            send_key: Vec::new(),
+            send_text: Vec::new(),
+            click: Vec::new(),
         }
     );
 
@@ -286,6 +290,89 @@ async fn viewer_receives_vello_cpu_memfd_frame_and_dumps_p6_ppm() -> TestResult 
         assert_eq!(rgb_px.as_slice(), &rgba_px[..3]);
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn viewer_replays_input_events_after_frame_ack() -> TestResult {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    use axp_browser_bin::run_viewer_async_with_input;
+    use axp_browser_present::{
+        DamageRect, SidebandFrameMeta, SidebandServer, ViewerInputEvent, validate_sideband_dir,
+    };
+    use tokio::net::UnixListener;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("axp-viewer-in-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    validate_sideband_dir(&dir)?;
+
+    let sideband_path = dir.join("sideband.sock");
+    let token = "viewer-input-token".to_owned();
+    let uid = std::fs::metadata("/proc/self")?.uid();
+    let listener = UnixListener::bind(&sideband_path)?;
+    let expected_inputs = vec![
+        ViewerInputEvent::PointerDown {
+            x: 10,
+            y: 20,
+            button: 0,
+        },
+        ViewerInputEvent::PointerUp {
+            x: 10,
+            y: 20,
+            button: 0,
+        },
+        ViewerInputEvent::KeyDown {
+            key: "Enter".to_owned(),
+        },
+        ViewerInputEvent::TextInput {
+            text: "hi".to_owned(),
+        },
+    ];
+    let server_expected = expected_inputs.clone();
+    let server_token = token.clone();
+    let server_task: tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>> =
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut server =
+                SidebandServer::authenticate_viewer(stream, &server_token, uid).await?;
+            let rgba = vec![0u8; 4 * 4 * 4];
+            let meta = SidebandFrameMeta {
+                frame_id: 9,
+                viewport_revision: 1,
+                width: 4,
+                height: 4,
+                damage: DamageRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                },
+                byte_len: u64::try_from(rgba.len())?,
+                devtools: None,
+            };
+            server.send_frame(&meta, &rgba).await?;
+            let ack = server.recv_input().await?;
+            assert_eq!(ack, ViewerInputEvent::AckFrame { frame_id: 9 });
+            let mut received = Vec::with_capacity(server_expected.len());
+            for _ in 0..server_expected.len() {
+                received.push(server.recv_input().await?);
+            }
+            assert_eq!(received, server_expected);
+            Ok(())
+        });
+
+    let summary =
+        run_viewer_async_with_input(&sideband_path, &token, None, 1, &expected_inputs).await?;
+    assert_eq!(summary.frame_id, 9);
+    assert_eq!(summary.input_events_sent, 4);
+    server_task.await?.map_err(|err| err.to_string())?;
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
