@@ -331,7 +331,7 @@ pub(super) fn el_get_last_el_child(
     }
 }
 
-pub(super) fn el_get_child_nodes(
+pub(crate) fn el_get_child_nodes(
     vm: &mut Vm,
     this: JsValue,
     _args: &[JsValue],

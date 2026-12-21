@@ -479,8 +479,24 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
     }
 }
 
-/// Property key string used by `ecmar` for computed `[Symbol.iterator]` access.
-pub const SYMBOL_ITERATOR_KEY: &str = "Symbol(Symbol.iterator)";
+/// Attach a `[Symbol.iterator]` method onto `obj` using the realm's live `Symbol.iterator` key.
+pub fn define_symbol_iterator(vm: &mut Vm, obj: Handle, f: HostMethodFn) -> EcmaResult<()> {
+    let fn_val = vm.alloc_host_method(f)?;
+    if let Some(sym_ctor) = vm.get_global("Symbol")
+        && let Ok(sym_iter) = vm.get_property(sym_ctor, "iterator")
+        && !sym_iter.is_undefined()
+        && let Some(reflect) = vm.get_global("Reflect")
+        && let Ok(set_fn) = vm.get_property(reflect, "set")
+    {
+        let _ = vm.call_value(
+            set_fn,
+            reflect,
+            &[JsValue::from_handle(obj), sym_iter, fn_val],
+        )?;
+        return Ok(());
+    }
+    set_prop(vm, obj, "Symbol(Symbol.iterator)", fn_val)
+}
 
 /// Projection mode for key/value pair iterators (`entries`, `keys`, `values`).
 #[derive(Clone, Copy)]
@@ -560,7 +576,7 @@ pub fn build_pair_iterator(
     };
     let obj = install_host_data_object(vm, vm.object_proto(), state)?;
     define_method(vm, obj, "next", Box::new(pair_iter_next))?;
-    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(iter_return_this))?;
+    define_symbol_iterator(vm, obj, Box::new(iter_return_this))?;
     Ok(JsValue::from_handle(obj))
 }
 
@@ -604,7 +620,7 @@ pub fn build_value_iterator(
     };
     let obj = install_host_data_object(vm, vm.object_proto(), state)?;
     define_method(vm, obj, "next", Box::new(value_iter_next))?;
-    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(iter_return_this))?;
+    define_symbol_iterator(vm, obj, Box::new(iter_return_this))?;
     Ok(JsValue::from_handle(obj))
 }
 

@@ -6,7 +6,7 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
-use crate::js::dom_ranges::append_node_or_fragment;
+use crate::js::dom_ranges::element_append_child_impl;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
     dom_exception, js_null, js_num, js_str, js_undef, type_error,
@@ -328,22 +328,8 @@ pub(crate) fn element_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     let parent = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     for &item in args {
-        if let Some(child) = read_handle_from_value(vm, item) {
-            with_doc_dom(vm, parent.doc_id, |state| {
-                if parent.doc_id == child.doc_id
-                    && state
-                        .dom
-                        .get_checked(parent.slot, parent.generation)
-                        .is_some()
-                    && state
-                        .dom
-                        .get_checked(child.slot, child.generation)
-                        .is_some()
-                    && append_node_or_fragment(&mut state.dom, parent.slot, child.slot)
-                {
-                    state.dom_mutated = true;
-                }
-            })?;
+        if read_handle_from_value(vm, item).is_some() {
+            element_append_child_impl(vm, this, &[item])?;
         } else {
             let text = vm.format_value(item);
             check_string_limit(&text, max_bytes, "append text")?;
@@ -689,5 +675,45 @@ mod tests {
             dom.text_content(out_slot.slot_index),
             "true|true|true|hello/hello|updated|true"
         );
+    }
+
+    #[test]
+    fn shadow_root_append_unpacks_imported_template_content_and_connects_custom_element() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><template id="tpl"><my-leaf>ok</my-leaf><span>two</span></template><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var connected = 0;
+                class MyLeaf extends HTMLElement {
+                    connectedCallback() { connected += 1; }
+                }
+                customElements.define("my-leaf", MyLeaf);
+                var tpl = document.getElementById("tpl");
+                var host = document.getElementById("host");
+                var sr = host.attachShadow({ mode: "open" });
+                var frag = document.importNode(tpl.content, true);
+                sr.append(frag);
+                var tplKept = tpl.content.childNodes.length === 2;
+                var fragDrained = frag.childNodes.length === 0;
+                var srCount = sr.childNodes.length;
+                document.getElementById("out").textContent =
+                    [tplKept, fragDrained, srCount, connected].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval template import into shadowRoot");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true|true|2|1");
     }
 }

@@ -9,9 +9,9 @@ use url::{Url, form_urlencoded};
 
 use crate::js::dom_bridge::check_string_limit;
 use crate::js::ecmar_rt::{
-    PairIterKind, SYMBOL_ITERATOR_KEY, alloc_array, arg, build_pair_iterator, define_accessor,
-    define_method, get_this_data, install_host_data_object, js_bool, js_null, js_num, js_str,
-    js_undef, range_error, type_error,
+    PairIterKind, alloc_array, arg, build_pair_iterator, define_accessor, define_method,
+    define_symbol_iterator, get_this_data, install_host_data_object, js_bool, js_null, js_num,
+    js_str, js_undef, range_error, type_error,
 };
 use crate::js::media_mse::{url_create_object_url, url_revoke_object_url};
 
@@ -322,7 +322,7 @@ fn build_search_params_object(
     define_method(vm, obj, "entries", Box::new(sp_entries))?;
     define_method(vm, obj, "keys", Box::new(sp_keys))?;
     define_method(vm, obj, "values", Box::new(sp_values))?;
-    define_method(vm, obj, SYMBOL_ITERATOR_KEY, Box::new(sp_entries))?;
+    define_symbol_iterator(vm, obj, Box::new(sp_entries))?;
     define_accessor(vm, obj, "size", Some(Box::new(sp_size)), None)?;
     Ok(obj)
 }

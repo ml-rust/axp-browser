@@ -289,12 +289,7 @@ pub(crate) fn element_get_class_list(
     define_method(vm, obj, "entries", Box::new(class_list_entries))?;
     define_method(vm, obj, "keys", Box::new(class_list_keys))?;
     define_method(vm, obj, "values", Box::new(class_list_values))?;
-    define_method(
-        vm,
-        obj,
-        crate::js::ecmar_rt::SYMBOL_ITERATOR_KEY,
-        Box::new(class_list_values),
-    )?;
+    crate::js::ecmar_rt::define_symbol_iterator(vm, obj, Box::new(class_list_values))?;
     Ok(JsValue::from_handle(obj))
 }
 

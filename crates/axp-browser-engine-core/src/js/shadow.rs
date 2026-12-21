@@ -156,6 +156,13 @@ pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> Ecm
         Some(Box::new(element_get_children)),
         None,
     )?;
+    define_accessor(
+        vm,
+        obj,
+        "childNodes",
+        Some(Box::new(crate::js::dom_extras::el_get_child_nodes)),
+        None,
+    )?;
     define_accessor(vm, obj, "mode", Some(Box::new(shadow_get_mode)), None)?;
     define_accessor(vm, obj, "host", Some(Box::new(shadow_get_host)), None)?;
     set_prop(vm, obj, "adoptedStyleSheets", JsValue::from_handle(adopted))?;

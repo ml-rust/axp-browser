@@ -644,3 +644,42 @@ fn table_delete_row(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     })?;
     Ok(js_undef())
 }
+
+fn range_bounding_rect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(start) = crate::js::dom_ranges::read_range(vm, this)?.start_container
+        && let Ok(el) = make_element_object(start, vm)
+        && let Ok(bcr) = crate::js::ecmar_rt::get_prop(vm, el, "getBoundingClientRect")
+        && bcr.as_handle().is_some_and(|h| {
+            matches!(
+                h.kind(),
+                ecmar::HeapKind::Function | ecmar::HeapKind::NativeFn | ecmar::HeapKind::Proxy
+            )
+        })
+        && let Ok(rect) = vm.call_value(bcr, JsValue::from_handle(el), &[])
+        && rect.as_handle().is_some()
+    {
+        return Ok(rect);
+    }
+    Ok(JsValue::from_handle(crate::js::dom_ranges::build_dom_rect(
+        vm, 0.0, 0.0, 8.0, 16.0,
+    )?))
+}
+
+/// Attach `getBoundingClientRect` and `getClientRects` onto a DOM `Range` object.
+pub(super) fn attach_range_rect_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
+    define_method(
+        vm,
+        obj,
+        "getBoundingClientRect",
+        Box::new(range_bounding_rect),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "getClientRects",
+        Box::new(|vm, this, args| {
+            let rect = range_bounding_rect(vm, this, args)?;
+            Ok(JsValue::from_handle(alloc_array(vm, vec![rect])?))
+        }),
+    )
+}

@@ -8,8 +8,8 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::backend::JsFetchResponse;
 use crate::js::ecmar_rt::{
-    PairIterKind, SYMBOL_ITERATOR_KEY, alloc_array, alloc_object, arg, arg_f64, arg_str,
-    build_pair_iterator, define_accessor, define_method, define_readonly_prop, get_this_data,
+    PairIterKind, alloc_array, alloc_object, arg, arg_f64, arg_str, build_pair_iterator,
+    define_accessor, define_method, define_readonly_prop, define_symbol_iterator, get_this_data,
     install_host_data_object, js_bool, js_null, js_num, js_str, make_rejected_promise,
     make_resolved_promise, make_type_error_obj, set_prop, type_error,
 };
@@ -206,12 +206,7 @@ pub(crate) fn attach_fetch_headers_iterators(vm: &mut Vm, obj: Handle) -> EcmaRe
     define_method(vm, obj, "entries", Box::new(fetch_headers_entries))?;
     define_method(vm, obj, "keys", Box::new(fetch_headers_keys))?;
     define_method(vm, obj, "values", Box::new(fetch_headers_values))?;
-    define_method(
-        vm,
-        obj,
-        SYMBOL_ITERATOR_KEY,
-        Box::new(fetch_headers_entries),
-    )?;
+    define_symbol_iterator(vm, obj, Box::new(fetch_headers_entries))?;
     Ok(())
 }
 
