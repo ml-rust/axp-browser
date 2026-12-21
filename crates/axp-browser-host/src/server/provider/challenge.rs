@@ -6,19 +6,37 @@ use axp_browser_ipc::WireNodeEntry;
 ///
 /// Requires compound vendor + challenge cues so normal pages, 403/404 responses, or articles
 /// merely mentioning `"captcha"` return `None`.
+#[cfg(test)]
 pub(super) fn detect_challenge_interstitial(
     url: &str,
     nodes: &[WireNodeEntry],
 ) -> Option<&'static str> {
-    let mut text = String::new();
-    for node in nodes {
-        if !node.label.is_empty() {
-            text.push(' ');
-            text.push_str(&node.label.to_ascii_lowercase());
-        }
-        if !node.role.is_empty() {
-            text.push(' ');
-            text.push_str(&node.role.to_ascii_lowercase());
+    detect_challenge_interstitial_multi(url, &[nodes])
+}
+
+/// Inspect root and child-frame semantic node slices and URL for explicit anti-bot interstitials.
+///
+/// Pre-sizes a single lowercase buffer across all slices to avoid per-node allocations.
+pub(super) fn detect_challenge_interstitial_multi(
+    url: &str,
+    node_slices: &[&[WireNodeEntry]],
+) -> Option<&'static str> {
+    let cap: usize = node_slices
+        .iter()
+        .flat_map(|slice| slice.iter())
+        .map(|node| node.label.len() + node.role.len() + 2)
+        .sum();
+    let mut text = String::with_capacity(cap);
+    for slice in node_slices {
+        for node in *slice {
+            if !node.label.is_empty() {
+                text.push(' ');
+                push_ascii_lower(&mut text, &node.label);
+            }
+            if !node.role.is_empty() {
+                text.push(' ');
+                push_ascii_lower(&mut text, &node.role);
+            }
         }
     }
     let url_lower = url.to_ascii_lowercase();
@@ -39,6 +57,10 @@ pub(super) fn detect_challenge_interstitial(
         return Some("datadome");
     }
     None
+}
+
+fn push_ascii_lower(buf: &mut String, s: &str) {
+    buf.extend(s.chars().map(|c| c.to_ascii_lowercase()));
 }
 
 fn is_cloudflare_turnstile(url_lower: &str, text: &str) -> bool {
@@ -195,6 +217,50 @@ mod tests {
             detect_challenge_interstitial(
                 "https://www.cloudflare.com/",
                 &[node("heading", "Cloudflare powers faster sites")],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn detects_challenges_in_or_split_across_child_frames() {
+        let root_benign = [node("heading", "Checkout")];
+        let child_turnstile = [
+            node("region", "cf-turnstile"),
+            node("checkbox", "Verify you are human"),
+        ];
+        assert_eq!(
+            detect_challenge_interstitial_multi(
+                "https://shop.test/checkout",
+                &[&root_benign, &child_turnstile],
+            ),
+            Some("cloudflare_turnstile")
+        );
+
+        let root_half = [node("checkbox", "I'm not a robot")];
+        let child_half = [node("text", "reCAPTCHA")];
+        assert_eq!(
+            detect_challenge_interstitial_multi(
+                "https://app.test/login",
+                &[&root_half, &child_half],
+            ),
+            Some("recaptcha")
+        );
+
+        let child_hcaptcha = [node("region", "hCaptcha verify you are human")];
+        assert_eq!(
+            detect_challenge_interstitial_multi(
+                "https://app.test/signup",
+                &[&root_benign, &child_hcaptcha],
+            ),
+            Some("hcaptcha")
+        );
+
+        let child_benign = [node("button", "Pay now")];
+        assert_eq!(
+            detect_challenge_interstitial_multi(
+                "https://shop.test/checkout",
+                &[&root_benign, &child_benign],
             ),
             None
         );

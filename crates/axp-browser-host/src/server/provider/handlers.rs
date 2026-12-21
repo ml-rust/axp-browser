@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireObservation};
+use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireNodeEntry, WireObservation, WireProjectionPatch};
 use axp_browser_proto::{
     ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_CLOSE, BROWSER_FIND, BROWSER_OBSERVE,
     BROWSER_OPEN, BROWSER_WAIT, ModalityKind,
@@ -26,7 +26,7 @@ use crate::server::provider::fill_secret::{
 use crate::server::provider::observe_cache::{
     apply_head_tail_budget, cache_if_patch, fetch_cached_observation, fetch_child_observations,
     fetch_consistent_observation, fetch_subtree_find_refs, format_observed_node_json,
-    invalidate_frame_cache,
+    invalidate_frame_cache, seal_child_patch_nodes,
 };
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u32, optional_u64, require_str,
@@ -168,7 +168,7 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
         }
     };
 
-    let mut extra_nodes: Vec<Value> = Vec::new();
+    let mut child_patches: Vec<WireProjectionPatch> = Vec::new();
     if since_cursor.is_none()
         && let WireObservation::Patch(_) = &observation
     {
@@ -181,23 +181,7 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
             fetch_child_observations(state, tab_id, child_ids, max_nodes, consistency).await
         {
             if let WireObservation::Patch(patch) = child_obs {
-                for node in &patch.nodes {
-                    if let Ok(opaque_ref) = state.seal_ref(
-                        tab_id,
-                        patch.frame_id,
-                        patch.origin_id,
-                        patch.document_epoch,
-                        node.slot_index,
-                        node.slot_generation,
-                    ) {
-                        extra_nodes.push(format_observed_node_json(
-                            opaque_ref,
-                            patch.frame_id,
-                            patch.origin_id,
-                            node,
-                        ));
-                    }
-                }
+                child_patches.push(patch);
             }
         }
     }
@@ -206,7 +190,7 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
         state,
         &tab,
         observation,
-        extra_nodes,
+        child_patches,
         max_nodes as usize,
         settled_flag,
     )
@@ -285,7 +269,7 @@ async fn format_observe_output<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab: &TabRecord,
     observation: WireObservation,
-    extra_nodes: Vec<Value>,
+    child_patches: Vec<WireProjectionPatch>,
     max_nodes: usize,
     settled_flag: Option<bool>,
 ) -> Result<InProcessOutput, AxpError> {
@@ -335,10 +319,14 @@ async fn format_observe_output<A: EngineAdapter + 'static>(
                     Some(patch.cursor),
                 )
                 .await;
-            let challenge_kind = crate::server::provider::challenge::detect_challenge_interstitial(
-                &tab.url,
-                &patch.nodes,
-            );
+            let mut slices: Vec<&[WireNodeEntry]> = Vec::with_capacity(1 + child_patches.len());
+            slices.push(&patch.nodes);
+            slices.extend(child_patches.iter().map(|p| p.nodes.as_slice()));
+            let challenge_kind =
+                crate::server::provider::challenge::detect_challenge_interstitial_multi(
+                    &tab.url, &slices,
+                );
+            let extra_nodes = seal_child_patch_nodes(state, tab_id, &child_patches);
             let mut nodes = Vec::with_capacity(patch.nodes.len() + extra_nodes.len());
             for node in &patch.nodes {
                 let opaque_ref = state

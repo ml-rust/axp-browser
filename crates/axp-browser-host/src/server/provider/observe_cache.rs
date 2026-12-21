@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axp_browser_ipc::{WireNodeEntry, WireNodeRef, WireObservation};
+use axp_browser_ipc::{WireNodeEntry, WireNodeRef, WireObservation, WireProjectionPatch};
 use axp_core::Error as AxpError;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -37,6 +37,36 @@ pub(super) fn format_observed_node_json(
         "selected": node.selected,
         "expanded": node.expanded,
     })
+}
+
+/// Seal child-frame patch nodes into JSON entries, skipping frames that fail to seal.
+pub(super) fn seal_child_patch_nodes<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab_id: u64,
+    child_patches: &[WireProjectionPatch],
+) -> Vec<Value> {
+    let total: usize = child_patches.iter().map(|p| p.nodes.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for patch in child_patches {
+        for node in &patch.nodes {
+            if let Ok(opaque_ref) = state.seal_ref(
+                tab_id,
+                patch.frame_id,
+                patch.origin_id,
+                patch.document_epoch,
+                node.slot_index,
+                node.slot_generation,
+            ) {
+                out.push(format_observed_node_json(
+                    opaque_ref,
+                    patch.frame_id,
+                    patch.origin_id,
+                    node,
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Fetch child-frame observations concurrently with [`CHILD_FRAME_TIMEOUT`] per frame.

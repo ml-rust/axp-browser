@@ -775,4 +775,196 @@ mod tests {
         assert_eq!(query_val["rows"].as_array().map(Vec::len), Some(2));
         Ok(())
     }
+
+    struct ChallengeChildAdapter;
+
+    impl EngineAdapter for ChallengeChildAdapter {
+        async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
+            Ok(NavigatedState {
+                tab_id,
+                frame_id: 1,
+                origin_id: 1,
+                document_epoch: 1,
+                url: url.to_owned(),
+            })
+        }
+        async fn navigate(
+            &self,
+            tab_id: u64,
+            _f: u64,
+            url: &str,
+        ) -> Result<NavigatedState, HostError> {
+            self.open_url(tab_id, url).await
+        }
+        async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
+            Ok(WatermarkState {
+                frame_id,
+                document_epoch: 1,
+                mutation_seq: 1,
+                cursor: 1,
+            })
+        }
+        async fn wait_settled(
+            &self,
+            frame_id: u64,
+            _q: u64,
+            _m: u64,
+        ) -> Result<SettledState, HostError> {
+            Ok(SettledState {
+                frame_id,
+                document_epoch: 1,
+                mutation_seq: 1,
+                cursor: 1,
+                settled: true,
+            })
+        }
+        async fn observe(
+            &self,
+            frame_id: u64,
+            _since: Option<u64>,
+            _max: u32,
+        ) -> Result<WireObservation, HostError> {
+            let (origin_id, nodes) = if frame_id == 1 {
+                (
+                    1,
+                    vec![WireNodeEntry {
+                        slot_index: 1,
+                        slot_generation: 1,
+                        parent_slot: NO_PARENT_SLOT,
+                        role: "heading".to_owned(),
+                        label: "Checkout".to_owned(),
+                        value: None,
+                        bounds: [0.0, 0.0, 100.0, 20.0],
+                        enabled: Some(true),
+                        focused: Some(false),
+                        selected: None,
+                        expanded: None,
+                    }],
+                )
+            } else {
+                (
+                    2,
+                    vec![
+                        WireNodeEntry {
+                            slot_index: 1,
+                            slot_generation: 1,
+                            parent_slot: NO_PARENT_SLOT,
+                            role: "region".to_owned(),
+                            label: "cf-turnstile".to_owned(),
+                            value: None,
+                            bounds: [0.0, 0.0, 100.0, 40.0],
+                            enabled: Some(true),
+                            focused: Some(false),
+                            selected: None,
+                            expanded: None,
+                        },
+                        WireNodeEntry {
+                            slot_index: 2,
+                            slot_generation: 1,
+                            parent_slot: 1,
+                            role: "checkbox".to_owned(),
+                            label: "Verify you are human".to_owned(),
+                            value: None,
+                            bounds: [0.0, 0.0, 20.0, 20.0],
+                            enabled: Some(true),
+                            focused: Some(false),
+                            selected: Some(false),
+                            expanded: None,
+                        },
+                    ],
+                )
+            };
+            Ok(WireObservation::Patch(WireProjectionPatch {
+                frame_id,
+                origin_id,
+                document_epoch: 1,
+                cursor: 1,
+                mutation_seq: 1,
+                is_snapshot: true,
+                nodes,
+                removed_slots: Vec::new(),
+                geometry_scroll_deltas: Vec::new(),
+            }))
+        }
+        async fn find(
+            &self,
+            _frame_id: u64,
+            _q: &str,
+            _l: u32,
+        ) -> Result<Vec<WireNodeRef>, HostError> {
+            Ok(Vec::new())
+        }
+        async fn act(&self, _req: ActRequest) -> Result<ActionResult, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+        async fn push_control_generation(&self, g: u64) -> Result<u64, HostError> {
+            Ok(g)
+        }
+        async fn capture(&self, _f: u64, _w: u32, _h: u32) -> Result<CaptureResult, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+        async fn send_input(&self, _f: u64, _e: WireInputEvent) -> Result<InputResult, HostError> {
+            Err(HostError::FaultInjected("unused".to_owned()))
+        }
+        async fn query_devtools(&self, _f: u64) -> Result<DevToolsSnapshot, HostError> {
+            Ok(DevToolsSnapshot::default())
+        }
+        async fn close(&self, _t: u64) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn observe_detects_challenge_in_child_iframe() -> Result<(), Box<dyn std::error::Error>> {
+        let state = Arc::new(BrowserServerState::with_options(
+            Arc::new(ChallengeChildAdapter),
+            BrowserServerOptions {
+                enforce_agent_grants: false,
+                ..BrowserServerOptions::default()
+            },
+        )?);
+        let opened = handle_open(&state, &json!({ "url": "https://shop.test/checkout" })).await?;
+        let tab_id = opened.result.ok_or("missing open result")?["tab_id"]
+            .as_u64()
+            .ok_or("missing tab_id")?;
+        if let Ok(mut tree) = state.frame_tree.lock() {
+            tree.attach_child_frame(
+                2,
+                FrameEntry {
+                    tab_id,
+                    parent_frame_id: Some(1),
+                    renderer_pid: 9010,
+                    origin_id: 2,
+                    document_epoch: 1,
+                    surface_id: None,
+                    parent_clip_rect: RectF32 {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 100.0,
+                        height: 100.0,
+                    },
+                    transform_2d: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    z_order: 1,
+                    visible: true,
+                },
+            )?;
+        }
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+        let obs_val = handle_observe(&state, &json!({ "tab_id": tab_id }), ctx)
+            .await?
+            .result
+            .ok_or("missing observe result")?;
+        assert_eq!(obs_val["challenge_detected"], true);
+        assert_eq!(obs_val["challenge_kind"], "cloudflare_turnstile");
+        Ok(())
+    }
 }
