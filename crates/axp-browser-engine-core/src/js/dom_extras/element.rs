@@ -17,6 +17,7 @@ use crate::js::element::{
 };
 use crate::js::iframe::with_doc_dom;
 use crate::js::iframe_lifecycle::is_callable;
+use crate::js::observer::record_attribute_mutation;
 
 use super::node_ops::{
     el_clone_node, el_compare_document_position, el_contains, el_insert_adjacent_html,
@@ -170,6 +171,12 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "setAttributeNS",
         Box::new(element_set_attribute_ns),
     )?;
+    define_stateless_method(
+        vm,
+        proto,
+        "removeAttributeNode",
+        element_remove_attribute_node,
+    )?;
     define_method(vm, proto, "hasAttribute", Box::new(el_has_attribute))?;
     define_method(vm, proto, "querySelector", Box::new(el_query_selector))?;
     define_method(
@@ -253,6 +260,45 @@ fn element_set_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
         }
     })?;
     Ok(js_undef())
+}
+
+/// Implementation of `Element.prototype.removeAttributeNode(attrNode)`.
+pub(crate) fn element_remove_attribute_node(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let attr_val = arg(args, 0);
+    let attr_obj = attr_val
+        .as_handle()
+        .ok_or_else(|| type_error("removeAttributeNode requires an Attr object"))?;
+    let name_val = get_prop(vm, attr_obj, "name")?;
+    let name = vm.format_value(name_val);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&name, max_bytes, "attribute name")?;
+    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
+        if handle.slot == state.dom.document_slot() {
+            return Err("cannot remove attribute on document node");
+        }
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+            && node.remove_attr(&name)
+        {
+            state.dom_mutated = true;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    let removed = outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))?;
+    if !removed {
+        return Err(dom_exception(
+            "NotFoundError",
+            "attribute node is not owned by this element",
+        ));
+    }
+    record_attribute_mutation(vm, handle, &name);
+    Ok(attr_val)
 }
 
 fn element_get_first_child(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -830,6 +876,49 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "true|false|true|http://www.w3.org/1999/xhtml|http://www.w3.org/2000/svg|http://www.w3.org/2000/svg|http://www.w3.org/1999/xhtml|http://www.w3.org/1998/Math/MathML|true|true"
+        );
+    }
+
+    #[test]
+    fn remove_attribute_node_removes_attr_and_returns_node() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="el" data-x="1"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var el = document.getElementById("el");
+                var attr = { name: "data-x", value: "1" };
+                var returned = el.removeAttributeNode(attr);
+                var missingThrew = false;
+                try {
+                    el.removeAttributeNode(attr);
+                } catch (e) {
+                    missingThrew = true;
+                }
+                document.getElementById("out").textContent = [
+                    returned === attr,
+                    el.hasAttribute("data-x"),
+                    el.getAttribute("data-x") === null,
+                    missingThrew,
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval removeAttributeNode");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|false|true|true"
         );
     }
 }
