@@ -15,8 +15,8 @@ pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_appen
 use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object_with_proto, arg_bool, arg_f64, arg_str, define_accessor,
-    define_method, define_stateless_method, dom_exception, get_this_data, get_vm_data, js_bool,
-    js_num, js_str, set_prop, set_vm_data, type_error,
+    define_stateless_method, dom_exception, get_this_data, get_vm_data, js_bool, js_num, js_str,
+    set_prop, set_vm_data, type_error,
 };
 use crate::js::events::{
     dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
@@ -148,84 +148,47 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
     Ok(protos)
 }
 
-const STANDARD_EVENT_HANDLER_PROPS: &[&str] = &[
-    "onclick",
-    "ondblclick",
-    "onmousedown",
-    "onmouseup",
-    "onmousemove",
-    "onmouseover",
-    "onmouseout",
-    "onmouseenter",
-    "onmouseleave",
-    "onkeydown",
-    "onkeyup",
-    "onkeypress",
-    "oninput",
-    "onchange",
-    "onsubmit",
-    "onreset",
-    "onfocus",
-    "onblur",
-    "onfocusin",
-    "onfocusout",
-    "onscroll",
-    "onwheel",
-    "onload",
-    "onerror",
-    "onresize",
-    "oncontextmenu",
-    "onpointerdown",
-    "onpointerup",
-    "onpointermove",
-    "ontouchstart",
-    "ontouchmove",
-    "ontouchend",
-    "onanimationend",
-    "ontransitionend",
-    "onhashchange",
-    "onpopstate",
-    "onselectionchange",
-    "oncopy",
-    "oncut",
-    "onpaste",
-];
+const STANDARD_EVENT_HANDLER_PROPS: &str = "\
+    onclick ondblclick onmousedown onmouseup onmousemove onmouseover onmouseout \
+    onmouseenter onmouseleave onkeydown onkeyup onkeypress oninput onchange onsubmit \
+    onreset onfocus onblur onfocusin onfocusout onscroll onwheel onload onerror onresize \
+    oncontextmenu onpointerdown onpointerup onpointermove ontouchstart ontouchmove \
+    ontouchend onanimationend ontransitionend onhashchange onpopstate onselectionchange \
+    oncopy oncut onpaste";
 
 fn attach_html_element_event_handlers(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    for &name in STANDARD_EVENT_HANDLER_PROPS {
+    for name in STANDARD_EVENT_HANDLER_PROPS.split_ascii_whitespace() {
         set_prop(vm, proto, name, JsValue::null())?;
     }
     Ok(())
 }
 
 fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    define_method(vm, proto, "getAttribute", Box::new(element_get_attribute))?;
-    define_method(
-        vm,
-        proto,
-        "getAttributeNames",
-        Box::new(element_get_attribute_names),
-    )?;
-    define_stateless_method(vm, proto, "setAttribute", element_set_attribute)?;
-    define_method(
-        vm,
-        proto,
-        "removeAttribute",
-        Box::new(element_remove_attribute),
-    )?;
-    define_method(vm, proto, "getText", Box::new(element_get_text))?;
-    define_method(vm, proto, "setText", Box::new(element_set_text))?;
-    define_method(vm, proto, "getValue", Box::new(element_get_value))?;
-    define_method(vm, proto, "setValue", Box::new(element_set_value))?;
-    define_method(vm, proto, "isDisabled", Box::new(element_is_disabled))?;
-    define_method(vm, proto, "setDisabled", Box::new(element_set_disabled))?;
-    define_method(vm, proto, "remove", Box::new(element_remove))?;
-    define_stateless_method(vm, proto, "click", element_click)?;
-    define_method(vm, proto, "submit", Box::new(element_submit))?;
-    define_stateless_method(vm, proto, "attachShadow", element_attach_shadow)?;
-    define_method(vm, proto, "getContext", Box::new(element_get_context))?;
-    define_method(vm, proto, "matches", Box::new(element_matches))?;
-    define_method(vm, proto, "closest", Box::new(element_closest))?;
+    type MethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+    let methods: &[(&str, MethodFn)] = &[
+        ("getAttribute", element_get_attribute),
+        ("getAttributeNames", element_get_attribute_names),
+        ("hasAttributes", element_has_attributes),
+        ("setAttribute", element_set_attribute),
+        ("removeAttribute", element_remove_attribute),
+        ("toggleAttribute", element_toggle_attribute),
+        ("getText", element_get_text),
+        ("setText", element_set_text),
+        ("getValue", element_get_value),
+        ("setValue", element_set_value),
+        ("isDisabled", element_is_disabled),
+        ("setDisabled", element_set_disabled),
+        ("remove", element_remove),
+        ("click", element_click),
+        ("submit", element_submit),
+        ("attachShadow", element_attach_shadow),
+        ("getContext", element_get_context),
+        ("matches", element_matches),
+        ("closest", element_closest),
+    ];
+    for &(name, func) in methods {
+        define_stateless_method(vm, proto, name, func)?;
+    }
     Ok(())
 }
 
@@ -429,6 +392,19 @@ fn element_get_attribute_names(
     Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
+fn element_has_attributes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(handle) = read_element_handle(vm, this) else {
+        return Ok(js_bool(false));
+    };
+    let has = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_some_and(|node| !node.attrs.is_empty())
+    })?;
+    Ok(js_bool(has))
+}
+
 fn element_get_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let name = arg_str(vm, args, 0);
@@ -466,6 +442,44 @@ fn element_set_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         record_attribute_mutation(vm, handle, &name);
     }
     Ok(JsValue::undefined())
+}
+
+fn element_toggle_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let name = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&name, max_bytes, "attribute name")?;
+    let force = args
+        .get(1)
+        .filter(|v| !v.is_undefined())
+        .map(|v| vm.is_truthy(*v));
+    let (present, changed) = with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state
+            .dom
+            .get_mut(handle.slot)
+            .filter(|n| n.generation == handle.generation)
+        else {
+            return (false, false);
+        };
+        let has = node.attr(&name).is_some();
+        let add = force.unwrap_or(!has);
+        let changed = if add && !has {
+            node.set_attr(&name, String::new());
+            true
+        } else if !add && has {
+            node.remove_attr(&name)
+        } else {
+            false
+        };
+        if changed {
+            state.dom_mutated = true;
+        }
+        (add, changed)
+    })?;
+    if changed {
+        record_attribute_mutation(vm, handle, &name);
+    }
+    Ok(js_bool(present))
 }
 
 fn element_get_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

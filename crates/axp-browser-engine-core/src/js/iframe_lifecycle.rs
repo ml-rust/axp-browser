@@ -529,9 +529,59 @@ pub(crate) fn with_child_frame_globals<T>(
         JsValue::from_handle(child_doc),
         child_loc,
     )?;
+    let synced = sync_child_globals_enter(vm, child_win, Vec::new());
     let res = f(vm);
+    let _ = vm.drain_microtasks();
+    sync_child_globals_exit(vm, synced);
     restore_window_globals(vm, saved);
     res.map(Some)
+}
+
+struct SyncedChildGlobals {
+    child_win: Handle,
+    entries: Vec<(String, Option<JsValue>, Option<JsValue>)>,
+    decl_names: Vec<String>,
+}
+
+fn sync_child_globals_enter(
+    vm: &mut Vm,
+    child_win: Handle,
+    decl_names: Vec<String>,
+) -> SyncedChildGlobals {
+    let child_keys = collect_child_win_keys(vm, child_win);
+    let mut entries = Vec::with_capacity(child_keys.len() + decl_names.len());
+    for key in child_keys {
+        let prev = vm.get_global(&key);
+        let child_val = get_prop(vm, child_win, &key).ok();
+        if let Some(v) = child_val {
+            vm.set_global(key.clone(), v);
+        }
+        entries.push((key, prev, child_val));
+    }
+    for name in &decl_names {
+        if !entries.iter().any(|(k, _, _)| k == name) {
+            entries.push((name.clone(), vm.get_global(name), None));
+        }
+    }
+    SyncedChildGlobals {
+        child_win,
+        entries,
+        decl_names,
+    }
+}
+
+fn sync_child_globals_exit(vm: &mut Vm, synced: SyncedChildGlobals) {
+    let child_win_val = JsValue::from_handle(synced.child_win);
+    for (key, prev, pushed) in synced.entries {
+        if let Some(after) = vm.get_global(&key)
+            && (synced.decl_names.contains(&key) || pushed != Some(after))
+        {
+            let _ = vm.set_property(child_win_val, &key, after);
+        }
+        if let Some(prev_val) = prev {
+            vm.set_global(key, prev_val);
+        }
+    }
 }
 
 fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<String> {
@@ -560,22 +610,7 @@ pub(crate) fn eval_child_script_in_context(
     let child_win = get_or_create_child_window(vm, iframe_slot, generation)?;
     let child_doc = get_or_create_child_document(vm, iframe_slot, generation)?;
     let child_loc = get_prop(vm, child_win, "location")?;
-    let child_keys = collect_child_win_keys(vm, child_win);
     let decl_names = extract_top_level_decls(source);
-    let mut synced: Vec<(String, Option<JsValue>, Option<JsValue>)> = Vec::new();
-    for key in child_keys {
-        let prev = vm.get_global(&key);
-        let child_val = get_prop(vm, child_win, &key).ok();
-        if let Some(v) = child_val {
-            vm.set_global(key.clone(), v);
-        }
-        synced.push((key, prev, child_val));
-    }
-    for name in &decl_names {
-        if !synced.iter().any(|(k, _, _)| k == name) {
-            synced.push((name.clone(), vm.get_global(name), None));
-        }
-    }
     let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(iframe_slot))?;
     let saved = swap_window_globals(
         vm,
@@ -584,17 +619,10 @@ pub(crate) fn eval_child_script_in_context(
         JsValue::from_handle(child_doc),
         child_loc,
     )?;
+    let synced = sync_child_globals_enter(vm, child_win, decl_names);
     let result = vm.eval_source(source);
-    for (key, prev, pushed) in synced {
-        if let Some(after) = vm.get_global(&key)
-            && (decl_names.contains(&key) || pushed != Some(after))
-        {
-            let _ = vm.set_property(JsValue::from_handle(child_win), &key, after);
-        }
-        if let Some(prev_val) = prev {
-            vm.set_global(key, prev_val);
-        }
-    }
+    let _ = vm.drain_microtasks();
+    sync_child_globals_exit(vm, synced);
     restore_window_globals(vm, saved);
     result
 }
@@ -631,8 +659,11 @@ pub(crate) fn eval_child_module_in_context(
         child_loc,
     )
     .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    let synced = sync_child_globals_enter(vm, child_win, Vec::new());
     let result =
         evaluate_module_source_with_loader(source, Some(entry_url), loader, shared, vm, watchdog);
+    let _ = vm.drain_microtasks();
+    sync_child_globals_exit(vm, synced);
     restore_window_globals(vm, saved);
     result
 }
