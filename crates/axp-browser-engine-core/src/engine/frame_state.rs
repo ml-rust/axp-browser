@@ -770,7 +770,7 @@ pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOut
     if !outcome.canvas_frames.is_empty() {
         frame.canvas_frames = outcome.canvas_frames.clone();
     }
-    if outcome.dom_mutated || outcome.scroll_to.is_some() || canvas_changed {
+    if outcome.dom_mutated {
         let interaction = frame.interaction_state();
         frame.styles = compute_styles_with_state(
             &frame.dom,
@@ -778,7 +778,11 @@ pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOut
             &frame.cosmetic_selectors,
             &interaction,
         );
+    }
+    if outcome.dom_mutated || outcome.scroll_to.is_some() {
         frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+    }
+    if outcome.dom_mutated || outcome.scroll_to.is_some() || canvas_changed {
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
     }

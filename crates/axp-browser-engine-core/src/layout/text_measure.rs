@@ -114,6 +114,19 @@ pub fn wrap_text_lines<'a>(
     font_px: f32,
     max_width: f64,
 ) -> Vec<&'a str> {
+    wrap_text_lines_with_widths(font, text, font_px, max_width, false)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
+}
+
+fn wrap_text_lines_with_widths<'a>(
+    font: Option<&FontRef<'_>>,
+    text: &'a str,
+    font_px: f32,
+    max_width: f64,
+    measure_unbounded: bool,
+) -> Vec<(&'a str, f32)> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -123,11 +136,16 @@ pub fn wrap_text_lines<'a>(
     for para in text.split('\n') {
         let trimmed_para = para.trim_end_matches('\r');
         if trimmed_para.is_empty() {
-            lines.push(trimmed_para);
+            lines.push((trimmed_para, 0.0));
             continue;
         }
         if unbounded {
-            lines.push(trimmed_para);
+            let w = if measure_unbounded {
+                measure_line_width(font, trimmed_para, font_px)
+            } else {
+                0.0
+            };
+            lines.push((trimmed_para, w));
             continue;
         }
         wrap_paragraph(font, trimmed_para, font_px, max_width, &mut lines);
@@ -139,12 +157,14 @@ fn char_advance_for_wrap(font: Option<&FontRef<'_>>, ch: char, font_px: f32) -> 
     if !font_px.is_finite() || font_px <= 0.0 {
         return 0.0;
     }
-    let mut buf = [0u8; 4];
-    let s = ch.encode_utf8(&mut buf);
-    if needs_shaping(s) {
-        let missing = font.is_none_or(|f| f.charmap().map(ch).is_none_or(|g| g.to_u32() == 0));
-        if missing {
-            return estimate_char_advance(ch, font_px);
+    if !ch.is_ascii() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        if needs_shaping(s) {
+            let missing = font.is_none_or(|f| f.charmap().map(ch).is_none_or(|g| g.to_u32() == 0));
+            if missing {
+                return estimate_char_advance(ch, font_px);
+            }
         }
     }
     char_advance(font, ch, font_px)
@@ -155,12 +175,14 @@ fn wrap_paragraph<'a>(
     para: &'a str,
     font_px: f32,
     max_width: f64,
-    out: &mut Vec<&'a str>,
+    out: &mut Vec<(&'a str, f32)>,
 ) {
     let mut line_start = 0usize;
     let mut line_width = 0.0f64;
+    let mut non_ws_width = 0.0f64;
     let mut last_break_end: Option<usize> = None;
     let mut last_break_next: Option<usize> = None;
+    let mut last_break_width = 0.0f64;
     let iter = para.char_indices().peekable();
 
     for (byte_idx, ch) in iter {
@@ -171,7 +193,7 @@ fn wrap_paragraph<'a>(
             if let (Some(brk_end), Some(brk_next)) = (last_break_end, last_break_next) {
                 let slice = para[line_start..brk_end].trim_end();
                 if !slice.is_empty() {
-                    out.push(slice);
+                    out.push((slice, last_break_width as f32));
                 }
                 line_start = brk_next;
                 line_width = f64::from(measure_line_width(
@@ -184,20 +206,24 @@ fn wrap_paragraph<'a>(
                 if ch.is_ascii_whitespace() {
                     line_start = byte_idx + ch_len;
                     line_width = 0.0;
+                    non_ws_width = 0.0;
                     continue;
                 }
                 if line_width + adv > max_width && byte_idx > line_start {
-                    out.push(&para[line_start..byte_idx]);
+                    out.push((&para[line_start..byte_idx], line_width as f32));
                     line_start = byte_idx;
                     line_width = adv;
+                    non_ws_width = adv;
                 } else {
                     line_width += adv;
+                    non_ws_width = line_width;
                 }
                 continue;
             }
-            out.push(&para[line_start..byte_idx]);
+            out.push((&para[line_start..byte_idx], line_width as f32));
             line_start = byte_idx;
             line_width = adv;
+            non_ws_width = if ch.is_ascii_whitespace() { 0.0 } else { adv };
             last_break_end = None;
             last_break_next = None;
             continue;
@@ -207,17 +233,19 @@ fn wrap_paragraph<'a>(
             if last_break_end.is_none() || line_width > 0.0 {
                 last_break_end = Some(byte_idx);
                 last_break_next = Some(byte_idx + ch_len);
+                last_break_width = non_ws_width;
             }
             line_width += adv;
         } else {
             line_width += adv;
+            non_ws_width = line_width;
         }
     }
 
     if line_start < para.len() {
         let tail = para[line_start..].trim_end();
         if !tail.is_empty() {
-            out.push(tail);
+            out.push((tail, non_ws_width as f32));
         }
     }
 }
@@ -271,14 +299,11 @@ pub fn measure_text_block(
         Some(w) if w.is_finite() && w > 0.0 => f64::from(w),
         _ => f64::INFINITY,
     };
-    let lines = wrap_text_lines(font, text, font_px, max_w);
+    let lines = wrap_text_lines_with_widths(font, text, font_px, max_w, true);
     if lines.is_empty() {
         return (0.0, lh);
     }
-    let width = lines
-        .iter()
-        .map(|line| measure_line_width(font, line, font_px))
-        .fold(0.0f32, f32::max);
+    let width = lines.iter().map(|(_, w)| *w).fold(0.0f32, f32::max);
     let height = (lines.len() as f32) * lh;
     (width, height)
 }
