@@ -251,7 +251,7 @@ impl CoreRenderer {
         let resolved_url = resolve_url_against_base(&frame.url, &raw_url);
         let resolved_no_frag = strip_url_fragment(&resolved_url);
         let raw_no_frag = strip_url_fragment(&raw_url);
-        let matching_slots: Vec<(u32, u32)> = frame
+        let matching_slots: Vec<(u32, u32, String)> = frame
             .dom
             .iter_slots()
             .filter_map(|slot| {
@@ -268,11 +268,11 @@ impl CoreRenderer {
                 let slot_resolved = resolve_url_against_base(&frame.url, src);
                 (strip_url_fragment(&slot_resolved) == resolved_no_frag
                     || strip_url_fragment(src) == raw_no_frag)
-                    .then_some((slot.slot_index, slot.generation))
+                    .then_some((slot.slot_index, slot.generation, slot_resolved))
             })
             .collect();
 
-        for (iframe_slot, generation) in matching_slots {
+        for (iframe_slot, generation, slot_resolved) in matching_slots {
             let loaded = frame.child_frames.get(&iframe_slot).is_some_and(|c| {
                 c.generation == generation
                     && c.loaded
@@ -285,25 +285,32 @@ impl CoreRenderer {
             if loaded || pending {
                 continue;
             }
+            let effective_url = if !resolved_url.contains('#')
+                && let Some(frag_idx) = slot_resolved.find('#')
+            {
+                format!("{resolved_url}{}", &slot_resolved[frag_idx..])
+            } else {
+                resolved_url.clone()
+            };
             let child_dom = parse_html_chunked(html);
-            let manifest = collect_ordered_scripts(&child_dom, &resolved_url);
+            let manifest = collect_ordered_scripts(&child_dom, &effective_url);
             frame.child_frames.insert(
                 iframe_slot,
                 ChildFrameDoc {
                     dom: child_dom,
-                    url: resolved_url.clone(),
+                    url: effective_url.clone(),
                     generation,
                     loaded: false,
                     write_buf: String::new(),
                 },
             );
             let missing_scripts =
-                collect_iframe_missing_scripts(frame, &manifest.entries, &resolved_url, max_hints);
+                collect_iframe_missing_scripts(frame, &manifest.entries, &effective_url, max_hints);
             frame.pending_iframes.insert(
                 iframe_slot,
                 PendingIframeLoad {
                     generation,
-                    resolved_url: resolved_url.clone(),
+                    resolved_url: effective_url,
                     pending_script_urls: missing_scripts,
                     pending_script_order: manifest.entries,
                 },
