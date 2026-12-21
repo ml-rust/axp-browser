@@ -3570,3 +3570,97 @@ fn unit6_resize_observer_delivers_entries_and_honors_unobserve_disconnect()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn engine_drag_and_drop_dispatches_full_event_sequence()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_ipc::WireActionOp;
+
+    let mut renderer = CoreRenderer::new();
+    let html = r#"<!doctype html><html><body>
+        <button id="src">Source</button>
+        <button id="dst">Target</button>
+        <button id="dis" disabled>Disabled</button>
+        <script>
+            const log = [];
+            const src = document.getElementById("src");
+            const dst = document.getElementById("dst");
+            src.addEventListener("dragstart", (e) => log.push("src:" + e.type));
+            dst.addEventListener("dragover", (e) => log.push("dst:" + e.type));
+            dst.addEventListener("drop", (e) => log.push("dst:" + e.type));
+            src.addEventListener("dragend", (e) => {
+                log.push("src:" + e.type);
+                dst.textContent = log.join(",");
+            });
+        </script>
+    </body></html>"#;
+    let ids = open_test_page(&mut renderer, "https://example.test/dnd", html).await?;
+    let src = find_node_ref(&mut renderer, ids.0, "Source").await?;
+    let dst = find_node_ref(&mut renderer, ids.0, "Target").await?;
+    let dis = find_node_ref(&mut renderer, ids.0, "Disabled").await?;
+
+    let ok_out = run_act(
+        &mut renderer,
+        ids,
+        src,
+        WireActionOp::DragAndDrop {
+            target_slot_index: dst.0,
+            target_slot_generation: dst.1,
+        },
+    )
+    .await;
+    assert!(
+        matches!(ok_out, RendererToHost::ActionOutcome { applied: true, .. }),
+        "expected drag_and_drop applied:true, got {ok_out:?}"
+    );
+
+    let rejected_disabled = run_act(
+        &mut renderer,
+        ids,
+        src,
+        WireActionOp::DragAndDrop {
+            target_slot_index: dis.0,
+            target_slot_generation: dis.1,
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            rejected_disabled,
+            RendererToHost::ActionOutcome { applied: false, .. }
+        ),
+        "expected disabled target rejection, got {rejected_disabled:?}"
+    );
+
+    let rejected_stale = run_act(
+        &mut renderer,
+        ids,
+        src,
+        WireActionOp::DragAndDrop {
+            target_slot_index: dst.0,
+            target_slot_generation: dst.1.saturating_add(99),
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            rejected_stale,
+            RendererToHost::ActionOutcome { applied: false, .. }
+        ),
+        "expected stale target rejection, got {rejected_stale:?}"
+    );
+
+    let observed = renderer
+        .handle_command(HostToRenderer::Observe {
+            frame_id: ids.0,
+            max_nodes: 64,
+            since_cursor: None,
+        })
+        .await;
+    let text = format!("{observed:?}");
+    assert!(
+        text.contains("src:dragstart,dst:dragover,dst:drop,src:dragend"),
+        "expected ordered drag event sequence in DOM, got {text}"
+    );
+    Ok(())
+}

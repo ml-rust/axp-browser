@@ -62,6 +62,18 @@ impl CoreRenderer {
                 self.apply_select_option(frame_id, slot_index, value)
             }
             WireActionOp::KeyDown { key } => self.apply_key_down(frame_id, slot_index, key),
+            WireActionOp::DragAndDrop {
+                target_slot_index,
+                target_slot_generation,
+            } => self.apply_drag_and_drop(
+                frame_id,
+                origin_id,
+                document_epoch,
+                slot_index,
+                slot_generation,
+                target_slot_index,
+                target_slot_generation,
+            ),
         }
         .or_else(|err| match err {
             CoreEngineError::ActionRejected(msg) => Ok(RendererToHost::ActionOutcome {
@@ -428,6 +440,68 @@ impl CoreRenderer {
             });
         }
 
+        Ok(RendererToHost::ActionOutcome {
+            applied: true,
+            mutation_seq: frame.mutation_seq,
+            detail: None,
+            dialogs: std::mem::take(&mut frame.pending_dialogs),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_drag_and_drop(
+        &mut self,
+        frame_id: u64,
+        origin_id: u64,
+        document_epoch: u64,
+        source_slot_index: u32,
+        source_slot_generation: u32,
+        target_slot_index: u32,
+        target_slot_generation: u32,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        {
+            let frame = self
+                .frames
+                .get(&frame_id)
+                .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+            if let Some(rejection) = validate_act_target(
+                frame,
+                origin_id,
+                document_epoch,
+                target_slot_index,
+                target_slot_generation,
+            ) {
+                return Ok(rejection);
+            }
+            check_activation_hit_test(frame, source_slot_index)?;
+            check_activation_hit_test(frame, target_slot_index)?;
+        }
+        let frame = self
+            .frames
+            .get_mut(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        for (slot, slot_gen, event_name) in [
+            (source_slot_index, source_slot_generation, "dragstart"),
+            (target_slot_index, target_slot_generation, "dragover"),
+            (target_slot_index, target_slot_generation, "drop"),
+            (source_slot_index, source_slot_generation, "dragend"),
+        ] {
+            let _ = dispatch_dom_event_to_frame(
+                frame,
+                slot,
+                slot_gen,
+                event_name,
+                true,
+                true,
+                None,
+                &self.fetch_cache,
+                local_storage,
+            );
+        }
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
         Ok(RendererToHost::ActionOutcome {
             applied: true,
             mutation_seq: frame.mutation_seq,
