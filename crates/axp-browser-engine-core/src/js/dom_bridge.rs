@@ -36,7 +36,8 @@ use crate::js::element::{
 };
 use crate::js::events::{ListenerStore, document_create_event, install_event_constructors};
 use crate::js::iframe::{
-    ChildFrameDoc, ChildRealmStore, DocumentHandle, read_doc_id, with_doc_dom,
+    ChildFrameDoc, ChildRealmStore, DocumentHandle, read_doc_id, with_doc_dom, with_target_dom,
+    with_target_dom_mut,
 };
 use crate::js::location::{
     document_get_base_uri, document_get_default_view, document_get_location,
@@ -51,8 +52,8 @@ use crate::js::observer::{
 use crate::js::shadow::install_custom_elements_api;
 use crate::js::web_apis::{
     DomLookupIndex, SimpleSelector, arg_str_cow, classify_simple_selector,
-    document_query_selector_all, find_all_matching, find_by_id, find_first_matching,
-    find_first_simple, install_window_web_apis, parse_selector_cached, slot_to_handle,
+    document_query_selector_all, find_all_matching, find_first_matching, find_first_simple,
+    install_window_web_apis, parse_selector_cached, slot_to_handle,
 };
 use crate::js::web_std::install_web_std_apis;
 use crate::js::web_storage::install_web_storage;
@@ -175,9 +176,33 @@ impl DomBridgeState {
     pub(crate) fn elapsed_ms(&self) -> f64 {
         self.origin.elapsed().as_secs_f64() * 1000.0
     }
-
     pub(crate) fn time_origin_ms(&self) -> f64 {
         self.time_origin_ms
+    }
+
+    /// Borrow the [`SlabDom`] for `doc_id` without swapping `active_doc`.
+    pub(crate) fn dom_for(&self, doc_id: Option<u32>) -> Option<&SlabDom> {
+        if self.active_doc == doc_id {
+            Some(&self.dom)
+        } else {
+            self.child_frames
+                .get(&doc_id.or(self.active_doc)?)
+                .map(|c| &c.dom)
+        }
+    }
+
+    /// Mutably borrow `(dom, dom_mutated, limits, has_child_frames)` for `doc_id` without swapping.
+    pub(crate) fn target_dom_mut_parts(
+        &mut self,
+        doc_id: Option<u32>,
+    ) -> Option<(&mut SlabDom, &mut bool, &JsLimits, bool)> {
+        let has_frames = !self.child_frames.is_empty();
+        let dom = if self.active_doc == doc_id {
+            &mut self.dom
+        } else {
+            &mut self.child_frames.get_mut(&doc_id.or(self.active_doc)?)?.dom
+        };
+        Some((dom, &mut self.dom_mutated, &self.limits, has_frames))
     }
 
     pub(crate) fn with_dom_index_if_ready<R>(
@@ -297,12 +322,11 @@ pub(crate) fn install_dom_globals(
     define_method(vm, console_obj, "log", Box::new(console_log))?;
     install_console_extras(vm, console_obj)?;
     vm.set_global("console", JsValue::from_handle(console_obj));
-
     let document_obj = build_document_object_for(vm, None)?;
-    let window_obj = match vm.get_global("globalThis").and_then(|v| v.as_handle()) {
-        Some(h) => h,
-        None => alloc_object(vm)?,
-    };
+    let window_obj = vm
+        .get_global("globalThis")
+        .and_then(|v| v.as_handle())
+        .map_or_else(|| alloc_object(vm), Ok)?;
     define_method(vm, window_obj, "scrollTo", Box::new(window_scroll_to))?;
     define_stateless_method(
         vm,
@@ -320,13 +344,9 @@ pub(crate) fn install_dom_globals(
     define_method(vm, window_obj, "postMessage", Box::new(window_post_message))?;
     set_prop(vm, window_obj, "screenX", js_num(0.0))?;
     set_prop(vm, window_obj, "screenY", js_num(0.0))?;
-    set_prop(
-        vm,
-        window_obj,
-        "document",
-        JsValue::from_handle(document_obj),
-    )?;
-    set_prop(vm, window_obj, "console", JsValue::from_handle(console_obj))?;
+    for (k, v) in [("document", document_obj), ("console", console_obj)] {
+        set_prop(vm, window_obj, k, JsValue::from_handle(v))?;
+    }
 
     install_dom_constructors(vm, window_obj)?;
     install_dom_parser_api(vm, window_obj)?;
@@ -345,33 +365,31 @@ pub(crate) fn install_dom_globals(
 
     let win_proxy = wrap_global_window_proxy(vm, window_obj)?;
     let win_val = JsValue::from_handle(win_proxy);
-    set_prop(vm, window_obj, "window", win_val)?;
-    set_prop(vm, window_obj, "parent", win_val)?;
-    set_prop(vm, window_obj, "top", win_val)?;
-    set_prop(vm, window_obj, "self", win_val)?;
-    set_prop(vm, window_obj, "globalThis", win_val)?;
-
+    for name in ["window", "parent", "top", "self", "globalThis"] {
+        set_prop(vm, window_obj, name, win_val)?;
+        vm.set_global(name, win_val);
+    }
     vm.set_global("document", JsValue::from_handle(document_obj));
-    vm.set_global("window", win_val);
-    vm.set_global("parent", win_val);
-    vm.set_global("top", win_val);
-    vm.set_global("self", win_val);
-    vm.set_global("globalThis", win_val);
     vm.register_host_fn(
         "scrollTo",
         Box::new(|vm, args| window_scroll_to(vm, js_undef(), args)),
     )?;
-    let add_ev = vm.alloc_stateless_method(|vm, _this, args| {
-        window_add_event_listener(vm, js_undef(), args)
-    })?;
-    vm.set_global("addEventListener", add_ev);
-    let remove_ev = vm.alloc_stateless_method(|vm, _this, args| {
-        window_remove_event_listener(vm, js_undef(), args)
-    })?;
-    vm.set_global("removeEventListener", remove_ev);
-    let dispatch_ev =
-        vm.alloc_stateless_method(|vm, _this, args| window_dispatch_event(vm, js_undef(), args))?;
-    vm.set_global("dispatchEvent", dispatch_ev);
+    for (name, func) in [
+        (
+            "addEventListener",
+            (|vm, _, a| window_add_event_listener(vm, js_undef(), a))
+                as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+        ),
+        ("removeEventListener", |vm, _, a| {
+            window_remove_event_listener(vm, js_undef(), a)
+        }),
+        ("dispatchEvent", |vm, _, a| {
+            window_dispatch_event(vm, js_undef(), a)
+        }),
+    ] {
+        let f = vm.alloc_stateless_method(func)?;
+        vm.set_global(name, f);
+    }
     vm.register_host_fn(
         "postMessage",
         Box::new(|vm, args| window_post_message(vm, js_undef(), args)),
@@ -380,24 +398,14 @@ pub(crate) fn install_dom_globals(
     Ok(win_proxy)
 }
 
-fn install_extended_web_apis(
-    vm: &mut Vm,
-    window_obj: Handle,
-    document_obj: Handle,
-) -> EcmaResult<()> {
-    if let Some(el_proto) = crate::js::element::dom_prototypes(vm).map(|p| p.html_element_proto) {
-        crate::js::focus_forms::install_section5_apis(vm, window_obj, document_obj, el_proto)?;
-        crate::js::cssom_sheet::install_cssom_and_geometry_apis(
-            vm,
-            window_obj,
-            document_obj,
-            el_proto,
-        )?;
+fn install_extended_web_apis(vm: &mut Vm, win: Handle, doc: Handle) -> EcmaResult<()> {
+    if let Some(p) = crate::js::element::dom_prototypes(vm).map(|p| p.html_element_proto) {
+        crate::js::focus_forms::install_section5_apis(vm, win, doc, p)?;
+        crate::js::cssom_sheet::install_cssom_and_geometry_apis(vm, win, doc, p)?;
     }
-    crate::js::streams::install_streams_apis(vm, window_obj)?;
-    crate::js::web_modern::install_modern_web_apis(vm, window_obj, document_obj)?;
-    crate::js::webaudio::install_webaudio_apis(vm, window_obj)?;
-    Ok(())
+    crate::js::streams::install_streams_apis(vm, win)?;
+    crate::js::web_modern::install_modern_web_apis(vm, win, doc)?;
+    crate::js::webaudio::install_webaudio_apis(vm, win)
 }
 
 pub(crate) fn wrap_global_window_proxy(vm: &mut Vm, window_obj: Handle) -> EcmaResult<Handle> {
@@ -460,10 +468,8 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         "createHTMLDocument",
         Box::new(document_create_html_document),
     )?;
-
     let doc_obj = install_host_data_object(vm, vm.object_proto(), DocumentHandle { doc_id })?;
     attach_document_methods(vm, doc_obj)?;
-
     let doc_name = js_str(vm, "#document")?;
     let compat = js_str(vm, "CSS1Compat")?;
     define_readonly_prop(vm, doc_obj, "nodeType", js_num(9.0))?;
@@ -513,15 +519,17 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("querySelectorAll", document_query_selector_all),
         ("createElement", document_create_element),
         ("createElementNS", document_create_element_ns),
-        ("createTextNode", document_create_text_node),
-        ("createComment", document_create_comment),
+        ("createTextNode", |vm, t, a| {
+            create_data_node(vm, t, a, false)
+        }),
+        ("createComment", |vm, t, a| create_data_node(vm, t, a, true)),
         ("createEvent", document_create_event),
         ("createDocumentFragment", document_create_document_fragment),
         ("importNode", crate::js::dom_ranges::document_import_node),
         ("createRange", document_create_range),
         ("createTreeWalker", document_create_tree_walker),
         ("getSelection", document_get_selection),
-        ("hasFocus", document_has_focus),
+        ("hasFocus", |_, _, _| Ok(JsValue::from_bool(true))),
         ("elementFromPoint", document_element_from_point),
         ("addEventListener", document_add_event_listener),
         ("removeEventListener", document_remove_event_listener),
@@ -530,10 +538,6 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         define_stateless_method(vm, doc_obj, name, f)?;
     }
     Ok(())
-}
-
-fn document_has_focus(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    Ok(JsValue::from_bool(true))
 }
 
 fn document_get_selection(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -545,15 +549,14 @@ fn document_get_selection(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
 }
 
 fn console_log(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let max_string_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let mut parts = Vec::with_capacity(args.len());
-    let mut total_bytes = 0usize;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let (mut parts, mut total) = (Vec::with_capacity(args.len()), 0usize);
     for arg in args {
         let part = vm.format_value(*arg);
-        total_bytes = total_bytes.saturating_add(part.len()).saturating_add(1);
-        if total_bytes > max_string_bytes {
+        total = total.saturating_add(part.len()).saturating_add(1);
+        if total > max_bytes {
             return Err(range_error(&format!(
-                "console.log message exceeded maximum length of {max_string_bytes} bytes"
+                "console.log message exceeded maximum length of {max_bytes} bytes"
             )));
         }
         parts.push(part);
@@ -568,21 +571,16 @@ fn console_log(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn window_scroll_to(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let raw_x = args.first().copied().map_or(0.0, |v| vm.to_number(v));
-    let raw_y = args.get(1).copied().map_or(0.0, |v| vm.to_number(v));
-    let x = if raw_x.is_finite() {
-        (raw_x as f32).clamp(0.0, MAX_SCROLL_COORD)
-    } else {
-        0.0
+    let clamp = |idx: usize| {
+        let raw = args.get(idx).copied().map_or(0.0, |v| vm.to_number(v));
+        if raw.is_finite() {
+            (raw as f32).clamp(0.0, MAX_SCROLL_COORD)
+        } else {
+            0.0
+        }
     };
-    let y = if raw_y.is_finite() {
-        (raw_y as f32).clamp(0.0, MAX_SCROLL_COORD)
-    } else {
-        0.0
-    };
-    with_bridge(vm, |state| {
-        state.scroll_to = Some((x, y));
-    })?;
+    let (x, y) = (clamp(0), clamp(1));
+    with_bridge(vm, |state| state.scroll_to = Some((x, y)))?;
     Ok(JsValue::undefined())
 }
 
@@ -592,41 +590,55 @@ fn alloc_dom_node(
     kind: NodeKind,
     limit_msg: &'static str,
 ) -> EcmaResult<JsValue> {
-    let handle = with_doc_dom(vm, doc_id, |state| {
+    let handle = with_bridge(vm, |state| {
         if state.created_elements >= state.limits.max_created_elements {
-            return None;
+            return Ok(None);
         }
+        let Some((dom, mutated, _, _)) = state.target_dom_mut_parts(doc_id) else {
+            return Err(EcmaError::TypeError("detached iframe document".into()));
+        };
+        let slot = dom.alloc_slot(kind, Vec::new());
+        let generation = dom.get(slot).map_or(0, |node| node.generation);
+        *mutated = true;
         state.created_elements = state.created_elements.saturating_add(1);
-        state.dom_mutated = true;
-        let slot = state.dom.alloc_slot(kind, Vec::new());
-        let generation = state.dom.get(slot).map_or(0, |node| node.generation);
-        Some(ElementHandle {
+        Ok(Some(ElementHandle {
             slot,
             generation,
             doc_id,
-        })
-    })?
+        }))
+    })??
     .ok_or_else(|| range_error(limit_msg))?;
-    let obj = make_element_object(handle, vm)?;
-    Ok(JsValue::from_handle(obj))
+    Ok(JsValue::from_handle(make_element_object(handle, vm)?))
+}
+
+fn wrap_opt_element(vm: &mut Vm, found: Option<ElementHandle>) -> EcmaResult<JsValue> {
+    match found {
+        Some(handle) => Ok(JsValue::from_handle(make_element_object(handle, vm)?)),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn find_simple_in_doc(
+    vm: &Vm,
+    doc_id: Option<u32>,
+    simple: SimpleSelector<'_>,
+) -> EcmaResult<Option<ElementHandle>> {
+    with_doc_dom(vm, doc_id, |state| {
+        state
+            .with_dom_index_if_ready(doc_id, |dom, index| {
+                index
+                    .first_simple(simple)
+                    .and_then(|slot| slot_to_handle(dom, slot, doc_id))
+            })
+            .unwrap_or_else(|| find_first_simple(&state.dom, simple, doc_id))
+    })
 }
 
 fn document_get_element_by_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
     let id = arg_str_cow(vm, args, 0);
-    let found = with_doc_dom(vm, doc_id, |state| {
-        state
-            .with_dom_index_if_ready(doc_id, |dom, index| {
-                index
-                    .first_simple(SimpleSelector::Id(id.as_ref()))
-                    .and_then(|slot| slot_to_handle(dom, slot, doc_id))
-            })
-            .unwrap_or_else(|| find_by_id(&state.dom, id.as_ref(), doc_id))
-    })?;
-    match found {
-        Some(handle) => Ok(JsValue::from_handle(make_element_object(handle, vm)?)),
-        None => Ok(JsValue::null()),
-    }
+    let found = find_simple_in_doc(vm, doc_id, SimpleSelector::Id(id.as_ref()))?;
+    wrap_opt_element(vm, found)
 }
 
 fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -635,15 +647,7 @@ fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
     let found = if let Some(simple) = classify_simple_selector(&selector) {
-        with_doc_dom(vm, doc_id, |state| {
-            state
-                .with_dom_index_if_ready(doc_id, |dom, index| {
-                    index
-                        .first_simple(simple)
-                        .and_then(|slot| slot_to_handle(dom, slot, doc_id))
-                })
-                .unwrap_or_else(|| find_first_simple(&state.dom, simple, doc_id))
-        })?
+        find_simple_in_doc(vm, doc_id, simple)?
     } else {
         let list = parse_selector_cached(&selector)
             .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
@@ -661,10 +665,7 @@ fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
             })
         })?
     };
-    match found {
-        Some(handle) => Ok(JsValue::from_handle(make_element_object(handle, vm)?)),
-        None => Ok(JsValue::null()),
-    }
+    wrap_opt_element(vm, found)
 }
 
 fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -683,14 +684,6 @@ fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         crate::js::dom_constructors::try_upgrade_custom_element(vm, h)?;
     }
     Ok(el)
-}
-
-fn document_create_text_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    create_data_node(vm, this, args, false)
-}
-
-fn document_create_comment(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    create_data_node(vm, this, args, true)
 }
 
 fn create_data_node(
@@ -720,20 +713,17 @@ fn find_child_tag(dom: &SlabDom, parent: u32, tag: &str) -> Option<u32> {
     })
 }
 
+fn find_html_child(dom: &SlabDom, tag: &str) -> Option<u32> {
+    let html = find_child_tag(dom, dom.document_slot(), "html")?;
+    find_child_tag(dom, html, tag)
+}
+
 pub(crate) fn find_head_slot_fast(dom: &SlabDom) -> Option<u32> {
-    find_child_tag(
-        dom,
-        find_child_tag(dom, dom.document_slot(), "html")?,
-        "head",
-    )
+    find_html_child(dom, "head")
 }
 
 pub(crate) fn find_body_slot_fast(dom: &SlabDom) -> Option<u32> {
-    find_child_tag(
-        dom,
-        find_child_tag(dom, dom.document_slot(), "html")?,
-        "body",
-    )
+    find_html_child(dom, "body")
 }
 
 pub(crate) fn find_title_slot_fast(dom: &SlabDom) -> Option<u32> {
@@ -749,19 +739,16 @@ pub(crate) fn find_title_slot_fast(dom: &SlabDom) -> Option<u32> {
 
 fn document_get_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let found = with_doc_dom(vm, doc_id, |state| {
-        find_body_slot_fast(&state.dom).and_then(|slot| slot_to_handle(&state.dom, slot, doc_id))
+    let found = with_target_dom(vm, doc_id, |dom, _, _| {
+        find_body_slot_fast(dom).and_then(|slot| slot_to_handle(dom, slot, doc_id))
     })?;
-    match found {
-        Some(handle) => Ok(JsValue::from_handle(make_element_object(handle, vm)?)),
-        None => Ok(JsValue::null()),
-    }
+    wrap_opt_element(vm, found)
 }
 
 fn document_get_title(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let title = with_doc_dom(vm, doc_id, |state| {
-        find_title_slot_fast(&state.dom).map_or_else(String::new, |s| state.dom.text_content(s))
+    let title = with_target_dom(vm, doc_id, |dom, _, _| {
+        find_title_slot_fast(dom).map_or_else(String::new, |s| dom.text_content(s))
     })?;
     js_str(vm, &title)
 }
@@ -771,13 +758,13 @@ fn document_set_title(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     let title = read_str_arg(vm, args, 0);
     let max_string_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&title, max_string_bytes, "document.title")?;
-    with_doc_dom(vm, doc_id, |state| {
-        let title_handle = find_title_slot_fast(&state.dom)
-            .and_then(|slot| slot_to_handle(&state.dom, slot, doc_id));
+    with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
+        let title_handle =
+            find_title_slot_fast(dom).and_then(|slot| slot_to_handle(dom, slot, doc_id));
         if let Some(handle) = title_handle
-            && set_text_content(&mut state.dom, handle, title)
+            && set_text_content(dom, handle, title)
         {
-            state.dom_mutated = true;
+            *mutated = true;
         }
     })?;
     Ok(JsValue::undefined())

@@ -414,12 +414,6 @@ pub(crate) fn find_first_simple(
     find_all_simple(dom, simple, 1, doc_id).into_iter().next()
 }
 
-/// Find the first element with matching `id` via early-exit DFS without building the index.
-#[must_use]
-pub(crate) fn find_by_id(dom: &SlabDom, id: &str, doc_id: Option<u32>) -> Option<ElementHandle> {
-    find_first_simple(dom, SimpleSelector::Id(id), doc_id)
-}
-
 /// Find up to `limit` elements matching `simple` via early-exit DFS without building the index.
 #[must_use]
 pub(crate) fn find_all_simple(

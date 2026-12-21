@@ -22,7 +22,7 @@ use crate::js::ecmar_rt::{
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
-use crate::js::iframe::with_doc_dom;
+use crate::js::iframe::{with_doc_dom, with_target_dom};
 pub(crate) use crate::js::observer_proto::{
     element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
     element_get_tag_name, element_set_id, element_submit,
@@ -197,8 +197,8 @@ pub(crate) fn install_resize_observer(vm: &mut Vm, window: Handle) -> EcmaResult
 
 /// Measure an element's width/height from attributes (falling back to viewport for `html`/`body`).
 pub(crate) fn measure_element_box(vm: &Vm, handle: &ElementHandle) -> (f64, f64) {
-    with_doc_dom(vm, handle.doc_id, |state| {
-        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+    with_target_dom(vm, handle.doc_id, |dom, _, _| {
+        let Some(node) = dom.get_checked(handle.slot, handle.generation) else {
             return (0.0, 0.0);
         };
         let is_vp = node
@@ -544,15 +544,19 @@ pub(crate) fn has_active_child_list_observer(vm: &Vm) -> bool {
     })
 }
 
-/// Record an `"attributes"` mutation for `attr_name` on `target`.
-pub(crate) fn record_attribute_mutation(vm: &mut Vm, target: ElementHandle, attr_name: &str) {
-    let has_attr_observer = get_vm_data::<ObserverStore>(vm).is_some_and(|store| {
+/// Return whether any active `MutationObserver` is watching `"attributes"` records.
+pub(crate) fn has_active_attribute_observer(vm: &Vm) -> bool {
+    get_vm_data::<ObserverStore>(vm).is_some_and(|store| {
         store
             .entries
             .iter()
             .any(|entry| entry.active && entry.attributes && entry.target.is_some())
-    });
-    if !has_attr_observer {
+    })
+}
+
+/// Record an `"attributes"` mutation for `attr_name` on `target`.
+pub(crate) fn record_attribute_mutation(vm: &mut Vm, target: ElementHandle, attr_name: &str) {
+    if !has_active_attribute_observer(vm) {
         return;
     }
     record_mutation(

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Realm, Vm, VmConfig};
 
 use crate::dom::{SlabDom, parse_html_chunked};
+use crate::js::backend::JsLimits;
 use crate::js::dom_bridge::{DomBridgeState, build_document_object_for, with_bridge};
 use crate::js::ecmar_rt::{
     arg_str, define_accessor, define_method, define_stateless_method, get_prop, get_this_data,
@@ -78,9 +79,9 @@ impl HostData for DocumentHandle {
 #[must_use]
 pub(crate) fn document_element_handle(vm: &Vm, this: JsValue) -> Option<ElementHandle> {
     let doc_id = get_this_data::<DocumentHandle>(vm, this)?.doc_id;
-    with_doc_dom(vm, doc_id, |state| {
-        let slot = state.dom.document_slot();
-        state.dom.get(slot).map(|node| ElementHandle {
+    with_target_dom(vm, doc_id, |dom, _, _| {
+        let slot = dom.document_slot();
+        dom.get(slot).map(|node| ElementHandle {
             slot,
             generation: node.generation,
             doc_id,
@@ -314,6 +315,32 @@ pub(crate) fn swap_active_doc(state: &mut DomBridgeState, target: Option<u32>) -
     prev
 }
 
+/// Execute `f` against `doc_id`'s [`SlabDom`] without swapping `state.active_doc`.
+pub(crate) fn with_target_dom<R>(
+    vm: &Vm,
+    doc_id: Option<u32>,
+    f: impl FnOnce(&SlabDom, &JsLimits, bool) -> R,
+) -> EcmaResult<R> {
+    with_bridge(vm, |state| {
+        let dom = state.dom_for(doc_id)?;
+        Some(f(dom, &state.limits, !state.child_frames.is_empty()))
+    })?
+    .ok_or_else(|| type_error("detached iframe document"))
+}
+
+/// Execute `f` mutably against `doc_id`'s [`SlabDom`] without swapping `state.active_doc`.
+pub(crate) fn with_target_dom_mut<R>(
+    vm: &Vm,
+    doc_id: Option<u32>,
+    f: impl FnOnce(&mut SlabDom, &mut bool, &JsLimits, bool) -> R,
+) -> EcmaResult<R> {
+    with_bridge(vm, |state| {
+        let (dom, mutated, limits, has_frames) = state.target_dom_mut_parts(doc_id)?;
+        Some(f(dom, mutated, limits, has_frames))
+    })?
+    .ok_or_else(|| type_error("detached iframe document"))
+}
+
 /// Execute `f` with `doc_id`'s [`SlabDom`] temporarily swapped into `state.dom`.
 pub(crate) fn with_doc_dom<R>(
     vm: &Vm,
@@ -419,136 +446,24 @@ pub(crate) fn get_or_create_child_document(
 }
 
 /// Standard Web APIs, timers, console, storage, and constructors inherited from root window.
-const SHARED_WINDOW_PROPS: &[&str] = &[
-    "console",
-    "performance",
-    "setTimeout",
-    "clearTimeout",
-    "setInterval",
-    "clearInterval",
-    "requestAnimationFrame",
-    "cancelAnimationFrame",
-    "fetch",
-    "XMLHttpRequest",
-    "MutationObserver",
-    "ResizeObserver",
-    "DOMException",
-    "EventTarget",
-    "Window",
-    "Node",
-    "Document",
-    "DocumentFragment",
-    "ShadowRoot",
-    "Text",
-    "Comment",
-    "Element",
-    "HTMLElement",
-    "SVGElement",
-    "NodeList",
-    "HTMLCollection",
-    "DOMTokenList",
-    "CSSStyleDeclaration",
-    "NamedNodeMap",
-    "DOMParser",
-    "localStorage",
-    "sessionStorage",
-    "crypto",
-    "URL",
-    "URLSearchParams",
-    "AbortController",
-    "AbortSignal",
-    "Headers",
-    "Request",
-    "Response",
-    "Blob",
-    "Event",
-    "CustomEvent",
-    "KeyboardEvent",
-    "MouseEvent",
-    "InputEvent",
-    "WheelEvent",
-    "MessageChannel",
-    "WebAssembly",
-    "navigator",
-    "screen",
-    "screenX",
-    "screenY",
-    "innerWidth",
-    "innerHeight",
-    "devicePixelRatio",
-    "matchMedia",
-    "getComputedStyle",
-    "getSelection",
-    "atob",
-    "btoa",
-    "TextEncoder",
-    "TextDecoder",
-    "queueMicrotask",
-    "structuredClone",
-    "scrollTo",
-    "scrollBy",
-    "scroll",
-    "postMessage",
-    "history",
-    "Image",
-    "Path2D",
-    "customElements",
-    "CSSStyleSheet",
-    "Worker",
-    "alert",
-    "confirm",
-    "prompt",
-    "IntersectionObserver",
-    "Object",
-    "Array",
-    "Function",
-    "Symbol",
-    "Promise",
-    "Map",
-    "Set",
-    "WeakMap",
-    "WeakSet",
-    "Error",
-    "TypeError",
-    "RangeError",
-    "SyntaxError",
-    "ReferenceError",
-    "URIError",
-    "EvalError",
-    "Date",
-    "RegExp",
-    "Math",
-    "JSON",
-    "Number",
-    "String",
-    "Boolean",
-    "BigInt",
-    "Proxy",
-    "Reflect",
-    "Uint8Array",
-    "Int8Array",
-    "Uint16Array",
-    "Int16Array",
-    "Uint32Array",
-    "Int32Array",
-    "Float32Array",
-    "Float64Array",
-    "Uint8ClampedArray",
-    "ArrayBuffer",
-    "DataView",
-    "Intl",
-    "parseInt",
-    "parseFloat",
-    "isNaN",
-    "isFinite",
-    "encodeURI",
-    "decodeURI",
-    "encodeURIComponent",
-    "decodeURIComponent",
-    "NaN",
-    "Infinity",
-    "undefined",
-];
+const SHARED_WINDOW_PROPS: &str = "\
+    console performance setTimeout clearTimeout setInterval clearInterval \
+    requestAnimationFrame cancelAnimationFrame fetch XMLHttpRequest MutationObserver \
+    ResizeObserver DOMException EventTarget Window Node Document DocumentFragment \
+    ShadowRoot Text Comment Element HTMLElement SVGElement NodeList HTMLCollection \
+    DOMTokenList CSSStyleDeclaration NamedNodeMap DOMParser localStorage sessionStorage \
+    crypto URL URLSearchParams AbortController AbortSignal Headers Request Response Blob \
+    Event CustomEvent KeyboardEvent MouseEvent InputEvent WheelEvent MessageChannel \
+    WebAssembly navigator screen screenX screenY innerWidth innerHeight devicePixelRatio \
+    matchMedia getComputedStyle getSelection atob btoa TextEncoder TextDecoder \
+    queueMicrotask structuredClone scrollTo scrollBy scroll postMessage history Image \
+    Path2D customElements CSSStyleSheet Worker alert confirm prompt IntersectionObserver \
+    Object Array Function Symbol Promise Map Set WeakMap WeakSet Error TypeError \
+    RangeError SyntaxError ReferenceError URIError EvalError Date RegExp Math JSON Number \
+    String Boolean BigInt Proxy Reflect Uint8Array Int8Array Uint16Array Int16Array \
+    Uint32Array Int32Array Float32Array Float64Array Uint8ClampedArray ArrayBuffer \
+    DataView Intl parseInt parseFloat isNaN isFinite encodeURI decodeURI \
+    encodeURIComponent decodeURIComponent NaN Infinity undefined";
 
 /// Return the cached child `window` JS object for `(doc_id, generation)`.
 pub(crate) fn get_or_create_child_window(
@@ -616,7 +531,7 @@ pub(crate) fn get_or_create_child_window(
         Box::new(child_window_dispatch_event),
     )?;
 
-    for name in SHARED_WINDOW_PROPS {
+    for name in SHARED_WINDOW_PROPS.split_ascii_whitespace() {
         if let Ok(val) = get_prop(vm, root_window, name)
             && !val.is_undefined()
         {
@@ -669,9 +584,8 @@ pub(crate) fn element_get_content_document(
 
 fn get_iframe_attr(vm: &mut Vm, this: JsValue, attr: &str) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
-    let val = with_doc_dom(vm, h.doc_id, |st| {
-        st.dom
-            .get_checked(h.slot, h.generation)
+    let val = with_target_dom(vm, h.doc_id, |dom, _, _| {
+        dom.get_checked(h.slot, h.generation)
             .and_then(|n| n.attr(attr))
             .unwrap_or_default()
             .to_owned()
@@ -731,12 +645,12 @@ pub(crate) fn element_get_iframe_src(
 }
 
 fn set_iframe_attr(vm: &mut Vm, h: &ElementHandle, attr: &str, value: &str) -> EcmaResult<()> {
-    with_doc_dom(vm, h.doc_id, |st| {
-        if let Some(n) = st.dom.get_mut(h.slot)
+    with_target_dom_mut(vm, h.doc_id, |dom, mutated, _, _| {
+        if let Some(n) = dom.get_mut(h.slot)
             && n.generation == h.generation
         {
             n.set_attr(attr, value.to_owned());
-            st.dom_mutated = true;
+            *mutated = true;
         }
     })
 }
