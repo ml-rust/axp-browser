@@ -336,6 +336,31 @@ pub(crate) fn try_upgrade_custom_element(vm: &mut Vm, handle: ElementHandle) -> 
     upgrade_element_handle(vm, handle, ctor, false)
 }
 
+/// Upgrade all registered custom elements in `root`'s subtree without firing `connectedCallback`.
+pub(crate) fn upgrade_custom_elements_in_subtree(
+    vm: &mut Vm,
+    root: ElementHandle,
+) -> EcmaResult<()> {
+    if !get_vm_data::<CustomElementRegistry>(vm).is_some_and(|r| !r.definitions.is_empty()) {
+        return Ok(());
+    }
+    let targets = with_doc_dom(vm, root.doc_id, |s| {
+        collect_matching_elements(&s.dom, root.slot, root.doc_id, None)
+    })?;
+    for (handle, lower) in targets {
+        let Some(ctor) = get_vm_data::<CustomElementRegistry>(vm)
+            .and_then(|r| r.definitions.get(&lower).copied())
+        else {
+            continue;
+        };
+        let key = (handle.doc_id, handle.slot, handle.generation);
+        if !get_vm_data::<CustomElementRegistry>(vm).is_some_and(|r| r.upgraded.contains(&key)) {
+            upgrade_element_handle(vm, handle, ctor, false)?;
+        }
+    }
+    Ok(())
+}
+
 /// Upgrade and invoke `connectedCallback` on registered custom elements under `roots`.
 pub(crate) fn notify_custom_elements_connected(
     vm: &mut Vm,
@@ -512,4 +537,84 @@ fn ce_upgrade(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         upgrade_element_handle(vm, handle, ctor, true)?;
     }
     Ok(js_undef())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::realm::FrameJsRealm;
+
+    #[test]
+    fn upgrades_custom_elements_in_detached_import_clone_and_inner_html() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><template id="tpl"><my-widget></my-widget></template><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                class MyWidget extends HTMLElement {
+                    constructor() {
+                        super();
+                        this.inited = true;
+                    }
+                    component() {
+                        return 42;
+                    }
+                }
+                customElements.define("my-widget", MyWidget);
+
+                var tpl = document.getElementById("tpl");
+
+                var h1 = document.createElement("div");
+                var sr1 = h1.attachShadow({ mode: "open" });
+                sr1.appendChild(document.importNode(tpl.content, true));
+                var w1 = sr1.querySelector("my-widget");
+
+                var h2 = document.createElement("div");
+                var sr2 = h2.attachShadow({ mode: "open" });
+                sr2.appendChild(tpl.content.cloneNode(true));
+                var w2 = sr2.querySelector("my-widget");
+
+                var h3 = document.createElement("div");
+                var sr3 = h3.attachShadow({ mode: "open" });
+                sr3.innerHTML = "<my-widget></my-widget>";
+                var w3 = sr3.querySelector("my-widget");
+
+                var div = document.createElement("div");
+                div.innerHTML = "<my-widget></my-widget>";
+                var w4 = div.querySelector("my-widget");
+
+                var out = [
+                    w1.component() === 42,
+                    w1.inited === true,
+                    w2.component() === 42,
+                    w2.inited === true,
+                    w3.component() === 42,
+                    w3.inited === true,
+                    w4.component() === 42,
+                    w4.inited === true
+                ].join("|");
+                document.getElementById("out").textContent = out;
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval detached custom element upgrade");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|true|true|true|true|true|true|true"
+        );
+    }
 }

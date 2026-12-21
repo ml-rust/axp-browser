@@ -6,6 +6,7 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::dom_ranges::element_append_child_impl;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
@@ -459,6 +460,9 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         }
         state.dom_mutated = true;
     })?;
+    if !html.is_empty() {
+        upgrade_custom_elements_in_subtree(vm, handle)?;
+    }
     Ok(js_undef())
 }
 

@@ -8,6 +8,7 @@ use crate::js::dom_bridge::{
     cache_element_wrapper, check_string_limit, get_cached_element_wrapper, with_bridge,
 };
 pub(crate) use crate::js::dom_constructors::install_custom_elements_api;
+use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::ecmar_rt::{
     alloc_array, arg, arg_str, define_accessor, define_readonly_prop, define_stateless_method,
     dom_exception, get_prop, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef,
@@ -427,6 +428,7 @@ fn shadow_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             "innerHTML exceeded max_created_elements budget",
         ));
     }
+    upgrade_custom_elements_in_subtree(vm, handle)?;
     Ok(js_undef())
 }
 

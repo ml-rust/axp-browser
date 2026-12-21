@@ -7,6 +7,7 @@ use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{
     build_document_object_for, check_string_limit, read_str_arg, with_bridge,
 };
+use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::ecmar_rt::{
     alloc_array, arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_num, js_str, js_undef,
     range_error,
@@ -235,6 +236,7 @@ pub(super) fn el_clone_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
         })
     })?
     .ok_or_else(|| range_error("cloneNode failed or limit exceeded"))?;
+    upgrade_custom_elements_in_subtree(vm, cloned.clone())?;
     Ok(JsValue::from_handle(make_element_object(cloned, vm)?))
 }
 

@@ -7,7 +7,9 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{cache_element_wrapper, evict_element_wrappers};
-use crate::js::dom_constructors::notify_custom_elements_connected;
+use crate::js::dom_constructors::{
+    notify_custom_elements_connected, upgrade_custom_elements_in_subtree,
+};
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_bool, arg_f64, define_accessor, define_method,
     define_readonly_prop, get_this_data, install_host_data_object, js_bool, js_null, js_num,
@@ -165,6 +167,7 @@ pub(crate) fn document_import_node(
     let deep = args.get(1).is_some_and(|v| vm.is_truthy(*v));
     let cloned = clone_node_across_docs(vm, &source, target_doc_id, deep)?
         .ok_or_else(|| range_error("importNode failed or limit exceeded"))?;
+    upgrade_custom_elements_in_subtree(vm, cloned.clone())?;
     Ok(JsValue::from_handle(make_element_object(cloned, vm)?))
 }
 
