@@ -15,6 +15,7 @@ pub(crate) const MAX_APPROVED_UPLOADS: usize = 32;
 struct ApprovedUploadEntry {
     profile_id: String,
     transfer_id: String,
+    filename: String,
     file: File,
 }
 
@@ -25,7 +26,13 @@ pub(crate) struct ApprovedUploadStore {
 }
 
 impl ApprovedUploadStore {
-    pub(crate) fn insert(&mut self, profile_id: String, transfer_id: String, file: File) {
+    pub(crate) fn insert(
+        &mut self,
+        profile_id: String,
+        transfer_id: String,
+        filename: String,
+        file: File,
+    ) {
         self.entries
             .retain(|e| !(e.profile_id == profile_id && e.transfer_id == transfer_id));
         if self.entries.len() >= MAX_APPROVED_UPLOADS {
@@ -34,35 +41,63 @@ impl ApprovedUploadStore {
         self.entries.push_back(ApprovedUploadEntry {
             profile_id,
             transfer_id,
+            filename,
             file,
         });
     }
 
-    pub(crate) fn take(&mut self, profile_id: &str, transfer_id: &str) -> Option<File> {
+    pub(crate) fn take_with_name(
+        &mut self,
+        profile_id: &str,
+        transfer_id: &str,
+    ) -> Option<(String, File)> {
         let pos = self
             .entries
             .iter()
             .position(|e| e.profile_id == profile_id && e.transfer_id == transfer_id)?;
-        self.entries.remove(pos).map(|e| e.file)
+        self.entries.remove(pos).map(|e| (e.filename, e.file))
     }
 }
 
 impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     /// Store a verified `O_NOFOLLOW` upload `File` descriptor scoped to `(profile_id, transfer_id)`.
-    pub(crate) fn store_approved_upload(&self, profile_id: &str, transfer_id: &str, file: File) {
+    pub(crate) fn store_approved_upload(
+        &self,
+        profile_id: &str,
+        transfer_id: &str,
+        filename: &str,
+        file: File,
+    ) {
         if let Ok(mut guard) = self.approved_uploads.lock() {
-            guard.insert(profile_id.to_owned(), transfer_id.to_owned(), file);
+            guard.insert(
+                profile_id.to_owned(),
+                transfer_id.to_owned(),
+                filename.to_owned(),
+                file,
+            );
         }
+    }
+
+    /// Take and return the verified `O_NOFOLLOW` upload `File` descriptor and filename for
+    /// `(profile_id, transfer_id)`.
+    pub(crate) async fn take_approved_upload_with_name(
+        &self,
+        profile_id: &str,
+        transfer_id: &str,
+    ) -> Option<(String, File)> {
+        self.approved_uploads
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take_with_name(profile_id, transfer_id))
     }
 
     /// Take and return the verified `O_NOFOLLOW` upload `File` descriptor for `(profile_id, transfer_id)`.
     ///
     /// Returns `None` if no handle is stored or if `profile_id` does not match the uploader.
     pub async fn take_approved_upload(&self, profile_id: &str, transfer_id: &str) -> Option<File> {
-        self.approved_uploads
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take(profile_id, transfer_id))
+        self.take_approved_upload_with_name(profile_id, transfer_id)
+            .await
+            .map(|(_, file)| file)
     }
 }
 
