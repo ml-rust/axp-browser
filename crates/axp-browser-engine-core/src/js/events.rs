@@ -15,8 +15,8 @@ use crate::js::element::{
     ElementHandle, make_element_object, read_element_handle, require_live_handle,
 };
 use crate::js::event_ctors::{
-    EVENT_PHASE_NONE, build_event_object, copy_custom_event_props, event_flags, set_event_cursor,
-    sync_source_event,
+    EVENT_PHASE_NONE, build_event_object, build_event_object_with_proto, copy_custom_event_props,
+    event_flags, set_event_cursor, sync_source_event,
 };
 pub(crate) use crate::js::event_ctors::{document_create_event, install_event_constructors};
 use crate::js::iframe::{get_or_create_child_document, get_or_create_child_window, with_doc_dom};
@@ -203,6 +203,60 @@ fn parse_dispatch_event_args(
     Ok((event_type, bubbles, cancelable, source_obj))
 }
 
+fn build_dispatched_event_object(
+    vm: &mut Vm,
+    event_type: &str,
+    bubbles: bool,
+    cancelable: bool,
+    key: Option<&str>,
+    target_obj: JsValue,
+    source_obj: Option<Handle>,
+) -> EcmaResult<Handle> {
+    let custom_proto = source_obj
+        .and_then(|s| match vm.heap.get(s) {
+            Some(ecmar::HeapObject::Object(o)) => o.proto,
+            _ => None,
+        })
+        .filter(|&p| Some(p) != vm.object_proto());
+    let event_obj = if let Some(p) = custom_proto {
+        build_event_object_with_proto(
+            vm,
+            Some(p),
+            event_type,
+            bubbles,
+            cancelable,
+            key,
+            target_obj,
+        )
+    } else {
+        build_event_object(vm, event_type, bubbles, cancelable, key, target_obj)
+    }?;
+    if let Some(src) = source_obj {
+        copy_custom_event_props(vm, src, event_obj)?;
+    }
+    Ok(event_obj)
+}
+
+fn enter_dispatch(vm: &mut Vm) -> EcmaResult<()> {
+    let entered = with_bridge(vm, |state| {
+        if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
+            return false;
+        }
+        state.event_dispatch_depth = state.event_dispatch_depth.saturating_add(1);
+        true
+    })?;
+    if !entered {
+        return Err(range_error("event dispatch re-entrancy depth exceeded"));
+    }
+    Ok(())
+}
+
+fn exit_dispatch(vm: &mut Vm) {
+    let _ = with_bridge(vm, |state| {
+        state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
+    });
+}
+
 fn plain_dispatch_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target =
         plain_target_handle(this).ok_or_else(|| type_error("invalid EventTarget object"))?;
@@ -217,20 +271,16 @@ fn plain_dispatch_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
                 .collect()
         })
         .unwrap_or_default();
-    let event_obj = build_event_object(vm, &event_type, bubbles, cancelable, None, this)?;
-    if let Some(src) = source_obj {
-        copy_custom_event_props(vm, src, event_obj)?;
-    }
-    let entered = with_bridge(vm, |state| {
-        if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
-            return false;
-        }
-        state.event_dispatch_depth = state.event_dispatch_depth.saturating_add(1);
-        true
-    })?;
-    if !entered {
-        return Err(range_error("event dispatch re-entrancy depth exceeded"));
-    }
+    let event_obj = build_dispatched_event_object(
+        vm,
+        &event_type,
+        bubbles,
+        cancelable,
+        None,
+        this,
+        source_obj,
+    )?;
+    enter_dispatch(vm)?;
     let event_val = JsValue::from_handle(event_obj);
     set_event_cursor(vm, event_obj, EVENT_PHASE_AT_TARGET, this);
     let mut call_result = Ok(());
@@ -254,23 +304,17 @@ fn plain_dispatch_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     let prevented = event_flags(vm, event_obj).2;
     set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
     sync_source_event(vm, source_obj, event_obj, this);
-    let _ = with_bridge(vm, |state| {
-        state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
-    });
+    exit_dispatch(vm);
     call_result?;
     Ok(js_bool(!prevented))
 }
 
-/// Register a DOM event listener on `this` with optional boolean or `{ capture, once }`.
-pub(crate) fn element_add_event_listener(
+/// Register a DOM event listener on a resolved `ElementHandle` (including `Document`).
+pub(crate) fn add_handle_listener(
     vm: &mut Vm,
-    this: JsValue,
+    handle: ElementHandle,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    if read_element_handle(vm, this).is_none() {
-        return plain_add_event_listener(vm, this, args);
-    }
-    let handle = require_live_handle(vm, this)?;
     let event_type = arg_str(vm, args, 0);
     let (max_string, max_total, max_per_el) = with_bridge(vm, |state| {
         (
@@ -311,16 +355,12 @@ pub(crate) fn element_add_event_listener(
     Ok(js_undef())
 }
 
-/// Remove a previously registered event listener matching `(type, callback, capture)`.
-pub(crate) fn element_remove_event_listener(
+/// Remove a DOM event listener registered on a resolved `ElementHandle` (including `Document`).
+pub(crate) fn remove_handle_listener(
     vm: &mut Vm,
-    this: JsValue,
+    handle: ElementHandle,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    if read_element_handle(vm, this).is_none() {
-        return plain_remove_event_listener(vm, this, args);
-    }
-    let handle = require_live_handle(vm, this)?;
     let event_type = arg_str(vm, args, 0);
     let callback = arg(args, 1);
     if callback.as_handle().is_none() {
@@ -349,6 +389,32 @@ pub(crate) fn element_remove_event_listener(
         roots.callbacks.remove(&id);
     }
     Ok(js_undef())
+}
+
+/// Register a DOM event listener on `this` with optional boolean or `{ capture, once }`.
+pub(crate) fn element_add_event_listener(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    if read_element_handle(vm, this).is_none() {
+        return plain_add_event_listener(vm, this, args);
+    }
+    let handle = require_live_handle(vm, this)?;
+    add_handle_listener(vm, handle, args)
+}
+
+/// Remove a previously registered event listener matching `(type, callback, capture)`.
+pub(crate) fn element_remove_event_listener(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    if read_element_handle(vm, this).is_none() {
+        return plain_remove_event_listener(vm, this, args);
+    }
+    let handle = require_live_handle(vm, this)?;
+    remove_handle_listener(vm, handle, args)
 }
 
 fn collect_ancestors_root_to_parent(
@@ -490,21 +556,9 @@ pub(crate) fn dispatch_event_with_key(
     key: Option<&str>,
     vm: &mut Vm,
 ) -> EcmaResult<bool> {
-    let entered = with_bridge(vm, |state| {
-        if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
-            return false;
-        }
-        state.event_dispatch_depth = state.event_dispatch_depth.saturating_add(1);
-        true
-    })?;
-    if !entered {
-        return Err(range_error("event dispatch re-entrancy depth exceeded"));
-    }
-
+    enter_dispatch(vm)?;
     let result = dispatch_three_phase(handle, event_type, bubbles, cancelable, key, None, vm);
-    let _ = with_bridge(vm, |state| {
-        state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
-    });
+    exit_dispatch(vm);
     result
 }
 
@@ -532,10 +586,9 @@ fn dispatch_three_phase(
 ) -> EcmaResult<bool> {
     let ancestors = collect_ancestors_root_to_parent(handle.clone(), vm)?;
     let target_obj = JsValue::from_handle(make_element_object(handle.clone(), vm)?);
-    let event_obj = build_event_object(vm, event_type, bubbles, cancelable, key, target_obj)?;
-    if let Some(src) = source_obj {
-        copy_custom_event_props(vm, src, event_obj)?;
-    }
+    let event_obj = build_dispatched_event_object(
+        vm, event_type, bubbles, cancelable, key, target_obj, source_obj,
+    )?;
 
     let current_active_doc = with_bridge(vm, |s| s.active_doc)?;
     let saved = if let Some(doc_id) = handle.doc_id
@@ -635,16 +688,7 @@ pub(crate) fn element_dispatch_event(
     }
     let handle = require_live_handle(vm, this)?;
     let (event_type, bubbles, cancelable, source_obj) = parse_dispatch_event_args(vm, args)?;
-    let entered = with_bridge(vm, |state| {
-        if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
-            return false;
-        }
-        state.event_dispatch_depth = state.event_dispatch_depth.saturating_add(1);
-        true
-    })?;
-    if !entered {
-        return Err(range_error("event dispatch re-entrancy depth exceeded"));
-    }
+    enter_dispatch(vm)?;
     let result = dispatch_three_phase(
         handle,
         &event_type,
@@ -654,9 +698,7 @@ pub(crate) fn element_dispatch_event(
         source_obj,
         vm,
     );
-    let _ = with_bridge(vm, |state| {
-        state.event_dispatch_depth = state.event_dispatch_depth.saturating_sub(1);
-    });
+    exit_dispatch(vm);
     Ok(js_bool(!result?))
 }
 
@@ -944,5 +986,42 @@ mod tests {
         "#,
         );
         assert_eq!(text_by_id(&dom, "res"), "true,true,true,true,true,true");
+    }
+
+    #[test]
+    fn document_event_listeners_and_event_prototype_preservation() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><button id="btn">go</button><iframe id="f"></iframe><div id="res"></div></body></html>"#,
+        );
+        run_script(
+            &mut dom,
+            r#"
+            const log = [];
+            const btn = document.getElementById('btn');
+            const cap = e => log.push('doc-cap:' + e.eventPhase + ':' + (e instanceof KeyboardEvent));
+            const bub = e => log.push('doc-bub:' + e.eventPhase + ':' + (e instanceof KeyboardEvent));
+            document.addEventListener('keydown', cap, { capture: true, passive: true });
+            document.addEventListener('keydown', bub);
+            btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }));
+            document.removeEventListener('keydown', bub);
+            btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', bubbles: true, cancelable: true }));
+
+            const cdoc = document.getElementById('f').contentDocument;
+            const cbtn = cdoc.createElement('button');
+            cdoc.body.appendChild(cbtn);
+            const clog = [];
+            const onChildMouse = e => clog.push('child:' + (e instanceof MouseEvent) + ':' + e.eventPhase);
+            cdoc.addEventListener('mousedown', onChildMouse);
+            cbtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+            cdoc.removeEventListener('mousedown', onChildMouse);
+            cbtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+
+            document.getElementById('res').textContent = log.join('|') + '||' + clog.join('|');
+        "#,
+        );
+        assert_eq!(
+            text_by_id(&dom, "res"),
+            "doc-cap:1:true|doc-bub:3:true|doc-cap:1:true||child:true:3"
+        );
     }
 }

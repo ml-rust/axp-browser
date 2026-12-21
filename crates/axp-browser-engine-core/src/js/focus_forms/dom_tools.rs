@@ -604,7 +604,7 @@ fn sel_to_string(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<J
     js_str(vm, &out)
 }
 
-fn get_selection(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn get_selection(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let _ = ensure_selection_root(vm)?;
     let obj = alloc_object(vm)?;
     define_accessor(vm, obj, "rangeCount", Some(Box::new(sel_range_count)), None)?;

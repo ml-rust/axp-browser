@@ -2,6 +2,7 @@
 //! for [`CoreRenderer`].
 
 use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+use url::Url;
 
 use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::parse_html_chunked;
@@ -13,8 +14,7 @@ use crate::layout::compute_layout;
 use crate::subresource::CompletedSubresource;
 
 use super::bench::{
-    PendingScriptEntry, collect_ordered_scripts, is_tracked_script_url,
-    queue_module_static_imports, resolve_url_against_base, strip_url_fragment,
+    PendingScriptEntry, collect_ordered_scripts, is_tracked_script_url, queue_module_static_imports,
 };
 use super::frame_state::{
     PendingIframeLoad, SubresourceKind, append_external_stylesheet, apply_script_to_frame,
@@ -612,6 +612,38 @@ fn collect_iframe_scripts(
         }
     }
     (classic, modules)
+}
+
+/// Resolve `raw` against `base_url` if possible, falling back to `raw`.
+pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if Url::parse(trimmed).is_ok() {
+        return trimmed.to_owned();
+    }
+    Url::parse(base_url)
+        .ok()
+        .and_then(|base| base.join(trimmed).ok())
+        .map_or_else(|| trimmed.to_owned(), |u| u.to_string())
+}
+
+/// Return `url` without any `#fragment` component.
+pub(super) fn strip_url_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+pub(super) fn has_document_hint(
+    hints: &[WireSubresourceHint],
+    base_url: &str,
+    src: &str,
+    resolved: &str,
+) -> bool {
+    let target = strip_url_fragment(resolved);
+    let src_no_frag = strip_url_fragment(src);
+    hints.iter().any(|h| {
+        h.kind == WireSubresourceKind::Document
+            && (strip_url_fragment(&h.raw_url) == src_no_frag
+                || strip_url_fragment(&resolve_url_against_base(base_url, &h.raw_url)) == target)
+    })
 }
 
 #[cfg(test)]

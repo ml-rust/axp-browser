@@ -7,15 +7,16 @@ use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, evict_element_wrappers, with_bridge};
 pub(crate) use crate::js::dom_constructors::install_custom_elements_api;
 use crate::js::ecmar_rt::{
-    alloc_array, arg, arg_str, define_accessor, define_method, dom_exception, get_prop,
-    install_host_data_object, js_null, js_str, js_undef, range_error, set_prop, type_error,
+    alloc_array, arg, arg_str, define_accessor, define_method, define_readonly_prop, dom_exception,
+    get_prop, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, range_error,
+    set_prop, type_error,
 };
 use crate::js::element::{
-    ElementHandle, collect_subtree_handles, element_append_child, make_element_object,
-    require_live_handle,
+    ElementHandle, collect_subtree_handles, dom_prototypes, element_append_child,
+    make_element_object, read_handle_from_value, require_live_handle,
 };
 use crate::js::iframe::with_doc_dom;
-use crate::js::observer::{element_get_children, element_insert_before};
+use crate::js::observer::element_get_children;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
@@ -92,49 +93,62 @@ pub(crate) fn element_get_shadow_root(
     }
 }
 
+fn shadow_root_proto(vm: &mut Vm) -> Option<Handle> {
+    vm.get_global("ShadowRoot")
+        .and_then(|v| v.as_handle())
+        .and_then(|ctor| get_prop(vm, ctor, "prototype").ok())
+        .and_then(|v| v.as_handle())
+        .or_else(|| dom_prototypes(vm).map(|p| p.node_proto))
+        .or_else(|| vm.object_proto())
+}
+
 /// Construct a JS `ShadowRoot` wrapper backed by unforgeable [`ElementHandle`] data.
 pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> EcmaResult<Handle> {
     let adopted = alloc_array(vm, Vec::new())?;
-    let obj = install_host_data_object(vm, vm.object_proto(), handle)?;
-    define_method(vm, obj, "appendChild", Box::new(element_append_child))?;
-    define_method(
-        vm,
-        obj,
-        "append",
-        Box::new(crate::js::dom_extras::element_append),
-    )?;
-    define_method(
-        vm,
-        obj,
-        "removeChild",
-        Box::new(crate::js::dom_extras::element_remove_child),
-    )?;
-    define_method(vm, obj, "insertBefore", Box::new(element_insert_before))?;
-    define_method(
-        vm,
-        obj,
-        "addEventListener",
-        Box::new(crate::js::events::element_add_event_listener),
-    )?;
-    define_method(
-        vm,
-        obj,
-        "removeEventListener",
-        Box::new(crate::js::events::element_remove_event_listener),
-    )?;
-    define_method(
-        vm,
-        obj,
-        "dispatchEvent",
-        Box::new(crate::js::events::element_dispatch_event),
-    )?;
-    define_method(vm, obj, "querySelector", Box::new(shadow_query_selector))?;
-    define_method(
-        vm,
-        obj,
-        "querySelectorAll",
-        Box::new(shadow_query_selector_all),
-    )?;
+    let proto = shadow_root_proto(vm);
+    let obj = install_host_data_object(vm, proto, handle)?;
+    let node_name = js_str(vm, "#document-fragment")?;
+    define_readonly_prop(vm, obj, "nodeType", js_num(11.0))?;
+    define_readonly_prop(vm, obj, "nodeName", node_name)?;
+    attach_shadow_methods(vm, obj)?;
+    attach_shadow_accessors(vm, obj)?;
+    set_prop(vm, obj, "adoptedStyleSheets", JsValue::from_handle(adopted))?;
+    Ok(obj)
+}
+
+fn attach_shadow_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
+    type ShadowMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+    let methods: [(&str, ShadowMethod); 13] = [
+        ("appendChild", element_append_child),
+        ("append", crate::js::dom_extras::element_append),
+        ("removeChild", crate::js::dom_extras::element_remove_child),
+        (
+            "insertBefore",
+            crate::js::dom_ranges::element_insert_before_impl,
+        ),
+        ("replaceChild", shadow_replace_child),
+        ("contains", shadow_contains),
+        ("cloneNode", shadow_clone_node),
+        ("getSelection", shadow_get_selection),
+        (
+            "addEventListener",
+            crate::js::events::element_add_event_listener,
+        ),
+        (
+            "removeEventListener",
+            crate::js::events::element_remove_event_listener,
+        ),
+        ("dispatchEvent", crate::js::events::element_dispatch_event),
+        ("querySelector", shadow_query_selector),
+        ("querySelectorAll", shadow_query_selector_all),
+    ];
+    for (name, f) in methods {
+        define_method(vm, obj, name, Box::new(f))?;
+    }
+    Ok(())
+}
+
+fn attach_shadow_accessors(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
     define_accessor(
         vm,
         obj,
@@ -163,10 +177,120 @@ pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> Ecm
         Some(Box::new(crate::js::dom_extras::el_get_child_nodes)),
         None,
     )?;
+    define_accessor(
+        vm,
+        obj,
+        "firstChild",
+        Some(Box::new(shadow_get_first_child)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "lastChild",
+        Some(Box::new(shadow_get_last_child)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "ownerDocument",
+        Some(Box::new(shadow_get_owner_document)),
+        None,
+    )?;
     define_accessor(vm, obj, "mode", Some(Box::new(shadow_get_mode)), None)?;
     define_accessor(vm, obj, "host", Some(Box::new(shadow_get_host)), None)?;
-    set_prop(vm, obj, "adoptedStyleSheets", JsValue::from_handle(adopted))?;
-    Ok(obj)
+    Ok(())
+}
+
+fn shadow_get_first_child(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    shadow_edge_child(vm, this, true)
+}
+
+fn shadow_get_last_child(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    shadow_edge_child(vm, this, false)
+}
+
+fn shadow_edge_child(vm: &mut Vm, this: JsValue, first: bool) -> EcmaResult<JsValue> {
+    let handle = require_shadow_handle(vm, this)?;
+    let child_handle = with_doc_dom(vm, handle.doc_id, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        let &slot = if first {
+            node.children.first()?
+        } else {
+            node.children.last()?
+        };
+        let child = state.dom.get(slot)?;
+        Some(ElementHandle {
+            slot: child.slot_index,
+            generation: child.generation,
+            doc_id: handle.doc_id,
+        })
+    })?;
+    match child_handle {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
+}
+
+fn shadow_get_owner_document(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_shadow_handle(vm, this)?;
+    if let Some(doc_id) = handle.doc_id
+        && let Some(store) = crate::js::iframe::child_window_store(vm)
+        && let Some(&(_, doc_h)) = store.documents.get(&doc_id)
+    {
+        return Ok(JsValue::from_handle(doc_h));
+    }
+    Ok(vm.get_global("document").unwrap_or_else(js_null))
+}
+
+fn shadow_contains(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let root = require_shadow_handle(vm, this)?;
+    let Some(target) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_bool(false));
+    };
+    if root.doc_id != target.doc_id {
+        return Ok(js_bool(false));
+    }
+    let contained = with_doc_dom(vm, root.doc_id, |state| {
+        let mut cur = target.slot;
+        for _ in 0..MAX_TRAVERSAL_NODES {
+            if cur == root.slot {
+                return true;
+            }
+            let Some(node) = state.dom.get(cur) else {
+                return false;
+            };
+            if node.parent == crate::dom::NO_NODE {
+                return false;
+            }
+            cur = node.parent;
+        }
+        false
+    })?;
+    Ok(js_bool(contained))
+}
+
+fn shadow_replace_child(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let new_child = arg(args, 0);
+    let old_child = arg(args, 1);
+    crate::js::dom_ranges::element_insert_before_impl(vm, this, &[new_child, old_child])?;
+    crate::js::dom_extras::element_remove_child(vm, this, &[old_child])
+}
+
+fn shadow_clone_node(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Err(dom_exception(
+        "NotSupportedError",
+        "ShadowRoot nodes cannot be cloned",
+    ))
+}
+
+fn shadow_get_selection(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(win) = vm.get_global("window").and_then(|v| v.as_handle()) else {
+        return Ok(js_null());
+    };
+    let sel_fn = get_prop(vm, win, "getSelection")?;
+    vm.call_value(sel_fn, JsValue::from_handle(win), args)
 }
 
 fn require_shadow_handle(vm: &Vm, this: JsValue) -> EcmaResult<ElementHandle> {

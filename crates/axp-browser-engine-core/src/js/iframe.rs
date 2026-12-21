@@ -452,6 +452,7 @@ const SHARED_WINDOW_PROPS: &[&str] = &[
     "devicePixelRatio",
     "matchMedia",
     "getComputedStyle",
+    "getSelection",
     "atob",
     "btoa",
     "TextEncoder",

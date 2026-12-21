@@ -520,7 +520,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 17] = [
+    let methods: [(&str, DocMethod); 18] = [
         ("getElementById", document_get_element_by_id),
         ("getElementsByTagName", document_get_elements_by_tag_name),
         (
@@ -538,6 +538,7 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("importNode", crate::js::dom_ranges::document_import_node),
         ("createRange", document_create_range),
         ("createTreeWalker", document_create_tree_walker),
+        ("getSelection", document_get_selection),
         ("elementFromPoint", document_element_from_point),
         ("addEventListener", document_add_event_listener),
         ("removeEventListener", document_remove_event_listener),
@@ -546,6 +547,14 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         define_method(vm, doc_obj, name, Box::new(f))?;
     }
     Ok(())
+}
+
+fn document_get_selection(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(win) = vm.get_global("window").and_then(|v| v.as_handle()) else {
+        return Ok(JsValue::null());
+    };
+    let sel_fn = crate::js::ecmar_rt::get_prop(vm, win, "getSelection")?;
+    vm.call_value(sel_fn, JsValue::from_handle(win), args)
 }
 
 fn console_log(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

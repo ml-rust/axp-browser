@@ -202,6 +202,10 @@ fn is_node_connected(dom: &SlabDom, slot: u32) -> bool {
             return false;
         };
         if node.parent == NO_NODE {
+            if let Some(host) = node.shadow_host {
+                cur = host;
+                continue;
+            }
             return false;
         }
         cur = node.parent;
@@ -226,6 +230,9 @@ fn collect_matching_elements(
         let Some(node) = dom.get(slot) else { continue };
         if let Some(tag) = node.tag() {
             let lower = tag.to_ascii_lowercase();
+            if lower == "template" {
+                continue;
+            }
             if match_tag.map_or_else(|| lower.contains('-'), |t| lower == t) {
                 out.push((
                     ElementHandle {
@@ -236,6 +243,9 @@ fn collect_matching_elements(
                     lower,
                 ));
             }
+        }
+        if let Some(sr_slot) = node.shadow_root {
+            stack.push(sr_slot);
         }
         for &child in node.children.iter().rev() {
             stack.push(child);

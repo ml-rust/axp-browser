@@ -7,7 +7,6 @@ use axp_browser_ipc::{
     MAX_BENCH_SUBRESOURCE_HINTS, MAX_SUBRESOURCE_HINTS, RendererToHost, WireSubresourceHint,
     WireSubresourceKind,
 };
-use url::Url;
 
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, SlabDom};
@@ -21,6 +20,7 @@ use super::frame_state::{
     normalized_origin,
 };
 use super::renderer::CoreRenderer;
+use super::subresource_ingest::{has_document_hint, resolve_url_against_base, strip_url_fragment};
 
 /// Classification of a `<script>` element for spec-ordered execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,18 +55,6 @@ pub(super) struct ScriptManifest {
     pub(super) external_urls: HashSet<String>,
     pub(super) import_map: ImportMap,
     pub(super) has_external: bool,
-}
-
-/// Resolve `raw` against `base_url` if possible, falling back to `raw`.
-pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if Url::parse(trimmed).is_ok() {
-        return trimmed.to_owned();
-    }
-    Url::parse(base_url)
-        .ok()
-        .and_then(|base| base.join(trimmed).ok())
-        .map_or_else(|| trimmed.to_owned(), |u| u.to_string())
 }
 
 /// Collect all `<script>` elements in document tree order, separating inline,
@@ -187,26 +175,6 @@ fn should_skip_subresource_src(src: &str, is_iframe: bool) -> bool {
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("blob:"));
     is_data || (is_iframe && (is_blob || src.eq_ignore_ascii_case("about:blank")))
-}
-
-/// Return `url` without any `#fragment` component.
-pub(super) fn strip_url_fragment(url: &str) -> &str {
-    url.split('#').next().unwrap_or(url)
-}
-
-fn has_document_hint(
-    hints: &[WireSubresourceHint],
-    base_url: &str,
-    src: &str,
-    resolved: &str,
-) -> bool {
-    let target = strip_url_fragment(resolved);
-    let src_no_frag = strip_url_fragment(src);
-    hints.iter().any(|h| {
-        h.kind == WireSubresourceKind::Document
-            && (strip_url_fragment(&h.raw_url) == src_no_frag
-                || strip_url_fragment(&resolve_url_against_base(base_url, &h.raw_url)) == target)
-    })
 }
 
 fn collect_nested_iframe_hints(frame: &mut FrameState, newly_found: &mut Vec<WireSubresourceHint>) {

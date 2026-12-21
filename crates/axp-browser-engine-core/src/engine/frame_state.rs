@@ -8,8 +8,9 @@ use axp_browser_ipc::{
 };
 use url::Url;
 
-use super::bench::{PendingScriptEntry, resolve_url_against_base};
+use super::bench::PendingScriptEntry;
 pub(super) use super::ime::ImeTraceEvent;
+use super::subresource_ingest::resolve_url_against_base;
 use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_styles_with_state};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;

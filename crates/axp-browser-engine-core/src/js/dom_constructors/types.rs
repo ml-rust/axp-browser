@@ -12,7 +12,8 @@ use crate::js::ecmar_rt::{
     get_vm_data, get_vm_data_mut, js_bool, js_num, js_str, js_undef, range_error, set_prop,
     type_error,
 };
-use crate::js::element::require_live_handle;
+use crate::js::element::{ElementHandle, require_live_handle};
+use crate::js::events::{add_handle_listener, remove_handle_listener};
 use crate::js::iframe::{read_doc_id, record_child_listener, with_doc_dom};
 
 const LIFECYCLE_ROOTS_GLOBAL: &str = "__axp_lifecycle_roots";
@@ -284,19 +285,64 @@ fn install_ctor_extras(vm: &mut Vm, name: &str, ctor: Handle, proto: Handle) -> 
     Ok(())
 }
 
-/// Native `document.addEventListener(type, listener)`.
+fn is_document_lifecycle_event(event_type: &str) -> bool {
+    matches!(
+        event_type.to_ascii_lowercase().as_str(),
+        "domcontentloaded" | "load" | "readystatechange"
+    )
+}
+
+fn document_element_handle(vm: &Vm, this: JsValue) -> EcmaResult<Option<ElementHandle>> {
+    let doc_id = read_doc_id(vm, this);
+    with_doc_dom(vm, doc_id, |state| {
+        let slot = state.dom.document_slot();
+        state.dom.get(slot).map(|node| ElementHandle {
+            slot,
+            generation: node.generation,
+            doc_id,
+        })
+    })
+}
+
+/// Native `document.addEventListener(type, listener, options)`.
 pub(crate) fn document_add_event_listener(
     vm: &mut Vm,
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    let event_type = arg_str(vm, args, 0);
+    if is_document_lifecycle_event(&event_type) {
+        if let Some(iframe_slot) = read_doc_id(vm, this) {
+            let callback = arg(args, 1);
+            if !is_callable(callback) {
+                return Err(type_error("addEventListener requires a callable listener"));
+            }
+            record_child_listener(
+                vm,
+                iframe_slot,
+                true,
+                event_type.to_ascii_lowercase(),
+                callback,
+            );
+            return Ok(js_undef());
+        }
+        return add_lifecycle_listener(vm, LifecycleTarget::Document, args);
+    }
+    if let Some(handle) = document_element_handle(vm, this)? {
+        return add_handle_listener(vm, handle, args);
+    }
     if let Some(iframe_slot) = read_doc_id(vm, this) {
-        let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
         let callback = arg(args, 1);
         if !is_callable(callback) {
             return Err(type_error("addEventListener requires a callable listener"));
         }
-        record_child_listener(vm, iframe_slot, true, event_type, callback);
+        record_child_listener(
+            vm,
+            iframe_slot,
+            true,
+            event_type.to_ascii_lowercase(),
+            callback,
+        );
         return Ok(js_undef());
     }
     add_lifecycle_listener(vm, LifecycleTarget::Document, args)
@@ -311,12 +357,19 @@ pub(crate) fn window_add_event_listener(
     add_lifecycle_listener(vm, LifecycleTarget::Window, args)
 }
 
-/// Native `document.removeEventListener(type, listener)`.
+/// Native `document.removeEventListener(type, listener, options)`.
 pub(crate) fn document_remove_event_listener(
     vm: &mut Vm,
-    _this: JsValue,
+    this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    let event_type = arg_str(vm, args, 0);
+    if is_document_lifecycle_event(&event_type) {
+        return remove_lifecycle_listener(vm, LifecycleTarget::Document, args);
+    }
+    if let Some(handle) = document_element_handle(vm, this)? {
+        return remove_handle_listener(vm, handle, args);
+    }
     remove_lifecycle_listener(vm, LifecycleTarget::Document, args)
 }
 

@@ -297,7 +297,21 @@ fn flush_child_doc(vm: &mut Vm, doc_id: u32, is_closing: bool) -> EcmaResult<()>
     {
         let source = match entry {
             ChildScriptEntry::Inline(code) => Some(code),
-            ChildScriptEntry::External(src) => resolve_child_script_src(vm, &src, max_bytes),
+            ChildScriptEntry::External(src) => {
+                let resolved = resolve_child_script_src(vm, &src, max_bytes);
+                let is_inline_scheme = src.get(..5).is_some_and(|p| {
+                    p.eq_ignore_ascii_case("blob:") || p.eq_ignore_ascii_case("data:")
+                });
+                if resolved.is_none() && is_inline_scheme {
+                    report_child_script_error(
+                        vm,
+                        doc_id,
+                        generation,
+                        &format!("Failed to resolve script src: {src}"),
+                    );
+                }
+                resolved
+            }
         };
         if let Some(code) = source
             && !code.trim().is_empty()

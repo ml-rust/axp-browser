@@ -20,8 +20,7 @@ use crate::js::ecmar_rt::{
     js_undef, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{
-    ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
-    require_live_handle,
+    ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
 use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::with_doc_dom;
@@ -638,62 +637,6 @@ pub(crate) fn element_set_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
         record_attribute_mutation(vm, handle, "id");
     }
     Ok(js_undef())
-}
-
-/// Implementation of `el.insertBefore(newChild, refChild)`.
-pub(crate) fn element_insert_before(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let parent = require_live_handle(vm, this)?;
-    let new_child_val = arg(args, 0);
-    let new_child = read_handle_from_value(vm, new_child_val)
-        .ok_or_else(|| type_error("insertBefore requires a DOM node"))?;
-    let ref_val = arg(args, 1);
-    let ref_child = if ref_val.is_nullish() {
-        None
-    } else {
-        Some(require_live_handle(vm, ref_val)?)
-    };
-
-    let outcome = with_doc_dom(vm, parent.doc_id, |state| {
-        let Some(new_node) = state.dom.get_checked(new_child.slot, new_child.generation) else {
-            return Err("insertBefore target child is stale or removed");
-        };
-        if matches!(new_node.kind, NodeKind::ShadowRoot(_)) {
-            return Err("HierarchyRequestError: cannot insert a ShadowRoot as a child");
-        }
-        if parent.slot == new_child.slot {
-            return Err("HierarchyRequestError: cannot insert an element before itself");
-        }
-        if new_child.slot == state.dom.document_slot() {
-            return Err("HierarchyRequestError: cannot insert the document node");
-        }
-        if is_ancestor_or_too_deep(&state.dom, new_child.slot, parent.slot) {
-            return Err("HierarchyRequestError: cyclic DOM insertBefore rejected");
-        }
-        if let Some(ref before) = ref_child {
-            if !state
-                .dom
-                .insert_before(parent.slot, new_child.slot, before.slot)
-            {
-                return Err("NotFoundError: refChild is not a child of this node");
-            }
-        } else {
-            state.dom.append_child(parent.slot, new_child.slot);
-        }
-        let mutated = !ref_child.is_some_and(|b| b.slot == new_child.slot);
-        if mutated {
-            state.dom_mutated = true;
-        }
-        Ok(mutated)
-    })?;
-    let mutated = outcome.map_err(|msg| ecmar::EcmaError::Thrown(msg.to_owned()))?;
-    if mutated {
-        record_child_list_mutation(vm, parent, vec![new_child], Vec::new());
-    }
-    Ok(new_child_val)
 }
 
 /// Implementation of `form.submit()`.
