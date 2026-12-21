@@ -92,6 +92,15 @@ fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<String> {
     let Some(HeapObject::Object(obj)) = vm.heap.get(child_win) else {
         return Vec::new();
     };
+    if let Some(dict) = obj.dict.as_ref() {
+        return dict
+            .entries
+            .iter()
+            .map(|(k, _, _)| k)
+            .filter(|k| !is_fixed_child_prop(k))
+            .cloned()
+            .collect();
+    }
     vm.shapes
         .get(obj.shape)
         .map(|s| {
@@ -209,16 +218,23 @@ pub(crate) fn swap_window_globals(
     })
 }
 
-pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
-    let child_win_val = saved.target_child_win.map(JsValue::from_handle);
-    for entry in saved.extra {
-        if let Some(win_val) = child_win_val
-            && entry.write_back
+pub(crate) fn sync_window_globals_to_child(vm: &mut Vm, saved: &SavedWindowGlobals) {
+    let Some(win_val) = saved.target_child_win.map(JsValue::from_handle) else {
+        return;
+    };
+    for entry in &saved.extra {
+        if entry.write_back
             && let Some(after) = vm.get_global(&entry.key)
             && (entry.is_decl || entry.pushed != Some(after))
         {
             let _ = vm.set_property(win_val, &entry.key, after);
         }
+    }
+}
+
+pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
+    sync_window_globals_to_child(vm, &saved);
+    for entry in saved.extra {
         if !entry.is_decl || entry.prev.is_some() {
             restore_global(vm, &entry.key, entry.prev);
         }

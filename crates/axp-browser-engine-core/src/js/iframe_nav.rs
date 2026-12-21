@@ -345,7 +345,15 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             receiver
         });
     }
-    let val = vm.get_property(arg(args, 0), &key)?;
+    let same_frame = with_bridge(vm, |s| s.active_doc).ok() == Some(data.target_doc_id);
+    let mut val = vm.get_property(arg(args, 0), &key)?;
+    if same_frame
+        && val.is_undefined()
+        && let Some(g) = vm.get_global(&key)
+        && !g.is_undefined()
+    {
+        val = g;
+    }
     if !is_callable(val) {
         return Ok(val);
     }
@@ -372,7 +380,6 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     if !is_user_fn && !is_frame_method {
         return Ok(val);
     }
-    let same_frame = with_bridge(vm, |s| s.active_doc).ok() == Some(data.target_doc_id);
     if same_frame && !is_frame_method {
         return Ok(val);
     }
