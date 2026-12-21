@@ -2,11 +2,13 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{EngineAdapter, SocketPairAdapter};
 use axp_browser_ipc::{FramedTransport, WireNodeEntry, WireObservation};
+use axp_browser_net::CookieJar;
 use axp_browser_present::{classify_sensitive_field, mask_semantic_value};
 use serde::Serialize;
 
@@ -42,6 +44,8 @@ pub fn run_extract(
     output: Option<PathBuf>,
     allow_loopback: bool,
     max_nodes: u32,
+    proxy: Option<String>,
+    browser_headers: bool,
 ) -> ExitCode {
     if url.trim().is_empty() {
         eprintln!("axp-browser extract: URL must not be empty");
@@ -63,7 +67,14 @@ pub fn run_extract(
         }
     };
 
-    match runtime.block_on(extract_async(&url, format, allow_loopback, max_nodes)) {
+    match runtime.block_on(extract_async_with_options(
+        &url,
+        format,
+        allow_loopback,
+        max_nodes,
+        proxy.as_deref(),
+        browser_headers,
+    )) {
         Ok(rendered) => {
             if let Some(path) = output {
                 if let Err(err) = std::fs::write(&path, &rendered) {
@@ -93,17 +104,35 @@ pub async fn extract_async(
     allow_loopback: bool,
     max_nodes: u32,
 ) -> Result<String, String> {
+    extract_async_with_options(url, format, allow_loopback, max_nodes, None, true).await
+}
+
+/// Open `url` in an in-process renderer with explicit proxy and browser-header options
+/// and extract its semantic observation without triggering visual paint or capture.
+pub async fn extract_async_with_options(
+    url: &str,
+    format: ExtractFormat,
+    allow_loopback: bool,
+    max_nodes: u32,
+    proxy: Option<&str>,
+    browser_headers: bool,
+) -> Result<String, String> {
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
     let mut renderer_task = tokio::spawn(async move {
         let _ = renderer.serve_loop(renderer_tx, EXTRACT_BUILD_ID).await;
     });
 
-    let adapter_res = if allow_loopback {
-        SocketPairAdapter::connect_loopback(host_tx, EXTRACT_BUILD_ID).await
-    } else {
-        SocketPairAdapter::connect(host_tx, EXTRACT_BUILD_ID).await
-    };
+    let cookie_jar = Arc::new(Mutex::new(CookieJar::new()));
+    let adapter_res = SocketPairAdapter::connect_with_cookie_jar_and_options(
+        host_tx,
+        EXTRACT_BUILD_ID,
+        allow_loopback,
+        cookie_jar,
+        proxy,
+        browser_headers,
+    )
+    .await;
     let adapter = match adapter_res {
         Ok(adapter) => adapter,
         Err(err) => {

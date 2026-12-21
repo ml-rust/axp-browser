@@ -1,11 +1,13 @@
 //! Interactive benchmark URL runner (`axp-browser bench-url`).
 
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{EngineAdapter, SocketPairAdapter};
 use axp_browser_ipc::FramedTransport;
+use axp_browser_net::CookieJar;
 use serde::Serialize;
 
 const BENCH_URL_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
@@ -49,6 +51,10 @@ pub struct BenchUrlOptions {
     pub timeout_secs: u64,
     /// Allow fetches to loopback `http://` targets.
     pub allow_loopback: bool,
+    /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
+    pub proxy: Option<String>,
+    /// Emit standard browser `User-Agent`, `Accept`, `Accept-Language`, and `sec-ch-ua*` headers.
+    pub browser_headers: bool,
 }
 
 /// Run the `axp-browser bench-url` CLI subcommand.
@@ -99,11 +105,16 @@ pub async fn bench_url_async(opts: BenchUrlOptions) -> Result<BenchUrlReport, St
         let _ = renderer.serve_loop(renderer_tx, BENCH_URL_BUILD_ID).await;
     });
 
-    let adapter_res = if opts.allow_loopback {
-        SocketPairAdapter::connect_loopback(host_tx, BENCH_URL_BUILD_ID).await
-    } else {
-        SocketPairAdapter::connect(host_tx, BENCH_URL_BUILD_ID).await
-    };
+    let cookie_jar = Arc::new(Mutex::new(CookieJar::new()));
+    let adapter_res = SocketPairAdapter::connect_with_cookie_jar_and_options(
+        host_tx,
+        BENCH_URL_BUILD_ID,
+        opts.allow_loopback,
+        cookie_jar,
+        opts.proxy.as_deref(),
+        opts.browser_headers,
+    )
+    .await;
     let adapter = match adapter_res {
         Ok(adapter) => adapter,
         Err(err) => {

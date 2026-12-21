@@ -35,16 +35,18 @@ pub use desktop::run_desktop;
 pub use desktop_transport::{DesktopLaunchEndpoints, DesktopTransportConfig};
 #[cfg(feature = "ext")]
 pub use ext_cli::{ExtAction, ExtArgs, run_ext};
-pub use extract::{extract_async, format_observation, run_extract};
+pub use extract::{extract_async, extract_async_with_options, format_observation, run_extract};
 #[cfg(feature = "media")]
 pub use media_cli::{
-    AudioSummary, PdfSummary, RecordSummary, StreamSummary, audio_async, pdf_async, record_async,
-    run_audio, run_pdf, run_record, run_stream, stream_async,
+    AudioSummary, PdfSummary, RecordSummary, StreamSummary, audio_async, pdf_async,
+    pdf_async_with_options, record_async, record_async_with_options, run_audio, run_pdf,
+    run_record, run_stream, stream_async,
 };
 pub use profile_storage::{ProfileStorageLayout, prepare_profile_storage};
 pub use renderer_child::run_renderer_child;
 pub use screenshot::{
-    ScreenshotFormat, ScreenshotSummary, detect_screenshot_format, run_screenshot, screenshot_async,
+    ScreenshotFormat, ScreenshotSummary, detect_screenshot_format, run_screenshot,
+    screenshot_async, screenshot_async_with_options,
 };
 pub use serve::{resolve_socket_path, run_serve};
 #[cfg(feature = "sync")]

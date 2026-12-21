@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_browser_engine_core::CoreRenderer;
@@ -13,6 +14,7 @@ use axp_browser_media::{
     MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, TabAudioTrack, encode_rgba_to_pdf, encode_wav_pcm16,
     encode_y4m_frame_from_rgba, encode_y4m_header, mix_tab_audio_f32,
 };
+use axp_browser_net::CookieJar;
 use axp_browser_present::{
     DamageRect, LoopbackStreamTransport, ModalitySet, RemoteStreamTransport, SensitiveReason,
     SensitiveRect, SidebandFrameMeta, StreamNegotiation, build_redacted_frame_packet,
@@ -102,6 +104,8 @@ pub fn run_pdf(
     height: u32,
     output: PathBuf,
     allow_loopback: bool,
+    proxy: Option<String>,
+    browser_headers: bool,
 ) -> ExitCode {
     if url.trim().is_empty() {
         eprintln!("axp-browser pdf: URL must not be empty");
@@ -113,11 +117,20 @@ pub fn run_pdf(
     }
     run_media_json(
         "pdf",
-        pdf_async(&url, width, height, &output, allow_loopback),
+        pdf_async_with_options(
+            &url,
+            width,
+            height,
+            &output,
+            allow_loopback,
+            proxy.as_deref(),
+            browser_headers,
+        ),
     )
 }
 
 /// Run `axp-browser record` to capture a redacted `YUV4MPEG2` (`.y4m`) recording.
+#[allow(clippy::too_many_arguments)]
 pub fn run_record(
     url: String,
     duration_secs: u32,
@@ -126,6 +139,8 @@ pub fn run_record(
     height: u32,
     output: PathBuf,
     allow_loopback: bool,
+    proxy: Option<String>,
+    browser_headers: bool,
 ) -> ExitCode {
     if url.trim().is_empty() {
         eprintln!("axp-browser record: URL must not be empty");
@@ -149,7 +164,7 @@ pub fn run_record(
     }
     run_media_json(
         "record",
-        record_async(
+        record_async_with_options(
             &url,
             duration_secs,
             fps,
@@ -157,6 +172,8 @@ pub fn run_record(
             height,
             &output,
             allow_loopback,
+            proxy.as_deref(),
+            browser_headers,
         ),
     )
 }
@@ -224,7 +241,22 @@ pub async fn pdf_async(
     output: &Path,
     allow_loopback: bool,
 ) -> Result<PdfSummary, String> {
-    let (cw, ch, rgba) = capture_redacted_rgba(url, width, height, allow_loopback).await?;
+    pdf_async_with_options(url, width, height, output, allow_loopback, None, false).await
+}
+
+/// Open `url` with explicit proxy and browser-header options, capture a redacted RGBA frame,
+/// and write a single-page PDF 1.4 file.
+pub async fn pdf_async_with_options(
+    url: &str,
+    width: u32,
+    height: u32,
+    output: &Path,
+    allow_loopback: bool,
+    proxy: Option<&str>,
+    browser_headers: bool,
+) -> Result<PdfSummary, String> {
+    let (cw, ch, rgba) =
+        capture_redacted_rgba(url, width, height, allow_loopback, proxy, browser_headers).await?;
     let pdf_bytes = encode_rgba_to_pdf(cw, ch, &rgba, url).map_err(|err| err.to_string())?;
     std::fs::write(output, &pdf_bytes)
         .map_err(|err| format!("failed to write PDF {}: {err}", output.display()))?;
@@ -246,7 +278,36 @@ pub async fn record_async(
     output: &Path,
     allow_loopback: bool,
 ) -> Result<RecordSummary, String> {
-    let (cw, ch, rgba) = capture_redacted_rgba(url, width, height, allow_loopback).await?;
+    record_async_with_options(
+        url,
+        duration_secs,
+        fps,
+        width,
+        height,
+        output,
+        allow_loopback,
+        None,
+        false,
+    )
+    .await
+}
+
+/// Open `url` with explicit proxy and browser-header options, capture a redacted RGBA frame,
+/// and write a `YUV4MPEG2` (`.y4m`) recording.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_async_with_options(
+    url: &str,
+    duration_secs: u32,
+    fps: u32,
+    width: u32,
+    height: u32,
+    output: &Path,
+    allow_loopback: bool,
+    proxy: Option<&str>,
+    browser_headers: bool,
+) -> Result<RecordSummary, String> {
+    let (cw, ch, rgba) =
+        capture_redacted_rgba(url, width, height, allow_loopback, proxy, browser_headers).await?;
     let header = encode_y4m_header(cw, ch, fps).map_err(|err| err.to_string())?;
     let frame_packet = encode_y4m_frame_from_rgba(cw, ch, &rgba).map_err(|err| err.to_string())?;
     let total_frames = duration_secs.saturating_mul(fps);
@@ -345,6 +406,8 @@ pub async fn stream_async(
             STREAM_DEFAULT_WIDTH,
             STREAM_DEFAULT_HEIGHT,
             allow_loopback,
+            None,
+            false,
         )
         .await?;
         let byte_len =
@@ -425,9 +488,18 @@ async fn capture_redacted_rgba(
     width: u32,
     height: u32,
     allow_loopback: bool,
+    proxy: Option<&str>,
+    browser_headers: bool,
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    let (cw, ch, rgba, _) =
-        capture_redacted_rgba_with_rects(url, width, height, allow_loopback).await?;
+    let (cw, ch, rgba, _) = capture_redacted_rgba_with_rects(
+        url,
+        width,
+        height,
+        allow_loopback,
+        proxy,
+        browser_headers,
+    )
+    .await?;
     Ok((cw, ch, rgba))
 }
 
@@ -436,6 +508,8 @@ async fn capture_redacted_rgba_with_rects(
     width: u32,
     height: u32,
     allow_loopback: bool,
+    proxy: Option<&str>,
+    browser_headers: bool,
 ) -> Result<(u32, u32, Vec<u8>, Vec<SensitiveRect>), String> {
     validate_canvas_budget(width, height).map_err(|err| err.to_string())?;
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
@@ -444,7 +518,7 @@ async fn capture_redacted_rgba_with_rects(
         let _ = renderer.serve_loop(renderer_tx, MEDIA_BUILD_ID).await;
     });
 
-    let adapter = match connect_adapter(host_tx, allow_loopback).await {
+    let adapter = match connect_adapter(host_tx, allow_loopback, proxy, browser_headers).await {
         Ok(adapter) => adapter,
         Err(err) => {
             shutdown_renderer(&mut renderer_task).await;
@@ -497,7 +571,7 @@ async fn open_and_close_url(url: &str, allow_loopback: bool) -> Result<(), Strin
         let _ = renderer.serve_loop(renderer_tx, MEDIA_BUILD_ID).await;
     });
 
-    let adapter = match connect_adapter(host_tx, allow_loopback).await {
+    let adapter = match connect_adapter(host_tx, allow_loopback, None, false).await {
         Ok(adapter) => adapter,
         Err(err) => {
             shutdown_renderer(&mut renderer_task).await;
@@ -522,16 +596,20 @@ async fn open_and_close_url(url: &str, allow_loopback: bool) -> Result<(), Strin
 async fn connect_adapter(
     host_tx: FramedTransport,
     allow_loopback: bool,
+    proxy: Option<&str>,
+    browser_headers: bool,
 ) -> Result<SocketPairAdapter, String> {
-    if allow_loopback {
-        SocketPairAdapter::connect_loopback(host_tx, MEDIA_BUILD_ID)
-            .await
-            .map_err(|err| err.to_string())
-    } else {
-        SocketPairAdapter::connect(host_tx, MEDIA_BUILD_ID)
-            .await
-            .map_err(|err| err.to_string())
-    }
+    let cookie_jar = Arc::new(Mutex::new(CookieJar::new()));
+    SocketPairAdapter::connect_with_cookie_jar_and_options(
+        host_tx,
+        MEDIA_BUILD_ID,
+        allow_loopback,
+        cookie_jar,
+        proxy,
+        browser_headers,
+    )
+    .await
+    .map_err(|err| err.to_string())
 }
 
 async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {

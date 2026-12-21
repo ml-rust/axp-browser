@@ -106,6 +106,12 @@ pub enum Command {
         /// Allow fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
+        #[arg(long)]
+        proxy: Option<String>,
+        /// Emit standard browser `User-Agent`, `Accept`, `Accept-Language`, and `sec-ch-ua*` headers.
+        #[arg(long)]
+        browser_headers: bool,
     },
     /// Run as an out-of-process renderer child bound to an inherited IPC descriptor.
     RendererChild {
@@ -168,6 +174,15 @@ pub enum Command {
         /// Maximum number of semantic nodes to observe.
         #[arg(long, default_value_t = 512)]
         max_nodes: u32,
+        /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
+        #[arg(long)]
+        proxy: Option<String>,
+        /// Emit standard browser headers (enabled by default on `extract`; disable with `--no-browser-headers`).
+        #[arg(long, overrides_with = "no_browser_headers")]
+        browser_headers: bool,
+        /// Disable default browser headers on `extract`.
+        #[arg(long, overrides_with = "browser_headers")]
+        no_browser_headers: bool,
     },
     /// Capture a redacted headless screenshot of a URL to `.png` or `.ppm`.
     Screenshot {
@@ -191,6 +206,12 @@ pub enum Command {
         /// Allow fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
+        #[arg(long)]
+        proxy: Option<String>,
+        /// Emit standard browser `User-Agent`, `Accept`, `Accept-Language`, and `sec-ch-ua*` headers.
+        #[arg(long)]
+        browser_headers: bool,
     },
     /// Attach to a live presentation sideband session by identifier.
     Attach {
@@ -244,6 +265,12 @@ pub enum Command {
         /// Allow fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
+        #[arg(long)]
+        proxy: Option<String>,
+        /// Emit standard browser `User-Agent`, `Accept`, `Accept-Language`, and `sec-ch-ua*` headers.
+        #[arg(long)]
+        browser_headers: bool,
     },
     /// Record a redacted `YUV4MPEG2` (`.y4m`) video capture of a URL.
     Record {
@@ -267,6 +294,12 @@ pub enum Command {
         /// Allow fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
+        #[arg(long)]
+        proxy: Option<String>,
+        /// Emit standard browser `User-Agent`, `Accept`, `Accept-Language`, and `sec-ch-ua*` headers.
+        #[arg(long)]
+        browser_headers: bool,
     },
     /// Capture an isolated tab audio mix to a RIFF/WAVE `.wav` file.
     Audio {
@@ -401,13 +434,33 @@ fn dispatch_command(command: Command) -> ExitCode {
             mcp,
             mcp_bootstrap_token,
         ),
+        other => dispatch_capture(other),
+    }
+}
+
+fn dispatch_capture(command: Command) -> ExitCode {
+    match command {
         Command::Extract {
             url,
             format,
             output,
             allow_loopback,
             max_nodes,
-        } => crate::extract::run_extract(url, format, output, allow_loopback, max_nodes),
+            proxy,
+            browser_headers,
+            no_browser_headers,
+        } => {
+            let use_browser_headers = browser_headers || !no_browser_headers;
+            crate::extract::run_extract(
+                url,
+                format,
+                output,
+                allow_loopback,
+                max_nodes,
+                proxy,
+                use_browser_headers,
+            )
+        }
         Command::Screenshot {
             url,
             full_page,
@@ -416,6 +469,8 @@ fn dispatch_command(command: Command) -> ExitCode {
             height,
             output,
             allow_loopback,
+            proxy,
+            browser_headers,
         } => crate::screenshot::run_screenshot(
             url,
             full_page,
@@ -424,6 +479,8 @@ fn dispatch_command(command: Command) -> ExitCode {
             height,
             output,
             allow_loopback,
+            proxy,
+            browser_headers,
         ),
         Command::Attach {
             session,
@@ -439,6 +496,44 @@ fn dispatch_command(command: Command) -> ExitCode {
             height,
             allow_loopback,
         } => run_desktop(profile, url, width, height, allow_loopback),
+        Command::Viewer {
+            sideband,
+            token,
+            dump_ppm,
+            max_frames,
+            input_events,
+            send_key,
+            send_text,
+            click,
+        } => dispatch_viewer(
+            sideband,
+            token,
+            dump_ppm,
+            max_frames,
+            input_events,
+            send_key,
+            send_text,
+            click,
+        ),
+        Command::BenchUrl {
+            url,
+            click,
+            wait_for,
+            numeric,
+            timeout_secs,
+            allow_loopback,
+            proxy,
+            browser_headers,
+        } => crate::bench_url::run_bench_url(crate::bench_url::BenchUrlOptions {
+            url,
+            click,
+            wait_for,
+            numeric,
+            timeout_secs,
+            allow_loopback,
+            proxy,
+            browser_headers,
+        }),
         other => dispatch_media(other),
     }
 }
@@ -487,40 +582,6 @@ fn dispatch_viewer(
 
 fn dispatch_media(command: Command) -> ExitCode {
     match command {
-        Command::Viewer {
-            sideband,
-            token,
-            dump_ppm,
-            max_frames,
-            input_events,
-            send_key,
-            send_text,
-            click,
-        } => dispatch_viewer(
-            sideband,
-            token,
-            dump_ppm,
-            max_frames,
-            input_events,
-            send_key,
-            send_text,
-            click,
-        ),
-        Command::BenchUrl {
-            url,
-            click,
-            wait_for,
-            numeric,
-            timeout_secs,
-            allow_loopback,
-        } => crate::bench_url::run_bench_url(crate::bench_url::BenchUrlOptions {
-            url,
-            click,
-            wait_for,
-            numeric,
-            timeout_secs,
-            allow_loopback,
-        }),
         #[cfg(feature = "media")]
         Command::Pdf {
             url,
@@ -528,7 +589,17 @@ fn dispatch_media(command: Command) -> ExitCode {
             height,
             output,
             allow_loopback,
-        } => crate::media_cli::run_pdf(url, width, height, output, allow_loopback),
+            proxy,
+            browser_headers,
+        } => crate::media_cli::run_pdf(
+            url,
+            width,
+            height,
+            output,
+            allow_loopback,
+            proxy,
+            browser_headers,
+        ),
         #[cfg(not(feature = "media"))]
         Command::Pdf { .. } => disabled_feature("media"),
         #[cfg(feature = "media")]
@@ -540,6 +611,8 @@ fn dispatch_media(command: Command) -> ExitCode {
             height,
             output,
             allow_loopback,
+            proxy,
+            browser_headers,
         } => crate::media_cli::run_record(
             url,
             duration_secs,
@@ -548,6 +621,8 @@ fn dispatch_media(command: Command) -> ExitCode {
             height,
             output,
             allow_loopback,
+            proxy,
+            browser_headers,
         ),
         #[cfg(not(feature = "media"))]
         Command::Record { .. } => disabled_feature("media"),
@@ -891,9 +966,38 @@ mod tests {
                 output: Some(PathBuf::from("/tmp/out.json")),
                 allow_loopback: true,
                 max_nodes: 128,
+                proxy: None,
+                browser_headers: false,
+                no_browser_headers: false,
             }
         );
 
+        let extract_opts = Cli::try_parse_from([
+            "axp-browser",
+            "extract",
+            "https://example.com",
+            "--proxy",
+            "http://127.0.0.1:8888",
+            "--no-browser-headers",
+        ])?;
+        assert_eq!(
+            extract_opts.command,
+            Command::Extract {
+                url: "https://example.com".to_owned(),
+                format: ExtractFormat::Markdown,
+                output: None,
+                allow_loopback: false,
+                max_nodes: 512,
+                proxy: Some("http://127.0.0.1:8888".to_owned()),
+                browser_headers: false,
+                no_browser_headers: true,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_screenshot_and_attach_subcommands() -> Result<(), clap::Error> {
         let shot = Cli::try_parse_from([
             "axp-browser",
             "screenshot",
@@ -906,6 +1010,9 @@ mod tests {
             "-o",
             "/tmp/shot.png",
             "--allow-loopback",
+            "--proxy",
+            "http://127.0.0.1:8888",
+            "--browser-headers",
         ])?;
         assert_eq!(
             shot.command,
@@ -917,6 +1024,8 @@ mod tests {
                 height: 600,
                 output: PathBuf::from("/tmp/shot.png"),
                 allow_loopback: true,
+                proxy: Some("http://127.0.0.1:8888".to_owned()),
+                browser_headers: true,
             }
         );
 
@@ -1015,6 +1124,9 @@ mod tests {
             "-o",
             "/tmp/out.pdf",
             "--allow-loopback",
+            "--proxy",
+            "http://127.0.0.1:8888",
+            "--browser-headers",
         ])?;
         assert_eq!(
             pdf.command,
@@ -1024,6 +1136,8 @@ mod tests {
                 height: 600,
                 output: PathBuf::from("/tmp/out.pdf"),
                 allow_loopback: true,
+                proxy: Some("http://127.0.0.1:8888".to_owned()),
+                browser_headers: true,
             }
         );
 
@@ -1042,6 +1156,9 @@ mod tests {
             "-o",
             "/tmp/out.y4m",
             "--allow-loopback",
+            "--proxy",
+            "http://127.0.0.1:8888",
+            "--browser-headers",
         ])?;
         assert_eq!(
             record.command,
@@ -1053,6 +1170,34 @@ mod tests {
                 height: 240,
                 output: PathBuf::from("/tmp/out.y4m"),
                 allow_loopback: true,
+                proxy: Some("http://127.0.0.1:8888".to_owned()),
+                browser_headers: true,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_bench_url_audio_and_stream_subcommands() -> Result<(), clap::Error> {
+        let bench_url = Cli::try_parse_from([
+            "axp-browser",
+            "bench-url",
+            "https://example.com/bench",
+            "--proxy",
+            "http://127.0.0.1:8888",
+            "--browser-headers",
+        ])?;
+        assert_eq!(
+            bench_url.command,
+            Command::BenchUrl {
+                url: "https://example.com/bench".to_owned(),
+                click: None,
+                wait_for: None,
+                numeric: false,
+                timeout_secs: 120,
+                allow_loopback: false,
+                proxy: Some("http://127.0.0.1:8888".to_owned()),
+                browser_headers: true,
             }
         );
 

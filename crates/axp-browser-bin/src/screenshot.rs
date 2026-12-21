@@ -2,11 +2,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{EngineAdapter, SocketPairAdapter};
 use axp_browser_ipc::FramedTransport;
+use axp_browser_net::CookieJar;
 use axp_browser_present::{
     DamageRect, SensitiveReason, SensitiveRect, encode_rgba_png, mask_rgba_for_agent,
     validate_canvas_budget,
@@ -54,6 +56,8 @@ pub fn run_screenshot(
     height: u32,
     output: PathBuf,
     allow_loopback: bool,
+    proxy: Option<String>,
+    browser_headers: bool,
 ) -> ExitCode {
     if url.trim().is_empty() {
         eprintln!("axp-browser screenshot: URL must not be empty");
@@ -94,13 +98,15 @@ pub fn run_screenshot(
         }
     };
 
-    match runtime.block_on(screenshot_async(
+    match runtime.block_on(screenshot_async_with_options(
         &url,
         width,
         height,
         &output,
         format,
         allow_loopback,
+        proxy.as_deref(),
+        browser_headers,
     )) {
         Ok(summary) => match serde_json::to_string(&summary) {
             Ok(json) => {
@@ -144,6 +150,32 @@ pub async fn screenshot_async(
     format: ScreenshotFormat,
     allow_loopback: bool,
 ) -> Result<ScreenshotSummary, String> {
+    screenshot_async_with_options(
+        url,
+        width,
+        height,
+        output,
+        format,
+        allow_loopback,
+        None,
+        false,
+    )
+    .await
+}
+
+/// Open `url` with explicit proxy and browser-header options, capture RGBA8 pixels,
+/// run mandatory pre-encode redaction, and write PNG or PPM.
+#[allow(clippy::too_many_arguments)]
+pub async fn screenshot_async_with_options(
+    url: &str,
+    width: u32,
+    height: u32,
+    output: &Path,
+    format: ScreenshotFormat,
+    allow_loopback: bool,
+    proxy: Option<&str>,
+    browser_headers: bool,
+) -> Result<ScreenshotSummary, String> {
     validate_canvas_budget(width, height).map_err(|err| err.to_string())?;
 
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
@@ -152,11 +184,16 @@ pub async fn screenshot_async(
         let _ = renderer.serve_loop(renderer_tx, SCREENSHOT_BUILD_ID).await;
     });
 
-    let adapter_res = if allow_loopback {
-        SocketPairAdapter::connect_loopback(host_tx, SCREENSHOT_BUILD_ID).await
-    } else {
-        SocketPairAdapter::connect(host_tx, SCREENSHOT_BUILD_ID).await
-    };
+    let cookie_jar = Arc::new(Mutex::new(CookieJar::new()));
+    let adapter_res = SocketPairAdapter::connect_with_cookie_jar_and_options(
+        host_tx,
+        SCREENSHOT_BUILD_ID,
+        allow_loopback,
+        cookie_jar,
+        proxy,
+        browser_headers,
+    )
+    .await;
     let adapter = match adapter_res {
         Ok(adapter) => adapter,
         Err(err) => {
