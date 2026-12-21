@@ -47,6 +47,9 @@ pub enum Command {
         /// Permit degraded sandbox mode if Landlock is unsupported (requires `--sandbox`).
         #[arg(long)]
         allow_degraded_sandbox: bool,
+        /// Permit JIT compilation under strict W^X rules when `--sandbox` is enabled.
+        #[arg(long)]
+        allow_jit: bool,
         /// Allow host fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
@@ -100,6 +103,9 @@ pub enum Command {
         /// Permit degraded sandbox mode if Landlock is unsupported (requires `--sandbox`).
         #[arg(long)]
         allow_degraded_sandbox: bool,
+        /// Permit JIT compilation under strict W^X rules when `--sandbox` is enabled.
+        #[arg(long)]
+        allow_jit: bool,
         /// Expected host parent PID verified after `PR_SET_PDEATHSIG(SIGKILL)`.
         #[arg(long)]
         parent_pid: Option<u32>,
@@ -325,11 +331,13 @@ fn dispatch_command(command: Command) -> ExitCode {
             ipc_fd,
             sandbox,
             allow_degraded_sandbox,
+            allow_jit,
             parent_pid,
         } => crate::renderer_child::run_renderer_child(
             ipc_fd,
             sandbox,
             allow_degraded_sandbox,
+            allow_jit,
             parent_pid,
         ),
         Command::Serve {
@@ -337,6 +345,7 @@ fn dispatch_command(command: Command) -> ExitCode {
             multiprocess,
             sandbox,
             allow_degraded_sandbox,
+            allow_jit,
             allow_loopback,
             data_dir,
             profile,
@@ -346,6 +355,7 @@ fn dispatch_command(command: Command) -> ExitCode {
             multiprocess,
             sandbox,
             allow_degraded_sandbox,
+            allow_jit,
             allow_loopback,
             data_dir,
             profile,
@@ -502,6 +512,7 @@ mod tests {
                 multiprocess: false,
                 sandbox: false,
                 allow_degraded_sandbox: false,
+                allow_jit: false,
                 allow_loopback: false,
                 data_dir: None,
                 profile: "default".to_owned(),
@@ -530,6 +541,7 @@ mod tests {
                 multiprocess: true,
                 sandbox: true,
                 allow_degraded_sandbox: true,
+                allow_jit: false,
                 allow_loopback: true,
                 data_dir: Some(PathBuf::from("/tmp/axp-data")),
                 profile: "work".to_owned(),
@@ -601,6 +613,7 @@ mod tests {
                 ipc_fd: 3,
                 sandbox: false,
                 allow_degraded_sandbox: false,
+                allow_jit: false,
                 parent_pid: None,
             }
         );
@@ -612,6 +625,7 @@ mod tests {
             "3",
             "--sandbox",
             "--allow-degraded-sandbox",
+            "--allow-jit",
             "--parent-pid",
             "4242",
         ])?;
@@ -621,9 +635,44 @@ mod tests {
                 ipc_fd: 3,
                 sandbox: true,
                 allow_degraded_sandbox: true,
+                allow_jit: true,
                 parent_pid: Some(4242),
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_allow_jit_flags() -> Result<(), clap::Error> {
+        let serve = Cli::try_parse_from([
+            "axp-browser",
+            "serve",
+            "--multiprocess",
+            "--sandbox",
+            "--allow-jit",
+        ])?;
+        assert!(matches!(
+            serve.command,
+            Command::Serve {
+                allow_jit: true,
+                ..
+            }
+        ));
+        let child = Cli::try_parse_from([
+            "axp-browser",
+            "renderer-child",
+            "--ipc-fd",
+            "3",
+            "--sandbox",
+            "--allow-jit",
+        ])?;
+        assert!(matches!(
+            child.command,
+            Command::RendererChild {
+                allow_jit: true,
+                ..
+            }
+        ));
         Ok(())
     }
 

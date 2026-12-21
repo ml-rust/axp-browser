@@ -24,6 +24,8 @@ pub struct ChildRendererConfig {
     pub sandbox: bool,
     /// Whether the sandboxed child may continue in degraded mode if Landlock is unsupported.
     pub allow_degraded_sandbox: bool,
+    /// Whether the sandboxed child permits JIT compilation (under strict W^X rules).
+    pub allow_jit: bool,
     /// Timeout enforced while waiting for the child to complete its IPC handshake.
     pub open_timeout: Duration,
     /// Whether the host adapter may fetch loopback `http://` targets for local fixtures/tests.
@@ -144,6 +146,9 @@ pub async fn spawn_renderer_child_with_profile_and_storage(
         if config.allow_degraded_sandbox {
             cmd.arg("--allow-degraded-sandbox");
         }
+    }
+    if config.allow_jit {
+        cmd.arg("--allow-jit");
     }
 
     let child = cmd.spawn().map_err(|err| {

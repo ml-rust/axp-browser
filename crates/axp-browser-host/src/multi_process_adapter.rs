@@ -690,6 +690,7 @@ mod tests {
             binary: PathBuf::from("/nonexistent/axp-browser"),
             sandbox: false,
             allow_degraded_sandbox: false,
+            allow_jit: false,
             open_timeout: Duration::from_secs(1),
             allow_loopback: true,
         };
@@ -713,6 +714,7 @@ mod tests {
             binary: PathBuf::from("/nonexistent/axp-browser"),
             sandbox: false,
             allow_degraded_sandbox: false,
+            allow_jit: false,
             open_timeout: Duration::from_secs(1),
             allow_loopback: true,
         };

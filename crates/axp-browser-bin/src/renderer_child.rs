@@ -9,9 +9,16 @@ pub fn run_renderer_child(
     ipc_fd: i32,
     sandbox: bool,
     allow_degraded_sandbox: bool,
+    allow_jit: bool,
     parent_pid: Option<u32>,
 ) -> ExitCode {
-    match run_renderer_child_inner(ipc_fd, sandbox, allow_degraded_sandbox, parent_pid) {
+    match run_renderer_child_inner(
+        ipc_fd,
+        sandbox,
+        allow_degraded_sandbox,
+        allow_jit,
+        parent_pid,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("axp-browser renderer-child failed: {err}");
@@ -26,6 +33,7 @@ pub fn run_renderer_child(
     _ipc_fd: i32,
     _sandbox: bool,
     _allow_degraded_sandbox: bool,
+    _allow_jit: bool,
     _parent_pid: Option<u32>,
 ) -> ExitCode {
     eprintln!("axp-browser renderer-child requires a Unix platform");
@@ -111,6 +119,7 @@ fn run_renderer_child_inner(
     ipc_fd: i32,
     sandbox: bool,
     allow_degraded_sandbox: bool,
+    allow_jit: bool,
     parent_pid: Option<u32>,
 ) -> Result<(), String> {
     use std::os::fd::AsRawFd as _;
@@ -140,7 +149,10 @@ fn run_renderer_child_inner(
     let font_slab = load_renderer_font_slab();
 
     if sandbox {
-        let profile = SandboxProfile::default();
+        let profile = SandboxProfile {
+            allow_jit,
+            ..SandboxProfile::default()
+        };
         #[cfg(target_os = "linux")]
         let report = {
             let base_options =
@@ -171,6 +183,7 @@ fn run_renderer_child_inner(
     }
 
     let mut renderer = CoreRenderer::new();
+    renderer.set_allow_jit(if sandbox { allow_jit } else { true });
     #[cfg(target_os = "linux")]
     if let Some(slab) = font_slab {
         renderer.set_font_slab(slab);
@@ -186,7 +199,7 @@ mod tests {
 
     #[test]
     fn rejects_allow_degraded_sandbox_without_sandbox() {
-        let err = run_renderer_child_inner(-1, false, true, None)
+        let err = run_renderer_child_inner(-1, false, true, false, None)
             .expect_err("degraded sandbox without --sandbox must fail");
         assert!(err.contains("--allow-degraded-sandbox requires --sandbox"));
     }

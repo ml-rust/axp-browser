@@ -829,6 +829,7 @@ async fn multiprocess_renderer_child_executes_js_handles_actions_and_exits_clean
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: false,
         allow_degraded_sandbox: false,
+        allow_jit: false,
         open_timeout: Duration::from_secs(5),
         allow_loopback: true,
     };
@@ -901,6 +902,7 @@ async fn supervised_renderer_recovers_from_crash_and_reconciles_receipt_ledger()
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: false,
         allow_degraded_sandbox: false,
+        allow_jit: false,
         open_timeout: Duration::from_secs(5),
         allow_loopback: true,
     };
@@ -1023,6 +1025,7 @@ async fn multiprocess_cross_origin_isolates_pids_and_renders_shared_font_slab() 
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: false,
         allow_degraded_sandbox: false,
+        allow_jit: false,
         open_timeout: Duration::from_secs(5),
         allow_loopback: true,
     };
@@ -1204,6 +1207,7 @@ async fn multiprocess_sandboxed_two_origin_isolation_e2e() -> TestResult {
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: true,
         allow_degraded_sandbox: false,
+        allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
     };
@@ -1568,6 +1572,7 @@ async fn multiprocess_sideband_takeover_streams_memfd_and_preserves_live_state()
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: false,
         allow_degraded_sandbox: false,
+        allow_jit: false,
         open_timeout: Duration::from_secs(5),
         allow_loopback: true,
     };
@@ -1889,6 +1894,7 @@ async fn multiprocess_cookie_persists_across_engine_restart_e2e() -> TestResult 
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: false,
         allow_degraded_sandbox: false,
+        allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
     };
@@ -2096,6 +2102,7 @@ async fn multiprocess_sandboxed_cookie_persists_across_restart_e2e() -> TestResu
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: true,
         allow_degraded_sandbox: false,
+        allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
     };
@@ -2648,6 +2655,7 @@ async fn open_live_fetch_engine(
             binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
             sandbox: true,
             allow_degraded_sandbox: false,
+            allow_jit: false,
             open_timeout: Duration::from_secs(10),
             allow_loopback: true,
         });
@@ -2672,6 +2680,7 @@ async fn open_live_fetch_engine(
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: false,
         allow_degraded_sandbox: false,
+        allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
     });
@@ -3151,6 +3160,7 @@ async fn open_persistent_live_engine(
                 binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
                 sandbox: true,
                 allow_degraded_sandbox: false,
+                allow_jit: false,
                 open_timeout: Duration::from_secs(10),
                 allow_loopback: true,
             },
@@ -3179,6 +3189,7 @@ async fn open_persistent_live_engine(
             binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
             sandbox: false,
             allow_degraded_sandbox: false,
+            allow_jit: false,
             open_timeout: Duration::from_secs(10),
             allow_loopback: true,
         },
@@ -4492,6 +4503,7 @@ async fn multiprocess_two_profiles_isolate_pids_cookies_and_storage() -> TestRes
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: false,
         allow_degraded_sandbox: false,
+        allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
     };
@@ -4585,6 +4597,7 @@ async fn navigate_in_profile_rejects_mismatched_profile_id() -> TestResult {
         binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
         sandbox: false,
         allow_degraded_sandbox: false,
+        allow_jit: false,
         open_timeout: Duration::from_secs(10),
         allow_loopback: true,
     };
