@@ -514,3 +514,36 @@ fn unit3_action_ops_and_dialog_events_round_trip() -> Result<(), IpcError> {
     assert_eq!(dec_resp, resp);
     Ok(())
 }
+
+#[test]
+fn action_op_input_text_opts_and_set_date_round_trip() -> Result<(), IpcError> {
+    use axp_browser_ipc::{decode_checked_request, encode_checked_request};
+
+    for op in [
+        WireActionOp::InputTextOpts {
+            text: "2026 query".to_owned(),
+            clear_first: true,
+            submit_enter: true,
+        },
+        WireActionOp::SetDate {
+            value: "2026-12-21".to_owned(),
+        },
+    ] {
+        let req = WireRequest {
+            request_id: 99,
+            command: HostToRenderer::Act {
+                frame_id: 1,
+                origin_id: 2,
+                document_epoch: 3,
+                control_generation: 4,
+                slot_index: 5,
+                slot_generation: 6,
+                op,
+            },
+        };
+        let encoded = encode_checked_request(&req)?;
+        let decoded = decode_checked_request(&encoded)?;
+        assert_eq!(decoded, req);
+    }
+    Ok(())
+}

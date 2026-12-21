@@ -185,6 +185,20 @@ pub enum WireActionOp {
         /// Text payload to apply to the node.
         text: String,
     },
+    /// Replace or enter text into an input/textarea with optional clear and Enter submit.
+    InputTextOpts {
+        /// Text payload to apply to the node.
+        text: String,
+        /// Clear the existing value before applying `text`.
+        clear_first: bool,
+        /// Dispatch `keydown("Enter")` and submit an enclosing form if not prevented.
+        submit_enter: bool,
+    },
+    /// Set an ISO-8601 date, time, or datetime-local value on a matching `<input>` control.
+    SetDate {
+        /// Validated ISO-8601 value string (`YYYY-MM-DD`, `HH:MM`, or `YYYY-MM-DDTHH:MM`).
+        value: String,
+    },
     /// Scroll the target semantic node by `(dx, dy)` CSS pixels.
     Scroll {
         /// Horizontal scroll delta.
