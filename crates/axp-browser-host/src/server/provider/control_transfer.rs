@@ -367,11 +367,22 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
             let transfer_id = require_str(params, "transfer_id")?;
             let filename = require_str(params, "filename")?;
             let data = require_str(params, "data")?;
+            let encoding = optional_str(params, "encoding")?.unwrap_or("utf8");
+            let bytes = match encoding {
+                "utf8" => data.as_bytes().to_vec(),
+                "base64" => axp_browser_net::base64_decode(data)
+                    .map_err(|err| invalid_params(format!("invalid base64 data: {err}")))?,
+                other => {
+                    return Err(invalid_params(format!(
+                        "unsupported transfer encoding `{other}`; expected utf8 or base64"
+                    )));
+                }
+            };
             let mut broker = broker_lock.lock().await;
             broker
                 .begin_download(transfer_id, filename)
                 .map_err(map_net_err)?;
-            if let Err(err) = broker.write_chunk(transfer_id, data.as_bytes()) {
+            if let Err(err) = broker.write_chunk(transfer_id, &bytes) {
                 let _ = broker.cancel_download(transfer_id);
                 return Err(map_net_err(err));
             }

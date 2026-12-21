@@ -1,0 +1,73 @@
+//! Server wiring options including fail-closed MCP edge authentication settings.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axp_browser_sandbox::SandboxReport;
+
+use crate::profile_registry::ProfileRegistry;
+use crate::receipts::ReceiptLedger;
+
+/// Optional host wiring overrides for [`crate::BrowserServerState::with_options`].
+pub struct BrowserServerOptions {
+    /// Optional durable action receipt ledger. Defaults to an in-memory ledger.
+    pub receipts: Option<Arc<ReceiptLedger>>,
+    /// Optional directory root for staged downloads and uploads. Defaults to a temp directory.
+    pub transfer_root: Option<PathBuf>,
+    /// Default profile identifier validated against `[a-z0-9_-]{1,64}`. Defaults to `"default"`.
+    pub default_profile_id: String,
+    /// Optional shared [`ProfileRegistry`] for multi-profile container resolution.
+    pub profile_registry: Option<Arc<ProfileRegistry>>,
+    /// Optional renderer [`SandboxReport`] surfaced under `browser://tabs/{tab_id}/metrics`.
+    pub sandbox_report: Option<SandboxReport>,
+    /// Enforce fail-closed [`crate::AgentGrantBroker`] checks on agent provider handlers.
+    pub enforce_agent_grants: bool,
+    /// Enable the AXP-maintained MCP compatibility edge (requires `mcp_bootstrap_token`).
+    pub mcp_edge: bool,
+    /// Bearer bootstrap token required when `mcp_edge` is enabled (never logged or formatted).
+    pub mcp_bootstrap_token: Option<String>,
+}
+
+impl Default for BrowserServerOptions {
+    fn default() -> Self {
+        Self {
+            receipts: None,
+            transfer_root: None,
+            default_profile_id: "default".to_owned(),
+            profile_registry: None,
+            sandbox_report: None,
+            enforce_agent_grants: false,
+            mcp_edge: false,
+            mcp_bootstrap_token: None,
+        }
+    }
+}
+
+impl BrowserServerOptions {
+    /// Construct production server options with fail-closed agent grant enforcement enabled.
+    #[must_use]
+    pub fn production() -> Self {
+        Self {
+            enforce_agent_grants: true,
+            ..Self::default()
+        }
+    }
+}
+
+impl std::fmt::Debug for BrowserServerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserServerOptions")
+            .field("has_receipts", &self.receipts.is_some())
+            .field("transfer_root", &self.transfer_root)
+            .field("default_profile_id", &self.default_profile_id)
+            .field("has_profile_registry", &self.profile_registry.is_some())
+            .field("has_sandbox_report", &self.sandbox_report.is_some())
+            .field("enforce_agent_grants", &self.enforce_agent_grants)
+            .field("mcp_edge", &self.mcp_edge)
+            .field(
+                "has_mcp_bootstrap_token",
+                &self.mcp_bootstrap_token.is_some(),
+            )
+            .finish()
+    }
+}

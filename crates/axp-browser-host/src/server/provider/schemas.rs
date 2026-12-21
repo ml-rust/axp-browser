@@ -5,7 +5,8 @@ use std::sync::Arc;
 use axp_browser_net::NetError;
 use axp_browser_proto::{
     BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND,
-    BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TRANSFER, BROWSER_WAIT,
+    BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TABS, BROWSER_TRANSFER,
+    BROWSER_WAIT,
 };
 use axp_core::{Error as AxpError, InProcessProvider, InProcessProviderBuilder};
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ use crate::server::provider::control_transfer::{handle_control, handle_transfer}
 use crate::server::provider::handlers::{
     handle_act, handle_close, handle_find, handle_observe, handle_open, handle_wait,
 };
+use crate::server::provider::nav_tabs::{handle_navigate, handle_tabs};
 use crate::server::provider::query::handle_query;
 use crate::server::state::BrowserServerState;
 
@@ -45,6 +47,8 @@ pub const BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_CONTROL,
     BROWSER_TRANSFER,
     BROWSER_CAPTURE,
+    BROWSER_NAVIGATE,
+    BROWSER_TABS,
 ];
 
 /// Build the in-process `"browser"` provider wired to `state`.
@@ -62,7 +66,9 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
     let builder = register_close(builder, Arc::clone(&state));
     let builder = register_control(builder, Arc::clone(&state));
     let builder = register_transfer(builder, Arc::clone(&state));
-    let builder = register_capture(builder, state);
+    let builder = register_capture(builder, Arc::clone(&state));
+    let builder = register_navigate(builder, Arc::clone(&state));
+    let builder = register_tabs(builder, state);
     builder
         .build()
         .map_err(|err| HostError::Server(err.to_string()))
@@ -396,6 +402,7 @@ fn register_transfer<A: EngineAdapter + 'static>(
             "transfer_id": { "type": "string" },
             "filename": { "type": "string" },
             "data": { "type": "string" },
+            "encoding": { "type": "string", "enum": ["utf8", "base64"] },
             "rel_path": { "type": "string" },
             "profile_id": { "type": "string" },
             "tab_id": { "type": "integer", "minimum": 1 }
@@ -451,6 +458,55 @@ fn register_capture<A: EngineAdapter + 'static>(
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_capture(&state, params).await })
+        },
+    )
+}
+
+fn register_navigate<A: EngineAdapter + 'static>(
+    builder: InProcessProviderBuilder,
+    state: Arc<BrowserServerState<A>>,
+) -> InProcessProviderBuilder {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "tab_id": { "type": "integer", "minimum": 1 },
+            "url": { "type": "string" }
+        },
+        "required": ["tab_id", "url"],
+        "additionalProperties": false
+    });
+    builder.capability(
+        BROWSER_NAVIGATE,
+        "Navigate an existing open browser tab to a new URL.",
+        "browser.navigate(tab_id: integer, url: string): object",
+        schema,
+        move |params, _ctx| {
+            let state = Arc::clone(&state);
+            Box::pin(async move { handle_navigate(&state, params).await })
+        },
+    )
+}
+
+fn register_tabs<A: EngineAdapter + 'static>(
+    builder: InProcessProviderBuilder,
+    state: Arc<BrowserServerState<A>>,
+) -> InProcessProviderBuilder {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": ["list"] }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+    });
+    builder.capability(
+        BROWSER_TABS,
+        "List open browser tabs and their live frame metadata.",
+        "browser.tabs(action: string): object",
+        schema,
+        move |params, _ctx| {
+            let state = Arc::clone(&state);
+            Box::pin(async move { handle_tabs(&state, params).await })
         },
     )
 }

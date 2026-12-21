@@ -5,6 +5,7 @@ mod batch;
 pub(crate) mod capture;
 pub(crate) mod control_transfer;
 pub(crate) mod handlers;
+mod nav_tabs;
 mod observe_cache;
 pub(crate) mod query;
 mod schemas;

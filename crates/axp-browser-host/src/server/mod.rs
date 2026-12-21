@@ -2,6 +2,7 @@
 
 mod approved_uploads;
 mod frame_scope;
+mod options;
 mod provider;
 mod state;
 mod state_provider;
@@ -9,10 +10,11 @@ mod subsystem_hooks;
 mod subsystems;
 mod transport;
 
+pub use options::BrowserServerOptions;
 pub use provider::{BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider};
 pub use state::{
-    BrowserServerOptions, BrowserServerState, TabRecord, TabSnapshot, decode_hex_opaque_ref,
-    encode_hex, mint_surface_token, validate_profile_id,
+    BrowserServerState, TabRecord, TabSnapshot, decode_hex_opaque_ref, encode_hex,
+    mint_surface_token, validate_profile_id,
 };
 pub use state_provider::BrowserStateProvider;
 pub use subsystem_hooks::NavigationPlan;

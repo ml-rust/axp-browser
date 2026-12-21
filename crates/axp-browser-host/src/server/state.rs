@@ -131,58 +131,7 @@ pub fn validate_profile_id(profile: &str) -> Result<(), HostError> {
     Ok(())
 }
 
-/// Optional host wiring overrides for [`BrowserServerState::with_options`].
-pub struct BrowserServerOptions {
-    /// Optional durable action receipt ledger. Defaults to an in-memory ledger.
-    pub receipts: Option<Arc<ReceiptLedger>>,
-    /// Optional directory root for staged downloads and uploads. Defaults to a temp directory.
-    pub transfer_root: Option<PathBuf>,
-    /// Default profile identifier validated against `[a-z0-9_-]{1,64}`. Defaults to `"default"`.
-    pub default_profile_id: String,
-    /// Optional shared [`ProfileRegistry`] for multi-profile container resolution.
-    pub profile_registry: Option<Arc<ProfileRegistry>>,
-    /// Optional renderer [`SandboxReport`] surfaced under `browser://tabs/{tab_id}/metrics`.
-    pub sandbox_report: Option<SandboxReport>,
-    /// Enforce fail-closed [`crate::AgentGrantBroker`] checks on agent provider handlers.
-    pub enforce_agent_grants: bool,
-}
-
-impl Default for BrowserServerOptions {
-    fn default() -> Self {
-        Self {
-            receipts: None,
-            transfer_root: None,
-            default_profile_id: "default".to_owned(),
-            profile_registry: None,
-            sandbox_report: None,
-            enforce_agent_grants: false,
-        }
-    }
-}
-
-impl BrowserServerOptions {
-    /// Construct production server options with fail-closed agent grant enforcement enabled.
-    #[must_use]
-    pub fn production() -> Self {
-        Self {
-            enforce_agent_grants: true,
-            ..Self::default()
-        }
-    }
-}
-
-impl std::fmt::Debug for BrowserServerOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BrowserServerOptions")
-            .field("has_receipts", &self.receipts.is_some())
-            .field("transfer_root", &self.transfer_root)
-            .field("default_profile_id", &self.default_profile_id)
-            .field("has_profile_registry", &self.profile_registry.is_some())
-            .field("has_sandbox_report", &self.sandbox_report.is_some())
-            .field("enforce_agent_grants", &self.enforce_agent_grants)
-            .finish()
-    }
-}
+pub(crate) use crate::server::options::BrowserServerOptions;
 
 /// Shared state owned by the in-process `browser.*` AXP provider and state provider.
 pub struct BrowserServerState<A: EngineAdapter + 'static> {
@@ -716,6 +665,35 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn get_snapshot(&self, tab_id: u64) -> Option<TabSnapshot> {
         self.snapshots.lock().ok()?.get(&tab_id).cloned()
+    }
+
+    /// Update a tab's committed navigation state, bumping `viewport_rev` and publishing a snapshot.
+    pub async fn update_tab_navigation(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        origin_id: u64,
+        document_epoch: u64,
+        url: &str,
+    ) -> u64 {
+        let revision = self.next_rev();
+        let (viewport_rev, snapshot) = {
+            let mut tabs = self.tabs.lock().await;
+            let Some(tab) = tabs.get_mut(&tab_id) else {
+                return 0;
+            };
+            tab.root_frame_id = frame_id;
+            tab.origin_id = origin_id;
+            tab.document_epoch = document_epoch;
+            tab.url = url.to_owned();
+            tab.cursor = 0;
+            tab.viewport_rev = tab.viewport_rev.saturating_add(1);
+            (tab.viewport_rev, TabSnapshot::from_record(tab, revision))
+        };
+        if let Ok(mut snaps) = self.snapshots.lock() {
+            snaps.insert(tab_id, snapshot);
+        }
+        viewport_rev
     }
 
     fn clone_state_store(&self) -> Option<HostStateStore> {

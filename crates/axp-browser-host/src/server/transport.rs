@@ -53,14 +53,34 @@ pub fn build_browser_app_state<A: EngineAdapter + 'static>(
 /// [`BrowserServerOptions`].
 pub fn build_browser_app_state_with_options<A: EngineAdapter + 'static>(
     adapter: Arc<A>,
-    options: BrowserServerOptions,
+    mut options: BrowserServerOptions,
 ) -> Result<AppState, HostError> {
+    let mcp_edge = options.mcp_edge;
+    let mcp_token = if mcp_edge {
+        let token = options
+            .mcp_bootstrap_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                HostError::Server(
+                    "mcp_edge requires a non-empty mcp_bootstrap_token (fail-closed)".to_owned(),
+                )
+            })?
+            .to_owned();
+        // Force fail-closed agent grant enforcement whenever MCP edge is exposed.
+        options.enforce_agent_grants = true;
+        Some(token)
+    } else {
+        None
+    };
+
     let (runtime, _state) = build_browser_runtime_with_options(adapter, options)?;
     let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
         .iter()
         .map(|cap| axp_proto::Capability(format!("tool:{cap}")))
         .collect();
-    let policy = ServerPolicy::default()
+    let mut policy = ServerPolicy::default()
         .with_min_protocol_version(axp_proto::PROTOCOL_VERSION)
         .with_allow_dev_none(true)
         .with_allow_in_process_providers(true)
@@ -72,7 +92,13 @@ pub fn build_browser_app_state_with_options<A: EngineAdapter + 'static>(
         .map_err(|err| HostError::Server(err.to_string()))?
         .with_summary("Standalone Rust browser serving AXP 1.0 natively")
         .map_err(|err| HostError::Server(err.to_string()))?
-        .with_mcp_edge(false);
+        .with_mcp_edge(mcp_edge)
+        .with_allow_unauthenticated_mcp_auto_session(false);
+    if let Some(token) = mcp_token {
+        policy = policy
+            .with_bootstrap_token(&token)
+            .map_err(|err| HostError::Server(err.to_string()))?;
+    }
     AppState::with_runtime(runtime)
         .try_with_policy(policy)
         .map_err(|err| HostError::Server(err.to_string()))

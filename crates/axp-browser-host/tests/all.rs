@@ -2661,6 +2661,8 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
         profile_registry: None,
         sandbox_report: None,
         enforce_agent_grants: false,
+        mcp_edge: false,
+        mcp_bootstrap_token: None,
     };
     let (_runtime, state) = build_browser_runtime_with_options(adapter, options)?;
     assert_eq!(state.default_profile_id(), "work-1");
@@ -3849,6 +3851,8 @@ async fn browser_open_ephemeral_isolates_receipts_and_transfers_from_default() -
         profile_registry: Some(Arc::clone(&registry)),
         sandbox_report: None,
         enforce_agent_grants: false,
+        mcp_edge: false,
+        mcp_bootstrap_token: None,
     };
     let (srv, _state) = spawn_test_unix_server_with_options(options).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
@@ -6405,4 +6409,161 @@ async fn unit3_act_and_batch_support_new_ops_and_surface_dialogs() -> TestResult
     task.await??;
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
+}
+
+#[test]
+fn unit5_mcp_edge_requires_bootstrap_token_fail_closed() {
+    use std::sync::Arc;
+
+    use axp_browser_host::{BrowserServerOptions, build_browser_app_state_with_options};
+
+    let missing = build_browser_app_state_with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions {
+            mcp_edge: true,
+            mcp_bootstrap_token: None,
+            ..BrowserServerOptions::default()
+        },
+    );
+    assert!(missing.is_err(), "mcp_edge without token must fail closed");
+
+    let blank = build_browser_app_state_with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions {
+            mcp_edge: true,
+            mcp_bootstrap_token: Some("   ".to_owned()),
+            ..BrowserServerOptions::default()
+        },
+    );
+    assert!(blank.is_err(), "mcp_edge with blank token must fail closed");
+
+    let ok = build_browser_app_state_with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions {
+            mcp_edge: true,
+            mcp_bootstrap_token: Some("test-bootstrap-token-xyz".to_owned()),
+            ..BrowserServerOptions::default()
+        },
+    );
+    assert!(ok.is_ok(), "mcp_edge with valid token must succeed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unit5_transfer_stage_and_commit_supports_base64_and_rejects_invalid() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let binary: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF];
+    let encoded = axp_browser_net::base64_encode(binary);
+
+    let ok = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.transfer",
+        json!({
+            "action": "stage_and_commit",
+            "transfer_id": "dl-b64-1",
+            "filename": "image.png",
+            "data": encoded,
+            "encoding": "base64"
+        }),
+    )
+    .await?;
+    assert_eq!(ok["status"], "exited", "b64 transfer failed: {ok}");
+    assert_eq!(ok["result"]["bytes"], binary.len() as u64);
+    assert_eq!(
+        ok["result"]["sha256_hex"],
+        axp_browser_net::sha256_hex(binary)
+    );
+    let path = ok["result"]["path"].as_str().ok_or("missing path")?;
+    assert_eq!(std::fs::read(path)?, binary);
+
+    let bad = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.transfer",
+        json!({
+            "action": "stage_and_commit",
+            "transfer_id": "dl-b64-bad",
+            "filename": "bad.bin",
+            "data": "not!valid!b64",
+            "encoding": "base64"
+        }),
+    )
+    .await?;
+    assert_eq!(bad["status"], "failed");
+
+    if let Some(root) = std::path::Path::new(path).parent().and_then(|p| p.parent()) {
+        let _ = std::fs::remove_dir_all(root);
+    }
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unit5_navigate_and_tabs_list() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/start" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let start_epoch = opened["result"]["document_epoch"]
+        .as_u64()
+        .ok_or("missing epoch")?;
+
+    let listed = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.tabs",
+        json!({ "action": "list" }),
+    )
+    .await?;
+    assert_eq!(listed["status"], "exited", "tabs list failed: {listed}");
+    assert_eq!(listed["result"]["total_count"], 1);
+    assert_eq!(listed["result"]["tabs"][0]["tab_id"], tab_id);
+    assert_eq!(
+        listed["result"]["tabs"][0]["url"],
+        "https://example.test/start"
+    );
+
+    let nav = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.navigate",
+        json!({ "tab_id": tab_id, "url": "https://other.test/next" }),
+    )
+    .await?;
+    assert_eq!(nav["status"], "exited", "navigate failed: {nav}");
+    assert_eq!(nav["result"]["url"], "https://other.test/next");
+    assert_eq!(nav["result"]["viewport_rev"], 1);
+    let new_epoch = nav["result"]["document_epoch"]
+        .as_u64()
+        .ok_or("missing new epoch")?;
+    assert!(new_epoch > start_epoch);
+
+    let blocked = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.navigate",
+        json!({ "tab_id": tab_id, "url": "file:///etc/passwd" }),
+    )
+    .await?;
+    assert_eq!(blocked["status"], "failed");
+
+    shutdown_test_unix_server(srv).await
 }
