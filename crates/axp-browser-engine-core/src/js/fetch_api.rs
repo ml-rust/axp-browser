@@ -17,7 +17,7 @@ use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object, r
 
 const MAX_FETCH_HEADERS: usize = 64;
 const MAX_PENDING_FETCHES_PER_TICK: usize = 16;
-const MAX_PENDING_FETCH_PROMISES: usize = 512;
+const MAX_PENDING_FETCH_PROMISES: usize = 2_048;
 const PENDING_FETCH_GLOBAL: &str = "__axp_pending_fetches";
 
 type HeaderList = Vec<(String, String)>;

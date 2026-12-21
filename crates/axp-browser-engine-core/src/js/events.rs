@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use crate::dom::NO_NODE;
-use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_bridge::{check_string_limit, get_cached_element_wrapper, with_bridge};
 use crate::js::ecmar_rt::{
     arg, arg_str, dom_exception, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_str,
     js_undef, range_error, type_error,
@@ -258,7 +258,30 @@ fn invoke_node_listeners(
     vm: &mut Vm,
 ) -> EcmaResult<()> {
     let listeners = snapshot_listeners(node_handle, event_type, capture_filter, vm);
-    if listeners.is_empty() {
+    let is_iframe_managed = matches!(event_type, "load" | "error")
+        && with_doc_dom(vm, node_handle.doc_id, |state| {
+            state
+                .dom
+                .get_checked(node_handle.slot, node_handle.generation)
+                .is_some_and(|node| node.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")))
+        })
+        .unwrap_or(false);
+    let inline_handler = if capture_filter != Some(true)
+        && !is_iframe_managed
+        && let Some(cached) = get_cached_element_wrapper(
+            vm,
+            node_handle.doc_id,
+            node_handle.slot,
+            node_handle.generation,
+        ) {
+        let prop_name = format!("on{event_type}");
+        get_prop(vm, cached, &prop_name)
+            .ok()
+            .filter(|v| is_callable(*v))
+    } else {
+        None
+    };
+    if listeners.is_empty() && inline_handler.is_none() {
         return Ok(());
     }
     let current_target = JsValue::from_handle(make_element_object(node_handle.clone(), vm)?);
@@ -273,6 +296,18 @@ fn invoke_node_listeners(
             remove_listener_by_id(id, vm);
         }
         let _ = vm.call_value(callback, current_target, &[event_val])?;
+    }
+    if let Some(handler) = inline_handler {
+        let (_, stop_immediate, _) = event_flags(vm, event_obj);
+        if !stop_immediate {
+            let ret = vm.call_value(handler, current_target, &[event_val])?;
+            if ret.as_bool() == Some(false)
+                && let Ok(pd) = get_prop(vm, event_obj, "preventDefault")
+                && is_callable(pd)
+            {
+                let _ = vm.call_value(pd, event_val, &[]);
+            }
+        }
     }
     Ok(())
 }

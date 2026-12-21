@@ -238,28 +238,15 @@ fn ensure_frame_proxy_fns(vm: &mut Vm) -> EcmaResult<FrameProxyFnCache> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_global(FRAME_PROXY_FNS_GLOBAL, JsValue::from_handle(holder));
-    define_method(vm, holder, "win_get", Box::new(frame_proxy_get))?;
-    define_method(vm, holder, "win_set", Box::new(frame_proxy_set))?;
-    define_method(vm, holder, "fn_apply", Box::new(frame_proxy_fn_apply))?;
-    define_method(vm, holder, "timer_apply", Box::new(frame_proxy_timer_apply))?;
-    define_method(
-        vm,
-        holder,
-        "fn_construct",
-        Box::new(frame_proxy_fn_construct),
-    )?;
-    define_method(vm, holder, "inst_get", Box::new(frame_instance_proxy_get))?;
-    define_method(vm, holder, "inst_set", Box::new(frame_instance_proxy_set))?;
-    define_method(vm, holder, "inst_apply", Box::new(frame_instance_fn_apply))?;
     let cache = FrameProxyFnCache {
-        win_get: get_prop(vm, holder, "win_get")?,
-        win_set: get_prop(vm, holder, "win_set")?,
-        fn_apply: get_prop(vm, holder, "fn_apply")?,
-        timer_apply: get_prop(vm, holder, "timer_apply")?,
-        fn_construct: get_prop(vm, holder, "fn_construct")?,
-        inst_get: get_prop(vm, holder, "inst_get")?,
-        inst_set: get_prop(vm, holder, "inst_set")?,
-        inst_apply: get_prop(vm, holder, "inst_apply")?,
+        win_get: vm.alloc_stateless_method(frame_proxy_get)?,
+        win_set: vm.alloc_stateless_method(frame_proxy_set)?,
+        fn_apply: vm.alloc_stateless_method(frame_proxy_fn_apply)?,
+        timer_apply: vm.alloc_stateless_method(frame_proxy_timer_apply)?,
+        fn_construct: vm.alloc_stateless_method(frame_proxy_fn_construct)?,
+        inst_get: vm.alloc_stateless_method(frame_instance_proxy_get)?,
+        inst_set: vm.alloc_stateless_method(frame_instance_proxy_set)?,
+        inst_apply: vm.alloc_stateless_method(frame_instance_fn_apply)?,
     };
     vm.set_host_data(holder, Box::new(cache))?;
     set_vm_data(vm, FrameProxyFnCacheRoot(holder));
@@ -669,6 +656,9 @@ pub(crate) fn reset_iframe_for_src(
     let max_bytes = replace_child_frame_dom(vm, doc_id, None, value, SlabDom::new(), false)?;
     if let Some(store) = child_window_store_mut(vm) {
         store.executed_script_counts.remove(&(doc_id, generation));
+        store.listeners.remove(&(doc_id, generation));
+        store.windows.remove(&doc_id);
+        store.documents.remove(&doc_id);
     }
     if value
         .get(..5)

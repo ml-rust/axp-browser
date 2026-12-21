@@ -193,6 +193,30 @@ pub(crate) fn eval_written_doc_scripts_isolated(
     if first_err.is_none() {
         first_err = timer_err;
     }
+    if outcome.borrow().is_none()
+        && let Some(ref msg) = first_err
+    {
+        let onerror = vm
+            .get_global("onerror")
+            .filter(|v| !v.is_undefined() && !v.is_null())
+            .or_else(|| {
+                vm.get_global("window")
+                    .and_then(|v| v.as_handle())
+                    .and_then(|w| get_prop(vm, w, "onerror").ok())
+                    .filter(|v| !v.is_undefined() && !v.is_null())
+            });
+        if let Some(handler) = onerror
+            && let Ok(msg_val) = js_str(vm, msg)
+            && let Ok(empty) = js_str(vm, "")
+        {
+            let zero = js_num(0.0);
+            let _ = vm.call_value(
+                handler,
+                vm.get_global("window").unwrap_or_else(js_undef),
+                &[msg_val, empty, zero, zero, msg_val],
+            );
+        }
+    }
     if let Some(res) = outcome.borrow().clone() {
         let reject_msg = match &res {
             CapturedOutcome::Reject(msg) => Some(format!("top.currentReject: {msg}")),
