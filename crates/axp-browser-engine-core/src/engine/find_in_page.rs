@@ -1,11 +1,13 @@
 //! Case-insensitive in-page text search (`Ctrl+F`) with bounding highlight rectangles.
 
+use std::borrow::Cow;
+
 use axp_browser_ipc::WireRect;
 
-use crate::css::{Display, Visibility};
+use crate::css::{Display, MediaEnv, Visibility, compute_styles_with_state};
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
-use crate::layout::LayoutTree;
+use crate::layout::{LayoutTree, compute_layout};
 
 use super::renderer::CoreRenderer;
 
@@ -49,12 +51,28 @@ impl CoreRenderer {
         }
 
         let needle = trimmed.to_ascii_lowercase();
+        let styles = if frame.styles_dirty {
+            let interaction = frame.interaction_state();
+            Cow::Owned(compute_styles_with_state(
+                &frame.dom,
+                &MediaEnv::default(),
+                &frame.cosmetic_selectors,
+                &interaction,
+            ))
+        } else {
+            Cow::Borrowed(&frame.styles)
+        };
+        let layout = if frame.styles_dirty || frame.layout_dirty {
+            Cow::Owned(compute_layout(&frame.dom, &styles, frame.viewport))
+        } else {
+            Cow::Borrowed(&frame.layout)
+        };
         let mut rects = Vec::new();
         let mut match_count = 0usize;
         collect_text_matches(
             &frame.dom,
-            &frame.styles,
-            &frame.layout,
+            &styles,
+            &layout,
             frame.dom.document_slot(),
             &needle,
             false,

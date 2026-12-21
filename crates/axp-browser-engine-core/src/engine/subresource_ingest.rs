@@ -1,6 +1,8 @@
 //! Completed subresource ingestion (images, stylesheets, scripts, and `fetch()` replies)
 //! for [`CoreRenderer`].
 
+use std::sync::Arc;
+
 use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
 use url::Url;
 
@@ -65,7 +67,7 @@ impl CoreRenderer {
             .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("x-axp-"))
             .cloned()
             .collect();
-        self.fetch_cache.insert(
+        Arc::make_mut(&mut self.fetch_cache).insert(
             (
                 meta.method.clone(),
                 meta.url.clone(),
@@ -97,7 +99,7 @@ impl CoreRenderer {
             let before_local_storage = local_storage.clone();
             replay_document_scripts(frame, &html, &self.fetch_cache, local_storage);
             let writes = diff_local_storage(&before_local_storage, local_storage);
-            self.fetch_cache.retain(|_, resp| resp.status != 0);
+            Arc::make_mut(&mut self.fetch_cache).retain(|_, resp| resp.status != 0);
             return writes;
         }
         Vec::new()
@@ -140,6 +142,8 @@ impl CoreRenderer {
             &interaction,
         );
         frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+        frame.styles_dirty = false;
+        frame.layout_dirty = false;
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
     }
@@ -178,14 +182,15 @@ impl CoreRenderer {
                 || is_module_script_url(&frame.dom, &frame.url, &resolved)
                 || (frame.pending_script_urls.contains(&resolved)
                     && !is_tracked_script_url(frame, raw_url));
-            frame.module_sources.insert(
+            let module_sources = Arc::make_mut(&mut frame.module_sources);
+            module_sources.insert(
                 resolved.clone(),
                 ModuleFetchResponse {
                     source: source.to_owned(),
                     allow_origin: allow_origin.clone(),
                 },
             );
-            frame.module_sources.insert(
+            module_sources.insert(
                 raw_url.clone(),
                 ModuleFetchResponse {
                     source: source.to_owned(),
@@ -336,7 +341,7 @@ impl CoreRenderer {
         let origin = normalized_origin(&frame.url);
         let local_storage = self.local_storage_by_origin.entry(origin).or_default();
         let before_storage = local_storage.clone();
-        let fetch_cache = self.fetch_cache.clone();
+        let fetch_cache = Arc::clone(&self.fetch_cache);
 
         for iframe_slot in ready_slots {
             let Some(pending) = frame.pending_iframes.remove(&iframe_slot) else {
@@ -352,7 +357,7 @@ impl CoreRenderer {
             let epoch = frame.document_epoch;
             let raf_mode = frame.js_raf_mode;
             let farbling_seed = frame.js_farbling_seed;
-            let module_sources = frame.module_sources.clone();
+            let module_sources = Arc::clone(&frame.module_sources);
             let turn_state = TurnState {
                 dom: std::mem::take(&mut frame.dom),
                 local_storage: std::mem::take(local_storage),
@@ -374,7 +379,7 @@ impl CoreRenderer {
                 module_entries,
                 limits,
                 Some(iframe_url),
-                fetch_cache.clone(),
+                Arc::clone(&fetch_cache),
                 module_sources,
                 raf_mode,
                 farbling_seed,

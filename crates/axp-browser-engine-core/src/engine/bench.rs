@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use axp_browser_ipc::{
     MAX_BENCH_SUBRESOURCE_HINTS, MAX_SUBRESOURCE_HINTS, RendererToHost, WireSubresourceHint,
@@ -13,14 +14,12 @@ use crate::css::selector_list_matches;
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::js::parse_selector_cached;
-use crate::js::{
-    ImportMap, JsFetchResponse, JsLimits, JsRealmActor, TurnState, parse_static_module_imports,
-};
+use crate::js::{ImportMap, JsLimits, JsRealmActor, TurnState, parse_static_module_imports};
 
 use super::bench_subresources::discover_dynamic_dom_subresources;
 use super::frame_state::{
-    FrameState, append_pending_fetch_hints, apply_turn_side_effects, diff_local_storage,
-    normalized_origin,
+    FetchCacheMap, FrameState, append_pending_fetch_hints, apply_turn_side_effects,
+    diff_local_storage, normalized_origin,
 };
 use super::renderer::CoreRenderer;
 use super::subresource_ingest::resolve_url_against_base;
@@ -252,8 +251,8 @@ impl CoreRenderer {
             let url = frame.url.clone();
             let raf_mode = frame.js_raf_mode;
             let farbling_seed = frame.js_farbling_seed;
-            let module_sources = frame.module_sources.clone();
-            let fetch_cache = self.fetch_cache.clone();
+            let module_sources = Arc::clone(&frame.module_sources);
+            let fetch_cache = Arc::clone(&self.fetch_cache);
             let (returned, tick, err) = match frame.js_actor.as_mut() {
                 Some(actor) => actor.tick_frame(
                     turn_state,
@@ -314,8 +313,8 @@ impl CoreRenderer {
         let epoch = frame.document_epoch;
         let raf_mode = frame.js_raf_mode;
         let farbling_seed = frame.js_farbling_seed;
-        let module_sources = frame.module_sources.clone();
-        let fetch_cache = self.fetch_cache.clone();
+        let module_sources = Arc::clone(&frame.module_sources);
+        let fetch_cache = Arc::clone(&self.fetch_cache);
         let actor = frame
             .js_actor
             .get_or_insert_with(|| JsRealmActor::new(epoch));
@@ -424,7 +423,7 @@ impl CoreRenderer {
         let origin = normalized_origin(&frame.url);
         let local_storage = self.local_storage_by_origin.entry(origin).or_default();
         let before_storage = local_storage.clone();
-        let fetch_cache = self.fetch_cache.clone();
+        let fetch_cache = Arc::clone(&self.fetch_cache);
 
         run_ordered_script_phases(
             frame,
@@ -444,7 +443,7 @@ fn run_ordered_script_phases(
     entries: &[PendingScriptEntry],
     limits: JsLimits,
     max_hints: usize,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) {
     let mut classic_phase = Vec::new();
@@ -529,14 +528,14 @@ fn eval_classic_step(
     source: &str,
     limits: JsLimits,
     max_hints: usize,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) {
     let epoch = frame.document_epoch;
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
-    let module_sources = frame.module_sources.clone();
+    let module_sources = Arc::clone(&frame.module_sources);
     let turn_state = take_turn_state(frame, local_storage);
     let actor = frame
         .js_actor
@@ -546,7 +545,7 @@ fn eval_classic_step(
         source.to_owned(),
         limits,
         Some(url),
-        fetch_cache.clone(),
+        Arc::clone(fetch_cache),
         module_sources,
         raf_mode,
         farbling_seed,
@@ -564,14 +563,14 @@ fn eval_module_step(
     source: &str,
     limits: JsLimits,
     max_hints: usize,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) {
     let epoch = frame.document_epoch;
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
-    let module_sources = frame.module_sources.clone();
+    let module_sources = Arc::clone(&frame.module_sources);
     let turn_state = take_turn_state(frame, local_storage);
     let actor = frame
         .js_actor
@@ -582,7 +581,7 @@ fn eval_module_step(
         source.to_owned(),
         limits,
         Some(url),
-        fetch_cache.clone(),
+        Arc::clone(fetch_cache),
         module_sources,
         raf_mode,
         farbling_seed,
@@ -598,13 +597,13 @@ fn dispatch_lifecycle_step(
     frame: &mut FrameState,
     limits: JsLimits,
     max_hints: usize,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) {
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
-    let module_sources = frame.module_sources.clone();
+    let module_sources = Arc::clone(&frame.module_sources);
     if frame.js_actor.is_none() {
         return;
     }
@@ -616,7 +615,7 @@ fn dispatch_lifecycle_step(
         turn_state,
         limits,
         Some(url),
-        fetch_cache.clone(),
+        Arc::clone(fetch_cache),
         module_sources,
         raf_mode,
         farbling_seed,

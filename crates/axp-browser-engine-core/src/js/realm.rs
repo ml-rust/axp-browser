@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ecmar::{Realm, Vm};
 
@@ -38,7 +39,7 @@ pub struct FrameJsRealm {
     pub(super) realm: Option<Realm>,
     pub(super) bridge_state: Option<Rc<RefCell<DomBridgeState>>>,
     pub(super) module_loader: Option<Rc<ImportMapModuleLoader>>,
-    pub(super) module_sources: HashMap<String, ModuleFetchResponse>,
+    pub(super) module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     pub(super) pending_child_frames: Option<HashMap<u32, ChildFrameDoc>>,
     raf_mode: RafMode,
     /// Deterministic `(profile_id, eTLD+1)` noise seed ready for canvas/audio/font farbling consumers.
@@ -65,7 +66,7 @@ impl FrameJsRealm {
             realm: None,
             bridge_state: None,
             module_loader: None,
-            module_sources: HashMap::new(),
+            module_sources: Arc::new(HashMap::new()),
             pending_child_frames: None,
             raf_mode: RafMode::default(),
             farbling_seed: None,
@@ -73,7 +74,7 @@ impl FrameJsRealm {
     }
 
     /// Replace the pre-fetched external ES module sources available to this realm.
-    pub fn set_module_sources(&mut self, sources: HashMap<String, ModuleFetchResponse>) {
+    pub fn set_module_sources(&mut self, sources: Arc<HashMap<String, ModuleFetchResponse>>) {
         self.module_sources = sources;
     }
 
@@ -116,7 +117,7 @@ impl FrameJsRealm {
         self.realm = None;
         self.bridge_state = None;
         self.module_loader = None;
-        self.module_sources.clear();
+        self.module_sources = Arc::new(HashMap::new());
         self.pending_child_frames = None;
         self.document_epoch = new_epoch;
     }
@@ -424,7 +425,7 @@ impl FrameJsRealm {
         }
         let shared = Rc::new(RefCell::new(bridge));
         let loader = ImportMapModuleLoader::new(base_url.map(str::to_owned));
-        for (url, resp) in &self.module_sources {
+        for (url, resp) in self.module_sources.iter() {
             loader.register_source_with_cors(
                 url.clone(),
                 resp.source.clone(),

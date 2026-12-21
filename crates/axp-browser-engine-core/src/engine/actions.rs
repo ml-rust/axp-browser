@@ -5,7 +5,7 @@ use url::Url;
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::error::CoreEngineError;
-use crate::layout::{HitTestOutcome, compute_layout};
+use crate::layout::HitTestOutcome;
 
 use super::frame_state::{
     FrameState, apply_script_to_frame, dispatch_dom_event_to_frame, normalized_origin,
@@ -34,8 +34,9 @@ impl CoreRenderer {
         let (frame_url, mutation_seq) = {
             let frame = self
                 .frames
-                .get(&frame_id)
+                .get_mut(&frame_id)
                 .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+            frame.ensure_layout_fresh();
             if let Some(rejection) = validate_act_target(
                 frame,
                 origin_id,
@@ -392,7 +393,7 @@ impl CoreRenderer {
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         frame.viewport.scroll_x = (frame.viewport.scroll_x + dx).max(0.0);
         frame.viewport.scroll_y = (frame.viewport.scroll_y + dy).max(0.0);
-        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+        frame.layout_dirty = true;
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
         Ok(RendererToHost::ActionOutcome {
@@ -459,8 +460,9 @@ impl CoreRenderer {
         let (pending_post, slot_gen) = {
             let frame = self
                 .frames
-                .get(&frame_id)
+                .get_mut(&frame_id)
                 .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+            frame.ensure_layout_fresh();
             check_activation_hit_test(frame, slot_index)?;
             let slot_gen = frame.dom.get(slot_index).map_or(0, |slot| slot.generation);
             (
@@ -529,8 +531,9 @@ impl CoreRenderer {
         {
             let frame = self
                 .frames
-                .get(&frame_id)
+                .get_mut(&frame_id)
                 .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+            frame.ensure_layout_fresh();
             if let Some(rejection) = validate_act_target(
                 frame,
                 origin_id,

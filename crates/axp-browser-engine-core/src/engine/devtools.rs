@@ -1,11 +1,14 @@
 //! Live DevTools telemetry snapshot builder for [`CoreRenderer`].
 
+use std::borrow::Cow;
+
 use axp_browser_ipc::RendererToHost;
 use axp_browser_proto::{
     DevToolsConsoleEntry, DevToolsDomNode, DevToolsPerfMetrics, DevToolsSnapshot,
     DevToolsSourceEntry, DevToolsStorageEntry, MAX_DEVTOOLS_ROWS,
 };
 
+use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 
@@ -51,9 +54,12 @@ impl CoreRenderer {
 
     /// Serialize [`Self::query_devtools`] as a `RendererToHost::DevToolsSnapshot` IPC reply.
     pub(super) fn query_devtools_json(
-        &self,
+        &mut self,
         frame_id: u64,
     ) -> Result<RendererToHost, CoreEngineError> {
+        if let Some(frame) = self.frames.get_mut(&frame_id) {
+            frame.ensure_layout_fresh();
+        }
         let snapshot = self.query_devtools(frame_id)?;
         let json = serde_json::to_string(&snapshot)
             .map_err(|err| CoreEngineError::Ipc(format!("devtools json encode failed: {err}")))?;
@@ -99,6 +105,17 @@ fn extract_document_title(dom: &SlabDom) -> Option<String> {
 }
 
 fn populate_dom_and_styles(frame: &FrameState, snap: &mut DevToolsSnapshot) {
+    let styles = if frame.styles_dirty {
+        let interaction = frame.interaction_state();
+        Cow::Owned(compute_styles_with_state(
+            &frame.dom,
+            &MediaEnv::default(),
+            &frame.cosmetic_selectors,
+            &interaction,
+        ))
+    } else {
+        Cow::Borrowed(&frame.styles)
+    };
     let mut stack: Vec<(u32, u16)> = vec![(0, 0)];
     while let Some((slot_idx, depth)) = stack.pop() {
         if snap.dom.len() >= MAX_DEVTOOLS_ROWS {
@@ -126,7 +143,7 @@ fn populate_dom_and_styles(frame: &FrameState, snap: &mut DevToolsSnapshot) {
                     .or_else(|| slot.value.clone())
                     .map(|s| truncate_preview(&s))
                     .unwrap_or_default();
-                if let Some(style) = frame.styles.get(&slot_idx) {
+                if let Some(style) = styles.get(&slot_idx) {
                     snap.push_css_rule(format!(
                         "{tag}[{slot_idx}] {{ display: {:?}; position: {:?}; opacity: {:.2} }}",
                         style.display, style.position, style.opacity

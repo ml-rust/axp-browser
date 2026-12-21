@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::error::CoreEngineError;
 use crate::js::ImportMap;
@@ -51,6 +52,8 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.dom = commit.built.dom;
     frame.styles = commit.built.styles;
     frame.layout = commit.built.layout;
+    frame.styles_dirty = false;
+    frame.layout_dirty = false;
     frame.viewport = commit.built.viewport;
     frame.ime_events.clear();
     frame.ime_seq = 0;
@@ -67,7 +70,7 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.script_us = commit.built.script_us;
     frame.last_frame_bytes = 0;
     frame.pending_fetch_urls = commit.pending_fetch_urls;
-    frame.module_sources.clear();
+    Arc::make_mut(&mut frame.module_sources).clear();
     frame.pending_script_urls = commit.pending_script_urls;
     frame.pending_script_order = commit.pending_script_order;
     frame.script_sources.clear();

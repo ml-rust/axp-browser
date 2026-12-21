@@ -1,6 +1,7 @@
 //! Dispatch helpers for [`super::actor`] worker thread commands.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::CoreEngineError;
 use crate::js::backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode};
@@ -65,7 +66,7 @@ pub(super) fn run_guarded_turn(
 pub(super) fn apply_turn_config(
     realm: &mut FrameJsRealm,
     raf_mode: RafMode,
-    module_sources: HashMap<String, ModuleFetchResponse>,
+    module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     farbling_seed: Option<FarblingSeed>,
 ) {
     realm.set_raf_mode(raf_mode);
@@ -85,8 +86,8 @@ fn run_eval_document_scripts(
     limits: JsLimits,
     base_url: Option<String>,
     max_timer_delay_ms: Option<u64>,
-    fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-    module_sources: HashMap<String, ModuleFetchResponse>,
+    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+    module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
 ) -> TurnReply {
@@ -112,8 +113,8 @@ fn run_eval_script(
     script: String,
     limits: JsLimits,
     base_url: Option<String>,
-    fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-    module_sources: HashMap<String, ModuleFetchResponse>,
+    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+    module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
 ) -> TurnReply {
@@ -147,12 +148,12 @@ fn run_dispatch_dom_event(
     key: Option<String>,
     limits: JsLimits,
     base_url: Option<String>,
-    fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
+    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
 ) -> TurnReply {
     run_guarded_turn(realm, epoch, state, |realm, state| {
-        apply_turn_config(realm, raf_mode, HashMap::new(), farbling_seed);
+        apply_turn_config(realm, raf_mode, Arc::new(HashMap::new()), farbling_seed);
         match realm.dispatch_dom_event(
             &mut state.dom,
             target_slot,

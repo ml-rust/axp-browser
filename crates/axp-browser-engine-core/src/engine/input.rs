@@ -1,5 +1,7 @@
 //! Interactive pointer, wheel, keyboard, and text input dispatch for [`CoreRenderer`].
 
+use std::sync::Arc;
+
 use axp_browser_ipc::{RendererToHost, WireInputEvent, WireInputOutcome};
 use url::Url;
 
@@ -9,8 +11,8 @@ use crate::error::CoreEngineError;
 use crate::layout::{HitTestOutcome, compute_layout};
 
 use super::frame_state::{
-    FrameState, apply_script_to_frame, dispatch_dom_event_to_frame, normalized_origin,
-    record_ime_sequence,
+    FetchCacheMap, FrameState, apply_script_to_frame, dispatch_dom_event_to_frame,
+    normalized_origin, record_ime_sequence,
 };
 use super::renderer::CoreRenderer;
 
@@ -61,7 +63,8 @@ fn bump_version(frame: &mut FrameState) {
     frame.cursor = frame.cursor.saturating_add(1);
 }
 
-fn hit_test_viewport(frame: &FrameState, x: u32, y: u32) -> HitTestOutcome {
+fn hit_test_viewport(frame: &mut FrameState, x: u32, y: u32) -> HitTestOutcome {
+    frame.ensure_layout_fresh();
     let px = x as f32 + frame.viewport.scroll_x;
     let py = y as f32 + frame.viewport.scroll_y;
     frame.layout.hit_test_point(px, py)
@@ -76,6 +79,8 @@ fn restyle_for_interaction(frame: &mut FrameState) {
         &interaction,
     );
     frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+    frame.styles_dirty = false;
+    frame.layout_dirty = false;
     bump_version(frame);
 }
 
@@ -152,10 +157,7 @@ fn handle_pointer_up(
     x: u32,
     y: u32,
     button: u8,
-    fetch_cache: &std::collections::HashMap<
-        (String, String, String, String),
-        crate::js::JsFetchResponse,
-    >,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut std::collections::HashMap<String, String>,
 ) -> WireInputOutcome {
     if button != 0 {
@@ -244,6 +246,7 @@ fn handle_pointer_up(
 }
 
 fn handle_wheel(frame: &mut FrameState, dx: f32, dy: f32) -> WireInputOutcome {
+    frame.ensure_layout_fresh();
     let valid_dx = if dx.is_finite() { dx } else { 0.0 };
     let valid_dy = if dy.is_finite() { dy } else { 0.0 };
     let (content_w, content_h) =
@@ -285,10 +288,7 @@ fn handle_wheel(frame: &mut FrameState, dx: f32, dy: f32) -> WireInputOutcome {
 fn handle_text_input(
     frame: &mut FrameState,
     text: &str,
-    fetch_cache: &std::collections::HashMap<
-        (String, String, String, String),
-        crate::js::JsFetchResponse,
-    >,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut std::collections::HashMap<String, String>,
 ) -> WireInputOutcome {
     let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
@@ -352,10 +352,7 @@ fn handle_text_input(
 fn handle_key_down(
     frame: &mut FrameState,
     key: &str,
-    fetch_cache: &std::collections::HashMap<
-        (String, String, String, String),
-        crate::js::JsFetchResponse,
-    >,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut std::collections::HashMap<String, String>,
 ) -> WireInputOutcome {
     if let Some((slot_index, slot_gen)) = frame.focused_slot {
@@ -389,10 +386,7 @@ fn handle_key_down(
 
 fn handle_backspace(
     frame: &mut FrameState,
-    fetch_cache: &std::collections::HashMap<
-        (String, String, String, String),
-        crate::js::JsFetchResponse,
-    >,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut std::collections::HashMap<String, String>,
 ) -> WireInputOutcome {
     let Some((slot_index, slot_gen)) = frame.focused_slot else {
@@ -459,10 +453,7 @@ fn handle_backspace(
 
 fn handle_enter(
     frame: &mut FrameState,
-    fetch_cache: &std::collections::HashMap<
-        (String, String, String, String),
-        crate::js::JsFetchResponse,
-    >,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut std::collections::HashMap<String, String>,
 ) -> WireInputOutcome {
     let Some((slot_index, slot_gen)) = frame.focused_slot else {

@@ -1,6 +1,7 @@
 //! `CoreRenderer` frame management, script evaluation, observation, and capture.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axp_browser_ipc::{RendererToHost, WireCredentialsMode, WireObservation};
 
@@ -38,7 +39,7 @@ pub struct CoreRenderer {
     #[cfg(target_os = "linux")]
     font_slab: Option<axp_browser_ipc::SharedFontSlab>,
     pub(super) image_cache: DecodedImageCache,
-    pub(super) fetch_cache: HashMap<(String, String, String, String), JsFetchResponse>,
+    pub(super) fetch_cache: Arc<HashMap<(String, String, String, String), JsFetchResponse>>,
     pub(super) local_storage_by_origin: HashMap<String, HashMap<String, String>>,
     pub(super) bench_mode: bool,
     pub(super) allow_jit: bool,
@@ -65,7 +66,7 @@ impl CoreRenderer {
             #[cfg(target_os = "linux")]
             font_slab: None,
             image_cache: DecodedImageCache::default(),
-            fetch_cache: HashMap::new(),
+            fetch_cache: Arc::new(HashMap::new()),
             local_storage_by_origin: HashMap::new(),
             bench_mode: false,
             allow_jit: true,
@@ -95,7 +96,7 @@ impl CoreRenderer {
         let method = method.into().to_ascii_uppercase();
         let url = url.into();
         let body_bytes = body.into().into_bytes();
-        self.fetch_cache.insert(
+        Arc::make_mut(&mut self.fetch_cache).insert(
             (
                 method,
                 url.clone(),
@@ -307,6 +308,8 @@ impl CoreRenderer {
             dom: prep.built.dom,
             styles: prep.built.styles,
             layout: prep.built.layout,
+            styles_dirty: false,
+            layout_dirty: false,
             viewport: prep.built.viewport,
             ime_events: Vec::new(),
             ime_seq: 0,
@@ -323,7 +326,7 @@ impl CoreRenderer {
             script_us: prep.built.script_us,
             last_frame_bytes: 0,
             pending_fetch_urls: prep.pending_fetch_urls,
-            module_sources: HashMap::new(),
+            module_sources: Arc::new(HashMap::new()),
             pending_script_urls: prep.manifest.external_urls,
             pending_script_order: prep.pending_script_order,
             script_sources: HashMap::new(),
@@ -449,7 +452,7 @@ impl CoreRenderer {
         let html = html.as_ref();
         self.subresources.clear();
         self.image_cache.evict_all();
-        self.fetch_cache.clear();
+        Arc::make_mut(&mut self.fetch_cache).clear();
         let limits = self.active_js_limits();
         let max_hints = self.max_subresource_hints();
         let local_storage = self
@@ -528,14 +531,14 @@ impl CoreRenderer {
     }
 
     pub(super) fn observe(
-        &self,
+        &mut self,
         frame_id: u64,
         since_cursor: Option<u64>,
         max_nodes: u32,
     ) -> Result<RendererToHost, CoreEngineError> {
         let frame = self
             .frames
-            .get(&frame_id)
+            .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         if since_cursor == Some(frame.cursor) {
             return Ok(RendererToHost::Observation(WireObservation::Unchanged {
@@ -544,6 +547,7 @@ impl CoreRenderer {
                 mutation_seq: frame.mutation_seq,
             }));
         }
+        frame.ensure_layout_fresh();
         let patch = crate::project::project_snapshot_with_layout_and_focus(
             &frame.dom,
             &frame.layout,
@@ -560,15 +564,16 @@ impl CoreRenderer {
     }
 
     pub(super) fn find(
-        &self,
+        &mut self,
         frame_id: u64,
         query: &str,
         limit: u32,
     ) -> Result<RendererToHost, CoreEngineError> {
         let frame = self
             .frames
-            .get(&frame_id)
+            .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        frame.ensure_layout_fresh();
         let matches = find_wire_refs_with_layout(
             &frame.dom,
             &frame.styles,
@@ -582,11 +587,14 @@ impl CoreRenderer {
     }
 
     pub(super) fn capture(
-        &self,
+        &mut self,
         frame_id: u64,
         max_width: u32,
         max_height: u32,
     ) -> Result<RendererToHost, CoreEngineError> {
+        if let Some(frame) = self.frames.get_mut(&frame_id) {
+            frame.ensure_layout_fresh();
+        }
         let frame = self
             .frames
             .get(&frame_id)

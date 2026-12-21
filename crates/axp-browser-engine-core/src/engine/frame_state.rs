@@ -1,6 +1,7 @@
 //! Per-frame document, layout, and IME trace state for [`super::CoreRenderer`].
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use axp_browser_ipc::{
     MAX_LOCAL_STORAGE_WRITES, WireCredentialsMode, WireSubresourceHint, WireSubresourceKind,
@@ -20,6 +21,8 @@ use crate::js::{
     collect_script_items, execute_isolated_content_scripts,
 };
 use crate::layout::{LayoutTree, Viewport, compute_layout};
+
+pub(super) type FetchCacheMap = HashMap<(String, String, String, String), JsFetchResponse>;
 
 #[derive(Debug)]
 pub(super) struct PendingIframeLoad {
@@ -41,6 +44,8 @@ pub(super) struct FrameState {
     pub(super) dom: SlabDom,
     pub(super) styles: StyleMap,
     pub(super) layout: LayoutTree,
+    pub(super) styles_dirty: bool,
+    pub(super) layout_dirty: bool,
     pub(super) viewport: Viewport,
     pub(super) ime_events: Vec<ImeTraceEvent>,
     pub(super) ime_seq: u64,
@@ -57,7 +62,7 @@ pub(super) struct FrameState {
     pub(super) script_us: u32,
     pub(super) last_frame_bytes: u64,
     pub(super) pending_fetch_urls: HashSet<(String, String, String, String)>,
-    pub(super) module_sources: HashMap<String, ModuleFetchResponse>,
+    pub(super) module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     pub(super) pending_script_urls: HashSet<String>,
     pub(super) pending_script_order: Vec<PendingScriptEntry>,
     pub(super) script_sources: HashMap<String, String>,
@@ -98,6 +103,23 @@ impl FrameState {
             hovered_slot: live(self.hovered_slot),
             focused_slot: live(self.focused_slot),
             active_slot: live(self.pointer_down_slot),
+        }
+    }
+
+    pub(crate) fn ensure_layout_fresh(&mut self) {
+        if self.styles_dirty {
+            let interaction = self.interaction_state();
+            self.styles = compute_styles_with_state(
+                &self.dom,
+                &MediaEnv::default(),
+                &self.cosmetic_selectors,
+                &interaction,
+            );
+            self.styles_dirty = false;
+        }
+        if self.layout_dirty {
+            self.layout = compute_layout(&self.dom, &self.styles, self.viewport);
+            self.layout_dirty = false;
         }
     }
 }
@@ -194,8 +216,8 @@ pub(super) fn build_document_state(
             limits,
             Some(url.to_owned()),
             Some(0),
-            HashMap::new(),
-            HashMap::new(),
+            Arc::new(HashMap::new()),
+            Arc::new(HashMap::new()),
             limits.raf_mode,
             None,
         );
@@ -543,7 +565,7 @@ pub(super) fn target_frame_id(headers: &[(String, String)], fallback: Option<u64
 pub(super) fn replay_document_scripts(
     frame: &mut FrameState,
     html: &str,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) {
     let mut dom = parse_html_chunked(html);
@@ -570,8 +592,8 @@ pub(super) fn replay_document_scripts(
             limits,
             Some(frame.url.clone()),
             Some(0),
-            fetch_cache.clone(),
-            frame.module_sources.clone(),
+            Arc::clone(fetch_cache),
+            Arc::clone(&frame.module_sources),
             frame.js_raf_mode,
             frame.js_farbling_seed,
         );
@@ -591,14 +613,9 @@ pub(super) fn replay_document_scripts(
     frame.last_script_error = err.map(|e| e.to_string());
     frame.canvas_frames = outcome.canvas_frames;
     frame.dom = dom;
-    let interaction = frame.interaction_state();
-    frame.styles = compute_styles_with_state(
-        &frame.dom,
-        &MediaEnv::default(),
-        &frame.cosmetic_selectors,
-        &interaction,
-    );
-    frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+    frame.styles_dirty = true;
+    frame.layout_dirty = true;
+    frame.ensure_layout_fresh();
     frame.mutation_seq = frame.mutation_seq.saturating_add(1);
     frame.cursor = frame.cursor.saturating_add(1);
 }
@@ -606,14 +623,14 @@ pub(super) fn replay_document_scripts(
 pub(super) fn apply_script_to_frame(
     frame: &mut FrameState,
     source: &str,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) -> Result<JsRunOutcome, CoreEngineError> {
     let epoch = frame.document_epoch;
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
-    let module_sources = frame.module_sources.clone();
+    let module_sources = Arc::clone(&frame.module_sources);
     let turn_state = TurnState {
         dom: std::mem::take(&mut frame.dom),
         local_storage: std::mem::take(local_storage),
@@ -632,7 +649,7 @@ pub(super) fn apply_script_to_frame(
         source.to_owned(),
         limits,
         Some(url),
-        fetch_cache.clone(),
+        Arc::clone(fetch_cache),
         module_sources,
         raf_mode,
         farbling_seed,
@@ -663,14 +680,8 @@ pub(super) fn apply_isolated_scripts_to_frame(
     let outcome =
         execute_isolated_content_scripts(&mut frame.dom, scripts, limits, Some(&frame.url))?;
     if outcome.dom_mutated {
-        let interaction = frame.interaction_state();
-        frame.styles = compute_styles_with_state(
-            &frame.dom,
-            &MediaEnv::default(),
-            &frame.cosmetic_selectors,
-            &interaction,
-        );
-        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+        frame.styles_dirty = true;
+        frame.layout_dirty = true;
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
     }
@@ -687,7 +698,7 @@ pub(super) fn dispatch_dom_event_to_frame(
     bubbles: bool,
     cancelable: bool,
     key: Option<&str>,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) -> bool {
     let Some(actor) = frame.js_actor.as_mut() else {
@@ -716,7 +727,7 @@ pub(super) fn dispatch_dom_event_to_frame(
         key.map(str::to_owned),
         limits,
         Some(url),
-        fetch_cache.clone(),
+        Arc::clone(fetch_cache),
         raf_mode,
         farbling_seed,
     );
@@ -771,16 +782,10 @@ pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOut
         frame.canvas_frames = outcome.canvas_frames.clone();
     }
     if outcome.dom_mutated {
-        let interaction = frame.interaction_state();
-        frame.styles = compute_styles_with_state(
-            &frame.dom,
-            &MediaEnv::default(),
-            &frame.cosmetic_selectors,
-            &interaction,
-        );
-    }
-    if outcome.dom_mutated || outcome.scroll_to.is_some() {
-        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+        frame.styles_dirty = true;
+        frame.layout_dirty = true;
+    } else if outcome.scroll_to.is_some() {
+        frame.layout_dirty = true;
     }
     if outcome.dom_mutated || outcome.scroll_to.is_some() || canvas_changed {
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
