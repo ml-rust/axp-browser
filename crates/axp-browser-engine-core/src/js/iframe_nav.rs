@@ -361,9 +361,6 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         key.as_str(),
         "requestAnimationFrame" | "setTimeout" | "setInterval"
     );
-    let is_user_fn = val
-        .as_handle()
-        .is_some_and(|h| h.kind() == ecmar::HeapKind::Function);
     let is_frame_method = is_timer
         || matches!(
             key.as_str(),
@@ -377,13 +374,80 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
                 | "postMessage"
                 | "matchMedia"
         );
-    if !is_user_fn && !is_frame_method {
-        return Ok(val);
-    }
     if same_frame && !is_frame_method {
         return Ok(val);
     }
+    if is_builtin_ctor_key(&key) {
+        return Ok(val);
+    }
     wrap_frame_fn_proxy(vm, val, data, is_timer)
+}
+
+const BUILTIN_CTOR_KEYS: &[&str] = &[
+    "Object",
+    "Array",
+    "Function",
+    "String",
+    "Number",
+    "Boolean",
+    "Symbol",
+    "BigInt",
+    "Date",
+    "RegExp",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "URIError",
+    "EvalError",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Promise",
+    "Proxy",
+    "ArrayBuffer",
+    "SharedArrayBuffer",
+    "DataView",
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
+    "URL",
+    "URLSearchParams",
+    "Headers",
+    "Request",
+    "Response",
+    "Event",
+    "CustomEvent",
+    "MouseEvent",
+    "KeyboardEvent",
+    "MutationObserver",
+    "ResizeObserver",
+    "DOMException",
+    "EventTarget",
+    "Window",
+    "Node",
+    "Document",
+    "DocumentFragment",
+    "ShadowRoot",
+    "Text",
+    "Element",
+    "HTMLElement",
+    "SVGElement",
+    "XMLHttpRequest",
+];
+
+fn is_builtin_ctor_key(key: &str) -> bool {
+    BUILTIN_CTOR_KEYS.contains(&key)
 }
 
 fn read_frame_data(vm: &Vm, this: JsValue) -> EcmaResult<FrameProxyTarget> {
