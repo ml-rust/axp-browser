@@ -461,7 +461,7 @@ fn invoke_wasm_func(vm: &mut Vm, fd: &WasmFuncData, args: &[JsValue]) -> EcmaRes
         with_store(vm, |store| {
             let _ = store.set_fuel(WASM_FUEL_BUDGET);
             func.call(store, &w_args, &mut w_res)
-                .map_err(|e| EcmaError::Thrown(format!("RuntimeError: {e}")))
+                .map_err(|e| EcmaError::Thrown(format!("RuntimeError: {e:#}")))
         })
     } else {
         invoke_with_callbacks(vm, func, w_args, &mut w_res, &callbacks, &memories)
@@ -651,7 +651,7 @@ fn invoke_with_callbacks(
                 w_res.copy_from_slice(&out);
                 (
                     Some(st),
-                    r.map_err(|e| EcmaError::Thrown(format!("RuntimeError: {e}"))),
+                    r.map_err(|e| EcmaError::Thrown(format!("RuntimeError: {e:#}"))),
                 )
             }
             Err(_) => (None, Err(EcmaError::Thrown("wasm worker panicked".into()))),
