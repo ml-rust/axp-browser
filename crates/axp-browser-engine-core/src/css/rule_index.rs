@@ -10,6 +10,7 @@ use super::at_rules::{LayerRegistry, MediaEnv};
 use super::at_rules_ext::ImportRule;
 use super::parser::{ParseContext, parse_stylesheet};
 use super::property_registry::PropertyRegistry;
+use super::style_map::FxHashMap;
 use super::types::StyleRule;
 
 const MAX_CACHED_SHEETS: usize = 256;
@@ -28,14 +29,14 @@ pub(super) struct ParsedSheet {
 }
 
 struct SheetCache {
-    entries: HashMap<SheetCacheKey, Arc<ParsedSheet>>,
+    entries: FxHashMap<SheetCacheKey, Arc<ParsedSheet>>,
     order: VecDeque<SheetCacheKey>,
 }
 
 impl SheetCache {
     fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             order: VecDeque::new(),
         }
     }
