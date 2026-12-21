@@ -232,3 +232,144 @@ fn infer_stride(len: usize) -> usize {
         2
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_rgba_rect(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    out: &mut [u8],
+) {
+    for row in 0..height {
+        let sy = y.saturating_add(row);
+        if sy < 0 || sy >= src_h as i32 {
+            continue;
+        }
+        for col in 0..width {
+            let sx = x.saturating_add(col);
+            if sx < 0 || sx >= src_w as i32 {
+                continue;
+            }
+            let s_idx = ((sy as usize) * (src_w as usize) + (sx as usize)) * 4;
+            let d_idx = ((row as usize) * (width as usize) + (col as usize)) * 4;
+            out[d_idx..d_idx + 4].copy_from_slice(&src[s_idx..s_idx + 4]);
+        }
+    }
+}
+
+pub(crate) fn checked_webgl_bytes(
+    width: u32,
+    height: u32,
+    max_dim: u32,
+    max_bytes: usize,
+) -> Result<usize, crate::error::CoreEngineError> {
+    if width == 0 || height == 0 {
+        return Err(crate::error::CoreEngineError::Paint(
+            "WebGL2 dimensions must be non-zero".to_owned(),
+        ));
+    }
+    if width > max_dim || height > max_dim {
+        return Err(crate::error::CoreEngineError::Paint(format!(
+            "WebGL2 dimensions {width}x{height} exceed MAX_WEBGL_DIM ({max_dim})"
+        )));
+    }
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            crate::error::CoreEngineError::Paint("WebGL2 buffer size overflow".to_owned())
+        })?;
+    if byte_len > max_bytes {
+        return Err(crate::error::CoreEngineError::Paint(format!(
+            "WebGL2 buffer {byte_len} bytes exceeds MAX_WEBGL_BYTES ({max_bytes})"
+        )));
+    }
+    Ok(byte_len)
+}
+
+pub(crate) fn index_element_stride(index_type: u32) -> Option<usize> {
+    match index_type {
+        0x1401 => Some(1), // UNSIGNED_BYTE
+        0x1403 => Some(2), // UNSIGNED_SHORT
+        0x1405 => Some(4), // UNSIGNED_INT
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_tex_image_2d(
+    width: u32,
+    height: u32,
+    data_len: usize,
+    max_dim: u32,
+    max_bytes: usize,
+) -> Result<(), crate::error::CoreEngineError> {
+    if width == 0 || height == 0 || width > max_dim || height > max_dim {
+        return Err(crate::error::CoreEngineError::Paint(format!(
+            "WebGL2 texImage2D dimensions {width}x{height} out of bounds"
+        )));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            crate::error::CoreEngineError::Paint("WebGL2 texImage2D size overflow".to_owned())
+        })?;
+    if expected > max_bytes || data_len > max_bytes {
+        return Err(crate::error::CoreEngineError::Paint(format!(
+            "WebGL2 texImage2D payload {data_len} bytes exceeds maximum ({max_bytes})"
+        )));
+    }
+    if data_len != expected {
+        return Err(crate::error::CoreEngineError::Paint(format!(
+            "WebGL2 texImage2D payload length {data_len} does not match expected {expected}"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rasterize_indexed_triangles(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    viewport: (i32, i32, i32, i32),
+    vdata: &[f32],
+    edata: &[f32],
+    attribs: &HashMap<u32, AttribPointer>,
+    default_color: [f32; 4],
+    count: usize,
+    index_type: u32,
+    offset: usize,
+    max_vertices: usize,
+) -> bool {
+    let Some(stride) = index_element_stride(index_type) else {
+        return false;
+    };
+    if !offset.is_multiple_of(stride) {
+        return false;
+    }
+    let vertices = decode_vertices(vdata, attribs, default_color, 0, max_vertices);
+    let start = (offset / stride).min(edata.len());
+    let indices: Vec<Option<usize>> = edata[start..]
+        .iter()
+        .take(count)
+        .map(|&idx| (idx.is_finite() && idx >= 0.0).then_some(idx as usize))
+        .collect();
+    let mut drew = false;
+    for tri in indices.as_chunks::<3>().0 {
+        let [Some(i0), Some(i1), Some(i2)] = *tri else {
+            continue;
+        };
+        if let (Some(&v0), Some(&v1), Some(&v2)) =
+            (vertices.get(i0), vertices.get(i1), vertices.get(i2))
+        {
+            rasterize_triangle(rgba, width, height, viewport, v0, v1, v2);
+            drew = true;
+        }
+    }
+    drew
+}

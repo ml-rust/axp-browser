@@ -5,139 +5,28 @@
 //! `<canvas>.getContext("webgl2")` composites cleanly into `CoreRenderer` captures
 //! without GPU process access or `unsafe` code.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::error::CoreEngineError;
-use crate::webgl2_raster::{
-    AttribPointer, clamp01, decode_vertices, parse_fragment_vec4_color, rasterize_triangle, to_u8,
+pub(crate) use crate::webgl2_commands::MAX_BUFFER_FLOATS;
+pub use crate::webgl2_commands::{
+    ALWAYS, ARRAY_BUFFER, BLEND, COLOR_ATTACHMENT0, COLOR_BUFFER_BIT, COMPILE_STATUS,
+    DEPTH_BUFFER_BIT, DEPTH_TEST, DYNAMIC_DRAW, ELEMENT_ARRAY_BUFFER, EQUAL, FLOAT,
+    FRAGMENT_SHADER, FRAMEBUFFER, LEQUAL, LESS, LINK_STATUS, MAX_BUFFERS, MAX_FRAMEBUFFERS,
+    MAX_PROGRAMS, MAX_SHADERS, MAX_TEXTURES, MAX_VERTEX_ARRAYS, MAX_VERTICES, MAX_WEBGL_BYTES,
+    MAX_WEBGL_DIM, ONE_MINUS_SRC_ALPHA, RGBA, SCISSOR_TEST, SRC_ALPHA, STATIC_DRAW,
+    STENCIL_BUFFER_BIT, STENCIL_TEST, TEXTURE_2D, TRIANGLES, UNSIGNED_BYTE, UNSIGNED_INT,
+    UNSIGNED_SHORT, VERTEX_SHADER, WebGl2Command,
 };
-
-/// Maximum width or height allowed for a WebGL2 framebuffer in pixels.
-pub const MAX_WEBGL_DIM: u32 = 2048;
-/// Maximum byte size allowed for a WebGL2 RGBA8 framebuffer (16 MiB).
-pub const MAX_WEBGL_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum number of GPU buffers allocated per WebGL2 context.
-pub const MAX_BUFFERS: usize = 256;
-/// Maximum number of shaders allocated per WebGL2 context.
-pub const MAX_SHADERS: usize = 128;
-/// Maximum number of linked programs allocated per WebGL2 context.
-pub const MAX_PROGRAMS: usize = 64;
-/// Maximum number of vertices allowed per `drawArrays` call.
-pub const MAX_VERTICES: usize = 65_536;
-/// Maximum number of floats retained in a single buffer object (1 MiB).
-pub(crate) const MAX_BUFFER_FLOATS: usize = 262_144;
-/// Maximum total byte size retained across all buffers in one WebGL2 context (16 MiB).
-const MAX_TOTAL_BUFFER_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum GLSL shader source length in bytes (64 KiB).
-const MAX_SHADER_SOURCE_BYTES: usize = 64 * 1024;
-/// Maximum number of vertex attribute slots per WebGL2 context.
-const MAX_VERTEX_ATTRIBS: u32 = 16;
-/// Maximum recorded commands kept per context before oldest entries are evicted.
-const MAX_RECORDED_COMMANDS: usize = 4096;
-
-/// WebGL2 `COLOR_BUFFER_BIT` mask constant.
-pub const COLOR_BUFFER_BIT: u32 = 0x4000;
-/// WebGL2 `DEPTH_BUFFER_BIT` mask constant.
-pub const DEPTH_BUFFER_BIT: u32 = 0x0100;
-/// WebGL2 `ARRAY_BUFFER` binding target constant.
-pub const ARRAY_BUFFER: u32 = 0x8892;
-/// WebGL2 `ELEMENT_ARRAY_BUFFER` binding target constant.
-pub const ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
-/// WebGL2 `TRIANGLES` primitive mode constant.
-pub const TRIANGLES: u32 = 0x0004;
-/// WebGL2 `VERTEX_SHADER` type constant.
-pub const VERTEX_SHADER: u32 = 0x8B31;
-/// WebGL2 `FRAGMENT_SHADER` type constant.
-pub const FRAGMENT_SHADER: u32 = 0x8B30;
-/// WebGL2 `STATIC_DRAW` buffer usage hint constant.
-pub const STATIC_DRAW: u32 = 0x88E4;
-/// WebGL2 `DYNAMIC_DRAW` buffer usage hint constant.
-pub const DYNAMIC_DRAW: u32 = 0x88E8;
-/// WebGL2 `FLOAT` data type constant.
-pub const FLOAT: u32 = 0x1406;
-/// WebGL2 `RGBA` pixel format constant.
-pub const RGBA: u32 = 0x1908;
-/// WebGL2 `UNSIGNED_BYTE` pixel type constant.
-pub const UNSIGNED_BYTE: u32 = 0x1401;
-/// WebGL2 `COMPILE_STATUS` parameter constant.
-pub const COMPILE_STATUS: u32 = 0x8B81;
-/// WebGL2 `LINK_STATUS` parameter constant.
-pub const LINK_STATUS: u32 = 0x8B82;
-
-/// Typed command recorded into the WebGL2 command buffer.
-#[derive(Debug, Clone, PartialEq)]
-pub enum WebGl2Command {
-    /// Update the clear RGBA color in `[0.0, 1.0]`.
-    ClearColor {
-        /// Red channel.
-        r: f32,
-        /// Green channel.
-        g: f32,
-        /// Blue channel.
-        b: f32,
-        /// Alpha channel.
-        a: f32,
-    },
-    /// Clear framebuffer attachments matching `mask`.
-    Clear {
-        /// Bitmask such as `COLOR_BUFFER_BIT`.
-        mask: u32,
-    },
-    /// Set the viewport rectangle in framebuffer pixels.
-    Viewport {
-        /// Left coordinate.
-        x: i32,
-        /// Bottom/top origin offset.
-        y: i32,
-        /// Viewport width in pixels.
-        width: i32,
-        /// Viewport height in pixels.
-        height: i32,
-    },
-    /// Bind or unbind a buffer object on `target`.
-    BindBuffer {
-        /// Target constant (`ARRAY_BUFFER` or `ELEMENT_ARRAY_BUFFER`).
-        target: u32,
-        /// Buffer identifier or `None` to unbind.
-        buffer: Option<u32>,
-    },
-    /// Upload vertex float data to the currently bound buffer.
-    BufferData {
-        /// Target constant (`ARRAY_BUFFER` or `ELEMENT_ARRAY_BUFFER`).
-        target: u32,
-        /// Number of float elements uploaded.
-        float_count: usize,
-    },
-    /// Activate a linked program for subsequent draws.
-    UseProgram {
-        /// Program identifier or `None`.
-        program: Option<u32>,
-    },
-    /// Rasterize primitives from the active vertex array buffer.
-    DrawArrays {
-        /// Primitive mode constant (`TRIANGLES`).
-        mode: u32,
-        /// First vertex index.
-        first: usize,
-        /// Number of vertices to process.
-        count: usize,
-    },
-}
-
-#[derive(Debug, Clone)]
-struct ShaderObject {
-    kind: u32,
-    source: String,
-    compiled: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-struct ProgramObject {
-    vertex_shader: Option<u32>,
-    fragment_shader: Option<u32>,
-    linked: bool,
-    fragment_color: [f32; 4],
-}
+use crate::webgl2_commands::{
+    MAX_RECORDED_COMMANDS, MAX_SHADER_SOURCE_BYTES, MAX_TEX_IMAGE_BYTES, MAX_TOTAL_BUFFER_BYTES,
+    MAX_VERTEX_ATTRIBS, ProgramObject, ShaderObject,
+};
+use crate::webgl2_raster::{
+    AttribPointer, checked_webgl_bytes, clamp01, copy_rgba_rect, decode_vertices,
+    index_element_stride, parse_fragment_vec4_color, rasterize_indexed_triangles,
+    rasterize_triangle, to_u8, validate_tex_image_2d,
+};
 
 /// Bounded sandboxed WebGL2 rendering context backed by a software RGBA8 framebuffer.
 #[derive(Debug, Clone)]
@@ -148,12 +37,25 @@ pub struct WebGl2Context {
     dirty: bool,
     clear_color: [f32; 4],
     viewport: (i32, i32, i32, i32),
+    scissor: (i32, i32, i32, i32),
+    enabled_caps: HashSet<u32>,
+    blend_func: (u32, u32),
+    depth_func: u32,
     next_buffer_id: u32,
+    next_texture_id: u32,
+    next_framebuffer_id: u32,
+    next_vao_id: u32,
     next_shader_id: u32,
     next_program_id: u32,
     buffers: HashMap<u32, Vec<f32>>,
+    textures: HashSet<u32>,
+    framebuffers: HashSet<u32>,
+    vaos: HashSet<u32>,
     bound_array_buffer: Option<u32>,
     bound_element_buffer: Option<u32>,
+    bound_texture: Option<u32>,
+    bound_framebuffer: Option<u32>,
+    bound_vao: Option<u32>,
     shaders: HashMap<u32, ShaderObject>,
     programs: HashMap<u32, ProgramObject>,
     active_program: Option<u32>,
@@ -164,25 +66,7 @@ pub struct WebGl2Context {
 impl WebGl2Context {
     /// Allocate a new zeroed RGBA8 WebGL2 context bounded by [`MAX_WEBGL_DIM`] and [`MAX_WEBGL_BYTES`].
     pub fn new(width: u32, height: u32) -> Result<Self, CoreEngineError> {
-        if width == 0 || height == 0 {
-            return Err(CoreEngineError::Paint(
-                "WebGL2 dimensions must be non-zero".to_owned(),
-            ));
-        }
-        if width > MAX_WEBGL_DIM || height > MAX_WEBGL_DIM {
-            return Err(CoreEngineError::Paint(format!(
-                "WebGL2 dimensions {width}x{height} exceed MAX_WEBGL_DIM ({MAX_WEBGL_DIM})"
-            )));
-        }
-        let byte_len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| CoreEngineError::Paint("WebGL2 buffer size overflow".to_owned()))?;
-        if byte_len > MAX_WEBGL_BYTES {
-            return Err(CoreEngineError::Paint(format!(
-                "WebGL2 buffer {byte_len} bytes exceeds MAX_WEBGL_BYTES ({MAX_WEBGL_BYTES})"
-            )));
-        }
+        let byte_len = checked_webgl_bytes(width, height, MAX_WEBGL_DIM, MAX_WEBGL_BYTES)?;
         Ok(Self {
             width,
             height,
@@ -190,12 +74,25 @@ impl WebGl2Context {
             dirty: false,
             clear_color: [0.0, 0.0, 0.0, 0.0],
             viewport: (0, 0, width as i32, height as i32),
+            scissor: (0, 0, width as i32, height as i32),
+            enabled_caps: HashSet::new(),
+            blend_func: (SRC_ALPHA, ONE_MINUS_SRC_ALPHA),
+            depth_func: LESS,
             next_buffer_id: 1,
+            next_texture_id: 1,
+            next_framebuffer_id: 1,
+            next_vao_id: 1,
             next_shader_id: 1,
             next_program_id: 1,
             buffers: HashMap::new(),
+            textures: HashSet::new(),
+            framebuffers: HashSet::new(),
+            vaos: HashSet::new(),
             bound_array_buffer: None,
             bound_element_buffer: None,
+            bound_texture: None,
+            bound_framebuffer: None,
+            bound_vao: None,
             shaders: HashMap::new(),
             programs: HashMap::new(),
             active_program: None,
@@ -232,6 +129,11 @@ impl WebGl2Context {
     #[must_use]
     pub fn commands(&self) -> &VecDeque<WebGl2Command> {
         &self.commands
+    }
+
+    /// Drain and return all recorded commands for cross-process GPU execution.
+    pub fn take_command_buffer(&mut self) -> Vec<WebGl2Command> {
+        self.commands.drain(..).collect()
     }
 
     fn record(&mut self, cmd: WebGl2Command) {
@@ -284,6 +186,43 @@ impl WebGl2Context {
             width: w,
             height: h,
         });
+    }
+
+    /// Set the scissor clipping rectangle.
+    pub fn scissor(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        let w = width.max(0);
+        let h = height.max(0);
+        self.scissor = (x, y, w, h);
+        self.record(WebGl2Command::Scissor {
+            x,
+            y,
+            width: w,
+            height: h,
+        });
+    }
+
+    /// Enable a WebGL2 pipeline capability (`BLEND`, `DEPTH_TEST`, `STENCIL_TEST`, `SCISSOR_TEST`).
+    pub fn enable(&mut self, cap: u32) {
+        self.enabled_caps.insert(cap);
+        self.record(WebGl2Command::Enable { cap });
+    }
+
+    /// Disable a WebGL2 pipeline capability.
+    pub fn disable(&mut self, cap: u32) {
+        self.enabled_caps.remove(&cap);
+        self.record(WebGl2Command::Disable { cap });
+    }
+
+    /// Set the active source and destination blend factors.
+    pub fn blend_func(&mut self, sfactor: u32, dfactor: u32) {
+        self.blend_func = (sfactor, dfactor);
+        self.record(WebGl2Command::BlendFunc { sfactor, dfactor });
+    }
+
+    /// Set the active depth comparison function.
+    pub fn depth_func(&mut self, func: u32) {
+        self.depth_func = func;
+        self.record(WebGl2Command::DepthFunc { func });
     }
 
     /// Allocate a new buffer object handle.
@@ -352,6 +291,163 @@ impl WebGl2Context {
             float_count,
         });
         Ok(())
+    }
+
+    /// Allocate a new texture object handle.
+    pub fn create_texture(&mut self) -> Result<u32, CoreEngineError> {
+        if self.textures.len() >= MAX_TEXTURES {
+            return Err(CoreEngineError::Paint(format!(
+                "WebGL2 texture limit exceeded ({MAX_TEXTURES})"
+            )));
+        }
+        let id = self.next_texture_id;
+        self.next_texture_id = self.next_texture_id.saturating_add(1);
+        self.textures.insert(id);
+        self.record(WebGl2Command::CreateTexture { id });
+        Ok(id)
+    }
+
+    /// Bind or unbind a texture object on `target`.
+    pub fn bind_texture(&mut self, target: u32, texture: Option<u32>) {
+        if target == TEXTURE_2D {
+            self.bound_texture = texture;
+        }
+        self.record(WebGl2Command::BindTexture { target, texture });
+    }
+
+    /// Record a bounded 2D texture upload command.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_image_2d(
+        &mut self,
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        width: u32,
+        height: u32,
+        format: u32,
+        pixel_type: u32,
+        data: Vec<u8>,
+    ) -> Result<(), CoreEngineError> {
+        validate_tex_image_2d(
+            width,
+            height,
+            data.len(),
+            MAX_WEBGL_DIM,
+            MAX_TEX_IMAGE_BYTES,
+        )?;
+        self.record(WebGl2Command::TexImage2D {
+            target,
+            level,
+            internal_format,
+            width,
+            height,
+            format,
+            pixel_type,
+            data,
+        });
+        Ok(())
+    }
+
+    /// Record an integer texture parameter command.
+    pub fn tex_parameteri(&mut self, target: u32, pname: u32, param: i32) {
+        self.record(WebGl2Command::TexParameteri {
+            target,
+            pname,
+            param,
+        });
+    }
+
+    /// Allocate a new framebuffer object handle.
+    pub fn create_framebuffer(&mut self) -> Result<u32, CoreEngineError> {
+        if self.framebuffers.len() >= MAX_FRAMEBUFFERS {
+            return Err(CoreEngineError::Paint(format!(
+                "WebGL2 framebuffer limit exceeded ({MAX_FRAMEBUFFERS})"
+            )));
+        }
+        let id = self.next_framebuffer_id;
+        self.next_framebuffer_id = self.next_framebuffer_id.saturating_add(1);
+        self.framebuffers.insert(id);
+        self.record(WebGl2Command::CreateFramebuffer { id });
+        Ok(id)
+    }
+
+    /// Bind or unbind a framebuffer object on `target`.
+    pub fn bind_framebuffer(&mut self, target: u32, framebuffer: Option<u32>) {
+        if target == FRAMEBUFFER {
+            self.bound_framebuffer = framebuffer;
+        }
+        self.record(WebGl2Command::BindFramebuffer {
+            target,
+            framebuffer,
+        });
+    }
+
+    /// Attach a texture image to a framebuffer attachment point.
+    pub fn framebuffer_texture_2d(
+        &mut self,
+        target: u32,
+        attachment: u32,
+        textarget: u32,
+        texture: Option<u32>,
+        level: i32,
+    ) {
+        self.record(WebGl2Command::FramebufferTexture2D {
+            target,
+            attachment,
+            textarget,
+            texture,
+            level,
+        });
+    }
+
+    /// Allocate a new vertex array object handle.
+    pub fn create_vertex_array(&mut self) -> Result<u32, CoreEngineError> {
+        if self.vaos.len() >= MAX_VERTEX_ARRAYS {
+            return Err(CoreEngineError::Paint(format!(
+                "WebGL2 VAO limit exceeded ({MAX_VERTEX_ARRAYS})"
+            )));
+        }
+        let id = self.next_vao_id;
+        self.next_vao_id = self.next_vao_id.saturating_add(1);
+        self.vaos.insert(id);
+        self.record(WebGl2Command::CreateVertexArray { id });
+        Ok(id)
+    }
+
+    /// Bind or unbind a vertex array object.
+    pub fn bind_vertex_array(&mut self, vao: Option<u32>) {
+        self.bound_vao = vao;
+        self.record(WebGl2Command::BindVertexArray { vao });
+    }
+
+    /// Record a scalar `float` uniform update.
+    pub fn uniform1f(&mut self, location: i32, v0: f32) {
+        self.record(WebGl2Command::Uniform1f { location, v0 });
+    }
+
+    /// Record a `vec2` uniform update.
+    pub fn uniform2f(&mut self, location: i32, v0: f32, v1: f32) {
+        self.record(WebGl2Command::Uniform2f { location, v0, v1 });
+    }
+
+    /// Record a `vec4` uniform update.
+    pub fn uniform4f(&mut self, location: i32, v0: f32, v1: f32, v2: f32, v3: f32) {
+        self.record(WebGl2Command::Uniform4f {
+            location,
+            v0,
+            v1,
+            v2,
+            v3,
+        });
+    }
+
+    /// Record a column-major `mat4` uniform update.
+    pub fn uniform_matrix4fv(&mut self, location: i32, transpose: bool, value: [f32; 16]) {
+        self.record(WebGl2Command::UniformMatrix4fv {
+            location,
+            transpose,
+            value,
+        });
     }
 
     /// Allocate a shader object of type `VERTEX_SHADER` or `FRAGMENT_SHADER`.
@@ -583,6 +679,75 @@ impl WebGl2Context {
         Ok(())
     }
 
+    /// Record and rasterize indexed triangles from `ARRAY_BUFFER` and `ELEMENT_ARRAY_BUFFER`.
+    pub fn draw_elements(
+        &mut self,
+        mode: u32,
+        count: usize,
+        index_type: u32,
+        offset: usize,
+    ) -> Result<(), CoreEngineError> {
+        if mode != TRIANGLES {
+            return Err(CoreEngineError::Paint(format!(
+                "unsupported WebGL2 draw mode {mode:#x}"
+            )));
+        }
+        let Some(stride) = index_element_stride(index_type) else {
+            return Err(CoreEngineError::Paint(format!(
+                "unsupported WebGL2 index type {index_type:#x}"
+            )));
+        };
+        if !offset.is_multiple_of(stride) {
+            return Err(CoreEngineError::Paint(format!(
+                "WebGL2 drawElements offset {offset} is not aligned to stride {stride}"
+            )));
+        }
+        if count > MAX_VERTICES {
+            return Err(CoreEngineError::Paint(format!(
+                "WebGL2 drawElements count {count} exceeds MAX_VERTICES ({MAX_VERTICES})"
+            )));
+        }
+        self.record(WebGl2Command::DrawElements {
+            mode,
+            count,
+            index_type,
+            offset,
+        });
+        let Some(prog_id) = self.active_program else {
+            return Ok(());
+        };
+        let Some(prog) = self.programs.get(&prog_id).filter(|p| p.linked) else {
+            return Ok(());
+        };
+        let Some(vbuf_id) = self.bound_array_buffer else {
+            return Ok(());
+        };
+        let Some(ebuf_id) = self.bound_element_buffer else {
+            return Ok(());
+        };
+        let (Some(vdata), Some(edata)) = (self.buffers.get(&vbuf_id), self.buffers.get(&ebuf_id))
+        else {
+            return Ok(());
+        };
+        if rasterize_indexed_triangles(
+            &mut self.rgba,
+            self.width,
+            self.height,
+            self.viewport,
+            vdata,
+            edata,
+            &self.attribs,
+            prog.fragment_color,
+            count,
+            index_type,
+            offset,
+            MAX_VERTICES,
+        ) {
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
     /// Read an RGBA8 rectangle from the framebuffer into a contiguous byte vector.
     pub fn read_pixels(
         &self,
@@ -608,21 +773,16 @@ impl WebGl2Context {
             )));
         }
         let mut out = vec![0u8; byte_len];
-        for row in 0..height {
-            let sy = y.saturating_add(row);
-            if sy < 0 || sy >= self.height as i32 {
-                continue;
-            }
-            for col in 0..width {
-                let sx = x.saturating_add(col);
-                if sx < 0 || sx >= self.width as i32 {
-                    continue;
-                }
-                let src = ((sy as usize) * (self.width as usize) + (sx as usize)) * 4;
-                let dst = ((row as usize) * (width as usize) + (col as usize)) * 4;
-                out[dst..dst + 4].copy_from_slice(&self.rgba[src..src + 4]);
-            }
-        }
+        copy_rgba_rect(
+            &self.rgba,
+            self.width,
+            self.height,
+            x,
+            y,
+            width,
+            height,
+            &mut out,
+        );
         Ok(out)
     }
 
@@ -631,5 +791,114 @@ impl WebGl2Context {
     pub fn snapshot_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
         self.dirty
             .then(|| (self.width, self.height, self.rgba.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_and_drains_extended_command_buffer() {
+        let Ok(mut gl) = WebGl2Context::new(32, 32) else {
+            return;
+        };
+        let tex = gl.create_texture();
+        assert!(tex.is_ok());
+        let Ok(tex_id) = tex else {
+            return;
+        };
+        gl.bind_texture(TEXTURE_2D, Some(tex_id));
+        assert!(
+            gl.tex_image_2d(TEXTURE_2D, 0, RGBA, 1, 1, RGBA, UNSIGNED_BYTE, vec![255; 4])
+                .is_ok()
+        );
+        gl.tex_parameteri(TEXTURE_2D, 0x2801, 0x2600);
+
+        let Ok(fbo_id) = gl.create_framebuffer() else {
+            return;
+        };
+        gl.bind_framebuffer(FRAMEBUFFER, Some(fbo_id));
+        gl.framebuffer_texture_2d(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, Some(tex_id), 0);
+
+        let Ok(vao_id) = gl.create_vertex_array() else {
+            return;
+        };
+        gl.bind_vertex_array(Some(vao_id));
+        gl.enable(BLEND);
+        gl.enable(DEPTH_TEST);
+        gl.blend_func(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
+        gl.depth_func(LEQUAL);
+        gl.scissor(0, 0, 16, 16);
+        gl.uniform1f(0, 1.5);
+        gl.uniform2f(1, 2.0, 3.0);
+        gl.uniform4f(2, 1.0, 0.5, 0.25, 1.0);
+        gl.uniform_matrix4fv(3, false, [1.0; 16]);
+        gl.disable(STENCIL_TEST);
+
+        let drained = gl.take_command_buffer();
+        assert!(drained.len() >= 14);
+        assert_eq!(gl.command_count(), 0);
+        assert!(
+            drained
+                .iter()
+                .any(|c| matches!(c, WebGl2Command::TexImage2D { .. }))
+        );
+        assert!(
+            drained
+                .iter()
+                .any(|c| matches!(c, WebGl2Command::UniformMatrix4fv { .. }))
+        );
+        assert!(
+            drained
+                .iter()
+                .any(|c| matches!(c, WebGl2Command::FramebufferTexture2D { .. }))
+        );
+    }
+
+    #[test]
+    fn draw_elements_rasterizes_indexed_triangle() {
+        let Ok(mut gl) = WebGl2Context::new(16, 16) else {
+            return;
+        };
+        let Ok(vs) = gl.create_shader(VERTEX_SHADER) else {
+            return;
+        };
+        let Ok(fs) = gl.create_shader(FRAGMENT_SHADER) else {
+            return;
+        };
+        assert!(gl.shader_source(vs, "void main() {}").is_ok());
+        assert!(
+            gl.shader_source(fs, "void main() { fragColor = vec4(1.0, 0.0, 0.0, 1.0); }")
+                .is_ok()
+        );
+        assert_eq!(gl.compile_shader(vs).ok(), Some(true));
+        assert_eq!(gl.compile_shader(fs).ok(), Some(true));
+        let Ok(prog) = gl.create_program() else {
+            return;
+        };
+        assert!(gl.attach_shader(prog, vs).is_ok());
+        assert!(gl.attach_shader(prog, fs).is_ok());
+        assert_eq!(gl.link_program(prog).ok(), Some(true));
+        assert!(gl.use_program(Some(prog)).is_ok());
+
+        let Ok(vbo) = gl.create_buffer() else {
+            return;
+        };
+        gl.bind_buffer(ARRAY_BUFFER, Some(vbo));
+        assert!(
+            gl.buffer_data(ARRAY_BUFFER, vec![-1.0, -1.0, 1.0, -1.0, 0.0, 1.0])
+                .is_ok()
+        );
+        let Ok(ebo) = gl.create_buffer() else {
+            return;
+        };
+        gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(ebo));
+        assert!(
+            gl.buffer_data(ELEMENT_ARRAY_BUFFER, vec![0.0, 1.0, 2.0])
+                .is_ok()
+        );
+        assert!(gl.draw_elements(TRIANGLES, 3, UNSIGNED_SHORT, 0).is_ok());
+        assert!(gl.snapshot_rgba().is_some());
     }
 }

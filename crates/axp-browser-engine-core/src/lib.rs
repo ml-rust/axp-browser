@@ -23,10 +23,13 @@ mod svg;
 mod text_shaping;
 mod url_pattern;
 mod webgl2;
+mod webgl2_commands;
 mod webgl2_raster;
 
 pub use canvas2d::{
-    Canvas2D, CanvasImageData, MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES,
+    Canvas2D, CanvasCompositeOp, CanvasGradient, CanvasImageData, CanvasPaintStyle, CanvasPattern,
+    CanvasPatternRepeat, CanvasTextMetrics, ClipRect, GradientStop, IDENTITY_TRANSFORM,
+    MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES,
 };
 pub use css::{
     AlignItems, BoxEdges, Color, ColorScheme, ComputedStyle, ContainerQuery, ContainerSize,
@@ -106,8 +109,11 @@ pub use url_pattern::{
     UrlPattern, UrlPatternComponentResult, UrlPatternError, UrlPatternInit, UrlPatternResult,
 };
 pub use webgl2::{
-    ARRAY_BUFFER, COLOR_BUFFER_BIT, COMPILE_STATUS, DEPTH_BUFFER_BIT, DYNAMIC_DRAW,
-    ELEMENT_ARRAY_BUFFER, FLOAT, FRAGMENT_SHADER, LINK_STATUS, MAX_BUFFERS, MAX_PROGRAMS,
-    MAX_SHADERS, MAX_VERTICES, MAX_WEBGL_BYTES, MAX_WEBGL_DIM, RGBA, STATIC_DRAW, TRIANGLES,
-    UNSIGNED_BYTE, VERTEX_SHADER, WebGl2Command, WebGl2Context,
+    ALWAYS, ARRAY_BUFFER, BLEND, COLOR_ATTACHMENT0, COLOR_BUFFER_BIT, COMPILE_STATUS,
+    DEPTH_BUFFER_BIT, DEPTH_TEST, DYNAMIC_DRAW, ELEMENT_ARRAY_BUFFER, EQUAL, FLOAT,
+    FRAGMENT_SHADER, FRAMEBUFFER, LEQUAL, LESS, LINK_STATUS, MAX_BUFFERS, MAX_FRAMEBUFFERS,
+    MAX_PROGRAMS, MAX_SHADERS, MAX_TEXTURES, MAX_VERTEX_ARRAYS, MAX_VERTICES, MAX_WEBGL_BYTES,
+    MAX_WEBGL_DIM, ONE_MINUS_SRC_ALPHA, RGBA, SCISSOR_TEST, SRC_ALPHA, STATIC_DRAW,
+    STENCIL_BUFFER_BIT, STENCIL_TEST, TEXTURE_2D, TRIANGLES, UNSIGNED_BYTE, UNSIGNED_INT,
+    UNSIGNED_SHORT, VERTEX_SHADER, WebGl2Command, WebGl2Context,
 };

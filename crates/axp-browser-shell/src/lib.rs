@@ -95,7 +95,7 @@ pub use tokens::{
     ThemeTokens, derive_initials, derive_tint_rgb, ease_standard, profile_preset, tokens_for_theme,
 };
 pub use webgl2_wgpu::{
-    MAX_WEBGL2_VERTICES, WEBGL2_TRIANGLE_WGSL, WEBGL2_VERTEX_STRIDE, WebGl2Vertex,
-    WebGl2WgpuPipeline,
+    MAX_GPU_TEXTURES, MAX_WEBGL2_INDICES, MAX_WEBGL2_VERTICES, WEBGL2_EXTENDED_WGSL,
+    WEBGL2_TRIANGLE_WGSL, WEBGL2_VERTEX_STRIDE, WebGl2ExecReport, WebGl2Vertex, WebGl2WgpuPipeline,
 };
 pub use window_manager::{ShellWindowId, WindowManager};
