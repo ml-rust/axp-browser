@@ -23,6 +23,9 @@ pub const MAX_SUBRESOURCE_HINTS: usize = 32;
 /// Maximum number of `localStorage` writes reported in a single `Navigated` reply.
 pub const MAX_LOCAL_STORAGE_WRITES: usize = 256;
 
+/// Maximum payload bytes permitted in a single `WireActionOp::UploadFile` operation (4 MiB).
+pub const MAX_UPLOAD_FILE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Compute a lowercase 16-hex-character 64-bit FNV-1a digest of `bytes`.
 ///
 /// Returns an empty string when `bytes` is empty.
@@ -211,6 +214,13 @@ pub enum WireActionOp {
         target_slot_index: u32,
         /// Target semantic node generation counter for ABA protection.
         target_slot_generation: u32,
+    },
+    /// Attach an approved file payload to an `<input type="file">` control.
+    UploadFile {
+        /// Sanitized basename of the uploaded file.
+        filename: String,
+        /// Raw file contents, bounded by [`MAX_UPLOAD_FILE_BYTES`].
+        bytes: Vec<u8>,
     },
 }
 

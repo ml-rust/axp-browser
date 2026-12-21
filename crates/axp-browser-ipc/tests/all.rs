@@ -460,6 +460,10 @@ fn unit3_action_ops_and_dialog_events_round_trip() -> Result<(), IpcError> {
             target_slot_index: 9,
             target_slot_generation: 2,
         },
+        WireActionOp::UploadFile {
+            filename: "report.txt".to_owned(),
+            bytes: b"hello upload".to_vec(),
+        },
         WireActionOp::Scroll {
             dx: 10.0,
             dy: -25.5,
