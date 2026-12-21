@@ -74,6 +74,9 @@ impl CoreRenderer {
                 target_slot_index,
                 target_slot_generation,
             ),
+            WireActionOp::UploadFile { filename, bytes } => {
+                self.apply_upload_file(frame_id, slot_index, filename, bytes)
+            }
         }
         .or_else(|err| match err {
             CoreEngineError::ActionRejected(msg) => Ok(RendererToHost::ActionOutcome {
@@ -246,6 +249,76 @@ impl CoreRenderer {
             applied: true,
             mutation_seq: frame.mutation_seq,
             detail: None,
+            dialogs: std::mem::take(&mut frame.pending_dialogs),
+        })
+    }
+
+    fn apply_upload_file(
+        &mut self,
+        frame_id: u64,
+        slot_index: u32,
+        filename: String,
+        bytes: Vec<u8>,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        if bytes.len() > axp_browser_ipc::MAX_UPLOAD_FILE_BYTES {
+            return Err(CoreEngineError::ActionRejected(format!(
+                "UploadFile payload exceeds {} bytes",
+                axp_browser_ipc::MAX_UPLOAD_FILE_BYTES
+            )));
+        }
+        let sanitized = sanitize_upload_filename(&filename)?;
+        let frame = self
+            .frames
+            .get_mut(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let Some(slot) = frame.dom.get(slot_index) else {
+            return Err(CoreEngineError::ActionRejected(
+                "UploadFile target slot missing".to_owned(),
+            ));
+        };
+        let is_file_input = matches!(&slot.kind, NodeKind::Element { tag } if tag.eq_ignore_ascii_case("input"))
+            && slot
+                .attr("type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("file"));
+        if !is_file_input {
+            return Err(CoreEngineError::ActionRejected(
+                "UploadFile requires an <input type=\"file\"> element".to_owned(),
+            ));
+        }
+        let slot_gen = slot.generation;
+        frame
+            .dom
+            .set_value(slot_index, format!("C:\\fakepath\\{sanitized}"));
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let _ = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "input",
+            true,
+            false,
+            None,
+            &self.fetch_cache,
+            local_storage,
+        );
+        let _ = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "change",
+            true,
+            false,
+            None,
+            &self.fetch_cache,
+            local_storage,
+        );
+        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+        frame.cursor = frame.cursor.saturating_add(1);
+        Ok(RendererToHost::ActionOutcome {
+            applied: true,
+            mutation_seq: frame.mutation_seq,
+            detail: Some(format!("uploaded {sanitized} ({} bytes)", bytes.len())),
             dialogs: std::mem::take(&mut frame.pending_dialogs),
         })
     }
@@ -661,4 +734,19 @@ fn collect_form_fields(
             stack.push(child);
         }
     }
+}
+
+fn sanitize_upload_filename(raw: &str) -> Result<String, CoreEngineError> {
+    const MAX_FILENAME_CHARS: usize = 255;
+    let basename = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    if basename.is_empty()
+        || basename == "."
+        || basename == ".."
+        || basename.chars().any(char::is_control)
+    {
+        return Err(CoreEngineError::ActionRejected(
+            "UploadFile filename is empty or contains invalid characters".to_owned(),
+        ));
+    }
+    Ok(basename.chars().take(MAX_FILENAME_CHARS).collect())
 }
