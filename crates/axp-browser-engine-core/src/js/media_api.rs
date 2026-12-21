@@ -15,6 +15,7 @@ use boa_engine::{
 use crate::js::dom_bridge::{check_string_limit, make_accessor_fn, with_bridge};
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::events::dispatch_event_on_handle;
+use crate::js::iframe::with_doc_dom;
 use crate::js::media_mse::{MediaSourceState, build_time_ranges_object};
 
 const MIN_PLAYBACK_RATE: f64 = 0.25;
@@ -241,7 +242,7 @@ fn ensure_media_state(
     context: &Context,
     f: impl FnOnce(&mut MediaElementState),
 ) -> JsResult<()> {
-    let dom_meta = with_bridge(context, |state| {
+    let dom_meta = with_doc_dom(context, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         let is_video = node.tag().is_some_and(|t| t.eq_ignore_ascii_case("video"));
         let src_attr = node.attr("src").map(str::to_owned);
@@ -328,7 +329,7 @@ fn media_pause(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsRe
 
 fn media_load(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let dom_src = with_bridge(context, |state| {
+    let dom_src = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -381,7 +382,7 @@ fn media_set_src(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         .to_std_string_escaped();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&src, max_bytes, "media src")?;
-    with_bridge(context, |state| {
+    with_doc_dom(context, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {

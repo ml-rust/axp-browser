@@ -12,6 +12,7 @@ use boa_engine::{
     Context, Finalize, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue,
     NativeFunction, Trace, js_string,
 };
+use boa_gc::GcRefCell;
 use url::Url;
 
 use crate::css::{parse_selector_list_strict, selector_list_matches};
@@ -54,6 +55,74 @@ use crate::js::web_storage::install_web_storage;
 
 const MAX_SCROLL_COORD: f32 = 1_000_000.0;
 const MAX_PENDING_FETCHES: usize = 16;
+const MAX_ELEMENT_WRAPPERS: usize = 65_536;
+
+type ElementWrapperKey = (Option<u32>, u32, u32);
+
+/// Per-`Context` identity cache mapping `(doc_id, slot, generation)` to its JS element wrapper.
+#[derive(Default, Trace, Finalize, JsData)]
+pub(crate) struct ElementWrapperCache {
+    pub(crate) entries: GcRefCell<HashMap<ElementWrapperKey, JsObject>>,
+}
+
+/// Look up a cached JS element wrapper by `(doc_id, slot, generation)`.
+pub(crate) fn get_cached_element_wrapper(
+    context: &Context,
+    doc_id: Option<u32>,
+    slot: u32,
+    generation: u32,
+) -> Option<JsObject> {
+    let cache = context.get_data::<ElementWrapperCache>()?;
+    cache
+        .entries
+        .try_borrow()
+        .ok()?
+        .get(&(doc_id, slot, generation))
+        .cloned()
+}
+
+/// Insert a JS element wrapper into the per-`Context` identity cache.
+pub(crate) fn cache_element_wrapper(
+    context: &Context,
+    doc_id: Option<u32>,
+    slot: u32,
+    generation: u32,
+    obj: JsObject,
+) {
+    let Some(cache) = context.get_data::<ElementWrapperCache>() else {
+        return;
+    };
+    let Ok(mut map) = cache.entries.try_borrow_mut() else {
+        return;
+    };
+    if map.len() >= MAX_ELEMENT_WRAPPERS {
+        let _ = with_bridge(context, |state| {
+            map.retain(|&(d, s, g), _| match d {
+                None => state.dom.get_checked(s, g).is_some(),
+                Some(id) => state
+                    .child_frames
+                    .get(&id)
+                    .is_some_and(|f| f.dom.get_checked(s, g).is_some()),
+            });
+        });
+        if map.len() >= MAX_ELEMENT_WRAPPERS {
+            return;
+        }
+    }
+    map.insert((doc_id, slot, generation), obj);
+}
+
+/// Evict removed nodes' cached JS wrappers.
+pub(crate) fn evict_element_wrappers(context: &Context, doc_id: Option<u32>, nodes: &[(u32, u32)]) {
+    let Some(cache) = context.get_data::<ElementWrapperCache>() else {
+        return;
+    };
+    if let Ok(mut map) = cache.entries.try_borrow_mut() {
+        for &(slot, generation) in nodes {
+            map.remove(&(doc_id, slot, generation));
+        }
+    }
+}
 
 /// Cache key `(method, url, body_hash, credentials)` for `fetch()` / `XMLHttpRequest`.
 pub(crate) type FetchCacheKey = (String, String, String, String);
@@ -215,6 +284,7 @@ pub(crate) fn install_dom_globals(
     state: Rc<RefCell<DomBridgeState>>,
 ) -> JsResult<()> {
     context.insert_data(BridgeData::new(state));
+    context.insert_data(ElementWrapperCache::default());
     context.insert_data(ListenerStore::default());
     context.insert_data(LifecycleListenerStore::default());
     context.insert_data(ChildWindowStore::default());

@@ -86,7 +86,7 @@ pub(crate) fn install_window_web_apis(
 
 /// Fire `<body onload="...">` (if present) and dispatch `load` listeners on `window`.
 pub(crate) fn dispatch_document_load_event(context: &mut Context) -> JsResult<()> {
-    let onload_src = with_bridge(context, |state| {
+    let onload_src = with_doc_dom(context, None, |state| {
         find_first_matching(&state.dom, |slot| {
             slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("body"))
         })
@@ -209,7 +209,7 @@ pub(crate) fn element_remove_attribute(
         .to_std_string_escaped();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "attribute name")?;
-    let outcome = with_bridge(context, |state| {
+    let outcome = with_doc_dom(context, handle.doc_id, |state| {
         if handle.slot == state.dom.document_slot() {
             return Err("HierarchyRequestError: cannot remove attribute on document node");
         }
@@ -329,7 +329,7 @@ fn class_list_add(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         }
         additions.push(token);
     }
-    let outcome = with_bridge(context, |state| {
+    let outcome = with_doc_dom(context, handle.doc_id, |state| {
         if handle.slot == state.dom.document_slot() {
             return Err(ClassListError::Hierarchy(
                 "HierarchyRequestError: cannot mutate classList on document node",
@@ -371,7 +371,7 @@ fn class_list_remove(this: &JsValue, args: &[JsValue], context: &mut Context) ->
         validate_class_token(&token, max_bytes)?;
         removals.push(token);
     }
-    let outcome = with_bridge(context, |state| {
+    let outcome = with_doc_dom(context, handle.doc_id, |state| {
         if handle.slot == state.dom.document_slot() {
             return Err(ClassListError::Hierarchy(
                 "HierarchyRequestError: cannot mutate classList on document node",
@@ -412,7 +412,7 @@ fn class_list_toggle(this: &JsValue, args: &[JsValue], context: &mut Context) ->
         .filter(|v| !v.is_undefined())
         .map(JsValue::to_boolean);
 
-    let outcome = with_bridge(context, |state| {
+    let outcome = with_doc_dom(context, handle.doc_id, |state| {
         if handle.slot == state.dom.document_slot() {
             return Err(ClassListError::Hierarchy(
                 "HierarchyRequestError: cannot mutate classList on document node",
@@ -460,7 +460,7 @@ fn class_list_contains(
         .to_std_string_escaped();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&token, max_bytes, "class token")?;
-    let contains = with_bridge(context, |state| {
+    let contains = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)

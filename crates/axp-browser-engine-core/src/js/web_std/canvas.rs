@@ -15,6 +15,7 @@ use url::Url;
 use crate::canvas2d::{Canvas2D, MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES};
 use crate::js::dom_bridge::with_bridge;
 use crate::js::element::{read_handle_from_value, require_live_handle};
+use crate::js::iframe::with_doc_dom;
 
 use super::helpers::{make_fn, read_str_arg};
 
@@ -75,7 +76,7 @@ pub(crate) fn element_get_context(
     if kind != "2d" && !is_webgl {
         return Ok(JsValue::null());
     }
-    let dims = with_bridge(context, |state| {
+    let dims = with_doc_dom(context, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         if !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("canvas")) {
             return None;
@@ -685,7 +686,7 @@ fn c2d_draw_image(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
 
 fn extract_image_src(val: &JsValue, ctx: &mut Context) -> JsResult<Option<String>> {
     if let Some(handle) = read_handle_from_value(val) {
-        return with_bridge(ctx, |state| {
+        return with_doc_dom(ctx, handle.doc_id, |state| {
             let node = state.dom.get_checked(handle.slot, handle.generation)?;
             node.attr("src").map(str::to_owned)
         });

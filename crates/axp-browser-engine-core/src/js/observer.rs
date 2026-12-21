@@ -22,6 +22,7 @@ use crate::js::element::{
     require_live_handle,
 };
 use crate::js::events::dispatch_event_on_handle;
+use crate::js::iframe::with_doc_dom;
 
 const MAX_CHILDREN_RESULTS: usize = 4_096;
 const MAX_SUBMITTED_FORMS: usize = 64;
@@ -282,7 +283,7 @@ fn observer_disconnect(
 ///
 /// Drops the bridge borrow before borrowing [`ObserverStore`] to avoid re-entrancy.
 pub(crate) fn record_mutation(context: &Context, record: MutationRecordData) {
-    let Ok((max_records, ancestors)) = with_bridge(context, |state| {
+    let Ok((max_records, ancestors)) = with_doc_dom(context, record.target.doc_id, |state| {
         let mut chain = Vec::new();
         let mut current = state
             .dom
@@ -464,7 +465,7 @@ pub(crate) fn element_get_parent_node(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let parent = with_bridge(context, |state| {
+    let parent = with_doc_dom(context, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         if node.parent == NO_NODE {
             return None;
@@ -486,7 +487,7 @@ pub(crate) fn element_get_children(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let handles = with_bridge(context, |state| {
+    let handles = with_doc_dom(context, handle.doc_id, |state| {
         let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
             return Vec::new();
         };
@@ -518,7 +519,7 @@ pub(crate) fn element_get_first_element_child(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let first = with_bridge(context, |state| {
+    let first = with_doc_dom(context, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         node.children.iter().find_map(|&idx| {
             let child = state.dom.get(idx)?;
@@ -539,7 +540,7 @@ pub(crate) fn element_get_tag_name(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let tag_name = with_bridge(context, |state| {
+    let tag_name = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -557,7 +558,7 @@ pub(crate) fn element_get_id(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let id = with_bridge(context, |state| {
+    let id = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -581,7 +582,7 @@ pub(crate) fn element_set_id(
         .to_std_string_escaped();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&value, max_bytes, "id")?;
-    let outcome = with_bridge(context, |state| {
+    let outcome = with_doc_dom(context, handle.doc_id, |state| {
         if handle.slot == state.dom.document_slot() {
             return Err("HierarchyRequestError: cannot set id on document node");
         }
@@ -617,7 +618,7 @@ pub(crate) fn element_insert_before(
         Some(require_live_handle(ref_val, context)?)
     };
 
-    let outcome = with_bridge(context, |state| {
+    let outcome = with_doc_dom(context, parent.doc_id, |state| {
         let Some(new_node) = state.dom.get_checked(new_child.slot, new_child.generation) else {
             return Err("insertBefore target child is stale or removed");
         };
@@ -663,7 +664,7 @@ pub(crate) fn element_submit(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let form_key = with_bridge(context, |state| {
+    let form_key = with_doc_dom(context, handle.doc_id, |state| {
         let slot = state.dom.get_checked(handle.slot, handle.generation)?;
         let id = slot
             .attr("id")

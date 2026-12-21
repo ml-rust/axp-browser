@@ -10,10 +10,12 @@ use boa_engine::{
 
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom, parse_html_chunked};
-use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_bridge::{check_string_limit, evict_element_wrappers, with_bridge};
 use crate::js::element::{
-    ElementHandle, element_append_child, make_element_object, require_live_handle,
+    ElementHandle, collect_subtree_handles, element_append_child, make_element_object,
+    require_live_handle,
 };
+use crate::js::iframe::with_doc_dom;
 use crate::js::observer::{element_get_children, element_insert_before};
 use crate::js::web_apis::make_dom_exception_error;
 
@@ -175,7 +177,7 @@ fn build_setter(
 
 fn require_shadow_handle(this: &JsValue, context: &Context) -> JsResult<ElementHandle> {
     let handle = require_live_handle(this, context)?;
-    let is_shadow = with_bridge(context, |state| {
+    let is_shadow = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -191,7 +193,7 @@ fn require_shadow_handle(this: &JsValue, context: &Context) -> JsResult<ElementH
 
 fn shadow_get_mode(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let handle = require_shadow_handle(this, context)?;
-    let mode = with_bridge(context, |state| {
+    let mode = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -207,7 +209,7 @@ fn shadow_get_mode(this: &JsValue, _args: &[JsValue], context: &mut Context) -> 
 
 fn shadow_get_host(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let handle = require_shadow_handle(this, context)?;
-    let host = with_bridge(context, |state| {
+    let host = with_doc_dom(context, handle.doc_id, |state| {
         let root = state.dom.get_checked(handle.slot, handle.generation)?;
         let host_slot = root.shadow_host?;
         let host_node = state.dom.get(host_slot)?;
@@ -222,7 +224,9 @@ fn shadow_get_host(this: &JsValue, _args: &[JsValue], context: &mut Context) -> 
 
 fn shadow_get_text(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let handle = require_shadow_handle(this, context)?;
-    let text = with_bridge(context, |state| state.dom.text_content(handle.slot))?;
+    let text = with_doc_dom(context, handle.doc_id, |state| {
+        state.dom.text_content(handle.slot)
+    })?;
     Ok(JsString::from(text).into())
 }
 
@@ -234,12 +238,14 @@ fn shadow_set_text(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
         .to_std_string_escaped();
     let max_bytes = with_bridge(context, |state| state.limits.max_string_bytes)?;
     check_string_limit(&text, max_bytes, "textContent")?;
-    with_bridge(context, |state| {
-        clear_children(&mut state.dom, handle.slot);
+    let removed = with_doc_dom(context, handle.doc_id, |state| {
+        let removed = clear_children(&mut state.dom, handle.slot);
         let text_slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
         state.dom.append_child(handle.slot, text_slot);
         state.dom_mutated = true;
+        removed
     })?;
+    evict_element_wrappers(context, handle.doc_id, &removed);
     Ok(JsValue::undefined())
 }
 
@@ -249,7 +255,7 @@ fn shadow_get_inner_html(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_shadow_handle(this, context)?;
-    let html = with_bridge(context, |state| {
+    let html = with_doc_dom(context, handle.doc_id, |state| {
         serialize_children_html(&state.dom, handle.slot, state.limits.max_string_bytes)
     })?;
     Ok(JsString::from(html).into())
@@ -277,15 +283,15 @@ fn shadow_set_inner_html(
             .with_message("innerHTML exceeded maximum shadow fragment depth")
             .into());
     };
-    let budgeted = with_bridge(context, |state| {
+    let outcome = with_doc_dom(context, handle.doc_id, |state| {
         let remaining = state
             .limits
             .max_created_elements
             .saturating_sub(state.created_elements);
         if total_nodes > remaining {
-            return false;
+            return Err(Vec::new());
         }
-        clear_children(&mut state.dom, handle.slot);
+        let removed = clear_children(&mut state.dom, handle.slot);
         let mut budget = remaining;
         let mut cloned = 0usize;
         for src_child in body_children {
@@ -297,18 +303,23 @@ fn shadow_set_inner_html(
                 &mut budget,
             ) {
                 Ok(count) => cloned = cloned.saturating_add(count),
-                Err(()) => return false,
+                Err(()) => return Err(removed),
             }
         }
         state.created_elements = state.created_elements.saturating_add(cloned);
         state.dom_mutated = true;
-        true
+        Ok(removed)
     })?;
-    if !budgeted {
-        return Err(JsNativeError::range()
-            .with_message("innerHTML exceeded max_created_elements budget")
-            .into());
-    }
+    let removed = match outcome {
+        Ok(removed) => removed,
+        Err(removed) => {
+            evict_element_wrappers(context, handle.doc_id, &removed);
+            return Err(JsNativeError::range()
+                .with_message("innerHTML exceeded max_created_elements budget")
+                .into());
+        }
+    };
+    evict_element_wrappers(context, handle.doc_id, &removed);
     Ok(JsValue::undefined())
 }
 
@@ -326,10 +337,11 @@ fn shadow_query_selector(
     check_string_limit(&selector, max_bytes, "selector")?;
     let list = parse_selector_list_strict(&selector)
         .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
-    let found = with_bridge(context, |state| {
+    let found = with_doc_dom(context, handle.doc_id, |state| {
         find_in_subtree(
             &state.dom,
             handle.slot,
+            handle.doc_id,
             |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
             1,
         )
@@ -353,10 +365,11 @@ fn shadow_query_selector_all(
     check_string_limit(&selector, max_bytes, "selector")?;
     let list = parse_selector_list_strict(&selector)
         .map_err(|()| make_dom_exception_error(context, "invalid selector", "SyntaxError"))?;
-    let handles = with_bridge(context, |state| {
+    let handles = with_doc_dom(context, handle.doc_id, |state| {
         find_in_subtree(
             &state.dom,
             handle.slot,
+            handle.doc_id,
             |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
             MAX_QUERY_RESULTS,
         )
@@ -372,6 +385,7 @@ fn shadow_query_selector_all(
 fn find_in_subtree(
     dom: &SlabDom,
     root: u32,
+    doc_id: Option<u32>,
     predicate: impl Fn(&NodeSlot) -> bool,
     limit: usize,
 ) -> Vec<ElementHandle> {
@@ -393,7 +407,7 @@ fn find_in_subtree(
             results.push(ElementHandle {
                 slot: slot.slot_index,
                 generation: slot.generation,
-                doc_id: None,
+                doc_id,
             });
             if results.len() >= limit {
                 break;
@@ -406,13 +420,18 @@ fn find_in_subtree(
     results
 }
 
-fn clear_children(dom: &mut SlabDom, parent: u32) {
+fn clear_children(dom: &mut SlabDom, parent: u32) -> Vec<(u32, u32)> {
     let children = dom
         .get(parent)
         .map_or_else(Vec::new, |node| node.children.clone());
+    let mut removed = Vec::new();
     for child in children {
-        dom.remove_subtree(child);
+        let subtree = collect_subtree_handles(dom, child);
+        if dom.remove_subtree(child) > 0 {
+            removed.extend(subtree);
+        }
     }
+    removed
 }
 
 fn find_body_children(dom: &SlabDom) -> Vec<u32> {

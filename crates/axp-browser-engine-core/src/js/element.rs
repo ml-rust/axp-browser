@@ -9,7 +9,10 @@ use boa_engine::{
 
 use crate::css::{matches_selector_str, parse_selector_list_strict, selector_list_matches};
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
-use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_bridge::{
+    cache_element_wrapper, check_string_limit, evict_element_wrappers, get_cached_element_wrapper,
+    with_bridge,
+};
 use crate::js::dom_extras::{attach_extra_element_apis, build_extra_element_accessors};
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
 use crate::js::dom_ranges::element_insert_before_impl;
@@ -228,8 +231,14 @@ fn attach_element_accessors(builder: &mut ObjectInitializer<'_>, accessors: Elem
         );
 }
 
-/// Construct a JS element wrapper backed by unforgeable native [`ElementHandle`] data.
+/// Construct or reuse a cached JS element wrapper backed by native [`ElementHandle`] data.
 pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) -> JsObject {
+    if let Some(cached) =
+        get_cached_element_wrapper(context, handle.doc_id, handle.slot, handle.generation)
+    {
+        return cached;
+    }
+    let cache_key = (handle.doc_id, handle.slot, handle.generation);
     let tag_flags = with_doc_dom(context, handle.doc_id, |state| {
         state
             .dom
@@ -302,7 +311,9 @@ pub(crate) fn make_element_object(handle: ElementHandle, context: &mut Context) 
     if let Some(acc) = media_accessors {
         attach_media_element_api(&mut builder, acc);
     }
-    builder.build()
+    let obj = builder.build();
+    cache_element_wrapper(context, cache_key.0, cache_key.1, cache_key.2, obj.clone());
+    obj
 }
 
 fn attach_dom_action_methods(builder: &mut ObjectInitializer<'_>) {
@@ -649,6 +660,23 @@ fn element_set_disabled(
     Ok(JsValue::undefined())
 }
 
+/// Collect `(slot, generation)` for `root` and all descendants (including shadow roots).
+pub(crate) fn collect_subtree_handles(dom: &SlabDom, root: u32) -> Vec<(u32, u32)> {
+    let mut nodes = Vec::new();
+    let mut stack = vec![root];
+    while let Some(idx) = stack.pop() {
+        let Some(slot) = dom.get(idx) else {
+            continue;
+        };
+        nodes.push((slot.slot_index, slot.generation));
+        if let Some(sr) = slot.shadow_root {
+            stack.push(sr);
+        }
+        stack.extend(slot.children.iter().copied());
+    }
+    nodes
+}
+
 fn element_remove(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
     let outcome = with_doc_dom(context, handle.doc_id, |state| {
@@ -669,16 +697,19 @@ fn element_remove(this: &JsValue, _args: &[JsValue], context: &mut Context) -> J
                     doc_id: handle.doc_id,
                 })
             });
+        let removed_nodes = collect_subtree_handles(&state.dom, handle.slot);
         if state.dom.remove_subtree(handle.slot) > 0 {
             state.dom_mutated = true;
-            return Ok(parent_handle);
+            return Ok((parent_handle, removed_nodes));
         }
-        Ok(None)
+        Ok((None, Vec::new()))
     })?;
-    let parent_handle = outcome.map_err(|msg| JsNativeError::error().with_message(msg))?;
+    let (parent_handle, removed_nodes) =
+        outcome.map_err(|msg| JsNativeError::error().with_message(msg))?;
     if let Some(parent) = parent_handle {
-        record_child_list_mutation(context, parent, Vec::new(), vec![handle]);
+        record_child_list_mutation(context, parent, Vec::new(), vec![handle.clone()]);
     }
+    evict_element_wrappers(context, handle.doc_id, &removed_nodes);
     Ok(JsValue::undefined())
 }
 

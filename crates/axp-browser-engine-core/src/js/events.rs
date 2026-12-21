@@ -16,6 +16,7 @@ use crate::js::event_ctors::{
     sync_source_event,
 };
 pub(crate) use crate::js::event_ctors::{document_create_event, install_event_constructors};
+use crate::js::iframe::with_doc_dom;
 use crate::js::observer::record_attribute_mutation;
 use crate::js::web_apis::make_dom_exception_error;
 
@@ -155,7 +156,7 @@ fn collect_ancestors_root_to_parent(
     handle: ElementHandle,
     context: &Context,
 ) -> JsResult<Vec<ElementHandle>> {
-    with_bridge(context, |state| {
+    with_doc_dom(context, handle.doc_id, |state| {
         let mut ancestors = Vec::new();
         let mut cur = state
             .dom
@@ -421,7 +422,7 @@ pub(crate) fn element_get_content_editable(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let val = with_bridge(context, |state| {
+    let val = with_doc_dom(context, handle.doc_id, |state| {
         let raw = state
             .dom
             .get_checked(handle.slot, handle.generation)
@@ -458,7 +459,7 @@ pub(crate) fn element_set_content_editable(
             ));
         }
     };
-    let changed = with_bridge(context, |state| {
+    let changed = with_doc_dom(context, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
@@ -485,7 +486,7 @@ pub(crate) fn element_is_content_editable(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = require_live_handle(this, context)?;
-    let editable = with_bridge(context, |state| {
+    let editable = with_doc_dom(context, handle.doc_id, |state| {
         let mut cur = handle.slot;
         let mut hops = 0usize;
         while cur != NO_NODE && hops < MAX_PARENT_HOPS {
@@ -622,5 +623,114 @@ mod tests {
             text_by_id(&dom, "res"),
             "true,true,inherit,true,false,false|plaintext-only:true"
         );
+    }
+
+    #[test]
+    fn element_wrapper_identity_cache_and_expandos() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="a"><span id="child">ok</span></div><div id="res"></div></body></html>"#,
+        );
+        let script = r#"
+            const a1 = document.getElementById('a');
+            const a2 = document.getElementById('a');
+            const sameById = (a1 === a2);
+            const sameFirstChild = (a1.firstChild === a1.childNodes[0]);
+            const sameActiveBody = (document.activeElement === document.body);
+            a1.__reactFiber = 42;
+            const expandoSurvived = (document.getElementById('a').__reactFiber === 42);
+            document.getElementById('res').textContent = [
+                sameById,
+                sameFirstChild,
+                sameActiveBody,
+                expandoSurvived,
+            ].join(',');
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            None,
+            JsLimits::default(),
+            &HashMap::new(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(text_by_id(&dom, "res"), "true,true,true,true");
+    }
+
+    #[test]
+    fn iframe_dom_apis_operate_on_child_document() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="same" data-main="1">main</div><iframe id="f"></iframe><div id="res"></div></body></html>"#,
+        );
+        let script = r#"
+            const mainSame = document.getElementById('same');
+            const cdoc = document.getElementById('f').contentDocument;
+            const outer = cdoc.createElement('div');
+            outer.id = 'same';
+            outer.setAttribute('data-child', '1');
+            const btn = cdoc.createElement('button');
+            btn.id = 'btn';
+            outer.appendChild(btn);
+            const cv = cdoc.createElement('canvas');
+            cv.setAttribute('width', '20');
+            cv.setAttribute('height', '10');
+            outer.appendChild(cv);
+            cdoc.body.appendChild(outer);
+
+            // classList on iframe element must not affect main document element
+            outer.classList.add('child-only');
+            const classOk = outer.classList.contains('child-only') && !mainSame.classList.contains('child-only');
+
+            // removeAttribute on iframe element must not affect main document element
+            outer.removeAttribute('data-child');
+            const removeAttrOk = (outer.getAttribute('data-child') === null) && (mainSame.getAttribute('data-main') === '1');
+
+            // shadowRoot.querySelector on iframe element stays bound to child doc
+            const sr = outer.attachShadow({ mode: 'open' });
+            const shChild = cdoc.createElement('span');
+            shChild.className = 'in-shadow';
+            shChild.textContent = 's';
+            sr.appendChild(shChild);
+            const q = sr.querySelector('.in-shadow');
+            const shadowOk = (q !== null) && (q === shChild);
+
+            // 3-phase event propagation inside iframe
+            const evLog = [];
+            outer.addEventListener('ping', e => evLog.push('cap:' + e.eventPhase), true);
+            btn.addEventListener('ping', e => evLog.push('tgt:' + e.eventPhase));
+            outer.addEventListener('ping', e => evLog.push('bub:' + e.eventPhase));
+            btn.dispatchEvent({ type: 'ping', bubbles: true, cancelable: true });
+            const eventsOk = (evLog.join('|') === 'cap:1|tgt:2|bub:3');
+
+            // canvas.getContext('2d') on iframe canvas
+            const ctx2d = cv.getContext('2d');
+            const canvasOk = (ctx2d !== null);
+
+            // MutationObserver observes iframe element mutation
+            const mo = new MutationObserver(() => {});
+            mo.observe(outer, { attributes: true, childList: true });
+            outer.setAttribute('data-mut', 'yes');
+            const recs = mo.takeRecords();
+            const observerOk = (recs.length === 1 && recs[0].attributeName === 'data-mut');
+
+            document.getElementById('res').textContent = [
+                classOk,
+                removeAttrOk,
+                shadowOk,
+                eventsOk,
+                canvasOk,
+                observerOk,
+            ].join(',');
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            None,
+            JsLimits::default(),
+            &HashMap::new(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(text_by_id(&dom, "res"), "true,true,true,true,true,true");
     }
 }
