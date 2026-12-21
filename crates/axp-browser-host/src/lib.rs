@@ -6,6 +6,7 @@ mod adapter;
 mod backend_router;
 mod batch;
 mod cache;
+#[cfg(any(feature = "ext", feature = "ai", feature = "sync"))]
 mod cli_bridge;
 mod compat_sidecar;
 mod control;
@@ -56,11 +57,20 @@ pub use cache::{
     DEFAULT_SETTLE_QUIET_WINDOW_MS, MAX_SETTLE_MAX_WAIT_MS, MAX_SETTLE_QUIET_WINDOW_MS,
     ObservationCache, ObserveConsistency,
 };
+#[cfg(feature = "ai")]
 pub use cli_bridge::{
-    AiCompletionReport, AiLiveRequest, AiStatusReport, ExtCliSummary, ExtMatchedScript,
-    ExtUrlCheckReport, SyncBackendChoice, SyncRunReport, SyncStatusReport, ai_ask,
-    ai_frame_content, ai_status, ai_summarize, ext_check_url, ext_install_mv3, ext_list,
-    ext_uninstall, sync_init, sync_pull, sync_push, sync_status,
+    AiCompletionReport, AiLiveRequest, AiStatusReport, ai_ask, ai_frame_content, ai_status,
+    ai_summarize,
+};
+#[cfg(feature = "ext")]
+pub use cli_bridge::{
+    ExtCliSummary, ExtMatchedScript, ExtUrlCheckReport, ext_check_url, ext_install_mv3, ext_list,
+    ext_uninstall,
+};
+#[cfg(feature = "sync")]
+pub use cli_bridge::{
+    SyncBackendChoice, SyncRunReport, SyncStatusReport, sync_init, sync_pull, sync_push,
+    sync_status,
 };
 pub use compat_sidecar::{CompatSidecarAdapter, CompatSidecarConfig};
 pub use control::{

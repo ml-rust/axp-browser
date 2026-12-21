@@ -285,10 +285,13 @@ pub enum Command {
         allow_loopback: bool,
     },
     /// Manage account-free encrypted profile sync.
+    #[cfg(feature = "sync")]
     Sync(crate::sync_cli::SyncArgs),
     /// Manage installed MV3 extensions and evaluate DNR/content-script rules.
+    #[cfg(feature = "ext")]
     Ext(crate::ext_cli::ExtArgs),
     /// Inspect opt-in AI posture or frame untrusted web content.
+    #[cfg(feature = "ai")]
     Ai(crate::ai_cli::AiArgs),
     /// Print browser and AXP protocol version details.
     Version,
@@ -436,6 +439,7 @@ fn dispatch_media(command: Command) -> ExitCode {
             timeout_secs,
             allow_loopback,
         }),
+        #[cfg(feature = "media")]
         Command::Pdf {
             url,
             width,
@@ -443,6 +447,9 @@ fn dispatch_media(command: Command) -> ExitCode {
             output,
             allow_loopback,
         } => crate::media_cli::run_pdf(url, width, height, output, allow_loopback),
+        #[cfg(not(feature = "media"))]
+        Command::Pdf { .. } => disabled_feature("media"),
+        #[cfg(feature = "media")]
         Command::Record {
             url,
             duration_secs,
@@ -460,6 +467,9 @@ fn dispatch_media(command: Command) -> ExitCode {
             output,
             allow_loopback,
         ),
+        #[cfg(not(feature = "media"))]
+        Command::Record { .. } => disabled_feature("media"),
+        #[cfg(feature = "media")]
         Command::Audio {
             url,
             duration_secs,
@@ -467,6 +477,9 @@ fn dispatch_media(command: Command) -> ExitCode {
             output,
             allow_loopback,
         } => crate::media_cli::run_audio(url, duration_secs, sample_rate, output, allow_loopback),
+        #[cfg(not(feature = "media"))]
+        Command::Audio { .. } => disabled_feature("media"),
+        #[cfg(feature = "media")]
         Command::Stream {
             url,
             video,
@@ -475,11 +488,22 @@ fn dispatch_media(command: Command) -> ExitCode {
             fps,
             allow_loopback,
         } => crate::media_cli::run_stream(url, video, audio, max_frames, fps, allow_loopback),
+        #[cfg(not(feature = "media"))]
+        Command::Stream { .. } => disabled_feature("media"),
+        #[cfg(feature = "sync")]
         Command::Sync(args) => crate::sync_cli::run_sync(args),
+        #[cfg(feature = "ext")]
         Command::Ext(args) => crate::ext_cli::run_ext(args),
+        #[cfg(feature = "ai")]
         Command::Ai(args) => crate::ai_cli::run_ai(args),
         _ => ExitCode::from(2),
     }
+}
+
+#[cfg(not(feature = "media"))]
+fn disabled_feature(feature: &str) -> ExitCode {
+    eprintln!("{feature} is disabled in this headless build; rebuild with --features {feature}");
+    ExitCode::from(2)
 }
 
 #[cfg(feature = "desktop")]

@@ -3,9 +3,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+#[cfg(feature = "ai")]
 use axp_browser_ai::AiRouter;
+#[cfg(feature = "ext")]
 use axp_browser_ext::ExtensionBroker;
+#[cfg(feature = "ai")]
 use axp_browser_proto::AiMode;
+#[cfg(feature = "sync")]
 use axp_browser_sync::{LocalDirBackend, MasterSyncKey, SYNC_KEY_LEN, SyncEngine};
 use zeroize::Zeroizing;
 
@@ -16,6 +20,7 @@ use crate::os_keyring::{FallbackVaultKeyring, KeyringManager};
 use crate::permissions::AgentGrantBroker;
 use crate::vault::CredentialVault;
 
+#[cfg(feature = "sync")]
 const KEYRING_SYNC_SERVICE: &str = "axp-browser-sync-root-key";
 const KEYRING_PASSWORD_SERVICE: &str = "axp-browser-passwords";
 const MAX_CREDENTIAL_ACCOUNT_BYTES: usize = 512;
@@ -47,8 +52,11 @@ pub struct HostSubsystems {
     enforce_agent_grants: AtomicBool,
     backend_router: StdMutex<EngineBackendRouter>,
     link_router: StdMutex<LinkRouter>,
+    #[cfg(feature = "ext")]
     extensions: StdMutex<ExtensionBroker>,
+    #[cfg(feature = "ai")]
     ai_router: StdMutex<AiRouter>,
+    #[cfg(feature = "sync")]
     sync: StdMutex<Option<SyncEngine<LocalDirBackend>>>,
     keyring: StdMutex<KeyringManager>,
     vault: StdMutex<Option<Arc<CredentialVault>>>,
@@ -57,6 +65,7 @@ pub struct HostSubsystems {
 impl HostSubsystems {
     /// Construct default host subsystems bound to `default_profile_id`.
     pub fn new(default_profile_id: &str) -> Result<Self, HostError> {
+        #[cfg(feature = "ext")]
         let extensions =
             ExtensionBroker::new().map_err(|err| HostError::Server(err.to_string()))?;
         let mut raw_key = Zeroizing::new([0u8; 32]);
@@ -68,8 +77,11 @@ impl HostSubsystems {
             enforce_agent_grants: AtomicBool::new(false),
             backend_router: StdMutex::new(EngineBackendRouter::new(None)),
             link_router: StdMutex::new(LinkRouter::new(default_profile_id.to_owned(), Vec::new())),
+            #[cfg(feature = "ext")]
             extensions: StdMutex::new(extensions),
+            #[cfg(feature = "ai")]
             ai_router: StdMutex::new(AiRouter::new(AiMode::Disabled, None, None)),
+            #[cfg(feature = "sync")]
             sync: StdMutex::new(None),
             keyring: StdMutex::new(KeyringManager::new(fallback)),
             vault: StdMutex::new(None),
@@ -124,6 +136,7 @@ impl HostSubsystems {
     }
 
     /// Replace the active [`AiRouter`].
+    #[cfg(feature = "ai")]
     pub fn set_ai_router(&self, router: AiRouter) -> Result<(), HostError> {
         let mut guard = self
             .ai_router
@@ -134,6 +147,7 @@ impl HostSubsystems {
     }
 
     /// Replace the optional [`SyncEngine`] backed by [`LocalDirBackend`].
+    #[cfg(feature = "sync")]
     pub fn set_sync_engine(
         &self,
         engine: Option<SyncEngine<LocalDirBackend>>,
@@ -175,12 +189,14 @@ impl HostSubsystems {
     }
 
     /// Borrow the host [`ExtensionBroker`].
+    #[cfg(feature = "ext")]
     #[must_use]
     pub fn extensions(&self) -> &StdMutex<ExtensionBroker> {
         &self.extensions
     }
 
     /// Borrow the host [`AiRouter`].
+    #[cfg(feature = "ai")]
     #[must_use]
     pub fn ai_router(&self) -> &StdMutex<AiRouter> {
         &self.ai_router
@@ -197,6 +213,7 @@ impl HostSubsystems {
     }
 
     /// Store a 32-byte `SyncScheduler` root key for `profile_id` via [`KeyringManager`].
+    #[cfg(feature = "sync")]
     pub fn store_sync_root_key(&self, profile_id: &str, root_key: &[u8]) -> Result<(), HostError> {
         if root_key.len() != SYNC_KEY_LEN {
             return Err(HostError::InvalidParams(format!(
@@ -212,6 +229,7 @@ impl HostSubsystems {
     }
 
     /// Load a stored `SyncScheduler` root key for `profile_id` via [`KeyringManager`].
+    #[cfg(feature = "sync")]
     pub fn load_sync_root_key(
         &self,
         profile_id: &str,
@@ -225,6 +243,7 @@ impl HostSubsystems {
 
     /// Load the 32-byte `SyncScheduler` root key for `profile_id` from [`KeyringManager`],
     /// generating and persisting a random key if none is stored yet.
+    #[cfg(feature = "sync")]
     pub fn load_or_create_sync_root_key(
         &self,
         profile_id: &str,
@@ -300,6 +319,7 @@ impl HostSubsystems {
     }
 
     /// Borrow the optional host [`SyncEngine`] backed by [`LocalDirBackend`].
+    #[cfg(feature = "sync")]
     #[must_use]
     pub fn sync(&self) -> &StdMutex<Option<SyncEngine<LocalDirBackend>>> {
         &self.sync

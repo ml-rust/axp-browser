@@ -15,6 +15,7 @@ mod sideband_tcp;
 mod surface;
 mod svg_surface;
 mod webgl2_surface;
+#[cfg(feature = "webrtc")]
 mod webrtc_stream;
 
 pub use adaptive::{AdaptiveFpsConfig, AdaptiveFpsController, merge_damage_rects};
@@ -58,6 +59,7 @@ pub use webgl2_surface::{
     MAX_WEBGL2_SURFACE_BYTES, MAX_WEBGL2_SURFACE_COMMANDS, MAX_WEBGL2_TEX_DIM,
     MAX_WEBGL2_TEX_UPLOAD_BYTES, WebGl2CommandSurface, WebGl2SurfaceCommand,
 };
+#[cfg(feature = "webrtc")]
 pub use webrtc_stream::{
     DEFAULT_AUDIO_PAYLOAD_TYPE, DEFAULT_CONTROL_STREAM_ID, DEFAULT_VIDEO_PAYLOAD_TYPE,
     WebRtcDatagram, WebRtcStreamConfig, WebRtcStreamTransport,

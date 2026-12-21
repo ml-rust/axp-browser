@@ -11,6 +11,11 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = ["wasm", "ecmar-jit"]
+wasm = ["dep:wasmtime"]
+ecmar-jit = ["ecmar/jit"]
+
 [dependencies]
 axp-browser-ipc = { workspace = true }
 axp-browser-proto = { workspace = true }
@@ -29,7 +34,7 @@ tendril = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
 vello_cpu = { workspace = true }
-wasmtime = { workspace = true }
+wasmtime = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

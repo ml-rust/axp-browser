@@ -11,16 +11,23 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = ["ext", "ai", "sync", "webrtc"]
+ext = ["dep:axp-browser-ext"]
+ai = ["dep:axp-browser-ai"]
+sync = ["dep:axp-browser-sync"]
+webrtc = ["axp-browser-present/webrtc"]
+
 [dependencies]
-axp-browser-ai = { workspace = true }
-axp-browser-ext = { workspace = true }
+axp-browser-ai = { workspace = true, optional = true }
+axp-browser-ext = { workspace = true, optional = true }
 axp-browser-ipc = { workspace = true }
 axp-browser-net = { workspace = true }
-axp-browser-present = { workspace = true }
+axp-browser-present = { workspace = true, default-features = false }
 axp-browser-projection = { workspace = true }
 axp-browser-proto = { workspace = true }
 axp-browser-sandbox = { workspace = true }
-axp-browser-sync = { workspace = true }
+axp-browser-sync = { workspace = true, optional = true }
 axp-core = { workspace = true }
 axp-proto = { workspace = true }
 axp-transport = { workspace = true }

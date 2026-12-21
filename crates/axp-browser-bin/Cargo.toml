@@ -20,12 +20,12 @@ name = "axp-browser"
 path = "src/main.rs"
 
 [dependencies]
-axp-browser-engine-core = { workspace = true }
-axp-browser-host = { workspace = true }
+axp-browser-engine-core = { workspace = true, default-features = false }
+axp-browser-host = { workspace = true, default-features = false }
 axp-browser-ipc = { workspace = true }
-axp-browser-media = { workspace = true }
+axp-browser-media = { workspace = true, optional = true }
 axp-browser-net = { workspace = true }
-axp-browser-present = { workspace = true }
+axp-browser-present = { workspace = true, default-features = false }
 axp-browser-proto = { workspace = true }
 axp-browser-sandbox = { workspace = true }
 axp-browser-shell = { workspace = true, optional = true }
@@ -36,8 +36,15 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [features]
-default = []
+default = ["media", "ext", "ai", "sync", "wasm", "ecmar-jit", "webrtc"]
 desktop = ["dep:axp-browser-shell"]
+media = ["dep:axp-browser-media"]
+ext = ["axp-browser-host/ext"]
+ai = ["axp-browser-host/ai"]
+sync = ["axp-browser-host/sync"]
+wasm = ["axp-browser-engine-core/wasm"]
+ecmar-jit = ["axp-browser-engine-core/ecmar-jit"]
+webrtc = ["axp-browser-present/webrtc"]
 
 [lints]
 workspace = true

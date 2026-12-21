@@ -1,8 +1,13 @@
 //! Live policy, routing, extension DNR, AI, and sync enforcement hooks on [`HostSubsystems`].
 
+#[cfg(feature = "ai")]
 use axp_browser_ai::{AiError, AiResponse, CancelToken, UntrustedDocument, summarize_page};
+#[cfg(feature = "ext")]
 use axp_browser_net::{FilterDecision, FilterRequest, FilterResourceType};
-use axp_browser_proto::{EngineBackendKind, ModalityKind, ShieldMode};
+#[cfg(feature = "ext")]
+use axp_browser_proto::ShieldMode;
+use axp_browser_proto::{EngineBackendKind, ModalityKind};
+#[cfg(feature = "ext")]
 use url::Url;
 
 use crate::error::HostError;
@@ -39,6 +44,7 @@ impl HostSubsystems {
             .map_err(|_| HostError::Server("link_router lock poisoned".to_owned()))?
             .evaluate(raw_url, requested_profile_id);
 
+        #[cfg(feature = "ext")]
         if let Ok(parsed) = Url::parse(&decision.sanitized_url) {
             let filter_req = FilterRequest {
                 url: &parsed,
@@ -149,6 +155,7 @@ impl HostSubsystems {
     }
 
     /// Summarize untrusted page text through the configured [`axp_browser_ai::AiRouter`].
+    #[cfg(feature = "ai")]
     pub async fn summarize_text(
         &self,
         title: &str,
@@ -178,6 +185,7 @@ impl HostSubsystems {
     /// Push local encrypted CRDT deltas and pull/merge remote segments.
     ///
     /// Returns `(merged_count, local_seq)`.
+    #[cfg(feature = "sync")]
     pub fn sync_push_pull(&self, now_ms: u64) -> Result<(usize, u64), HostError> {
         let mut guard = self
             .sync()
@@ -200,6 +208,7 @@ impl HostSubsystems {
 }
 
 #[cfg(test)]
+#[cfg(all(feature = "ext", feature = "ai", feature = "sync"))]
 mod tests {
     use std::future::Future;
     use std::path::PathBuf;

@@ -1,28 +1,42 @@
 //! MV3 extension registry and opt-in AI CLI bridge helpers.
 
+#[cfg(feature = "ext")]
 use std::fs;
+#[cfg(feature = "ext")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "ai")]
 use std::sync::Arc;
 
+#[cfg(feature = "ai")]
 use axp_browser_ai::{
     AiProviderConfig, AiRouter, HttpAiProvider, UntrustedDocument, cancel_pair, cross_tab_qa,
     frame_untrusted_content, summarize_page,
 };
+#[cfg(feature = "ext")]
 use axp_browser_ext::{
     ContentScriptAction, DnrRule, ExtensionBroker, compile_dnr_rules, parse_mv3_manifest,
 };
+#[cfg(feature = "ext")]
 use axp_browser_net::{FilterDecision, FilterRequest, FilterResourceType};
-use axp_browser_proto::{AiMode, AiProviderKind, ExtensionId, ShieldMode};
+#[cfg(feature = "ai")]
+use axp_browser_proto::{AiMode, AiProviderKind};
+#[cfg(feature = "ext")]
+use axp_browser_proto::{ExtensionId, ShieldMode};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "ext")]
 use url::Url;
 
-use super::sync::{ensure_private_dir, path_exists_no_symlink, write_private_file};
+#[cfg(feature = "ext")]
+use super::fs_util::{ensure_private_dir, path_exists_no_symlink, write_private_file};
 use crate::error::HostError;
 
+#[cfg(feature = "ext")]
 const EXT_REGISTRY_FILE: &str = "registry.json";
+#[cfg(feature = "ai")]
 const DEFAULT_FRAME_TASK: &str = "Analyze the untrusted web content below.";
 
 /// Public summary of an installed MV3 extension stored in the local registry.
+#[cfg(feature = "ext")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtCliSummary {
     /// Normalized extension identifier.
@@ -42,6 +56,7 @@ pub struct ExtCliSummary {
 }
 
 /// Matched MV3 content script assets returned by [`ext_check_url`].
+#[cfg(feature = "ext")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtMatchedScript {
     /// Extension identifier owning the matched script.
@@ -53,6 +68,7 @@ pub struct ExtMatchedScript {
 }
 
 /// Evaluation result of checking a URL against installed MV3 extensions.
+#[cfg(feature = "ext")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtUrlCheckReport {
     /// Evaluated URL string.
@@ -66,6 +82,7 @@ pub struct ExtUrlCheckReport {
 }
 
 /// Opt-in posture and supported modes for the browser AI subsystem.
+#[cfg(feature = "ai")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiStatusReport {
     /// Default active mode (`"disabled"`).
@@ -78,11 +95,13 @@ pub struct AiStatusReport {
     pub supported_capabilities: Vec<String>,
 }
 
+#[cfg(feature = "ext")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedExtRegistry {
     extensions: Vec<PersistedMv3Extension>,
 }
 
+#[cfg(feature = "ext")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedMv3Extension {
     id: String,
@@ -94,6 +113,7 @@ struct PersistedMv3Extension {
 }
 
 /// Validate and install an MV3 extension manifest and optional DNR rules into the host registry.
+#[cfg(feature = "ext")]
 pub fn ext_install_mv3(
     data_dir: &Path,
     manifest_path: &Path,
@@ -164,6 +184,7 @@ pub fn ext_install_mv3(
 }
 
 /// List all MV3 extensions currently persisted under `<data_dir>/extensions/registry.json`.
+#[cfg(feature = "ext")]
 pub fn ext_list(data_dir: &Path) -> Result<Vec<ExtCliSummary>, HostError> {
     let registry = load_ext_registry(data_dir)?;
     let mut out = Vec::with_capacity(registry.extensions.len());
@@ -186,6 +207,7 @@ pub fn ext_list(data_dir: &Path) -> Result<Vec<ExtCliSummary>, HostError> {
 /// Remove an extension by identifier from `<data_dir>/extensions/registry.json`.
 ///
 /// Returns `Ok(true)` if an entry was removed or `Ok(false)` if no matching entry existed.
+#[cfg(feature = "ext")]
 pub fn ext_uninstall(data_dir: &Path, id: &str) -> Result<bool, HostError> {
     let mut registry = load_ext_registry(data_dir)?;
     let before = registry.extensions.len();
@@ -198,6 +220,7 @@ pub fn ext_uninstall(data_dir: &Path, id: &str) -> Result<bool, HostError> {
 }
 
 /// Load installed extensions into an [`ExtensionBroker`] and evaluate DNR rules and content scripts for `url`.
+#[cfg(feature = "ext")]
 pub fn ext_check_url(data_dir: &Path, url: &str) -> Result<ExtUrlCheckReport, HostError> {
     let parsed_url =
         Url::parse(url).map_err(|err| HostError::InvalidParams(format!("invalid URL: {err}")))?;
@@ -257,6 +280,7 @@ pub fn ext_check_url(data_dir: &Path, url: &str) -> Result<ExtUrlCheckReport, Ho
 }
 
 /// Return the default opt-in posture and supported modes for AI features.
+#[cfg(feature = "ai")]
 #[must_use]
 pub fn ai_status() -> AiStatusReport {
     let default_mode = match AiMode::default() {
@@ -284,6 +308,7 @@ pub fn ai_status() -> AiStatusReport {
 }
 
 /// Frame untrusted web page text inside a randomized prompt-injection isolation boundary.
+#[cfg(feature = "ai")]
 #[must_use]
 pub fn ai_frame_content(origin: &str, title: &str, text: &str) -> String {
     let docs = [UntrustedDocument {
@@ -298,6 +323,7 @@ pub fn ai_frame_content(origin: &str, title: &str, text: &str) -> String {
 }
 
 /// Explicit opt-in configuration for live `axp-browser ai` completion requests.
+#[cfg(feature = "ai")]
 #[derive(Clone, PartialEq, Eq)]
 pub struct AiLiveRequest {
     /// Selected provider family (disabled unless explicitly provided).
@@ -312,6 +338,7 @@ pub struct AiLiveRequest {
     pub max_tokens: u32,
 }
 
+#[cfg(feature = "ai")]
 impl std::fmt::Debug for AiLiveRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redacted = self.api_key.as_ref().map(|_| "[REDACTED]");
@@ -326,6 +353,7 @@ impl std::fmt::Debug for AiLiveRequest {
 }
 
 /// Structured output returned by [`ai_summarize`] and [`ai_ask`].
+#[cfg(feature = "ai")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiCompletionReport {
     /// Provider kind that executed the request.
@@ -336,6 +364,7 @@ pub struct AiCompletionReport {
     pub text: String,
 }
 
+#[cfg(feature = "ai")]
 fn build_opt_in_router(req: &AiLiveRequest) -> Result<AiRouter, HostError> {
     if req.endpoint_url.trim().is_empty() {
         return Err(HostError::InvalidParams(
@@ -367,6 +396,7 @@ fn build_opt_in_router(req: &AiLiveRequest) -> Result<AiRouter, HostError> {
 /// Summarize untrusted page text through `axp-browser-ai`'s [`AiRouter`].
 ///
 /// Requires explicit provider, endpoint, and model opt-in.
+#[cfg(feature = "ai")]
 pub async fn ai_summarize(
     req: &AiLiveRequest,
     origin: &str,
@@ -393,6 +423,7 @@ pub async fn ai_summarize(
 /// Answer a question over untrusted page text through `axp-browser-ai`'s [`AiRouter`].
 ///
 /// Requires explicit provider, endpoint, and model opt-in.
+#[cfg(feature = "ai")]
 pub async fn ai_ask(
     req: &AiLiveRequest,
     question: &str,
@@ -417,10 +448,12 @@ pub async fn ai_ask(
     })
 }
 
+#[cfg(feature = "ext")]
 fn ext_registry_path(data_dir: &Path) -> PathBuf {
     data_dir.join("extensions").join(EXT_REGISTRY_FILE)
 }
 
+#[cfg(feature = "ext")]
 fn load_ext_registry(data_dir: &Path) -> Result<PersistedExtRegistry, HostError> {
     let path = ext_registry_path(data_dir);
     if !path_exists_no_symlink(&path)? {
@@ -432,6 +465,7 @@ fn load_ext_registry(data_dir: &Path) -> Result<PersistedExtRegistry, HostError>
         .map_err(|err| HostError::Storage(format!("invalid extension registry JSON: {err}")))
 }
 
+#[cfg(feature = "ext")]
 fn save_ext_registry(data_dir: &Path, registry: &PersistedExtRegistry) -> Result<(), HostError> {
     let path = ext_registry_path(data_dir);
     if let Some(parent) = path.parent() {
@@ -443,6 +477,7 @@ fn save_ext_registry(data_dir: &Path, registry: &PersistedExtRegistry) -> Result
     write_private_file(&path, &encoded)
 }
 
+#[cfg(feature = "ext")]
 fn derive_extension_id(name: &str) -> Result<ExtensionId, HostError> {
     let mut normalized = String::new();
     let mut last_dash = false;
