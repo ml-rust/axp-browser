@@ -11,6 +11,7 @@ mod dom_extras;
 mod dom_ranges;
 mod ecmar_backend;
 mod ecmar_dom;
+mod ecmar_rt;
 mod element;
 mod event_ctors;
 mod events;

@@ -1,26 +1,20 @@
-//! Event-driven Manifest V3 background service worker runtime backed by `boa_engine`.
+//! Event-driven Manifest V3 background service worker runtime backed by `ecmar`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use axp_browser_proto::{ExtensionId, ext_capability_name};
-use boa_engine::context::ContextBuilder;
-use boa_engine::job::{GenericJob, Job, JobExecutor, PromiseJob};
-use boa_engine::object::FunctionObjectBuilder;
-use boa_engine::{
-    Context, Finalize, JsData, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source,
-    Trace,
-};
+use ecmar::{EcmaError, EcmaResult, Handle, JsValue, Realm, Vm, VmConfig};
 use serde_json::Value;
 
 use crate::broker::MAX_EXT_STORAGE_BYTES;
 use crate::error::ExtError;
 use crate::mv3::DnrRule;
-use crate::sw_apis::{SwBridgeData, install_extension_apis};
+use crate::sw_apis::{install_extension_apis, js_to_json, json_to_js};
 
 /// Execution, recursion, and storage quotas enforced on an MV3 background service worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,11 +53,12 @@ pub(crate) struct SwBridgeState {
     pub(crate) storage_used_bytes: usize,
     pub(crate) dnr_rules: Vec<DnrRule>,
     pub(crate) dnr_dirty: bool,
-    pub(crate) message_listeners: Vec<JsObject>,
+    pub(crate) message_listeners: Vec<JsValue>,
     pub(crate) active_tabs: Vec<Value>,
     pub(crate) outbound_tab_messages: Vec<(u64, Value)>,
     pub(crate) limits: ServiceWorkerLimits,
     pub(crate) storage_ops: usize,
+    pub(crate) object_proto: Option<Handle>,
 }
 
 impl SwBridgeState {
@@ -121,79 +116,13 @@ impl SwBridgeState {
 }
 
 const SW_ACTOR_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const HEAP_BYTES_PER_STACK_SLOT: usize = 1024;
 
-struct BoundedJobExecutor {
-    max_jobs: usize,
-    promise_jobs: RefCell<VecDeque<PromiseJob>>,
-    generic_jobs: RefCell<VecDeque<GenericJob>>,
-}
-
-impl BoundedJobExecutor {
-    fn new(max_jobs: usize) -> Self {
-        Self {
-            max_jobs,
-            promise_jobs: RefCell::new(VecDeque::new()),
-            generic_jobs: RefCell::new(VecDeque::new()),
-        }
-    }
-
-    fn clear(&self) {
-        self.promise_jobs.borrow_mut().clear();
-        self.generic_jobs.borrow_mut().clear();
-    }
-
-    fn pop_next(&self) -> Option<Job> {
-        if let Some(p) = self.promise_jobs.borrow_mut().pop_front() {
-            return Some(Job::PromiseJob(p));
-        }
-        self.generic_jobs
-            .borrow_mut()
-            .pop_front()
-            .map(Job::GenericJob)
-    }
-}
-
-impl JobExecutor for BoundedJobExecutor {
-    fn enqueue_job(self: Rc<Self>, job: Job, _context: &mut Context) {
-        match job {
-            Job::PromiseJob(p) => self.promise_jobs.borrow_mut().push_back(p),
-            Job::GenericJob(g) => self.generic_jobs.borrow_mut().push_back(g),
-            _ => {}
-        }
-    }
-
-    fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
-        let mut executed = 0usize;
-        while let Some(job) = self.pop_next() {
-            if executed >= self.max_jobs {
-                self.clear();
-                return Err(JsNativeError::range()
-                    .with_message(format!(
-                        "service worker microtask limit exceeded ({})",
-                        self.max_jobs
-                    ))
-                    .into());
-            }
-            executed = executed.saturating_add(1);
-            let res = match job {
-                Job::PromiseJob(p) => p.call(context),
-                Job::GenericJob(g) => g.call(context),
-                _ => Ok(JsValue::undefined()),
-            };
-            if let Err(err) = res {
-                self.clear();
-                return Err(err);
-            }
-        }
-        context.clear_kept_objects();
-        Ok(())
-    }
-}
-
-/// Event-driven MV3 background service worker runtime isolated inside its own `boa_engine::Context`.
+/// Event-driven MV3 background service worker runtime isolated inside its own `ecmar::Realm`.
 pub struct Mv3ServiceWorker {
-    context: Context,
+    realm: Realm,
     state: Rc<RefCell<SwBridgeState>>,
+    limits: ServiceWorkerLimits,
 }
 
 impl Mv3ServiceWorker {
@@ -204,20 +133,20 @@ impl Mv3ServiceWorker {
         initial_dnr_rules: Vec<DnrRule>,
         limits: ServiceWorkerLimits,
     ) -> Result<Self, ExtError> {
-        let executor = Rc::new(BoundedJobExecutor::new(limits.max_microtasks));
-        let mut context = ContextBuilder::new()
-            .job_executor(executor)
-            .build()
-            .map_err(|err| ExtError::JsRuntime(err.to_string()))?;
-        context
-            .runtime_limits_mut()
-            .set_loop_iteration_limit(limits.max_loop_iterations);
-        context
-            .runtime_limits_mut()
-            .set_recursion_limit(limits.max_recursion_depth);
-        context
-            .runtime_limits_mut()
-            .set_stack_size_limit(limits.max_stack_size);
+        let config = VmConfig {
+            max_heap_bytes: limits
+                .max_stack_size
+                .saturating_mul(HEAP_BYTES_PER_STACK_SLOT),
+            fuel: limits.max_loop_iterations,
+            max_call_depth: limits.max_recursion_depth,
+            ..VmConfig::default()
+        };
+        let mut realm =
+            Realm::with_config(config).map_err(|err| ExtError::JsRuntime(err.to_string()))?;
+        let object_proto = realm
+            .eval("Object.prototype")
+            .ok()
+            .and_then(JsValue::as_handle);
 
         let state = Rc::new(RefCell::new(SwBridgeState {
             extension_id,
@@ -231,17 +160,23 @@ impl Mv3ServiceWorker {
             outbound_tab_messages: Vec::new(),
             limits,
             storage_ops: 0,
+            object_proto,
         }));
-        install_extension_apis(&mut context, Rc::clone(&state))
+        install_extension_apis(&mut realm, Rc::clone(&state))
             .map_err(|err| ExtError::JsRuntime(err.to_string()))?;
 
-        Ok(Self { context, state })
+        Ok(Self {
+            realm,
+            state,
+            limits,
+        })
     }
 
     /// Evaluate the service worker script source and drain bounded microtasks.
     pub fn evaluate(&mut self, script: &str) -> Result<(), ExtError> {
-        self.context
-            .eval(Source::from_bytes(script.as_bytes()))
+        self.realm.set_fuel(self.limits.max_loop_iterations);
+        self.realm
+            .eval(script)
             .map_err(|err| ExtError::JsRuntime(err.to_string()))?;
         self.drain_jobs()
     }
@@ -255,8 +190,10 @@ impl Mv3ServiceWorker {
         message: Value,
         sender: Value,
     ) -> Result<Option<Value>, ExtError> {
-        let reply = dispatch_message_to_listeners(&mut self.context, message, sender)
-            .map_err(|err| ExtError::JsRuntime(err.to_string()))?;
+        self.realm.set_fuel(self.limits.max_loop_iterations);
+        let reply =
+            dispatch_message_to_listeners(self.realm.vm_mut(), &self.state, message, sender)
+                .map_err(|err| ExtError::JsRuntime(err.to_string()))?;
         self.drain_jobs()?;
         Ok(reply)
     }
@@ -304,95 +241,58 @@ impl Mv3ServiceWorker {
     }
 
     fn drain_jobs(&mut self) -> Result<(), ExtError> {
-        self.context
-            .run_jobs()
+        self.realm
+            .drain_microtasks()
             .map_err(|err| ExtError::JsRuntime(err.to_string()))
     }
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
-struct ReplySlotData {
-    #[unsafe_ignore_trace]
-    slot: Rc<RefCell<Option<Value>>>,
-}
-
-fn send_response_callback(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let first = args.first().cloned().unwrap_or_else(JsValue::undefined);
-    let json = first.to_json(context)?;
-    if let Some(data) = context.get_data::<ReplySlotData>() {
-        let mut guard = data.slot.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(json.unwrap_or(Value::Null));
-        }
-    }
-    Ok(JsValue::undefined())
-}
-
 pub(crate) fn dispatch_message_to_listeners(
-    context: &mut Context,
+    vm: &mut Vm,
+    state: &Rc<RefCell<SwBridgeState>>,
     message: Value,
     sender: Value,
-) -> JsResult<Option<Value>> {
-    let listeners = {
-        let Some(data) = context.get_data::<SwBridgeData>() else {
-            return Err(JsNativeError::error()
-                .with_message("service worker bridge unavailable")
-                .into());
-        };
-        let state = data.inner.borrow();
-        state.message_listeners.clone()
+) -> EcmaResult<Option<Value>> {
+    let (listeners, object_proto) = {
+        let guard = state.borrow();
+        (guard.message_listeners.clone(), guard.object_proto)
     };
     if listeners.is_empty() {
         return Ok(None);
     }
 
-    let msg_js = JsValue::from_json(&message, context)?;
-    let sender_js = JsValue::from_json(&sender, context)?;
+    let msg_js = json_to_js(vm, &message, object_proto)?;
+    let sender_js = json_to_js(vm, &sender, object_proto)?;
     let captured_reply: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
-    let prev_reply = context.insert_data(ReplySlotData {
-        slot: Rc::clone(&captured_reply),
-    });
 
-    let loop_res = (|| -> JsResult<()> {
-        for listener in listeners {
-            let send_response = FunctionObjectBuilder::new(
-                context.realm(),
-                NativeFunction::from_fn_ptr(send_response_callback),
-            )
-            .length(1)
-            .build();
-
-            let ret = listener.call(
-                &JsValue::undefined(),
-                &[msg_js.clone(), sender_js.clone(), send_response.into()],
-                context,
-            )?;
-            if captured_reply.borrow().is_none() && !ret.is_undefined() && !ret.is_boolean() {
-                let json = ret.to_json(context)?;
-                if let Some(val) = json {
-                    *captured_reply.borrow_mut() = Some(val);
-                }
+    for listener in listeners {
+        let reply_slot = Rc::clone(&captured_reply);
+        let send_response = vm.alloc_host_method(Box::new(move |inner_vm, _this, args| {
+            let first = args.first().copied().unwrap_or_else(JsValue::undefined);
+            let json = js_to_json(inner_vm, first).map_err(EcmaError::TypeError)?;
+            let mut guard = reply_slot.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(json.unwrap_or(Value::Null));
             }
-            if captured_reply.borrow().is_some() {
-                break;
-            }
-        }
-        Ok(())
-    })();
+            Ok(JsValue::undefined())
+        }))?;
 
-    match prev_reply {
-        Some(prev) => {
-            context.insert_data(*prev);
+        let ret = vm.call_value(
+            listener,
+            JsValue::undefined(),
+            &[msg_js, sender_js, send_response],
+        )?;
+        if captured_reply.borrow().is_none()
+            && !ret.is_undefined()
+            && ret.as_bool().is_none()
+            && let Some(val) = js_to_json(vm, ret).map_err(EcmaError::TypeError)?
+        {
+            *captured_reply.borrow_mut() = Some(val);
         }
-        None => {
-            let _ = context.remove_data::<ReplySlotData>();
+        if captured_reply.borrow().is_some() {
+            break;
         }
     }
-    loop_res?;
 
     let out = captured_reply.borrow().clone();
     Ok(out)

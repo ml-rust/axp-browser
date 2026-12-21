@@ -381,8 +381,7 @@ version = "0.1.0"
 dependencies = [
  "axp-browser-net",
  "axp-browser-proto",
- "boa_engine",
- "boa_gc",
+ "ecmar",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1800,7 +1799,7 @@ dependencies = [
 [[package]]
 name = "ecmar"
 version = "0.1.0"
-source = "git+https://github.com/ml-rust/ecmar.git?rev=e26ab53#e26ab539119cd843e68000cd7d8b70e981493e2a"
+source = "git+https://github.com/ml-rust/ecmar.git?rev=4730fd0#4730fd0d7e7365a2c5011bc84a9ee70ea331ecc1"
 dependencies = [
  "cranelift-codegen 0.137.5",
  "cranelift-frontend 0.137.5",
