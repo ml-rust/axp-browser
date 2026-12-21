@@ -6,6 +6,7 @@ use http::{Method, Request, header};
 use http_body_util::Full;
 use url::{Host, Url};
 
+use crate::content_encoding::DEFAULT_ACCEPT_ENCODING;
 use crate::error::NetError;
 
 pub(crate) struct TargetUrl {
@@ -111,6 +112,7 @@ pub(crate) fn build_request(
     }
 
     let mut has_user_agent = false;
+    let mut has_accept_encoding = false;
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
         if lower == "host" || lower == "connection" {
@@ -118,6 +120,8 @@ pub(crate) fn build_request(
         }
         if lower == "user-agent" {
             has_user_agent = true;
+        } else if lower == "accept-encoding" {
+            has_accept_encoding = true;
         }
         let header_name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|err| NetError::Http(format!("invalid header name `{name}`: {err}")))?;
@@ -127,6 +131,9 @@ pub(crate) fn build_request(
     }
     if !has_user_agent {
         builder = builder.header(header::USER_AGENT, default_user_agent);
+    }
+    if !has_accept_encoding {
+        builder = builder.header(header::ACCEPT_ENCODING, DEFAULT_ACCEPT_ENCODING);
     }
 
     let payload = body.map(Bytes::copy_from_slice).unwrap_or_default();
@@ -149,6 +156,30 @@ mod tests {
 
         let h1_req = build_request(&target, &Method::GET, &[], None, DEFAULT_USER_AGENT, false)?;
         assert_eq!(h1_req.uri().to_string(), "/docs/page?q=1");
+        assert_eq!(
+            h1_req
+                .headers()
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some(DEFAULT_ACCEPT_ENCODING)
+        );
+
+        let custom = vec![("Accept-Encoding".to_owned(), "identity".to_owned())];
+        let override_req = build_request(
+            &target,
+            &Method::GET,
+            &custom,
+            None,
+            DEFAULT_USER_AGENT,
+            false,
+        )?;
+        assert_eq!(
+            override_req
+                .headers()
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("identity")
+        );
         Ok(())
     }
 }

@@ -13,7 +13,9 @@ categories.workspace = true
 
 [dependencies]
 axp-browser-proto = { workspace = true }
+brotli = { workspace = true }
 bytes = { workspace = true }
+flate2 = { workspace = true }
 getrandom = { workspace = true }
 h3 = { workspace = true }
 h3-quinn = { workspace = true }
@@ -25,6 +27,7 @@ quinn = { workspace = true }
 redb = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
+ruzstd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

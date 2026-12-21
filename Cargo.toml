@@ -32,9 +32,11 @@ ecmar = { git = "https://github.com/ml-rust/ecmar.git", rev = "e26ab53", default
 accesskit = "0.25.2"
 boa_engine = { version = "0.21", default-features = false, features = ["annex-b"] }
 boa_gc = "0.21"
+brotli = { version = "9.1", default-features = false, features = ["std"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 cssparser = "0.38"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 getrandom = "0.3"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
@@ -54,6 +56,7 @@ redb = "2.6"
 ring = "0.17"
 rkyv = { version = "0.8", features = ["bytecheck"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
 rustls-pki-types = "1"
 seccompiler = "0.5"
 serde = { version = "1", features = ["derive"] }

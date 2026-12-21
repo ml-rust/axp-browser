@@ -6,10 +6,12 @@
 //! parsing untrusted page payloads.
 
 mod broker;
+mod byte_range;
 mod client;
 mod client_cache;
 mod client_http;
 mod client_privacy;
+mod content_encoding;
 mod cookies;
 mod cors;
 mod error;
@@ -26,14 +28,23 @@ mod storage;
 mod tls_info;
 mod tracking;
 mod transfer;
+mod transport_hints;
 mod websocket;
 
 pub use broker::{
     MAX_TRANSFER_ID_BYTES, TransferBroker, TransferReceipt, sanitize_redirect_headers,
     validate_transfer_id,
 };
+pub use byte_range::{
+    ByteRangeSpec, ContentRange, format_if_range_header, has_range_header, is_partial_content,
+    parse_response_content_range,
+};
 pub use client::{
     DEFAULT_USER_AGENT, NetworkClient, NetworkClientConfig, NetworkRequest, NetworkResponse,
+};
+pub use content_encoding::{
+    ContentEncoding, DEFAULT_ACCEPT_ENCODING, decode_response_headers_and_body, decompress_body,
+    parse_content_encoding,
 };
 pub use cookies::{
     ClearSiteDataDirective, Cookie, CookieJar, CookieRetentionConfig,
@@ -67,6 +78,11 @@ pub use tracking::strip_tracking_params;
 pub use transfer::{
     DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES, MAX_FILENAME_BYTES, TransferLimits,
     sanitize_filename, sha256_hex,
+};
+pub use transport_hints::{
+    CoepPolicy, EarlyHintLink, EarlyHintRel, IpAddressSpace, classify_address_space,
+    normalize_origin_host, parse_coep_header, parse_early_hints_links, requires_pna_preflight,
+    validate_pna_preflight,
 };
 pub use websocket::{
     WebSocketBroker, WsConnectionId, WsConnectionTicket, WsFrame, WsOpcode, base64_encode,

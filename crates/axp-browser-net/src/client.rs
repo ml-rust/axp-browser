@@ -26,6 +26,7 @@ use crate::client_privacy::{
     apply_cors_set_cookie_policy, apply_post_response_privacy, apply_pre_resolve_privacy,
     apply_redirect_method_rewrite, find_header_value, is_hsts_host,
 };
+use crate::content_encoding::decode_response_headers_and_body;
 use crate::cookies::{ClearSiteDataDirective, Cookie, CookieJar};
 use crate::error::NetError;
 use crate::filter::FilterEngine;
@@ -339,6 +340,13 @@ impl NetworkClient {
                     cookie_context.as_ref().map(|(p, _)| p.as_str()),
                 )
                 .await?;
+            if should_decode_body(&method, status) {
+                let _ = decode_response_headers_and_body(
+                    &mut resp_headers,
+                    &mut resp_body,
+                    max_body_bytes,
+                )?;
+            }
 
             let clear_site_data = self.finalize_hop_response(
                 &target,
@@ -774,6 +782,27 @@ fn redirect_location(status: u16, resp_headers: &[(String, String)]) -> Option<S
     }
 }
 
+fn should_decode_body(method: &Method, status: u16) -> bool {
+    method != Method::HEAD && !(100..200).contains(&status) && !matches!(status, 204 | 206 | 304)
+}
+
 const fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_content_decoding_for_head_1xx_204_206_and_304() {
+        assert!(should_decode_body(&Method::GET, 200));
+        assert!(should_decode_body(&Method::GET, 404));
+        assert!(!should_decode_body(&Method::HEAD, 200));
+        assert!(!should_decode_body(&Method::GET, 100));
+        assert!(!should_decode_body(&Method::GET, 103));
+        assert!(!should_decode_body(&Method::GET, 204));
+        assert!(!should_decode_body(&Method::GET, 206));
+        assert!(!should_decode_body(&Method::GET, 304));
+    }
 }

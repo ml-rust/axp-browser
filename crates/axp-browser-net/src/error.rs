@@ -161,4 +161,22 @@ pub enum NetError {
         /// Underlying TLS error message.
         message: String,
     },
+
+    /// Unsupported or corrupt HTTP `Content-Encoding` stream.
+    #[error("content-encoding `{encoding}` error: {message}")]
+    ContentEncodingError {
+        /// Encoding token that failed to parse or decode.
+        encoding: String,
+        /// Underlying decode or syntax error message.
+        message: String,
+    },
+
+    /// Malformed or unsatisfiable HTTP byte-range header.
+    #[error("invalid HTTP range header `{header}`: {reason}")]
+    InvalidRange {
+        /// Raw `Range` or `Content-Range` header value.
+        header: String,
+        /// Reason the header was rejected.
+        reason: String,
+    },
 }

@@ -9,6 +9,7 @@ use redb::{Database, ReadableTable, TableDefinition, backends::InMemoryBackend};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::byte_range::{has_range_header, is_partial_content};
 use crate::error::NetError;
 use crate::http_cache::policy::{
     CacheControl, collect_header_values, compute_freshness_lifetime, is_cacheable_status,
@@ -210,6 +211,9 @@ impl HttpCache {
         req_headers: &[(String, String)],
         now_secs: u64,
     ) -> Result<CacheLookup, NetError> {
+        if has_range_header(req_headers) {
+            return Ok(CacheLookup::Miss);
+        }
         let req_cc = CacheControl::parse(&collect_header_values(req_headers, "cache-control"));
         if req_cc.no_store {
             return Ok(CacheLookup::Miss);
@@ -258,7 +262,14 @@ impl HttpCache {
         let body_len = u64::try_from(body.len()).map_err(|_| NetError::Storage {
             message: "cache body length exceeds u64".to_owned(),
         })?;
-        if body_len > self.max_bytes || !is_cacheable_status(status) {
+        if body_len > self.max_bytes
+            || is_partial_content(status)
+            || has_range_header(req_headers)
+            || resp_headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-range"))
+            || !is_cacheable_status(status)
+        {
             return Ok(false);
         }
 
@@ -321,6 +332,9 @@ impl HttpCache {
         resp_headers: &[(String, String)],
         now_secs: u64,
     ) -> Result<Option<CachedResponse>, NetError> {
+        if has_range_header(req_headers) {
+            return Ok(None);
+        }
         let hash = key.hash_hex();
         let Some(mut meta) = self.read_meta(&hash)? else {
             return Ok(None);
@@ -773,6 +787,66 @@ mod tests {
             cache.lookup(&key, &[], 150)?,
             CacheLookup::Fresh(_)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_content_206_does_not_corrupt_full_cache_entry() -> Result<(), NetError> {
+        let mut cache = HttpCache::in_memory(1024)?;
+        let key = HttpCacheKey::new("p1", "https://a.test", "https://a.test/video.mp4");
+        let full_hdrs = vec![("cache-control".to_owned(), "max-age=60".to_owned())];
+        assert!(cache.store(
+            &key,
+            "https://a.test:443",
+            &[],
+            200,
+            &full_hdrs,
+            b"0123456789",
+            100
+        )?);
+
+        let range_req = vec![("Range".to_owned(), "bytes=0-3".to_owned())];
+        assert!(matches!(
+            cache.lookup(&key, &range_req, 101)?,
+            CacheLookup::Miss
+        ));
+
+        let partial_hdrs = vec![
+            ("cache-control".to_owned(), "max-age=60".to_owned()),
+            ("content-range".to_owned(), "bytes 0-3/10".to_owned()),
+        ];
+        assert!(!cache.store(
+            &key,
+            "https://a.test:443",
+            &range_req,
+            206,
+            &partial_hdrs,
+            b"0123",
+            102,
+        )?);
+
+        match cache.lookup(&key, &[], 103)? {
+            CacheLookup::Fresh(resp) => {
+                assert_eq!(resp.status, 200);
+                assert_eq!(resp.body, b"0123456789");
+            }
+            other => panic!("expected full Fresh entry, got {other:?}"),
+        }
+
+        // Status 200 carrying Content-Range must also be rejected.
+        assert!(!cache.store(
+            &key,
+            "https://a.test:443",
+            &[],
+            200,
+            &partial_hdrs,
+            b"0123",
+            104,
+        )?);
+
+        // Range request must not refresh or return a cached entry on 304.
+        let resp_304 = vec![("cache-control".to_owned(), "max-age=60".to_owned())];
+        assert!(cache.apply_304(&key, &range_req, &resp_304, 105)?.is_none());
         Ok(())
     }
 }
