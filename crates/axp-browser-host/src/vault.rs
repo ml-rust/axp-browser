@@ -147,7 +147,7 @@ impl CredentialVault {
         expected_epoch: u64,
         actual_epoch: u64,
     ) -> Result<Option<VaultSecret>, HostError> {
-        if !is_https || !url::Url::parse(origin).is_ok_and(|u| u.scheme() == "https") {
+        if !is_https || !is_secure_fill_origin(origin) {
             return Err(HostError::SiteIsolationViolation(
                 "credential fill rejected on non-HTTPS origin".to_owned(),
             ));
@@ -317,6 +317,24 @@ impl CredentialVault {
         buf.truncate(len);
         Ok(Zeroizing::new(buf))
     }
+}
+
+fn is_secure_fill_origin(origin: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(origin) else {
+        return false;
+    };
+    if parsed.scheme() == "https" {
+        return true;
+    }
+    if parsed.scheme() == "http" {
+        return match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            None => false,
+        };
+    }
+    false
 }
 
 fn build_aad(profile_id: &str, origin: &str, entry_id: &str) -> Vec<u8> {

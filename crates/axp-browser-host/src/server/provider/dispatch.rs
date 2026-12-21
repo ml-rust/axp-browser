@@ -1,0 +1,69 @@
+//! Direct in-process capability dispatch against [`BrowserServerState`].
+
+use std::sync::Arc;
+
+use axp_browser_proto::{
+    BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_COOKIES,
+    BROWSER_FIND, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TABS,
+    BROWSER_TRANSFER, BROWSER_WAIT,
+};
+use axp_core::{CancellationToken, CapabilitySet, InvocationContext};
+use serde_json::Value;
+
+use crate::adapter::EngineAdapter;
+use crate::error::HostError;
+use crate::server::provider::batch::handle_batch;
+use crate::server::provider::capture::handle_capture;
+use crate::server::provider::control_transfer::{handle_control, handle_transfer};
+use crate::server::provider::cookies::handle_cookies;
+use crate::server::provider::handlers::{
+    handle_act, handle_close, handle_find, handle_observe, handle_open, handle_wait,
+};
+use crate::server::provider::nav_tabs::{handle_navigate, handle_tabs};
+use crate::server::provider::query::handle_query;
+use crate::server::state::BrowserServerState;
+
+const IN_PROCESS_BYTE_CAP: usize = 2 * 1024 * 1024;
+
+/// Invoke a `browser.*` capability handler directly against `state` and return its JSON payload.
+pub async fn dispatch_browser_capability<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+    capability: &str,
+    params: &Value,
+) -> Result<Value, HostError> {
+    let ctx = InvocationContext {
+        workspace: None,
+        cwd: None,
+        effective_capabilities: CapabilitySet::default(),
+        cancel_token: CancellationToken::new(),
+        byte_cap: IN_PROCESS_BYTE_CAP,
+        deadline: None,
+        emitter: None,
+        dry_run: false,
+    };
+    let output = match capability {
+        BROWSER_OPEN => handle_open(state, params).await,
+        BROWSER_OBSERVE => handle_observe(state, params, ctx).await,
+        BROWSER_FIND => handle_find(state, params).await,
+        BROWSER_QUERY => handle_query(state, params).await,
+        BROWSER_ACT => handle_act(state, params).await,
+        BROWSER_BATCH => handle_batch(state, params).await,
+        BROWSER_WAIT => handle_wait(state, params, ctx).await,
+        BROWSER_CLOSE => handle_close(state, params).await,
+        BROWSER_CONTROL => handle_control(state, params).await,
+        BROWSER_TRANSFER => handle_transfer(state, params).await,
+        BROWSER_CAPTURE => handle_capture(state, params).await,
+        BROWSER_NAVIGATE => handle_navigate(state, params).await,
+        BROWSER_TABS => handle_tabs(state, params).await,
+        BROWSER_COOKIES => handle_cookies(state, params).await,
+        other => {
+            return Err(HostError::InvalidParams(format!(
+                "unsupported browser capability `{other}`"
+            )));
+        }
+    }
+    .map_err(|err| HostError::Server(err.to_string()))?;
+    output.result.ok_or_else(|| {
+        HostError::Server(format!("capability `{capability}` returned empty output"))
+    })
+}

@@ -17,6 +17,7 @@ pub use options::BrowserServerOptions;
 pub use provider::{
     BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider,
     detect_challenge_interstitial, detect_challenge_interstitial_multi,
+    dispatch_browser_capability,
 };
 #[cfg(target_os = "linux")]
 pub use sideband_loop::{

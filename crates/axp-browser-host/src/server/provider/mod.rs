@@ -6,6 +6,7 @@ pub(crate) mod capture;
 mod challenge;
 pub(crate) mod control_transfer;
 mod cookies;
+mod dispatch;
 mod fill_secret;
 pub(crate) mod handlers;
 pub(crate) mod nav_tabs;
@@ -14,4 +15,5 @@ pub(crate) mod query;
 mod schemas;
 
 pub use challenge::{detect_challenge_interstitial, detect_challenge_interstitial_multi};
+pub use dispatch::dispatch_browser_capability;
 pub use schemas::{BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider};

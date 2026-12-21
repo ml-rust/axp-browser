@@ -169,8 +169,8 @@ fn resolve_fill_secret<A: EngineAdapter + 'static>(
         .map_err(map_host_err)?;
     let parsed = Url::parse(&site_origin)
         .map_err(|err| invalid_params(format!("invalid frame origin for secret fill: {err}")))?;
-    let is_https = parsed.scheme() == "https";
-    if !is_https {
+    let is_secure = is_secure_origin(&parsed);
+    if !is_secure {
         return Err(AxpError::ExecutionFailed {
             reason: "secret fill rejected on non-HTTPS origin".to_owned(),
         });
@@ -178,16 +178,17 @@ fn resolve_fill_secret<A: EngineAdapter + 'static>(
     let host = parsed
         .host_str()
         .ok_or_else(|| invalid_params("frame origin missing host for secret fill"))?;
+    let scheme = parsed.scheme();
     let exact_origin = match parsed.port() {
-        Some(port) => format!("https://{host}:{port}"),
-        None => format!("https://{host}"),
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
     };
     let secret = vault
         .get_for_fill(
             &tab.profile_id,
             &exact_origin,
             vault_entry_id,
-            is_https,
+            is_secure,
             payload.document_epoch,
             tab.document_epoch,
         )
@@ -199,4 +200,19 @@ fn resolve_fill_secret<A: EngineAdapter + 'static>(
         })?
         .ok_or_else(|| invalid_params("vault entry not found for origin"))?;
     Ok(Zeroizing::new(secret.password.clone()))
+}
+
+fn is_secure_origin(parsed: &Url) -> bool {
+    if parsed.scheme() == "https" {
+        return true;
+    }
+    if parsed.scheme() == "http" {
+        return match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            None => false,
+        };
+    }
+    false
 }

@@ -26,6 +26,7 @@ const MAX_CONCURRENT_SUBRESOURCES: usize = 4;
 const MAX_FETCH_RESPONSE_HEADERS: usize = 64;
 const MIN_FETCH_TIMEOUT_MS: u32 = 1;
 const MAX_FETCH_TIMEOUT_MS: u32 = 30_000;
+const IFRAME_SUBRESOURCE_TIMEOUT_MS: u32 = 120;
 const CORS_SAFELISTED_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
     "content-language",
@@ -512,7 +513,13 @@ async fn fetch_single_subresource(
     };
     let is_cross_origin = parse_origin(&resolved).map(|o| format_origin(&o)) != ctx.page_origin;
     let include_credentials = credentials == WireCredentialsMode::Include;
-    let timeout_ms = is_fetch.then_some(hint.timeout_ms).flatten();
+    let timeout_ms = if is_fetch {
+        hint.timeout_ms
+    } else if hint.kind == WireSubresourceKind::Document {
+        Some(hint.timeout_ms.unwrap_or(IFRAME_SUBRESOURCE_TIMEOUT_MS))
+    } else {
+        None
+    };
     if is_fetch
         && is_cross_origin
         && let Err(timed_out) =
