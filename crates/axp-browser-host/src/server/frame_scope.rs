@@ -100,6 +100,36 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         })?;
         policy.check_frame_access(owner, frame_id)
     }
+
+    /// Resolve the normalized site origin bound to `frame_id` in `ChildProcessSecurityPolicy`,
+    /// failing closed when unbound or when the owning `SiteInstanceKey` profile mismatches.
+    pub(crate) fn frame_site_origin(
+        &self,
+        frame_id: u64,
+        expected_profile: &str,
+    ) -> Result<String, HostError> {
+        let policy = self
+            .security_policy
+            .lock()
+            .map_err(|_| HostError::Server("security_policy lock poisoned".to_owned()))?;
+        let slot = policy.frame_owner(frame_id).ok_or_else(|| {
+            HostError::SiteIsolationViolation(format!(
+                "frame {frame_id} has no bound process slot for origin lookup"
+            ))
+        })?;
+        let key = policy.site_instance(slot).ok_or_else(|| {
+            HostError::SiteIsolationViolation(format!(
+                "process slot {} has no bound site instance",
+                slot.0
+            ))
+        })?;
+        if key.profile_id != expected_profile {
+            return Err(HostError::SiteIsolationViolation(format!(
+                "frame {frame_id} profile mismatch"
+            )));
+        }
+        Ok(key.site_origin.clone())
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +396,128 @@ mod tests {
         assert_eq!(
             after_second, after_first,
             "second query must hit ObservationCache"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fill_secret_uses_child_frame_origin_and_rejects_parent_secret()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::vault::CredentialVault;
+        use zeroize::Zeroizing;
+
+        let (_adapter, state, tab_id) = setup_child_frame_state().await?;
+        let vault = Arc::new(CredentialVault::in_memory(Zeroizing::new([0x33u8; 32]))?);
+        vault.put(
+            "default",
+            "https://example.test",
+            "parent-entry",
+            "alice",
+            "parent-secret",
+        )?;
+        vault.put(
+            "default",
+            "https://child.example.test",
+            "child-entry",
+            "bob",
+            "child-secret",
+        )?;
+        state.subsystems().set_vault(Some(vault))?;
+
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+        let obs_out = handle_observe(&state, &json!({ "tab_id": tab_id }), ctx).await?;
+        let obs_val = obs_out.result.ok_or("missing observe result")?;
+        let child_ref = obs_val["nodes"][1]["opaque_ref"]
+            .as_str()
+            .ok_or("missing child ref")?
+            .to_owned();
+
+        let parent_attempt = handle_act(
+            &state,
+            &json!({
+                "opaque_ref": child_ref,
+                "action": "fill_secret",
+                "vault_entry_id": "parent-entry"
+            }),
+        )
+        .await;
+        assert!(
+            parent_attempt.is_err(),
+            "child frame must not fill parent origin secret"
+        );
+
+        let child_attempt = handle_act(
+            &state,
+            &json!({
+                "opaque_ref": child_ref,
+                "action": "fill_secret",
+                "vault_entry_id": "child-entry"
+            }),
+        )
+        .await?;
+        let child_val = child_attempt.result.ok_or("missing child act result")?;
+        assert_eq!(child_val["applied"], true);
+        assert_eq!(child_val["detail"], "secret filled");
+
+        // Unbinding the child frame must fail closed instead of falling back to tab.url.
+        if let Ok(mut policy) = state.security_policy.lock() {
+            policy.unbind_process(crate::process_pool::ProcessSlotId(2));
+        }
+        let unbound_res = state.frame_site_origin(2, "default");
+        assert!(
+            unbound_res.is_err(),
+            "unbound child frame must fail closed on origin lookup"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn navigate_invalidates_cached_child_frame_observation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_adapter, state, tab_id) = setup_child_frame_state().await?;
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+        let _obs = handle_observe(&state, &json!({ "tab_id": tab_id }), ctx).await?;
+        {
+            let cache = state
+                .observation_cache()
+                .lock()
+                .map_err(|_| "cache lock poisoned")?;
+            assert!(
+                cache.lookup(2).is_some(),
+                "child frame observation must be cached before navigate"
+            );
+        }
+
+        let _nav = crate::server::provider::nav_tabs::handle_navigate(
+            &state,
+            &json!({ "tab_id": tab_id, "url": "https://other.example.test/next" }),
+        )
+        .await?;
+        let cache = state
+            .observation_cache()
+            .lock()
+            .map_err(|_| "cache lock poisoned")?;
+        assert!(
+            cache.lookup(2).is_none(),
+            "browser.navigate must evict cached child frame observation for the tab"
         );
         Ok(())
     }

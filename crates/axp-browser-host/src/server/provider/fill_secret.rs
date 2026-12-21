@@ -96,8 +96,11 @@ fn resolve_fill_secret<A: EngineAdapter + 'static>(
             reason: "credential vault is locked or unavailable".to_owned(),
         });
     };
-    let parsed = Url::parse(&tab.url)
-        .map_err(|err| invalid_params(format!("invalid tab url for secret fill: {err}")))?;
+    let site_origin = state
+        .frame_site_origin(payload.frame_id, &tab.profile_id)
+        .map_err(map_host_err)?;
+    let parsed = Url::parse(&site_origin)
+        .map_err(|err| invalid_params(format!("invalid frame origin for secret fill: {err}")))?;
     let is_https = parsed.scheme() == "https";
     if !is_https {
         return Err(AxpError::ExecutionFailed {
@@ -106,7 +109,7 @@ fn resolve_fill_secret<A: EngineAdapter + 'static>(
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| invalid_params("tab url missing host for secret fill"))?;
+        .ok_or_else(|| invalid_params("frame origin missing host for secret fill"))?;
     let exact_origin = match parsed.port() {
         Some(port) => format!("https://{host}:{port}"),
         None => format!("https://{host}"),
