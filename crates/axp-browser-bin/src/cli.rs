@@ -62,6 +62,12 @@ pub enum Command {
         /// Enforce fail-closed agent capability grants (use `--enforce-agent-grants=false` for local dev).
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         enforce_agent_grants: bool,
+        /// Enable the AXP-maintained MCP compatibility edge (requires `--mcp-bootstrap-token` or `AXP_BROWSER_MCP_TOKEN`).
+        #[arg(long)]
+        mcp: bool,
+        /// Bearer bootstrap token required when `--mcp` is enabled (falls back to `AXP_BROWSER_MCP_TOKEN`).
+        #[arg(long)]
+        mcp_bootstrap_token: Option<String>,
     },
     /// Run the core renderer benchmark runner against a loopback portal fixture.
     BenchCore {
@@ -350,6 +356,8 @@ fn dispatch_command(command: Command) -> ExitCode {
             data_dir,
             profile,
             enforce_agent_grants,
+            mcp,
+            mcp_bootstrap_token,
         } => crate::serve::run_serve(
             socket,
             multiprocess,
@@ -360,6 +368,8 @@ fn dispatch_command(command: Command) -> ExitCode {
             data_dir,
             profile,
             enforce_agent_grants,
+            mcp,
+            mcp_bootstrap_token,
         ),
         Command::Viewer {
             sideband,
@@ -517,6 +527,8 @@ mod tests {
                 data_dir: None,
                 profile: "default".to_owned(),
                 enforce_agent_grants: true,
+                mcp: false,
+                mcp_bootstrap_token: None,
             }
         );
         let serve_mp = Cli::try_parse_from([
@@ -546,6 +558,8 @@ mod tests {
                 data_dir: Some(PathBuf::from("/tmp/axp-data")),
                 profile: "work".to_owned(),
                 enforce_agent_grants: false,
+                mcp: false,
+                mcp_bootstrap_token: None,
             }
         );
         let bench = Cli::try_parse_from([
@@ -563,6 +577,11 @@ mod tests {
                 fixture: "B01".to_owned(),
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_viewer_subcommand() -> Result<(), clap::Error> {
         let viewer_default = Cli::try_parse_from([
             "axp-browser",
             "viewer",
@@ -672,6 +691,26 @@ mod tests {
                 allow_jit: true,
                 ..
             }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_mcp_flags() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "axp-browser",
+            "serve",
+            "--mcp",
+            "--mcp-bootstrap-token",
+            "tok-secret-123",
+        ])?;
+        assert!(matches!(
+            cli.command,
+            Command::Serve {
+                mcp: true,
+                mcp_bootstrap_token: Some(ref t),
+                ..
+            } if t == "tok-secret-123"
         ));
         Ok(())
     }

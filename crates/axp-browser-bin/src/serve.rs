@@ -32,6 +32,8 @@ pub fn run_serve(
     data_dir: Option<PathBuf>,
     profile: String,
     enforce_agent_grants: bool,
+    mcp_edge: bool,
+    mcp_bootstrap_token: Option<String>,
 ) -> ExitCode {
     if sandbox && !multiprocess {
         eprintln!(
@@ -43,6 +45,22 @@ pub fn run_serve(
         eprintln!("axp-browser serve: --allow-degraded-sandbox requires --sandbox");
         return ExitCode::from(2);
     }
+    let resolved_mcp_token = if mcp_edge {
+        let tok = mcp_bootstrap_token
+            .or_else(|| std::env::var("AXP_BROWSER_MCP_TOKEN").ok())
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        let Some(tok) = tok else {
+            eprintln!(
+                "axp-browser serve: --mcp requires a non-empty --mcp-bootstrap-token or AXP_BROWSER_MCP_TOKEN"
+            );
+            return ExitCode::from(2);
+        };
+        Some(tok)
+    } else {
+        None
+    };
+    let effective_grants = enforce_agent_grants || mcp_edge;
     if allow_degraded_sandbox {
         eprintln!(
             "WARNING: event=sandbox_degraded_enabled component=serve reason=allow_degraded_sandbox"
@@ -74,7 +92,9 @@ pub fn run_serve(
         allow_loopback,
         data_dir,
         profile,
-        enforce_agent_grants,
+        effective_grants,
+        mcp_edge,
+        resolved_mcp_token,
     )) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -105,6 +125,8 @@ fn open_profile_storage(
     data_dir: Option<&Path>,
     profile: &str,
     enforce_agent_grants: bool,
+    mcp_edge: bool,
+    mcp_bootstrap_token: Option<String>,
 ) -> Result<(Option<ProfileStorageLayout>, BrowserServerOptions), String> {
     validate_profile_id(profile).map_err(|err| err.to_string())?;
     let Some(dir) = data_dir else {
@@ -117,6 +139,8 @@ fn open_profile_storage(
                 profile_registry: None,
                 sandbox_report: None,
                 enforce_agent_grants,
+                mcp_edge,
+                mcp_bootstrap_token,
             },
         ));
     };
@@ -146,6 +170,8 @@ fn open_profile_storage(
         profile_registry: None,
         sandbox_report: None,
         enforce_agent_grants,
+        mcp_edge,
+        mcp_bootstrap_token,
     };
     Ok((Some(layout), options))
 }
@@ -177,6 +203,8 @@ async fn serve_until_ctrl_c(
     data_dir: Option<PathBuf>,
     profile: String,
     enforce_agent_grants: bool,
+    mcp_edge: bool,
+    mcp_bootstrap_token: Option<String>,
 ) -> Result<(), String> {
     if multiprocess {
         serve_multiprocess(
@@ -188,6 +216,8 @@ async fn serve_until_ctrl_c(
             data_dir,
             profile,
             enforce_agent_grants,
+            mcp_edge,
+            mcp_bootstrap_token,
         )
         .await
     } else {
@@ -197,6 +227,8 @@ async fn serve_until_ctrl_c(
             data_dir,
             profile,
             enforce_agent_grants,
+            mcp_edge,
+            mcp_bootstrap_token,
         )
         .await
     }
@@ -208,9 +240,16 @@ async fn serve_in_process(
     data_dir: Option<PathBuf>,
     profile: String,
     enforce_agent_grants: bool,
+    mcp_edge: bool,
+    mcp_bootstrap_token: Option<String>,
 ) -> Result<(), String> {
-    let (layout, server_options) =
-        open_profile_storage(data_dir.as_deref(), &profile, enforce_agent_grants)?;
+    let (layout, server_options) = open_profile_storage(
+        data_dir.as_deref(),
+        &profile,
+        enforce_agent_grants,
+        mcp_edge,
+        mcp_bootstrap_token,
+    )?;
     let cookie_jar = open_cookie_jar(layout.as_ref(), &profile)?;
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
@@ -272,6 +311,8 @@ async fn serve_multiprocess(
     data_dir: Option<PathBuf>,
     profile: String,
     enforce_agent_grants: bool,
+    mcp_edge: bool,
+    mcp_bootstrap_token: Option<String>,
 ) -> Result<(), String> {
     use axp_browser_host::{
         ChildRendererConfig, MultiProcessEngine, ProfileContext, ProfileKind, ProfileRegistry,
@@ -288,8 +329,13 @@ async fn serve_multiprocess(
         open_timeout: MULTIPROCESS_OPEN_TIMEOUT,
         allow_loopback,
     };
-    let (layout, mut server_options) =
-        open_profile_storage(data_dir.as_deref(), &profile, enforce_agent_grants)?;
+    let (layout, mut server_options) = open_profile_storage(
+        data_dir.as_deref(),
+        &profile,
+        enforce_agent_grants,
+        mcp_edge,
+        mcp_bootstrap_token,
+    )?;
     let registry = match (data_dir.as_deref(), layout.as_ref()) {
         (Some(dir), Some(profile_layout)) => {
             let jar = CookieJar::open_persistent(&profile_layout.cookies_path, &profile).map_err(
@@ -367,6 +413,8 @@ async fn serve_multiprocess(
     _data_dir: Option<PathBuf>,
     _profile: String,
     _enforce_agent_grants: bool,
+    _mcp_edge: bool,
+    _mcp_bootstrap_token: Option<String>,
 ) -> Result<(), String> {
     Err("--multiprocess is only supported on Unix platforms".to_owned())
 }
@@ -398,6 +446,26 @@ mod tests {
             None,
             "default".to_owned(),
             true,
+            false,
+            None,
+        );
+        assert_eq!(code, ExitCode::from(2));
+    }
+
+    #[test]
+    fn rejects_mcp_without_bootstrap_token() {
+        let code = run_serve(
+            Some(PathBuf::from("/tmp/unused-axp.sock")),
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            "default".to_owned(),
+            true,
+            true,
+            None,
         );
         assert_eq!(code, ExitCode::from(2));
     }
