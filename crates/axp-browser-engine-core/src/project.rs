@@ -575,6 +575,7 @@ pub(super) fn semantic_role(slot: &NodeSlot) -> &'static str {
             "tr" => "row",
             "td" | "th" => "cell",
             "form" => "form",
+            "iframe" => "iframe",
             "label" => "label",
             _ => "generic",
         },

@@ -101,6 +101,10 @@ pub(super) fn build_wire_entry(
     let y = (ordinal as f32) * 20.0;
     let value = if is_sensitive_semantic_slot(slot) {
         slot.value.as_ref().map(|_| "[REDACTED]".to_owned())
+    } else if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")) {
+        slot.value
+            .clone()
+            .or_else(|| slot.attr("src").map(str::to_owned))
     } else {
         slot.value.clone()
     };

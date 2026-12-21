@@ -327,6 +327,51 @@ const fn is_leap_year(year: u32) -> bool {
     (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
+pub(super) fn is_submit_control(dom: &crate::dom::SlabDom, slot_index: u32) -> bool {
+    let Some(slot) = dom.get(slot_index) else {
+        return false;
+    };
+    let Some(tag) = slot.tag() else {
+        return false;
+    };
+    if tag.eq_ignore_ascii_case("button") {
+        return slot
+            .attr("type")
+            .is_none_or(|t| !t.eq_ignore_ascii_case("button") && !t.eq_ignore_ascii_case("reset"));
+    }
+    tag.eq_ignore_ascii_case("input")
+        && slot
+            .attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("submit"))
+}
+
+pub(super) fn collect_generic_form_fields(
+    dom: &crate::dom::SlabDom,
+    form_slot: u32,
+) -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    let mut stack = vec![form_slot];
+    while let Some(idx) = stack.pop() {
+        let Some(slot) = dom.get(idx) else {
+            continue;
+        };
+        if let Some(tag) = slot.tag()
+            && matches!(
+                tag.to_ascii_lowercase().as_str(),
+                "input" | "textarea" | "select"
+            )
+            && let Some(name) = slot.attr("name").filter(|n| !n.is_empty())
+        {
+            let val = slot.value.as_deref().unwrap_or_default();
+            fields.insert(name.to_owned(), serde_json::Value::String(val.to_owned()));
+        }
+        for &child in slot.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    serde_json::Value::Object(fields)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

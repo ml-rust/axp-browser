@@ -680,26 +680,40 @@ pub(super) fn build_activation_post(
 
     if let Some(form_slot) = frame.dom.ancestor_with_tag(slot_index, "form") {
         let form_id = frame.dom.attr(form_slot, "id");
-        let path = if form_id == Some("supplier-form") || base.path().starts_with("/b03") {
-            "/b03/submit"
-        } else {
-            return Ok(None);
-        };
-        let submit_url = base.join(path).map_err(|e| CoreEngineError::InvalidUrl {
-            url: frame_url.to_owned(),
-            reason: e.to_string(),
-        })?;
-        let mut supplier_name = String::new();
-        let mut notes = String::new();
-        collect_form_fields(&frame.dom, form_slot, &mut supplier_name, &mut notes);
-        let payload = serde_json::json!({
-            "supplier_name": supplier_name,
-            "notes": notes,
-            "locale": "ms-MY",
-            "events": frame.ime_events,
-            "cancelled": frame.ime_cancelled,
-        });
-        return Ok(Some((submit_url.to_string(), payload)));
+        if form_id == Some("supplier-form") || base.path().starts_with("/b03") {
+            let submit_url = base
+                .join("/b03/submit")
+                .map_err(|e| CoreEngineError::InvalidUrl {
+                    url: frame_url.to_owned(),
+                    reason: e.to_string(),
+                })?;
+            let mut supplier_name = String::new();
+            let mut notes = String::new();
+            collect_form_fields(&frame.dom, form_slot, &mut supplier_name, &mut notes);
+            let payload = serde_json::json!({
+                "supplier_name": supplier_name,
+                "notes": notes,
+                "locale": "ms-MY",
+                "events": frame.ime_events,
+                "cancelled": frame.ime_cancelled,
+            });
+            return Ok(Some((submit_url.to_string(), payload)));
+        }
+        if super::actions_form::is_submit_control(&frame.dom, slot_index)
+            && let Some(action) = frame
+                .dom
+                .attr(form_slot, "action")
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+        {
+            let submit_url = base.join(action).map_err(|e| CoreEngineError::InvalidUrl {
+                url: frame_url.to_owned(),
+                reason: e.to_string(),
+            })?;
+            let payload = super::actions_form::collect_generic_form_fields(&frame.dom, form_slot);
+            return Ok(Some((submit_url.to_string(), payload)));
+        }
+        return Ok(None);
     }
 
     Ok(None)
