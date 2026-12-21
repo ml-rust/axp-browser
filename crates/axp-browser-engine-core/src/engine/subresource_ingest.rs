@@ -547,11 +547,8 @@ fn queue_iframe_module_imports(
                 }
                 continue;
             }
-            if new_hints.len() < hint_budget
-                && !pending_urls.contains(&resolved)
-                && seen_urls.insert(resolved.clone())
-            {
-                pending_urls.insert(resolved.clone());
+            pending_urls.insert(resolved.clone());
+            if new_hints.len() < hint_budget && seen_urls.insert(resolved.clone()) {
                 new_hints.push(WireSubresourceHint::get(
                     WireSubresourceKind::Script,
                     resolved,

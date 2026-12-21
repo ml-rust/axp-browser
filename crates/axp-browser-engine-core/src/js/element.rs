@@ -14,8 +14,8 @@ use crate::js::dom_extras::attach_extra_element_apis;
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
 use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::ecmar_rt::{
-    alloc_object_with_proto, arg_bool, arg_str, define_accessor, define_method, dom_exception,
-    get_this_data, get_vm_data, js_bool, js_str, set_vm_data, type_error,
+    alloc_array, alloc_object_with_proto, arg_bool, arg_str, define_accessor, define_method,
+    dom_exception, get_this_data, get_vm_data, js_bool, js_str, set_prop, set_vm_data, type_error,
 };
 use crate::js::events::{
     dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
@@ -144,6 +144,9 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
     attach_element_proto_accessors(vm, element_proto)?;
     attach_extra_element_apis(vm, element_proto)?;
 
+    // HTMLElement.prototype standard on* event handler properties
+    attach_html_element_event_handlers(vm, html_element_proto)?;
+
     let protos = DomPrototypes {
         event_target_proto,
         node_proto,
@@ -154,8 +157,64 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
     Ok(protos)
 }
 
+const STANDARD_EVENT_HANDLER_PROPS: &[&str] = &[
+    "onclick",
+    "ondblclick",
+    "onmousedown",
+    "onmouseup",
+    "onmousemove",
+    "onmouseover",
+    "onmouseout",
+    "onmouseenter",
+    "onmouseleave",
+    "onkeydown",
+    "onkeyup",
+    "onkeypress",
+    "oninput",
+    "onchange",
+    "onsubmit",
+    "onreset",
+    "onfocus",
+    "onblur",
+    "onfocusin",
+    "onfocusout",
+    "onscroll",
+    "onwheel",
+    "onload",
+    "onerror",
+    "onresize",
+    "oncontextmenu",
+    "onpointerdown",
+    "onpointerup",
+    "onpointermove",
+    "ontouchstart",
+    "ontouchmove",
+    "ontouchend",
+    "onanimationend",
+    "ontransitionend",
+    "onhashchange",
+    "onpopstate",
+    "onselectionchange",
+    "oncopy",
+    "oncut",
+    "onpaste",
+];
+
+fn attach_html_element_event_handlers(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    for &name in STANDARD_EVENT_HANDLER_PROPS {
+        set_prop(vm, proto, name, JsValue::null())?;
+    }
+    Ok(())
+}
+
 fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_method(vm, proto, "getAttribute", Box::new(element_get_attribute))?;
+    define_method(
+        vm,
+        proto,
+        "getAttributeNames",
+        Box::new(element_get_attribute_names),
+    )?;
     define_method(vm, proto, "setAttribute", Box::new(element_set_attribute))?;
     define_method(
         vm,
@@ -383,6 +442,26 @@ pub(crate) fn collect_subtree_handles(dom: &SlabDom, root: u32) -> Vec<(u32, u32
         stack.extend(slot.children.iter().copied());
     }
     nodes
+}
+
+fn element_get_attribute_names(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let names: Vec<String> = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .map(|node| node.attrs.iter().map(|(k, _)| k.clone()).collect())
+            .unwrap_or_default()
+    })?;
+    let mut vals = Vec::with_capacity(names.len());
+    for name in names {
+        vals.push(js_str(vm, &name)?);
+    }
+    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
 fn element_get_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

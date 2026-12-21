@@ -373,6 +373,12 @@ pub(crate) fn get_or_create_child_document(
         return Ok(*obj);
     }
     let doc_obj = build_document_object_for(vm, Some(iframe_slot))?;
+    define_method(
+        vm,
+        doc_obj,
+        "importNode",
+        Box::new(crate::js::dom_ranges::document_import_node),
+    )?;
     define_method(vm, doc_obj, "open", Box::new(child_doc_open))?;
     define_method(vm, doc_obj, "write", Box::new(child_doc_write))?;
     define_method(vm, doc_obj, "close", Box::new(child_doc_close))?;

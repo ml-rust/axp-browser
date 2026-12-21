@@ -63,6 +63,7 @@ const EVENT_PROTECTED_KEYS: &[&str] = &[
     "stopImmediatePropagation",
     "preventDefault",
     "initEvent",
+    "initCustomEvent",
 ];
 
 const EVENT_CTORS: &[&str] = &[
@@ -235,6 +236,17 @@ fn event_init_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     Ok(js_undef())
 }
 
+fn event_init_custom_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    event_init_event(vm, this, args)?;
+    let Some(obj) = this.as_handle() else {
+        return Ok(js_undef());
+    };
+    let detail = args.get(3).copied().unwrap_or_else(js_null);
+    let ro = PropertyAttributes::new(false, true, true);
+    let _ = vm.define_property(obj, "detail", detail, ro);
+    Ok(js_undef())
+}
+
 /// Copy non-protected own properties from a caller-provided event object onto the dispatch clone.
 pub(crate) fn copy_custom_event_props(
     vm: &mut Vm,
@@ -375,6 +387,7 @@ pub(crate) fn build_event_object_with_proto(
     )?;
     define_method(vm, ev, "preventDefault", Box::new(event_prevent_default))?;
     define_method(vm, ev, "initEvent", Box::new(event_init_event))?;
+    define_method(vm, ev, "initCustomEvent", Box::new(event_init_custom_event))?;
     Ok(ev)
 }
 

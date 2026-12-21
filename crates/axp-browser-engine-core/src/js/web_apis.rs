@@ -87,7 +87,7 @@ fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|handle| {
         matches!(
             vm.heap.get(handle),
-            Some(HeapObject::Function(_) | HeapObject::NativeFn(_))
+            Some(HeapObject::Function(_) | HeapObject::NativeFn(_) | HeapObject::Proxy(_))
         )
     })
 }

@@ -337,6 +337,14 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         return Ok(js_undef());
     };
     let key = arg_str(vm, args, 1);
+    if matches!(key.as_str(), "window" | "self" | "globalThis") {
+        let receiver = arg(args, 2);
+        return Ok(if receiver.is_undefined() {
+            arg(args, 0)
+        } else {
+            receiver
+        });
+    }
     let val = vm.get_property(arg(args, 0), &key)?;
     if !is_callable(val) {
         return Ok(val);

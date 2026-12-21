@@ -89,6 +89,9 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
             let is_importmap = raw_type.eq_ignore_ascii_case("importmap");
             let is_classic = is_classic_script_type(raw_type);
             let is_defer = slot.attr("defer").is_some();
+            if is_classic && slot.attr("nomodule").is_some() {
+                continue;
+            }
 
             if let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
                 let resolved_url = resolve_url_against_base(base_url, src);
@@ -135,7 +138,11 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
             }
             continue;
         }
-        if matches!(slot.kind, NodeKind::Element { .. } | NodeKind::Document) {
+        if matches!(slot.kind, NodeKind::Element { .. } | NodeKind::Document)
+            && !slot
+                .tag()
+                .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+        {
             for &child in slot.children.iter().rev() {
                 stack.push(child);
             }
@@ -228,16 +235,40 @@ fn collect_nested_iframe_hints(frame: &FrameState, newly_found: &mut Vec<WireSub
     }
 }
 
-/// Scan the DOM for any newly added `<script src>` or `<iframe src>` elements not yet seen.
+/// Scan the live DOM tree (skipping inert `<template>` subtrees and `<script nomodule>`)
+/// for any newly added `<script src>` or `<iframe src>` elements not yet seen.
 fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hints: usize) {
     let mut newly_found = Vec::new();
-    for slot in frame.dom.iter_slots() {
+    let mut stack = vec![frame.dom.document_slot()];
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= 200_000 {
+            break;
+        }
+        let Some(slot) = frame.dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if slot
+            .tag()
+            .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+        {
+            continue;
+        }
+        if matches!(slot.kind, NodeKind::Element { .. } | NodeKind::Document) {
+            for &child in slot.children.iter().rev() {
+                stack.push(child);
+            }
+        }
         let Some(tag) = slot.tag() else {
             continue;
         };
         let is_script = tag.eq_ignore_ascii_case("script");
         let is_iframe = tag.eq_ignore_ascii_case("iframe");
         if !is_script && !is_iframe {
+            continue;
+        }
+        if is_script && slot.attr("nomodule").is_some() {
             continue;
         }
         let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
@@ -354,12 +385,7 @@ impl CoreRenderer {
         let (pending_timers, pending_raf, pending_fetches) = if frame.js_actor.is_some() {
             let origin = normalized_origin(&frame.url);
             let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-            let turn_state = TurnState {
-                dom: std::mem::take(&mut frame.dom),
-                local_storage: std::mem::take(local_storage),
-                session_storage: std::mem::take(&mut frame.session_storage),
-                child_frames: std::mem::take(&mut frame.child_frames),
-            };
+            let turn_state = take_turn_state(frame, local_storage);
             let url = frame.url.clone();
             let raf_mode = frame.js_raf_mode;
             let farbling_seed = frame.js_farbling_seed;
@@ -378,10 +404,7 @@ impl CoreRenderer {
                 ),
                 None => (turn_state, Default::default(), None),
             };
-            frame.dom = returned.dom;
-            *local_storage = returned.local_storage;
-            frame.session_storage = returned.session_storage;
-            frame.child_frames = returned.child_frames;
+            restore_turn_state(frame, local_storage, returned);
             if let Some(error) = err {
                 frame.last_script_error = Some(error.to_string());
             }
@@ -423,12 +446,7 @@ impl CoreRenderer {
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         let origin = normalized_origin(&frame.url);
         let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-        let turn_state = TurnState {
-            dom: std::mem::take(&mut frame.dom),
-            local_storage: std::mem::take(local_storage),
-            session_storage: std::mem::take(&mut frame.session_storage),
-            child_frames: std::mem::take(&mut frame.child_frames),
-        };
+        let turn_state = take_turn_state(frame, local_storage);
         let url = frame.url.clone();
         let epoch = frame.document_epoch;
         let raf_mode = frame.js_raf_mode;
@@ -448,10 +466,7 @@ impl CoreRenderer {
             raf_mode,
             farbling_seed,
         );
-        frame.dom = returned.dom;
-        *local_storage = returned.local_storage;
-        frame.session_storage = returned.session_storage;
-        frame.child_frames = returned.child_frames;
+        restore_turn_state(frame, local_storage, returned);
         if let Some(error) = err {
             frame.last_script_error = Some(error.to_string());
         }
@@ -655,12 +670,7 @@ fn eval_classic_step(
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
     let module_sources = frame.module_sources.clone();
-    let turn_state = TurnState {
-        dom: std::mem::take(&mut frame.dom),
-        local_storage: std::mem::take(local_storage),
-        session_storage: std::mem::take(&mut frame.session_storage),
-        child_frames: std::mem::take(&mut frame.child_frames),
-    };
+    let turn_state = take_turn_state(frame, local_storage);
     let actor = frame
         .js_actor
         .get_or_insert_with(|| JsRealmActor::new(epoch));
@@ -674,19 +684,9 @@ fn eval_classic_step(
         raf_mode,
         farbling_seed,
     );
-    frame.dom = returned.dom;
-    *local_storage = returned.local_storage;
-    frame.session_storage = returned.session_storage;
-    frame.child_frames = returned.child_frames;
+    restore_turn_state(frame, local_storage, returned);
     match result {
-        Ok(outcome) => {
-            apply_turn_side_effects(frame, &outcome);
-            append_pending_fetch_hints(
-                &mut frame.pending_tick_subresources,
-                &outcome.pending_fetches,
-                max_hints,
-            );
-        }
+        Ok(outcome) => finish_turn_outcome(frame, &outcome, max_hints),
         Err(err) => frame.last_script_error = Some(err.to_string()),
     }
 }
@@ -705,12 +705,7 @@ fn eval_module_step(
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
     let module_sources = frame.module_sources.clone();
-    let turn_state = TurnState {
-        dom: std::mem::take(&mut frame.dom),
-        local_storage: std::mem::take(local_storage),
-        session_storage: std::mem::take(&mut frame.session_storage),
-        child_frames: std::mem::take(&mut frame.child_frames),
-    };
+    let turn_state = take_turn_state(frame, local_storage);
     let actor = frame
         .js_actor
         .get_or_insert_with(|| JsRealmActor::new(epoch));
@@ -725,19 +720,11 @@ fn eval_module_step(
         raf_mode,
         farbling_seed,
     );
-    frame.dom = returned.dom;
-    *local_storage = returned.local_storage;
-    frame.session_storage = returned.session_storage;
-    frame.child_frames = returned.child_frames;
+    restore_turn_state(frame, local_storage, returned);
     if let Some(error) = err {
         frame.last_script_error = Some(error.to_string());
     }
-    apply_turn_side_effects(frame, &outcome);
-    append_pending_fetch_hints(
-        &mut frame.pending_tick_subresources,
-        &outcome.pending_fetches,
-        max_hints,
-    );
+    finish_turn_outcome(frame, &outcome, max_hints);
 }
 
 fn dispatch_lifecycle_step(
@@ -747,18 +734,16 @@ fn dispatch_lifecycle_step(
     fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
     local_storage: &mut HashMap<String, String>,
 ) {
-    let Some(actor) = frame.js_actor.as_mut() else {
-        return;
-    };
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
     let module_sources = frame.module_sources.clone();
-    let turn_state = TurnState {
-        dom: std::mem::take(&mut frame.dom),
-        local_storage: std::mem::take(local_storage),
-        session_storage: std::mem::take(&mut frame.session_storage),
-        child_frames: std::mem::take(&mut frame.child_frames),
+    if frame.js_actor.is_none() {
+        return;
+    }
+    let turn_state = take_turn_state(frame, local_storage);
+    let Some(actor) = frame.js_actor.as_mut() else {
+        return;
     };
     let (returned, outcome, err) = actor.dispatch_lifecycle(
         turn_state,
@@ -769,14 +754,42 @@ fn dispatch_lifecycle_step(
         raf_mode,
         farbling_seed,
     );
+    restore_turn_state(frame, local_storage, returned);
+    if let Some(error) = err {
+        frame.last_script_error = Some(error.to_string());
+    }
+    finish_turn_outcome(frame, &outcome, max_hints);
+}
+
+fn take_turn_state(
+    frame: &mut FrameState,
+    local_storage: &mut HashMap<String, String>,
+) -> TurnState {
+    TurnState {
+        dom: std::mem::take(&mut frame.dom),
+        local_storage: std::mem::take(local_storage),
+        session_storage: std::mem::take(&mut frame.session_storage),
+        child_frames: std::mem::take(&mut frame.child_frames),
+    }
+}
+
+fn restore_turn_state(
+    frame: &mut FrameState,
+    local_storage: &mut HashMap<String, String>,
+    returned: TurnState,
+) {
     frame.dom = returned.dom;
     *local_storage = returned.local_storage;
     frame.session_storage = returned.session_storage;
     frame.child_frames = returned.child_frames;
-    if let Some(error) = err {
-        frame.last_script_error = Some(error.to_string());
-    }
-    apply_turn_side_effects(frame, &outcome);
+}
+
+fn finish_turn_outcome(
+    frame: &mut FrameState,
+    outcome: &crate::js::JsRunOutcome,
+    max_hints: usize,
+) {
+    apply_turn_side_effects(frame, outcome);
     append_pending_fetch_hints(
         &mut frame.pending_tick_subresources,
         &outcome.pending_fetches,

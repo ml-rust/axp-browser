@@ -519,92 +519,32 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 }
 
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
-    define_method(
-        vm,
-        doc_obj,
-        "getElementById",
-        Box::new(document_get_element_by_id),
-    )?;
-    define_method(
-        vm,
-        doc_obj,
-        "getElementsByTagName",
-        Box::new(document_get_elements_by_tag_name),
-    )?;
-    define_method(
-        vm,
-        doc_obj,
-        "getElementsByClassName",
-        Box::new(document_get_elements_by_class_name),
-    )?;
-    define_method(
-        vm,
-        doc_obj,
-        "querySelector",
-        Box::new(document_query_selector),
-    )?;
-    define_method(
-        vm,
-        doc_obj,
-        "querySelectorAll",
-        Box::new(document_query_selector_all),
-    )?;
-    define_method(
-        vm,
-        doc_obj,
-        "createElement",
-        Box::new(document_create_element),
-    )?;
-    define_method(
-        vm,
-        doc_obj,
-        "createElementNS",
-        Box::new(document_create_element_ns),
-    )?;
-    define_method(
-        vm,
-        doc_obj,
-        "createTextNode",
-        Box::new(document_create_text_node),
-    )?;
-    define_method(
-        vm,
-        doc_obj,
-        "createComment",
-        Box::new(document_create_comment),
-    )?;
-    define_method(vm, doc_obj, "createEvent", Box::new(document_create_event))?;
-    define_method(
-        vm,
-        doc_obj,
-        "createDocumentFragment",
-        Box::new(document_create_document_fragment),
-    )?;
-    define_method(vm, doc_obj, "createRange", Box::new(document_create_range))?;
-    define_method(
-        vm,
-        doc_obj,
-        "createTreeWalker",
-        Box::new(document_create_tree_walker),
-    )?;
-    define_method(
-        vm,
-        doc_obj,
-        "elementFromPoint",
-        Box::new(document_element_from_point),
-    )?;
-    define_method(
-        vm,
-        doc_obj,
-        "addEventListener",
-        Box::new(document_add_event_listener),
-    )?;
-    define_method(
-        vm,
-        doc_obj,
-        "removeEventListener",
-        Box::new(document_remove_event_listener),
-    )?;
+    type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+    let methods: [(&str, DocMethod); 17] = [
+        ("getElementById", document_get_element_by_id),
+        ("getElementsByTagName", document_get_elements_by_tag_name),
+        (
+            "getElementsByClassName",
+            document_get_elements_by_class_name,
+        ),
+        ("querySelector", document_query_selector),
+        ("querySelectorAll", document_query_selector_all),
+        ("createElement", document_create_element),
+        ("createElementNS", document_create_element_ns),
+        ("createTextNode", document_create_text_node),
+        ("createComment", document_create_comment),
+        ("createEvent", document_create_event),
+        ("createDocumentFragment", document_create_document_fragment),
+        ("importNode", crate::js::dom_ranges::document_import_node),
+        ("createRange", document_create_range),
+        ("createTreeWalker", document_create_tree_walker),
+        ("elementFromPoint", document_element_from_point),
+        ("addEventListener", document_add_event_listener),
+        ("removeEventListener", document_remove_event_listener),
+    ];
+    for (name, f) in methods {
+        define_method(vm, doc_obj, name, Box::new(f))?;
+    }
     Ok(())
 }
 
@@ -721,12 +661,17 @@ fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let tag = read_str_arg(vm, args, 0).to_ascii_lowercase();
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&tag, max_bytes, "tag name")?;
-    alloc_dom_node(
+    let is_custom = tag.contains('-');
+    let el = alloc_dom_node(
         vm,
         doc_id,
         NodeKind::Element { tag },
         "createElement limit exceeded",
-    )
+    )?;
+    if is_custom && let Some(h) = crate::js::element::read_handle_from_value(vm, el) {
+        crate::js::dom_constructors::try_upgrade_custom_element(vm, h)?;
+    }
+    Ok(el)
 }
 
 fn document_create_text_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

@@ -107,7 +107,7 @@ pub(crate) fn element_add_event_listener(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+    let event_type = arg_str(vm, args, 0);
     let (max_string, max_total, max_per_el) = with_bridge(vm, |state| {
         (
             state.limits.max_string_bytes,
@@ -154,7 +154,7 @@ pub(crate) fn element_remove_event_listener(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+    let event_type = arg_str(vm, args, 0);
     let callback = arg(args, 1);
     if callback.as_handle().is_none() {
         return Ok(js_undef());
@@ -469,12 +469,12 @@ pub(crate) fn element_dispatch_event(
     let (event_type, bubbles, cancelable) = match source_obj {
         Some(obj) => {
             let type_val = get_prop(vm, obj, "type")?;
-            let name = vm.format_value(type_val).to_ascii_lowercase();
+            let name = vm.format_value(type_val);
             let bubbles = get_prop(vm, obj, "bubbles").is_ok_and(|v| vm.is_truthy(v));
             let cancelable = get_prop(vm, obj, "cancelable").is_ok_and(|v| vm.is_truthy(v));
             (name, bubbles, cancelable)
         }
-        None => (vm.format_value(first).to_ascii_lowercase(), false, false),
+        None => (vm.format_value(first), false, false),
     };
     let entered = with_bridge(vm, |state| {
         if state.event_dispatch_depth >= state.limits.max_event_dispatch_depth {
