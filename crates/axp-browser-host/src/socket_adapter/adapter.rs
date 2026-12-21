@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use axp_browser_ipc::{
     FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError,
@@ -82,6 +82,7 @@ pub struct SocketPairAdapter {
     pub(super) next_stream_id: AtomicU64,
     pub(super) subresource_errors: AtomicU64,
     pub(super) storage_errors: AtomicU64,
+    last_http_status: AtomicU16,
     pub(super) bench_mode: AtomicBool,
     writer: Arc<Mutex<FramedWriter>>,
     pending: Arc<Mutex<PendingState>>,
@@ -143,8 +144,7 @@ impl SocketPairAdapter {
             browser_headers,
             cookie_jar,
         );
-        let fetch_https = !allow_loopback || proxy_url.is_some();
-        Self::build_with_net_client(transport, client, fetch_https)
+        Self::build_with_net_client(transport, client, true)
     }
 
     /// Set the ephemeral profile ID used for cookie partitioning when no persistent
@@ -178,6 +178,7 @@ impl SocketPairAdapter {
             next_stream_id: AtomicU64::new(1),
             subresource_errors: AtomicU64::new(0),
             storage_errors: AtomicU64::new(0),
+            last_http_status: AtomicU16::new(0),
             bench_mode: AtomicBool::new(false),
             writer: Arc::new(Mutex::new(writer)),
             pending,
@@ -287,6 +288,13 @@ impl SocketPairAdapter {
         self.storage_errors.load(Ordering::Relaxed)
     }
 
+    /// Return the HTTP status code of the most recent document fetch, if any.
+    #[must_use]
+    pub fn last_http_status(&self) -> Option<u16> {
+        let status = self.last_http_status.load(Ordering::Relaxed);
+        (status != 0).then_some(status)
+    }
+
     /// Push a host-fetched subresource response over the live IPC transport in bounded chunks.
     pub async fn push_subresource(
         &self,
@@ -366,10 +374,20 @@ impl SocketPairAdapter {
 
     async fn fetch_html_for_url(&self, url: &str) -> Result<Option<String>, HostError> {
         if !should_fetch_url(url, self.fetch_https) {
+            self.last_http_status.store(0, Ordering::Relaxed);
             return Ok(None);
         }
         let client = require_network_client(&self.net_client)?;
-        fetch_document_html(client, url, self.fetch_https, &self.profile_id).await
+        match fetch_document_html(client, url, self.fetch_https, &self.profile_id).await? {
+            Some(doc) => {
+                self.last_http_status.store(doc.status, Ordering::Relaxed);
+                Ok(Some(doc.html))
+            }
+            None => {
+                self.last_http_status.store(0, Ordering::Relaxed);
+                Ok(None)
+            }
+        }
     }
 
     pub(super) async fn call(&self, command: HostToRenderer) -> Result<RendererToHost, HostError> {
@@ -1449,5 +1467,48 @@ mod tests {
                 ("initial".to_owned(), "2".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn allow_loopback_with_cookie_jar_keeps_https_enabled_and_records_status() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind challenge listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = "<!DOCTYPE html><html><title>Just a moment...</title></html>";
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let jar = Arc::new(Mutex::new(CookieJar::new()));
+        let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter =
+            SocketPairAdapter::with_cookie_jar_and_options(host_transport, true, jar, None, false);
+        assert!(
+            adapter.fetch_https,
+            "allow_loopback must not disable https://"
+        );
+        assert_eq!(adapter.last_http_status(), None);
+
+        let url = format!("http://{addr}/challenge");
+        let child_task = tokio::spawn(run_fake_child(child_transport, url.clone(), 0, true));
+        let _ = adapter
+            .open_url(1, &url)
+            .await
+            .expect("403 HTML passthrough");
+        assert_eq!(adapter.last_http_status(), Some(403));
+
+        drop(adapter);
+        let _ = child_task.await;
+        server.abort();
     }
 }

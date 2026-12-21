@@ -36,6 +36,12 @@ const CORS_SAFELISTED_RESPONSE_HEADERS: &[&str] = &[
     "pragma",
 ];
 
+#[derive(Debug)]
+pub(crate) struct FetchedDocument {
+    pub(crate) html: String,
+    pub(crate) status: u16,
+}
+
 pub(crate) struct FetchedSubresource {
     pub(crate) kind: WireSubresourceKind,
     pub(crate) raw_url: String,
@@ -124,7 +130,7 @@ pub(crate) async fn fetch_document_html(
     url: &str,
     fetch_https: bool,
     profile_id: &str,
-) -> Result<Option<String>, HostError> {
+) -> Result<Option<FetchedDocument>, HostError> {
     if !should_fetch_url(url, fetch_https) {
         return Ok(None);
     }
@@ -151,7 +157,10 @@ pub(crate) async fn fetch_document_html(
     let html = std::str::from_utf8(&resp.body)
         .map_err(|e| net_err(format!("invalid UTF-8 in HTTP response: {e}")))?
         .to_owned();
-    Ok(Some(html))
+    Ok(Some(FetchedDocument {
+        html,
+        status: resp.status,
+    }))
 }
 
 pub(crate) async fn execute_host_post(
@@ -1142,10 +1151,13 @@ mod tests {
         let page_url = format!("{origin}/page");
         let post_url = format!("{origin}/submit");
 
-        let html = fetch_document_html(&client, &page_url, false, "ephemeral-prof")
+        let doc = fetch_document_html(&client, &page_url, false, "ephemeral-prof")
             .await
             .expect("fetch document");
-        assert_eq!(html.as_deref(), Some("ok"));
+        assert_eq!(
+            doc.as_ref().map(|d| (d.status, d.html.as_str())),
+            Some((200, "ok"))
+        );
 
         let hints = vec![WireSubresourceHint::get(
             WireSubresourceKind::Stylesheet,
@@ -1750,10 +1762,13 @@ mod tests {
         let client =
             build_loopback_network_client_with_jar(Arc::clone(&jar)).expect("loopback client");
         let origin = format!("http://{addr}");
-        let html = fetch_document_html(&client, &format!("{origin}/set"), false, "default")
+        let doc = fetch_document_html(&client, &format!("{origin}/set"), false, "default")
             .await
             .expect("fetch set-cookie page");
-        assert_eq!(html.as_deref(), Some("ok"));
+        assert_eq!(
+            doc.as_ref().map(|d| (d.status, d.html.as_str())),
+            Some((200, "ok"))
+        );
 
         let hints = vec![
             WireSubresourceHint {
@@ -2066,20 +2081,22 @@ mod tests {
         });
 
         let client = build_loopback_network_client().expect("loopback client");
-        for (path, expected_substr) in [
-            ("/403-html", "Just a moment..."),
-            ("/429-html", "cf-turnstile"),
-            ("/503-html", "challenges.cloudflare.com"),
-            ("/403-cf-mitigated", "Just a moment"),
+        for (path, expected_status, expected_substr) in [
+            ("/403-html", 403, "Just a moment..."),
+            ("/429-html", 429, "cf-turnstile"),
+            ("/503-html", 503, "challenges.cloudflare.com"),
+            ("/403-cf-mitigated", 403, "Just a moment"),
         ] {
             let url = format!("http://{addr}{path}");
-            let html = fetch_document_html(&client, &url, false, "default")
+            let doc = fetch_document_html(&client, &url, false, "default")
                 .await
                 .unwrap_or_else(|e| panic!("expected pass-through for {path}, got error: {e}"))
-                .expect("expected Some(html)");
+                .expect("expected Some(doc)");
+            assert_eq!(doc.status, expected_status, "wrong status for {path}");
             assert!(
-                html.contains(expected_substr),
-                "response for {path} missing `{expected_substr}`: {html}"
+                doc.html.contains(expected_substr),
+                "response for {path} missing `{expected_substr}`: {}",
+                doc.html
             );
         }
 
