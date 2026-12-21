@@ -460,6 +460,8 @@ const SHARED_WINDOW_PROPS: &[&str] = &[
     "queueMicrotask",
     "structuredClone",
     "scrollTo",
+    "scrollBy",
+    "scroll",
     "postMessage",
     "history",
     "Image",

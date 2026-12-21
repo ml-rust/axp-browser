@@ -143,7 +143,10 @@ fn attach_layout_and_relation_accessors(vm: &mut Vm, proto: Handle) -> EcmaResul
 fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_stateless_method(vm, proto, "focus", el_noop)?;
     define_stateless_method(vm, proto, "blur", el_noop)?;
-    define_method(vm, proto, "scrollIntoView", Box::new(el_noop))?;
+    define_stateless_method(vm, proto, "scrollIntoView", el_noop)?;
+    define_stateless_method(vm, proto, "scrollTo", el_noop)?;
+    define_stateless_method(vm, proto, "scrollBy", el_noop)?;
+    define_stateless_method(vm, proto, "scroll", el_noop)?;
     define_stateless_method(vm, proto, "replaceChild", el_replace_child)?;
     define_method(vm, proto, "insertRow", Box::new(el_insert_row))?;
     define_method(vm, proto, "insertCell", Box::new(el_insert_cell))?;

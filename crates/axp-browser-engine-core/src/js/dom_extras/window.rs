@@ -59,6 +59,14 @@ pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<(
         "getComputedStyle",
         Box::new(|vm, args| window_get_computed_style(vm, js_undef(), args)),
     )?;
+    for name in ["scrollTo", "scrollBy", "scroll"] {
+        if get_prop(vm, window, name).is_ok_and(|v| v.is_undefined()) {
+            define_method(vm, window, name, Box::new(console_noop))?;
+        }
+        if vm.get_global(name).is_none_or(|v| v.is_undefined()) {
+            vm.register_host_fn(name, Box::new(|_vm, _args| Ok(js_undef())))?;
+        }
+    }
 
     let w = js_num(DEFAULT_VIEWPORT_WIDTH);
     let h = js_num(DEFAULT_VIEWPORT_HEIGHT);
