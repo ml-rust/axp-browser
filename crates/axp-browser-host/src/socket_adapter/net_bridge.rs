@@ -140,7 +140,9 @@ pub(crate) async fn fetch_document_html(
         .send_deduped_get(key, request)
         .await
         .map_err(|e| net_err(e.to_string()))?;
-    if resp.status >= 400 {
+    if resp.status >= 400
+        && !is_passthrough_challenge_response(resp.status, &resp.headers, &resp.body)
+    {
         return Err(net_err(format!(
             "HTTP status {} for {}",
             resp.status, resp.final_url
@@ -703,6 +705,51 @@ pub(crate) fn build_subresource_headers(
         }
     }
     headers
+}
+
+const MAX_CHALLENGE_SNIFF_BYTES: usize = 4096;
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn body_looks_like_challenge_or_html(body: &[u8]) -> bool {
+    const MARKERS: &[&[u8]] = &[
+        b"<html",
+        b"<!doctype html",
+        b"cf-turnstile",
+        b"just a moment",
+        b"challenges.cloudflare.com",
+        b"g-recaptcha",
+        b"hcaptcha",
+        b"px-captcha",
+        b"datadome",
+    ];
+    let prefix = &body[..body.len().min(MAX_CHALLENGE_SNIFF_BYTES)];
+    MARKERS
+        .iter()
+        .any(|marker| contains_ascii_ignore_case(prefix, marker))
+}
+
+fn is_passthrough_challenge_response(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> bool {
+    if !matches!(status, 403 | 429 | 503) || body.is_empty() {
+        return false;
+    }
+    let has_html_ct = response_content_type(headers).is_some_and(|ct| {
+        let bytes = ct.as_bytes();
+        contains_ascii_ignore_case(bytes, b"text/html")
+            || contains_ascii_ignore_case(bytes, b"application/xhtml+xml")
+    });
+    let has_cf_mitigated = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("cf-mitigated"));
+    (has_html_ct || has_cf_mitigated) && body_looks_like_challenge_or_html(body)
 }
 
 fn response_content_type(headers: &[(String, String)]) -> Option<&str> {
@@ -1953,5 +2000,100 @@ mod tests {
         assert!(opt_allow.is_some() && del_allow.is_some() && opt_allow < del_allow);
         assert!(log.iter().any(|e| e == "OPTIONS /deny"));
         assert!(!log.iter().any(|e| e == "DELETE /deny"));
+    }
+
+    #[tokio::test]
+    async fn fetch_document_html_passes_through_challenge_statuses_and_rejects_others() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind challenge listener");
+        let addr = listener.local_addr().expect("challenge addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let raw = read_full_http_request(&mut stream).await;
+                    let req = String::from_utf8_lossy(&raw);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, headers, body) = match path {
+                        "/403-html" => (
+                            "403 Forbidden",
+                            "Content-Type: text/html; charset=utf-8\r\n",
+                            "<!DOCTYPE html><html><title>Just a moment...</title></html>",
+                        ),
+                        "/429-html" => (
+                            "429 Too Many Requests",
+                            "Content-Type: application/xhtml+xml\r\n",
+                            "<html><body><div class=\"cf-turnstile\"></div></body></html>",
+                        ),
+                        "/503-html" => (
+                            "503 Service Unavailable",
+                            "Content-Type: text/html\r\n",
+                            "<html><body>Checking via challenges.cloudflare.com</body></html>",
+                        ),
+                        "/403-cf-mitigated" => (
+                            "403 Forbidden",
+                            "Cf-Mitigated: challenge\r\n",
+                            "Just a moment while we check your browser",
+                        ),
+                        "/404-html" => (
+                            "404 Not Found",
+                            "Content-Type: text/html\r\n",
+                            "<!DOCTYPE html><html><body>Not found</body></html>",
+                        ),
+                        "/403-plain" => (
+                            "403 Forbidden",
+                            "Content-Type: text/plain\r\n",
+                            "<html><body>forbidden</body></html>",
+                        ),
+                        "/403-empty" => ("403 Forbidden", "Content-Type: text/html\r\n", ""),
+                        "/403-forbidden-only" => {
+                            ("403 Forbidden", "Content-Type: text/html\r\n", "forbidden")
+                        }
+                        _ => ("404 Not Found", "Content-Type: text/plain\r\n", "missing"),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        for (path, expected_substr) in [
+            ("/403-html", "Just a moment..."),
+            ("/429-html", "cf-turnstile"),
+            ("/503-html", "challenges.cloudflare.com"),
+            ("/403-cf-mitigated", "Just a moment"),
+        ] {
+            let url = format!("http://{addr}{path}");
+            let html = fetch_document_html(&client, &url, false, "default")
+                .await
+                .unwrap_or_else(|e| panic!("expected pass-through for {path}, got error: {e}"))
+                .expect("expected Some(html)");
+            assert!(
+                html.contains(expected_substr),
+                "response for {path} missing `{expected_substr}`: {html}"
+            );
+        }
+
+        for path in [
+            "/404-html",
+            "/403-plain",
+            "/403-empty",
+            "/403-forbidden-only",
+        ] {
+            let url = format!("http://{addr}{path}");
+            let err = fetch_document_html(&client, &url, false, "default").await;
+            assert!(err.is_err(), "expected Err for {path}, got: {err:?}");
+        }
+
+        server.abort();
     }
 }
