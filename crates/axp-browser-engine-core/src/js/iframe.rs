@@ -74,6 +74,22 @@ impl HostData for DocumentHandle {
     }
 }
 
+/// Resolve a JS `Document` (`DocumentHandle`) to the live document-root [`ElementHandle`].
+#[must_use]
+pub(crate) fn document_element_handle(vm: &Vm, this: JsValue) -> Option<ElementHandle> {
+    let doc_id = get_this_data::<DocumentHandle>(vm, this)?.doc_id;
+    with_doc_dom(vm, doc_id, |state| {
+        let slot = state.dom.document_slot();
+        state.dom.get(slot).map(|node| ElementHandle {
+            slot,
+            generation: node.generation,
+            doc_id,
+        })
+    })
+    .ok()
+    .flatten()
+}
+
 /// Native object data attached to every child `window` and `location` object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChildWindowHandle {

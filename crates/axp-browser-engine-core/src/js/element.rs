@@ -283,10 +283,12 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
     Ok(obj)
 }
 
-/// Read an [`ElementHandle`] attached to `this` via [`HostData`].
+/// Read an [`ElementHandle`] (or `DocumentHandle`) attached to `this` via [`HostData`].
 #[must_use]
 pub(crate) fn read_element_handle(vm: &Vm, this: JsValue) -> Option<ElementHandle> {
-    get_this_data::<ElementHandle>(vm, this).cloned()
+    get_this_data::<ElementHandle>(vm, this)
+        .cloned()
+        .or_else(|| crate::js::iframe::document_element_handle(vm, this))
 }
 
 /// Alias for [`read_element_handle`] for ergonomics across DOM modules.
