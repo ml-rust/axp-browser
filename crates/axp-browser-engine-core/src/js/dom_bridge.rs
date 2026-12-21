@@ -515,7 +515,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 18] = [
+    let methods: [(&str, DocMethod); 19] = [
         ("getElementById", document_get_element_by_id),
         ("getElementsByTagName", document_get_elements_by_tag_name),
         (
@@ -534,6 +534,7 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("createRange", document_create_range),
         ("createTreeWalker", document_create_tree_walker),
         ("getSelection", document_get_selection),
+        ("hasFocus", document_has_focus),
         ("elementFromPoint", document_element_from_point),
         ("addEventListener", document_add_event_listener),
         ("removeEventListener", document_remove_event_listener),
@@ -542,6 +543,10 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         define_stateless_method(vm, doc_obj, name, f)?;
     }
     Ok(())
+}
+
+fn document_has_focus(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(JsValue::from_bool(true))
 }
 
 fn document_get_selection(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

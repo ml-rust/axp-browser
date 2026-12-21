@@ -8,8 +8,8 @@ use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 use crate::dom::NO_NODE;
 use crate::js::dom_bridge::{check_string_limit, get_cached_element_wrapper, with_bridge};
 use crate::js::ecmar_rt::{
-    arg, arg_str, dom_exception, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_str,
-    js_undef, range_error, type_error,
+    arg, arg_str, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_undef, range_error,
+    type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_element_handle, require_live_handle,
@@ -22,7 +22,6 @@ pub(crate) use crate::js::event_ctors::{document_create_event, install_event_con
 use crate::js::iframe::{get_or_create_child_document, get_or_create_child_window, with_doc_dom};
 use crate::js::iframe_lifecycle::{restore_window_globals, swap_window_globals};
 use crate::js::iframe_nav::wrap_frame_window_proxy;
-use crate::js::observer::record_attribute_mutation;
 
 const MAX_PARENT_HOPS: usize = 512;
 const EVENT_PHASE_CAPTURING: u8 = 1;
@@ -140,7 +139,10 @@ fn plain_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     })?;
     check_string_limit(&event_type, max_string, "event type")?;
     let callback = arg(args, 1);
-    if !is_callable(callback) {
+    if callback.is_nullish() {
+        return Ok(js_undef());
+    }
+    if !is_valid_listener(callback) {
         return Err(type_error("addEventListener requires a callable listener"));
     }
     let (capture, once) = parse_listener_options(vm, arg(args, 2));
@@ -325,7 +327,10 @@ pub(crate) fn add_handle_listener(
     })?;
     check_string_limit(&event_type, max_string, "event type")?;
     let callback = arg(args, 1);
-    if !is_callable(callback) {
+    if callback.is_nullish() {
+        return Ok(js_undef());
+    }
+    if !is_valid_listener(callback) {
         return Err(type_error("addEventListener requires a callable listener"));
     }
     let (capture, once) = parse_listener_options(vm, arg(args, 2));
@@ -466,6 +471,27 @@ fn snapshot_listeners(
         .collect()
 }
 
+fn is_valid_listener(v: JsValue) -> bool {
+    is_callable(v) || v.as_handle().is_some_and(|h| h.kind() == HeapKind::Object)
+}
+
+fn invoke_event_listener(
+    vm: &mut Vm,
+    listener: JsValue,
+    target: JsValue,
+    event_val: JsValue,
+) -> EcmaResult<()> {
+    if is_callable(listener) {
+        let _ = vm.call_value(listener, target, &[event_val])?;
+    } else if let Some(h) = listener.as_handle() {
+        let he = get_prop(vm, h, "handleEvent")?;
+        if is_callable(he) {
+            let _ = vm.call_value(he, listener, &[event_val])?;
+        }
+    }
+    Ok(())
+}
+
 fn remove_listener_by_id(id: u64, vm: &mut Vm) {
     let root = if let Some(store) = get_vm_data_mut::<ListenerStore>(vm) {
         if let Some(pos) = store.entries.iter().position(|e| e.id == id) {
@@ -528,7 +554,7 @@ fn invoke_node_listeners(
         if once {
             remove_listener_by_id(id, vm);
         }
-        let _ = vm.call_value(callback, current_target, &[event_val])?;
+        invoke_event_listener(vm, callback, current_target, event_val)?;
     }
     if let Some(handler) = inline_handler {
         let (_, stop_immediate, _) = event_flags(vm, event_obj);
@@ -702,95 +728,9 @@ pub(crate) fn element_dispatch_event(
     Ok(js_bool(!result?))
 }
 
-/// Native getter for `element.contentEditable`.
-pub(crate) fn element_get_content_editable(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let val = with_doc_dom(vm, handle.doc_id, |state| {
-        let raw = state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.attr("contenteditable"));
-        match raw.map(str::to_ascii_lowercase).as_deref() {
-            Some("") | Some("true") => "true",
-            Some("plaintext-only") => "plaintext-only",
-            Some("false") => "false",
-            _ => "inherit",
-        }
-    })?;
-    js_str(vm, val)
-}
-
-/// Native setter for `element.contentEditable`.
-pub(crate) fn element_set_content_editable(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let raw = arg_str(vm, args, 0).to_ascii_lowercase();
-    let normalized = match raw.as_str() {
-        "true" | "false" | "plaintext-only" | "inherit" => raw,
-        _ => {
-            return Err(dom_exception(
-                "SyntaxError",
-                &format!("invalid contentEditable value `{raw}`"),
-            ));
-        }
-    };
-    let changed = with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
-            if normalized == "inherit" {
-                node.remove_attr("contenteditable");
-            } else {
-                node.set_attr("contenteditable", normalized);
-            }
-            state.dom_mutated = true;
-            return true;
-        }
-        false
-    })?;
-    if changed {
-        record_attribute_mutation(vm, handle, "contenteditable");
-    }
-    Ok(js_undef())
-}
-
-/// Native getter for `element.isContentEditable` with ancestor inheritance.
-pub(crate) fn element_is_content_editable(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let editable = with_doc_dom(vm, handle.doc_id, |state| {
-        let mut cur = handle.slot;
-        let mut hops = 0usize;
-        while cur != NO_NODE && hops < MAX_PARENT_HOPS {
-            let Some(node) = state.dom.get(cur) else {
-                break;
-            };
-            if let Some(raw) = node.attr("contenteditable") {
-                let lower = raw.to_ascii_lowercase();
-                if lower.is_empty() || lower == "true" || lower == "plaintext-only" {
-                    return true;
-                }
-                if lower == "false" {
-                    return false;
-                }
-            }
-            cur = node.parent;
-            hops = hops.saturating_add(1);
-        }
-        false
-    })?;
-    Ok(js_bool(editable))
-}
+pub(crate) use crate::js::dom_extras::{
+    element_get_content_editable, element_is_content_editable, element_set_content_editable,
+};
 
 #[cfg(test)]
 mod tests {

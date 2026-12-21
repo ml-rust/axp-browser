@@ -8,7 +8,7 @@ use crate::js::dom_bridge::{
     build_document_object_for, check_string_limit, read_str_arg, with_bridge,
 };
 use crate::js::ecmar_rt::{
-    alloc_array, arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_num, js_undef,
+    alloc_array, arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_num, js_str, js_undef,
     range_error,
 };
 use crate::js::element::{
@@ -441,6 +441,96 @@ pub(super) fn el_insert_adjacent_html(
         st.dom_mutated = true;
     })?;
     Ok(js_undef())
+}
+
+/// Native getter for `element.contentEditable`.
+pub(crate) fn element_get_content_editable(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = with_doc_dom(vm, handle.doc_id, |state| {
+        let raw = state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|node| node.attr("contenteditable"));
+        match raw.map(str::to_ascii_lowercase).as_deref() {
+            Some("") | Some("true") => "true",
+            Some("plaintext-only") => "plaintext-only",
+            Some("false") => "false",
+            _ => "inherit",
+        }
+    })?;
+    js_str(vm, val)
+}
+
+/// Native setter for `element.contentEditable`.
+pub(crate) fn element_set_content_editable(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let raw = arg_str(vm, args, 0).to_ascii_lowercase();
+    let normalized = match raw.as_str() {
+        "true" | "false" | "plaintext-only" | "inherit" => raw,
+        _ => {
+            return Err(dom_exception(
+                "SyntaxError",
+                &format!("invalid contentEditable value `{raw}`"),
+            ));
+        }
+    };
+    let changed = with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+        {
+            if normalized == "inherit" {
+                node.remove_attr("contenteditable");
+            } else {
+                node.set_attr("contenteditable", normalized);
+            }
+            state.dom_mutated = true;
+            return true;
+        }
+        false
+    })?;
+    if changed {
+        crate::js::observer::record_attribute_mutation(vm, handle, "contenteditable");
+    }
+    Ok(js_undef())
+}
+
+/// Native getter for `element.isContentEditable` with ancestor inheritance.
+pub(crate) fn element_is_content_editable(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let editable = with_doc_dom(vm, handle.doc_id, |state| {
+        let mut cur = handle.slot;
+        let mut hops = 0usize;
+        while cur != NO_NODE && hops < 256 {
+            let Some(node) = state.dom.get(cur) else {
+                break;
+            };
+            if let Some(raw) = node.attr("contenteditable") {
+                let lower = raw.to_ascii_lowercase();
+                if lower.is_empty() || lower == "true" || lower == "plaintext-only" {
+                    return true;
+                }
+                if lower == "false" {
+                    return false;
+                }
+            }
+            cur = node.parent;
+            hops = hops.saturating_add(1);
+        }
+        false
+    })?;
+    Ok(js_bool(editable))
 }
 
 #[cfg(test)]
