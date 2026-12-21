@@ -34,7 +34,7 @@ pub use masking::{
 };
 pub use png_encode::{
     DEFAULT_CAPTURE_MAX_SIDE, HARD_CAPTURE_MAX_SIDE, MAX_ENCODED_CAPTURE_BYTES, crop_rgba,
-    downscale_rgba_max_side, downscale_rgba_max_side_cow, encode_rgba_png,
+    decode_rgba_png, downscale_rgba_max_side, downscale_rgba_max_side_cow, encode_rgba_png,
 };
 pub use pool::{FrameBufferPool, blit_damage_rgba};
 pub use remote::{

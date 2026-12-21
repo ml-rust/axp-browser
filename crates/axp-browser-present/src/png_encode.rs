@@ -4,11 +4,13 @@
 //! safely run inside the host process after mandatory `mask_rgba_for_agent` redaction.
 
 use std::borrow::Cow;
-use std::io::Write;
+use std::io::{Read, Write};
 
 use flate2::Compression;
+use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 
+use crate::capture::validate_canvas_budget;
 use crate::error::PresentError;
 use crate::surface::DamageRect;
 
@@ -235,6 +237,136 @@ pub fn encode_rgba_png(
     Ok(out)
 }
 
+/// Decode a non-interlaced 8-bit RGBA PNG produced by [`encode_rgba_png`].
+///
+/// Validates chunk CRCs, `IHDR` metadata, canvas byte budget, and zlib-compressed
+/// filter-0 scanlines without external image decoder dependencies.
+pub fn decode_rgba_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), PresentError> {
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return Err(PresentError::InvalidRegion {
+            detail: "invalid PNG signature".to_owned(),
+        });
+    }
+    let mut pos = PNG_SIGNATURE.len();
+    let mut dims: Option<(u32, u32)> = None;
+    let mut idat = Vec::new();
+    let mut saw_iend = false;
+
+    while pos < bytes.len() {
+        let (chunk_type, data, next_pos) = read_png_chunk(bytes, pos)?;
+        pos = next_pos;
+        match &chunk_type {
+            b"IHDR" => dims = Some(parse_rgba_ihdr(data)?),
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => {
+                saw_iend = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if !saw_iend {
+        return Err(PresentError::InvalidRegion {
+            detail: "PNG missing IEND chunk".to_owned(),
+        });
+    }
+    let (width, height) = dims.ok_or_else(|| PresentError::InvalidRegion {
+        detail: "PNG missing IHDR chunk".to_owned(),
+    })?;
+    let rgba_len = validate_canvas_budget(width, height)? as usize;
+    let row_bytes = (width as usize) * 4;
+    let expected_raw = (row_bytes + 1)
+        .checked_mul(height as usize)
+        .ok_or_else(|| PresentError::InvalidRegion {
+            detail: "PNG scanline byte count overflow".to_owned(),
+        })?;
+    let mut raw = Vec::with_capacity(expected_raw);
+    ZlibDecoder::new(idat.as_slice())
+        .take((expected_raw as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|err| PresentError::Io(err.to_string()))?;
+    if raw.len() != expected_raw {
+        return Err(PresentError::InvalidBufferSize {
+            expected: expected_raw,
+            actual: raw.len(),
+        });
+    }
+    let mut rgba = Vec::with_capacity(rgba_len);
+    for row in raw.chunks_exact(row_bytes + 1) {
+        let Some((&filter, pixels)) = row.split_first() else {
+            return Err(PresentError::InvalidRegion {
+                detail: "empty PNG scanline".to_owned(),
+            });
+        };
+        if filter != 0 {
+            return Err(PresentError::InvalidRegion {
+                detail: format!("unsupported PNG scanline filter {filter}"),
+            });
+        }
+        rgba.extend_from_slice(pixels);
+    }
+    Ok((width, height, rgba))
+}
+
+fn read_png_chunk(bytes: &[u8], pos: usize) -> Result<([u8; 4], &[u8], usize), PresentError> {
+    let header = bytes
+        .get(pos..pos + 8)
+        .ok_or_else(|| PresentError::InvalidRegion {
+            detail: "truncated PNG chunk header".to_owned(),
+        })?;
+    let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let chunk_type = [header[4], header[5], header[6], header[7]];
+    let data_start = pos + 8;
+    let data_end = data_start
+        .checked_add(len)
+        .ok_or_else(|| PresentError::InvalidRegion {
+            detail: "PNG chunk length overflow".to_owned(),
+        })?;
+    let crc_end = data_end
+        .checked_add(4)
+        .ok_or_else(|| PresentError::InvalidRegion {
+            detail: "PNG chunk CRC overflow".to_owned(),
+        })?;
+    let data = bytes
+        .get(data_start..data_end)
+        .ok_or_else(|| PresentError::InvalidRegion {
+            detail: "truncated PNG chunk payload".to_owned(),
+        })?;
+    let crc_bytes = bytes
+        .get(data_end..crc_end)
+        .ok_or_else(|| PresentError::InvalidRegion {
+            detail: "truncated PNG chunk CRC".to_owned(),
+        })?;
+    let expected_crc = u32::from_be_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
+    if crc32_chunk(&chunk_type, data) != expected_crc {
+        return Err(PresentError::InvalidRegion {
+            detail: "PNG chunk CRC mismatch".to_owned(),
+        });
+    }
+    Ok((chunk_type, data, crc_end))
+}
+
+fn parse_rgba_ihdr(data: &[u8]) -> Result<(u32, u32), PresentError> {
+    if data.len() != 13 {
+        return Err(PresentError::InvalidRegion {
+            detail: "PNG IHDR chunk must be 13 bytes".to_owned(),
+        });
+    }
+    let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if width == 0 || height == 0 {
+        return Err(PresentError::InvalidRegion {
+            detail: "PNG dimensions must be >= 1".to_owned(),
+        });
+    }
+    if data[8] != 8 || data[9] != 6 || data[10] != 0 || data[11] != 0 || data[12] != 0 {
+        return Err(PresentError::InvalidRegion {
+            detail: "unsupported PNG format (expected non-interlaced 8-bit RGBA)".to_owned(),
+        });
+    }
+    Ok((width, height))
+}
+
 fn write_png_chunk(
     out: &mut Vec<u8>,
     chunk_type: [u8; 4],
@@ -282,5 +414,18 @@ mod tests {
     #[test]
     fn crc32_table_matches_ieee_test_vector() {
         assert_eq!(crc32_chunk(b"1234", b"56789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn encode_and_decode_rgba_png_round_trip() -> Result<(), PresentError> {
+        let pixels = vec![
+            0x18, 0x18, 0x18, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF, 0x11, 0x22, 0x33, 0x80, 0x00, 0x00,
+            0x00, 0xFF,
+        ];
+        let encoded = encode_rgba_png(2, 2, &pixels, MAX_ENCODED_CAPTURE_BYTES)?;
+        let (w, h, decoded) = decode_rgba_png(&encoded)?;
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, pixels);
+        Ok(())
     }
 }
