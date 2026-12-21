@@ -653,6 +653,7 @@ fn dispatch_three_phase(
 
     let result = run_three_phases(vm, &ancestors, &handle, event_type, bubbles, event_obj);
     if let Some(prev) = saved {
+        let _ = vm.drain_microtasks();
         restore_window_globals(vm, prev);
     }
     set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
