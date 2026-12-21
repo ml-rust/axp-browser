@@ -29,6 +29,7 @@ const MAX_CHILDREN_RESULTS: usize = 4_096;
 const MAX_SUBMITTED_FORMS: usize = 64;
 const MAX_PARENT_HOPS: usize = 512;
 const OBSERVER_ROOTS_GLOBAL: &str = "__axp_observer_roots";
+const RESIZE_QUEUE_GLOBAL: &str = "__axp_resize_observer_queue";
 
 /// Recorded DOM mutation delivered to matching [`ObserverEntry`] instances.
 #[derive(Clone, Debug)]
@@ -206,6 +207,76 @@ impl HostData for ResizeObsState {
     }
 }
 
+#[derive(Default)]
+struct ResizeObserverQueue {
+    entries: Vec<(JsValue, ElementHandle)>,
+}
+
+impl HostData for ResizeObserverQueue {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for (obs, _) in &self.entries {
+            visitor(*obs);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResizeQueueRoot(Handle);
+
+fn ensure_resize_queue(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<ResizeQueueRoot>(vm).map(|r| r.0) {
+        return Ok(root);
+    }
+    let holder = vm.heap.alloc_object(None)?;
+    vm.set_host_data(holder, Box::new(ResizeObserverQueue::default()))?;
+    vm.set_global(RESIZE_QUEUE_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, ResizeQueueRoot(holder));
+    Ok(holder)
+}
+
+fn deliver_next_resize_observer(
+    vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let Some(root) = get_vm_data::<ResizeQueueRoot>(vm).map(|r| r.0) else {
+        return Ok(js_undef());
+    };
+    let next = vm
+        .host_data_mut::<ResizeObserverQueue>(root)
+        .and_then(|queue| {
+            if queue.entries.is_empty() {
+                None
+            } else {
+                Some(queue.entries.remove(0))
+            }
+        });
+    let Some((observer, target)) = next else {
+        return Ok(js_undef());
+    };
+    let cb = {
+        let Some(st) = get_this_data::<ResizeObsState>(vm, observer) else {
+            return Ok(js_undef());
+        };
+        if !st.targets.borrow().contains(&target) {
+            return Ok(js_undef());
+        }
+        st.callback
+    };
+    let entry = build_resize_entry(vm, target)?;
+    let arr = alloc_array(vm, vec![entry])?;
+    let _ = vm.call_value(cb, observer, &[JsValue::from_handle(arr), observer])?;
+    Ok(js_undef())
+}
+
 fn resize_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let cb = arg(args, 0);
     if !is_callable(cb) {
@@ -244,19 +315,26 @@ fn build_resize_entry(vm: &mut Vm, target: ElementHandle) -> EcmaResult<JsValue>
 
 fn ro_observe(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_live_handle(vm, arg(args, 0))?;
-    let cb = {
+    let added = {
         let Some(st) = get_this_data::<ResizeObsState>(vm, this) else {
             return Ok(js_undef());
         };
         let mut t = st.targets.borrow_mut();
-        if !t.contains(&target) {
+        if t.contains(&target) {
+            false
+        } else {
             t.push(target.clone());
+            true
         }
-        st.callback
     };
-    let entry = build_resize_entry(vm, target)?;
-    let arr = alloc_array(vm, vec![entry])?;
-    let _ = vm.call_value(cb, this, &[JsValue::from_handle(arr), this])?;
+    if added {
+        let root = ensure_resize_queue(vm)?;
+        if let Some(queue) = vm.host_data_mut::<ResizeObserverQueue>(root) {
+            queue.entries.push((this, target));
+        }
+        let cb = vm.alloc_host_method(Box::new(deliver_next_resize_observer))?;
+        vm.enqueue_microtask(cb);
+    }
     Ok(js_undef())
 }
 
@@ -354,6 +432,21 @@ fn observer_disconnect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 /// Queue a mutation record into all matching active observers.
 pub(crate) fn record_mutation(vm: &mut Vm, record: MutationRecordData) {
+    let has_matching_observer = get_vm_data::<ObserverStore>(vm).is_some_and(|store| {
+        store.entries.iter().any(|entry| {
+            entry.active
+                && entry.target.is_some()
+                && match record.record_type {
+                    "childList" => entry.child_list,
+                    "attributes" => entry.attributes,
+                    _ => false,
+                }
+        })
+    });
+    if !has_matching_observer {
+        return;
+    }
+
     let Ok((max_records, ancestors)) = with_doc_dom(vm, record.target.doc_id, |state| {
         let mut chain = Vec::new();
         let mut current = state
@@ -675,4 +768,82 @@ pub(crate) fn element_submit(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
         })?;
     }
     Ok(js_undef())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::realm::FrameJsRealm;
+
+    #[test]
+    fn resize_observer_fires_asynchronously_after_observe() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="box" width="320" height="180"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var log = [];
+                var box = document.getElementById("box");
+                var ro = new ResizeObserver(function (entries) {
+                    var r = entries[0].contentRect;
+                    log.push("cb:" + r.width + "x" + r.height);
+                    document.getElementById("out").textContent = log.join("|");
+                });
+                ro.observe(box);
+                log.push("after-observe");
+                document.getElementById("out").textContent = log.join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval ResizeObserver");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "after-observe|cb:320x180"
+        );
+    }
+
+    #[test]
+    fn resize_observer_unobserve_cancels_pending_notification() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="box" width="100" height="50"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var called = 0;
+                var box = document.getElementById("box");
+                var ro = new ResizeObserver(function () { called += 1; });
+                ro.observe(box);
+                ro.unobserve(box);
+                document.getElementById("out").textContent = String(called);
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval ResizeObserver unobserve");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "0");
+    }
 }
