@@ -268,18 +268,7 @@ pub fn find_nodes(dom: &SlabDom, query: &FindQuery) -> FindPage {
         if is_inert_subtree(slot) {
             continue;
         }
-        if let Some((sr_idx, ShadowMode::Open)) = dom.shadow_root(slot_idx) {
-            if shadow_root_has_slot(dom, sr_idx) {
-                for &child in slot.children.iter().rev() {
-                    stack.push(child);
-                }
-            }
-            stack.push(sr_idx);
-        } else {
-            for &child in slot.children.iter().rev() {
-                stack.push(child);
-            }
-        }
+        push_open_shadow_or_children(dom, slot, &mut stack);
         if !should_emit_slot(slot) {
             continue;
         }
@@ -368,18 +357,7 @@ pub fn find_wire_refs(
                 slot_generation: slot.generation,
             });
         }
-        if let Some((sr_idx, ShadowMode::Open)) = dom.shadow_root(slot.slot_index) {
-            if shadow_root_has_slot(dom, sr_idx) {
-                for &child in slot.children.iter().rev() {
-                    stack.push(child);
-                }
-            }
-            stack.push(sr_idx);
-        } else {
-            for &child in slot.children.iter().rev() {
-                stack.push(child);
-            }
-        }
+        push_open_shadow_or_children(dom, slot, &mut stack);
     }
     out
 }
@@ -429,18 +407,7 @@ pub fn find_wire_refs_with_layout(
                 slot_generation: slot.generation,
             });
         }
-        if let Some((sr_idx, ShadowMode::Open)) = dom.shadow_root(slot.slot_index) {
-            if shadow_root_has_slot(dom, sr_idx) {
-                for &child in slot.children.iter().rev() {
-                    stack.push(child);
-                }
-            }
-            stack.push(sr_idx);
-        } else {
-            for &child in slot.children.iter().rev() {
-                stack.push(child);
-            }
-        }
+        push_open_shadow_or_children(dom, slot, &mut stack);
     }
     out
 }
@@ -478,6 +445,21 @@ fn matches_wire_query(dom: &SlabDom, slot: &NodeSlot, needle: &str) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+fn push_open_shadow_or_children(dom: &SlabDom, slot: &NodeSlot, stack: &mut Vec<u32>) {
+    if let Some((sr_idx, ShadowMode::Open)) = dom.shadow_root(slot.slot_index) {
+        if shadow_root_has_slot(dom, sr_idx) {
+            for &child in slot.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        stack.push(sr_idx);
+        return;
+    }
+    for &child in slot.children.iter().rev() {
+        stack.push(child);
     }
 }
 
@@ -652,18 +634,7 @@ pub(crate) fn collect_sensitive_wire_rects(
         {
             rects.push(rect);
         }
-        if let Some((sr_idx, ShadowMode::Open)) = dom.shadow_root(slot_idx) {
-            if shadow_root_has_slot(dom, sr_idx) {
-                for &child in slot.children.iter().rev() {
-                    stack.push(child);
-                }
-            }
-            stack.push(sr_idx);
-        } else {
-            for &child in slot.children.iter().rev() {
-                stack.push(child);
-            }
-        }
+        push_open_shadow_or_children(dom, slot, &mut stack);
     }
     rects
 }
@@ -774,13 +745,31 @@ pub(super) fn accessible_label(
     }
 }
 
+fn find_child_element(dom: &SlabDom, parent_idx: u32, tag: &str) -> Option<u32> {
+    dom.get(parent_idx)?.children.iter().copied().find(|&c| {
+        dom.get(c)
+            .and_then(NodeSlot::tag)
+            .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+    })
+}
+
 fn document_title(dom: &SlabDom) -> Option<String> {
-    let slot = dom
-        .iter_slots()
-        .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("title")))?;
-    let text = dom.text_content(slot.slot_index);
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| truncate_label(trimmed))
+    let html = find_child_element(dom, dom.document_slot(), "html")?;
+    let head = find_child_element(dom, html, "head")?;
+    for &child in &dom.get(head)?.children {
+        if dom
+            .get(child)
+            .and_then(NodeSlot::tag)
+            .is_some_and(|t| t.eq_ignore_ascii_case("title"))
+        {
+            let text = dom.text_content(child);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(truncate_label(trimmed));
+            }
+        }
+    }
+    None
 }
 
 fn truncate_label(text: &str) -> String {
@@ -789,4 +778,26 @@ fn truncate_label(text: &str) -> String {
         return text.to_owned();
     }
     text.chars().take(MAX_LABEL_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::parse_html_chunked;
+
+    #[test]
+    fn document_title_scopes_to_head_skips_empty_and_ignores_svg_title() {
+        let svg_only = parse_html_chunked(
+            "<!doctype html><html><head></head><body><svg><title>SVG Icon</title></svg></body></html>",
+        );
+        assert_eq!(document_title(&svg_only), None);
+
+        let empty_then_real = parse_html_chunked(
+            "<!doctype html><html><head><title>   </title><title>Real Page Title</title></head><body><svg><title>Icon</title></svg></body></html>",
+        );
+        assert_eq!(
+            document_title(&empty_then_real).as_deref(),
+            Some("Real Page Title")
+        );
+    }
 }
