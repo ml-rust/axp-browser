@@ -1,0 +1,362 @@
+//! Handler for `browser.capture`: mandatory full-frame split masking, optional
+//! `region`/`target_ref` crop, deterministic `max_side` downscale, and bounded PNG output.
+
+use axp_browser_ipc::WireObservation;
+use axp_browser_net::{base64_encode, sha256_hex};
+use axp_browser_present::{
+    CaptureBarrier, DEFAULT_CAPTURE_MAX_SIDE, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH,
+    DamageRect, HARD_CAPTURE_MAX_SIDE, MAX_CANVAS_DIM, MAX_ENCODED_CAPTURE_BYTES, SensitiveReason,
+    SensitiveRect, crop_rgba, downscale_rgba_max_side, encode_rgba_png, mask_rgba_for_agent,
+    validate_canvas_budget,
+};
+use axp_browser_proto::{BROWSER_CAPTURE, ModalityKind};
+use axp_core::{Error as AxpError, InProcessOutput};
+use serde_json::{Value, json};
+
+use crate::adapter::EngineAdapter;
+use crate::server::provider::schemas::{
+    invalid_params, map_host_err, optional_str, optional_u64, require_u64,
+};
+use crate::server::state::{BrowserServerState, TabRecord, decode_hex_opaque_ref};
+
+const MAX_OBSERVE_NODES_FOR_TARGET_CROP: u32 = 4_096;
+
+struct CaptureParams {
+    tab_id: u64,
+    expected_viewport_rev: Option<u64>,
+    scale: f64,
+    include_bytes: bool,
+    max_side: u32,
+    region: Option<DamageRect>,
+    target_ref: Option<String>,
+}
+
+/// Handle `browser.capture` with full-frame redaction before crop, downscale, hash, or encode.
+pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    params: &Value,
+) -> Result<InProcessOutput, AxpError> {
+    let req = parse_capture_params(params)?;
+    let tab = state.get_tab(req.tab_id).await.map_err(map_host_err)?;
+    check_capture_policy(state, &tab, req.tab_id)?;
+
+    let mut barrier = open_capture_barrier(req.expected_viewport_rev, tab.viewport_rev)?;
+    let (max_width, max_height) = scaled_canvas_bounds(req.scale);
+    validate_canvas_budget(max_width, max_height).map_err(exec_failed)?;
+
+    let captured = state
+        .adapter()
+        .capture(tab.root_frame_id, max_width, max_height)
+        .await
+        .map_err(map_host_err)?;
+    barrier.frame_ready(tab.viewport_rev).map_err(exec_failed)?;
+
+    let expected_bytes =
+        validate_canvas_budget(captured.width, captured.height).map_err(exec_failed)?;
+    if captured.rgba.len() as u64 != expected_bytes {
+        return Err(AxpError::ExecutionFailed {
+            reason: format!(
+                "capture buffer size mismatch: expected {expected_bytes} bytes, got {}",
+                captured.rgba.len()
+            ),
+        });
+    }
+
+    // Security invariant: mask all sensitive rects on the FULL captured frame BEFORE
+    // any crop, downscale, digest calculation, or PNG encoding.
+    let sensitive_rects: Vec<SensitiveRect> = captured
+        .sensitive_rects
+        .iter()
+        .map(|r| SensitiveRect {
+            rect: DamageRect {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+            },
+            reason: SensitiveReason::HostPolicyRule,
+        })
+        .collect();
+    let mut rgba = captured.rgba;
+    let redacted_regions =
+        mask_rgba_for_agent(captured.width, captured.height, &mut rgba, &sensitive_rects)
+            .map_err(exec_failed)?;
+
+    let crop_rect = match (req.target_ref.as_deref(), req.region) {
+        (Some(ref_hex), None) => Some(
+            resolve_target_ref_region(
+                state,
+                &tab,
+                ref_hex,
+                req.scale,
+                captured.width,
+                captured.height,
+            )
+            .await?,
+        ),
+        (None, Some(region)) => Some(region),
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(invalid_params(
+                "fields `region` and `target_ref` are mutually exclusive",
+            ));
+        }
+    };
+
+    let (mut width, mut height) = (captured.width, captured.height);
+    if let Some(region) = crop_rect {
+        let (cw, ch, cropped) = crop_rgba(width, height, &rgba, region)
+            .map_err(|err| invalid_params(err.to_string()))?;
+        width = cw;
+        height = ch;
+        rgba = cropped;
+    }
+
+    let (dw, dh, scaled) =
+        downscale_rgba_max_side(width, height, &rgba, req.max_side).map_err(exec_failed)?;
+    width = dw;
+    height = dh;
+    rgba = scaled;
+
+    let digest_hex = sha256_hex(&rgba);
+    let mut payload = json!({
+        "tab_id": req.tab_id,
+        "frame_id": tab.root_frame_id,
+        "document_epoch": tab.document_epoch,
+        "viewport_rev": tab.viewport_rev,
+        "width": width,
+        "height": height,
+        "digest_hex": digest_hex,
+        "redacted_regions": redacted_regions,
+    });
+    if req.include_bytes {
+        let png = encode_rgba_png(width, height, &rgba, MAX_ENCODED_CAPTURE_BYTES)
+            .map_err(exec_failed)?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("mime_type".to_owned(), json!("image/png"));
+            obj.insert("byte_length".to_owned(), json!(png.len()));
+            obj.insert("image_base64".to_owned(), json!(base64_encode(&png)));
+        }
+    }
+    InProcessOutput::json(&payload)
+}
+
+fn check_capture_policy<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    tab_id: u64,
+) -> Result<(), AxpError> {
+    state
+        .subsystems()
+        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_CAPTURE)
+        .map_err(map_host_err)?;
+    state
+        .subsystems()
+        .check_agent_modality(
+            state.session_id(),
+            tab_id,
+            &tab.profile_id,
+            ModalityKind::Image,
+        )
+        .map_err(map_host_err)
+}
+
+fn open_capture_barrier(
+    expected_viewport_rev: Option<u64>,
+    actual_viewport_rev: u64,
+) -> Result<CaptureBarrier, AxpError> {
+    let pinned_rev = expected_viewport_rev.unwrap_or(actual_viewport_rev);
+    let mut barrier = CaptureBarrier::new(pinned_rev);
+    barrier.begin_display_lists().map_err(exec_failed)?;
+    barrier
+        .display_lists_ready(actual_viewport_rev)
+        .map_err(exec_failed)?;
+    Ok(barrier)
+}
+
+fn parse_capture_params(params: &Value) -> Result<CaptureParams, AxpError> {
+    let tab_id = require_u64(params, "tab_id")?;
+    let expected_viewport_rev = optional_u64(params, "expected_viewport_rev")?;
+    let scale = parse_capture_scale(params)?;
+    let include_bytes = match params.get("include_bytes") {
+        None | Some(Value::Null) => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid_params("field `include_bytes` must be a boolean"))?,
+    };
+    let max_side_u64 =
+        optional_u64(params, "max_side")?.unwrap_or(u64::from(DEFAULT_CAPTURE_MAX_SIDE));
+    if max_side_u64 == 0 || max_side_u64 > u64::from(HARD_CAPTURE_MAX_SIDE) {
+        return Err(invalid_params(format!(
+            "field `max_side` must be within 1..={HARD_CAPTURE_MAX_SIDE}, got {max_side_u64}"
+        )));
+    }
+    let max_side = u32::try_from(max_side_u64)
+        .map_err(|_| invalid_params("field `max_side` exceeds u32 range"))?;
+    let target_ref = optional_str(params, "target_ref")?.map(str::to_owned);
+    let region = match params.get("region") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_region(value)?),
+    };
+    if target_ref.is_some() && region.is_some() {
+        return Err(invalid_params(
+            "fields `region` and `target_ref` are mutually exclusive",
+        ));
+    }
+    Ok(CaptureParams {
+        tab_id,
+        expected_viewport_rev,
+        scale,
+        include_bytes,
+        max_side,
+        region,
+        target_ref,
+    })
+}
+
+fn parse_region(value: &Value) -> Result<DamageRect, AxpError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| invalid_params("field `region` must be an object"))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "x" | "y" | "width" | "height") {
+            return Err(invalid_params(format!("unknown field `region.{key}`")));
+        }
+    }
+    let read_u32 = |field: &str| -> Result<u32, AxpError> {
+        let raw = obj
+            .get(field)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid_params(format!("missing or non-integer `region.{field}`")))?;
+        u32::try_from(raw)
+            .map_err(|_| invalid_params(format!("field `region.{field}` exceeds u32 range")))
+    };
+    let width = read_u32("width")?;
+    let height = read_u32("height")?;
+    if width == 0 || height == 0 {
+        return Err(invalid_params(
+            "fields `region.width` and `region.height` must be >= 1",
+        ));
+    }
+    Ok(DamageRect {
+        x: read_u32("x")?,
+        y: read_u32("y")?,
+        width,
+        height,
+    })
+}
+
+async fn resolve_target_ref_region<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    ref_hex: &str,
+    scale: f64,
+    frame_w: u32,
+    frame_h: u32,
+) -> Result<DamageRect, AxpError> {
+    let token = decode_hex_opaque_ref(ref_hex).map_err(map_host_err)?;
+    let payload = token
+        .open(state.session_key())
+        .map_err(|err| invalid_params(format!("invalid target_ref signature: {err}")))?;
+    if payload.session_id != state.session_id()
+        || payload.tab_id != tab.tab_id
+        || payload.frame_id != tab.root_frame_id
+        || payload.origin_id != tab.origin_id
+        || payload.document_epoch != tab.document_epoch
+    {
+        return Err(invalid_params(
+            "target_ref identity does not match live tab state",
+        ));
+    }
+
+    let obs = state
+        .adapter()
+        .observe(tab.root_frame_id, None, MAX_OBSERVE_NODES_FOR_TARGET_CROP)
+        .await
+        .map_err(map_host_err)?;
+    let WireObservation::Patch(patch) = obs else {
+        return Err(invalid_params(
+            "target_ref bounds unavailable for current observation",
+        ));
+    };
+    let node = patch
+        .nodes
+        .iter()
+        .find(|n| {
+            n.slot_index == payload.slot_index && n.slot_generation == payload.slot_generation
+        })
+        .ok_or_else(|| invalid_params("target_ref element not found in live frame"))?;
+    bounds_to_clamped_rect(node.bounds, scale, frame_w, frame_h)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn bounds_to_clamped_rect(
+    bounds: [f32; 4],
+    scale: f64,
+    frame_w: u32,
+    frame_h: u32,
+) -> Result<DamageRect, AxpError> {
+    let [bx, by, bw, bh] = bounds;
+    if !bx.is_finite()
+        || !by.is_finite()
+        || !bw.is_finite()
+        || !bh.is_finite()
+        || bw <= 0.0
+        || bh <= 0.0
+    {
+        return Err(invalid_params(
+            "target_ref element has empty or invalid bounds",
+        ));
+    }
+    let x0 = (f64::from(bx) * scale).floor().max(0.0) as u32;
+    let y0 = (f64::from(by) * scale).floor().max(0.0) as u32;
+    let x1 = ((f64::from(bx) + f64::from(bw)) * scale).ceil().max(0.0) as u32;
+    let y1 = ((f64::from(by) + f64::from(bh)) * scale).ceil().max(0.0) as u32;
+    let cx0 = x0.min(frame_w);
+    let cy0 = y0.min(frame_h);
+    let cx1 = x1.min(frame_w);
+    let cy1 = y1.min(frame_h);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return Err(invalid_params(
+            "target_ref element bounds lie outside captured frame",
+        ));
+    }
+    Ok(DamageRect {
+        x: cx0,
+        y: cy0,
+        width: cx1 - cx0,
+        height: cy1 - cy0,
+    })
+}
+
+fn parse_capture_scale(params: &Value) -> Result<f64, AxpError> {
+    let scale = match params.get("scale") {
+        None | Some(Value::Null) => 1.0,
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| invalid_params("field `scale` must be a finite number"))?,
+    };
+    if !scale.is_finite() || !(0.25..=4.0).contains(&scale) {
+        return Err(invalid_params(format!(
+            "field `scale` must be within 0.25..=4.0, got {scale}"
+        )));
+    }
+    Ok(scale)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn scaled_canvas_bounds(scale: f64) -> (u32, u32) {
+    let raw_w = f64::from(DEFAULT_VIEWPORT_WIDTH) * scale;
+    let raw_h = f64::from(DEFAULT_VIEWPORT_HEIGHT) * scale;
+    let max_dim = f64::from(MAX_CANVAS_DIM);
+    let factor = (max_dim / raw_w).min(max_dim / raw_h).min(1.0);
+    let width = ((raw_w * factor).round() as u32).clamp(1, MAX_CANVAS_DIM);
+    let height = ((raw_h * factor).round() as u32).clamp(1, MAX_CANVAS_DIM);
+    (width, height)
+}
+
+fn exec_failed(err: impl std::fmt::Display) -> AxpError {
+    AxpError::ExecutionFailed {
+        reason: err.to_string(),
+    }
+}

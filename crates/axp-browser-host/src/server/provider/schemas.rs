@@ -14,7 +14,8 @@ use crate::adapter::EngineAdapter;
 use crate::batch::MAX_BATCH_STEPS;
 use crate::error::HostError;
 use crate::server::provider::batch::handle_batch;
-use crate::server::provider::control_transfer::{handle_capture, handle_control, handle_transfer};
+use crate::server::provider::capture::handle_capture;
+use crate::server::provider::control_transfer::{handle_control, handle_transfer};
 use crate::server::provider::handlers::{
     handle_act, handle_close, handle_find, handle_observe, handle_open, handle_wait,
 };
@@ -389,15 +390,29 @@ fn register_capture<A: EngineAdapter + 'static>(
         "properties": {
             "tab_id": { "type": "integer", "minimum": 1 },
             "expected_viewport_rev": { "type": "integer", "minimum": 0 },
-            "scale": { "type": "number", "minimum": 0.25, "maximum": 4.0 }
+            "scale": { "type": "number", "minimum": 0.25, "maximum": 4.0 },
+            "include_bytes": { "type": "boolean" },
+            "max_side": { "type": "integer", "minimum": 1, "maximum": 2048 },
+            "target_ref": { "type": "string" },
+            "region": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "integer", "minimum": 0 },
+                    "y": { "type": "integer", "minimum": 0 },
+                    "width": { "type": "integer", "minimum": 1 },
+                    "height": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["x", "y", "width", "height"],
+                "additionalProperties": false
+            }
         },
         "required": ["tab_id"],
         "additionalProperties": false
     });
     builder.capability(
         BROWSER_CAPTURE,
-        "Capture a bounded RGBA8 visual snapshot digest for an open tab.",
-        "browser.capture(tab_id: integer, expected_viewport_rev?: integer, scale?: number): object",
+        "Capture a redacted, bounded PNG visual snapshot and digest for an open tab.",
+        "browser.capture(tab_id: integer, expected_viewport_rev?: integer, scale?: number, include_bytes?: boolean, max_side?: integer, region?: object, target_ref?: string): object",
         schema,
         move |params, _ctx| {
             let state = Arc::clone(&state);

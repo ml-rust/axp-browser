@@ -5726,3 +5726,404 @@ fn host_subsystems_load_or_create_sync_root_key_and_login_crud() -> Result<(), H
 
     Ok(())
 }
+
+struct RedactingCaptureAdapter;
+
+impl EngineAdapter for RedactingCaptureAdapter {
+    async fn open_url(
+        &self,
+        tab_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        Ok(axp_browser_host::NavigatedState {
+            tab_id,
+            frame_id: 1,
+            origin_id: 10,
+            document_epoch: 1,
+            url: url.to_owned(),
+        })
+    }
+
+    async fn navigate(
+        &self,
+        _tab_id: u64,
+        _frame_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        self.open_url(1, url).await
+    }
+
+    async fn watermark(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_host::WatermarkState, HostError> {
+        Ok(axp_browser_host::WatermarkState {
+            frame_id,
+            document_epoch: 1,
+            mutation_seq: 1,
+            cursor: 1,
+        })
+    }
+
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        _quiet_window_ms: u64,
+        _max_wait_ms: u64,
+    ) -> Result<axp_browser_host::SettledState, HostError> {
+        Ok(axp_browser_host::SettledState {
+            frame_id,
+            document_epoch: 1,
+            mutation_seq: 1,
+            cursor: 1,
+            settled: true,
+        })
+    }
+
+    async fn observe(
+        &self,
+        frame_id: u64,
+        _since_cursor: Option<u64>,
+        _max_nodes: u32,
+    ) -> Result<WireObservation, HostError> {
+        Ok(WireObservation::Patch(WireProjectionPatch {
+            frame_id,
+            origin_id: 10,
+            document_epoch: 1,
+            cursor: 1,
+            mutation_seq: 1,
+            is_snapshot: true,
+            nodes: vec![WireNodeEntry {
+                slot_index: 5,
+                slot_generation: 1,
+                parent_slot: NO_PARENT,
+                role: "textbox".to_owned(),
+                label: "secret".to_owned(),
+                value: None,
+                bounds: [1.0, 1.0, 2.0, 2.0],
+            }],
+            removed_slots: Vec::new(),
+            geometry_scroll_deltas: Vec::new(),
+        }))
+    }
+
+    async fn find(
+        &self,
+        _frame_id: u64,
+        _query: &str,
+        _limit: u32,
+    ) -> Result<Vec<axp_browser_ipc::WireNodeRef>, HostError> {
+        Ok(Vec::new())
+    }
+
+    async fn act(&self, _request: ActRequest) -> Result<axp_browser_host::ActionResult, HostError> {
+        Err(HostError::FaultInjected("unused".to_owned()))
+    }
+
+    async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
+        Ok(control_generation)
+    }
+
+    async fn capture(
+        &self,
+        _frame_id: u64,
+        _max_width: u32,
+        _max_height: u32,
+    ) -> Result<axp_browser_host::CaptureResult, HostError> {
+        Ok(axp_browser_host::CaptureResult {
+            width: 4,
+            height: 4,
+            rgba: vec![0xAAu8; 4 * 4 * 4],
+            sensitive_rects: vec![axp_browser_ipc::WireRect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            }],
+        })
+    }
+
+    async fn send_input(
+        &self,
+        _frame_id: u64,
+        _event: axp_browser_ipc::WireInputEvent,
+    ) -> Result<axp_browser_host::InputResult, HostError> {
+        Err(HostError::FaultInjected("unused".to_owned()))
+    }
+
+    async fn query_devtools(
+        &self,
+        _frame_id: u64,
+    ) -> Result<axp_browser_proto::DevToolsSnapshot, HostError> {
+        Ok(axp_browser_proto::DevToolsSnapshot::default())
+    }
+
+    async fn close(&self, _tab_id: u64) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
+struct CaptureTestServer {
+    dir: std::path::PathBuf,
+    socket_path: std::path::PathBuf,
+    sid: String,
+    token: String,
+    tab_id: u64,
+    target_ref: String,
+    shutdown_tx: tokio::sync::oneshot::Sender<()>,
+    srv_task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl CaptureTestServer {
+    async fn start(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use serde_json::json;
+
+        let app_state = axp_browser_host::build_browser_app_state(std::sync::Arc::new(
+            RedactingCaptureAdapter,
+        ))?;
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "axp-host-unit2-{label}-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        let socket_path = dir.join("axp.sock");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let srv_path = socket_path.clone();
+        let srv_task = tokio::spawn(async move {
+            axp_browser_host::serve_browser_unix_with_shutdown(&srv_path, app_state, async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        });
+        for _ in 0..100 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (sid, token) = open_v1_session(&socket_path).await?;
+        let opened = run_cap_job(
+            &socket_path,
+            &sid,
+            &token,
+            "browser.open",
+            json!({ "url": "https://example.test/redact" }),
+        )
+        .await?;
+        let tab_id = opened["result"]["tab_id"]
+            .as_u64()
+            .ok_or("missing tab_id")?;
+        let observed = run_cap_job(
+            &socket_path,
+            &sid,
+            &token,
+            "browser.observe",
+            json!({ "tab_id": tab_id }),
+        )
+        .await?;
+        let target_ref = observed["result"]["nodes"][0]["opaque_ref"]
+            .as_str()
+            .ok_or("missing opaque_ref")?
+            .to_owned();
+        Ok(Self {
+            dir,
+            socket_path,
+            sid,
+            token,
+            tab_id,
+            target_ref,
+            shutdown_tx,
+            srv_task,
+        })
+    }
+
+    async fn finish(self) -> TestResult {
+        let _ = self.shutdown_tx.send(());
+        self.srv_task.await??;
+        let _ = std::fs::remove_dir_all(&self.dir);
+        Ok(())
+    }
+}
+
+fn expected_masked_4x4() -> Result<Vec<u8>, axp_browser_present::PresentError> {
+    use axp_browser_present::{DamageRect, SensitiveReason, SensitiveRect, mask_rgba_for_agent};
+
+    let mut buf = vec![0xAAu8; 4 * 4 * 4];
+    mask_rgba_for_agent(
+        4,
+        4,
+        &mut buf,
+        &[SensitiveRect {
+            rect: DamageRect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            },
+            reason: SensitiveReason::HostPolicyRule,
+        }],
+    )?;
+    Ok(buf)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_masks_sensitive_rects_and_supports_include_bytes_toggle() -> TestResult {
+    use axp_browser_present::{MAX_ENCODED_CAPTURE_BYTES, encode_rgba_png};
+    use serde_json::json;
+
+    let srv = CaptureTestServer::start("mask").await?;
+    let expected_masked = expected_masked_4x4()?;
+    let expected_png = encode_rgba_png(4, 4, &expected_masked, MAX_ENCODED_CAPTURE_BYTES)?;
+
+    let full = run_cap_job(
+        &srv.socket_path,
+        &srv.sid,
+        &srv.token,
+        "browser.capture",
+        json!({ "tab_id": srv.tab_id }),
+    )
+    .await?;
+    assert_eq!(full["status"], "exited", "full capture failed: {full}");
+    assert_eq!(full["result"]["redacted_regions"], 1);
+    assert_eq!(
+        full["result"]["digest_hex"],
+        axp_browser_net::sha256_hex(&expected_masked)
+    );
+    assert_ne!(
+        full["result"]["digest_hex"],
+        axp_browser_net::sha256_hex(&[0xAAu8; 4 * 4 * 4])
+    );
+    assert_eq!(full["result"]["mime_type"], "image/png");
+    assert_eq!(full["result"]["byte_length"], expected_png.len());
+    assert_eq!(
+        full["result"]["image_base64"],
+        axp_browser_net::base64_encode(&expected_png)
+    );
+
+    let meta_only = run_cap_job(
+        &srv.socket_path,
+        &srv.sid,
+        &srv.token,
+        "browser.capture",
+        json!({ "tab_id": srv.tab_id, "include_bytes": false }),
+    )
+    .await?;
+    assert_eq!(meta_only["status"], "exited");
+    assert!(meta_only["result"].get("image_base64").is_none());
+    assert!(meta_only["result"].get("mime_type").is_none());
+    assert_eq!(meta_only["result"]["redacted_regions"], 1);
+
+    srv.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_crops_region_and_downscales_max_side() -> TestResult {
+    use axp_browser_present::{DamageRect, crop_rgba};
+    use serde_json::json;
+
+    let srv = CaptureTestServer::start("crop").await?;
+    let expected_masked = expected_masked_4x4()?;
+    let (_, _, cropped_expected) = crop_rgba(
+        4,
+        4,
+        &expected_masked,
+        DamageRect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        },
+    )?;
+
+    let cropped = run_cap_job(
+        &srv.socket_path,
+        &srv.sid,
+        &srv.token,
+        "browser.capture",
+        json!({
+            "tab_id": srv.tab_id,
+            "region": { "x": 0, "y": 0, "width": 2, "height": 2 }
+        }),
+    )
+    .await?;
+    assert_eq!(cropped["status"], "exited", "crop failed: {cropped}");
+    assert_eq!(cropped["result"]["width"], 2);
+    assert_eq!(cropped["result"]["height"], 2);
+    assert_eq!(
+        cropped["result"]["digest_hex"],
+        axp_browser_net::sha256_hex(&cropped_expected)
+    );
+
+    let scaled = run_cap_job(
+        &srv.socket_path,
+        &srv.sid,
+        &srv.token,
+        "browser.capture",
+        json!({ "tab_id": srv.tab_id, "max_side": 2 }),
+    )
+    .await?;
+    assert_eq!(scaled["status"], "exited", "downscale failed: {scaled}");
+    assert_eq!(scaled["result"]["width"], 2);
+    assert_eq!(scaled["result"]["height"], 2);
+
+    srv.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_target_ref_crops_element_and_rejects_forged_or_mutual_exclusion() -> TestResult {
+    use serde_json::json;
+
+    let srv = CaptureTestServer::start("ref").await?;
+    let both = run_cap_job(
+        &srv.socket_path,
+        &srv.sid,
+        &srv.token,
+        "browser.capture",
+        json!({
+            "tab_id": srv.tab_id,
+            "target_ref": srv.target_ref,
+            "region": { "x": 0, "y": 0, "width": 2, "height": 2 }
+        }),
+    )
+    .await?;
+    assert_eq!(both["status"], "failed");
+
+    let by_ref = run_cap_job(
+        &srv.socket_path,
+        &srv.sid,
+        &srv.token,
+        "browser.capture",
+        json!({ "tab_id": srv.tab_id, "target_ref": srv.target_ref }),
+    )
+    .await?;
+    assert_eq!(by_ref["status"], "exited", "target_ref failed: {by_ref}");
+    assert_eq!(by_ref["result"]["width"], 2);
+    assert_eq!(by_ref["result"]["height"], 2);
+    let mut all_redacted = Vec::with_capacity(2 * 2 * 4);
+    for _ in 0..4 {
+        all_redacted.extend_from_slice(&[0x18, 0x18, 0x18, 0xFF]);
+    }
+    assert_eq!(
+        by_ref["result"]["digest_hex"],
+        axp_browser_net::sha256_hex(&all_redacted)
+    );
+
+    let forged = run_cap_job(
+        &srv.socket_path,
+        &srv.sid,
+        &srv.token,
+        "browser.capture",
+        json!({ "tab_id": srv.tab_id, "target_ref": "deadbeef" }),
+    )
+    .await?;
+    assert_eq!(forged["status"], "failed");
+
+    srv.finish().await
+}
