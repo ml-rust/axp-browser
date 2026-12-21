@@ -5,8 +5,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use axp_browser_ipc::{
-    NO_PARENT_SLOT, WireActionOp, WireInputEvent, WireNodeEntry, WireNodeRef, WireObservation,
-    WireProjectionPatch, WireRect,
+    NO_PARENT_SLOT, WireActionOp, WireDialogEvent, WireInputEvent, WireNodeEntry, WireNodeRef,
+    WireObservation, WireProjectionPatch, WireRect,
 };
 use axp_browser_proto::DevToolsSnapshot;
 
@@ -83,6 +83,8 @@ pub struct ActionResult {
     pub mutation_seq: u64,
     /// Optional diagnostic detail.
     pub detail: Option<String>,
+    /// Recorded untrusted-web JS dialogs triggered during the action turn.
+    pub dialogs: Vec<WireDialogEvent>,
 }
 
 /// Outcome returned by `EngineAdapter::send_input`.
@@ -513,6 +515,7 @@ impl EngineAdapter for InProcessTestAdapter {
                 applied: false,
                 mutation_seq: frame.mutation_seq,
                 detail: Some("stale frame identity".to_string()),
+                dialogs: Vec::new(),
             });
         }
         let Some(node) = frame.nodes.get_mut(&request.slot_index) else {
@@ -520,6 +523,7 @@ impl EngineAdapter for InProcessTestAdapter {
                 applied: false,
                 mutation_seq: frame.mutation_seq,
                 detail: Some("unknown slot".to_string()),
+                dialogs: Vec::new(),
             });
         };
         if node.slot_generation != request.slot_generation {
@@ -527,6 +531,7 @@ impl EngineAdapter for InProcessTestAdapter {
                 applied: false,
                 mutation_seq: frame.mutation_seq,
                 detail: Some("stale slot generation".to_string()),
+                dialogs: Vec::new(),
             });
         }
         if let WireActionOp::InputText { text } = request.op {
@@ -538,6 +543,7 @@ impl EngineAdapter for InProcessTestAdapter {
             applied: true,
             mutation_seq: frame.mutation_seq,
             detail: None,
+            dialogs: Vec::new(),
         })
     }
 

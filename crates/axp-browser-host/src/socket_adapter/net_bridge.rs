@@ -182,6 +182,7 @@ pub(crate) async fn execute_host_post(
         applied: (200..300).contains(&resp.status),
         mutation_seq,
         detail: Some(format!("http {}: {resp_body}", resp.status)),
+        dialogs: Vec::new(),
     })
 }
 
@@ -1392,6 +1393,7 @@ mod tests {
                 applied: true,
                 mutation_seq: 1,
                 detail: None,
+                dialogs: Vec::new(),
             },
             7,
         );

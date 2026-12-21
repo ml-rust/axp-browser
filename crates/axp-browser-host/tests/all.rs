@@ -6127,3 +6127,244 @@ async fn capture_target_ref_crops_element_and_rejects_forged_or_mutual_exclusion
 
     srv.finish().await
 }
+
+struct DialogAdapter;
+
+impl EngineAdapter for DialogAdapter {
+    async fn open_url(
+        &self,
+        tab_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        Ok(axp_browser_host::NavigatedState {
+            tab_id,
+            frame_id: 1,
+            origin_id: 1,
+            document_epoch: 1,
+            url: url.to_owned(),
+        })
+    }
+
+    async fn navigate(
+        &self,
+        tab_id: u64,
+        _frame_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, HostError> {
+        self.open_url(tab_id, url).await
+    }
+
+    async fn watermark(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_host::WatermarkState, HostError> {
+        Ok(axp_browser_host::WatermarkState {
+            frame_id,
+            document_epoch: 1,
+            mutation_seq: 1,
+            cursor: 1,
+        })
+    }
+
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        _q: u64,
+        _m: u64,
+    ) -> Result<axp_browser_host::SettledState, HostError> {
+        Ok(axp_browser_host::SettledState {
+            frame_id,
+            document_epoch: 1,
+            mutation_seq: 1,
+            cursor: 1,
+            settled: true,
+        })
+    }
+
+    async fn observe(
+        &self,
+        frame_id: u64,
+        _since: Option<u64>,
+        _max: u32,
+    ) -> Result<WireObservation, HostError> {
+        Ok(WireObservation::Patch(WireProjectionPatch {
+            frame_id,
+            origin_id: 1,
+            document_epoch: 1,
+            cursor: 1,
+            mutation_seq: 1,
+            is_snapshot: true,
+            nodes: vec![WireNodeEntry {
+                slot_index: 2,
+                slot_generation: 1,
+                parent_slot: NO_PARENT,
+                role: "button".to_owned(),
+                label: "Go".to_owned(),
+                value: None,
+                bounds: [0.0, 0.0, 50.0, 20.0],
+            }],
+            removed_slots: Vec::new(),
+            geometry_scroll_deltas: Vec::new(),
+        }))
+    }
+
+    async fn find(
+        &self,
+        _frame_id: u64,
+        _q: &str,
+        _l: u32,
+    ) -> Result<Vec<axp_browser_ipc::WireNodeRef>, HostError> {
+        Ok(Vec::new())
+    }
+
+    async fn act(&self, _req: ActRequest) -> Result<axp_browser_host::ActionResult, HostError> {
+        Ok(axp_browser_host::ActionResult {
+            applied: true,
+            mutation_seq: 2,
+            detail: None,
+            dialogs: vec![axp_browser_ipc::WireDialogEvent {
+                kind: axp_browser_ipc::WireDialogKind::Alert,
+                message: "untrusted alert".to_owned(),
+                default_value: None,
+                accepted: true,
+            }],
+        })
+    }
+
+    async fn push_control_generation(&self, g: u64) -> Result<u64, HostError> {
+        Ok(g)
+    }
+
+    async fn capture(
+        &self,
+        _f: u64,
+        _w: u32,
+        _h: u32,
+    ) -> Result<axp_browser_host::CaptureResult, HostError> {
+        Err(HostError::FaultInjected("unused".to_owned()))
+    }
+
+    async fn send_input(
+        &self,
+        _f: u64,
+        _e: axp_browser_ipc::WireInputEvent,
+    ) -> Result<axp_browser_host::InputResult, HostError> {
+        Err(HostError::FaultInjected("unused".to_owned()))
+    }
+
+    async fn query_devtools(
+        &self,
+        _f: u64,
+    ) -> Result<axp_browser_proto::DevToolsSnapshot, HostError> {
+        Ok(axp_browser_proto::DevToolsSnapshot::default())
+    }
+
+    async fn close(&self, _t: u64) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unit3_act_and_batch_support_new_ops_and_surface_dialogs() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use serde_json::json;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("axp-host-u3-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let sock = dir.join("axp.sock");
+    let app_state = axp_browser_host::build_browser_app_state(std::sync::Arc::new(DialogAdapter))?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sp = sock.clone();
+    let task = tokio::spawn(async move {
+        axp_browser_host::serve_browser_unix_with_shutdown(&sp, app_state, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    for _ in 0..100 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let (sid, tok) = open_v1_session(&sock).await?;
+    let open = run_cap_job(
+        &sock,
+        &sid,
+        &tok,
+        "browser.open",
+        json!({ "url": "https://example.test/u3" }),
+    )
+    .await?;
+    let tab_id = open["result"]["tab_id"].as_u64().ok_or("missing tab_id")?;
+    let obs = run_cap_job(
+        &sock,
+        &sid,
+        &tok,
+        "browser.observe",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let oref = obs["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing ref")?;
+
+    let act = run_cap_job(
+        &sock,
+        &sid,
+        &tok,
+        "browser.act",
+        json!({ "opaque_ref": oref, "action": "select_option", "value": "opt-1" }),
+    )
+    .await?;
+    assert_eq!(act["status"], "exited", "act failed: {act}");
+    assert_eq!(act["result"]["dialogs"][0]["kind"], "alert");
+    assert_eq!(
+        act["result"]["dialogs"][0]["content_trust"],
+        "untrusted_web"
+    );
+
+    let bad_key = unix_rpc(
+        &sock,
+        "job.start",
+        json!({
+            "session_id": sid,
+            "cap_token": tok,
+            "kind": "capability",
+            "name": "browser.act",
+            "params": { "opaque_ref": oref, "action": "key_down", "key": "" },
+        }),
+    )
+    .await?;
+    assert_eq!(bad_key["error"]["code"], -32602);
+
+    let batch = run_cap_job(
+        &sock,
+        &sid,
+        &tok,
+        "browser.batch",
+        json!({
+            "batch_op_id": "b-u3",
+            "op_seq": 1,
+            "control_gen": 0,
+            "steps": [
+                { "tab": tab_id, "ref": oref, "action": "hover" },
+                { "tab": tab_id, "ref": oref, "action": "scroll", "dx": 0, "dy": 50 }
+            ]
+        }),
+    )
+    .await?;
+    assert_eq!(batch["status"], "exited", "batch failed: {batch}");
+
+    let _ = tx.send(());
+    task.await??;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

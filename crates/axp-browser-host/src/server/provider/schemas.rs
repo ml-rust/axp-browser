@@ -205,8 +205,25 @@ fn register_act<A: EngineAdapter + 'static>(
         "type": "object",
         "properties": {
             "opaque_ref": { "type": "string" },
-            "action": { "type": "string", "enum": ["activate", "focus", "input_text"] },
+            "action": {
+                "type": "string",
+                "enum": [
+                    "activate",
+                    "focus",
+                    "input_text",
+                    "scroll",
+                    "hover",
+                    "double_click",
+                    "right_click",
+                    "select_option",
+                    "key_down"
+                ]
+            },
             "text": { "type": "string" },
+            "value": { "type": "string" },
+            "key": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "dx": { "type": "number" },
+            "dy": { "type": "number" },
             "expected_control_generation": { "type": "integer", "minimum": 0 },
             "op_id": { "type": "string" },
             "op_seq": { "type": "integer", "minimum": 0 }
@@ -245,8 +262,25 @@ fn register_batch<A: EngineAdapter + 'static>(
                     "properties": {
                         "tab": { "type": "integer", "minimum": 1 },
                         "ref": { "type": "string" },
-                        "action": { "type": "string", "enum": ["activate", "focus", "input_text"] },
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "activate",
+                                "focus",
+                                "input_text",
+                                "scroll",
+                                "hover",
+                                "double_click",
+                                "right_click",
+                                "select_option",
+                                "key_down"
+                            ]
+                        },
                         "payload": { "type": "string" },
+                        "value": { "type": "string" },
+                        "key": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "dx": { "type": "number" },
+                        "dy": { "type": "number" },
                         "irreversible": { "type": "boolean" }
                     },
                     "required": ["tab", "ref", "action"],

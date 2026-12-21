@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireActionOp, WireObservation};
+use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireObservation};
 use axp_browser_proto::{
     ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_CLOSE, BROWSER_FIND, BROWSER_OBSERVE,
     BROWSER_OPEN, BROWSER_WAIT, ModalityKind,
@@ -20,6 +20,7 @@ use crate::control::{ControlArbiter, InFlightGuard, InFlightOp, TabInFlightTrack
 use crate::error::HostError;
 use crate::profile_registry::validate_profile_id_or_ephemeral;
 use crate::receipts::{DispatchDecision, OutcomeWrite};
+use crate::server::provider::action_parse::parse_action_op;
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u32, optional_u64, require_str,
     require_u64,
@@ -517,11 +518,13 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
     state
         .update_tab_watermark(tab.tab_id, tab.document_epoch, outcome.mutation_seq, None)
         .await;
-    InProcessOutput::json(&json!({
+    let mut payload = json!({
         "applied": outcome.applied,
         "mutation_seq": outcome.mutation_seq,
         "detail": outcome.detail,
-    }))
+    });
+    crate::server::provider::action_parse::attach_dialogs_json(&mut payload, &outcome.dialogs);
+    InProcessOutput::json(&payload)
 }
 
 async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
@@ -584,6 +587,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
                 outcome.applied,
                 outcome.mutation_seq,
                 outcome.detail,
+                &outcome.dialogs,
                 receipt,
             )
         }
@@ -596,6 +600,7 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
                 false,
                 tab.mutation_seq,
                 Some(reason),
+                &[],
                 receipt,
             )
         }
@@ -619,19 +624,24 @@ fn record_and_format_receipt(
     applied: bool,
     mutation_seq: u64,
     detail: Option<String>,
+    dialogs: &[axp_browser_ipc::WireDialogEvent],
     receipt: ActionReceipt,
 ) -> Result<InProcessOutput, AxpError> {
     match receipts
         .record_outcome(receipt.clone())
         .map_err(map_host_err)?
     {
-        OutcomeWrite::Applied => InProcessOutput::json(&json!({
-            "applied": applied,
-            "mutation_seq": mutation_seq,
-            "detail": detail,
-            "replayed": false,
-            "receipt": receipt,
-        })),
+        OutcomeWrite::Applied => {
+            let mut payload = json!({
+                "applied": applied,
+                "mutation_seq": mutation_seq,
+                "detail": detail,
+                "replayed": false,
+                "receipt": receipt,
+            });
+            crate::server::provider::action_parse::attach_dialogs_json(&mut payload, dialogs);
+            InProcessOutput::json(&payload)
+        }
         OutcomeWrite::AlreadyTerminal(existing) => {
             format_replayed_receipt(fallback_mutation_seq, existing)
         }
@@ -741,22 +751,6 @@ fn parse_consistency(params: &Value) -> Result<ObserveConsistency, AxpError> {
         Some("settled") => Ok(ObserveConsistency::Settled),
         Some(other) => Err(invalid_params(format!(
             "unsupported consistency `{other}`; expected cached, consistent, or settled"
-        ))),
-    }
-}
-
-fn parse_action_op(params: &Value) -> Result<WireActionOp, AxpError> {
-    match require_str(params, "action")? {
-        "activate" => Ok(WireActionOp::Activate),
-        "focus" => Ok(WireActionOp::Focus),
-        "input_text" => {
-            let text = require_str(params, "text")?;
-            Ok(WireActionOp::InputText {
-                text: text.to_owned(),
-            })
-        }
-        other => Err(invalid_params(format!(
-            "unsupported action `{other}`; expected activate, focus, or input_text"
         ))),
     }
 }

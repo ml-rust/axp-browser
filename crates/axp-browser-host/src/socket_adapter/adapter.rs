@@ -590,10 +590,12 @@ impl EngineAdapter for SocketPairAdapter {
                 applied,
                 mutation_seq,
                 detail,
+                dialogs,
             } => Ok(ActionResult {
                 applied,
                 mutation_seq,
                 detail,
+                dialogs,
             }),
             RendererToHost::HttpPostRequest {
                 url,

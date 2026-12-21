@@ -1,6 +1,5 @@
 //! `browser.batch` AXP capability handler backed by [`crate::batch::execute_bounded_batch_with_guard`].
 
-use axp_browser_ipc::WireActionOp;
 use axp_browser_proto::BROWSER_BATCH;
 use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Value, json};
@@ -8,6 +7,7 @@ use serde_json::{Value, json};
 use crate::adapter::EngineAdapter;
 use crate::batch::{BatchStep, MAX_BATCH_STEPS, execute_bounded_batch_with_guard};
 use crate::control::InFlightOp;
+use crate::server::provider::action_parse::parse_batch_action;
 use crate::server::provider::schemas::{invalid_params, map_host_err, require_str, require_u64};
 use crate::server::state::{BrowserServerState, decode_hex_opaque_ref};
 
@@ -152,22 +152,6 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
         irreversible,
     };
     Ok((step, tab_id, tab.profile_id))
-}
-
-fn parse_batch_action(item: &Value) -> Result<WireActionOp, AxpError> {
-    match require_str(item, "action")? {
-        "activate" => Ok(WireActionOp::Activate),
-        "focus" => Ok(WireActionOp::Focus),
-        "input_text" => {
-            let text = require_str(item, "payload")?;
-            Ok(WireActionOp::InputText {
-                text: text.to_owned(),
-            })
-        }
-        other => Err(invalid_params(format!(
-            "unsupported batch action `{other}`; expected activate, focus, or input_text"
-        ))),
-    }
 }
 
 fn optional_bool(item: &Value, field: &str) -> Result<Option<bool>, AxpError> {

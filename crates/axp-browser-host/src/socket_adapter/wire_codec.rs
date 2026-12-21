@@ -275,6 +275,7 @@ async fn dispatch_act<A: EngineAdapter>(
             applied: o.applied,
             mutation_seq: o.mutation_seq,
             detail: o.detail,
+            dialogs: o.dialogs,
         })
 }
 
