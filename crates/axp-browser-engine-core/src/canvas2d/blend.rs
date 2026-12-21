@@ -2,44 +2,71 @@
 
 use super::types::CanvasCompositeOp;
 
-/// Apply a separable box blur to the alpha channel of an RGBA8 buffer.
+/// Copy premultiplied RGBA8 pixels from `src` into `dst`, converting to straight alpha.
+pub(crate) fn unpremultiply_rgba_into(src: &[u8], dst: &mut Vec<u8>) {
+    dst.resize(src.len(), 0);
+    dst.copy_from_slice(src);
+    for px in dst.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let af = f32::from(a);
+            px[0] = (f32::from(px[0]) * 255.0 / af).round().clamp(0.0, 255.0) as u8;
+            px[1] = (f32::from(px[1]) * 255.0 / af).round().clamp(0.0, 255.0) as u8;
+            px[2] = (f32::from(px[2]) * 255.0 / af).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Apply a separable box blur to the alpha channel of an RGBA8 buffer in `O(w * h)`.
 pub(crate) fn box_blur_alpha(src: &[u8], width: u32, height: u32, radius: usize) -> Vec<u8> {
     if radius == 0 || width == 0 || height == 0 {
         return src.to_vec();
     }
     let w = width as usize;
     let h = height as usize;
-    let r = radius as isize;
     let mut tmp = vec![0u8; src.len()];
     let mut out = vec![0u8; src.len()];
 
     for y in 0..h {
+        let row = y * w;
+        let mut sum = 0u32;
+        let init_end = radius.min(w - 1);
+        for sx in 0..=init_end {
+            sum += u32::from(src[(row + sx) * 4 + 3]);
+        }
+        let mut count = (init_end + 1) as u32;
         for x in 0..w {
-            let mut sum = 0u32;
-            let mut count = 0u32;
-            for dx in -r..=r {
-                let sx = x as isize + dx;
-                if sx >= 0 && sx < w as isize {
-                    sum += u32::from(src[(y * w + sx as usize) * 4 + 3]);
-                    count += 1;
-                }
+            tmp[(row + x) * 4 + 3] = (sum / count) as u8;
+            let add_x = x + radius + 1;
+            if add_x < w {
+                sum += u32::from(src[(row + add_x) * 4 + 3]);
+                count += 1;
             }
-            tmp[(y * w + x) * 4 + 3] = (sum / count.max(1)) as u8;
+            if x >= radius {
+                sum -= u32::from(src[(row + x - radius) * 4 + 3]);
+                count -= 1;
+            }
         }
     }
 
-    for y in 0..h {
-        for x in 0..w {
-            let mut sum = 0u32;
-            let mut count = 0u32;
-            for dy in -r..=r {
-                let sy = y as isize + dy;
-                if sy >= 0 && sy < h as isize {
-                    sum += u32::from(tmp[(sy as usize * w + x) * 4 + 3]);
-                    count += 1;
-                }
+    for x in 0..w {
+        let mut sum = 0u32;
+        let init_end = radius.min(h - 1);
+        for sy in 0..=init_end {
+            sum += u32::from(tmp[(sy * w + x) * 4 + 3]);
+        }
+        let mut count = (init_end + 1) as u32;
+        for y in 0..h {
+            out[(y * w + x) * 4 + 3] = (sum / count) as u8;
+            let add_y = y + radius + 1;
+            if add_y < h {
+                sum += u32::from(tmp[(add_y * w + x) * 4 + 3]);
+                count += 1;
             }
-            out[(y * w + x) * 4 + 3] = (sum / count.max(1)) as u8;
+            if y >= radius {
+                sum -= u32::from(tmp[((y - radius) * w + x) * 4 + 3]);
+                count -= 1;
+            }
         }
     }
     out

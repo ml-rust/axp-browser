@@ -10,8 +10,8 @@ use super::helpers::{
     normalize_signed_span,
 };
 use super::paint::{
-    DrawGeometry, DrawOp, ShadowSpec, apply_line_dash, clear_with_clip, multiply_affine,
-    path_bounds, rect_to_path, render_draw_ops, transform_path,
+    CanvasScratch, DrawGeometry, DrawOp, ShadowSpec, apply_line_dash, as_axis_aligned_rect,
+    clear_with_clip, multiply_affine, path_bounds, rect_to_path, render_draw_ops, transform_path,
 };
 use super::text::{build_text_path, measure_canvas_text};
 use super::types::{
@@ -35,6 +35,7 @@ pub struct Canvas2D {
     current_path: BezPath,
     pending_ops: Vec<DrawOp>,
     pixels: Option<Vec<u8>>,
+    scratch: CanvasScratch,
 }
 
 impl Canvas2D {
@@ -52,6 +53,7 @@ impl Canvas2D {
             current_path: BezPath::new(),
             pending_ops: Vec::new(),
             pixels: None,
+            scratch: CanvasScratch::default(),
         })
     }
 
@@ -60,13 +62,11 @@ impl Canvas2D {
     pub fn width(&self) -> u32 {
         self.width
     }
-
     /// Canvas height in pixels.
     #[must_use]
     pub fn height(&self) -> u32 {
         self.height
     }
-
     /// Total RGBA8 byte footprint required for this canvas surface (`width * height * 4`).
     #[must_use]
     pub fn byte_len(&self) -> usize {
@@ -74,19 +74,16 @@ impl Canvas2D {
             .saturating_mul(self.height as usize)
             .saturating_mul(4)
     }
-
     /// Returns `true` if the backing RGBA8 pixel buffer has been allocated.
     #[must_use]
     pub fn is_allocated(&self) -> bool {
         self.pixels.is_some()
     }
-
     /// Returns `true` if the canvas has not been tainted by cross-origin data.
     #[must_use]
     pub fn is_origin_clean(&self) -> bool {
         self.origin_clean
     }
-
     /// Mark the canvas as tainted by cross-origin image data, blocking readback.
     pub fn mark_tainted(&mut self) {
         self.origin_clean = false;
@@ -161,7 +158,15 @@ impl Canvas2D {
         if self.current_path.elements().is_empty() {
             return;
         }
-        let transformed = transform_path(&self.current_path, self.state.transform);
+        let transformed = if self.state.transform == IDENTITY_TRANSFORM {
+            self.current_path.clone()
+        } else {
+            transform_path(&self.current_path, self.state.transform)
+        };
+        if let Some(rect) = as_axis_aligned_rect(&transformed) {
+            self.state.clip_rect = self.state.clip_rect.intersect(rect);
+            return;
+        }
         if let Some(bounds) = path_bounds(&transformed) {
             self.state.clip_rect = self.state.clip_rect.intersect(bounds);
         }
@@ -175,7 +180,6 @@ impl Canvas2D {
     pub fn clip_rect(&self) -> ClipRect {
         self.state.clip_rect
     }
-
     /// Current CSS color string for `fillStyle`.
     #[must_use]
     pub fn fill_style(&self) -> &str {
@@ -203,7 +207,6 @@ impl Canvas2D {
     pub fn fill_paint_style(&self) -> &CanvasPaintStyle {
         &self.state.fill_paint
     }
-
     /// Current CSS color string for `strokeStyle`.
     #[must_use]
     pub fn stroke_style(&self) -> &str {
@@ -268,14 +271,12 @@ impl Canvas2D {
     pub fn line_width(&self) -> f64 {
         self.state.line_width
     }
-
     /// Update `lineWidth`. Ignores non-finite or non-positive values per spec.
     pub fn set_line_width(&mut self, width: f64) {
         if width.is_finite() && width > 0.0 {
             self.state.line_width = width.min(f64::from(MAX_CANVAS_DIM));
         }
     }
-
     /// Return the active dash pattern segments.
     #[must_use]
     pub fn line_dash(&self) -> &[f64] {
@@ -298,38 +299,32 @@ impl Canvas2D {
     pub fn line_dash_offset(&self) -> f64 {
         self.state.line_dash_offset
     }
-
     /// Update `lineDashOffset` when finite.
     pub fn set_line_dash_offset(&mut self, offset: f64) {
         if offset.is_finite() {
             self.state.line_dash_offset = offset;
         }
     }
-
     /// Current `globalAlpha` multiplier (`0.0..=1.0`).
     #[must_use]
     pub fn global_alpha(&self) -> f64 {
         self.state.global_alpha
     }
-
     /// Update `globalAlpha`. Ignores non-finite or out-of-range values per spec.
     pub fn set_global_alpha(&mut self, alpha: f64) {
         if alpha.is_finite() && (0.0..=1.0).contains(&alpha) {
             self.state.global_alpha = alpha;
         }
     }
-
     /// Return the current `globalCompositeOperation`.
     #[must_use]
     pub fn global_composite_operation(&self) -> CanvasCompositeOp {
         self.state.composite_op
     }
-
     /// Set the active `globalCompositeOperation`.
     pub fn set_global_composite_operation(&mut self, op: CanvasCompositeOp) {
         self.state.composite_op = op;
     }
-
     /// Return the current CSS `font` string.
     #[must_use]
     pub fn font(&self) -> &str {
@@ -365,33 +360,28 @@ impl Canvas2D {
     pub fn shadow_blur(&self) -> f64 {
         self.state.shadow_blur
     }
-
     /// Update `shadowBlur`, ignoring non-finite or negative values.
     pub fn set_shadow_blur(&mut self, blur: f64) {
         if blur.is_finite() && blur >= 0.0 {
             self.state.shadow_blur = blur.min(MAX_SHADOW_BLUR);
         }
     }
-
     /// Return the current `shadowOffsetX`.
     #[must_use]
     pub fn shadow_offset_x(&self) -> f64 {
         self.state.shadow_offset_x
     }
-
     /// Update `shadowOffsetX` when finite.
     pub fn set_shadow_offset_x(&mut self, offset_x: f64) {
         if offset_x.is_finite() {
             self.state.shadow_offset_x = offset_x;
         }
     }
-
     /// Return the current `shadowOffsetY`.
     #[must_use]
     pub fn shadow_offset_y(&self) -> f64 {
         self.state.shadow_offset_y
     }
-
     /// Update `shadowOffsetY` when finite.
     pub fn set_shadow_offset_y(&mut self, offset_y: f64) {
         if offset_y.is_finite() {
@@ -411,7 +401,11 @@ impl Canvas2D {
         if raw_path.elements().is_empty() {
             return;
         }
-        let path = transform_path(&raw_path, self.state.transform);
+        let path = if self.state.transform == IDENTITY_TRANSFORM {
+            raw_path
+        } else {
+            transform_path(&raw_path, self.state.transform)
+        };
         let op = self.build_draw_op(DrawGeometry::FillPath(path), self.state.fill_paint.clone());
         self.push_draw_op(op);
     }
@@ -422,15 +416,23 @@ impl Canvas2D {
         if raw_path.elements().is_empty() {
             return;
         }
-        let transformed = transform_path(&raw_path, self.state.transform);
-        let dashed = apply_line_dash(
-            &transformed,
-            &self.state.line_dash,
-            self.state.line_dash_offset,
-        );
+        let transformed = if self.state.transform == IDENTITY_TRANSFORM {
+            raw_path
+        } else {
+            transform_path(&raw_path, self.state.transform)
+        };
+        let path = if self.state.line_dash.is_empty() {
+            transformed
+        } else {
+            apply_line_dash(
+                &transformed,
+                &self.state.line_dash,
+                self.state.line_dash_offset,
+            )
+        };
         let op = self.build_draw_op(
             DrawGeometry::StrokePath {
-                path: dashed,
+                path,
                 line_width: self.state.line_width,
             },
             self.state.stroke_paint.clone(),
@@ -519,6 +521,7 @@ impl Canvas2D {
             &geom,
             clip,
             &self.state.clip_paths,
+            &mut self.scratch,
         );
     }
 
@@ -587,7 +590,11 @@ impl Canvas2D {
         if self.current_path.elements().is_empty() {
             return;
         }
-        let path = transform_path(&self.current_path, self.state.transform);
+        let path = if self.state.transform == IDENTITY_TRANSFORM {
+            self.current_path.clone()
+        } else {
+            transform_path(&self.current_path, self.state.transform)
+        };
         let op = self.build_draw_op(DrawGeometry::FillPath(path), self.state.fill_paint.clone());
         self.push_draw_op(op);
     }
@@ -597,15 +604,23 @@ impl Canvas2D {
         if self.current_path.elements().is_empty() {
             return;
         }
-        let transformed = transform_path(&self.current_path, self.state.transform);
-        let dashed = apply_line_dash(
-            &transformed,
-            &self.state.line_dash,
-            self.state.line_dash_offset,
-        );
+        let transformed = if self.state.transform == IDENTITY_TRANSFORM {
+            self.current_path.clone()
+        } else {
+            transform_path(&self.current_path, self.state.transform)
+        };
+        let path = if self.state.line_dash.is_empty() {
+            transformed
+        } else {
+            apply_line_dash(
+                &transformed,
+                &self.state.line_dash,
+                self.state.line_dash_offset,
+            )
+        };
         let op = self.build_draw_op(
             DrawGeometry::StrokePath {
-                path: dashed,
+                path,
                 line_width: self.state.line_width,
             },
             self.state.stroke_paint.clone(),
@@ -745,7 +760,6 @@ impl Canvas2D {
     }
 
     fn push_draw_op(&mut self, op: DrawOp) {
-        self.ensure_pixel_buffer();
         self.pending_ops.push(op);
         if self.pending_ops.len() >= MAX_PENDING_OPS {
             self.flush_pending();
@@ -769,7 +783,13 @@ impl Canvas2D {
             self.pending_ops.clear();
             return;
         };
-        render_draw_ops(dst, self.width, self.height, &self.pending_ops);
+        render_draw_ops(
+            dst,
+            self.width,
+            self.height,
+            &self.pending_ops,
+            &mut self.scratch,
+        );
         self.pending_ops.clear();
     }
 }
@@ -797,8 +817,9 @@ mod tests {
         };
         assert!(canvas.set_fill_style("#ff0000"));
         canvas.fill_rect(0.0, 0.0, 16.0, 16.0);
-        assert!(canvas.is_allocated());
+        assert!(!canvas.is_allocated());
         canvas.clear_rect(4.0, 4.0, 4.0, 4.0);
+        assert!(canvas.is_allocated());
 
         let Ok(img) = canvas.get_image_data(0, 0, 16, 16) else {
             return;
