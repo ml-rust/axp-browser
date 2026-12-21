@@ -35,6 +35,12 @@ pub const BROWSER_CONTROL: &str = "browser.control";
 /// Capability name for closing a tab or browser session.
 pub const BROWSER_CLOSE: &str = "browser.close";
 
+/// Capability name for navigating an existing tab to a new URL.
+pub const BROWSER_NAVIGATE: &str = "browser.navigate";
+
+/// Capability name for listing open browser tabs.
+pub const BROWSER_TABS: &str = "browser.tabs";
+
 /// All stable `browser.*` capabilities exposed over AXP `1.0`.
 pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_OPEN,
@@ -48,6 +54,8 @@ pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_TRANSFER,
     BROWSER_CONTROL,
     BROWSER_CLOSE,
+    BROWSER_NAVIGATE,
+    BROWSER_TABS,
 ];
 
 /// Return the target AXP wire protocol version string from `axp-proto`.
@@ -120,7 +128,7 @@ mod tests {
     #[test]
     fn protocol_version_matches_axp_v1() {
         assert_eq!(axp_protocol_version(), "1.0.0");
-        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 11);
+        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 13);
     }
 
     #[test]

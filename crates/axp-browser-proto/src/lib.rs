@@ -19,9 +19,9 @@ pub use ai::{AiCapabilityKind, AiMode, AiProviderKind};
 pub use backend::{CompatSwitchFencingOutcome, EngineBackendKind, MissingCapabilityEvent};
 pub use capabilities::{
     ALL_BROWSER_CAPABILITIES, ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_BATCH,
-    BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND, BROWSER_OBSERVE, BROWSER_OPEN,
-    BROWSER_QUERY, BROWSER_TRANSFER, BROWSER_WAIT, ControlAction, ControlOwner,
-    axp_protocol_version,
+    BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_FIND, BROWSER_NAVIGATE,
+    BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TABS, BROWSER_TRANSFER, BROWSER_WAIT,
+    ControlAction, ControlOwner, axp_protocol_version,
 };
 pub use devtools::{
     DevToolsConsoleEntry, DevToolsDomNode, DevToolsNetworkEntry, DevToolsPerfMetrics,

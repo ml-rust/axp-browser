@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use axp_browser_proto::{
     ALL_BROWSER_CAPABILITIES, BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE,
-    BROWSER_CONTROL, BROWSER_FIND, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TRANSFER,
-    BROWSER_WAIT, ControlAction, axp_protocol_version,
+    BROWSER_CONTROL, BROWSER_FIND, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY,
+    BROWSER_TABS, BROWSER_TRANSFER, BROWSER_WAIT, ControlAction, axp_protocol_version,
 };
 use serde_json::{Map, Value, json};
 
@@ -155,6 +155,18 @@ impl AxpBrowserClient {
     pub async fn act(&self, params: &ActParams) -> Result<Value, ClientError> {
         let payload = serde_json::to_value(params)?;
         self.call_capability(BROWSER_ACT, payload).await
+    }
+
+    /// Navigate an existing tab to `url` (`browser.navigate`).
+    pub async fn navigate(&self, tab_id: u64, url: &str) -> Result<Value, ClientError> {
+        self.call_capability(BROWSER_NAVIGATE, json!({ "tab_id": tab_id, "url": url }))
+            .await
+    }
+
+    /// List open browser tabs (`browser.tabs`).
+    pub async fn list_tabs(&self) -> Result<Value, ClientError> {
+        self.call_capability(BROWSER_TABS, json!({ "action": "list" }))
+            .await
     }
 
     /// Execute a bounded sequence of semantic actions (`browser.batch`).
