@@ -41,6 +41,9 @@ pub const BROWSER_NAVIGATE: &str = "browser.navigate";
 /// Capability name for listing open browser tabs.
 pub const BROWSER_TABS: &str = "browser.tabs";
 
+/// Capability name for origin-scoped cookie inspection and mutation.
+pub const BROWSER_COOKIES: &str = "browser.cookies";
+
 /// All stable `browser.*` capabilities exposed over AXP `1.0`.
 pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_OPEN,
@@ -56,6 +59,7 @@ pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_CLOSE,
     BROWSER_NAVIGATE,
     BROWSER_TABS,
+    BROWSER_COOKIES,
 ];
 
 /// Return the target AXP wire protocol version string from `axp-proto`.
@@ -128,7 +132,7 @@ mod tests {
     #[test]
     fn protocol_version_matches_axp_v1() {
         assert_eq!(axp_protocol_version(), "1.0.0");
-        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 13);
+        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 14);
     }
 
     #[test]

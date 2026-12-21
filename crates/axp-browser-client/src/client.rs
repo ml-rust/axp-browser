@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use axp_browser_proto::{
     ALL_BROWSER_CAPABILITIES, BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE,
-    BROWSER_CONTROL, BROWSER_FIND, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY,
-    BROWSER_TABS, BROWSER_TRANSFER, BROWSER_WAIT, ControlAction, axp_protocol_version,
+    BROWSER_CONTROL, BROWSER_COOKIES, BROWSER_FIND, BROWSER_NAVIGATE, BROWSER_OBSERVE,
+    BROWSER_OPEN, BROWSER_QUERY, BROWSER_TABS, BROWSER_TRANSFER, BROWSER_WAIT, ControlAction,
+    axp_protocol_version,
 };
 use serde_json::{Map, Value, json};
 
@@ -167,6 +168,11 @@ impl AxpBrowserClient {
     pub async fn list_tabs(&self) -> Result<Value, ClientError> {
         self.call_capability(BROWSER_TABS, json!({ "action": "list" }))
             .await
+    }
+
+    /// Get, set, or clear origin-scoped cookies (`browser.cookies`).
+    pub async fn cookies(&self, params: Value) -> Result<Value, ClientError> {
+        self.call_capability(BROWSER_COOKIES, params).await
     }
 
     /// Execute a bounded sequence of semantic actions (`browser.batch`).
