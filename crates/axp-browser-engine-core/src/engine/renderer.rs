@@ -463,7 +463,7 @@ impl CoreRenderer {
         let defer_scripts = self.bench_mode && manifest.has_external;
         let built = build_document_state(
             url,
-            html,
+            parsed_dom,
             epoch,
             limits,
             defer_scripts,

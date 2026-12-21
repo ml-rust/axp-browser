@@ -170,14 +170,13 @@ pub(super) struct BuiltDocumentState {
 
 pub(super) fn build_document_state(
     url: &str,
-    html: &str,
+    mut dom: SlabDom,
     document_epoch: u64,
     limits: JsLimits,
     defer_scripts: bool,
     local_storage: &mut HashMap<String, String>,
     session_storage: &mut HashMap<String, String>,
 ) -> BuiltDocumentState {
-    let mut dom = parse_html_chunked(html);
     let mut viewport = Viewport::default();
     let has_scripts = !defer_scripts && !collect_script_items(&dom).is_empty();
     let script_start = std::time::Instant::now();
