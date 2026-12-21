@@ -61,6 +61,10 @@ pub enum PresentError {
     #[error("sideband ipc error: {0}")]
     Ipc(String),
 
+    /// Sideband protocol framing or resource bound violation.
+    #[error("sideband protocol error: {0}")]
+    Protocol(String),
+
     /// Frame transmission rejected because mandatory pre-encode redaction was not applied.
     #[error("mandatory pre-encode redaction required before transmitting frame")]
     RedactionRequired,

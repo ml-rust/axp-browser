@@ -45,7 +45,7 @@ pub use sideband::{SIDEBAND_AUTH_TIMEOUT, SidebandFrameMeta, SidebandHello, View
 #[cfg(target_os = "linux")]
 pub use sideband::{
     SidebandClient, SidebandReader, SidebandServer, SidebandWriter, bind_validated_listener,
-    create_frame_memfd, validate_sideband_dir,
+    create_frame_memfd, validate_sideband_dir, verify_peer_uid,
 };
 pub use sideband_tcp::{
     TcpSidebandClient, TcpSidebandReader, TcpSidebandServer, TcpSidebandSession, TcpSidebandWriter,

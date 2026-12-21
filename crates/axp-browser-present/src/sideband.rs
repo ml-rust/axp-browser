@@ -14,7 +14,7 @@ use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "linux")]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 #[cfg(target_os = "linux")]
@@ -42,6 +42,14 @@ const FRAME_LEN_BYTES: usize = 4;
 /// Maximum JSON control or metadata payload size on the viewer sideband (64 KiB).
 #[cfg(target_os = "linux")]
 const MAX_SIDEBAND_MSG_BYTES: usize = 64 * 1024;
+
+/// Maximum buffered unread bytes allowed per sideband connection.
+#[cfg(target_os = "linux")]
+const MAX_SIDEBAND_READ_BUF: usize = MAX_SIDEBAND_MSG_BYTES + 16;
+
+/// Maximum queued `SCM_RIGHTS` file descriptors allowed per sideband connection.
+#[cfg(target_os = "linux")]
+const MAX_SIDEBAND_PENDING_FDS: usize = 4;
 
 /// Initial authentication greeting sent by a viewer over the presentation sideband.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,8 +189,19 @@ pub fn validate_sideband_dir(dir: &Path) -> Result<(), PresentError> {
     Ok(())
 }
 
-/// Validate the parent directory of `path` with [`validate_sideband_dir`] and bind a
-/// `tokio::net::UnixListener` at `path`.
+/// Verify that the connected Unix peer's kernel `SO_PEERCRED` UID matches `expected_uid`.
+#[cfg(target_os = "linux")]
+pub fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), PresentError> {
+    let actual_uid = peer_uid(stream).map_err(|e| PresentError::Ipc(e.to_string()))?;
+    if actual_uid != expected_uid {
+        return Err(PresentError::AuthFailed("peer uid mismatch"));
+    }
+    Ok(())
+}
+
+/// Validate the parent directory of `path` with [`validate_sideband_dir`], reject symlinks or
+/// non-socket files at `path`, unlink any stale Unix socket at `path`, and bind a
+/// `tokio::net::UnixListener`.
 #[cfg(target_os = "linux")]
 pub fn bind_validated_listener(path: &Path) -> Result<tokio::net::UnixListener, PresentError> {
     let parent =
@@ -192,6 +211,35 @@ pub fn bind_validated_listener(path: &Path) -> Result<tokio::net::UnixListener, 
                 "sideband socket path must have a parent directory",
             ))?;
     validate_sideband_dir(parent)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                return Err(PresentError::AuthFailed(
+                    "sideband socket path must not be a symlink",
+                ));
+            }
+            if file_type.is_socket() {
+                std::fs::remove_file(path).map_err(|e| {
+                    PresentError::Io(format!(
+                        "remove stale sideband socket {}: {e}",
+                        path.display()
+                    ))
+                })?;
+            } else {
+                return Err(PresentError::AuthFailed(
+                    "sideband socket path exists and is not a unix socket",
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(PresentError::Io(format!(
+                "stat sideband socket {}: {err}",
+                path.display()
+            )));
+        }
+    }
     tokio::net::UnixListener::bind(path)
         .map_err(|e| PresentError::Io(format!("bind sideband listener {}: {e}", path.display())))
 }
@@ -231,12 +279,41 @@ impl SidebandChannel {
     }
 
     async fn read_into_buf(&mut self) -> Result<(), PresentError> {
-        let mut scratch = vec![0u8; MAX_SIDEBAND_MSG_BYTES];
+        if self.read_buf.len() >= MAX_SIDEBAND_READ_BUF {
+            self.pending_fds.clear();
+            return Err(PresentError::Protocol(format!(
+                "sideband read buffer cap exceeded ({MAX_SIDEBAND_READ_BUF} bytes)"
+            )));
+        }
+        if self.pending_fds.len() > MAX_SIDEBAND_PENDING_FDS {
+            self.pending_fds.clear();
+            return Err(PresentError::Protocol(format!(
+                "sideband pending fd cap exceeded ({MAX_SIDEBAND_PENDING_FDS})"
+            )));
+        }
+        let remaining = MAX_SIDEBAND_READ_BUF - self.read_buf.len();
+        let mut scratch = vec![0u8; remaining.min(MAX_SIDEBAND_MSG_BYTES)];
         let (n, fds) = recv_with_fds(&self.stream, &mut scratch)
             .await
             .map_err(|e| PresentError::Ipc(e.to_string()))?;
         if n == 0 {
+            drop(fds);
             return Err(PresentError::Io("sideband closed".to_string()));
+        }
+        let total_fds = self.pending_fds.len().saturating_add(fds.len());
+        if total_fds > MAX_SIDEBAND_PENDING_FDS {
+            drop(fds);
+            self.pending_fds.clear();
+            return Err(PresentError::Protocol(format!(
+                "sideband pending fd cap exceeded: {total_fds} > {MAX_SIDEBAND_PENDING_FDS}"
+            )));
+        }
+        if self.read_buf.len().saturating_add(n) > MAX_SIDEBAND_READ_BUF {
+            drop(fds);
+            self.pending_fds.clear();
+            return Err(PresentError::Protocol(format!(
+                "sideband read buffer cap exceeded ({MAX_SIDEBAND_READ_BUF} bytes)"
+            )));
         }
         self.read_buf.extend_from_slice(&scratch[..n]);
         self.pending_fds.extend(fds);
@@ -331,10 +408,7 @@ impl SidebandServer {
             return Err(PresentError::AuthFailed("empty expected token"));
         }
 
-        let actual_uid = peer_uid(&stream).map_err(|e| PresentError::Ipc(e.to_string()))?;
-        if actual_uid != expected_uid {
-            return Err(PresentError::AuthFailed("peer uid mismatch"));
-        }
+        verify_peer_uid(&stream, expected_uid)?;
 
         let mut channel = SidebandChannel::new(stream);
         let (payload, _) = tokio::time::timeout(timeout, channel.read_framed(0))
@@ -391,10 +465,7 @@ impl SidebandServer {
             return Err(PresentError::AuthFailed("no active surface tokens"));
         }
 
-        let actual_uid = peer_uid(&stream).map_err(|e| PresentError::Ipc(e.to_string()))?;
-        if actual_uid != expected_uid {
-            return Err(PresentError::AuthFailed("peer uid mismatch"));
-        }
+        verify_peer_uid(&stream, expected_uid)?;
 
         let mut channel = SidebandChannel::new(stream);
         let (payload, _) = tokio::time::timeout(timeout, channel.read_framed(0))
@@ -638,5 +709,77 @@ mod tests {
             .map_read_only(round_trip_fd, rgba.len())
             .expect("map via trait");
         assert_eq!(round_trip_map.as_slice(), &rgba);
+    }
+
+    #[tokio::test]
+    async fn bind_validated_listener_unlinks_stale_socket_and_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("axp-sideband-stale-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let sock_path = dir.join("sideband.sock");
+        let first = bind_validated_listener(&sock_path).expect("first bind");
+        drop(first);
+        assert!(
+            std::fs::symlink_metadata(&sock_path)
+                .expect("stale socket exists")
+                .file_type()
+                .is_socket()
+        );
+
+        let rebound = bind_validated_listener(&sock_path).expect("rebind after stale socket");
+        drop(rebound);
+
+        let link_path = dir.join("sideband-link.sock");
+        std::os::unix::fs::symlink(&sock_path, &link_path).expect("symlink");
+        let link_err = bind_validated_listener(&link_path).expect_err("symlink rejected");
+        assert!(matches!(link_err, PresentError::AuthFailed(_)));
+
+        let regular_path = dir.join("not-a-socket");
+        std::fs::write(&regular_path, b"hello").expect("write regular file");
+        let regular_err =
+            bind_validated_listener(&regular_path).expect_err("regular file rejected");
+        assert!(matches!(regular_err, PresentError::AuthFailed(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_into_buf_rejects_excess_pending_fds_with_protocol_error() {
+        let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
+        let mut channel = SidebandChannel::new(server_stream);
+
+        let memfds: Vec<OwnedFd> = (0..=MAX_SIDEBAND_PENDING_FDS)
+            .map(|i| create_frame_memfd(&[i as u8; 4]).expect("memfd"))
+            .collect();
+        let raw_fds: Vec<RawFd> = memfds.iter().map(AsRawFd::as_raw_fd).collect();
+
+        send_with_fds(&client_stream, b"a", &raw_fds[0..2])
+            .await
+            .expect("send first 2 fds");
+        channel.read_into_buf().await.expect("first 2 fds fit");
+
+        send_with_fds(&client_stream, b"b", &raw_fds[2..4])
+            .await
+            .expect("send next 2 fds");
+        channel.read_into_buf().await.expect("4 fds fit at cap");
+
+        send_with_fds(&client_stream, b"c", &raw_fds[4..5])
+            .await
+            .expect("send 5th fd");
+        let err = channel
+            .read_into_buf()
+            .await
+            .expect_err("5th pending fd must fail");
+        assert!(matches!(err, PresentError::Protocol(_)));
+        assert!(channel.pending_fds.is_empty());
     }
 }
