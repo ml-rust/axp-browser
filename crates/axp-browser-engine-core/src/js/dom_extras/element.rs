@@ -375,16 +375,18 @@ pub(crate) fn element_remove_child(
         if child_node.parent != parent.slot {
             return None;
         }
+        let iframes = crate::js::iframe_globals::collect_removed_iframes(&state.dom, &[child.slot]);
         state.dom.detach(child.slot);
         state.dom_mutated = true;
-        Some(child)
+        Some(iframes)
     })?;
-    if removed.is_none() {
+    let Some(removed_iframes) = removed else {
         return Err(dom_exception(
             "NotFoundError",
             "child is not a child of this node",
         ));
-    }
+    };
+    crate::js::iframe_globals::cleanup_removed_iframes(vm, parent.doc_id, &removed_iframes);
     Ok(child_val)
 }
 
@@ -427,19 +429,21 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let html = arg_str(vm, args, 0);
     check_string_limit(&html, max_bytes, "innerHTML")?;
-    with_doc_dom(vm, handle.doc_id, |state| {
+    let removed_iframes = with_doc_dom(vm, handle.doc_id, |state| {
         if state
             .dom
             .get_checked(handle.slot, handle.generation)
             .is_none()
         {
-            return;
+            return Vec::new();
         }
         let existing_children = state
             .dom
             .get(handle.slot)
             .map(|n| n.children.clone())
             .unwrap_or_default();
+        let iframes =
+            crate::js::iframe_globals::collect_removed_iframes(&state.dom, &existing_children);
         for child in existing_children {
             state.dom.detach(child);
         }
@@ -459,7 +463,9 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             }
         }
         state.dom_mutated = true;
+        iframes
     })?;
+    crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
     if !html.is_empty() {
         upgrade_custom_elements_in_subtree(vm, handle)?;
     }

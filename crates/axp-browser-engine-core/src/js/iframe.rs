@@ -271,20 +271,23 @@ pub(crate) fn read_doc_id(vm: &Vm, this: JsValue) -> Option<u32> {
 }
 
 /// Ensure `state.child_frames` has a live [`ChildFrameDoc`] for `(iframe_slot, generation)`.
+///
+/// Returns `true` when an existing entry with a different generation was replaced.
 pub(crate) fn ensure_child_frame_doc(
     state: &mut DomBridgeState,
     iframe_slot: u32,
     generation: u32,
-) {
-    let needs_reset = state
+) -> bool {
+    let replaced = state
         .child_frames
         .get(&iframe_slot)
-        .is_none_or(|c| c.generation != generation);
-    if needs_reset {
+        .is_some_and(|c| c.generation != generation);
+    if replaced || !state.child_frames.contains_key(&iframe_slot) {
         state
             .child_frames
             .insert(iframe_slot, ChildFrameDoc::about_blank(generation));
     }
+    replaced
 }
 
 /// Swap `state.active_doc` to `target`, exchanging `state.dom` with the child document slab.
@@ -379,9 +382,12 @@ pub(crate) fn get_or_create_child_document(
     iframe_slot: u32,
     generation: u32,
 ) -> EcmaResult<Handle> {
-    with_bridge(vm, |state| {
-        ensure_child_frame_doc(state, iframe_slot, generation);
+    let replaced = with_bridge(vm, |state| {
+        ensure_child_frame_doc(state, iframe_slot, generation)
     })?;
+    if replaced {
+        crate::js::iframe_globals::cleanup_child_frame_state(vm, iframe_slot);
+    }
     if let Some(store) = child_window_store(vm)
         && let Some((existing_gen, obj)) = store.documents.get(&iframe_slot)
         && *existing_gen == generation
@@ -756,8 +762,9 @@ pub(crate) fn element_set_iframe_srcdoc(
     let doc_id = resolve_child_doc_id(vm, h.doc_id, h.slot);
     set_iframe_attr(vm, &h, "srcdoc", &value)?;
     let parsed = parse_html_chunked(&value);
+    crate::js::iframe_globals::cleanup_child_frame_state(vm, doc_id);
     with_bridge(vm, |st| {
-        ensure_child_frame_doc(st, doc_id, h.generation);
+        let _ = ensure_child_frame_doc(st, doc_id, h.generation);
         if let Some(child) = st.child_frames.get_mut(&doc_id) {
             child.loaded = false;
             child.write_buf.clear();

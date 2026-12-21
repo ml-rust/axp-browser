@@ -289,6 +289,16 @@ pub(crate) fn drain_animation_frames(
     drain_animation_frames_with_mode(vm, raf_mode, watchdog)
 }
 
+/// Cancel every queued `requestAnimationFrame` and `queueMicrotask` callback for `doc_id`.
+pub(crate) fn cancel_doc_raf_and_microtasks(vm: &mut Vm, doc_id: u32) {
+    if let Some(store) = raf_store_mut(vm) {
+        store.entries.retain(|e| e.doc_id != Some(doc_id));
+    }
+    if let Some(store) = microtask_store_mut(vm) {
+        store.entries.retain(|e| e.doc_id != Some(doc_id));
+    }
+}
+
 /// Return the number of currently queued `requestAnimationFrame` callbacks.
 #[must_use]
 pub(crate) fn pending_raf_count(vm: &Vm) -> u32 {

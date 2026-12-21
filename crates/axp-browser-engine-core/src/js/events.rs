@@ -313,6 +313,33 @@ fn plain_dispatch_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     Ok(js_bool(!prevented))
 }
 
+/// Remove every DOM event listener and GC root belonging to child iframe `doc_id`.
+pub(crate) fn remove_doc_listeners(vm: &mut Vm, doc_id: u32) {
+    let (removed_ids, root) = {
+        let Some(store) = get_vm_data_mut::<ListenerStore>(vm) else {
+            return;
+        };
+        let mut ids = Vec::new();
+        store.entries.retain(|e| {
+            if e.handle.doc_id == Some(doc_id) {
+                ids.push(e.id);
+                false
+            } else {
+                true
+            }
+        });
+        (ids, store.gc_root)
+    };
+    if let Some(root) = root
+        && !removed_ids.is_empty()
+        && let Some(roots) = vm.host_data_mut::<ListenerGcRoots>(root)
+    {
+        for id in removed_ids {
+            roots.callbacks.remove(&id);
+        }
+    }
+}
+
 /// Register a DOM event listener on a resolved `ElementHandle` (including `Document`).
 pub(crate) fn add_handle_listener(
     vm: &mut Vm,

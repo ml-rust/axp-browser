@@ -365,12 +365,14 @@ fn shadow_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let text = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&text, max_bytes, "textContent")?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        clear_children(&mut state.dom, handle.slot);
+    let removed_iframes = with_doc_dom(vm, handle.doc_id, |state| {
+        let iframes = clear_children(&mut state.dom, handle.slot);
         let text_slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
         state.dom.append_child(handle.slot, text_slot);
         state.dom_mutated = true;
+        iframes
     })?;
+    crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
     Ok(js_undef())
 }
 
@@ -405,7 +407,7 @@ fn shadow_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         if total_nodes > remaining {
             return Err(());
         }
-        clear_children(&mut state.dom, handle.slot);
+        let iframes = clear_children(&mut state.dom, handle.slot);
         let mut budget = remaining;
         let mut cloned = 0usize;
         for src_child in body_children {
@@ -422,13 +424,14 @@ fn shadow_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         }
         state.created_elements = state.created_elements.saturating_add(cloned);
         state.dom_mutated = true;
-        Ok(())
+        Ok(iframes)
     })?;
-    if outcome.is_err() {
+    let Ok(removed_iframes) = outcome else {
         return Err(range_error(
             "innerHTML exceeded max_created_elements budget",
         ));
-    }
+    };
+    crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
     upgrade_custom_elements_in_subtree(vm, handle)?;
     Ok(js_undef())
 }
@@ -541,13 +544,15 @@ fn find_in_subtree(
     results
 }
 
-fn clear_children(dom: &mut SlabDom, parent: u32) {
+fn clear_children(dom: &mut SlabDom, parent: u32) -> Vec<(u32, u32)> {
     let children = dom
         .get(parent)
         .map_or_else(Vec::new, |node| node.children.clone());
+    let iframes = crate::js::iframe_globals::collect_removed_iframes(dom, &children);
     for child in children {
         dom.detach(child);
     }
+    iframes
 }
 
 fn find_body_children(dom: &SlabDom) -> Vec<u32> {

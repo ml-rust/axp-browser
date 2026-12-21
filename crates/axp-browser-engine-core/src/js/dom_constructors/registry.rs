@@ -50,11 +50,13 @@ fn construct_registered_custom_element(vm: &mut Vm, this: JsValue) -> EcmaResult
     let Some(this_proto) = this_proto else {
         return Err(type_error("Illegal constructor"));
     };
+    let doc_id = with_bridge(vm, |s| s.active_doc)?;
     let defs: Vec<(String, JsValue)> = get_vm_data::<CustomElementRegistry>(vm)
         .map(|reg| {
             reg.definitions
                 .iter()
-                .map(|(tag, &ctor)| (tag.clone(), ctor))
+                .filter(|((d, _), _)| *d == doc_id)
+                .map(|((_, tag), &ctor)| (tag.clone(), ctor))
                 .collect()
         })
         .unwrap_or_default();
@@ -72,7 +74,6 @@ fn construct_registered_custom_element(vm: &mut Vm, this: JsValue) -> EcmaResult
     let Some(tag) = matched_tag else {
         return Err(type_error("Illegal constructor"));
     };
-    let doc_id = with_bridge(vm, |s| s.active_doc)?;
     let handle = with_doc_dom(vm, doc_id, |state| {
         if state.created_elements >= state.limits.max_created_elements {
             return None;
@@ -181,14 +182,25 @@ impl HostData for CustomElementGcRoots {
 }
 
 type UpgradedKey = (Option<u32>, u32, u32);
+type RegistryKey = (Option<u32>, String);
 
 #[derive(Default)]
 struct CustomElementRegistry {
-    definitions: HashMap<String, JsValue>,
-    pending: HashMap<String, Vec<(Handle, JsValue)>>,
+    definitions: HashMap<RegistryKey, JsValue>,
+    pending: HashMap<RegistryKey, Vec<(Handle, JsValue)>>,
     upgraded: HashSet<UpgradedKey>,
     upgrade_stack: Vec<Handle>,
     gc_root: Option<Handle>,
+}
+
+/// Clear custom element definitions, pending promises, and upgrade marks for `doc_id`.
+pub(crate) fn clear_doc_custom_elements(vm: &mut Vm, doc_id: u32) {
+    let target = Some(doc_id);
+    if let Some(reg) = get_vm_data_mut::<CustomElementRegistry>(vm) {
+        reg.definitions.retain(|(d, _), _| *d != target);
+        reg.pending.retain(|(d, _), _| *d != target);
+        reg.upgraded.retain(|(d, _, _)| *d != target);
+    }
 }
 
 fn is_node_connected(dom: &SlabDom, slot: u32) -> bool {
@@ -328,8 +340,8 @@ pub(crate) fn try_upgrade_custom_element(vm: &mut Vm, handle: ElementHandle) -> 
     if !tag.contains('-') {
         return Ok(());
     }
-    let Some(ctor) =
-        get_vm_data::<CustomElementRegistry>(vm).and_then(|reg| reg.definitions.get(&tag).copied())
+    let Some(ctor) = get_vm_data::<CustomElementRegistry>(vm)
+        .and_then(|reg| reg.definitions.get(&(handle.doc_id, tag)).copied())
     else {
         return Ok(());
     };
@@ -341,7 +353,9 @@ pub(crate) fn upgrade_custom_elements_in_subtree(
     vm: &mut Vm,
     root: ElementHandle,
 ) -> EcmaResult<()> {
-    if !get_vm_data::<CustomElementRegistry>(vm).is_some_and(|r| !r.definitions.is_empty()) {
+    if !get_vm_data::<CustomElementRegistry>(vm)
+        .is_some_and(|r| r.definitions.keys().any(|(d, _)| *d == root.doc_id))
+    {
         return Ok(());
     }
     let targets = with_doc_dom(vm, root.doc_id, |s| {
@@ -349,7 +363,7 @@ pub(crate) fn upgrade_custom_elements_in_subtree(
     })?;
     for (handle, lower) in targets {
         let Some(ctor) = get_vm_data::<CustomElementRegistry>(vm)
-            .and_then(|r| r.definitions.get(&lower).copied())
+            .and_then(|r| r.definitions.get(&(handle.doc_id, lower)).copied())
         else {
             continue;
         };
@@ -371,7 +385,8 @@ pub(crate) fn notify_custom_elements_connected(
         is_node_connected(&s.dom, parent.slot)
     })?;
     if !connected
-        || !get_vm_data::<CustomElementRegistry>(vm).is_some_and(|r| !r.definitions.is_empty())
+        || !get_vm_data::<CustomElementRegistry>(vm)
+            .is_some_and(|r| r.definitions.keys().any(|(d, _)| *d == parent.doc_id))
     {
         return Ok(());
     }
@@ -383,7 +398,7 @@ pub(crate) fn notify_custom_elements_connected(
     })?;
     for (handle, lower) in targets {
         let Some(ctor) = get_vm_data::<CustomElementRegistry>(vm)
-            .and_then(|r| r.definitions.get(&lower).copied())
+            .and_then(|r| r.definitions.get(&(handle.doc_id, lower)).copied())
         else {
             continue;
         };
@@ -438,9 +453,11 @@ fn ce_define(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     if !is_callable(ctor) {
         return Err(type_error("customElements.define requires a constructor"));
     }
+    let doc_id = with_bridge(vm, |s| s.active_doc).ok().flatten();
+    let reg_key = (doc_id, lower.clone());
     let (already_defined, at_limit) =
         get_vm_data::<CustomElementRegistry>(vm).map_or((false, false), |reg| {
-            let exists = reg.definitions.contains_key(&lower);
+            let exists = reg.definitions.contains_key(&reg_key);
             (
                 exists,
                 !exists && reg.definitions.len() >= MAX_CUSTOM_ELEMENTS,
@@ -460,8 +477,8 @@ fn ce_define(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         let Some(reg) = get_vm_data_mut::<CustomElementRegistry>(vm) else {
             return Ok(js_undef());
         };
-        reg.definitions.insert(lower.clone(), ctor);
-        reg.pending.remove(&lower).unwrap_or_default()
+        reg.definitions.insert(reg_key.clone(), ctor);
+        reg.pending.remove(&reg_key).unwrap_or_default()
     };
     if let Some(roots) = vm.host_data_mut::<CustomElementGcRoots>(root) {
         roots.values.push(ctor);
@@ -469,7 +486,6 @@ fn ce_define(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     for (_promise, resolve) in pending {
         let _ = vm.call_value(resolve, js_undef(), &[ctor]);
     }
-    let doc_id = with_bridge(vm, |s| s.active_doc).ok().flatten();
     let targets = with_doc_dom(vm, doc_id, |state| {
         collect_matching_elements(&state.dom, state.dom.document_slot(), doc_id, Some(&lower))
     })?;
@@ -480,21 +496,24 @@ fn ce_define(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn ce_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = with_bridge(vm, |s| s.active_doc).ok().flatten();
     let lower = arg_str(vm, args, 0).to_ascii_lowercase();
     let found = get_vm_data::<CustomElementRegistry>(vm)
-        .and_then(|reg| reg.definitions.get(&lower).copied());
+        .and_then(|reg| reg.definitions.get(&(doc_id, lower)).copied());
     Ok(found.unwrap_or_else(js_undef))
 }
 
 fn ce_when_defined(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = with_bridge(vm, |s| s.active_doc).ok().flatten();
     let lower = arg_str(vm, args, 0).to_ascii_lowercase();
+    let reg_key = (doc_id, lower);
     let existing = get_vm_data::<CustomElementRegistry>(vm)
-        .and_then(|reg| reg.definitions.get(&lower).copied());
+        .and_then(|reg| reg.definitions.get(&reg_key).copied());
     if let Some(ctor) = existing {
         return make_resolved_promise(vm, ctor);
     }
     let over_limit = get_vm_data::<CustomElementRegistry>(vm).is_some_and(|reg| {
-        reg.pending.get(&lower).map_or_else(
+        reg.pending.get(&reg_key).map_or_else(
             || reg.pending.len() >= MAX_PENDING_CE_TAGS,
             |w| w.len() >= MAX_PENDING_CE_WAITERS,
         )
@@ -507,7 +526,7 @@ fn ce_when_defined(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     let root = ensure_ce_gc_root(vm)?;
     if let Some(reg) = get_vm_data_mut::<CustomElementRegistry>(vm) {
         reg.pending
-            .entry(lower)
+            .entry(reg_key)
             .or_default()
             .push((promise, resolve));
     }
@@ -522,7 +541,9 @@ fn ce_upgrade(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let Ok(root) = require_live_handle(vm, arg(args, 0)) else {
         return Ok(js_undef());
     };
-    if !get_vm_data::<CustomElementRegistry>(vm).is_some_and(|r| !r.definitions.is_empty()) {
+    if !get_vm_data::<CustomElementRegistry>(vm)
+        .is_some_and(|r| r.definitions.keys().any(|(d, _)| *d == root.doc_id))
+    {
         return Ok(js_undef());
     }
     let targets = with_doc_dom(vm, root.doc_id, |state| {
@@ -530,7 +551,7 @@ fn ce_upgrade(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     })?;
     for (handle, lower) in targets {
         let Some(ctor) = get_vm_data::<CustomElementRegistry>(vm)
-            .and_then(|r| r.definitions.get(&lower).copied())
+            .and_then(|r| r.definitions.get(&(handle.doc_id, lower)).copied())
         else {
             continue;
         };

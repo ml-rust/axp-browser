@@ -724,16 +724,17 @@ pub(crate) fn load_blob_iframe_src(
 }
 
 fn replace_child_frame_dom(
-    vm: &Vm,
+    vm: &mut Vm,
     doc_id: u32,
     ensure_gen: Option<u32>,
     url: &str,
     dom: SlabDom,
     mutated: bool,
 ) -> EcmaResult<usize> {
+    crate::js::iframe_globals::cleanup_child_frame_state(vm, doc_id);
     with_bridge(vm, |st| {
         if let Some(g) = ensure_gen {
-            ensure_child_frame_doc(st, doc_id, g);
+            let _ = ensure_child_frame_doc(st, doc_id, g);
         }
         if let Some(child) = st.child_frames.get_mut(&doc_id) {
             child.loaded = false;

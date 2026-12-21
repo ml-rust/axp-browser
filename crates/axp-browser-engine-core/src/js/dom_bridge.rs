@@ -360,6 +360,7 @@ pub(crate) fn install_dom_globals(
         "postMessage",
         Box::new(|vm, args| window_post_message(vm, js_undef(), args)),
     )?;
+    crate::js::iframe_globals::snapshot_pristine_prototypes(vm)?;
     Ok(win_proxy)
 }
 

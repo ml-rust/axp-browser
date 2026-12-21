@@ -708,9 +708,9 @@ pub(super) fn el_replace_children(
             new_items.push((None, Some(text)));
         }
     }
-    let ok = with_doc_dom(vm, parent.doc_id, |st| {
+    let removed_iframes = with_doc_dom(vm, parent.doc_id, |st| {
         let Some(node) = st.dom.get_checked(parent.slot, parent.generation) else {
-            return true;
+            return Some(Vec::new());
         };
         for (handle_opt, _) in &new_items {
             if let Some(child) = handle_opt
@@ -718,10 +718,20 @@ pub(super) fn el_replace_children(
                     || st.dom.get_checked(child.slot, child.generation).is_none()
                     || is_ancestor_or_too_deep(&st.dom, child.slot, parent.slot))
             {
-                return false;
+                return None;
             }
         }
         let existing = node.children.clone();
+        let kept_slots: Vec<u32> = new_items
+            .iter()
+            .filter_map(|(h, _)| h.as_ref().map(|el| el.slot))
+            .collect();
+        let dropped: Vec<u32> = existing
+            .iter()
+            .copied()
+            .filter(|s| !kept_slots.contains(s))
+            .collect();
+        let iframes = crate::js::iframe_globals::collect_removed_iframes(&st.dom, &dropped);
         for child in existing {
             st.dom.detach(child);
         }
@@ -734,13 +744,14 @@ pub(super) fn el_replace_children(
             }
         }
         st.dom_mutated = true;
-        true
+        Some(iframes)
     })?;
-    if !ok {
+    let Some(removed_iframes) = removed_iframes else {
         return Err(dom_exception(
             "HierarchyRequestError",
             "invalid child node in replaceChildren",
         ));
-    }
+    };
+    crate::js::iframe_globals::cleanup_removed_iframes(vm, parent.doc_id, &removed_iframes);
     Ok(js_undef())
 }

@@ -503,6 +503,7 @@ fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let text = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&text, max_bytes, "textContent")?;
+    crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
     with_doc_dom(vm, handle.doc_id, |state| {
         if set_text_content(&mut state.dom, handle, text) {
             state.dom_mutated = true;
@@ -595,6 +596,7 @@ fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<J
     })?;
     let parent_handle = outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))?;
     if let Some(parent) = parent_handle {
+        crate::js::iframe_globals::cleanup_iframes_in_subtree(vm, handle.doc_id, &[handle.slot]);
         record_child_list_mutation(vm, parent, Vec::new(), vec![handle]);
     }
     Ok(JsValue::undefined())

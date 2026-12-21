@@ -12,8 +12,8 @@ mod url;
 mod webgl2;
 
 pub(crate) use abort_sched::{
-    drain_animation_frames, drain_animation_frames_with_mode, drain_microtasks, drain_one_raf_wave,
-    pending_raf_count,
+    cancel_doc_raf_and_microtasks, drain_animation_frames, drain_animation_frames_with_mode,
+    drain_microtasks, drain_one_raf_wave, pending_raf_count,
 };
 pub(crate) use canvas::{element_get_context, snapshot_canvas_frames};
 pub(crate) use eme::is_media_keys_object;

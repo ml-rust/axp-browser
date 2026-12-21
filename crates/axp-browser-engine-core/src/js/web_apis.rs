@@ -584,6 +584,15 @@ fn global_clear_timeout(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     Ok(js_undef())
 }
 
+/// Cancel every queued timer belonging to child iframe `doc_id`.
+pub(crate) fn cancel_doc_timers(vm: &mut Vm, doc_id: u32) {
+    if let Some(root) = get_vm_data::<TimerStoreRoot>(vm).map(|r| r.0)
+        && let Some(store) = vm.host_data_mut::<TimerStore>(root)
+    {
+        store.entries.retain(|e| e.doc_id != Some(doc_id));
+    }
+}
+
 /// Return the number of currently queued timers (`setTimeout` / `setInterval`).
 pub(crate) fn pending_timer_count(vm: &Vm) -> u32 {
     let Some(root) = get_vm_data::<TimerStoreRoot>(vm) else {
