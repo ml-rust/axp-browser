@@ -168,13 +168,14 @@ impl ExtensionBroker {
     ) -> Vec<(ExtensionId, Result<i32, ExtError>)> {
         let (export_name, event_code) = event_export_spec(event);
         let mut results = Vec::new();
+        let Some(runtime) = self.runtime.as_ref() else {
+            return results;
+        };
         for (id, ext) in &self.extensions {
             let Some(module) = &ext.wasm_module else {
                 continue;
             };
-            let outcome =
-                self.runtime
-                    .execute_event_export(module, export_name, event_code, limits);
+            let outcome = runtime.execute_event_export(module, export_name, event_code, limits);
             results.push((id.clone(), outcome));
         }
         results

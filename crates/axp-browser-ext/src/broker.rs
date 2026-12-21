@@ -36,18 +36,26 @@ pub(crate) struct InstalledExtension {
 /// Host-side broker owning installed extensions, network filter compilation,
 /// capability checks, and sandboxed WebAssembly execution.
 pub struct ExtensionBroker {
-    pub(crate) runtime: WasmExtensionRuntime,
+    pub(crate) runtime: Option<WasmExtensionRuntime>,
     pub(crate) extensions: BTreeMap<ExtensionId, InstalledExtension>,
 }
 
 impl ExtensionBroker {
-    /// Create a new [`ExtensionBroker`] with a freshly initialized Wasmtime runtime.
+    /// Create a new [`ExtensionBroker`] with a lazily initialized Wasmtime runtime.
     pub fn new() -> Result<Self, ExtError> {
-        let runtime = WasmExtensionRuntime::new()?;
         Ok(Self {
-            runtime,
+            runtime: None,
             extensions: BTreeMap::new(),
         })
+    }
+
+    fn ensure_wasm_runtime(&mut self) -> Result<&WasmExtensionRuntime, ExtError> {
+        if self.runtime.is_none() {
+            self.runtime = Some(WasmExtensionRuntime::new()?);
+        }
+        self.runtime
+            .as_ref()
+            .ok_or_else(|| ExtError::NotFound("wasm runtime".to_owned()))
     }
 
     /// Compile and install a WebAssembly extension with the given granted capability actions.
@@ -60,7 +68,7 @@ impl ExtensionBroker {
         if self.extensions.contains_key(&id) {
             return Err(ExtError::AlreadyInstalled(id.as_str().to_owned()));
         }
-        let module = self.runtime.compile_module(wasm_bytes)?;
+        let module = self.ensure_wasm_runtime()?.compile_module(wasm_bytes)?;
         let granted_capabilities = build_capability_set(&id, granted_actions)?;
         self.extensions.insert(
             id,
@@ -222,8 +230,11 @@ impl ExtensionBroker {
             .wasm_module
             .as_ref()
             .ok_or_else(|| ExtError::NotFound(format!("wasm module for extension `{id}`")))?;
-        self.runtime
-            .execute_i32_export(module, export_name, arg, limits)
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| ExtError::NotFound(format!("wasm runtime for extension `{id}`")))?;
+        runtime.execute_i32_export(module, export_name, arg, limits)
     }
 
     /// Check that `id` is installed and holds the capability `ext.<id>.<action>`.
