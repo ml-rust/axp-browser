@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 
-use ecmar::heap::TypedArrayKind;
+use ecmar::heap::{HeapObject, JsTypedArray, TypedArrayKind};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::canvas2d::MAX_TOTAL_CANVAS_BYTES;
@@ -277,6 +277,240 @@ pub(super) fn require_id(vm: &Vm, val: JsValue, label: &str) -> EcmaResult<u32> 
     read_opt_id(vm, val).ok_or_else(|| type_error(&format!("expected {label}")))
 }
 
+fn typed_array_info(vm: &Vm, handle: Handle) -> Option<JsTypedArray> {
+    match vm.heap.get(handle) {
+        Some(HeapObject::TypedArray(ta)) => Some(*ta),
+        _ => None,
+    }
+}
+
+fn typed_array_byte_range(ta: JsTypedArray, count: usize) -> Option<(usize, usize)> {
+    let byte_len = count.checked_mul(ta.kind.byte_width())?;
+    let end = ta.byte_offset.checked_add(byte_len)?;
+    Some((ta.byte_offset, end))
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+fn decode_typed_array_f32(kind: TypedArrayKind, slice: &[u8], out: &mut Vec<f32>) {
+    use TypedArrayKind as K;
+    match kind {
+        K::Float32 => out.extend(
+            slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c)),
+        ),
+        K::Float64 => out.extend(
+            slice
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c) as f32),
+        ),
+        K::Float16 => out.extend(
+            slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16_bits_to_f32(u16::from_le_bytes(c))),
+        ),
+        K::Int8 => out.extend(slice.iter().map(|&b| f32::from(b as i8))),
+        K::Uint8 | K::Uint8Clamped => out.extend(slice.iter().map(|&b| f32::from(b))),
+        K::Int16 => out.extend(
+            slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f32::from(i16::from_le_bytes(c))),
+        ),
+        K::Uint16 => out.extend(
+            slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f32::from(u16::from_le_bytes(c))),
+        ),
+        K::Int32 => out.extend(
+            slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c) as f32),
+        ),
+        K::Uint32 => out.extend(
+            slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c) as f32),
+        ),
+        K::BigInt64 => out.extend(
+            slice
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| i64::from_le_bytes(c) as f32),
+        ),
+        K::BigUint64 => out.extend(
+            slice
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| u64::from_le_bytes(c) as f32),
+        ),
+    }
+}
+
+fn object_length_fast(vm: &mut Vm, obj: Handle) -> EcmaResult<usize> {
+    if let Some(ta) = typed_array_info(vm, obj) {
+        return Ok(ta.length);
+    }
+    if let Some(HeapObject::Array(elems)) = vm.heap.get(obj) {
+        return Ok(elems.len());
+    }
+    let len_val = get_prop(vm, obj, "length")?;
+    Ok(vm.to_number(len_val).max(0.0) as usize)
+}
+
+pub(super) fn read_f32_slice(vm: &mut Vm, obj: Handle, max_len: usize) -> EcmaResult<Vec<f32>> {
+    if let Some(ta) = typed_array_info(vm, obj) {
+        let count = ta.length.min(max_len);
+        let mut out = Vec::with_capacity(count);
+        if let Some((start, end)) = typed_array_byte_range(ta, count)
+            && let Some(bytes) = vm.heap.buffer_bytes_synced(ta.buffer)
+            && let Some(slice) = bytes.get(start..end)
+        {
+            decode_typed_array_f32(ta.kind, slice, &mut out);
+        }
+        return Ok(out);
+    }
+    if let Some(HeapObject::Array(elems)) = vm.heap.get(obj) {
+        let out = elems
+            .iter()
+            .take(max_len)
+            .map(|&v| v.as_number().unwrap_or_else(|| vm.to_number(v)) as f32)
+            .collect();
+        return Ok(out);
+    }
+    let len_val = get_prop(vm, obj, "length")?;
+    let len = (vm.to_number(len_val).max(0.0) as usize).min(max_len);
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let v = get_prop(vm, obj, &i.to_string())?;
+        out.push(vm.to_number(v) as f32);
+    }
+    Ok(out)
+}
+
+pub(super) fn read_u8_slice(vm: &mut Vm, obj: Handle, expected: usize) -> EcmaResult<Vec<u8>> {
+    if let Some(ta) = typed_array_info(vm, obj) {
+        let count = ta.length.min(expected);
+        let mut bytes = Vec::with_capacity(expected);
+        if let Some((start, end)) = typed_array_byte_range(ta, count)
+            && let Some(raw) = vm.heap.buffer_bytes_synced(ta.buffer)
+            && let Some(slice) = raw.get(start..end)
+        {
+            if matches!(
+                ta.kind,
+                TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped
+            ) {
+                bytes.extend_from_slice(slice);
+            } else {
+                let mut tmp = Vec::with_capacity(count);
+                decode_typed_array_f32(ta.kind, slice, &mut tmp);
+                bytes.extend(tmp.into_iter().map(|v| v.clamp(0.0, 255.0) as u8));
+            }
+        }
+        bytes.resize(expected, 0);
+        return Ok(bytes);
+    }
+    if let Some(HeapObject::Array(elems)) = vm.heap.get(obj) {
+        let mut bytes = Vec::with_capacity(expected);
+        for &v in elems.iter().take(expected) {
+            let n = v.as_number().unwrap_or_else(|| vm.to_number(v));
+            bytes.push(n.clamp(0.0, 255.0) as u8);
+        }
+        bytes.resize(expected, 0);
+        return Ok(bytes);
+    }
+    let len_val = get_prop(vm, obj, "length")?;
+    let len = (vm.to_number(len_val).max(0.0) as usize).min(expected);
+    let mut bytes = Vec::with_capacity(expected);
+    for i in 0..len {
+        let v = get_prop(vm, obj, &i.to_string())?;
+        bytes.push(vm.to_number(v).clamp(0.0, 255.0) as u8);
+    }
+    bytes.resize(expected, 0);
+    Ok(bytes)
+}
+
+fn write_u8_slice(vm: &mut Vm, dst: Handle, bytes: &[u8]) -> EcmaResult<()> {
+    if let Some(ta) = typed_array_info(vm, dst) {
+        let write_len = ta.length.min(bytes.len());
+        if matches!(
+            ta.kind,
+            TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped
+        ) {
+            if let Some((start, end)) = typed_array_byte_range(ta, write_len)
+                && let Some(raw) = vm.heap.buffer_bytes_mut(ta.buffer)
+                && let Some(dst_slice) = raw.get_mut(start..end)
+                && let Some(src_slice) = bytes.get(..write_len)
+            {
+                dst_slice.copy_from_slice(src_slice);
+            }
+            return Ok(());
+        }
+        for (i, &b) in bytes.iter().take(write_len).enumerate() {
+            set_prop(vm, dst, &i.to_string(), js_num(f64::from(b)))?;
+        }
+        return Ok(());
+    }
+    if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(dst) {
+        let write_len = elems.len().min(bytes.len());
+        for (slot, &b) in elems.iter_mut().zip(bytes.iter()).take(write_len) {
+            *slot = js_num(f64::from(b));
+        }
+        return Ok(());
+    }
+    let len_val = get_prop(vm, dst, "length")?;
+    let n = vm.to_number(len_val);
+    let dst_len = if n.is_finite() && n > 0.0 {
+        n.floor().min(bytes.len() as f64) as usize
+    } else {
+        0
+    };
+    let write_len = dst_len.min(bytes.len());
+    for (i, &b) in bytes.iter().take(write_len).enumerate() {
+        set_prop(vm, dst, &i.to_string(), js_num(f64::from(b)))?;
+    }
+    Ok(())
+}
+
 fn gl_clear_color(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let r = arg_f64(vm, args, 0).unwrap_or(0.0) as f32;
     let g = arg_f64(vm, args, 1).unwrap_or(0.0) as f32;
@@ -332,18 +566,13 @@ fn gl_buffer_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let data_obj = arg(args, 1)
         .as_handle()
         .ok_or_else(|| type_error("bufferData expects array-like data"))?;
-    let len_val = get_prop(vm, data_obj, "length")?;
-    let len = vm.to_number(len_val).max(0.0) as u32;
-    if (len as usize) > MAX_BUFFER_FLOATS {
+    let len = object_length_fast(vm, data_obj)?;
+    if len > MAX_BUFFER_FLOATS {
         return Err(range_error(&format!(
             "bufferData length {len} exceeds maximum ({MAX_BUFFER_FLOATS})"
         )));
     }
-    let mut floats = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        let v = get_prop(vm, data_obj, &i.to_string())?;
-        floats.push(vm.to_number(v) as f32);
-    }
+    let floats = read_f32_slice(vm, data_obj, MAX_BUFFER_FLOATS)?;
     with_gl_mut(vm, this, |gl| {
         gl.buffer_data(target, floats)
             .map_err(|e| type_error(&e.to_string()))
@@ -525,17 +754,7 @@ fn gl_read_pixels(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             .map_err(|e| type_error(&e.to_string()))
     })?;
     if let Some(dst) = arg(args, 6).as_handle() {
-        let len_val = get_prop(vm, dst, "length")?;
-        let n = vm.to_number(len_val);
-        let dst_len = if n.is_finite() && n > 0.0 {
-            n.floor().min(bytes.len() as f64) as usize
-        } else {
-            0
-        };
-        let write_len = dst_len.min(bytes.len());
-        for (i, &b) in bytes.iter().take(write_len).enumerate() {
-            set_prop(vm, dst, &i.to_string(), js_num(f64::from(b)))?;
-        }
+        write_u8_slice(vm, dst, &bytes)?;
         return Ok(js_undef());
     }
     let arr = alloc_typed_array(vm, TypedArrayKind::Uint8, bytes)?;

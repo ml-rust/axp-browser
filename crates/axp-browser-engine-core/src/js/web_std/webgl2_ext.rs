@@ -6,8 +6,8 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
     StatelessMethodFn, alloc_array, alloc_object, arg, arg_f64, define_readonly_prop,
-    define_stateless_method, get_prop, js_bool, js_null, js_num, js_str, js_undef, range_error,
-    set_prop, type_error,
+    define_stateless_method, js_bool, js_null, js_num, js_str, js_undef, range_error, set_prop,
+    type_error,
 };
 use crate::webgl2::{
     ARRAY_BUFFER, BLEND, COLOR_ATTACHMENT0, COLOR_BUFFER_BIT, COMPILE_STATUS, DEPTH_BUFFER_BIT,
@@ -18,7 +18,7 @@ use crate::webgl2::{
 };
 
 use super::helpers::{alloc_typed_array, read_str_arg};
-use super::webgl2::{read_opt_id, require_id, with_gl_mut, wrap_id};
+use super::webgl2::{read_f32_slice, read_opt_id, read_u8_slice, require_id, with_gl_mut, wrap_id};
 
 pub(super) const DELETE_STATUS: u32 = 0x8B80;
 pub(super) const VALIDATE_STATUS: u32 = 0x8B83;
@@ -480,14 +480,7 @@ fn read_f32_array(vm: &mut Vm, val: JsValue, max_len: usize) -> EcmaResult<Vec<f
     let Some(obj) = val.as_handle() else {
         return Ok(Vec::new());
     };
-    let len_val = get_prop(vm, obj, "length")?;
-    let len = (vm.to_number(len_val).max(0.0) as usize).min(max_len);
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let v = get_prop(vm, obj, &i.to_string())?;
-        out.push(vm.to_number(v) as f32);
-    }
-    Ok(out)
+    read_f32_slice(vm, obj, max_len)
 }
 
 fn gl_uniform1f(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -602,15 +595,7 @@ fn gl_tex_image_2d(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         return Ok(js_undef());
     }
     let data = if let Some(h) = arg(args, 8).as_handle() {
-        let len_val = get_prop(vm, h, "length")?;
-        let len = (vm.to_number(len_val).max(0.0) as usize).min(expected);
-        let mut bytes = Vec::with_capacity(expected);
-        for i in 0..len {
-            let v = get_prop(vm, h, &i.to_string())?;
-            bytes.push(vm.to_number(v).clamp(0.0, 255.0) as u8);
-        }
-        bytes.resize(expected, 0);
-        bytes
+        read_u8_slice(vm, h, expected)?
     } else {
         vec![0u8; expected]
     };
