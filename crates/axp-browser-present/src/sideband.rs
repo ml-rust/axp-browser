@@ -358,6 +358,67 @@ impl SidebandServer {
         Ok(Self { channel })
     }
 
+    /// Authenticate an incoming viewer socket using kernel `SO_PEERCRED` UID checks and
+    /// constant-time matching against `candidates`, returning `(server, matched_id)`.
+    pub async fn authenticate_viewer_matching<T>(
+        stream: UnixStream,
+        candidates: &[(T, String)],
+        expected_uid: u32,
+    ) -> Result<(Self, T), PresentError>
+    where
+        T: Clone,
+    {
+        Self::authenticate_matching_with_timeout(
+            stream,
+            candidates,
+            expected_uid,
+            SIDEBAND_AUTH_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Authenticate an incoming viewer socket against `candidates` with an explicit `timeout`.
+    pub async fn authenticate_matching_with_timeout<T>(
+        stream: UnixStream,
+        candidates: &[(T, String)],
+        expected_uid: u32,
+        timeout: Duration,
+    ) -> Result<(Self, T), PresentError>
+    where
+        T: Clone,
+    {
+        if candidates.is_empty() {
+            return Err(PresentError::AuthFailed("no active surface tokens"));
+        }
+
+        let actual_uid = peer_uid(&stream).map_err(|e| PresentError::Ipc(e.to_string()))?;
+        if actual_uid != expected_uid {
+            return Err(PresentError::AuthFailed("peer uid mismatch"));
+        }
+
+        let mut channel = SidebandChannel::new(stream);
+        let (payload, _) = tokio::time::timeout(timeout, channel.read_framed(0))
+            .await
+            .map_err(|_| PresentError::AuthFailed("sideband authentication timed out"))?
+            .map_err(|_| PresentError::AuthFailed("invalid or unexpected hello frame"))?;
+
+        let hello: SidebandHello = serde_json::from_slice(&payload)
+            .map_err(|e| PresentError::Io(format!("invalid sideband hello: {e}")))?;
+        let presented = hello.surface_token.as_bytes();
+        let mut matched: Option<T> = None;
+        for (id, expected_token) in candidates {
+            let is_eq = bool::from(presented.ct_eq(expected_token.as_bytes()));
+            if !expected_token.is_empty() && is_eq && matched.is_none() {
+                matched = Some(id.clone());
+            }
+        }
+        let Some(id) = matched else {
+            return Err(PresentError::AuthFailed("surface token mismatch"));
+        };
+
+        Ok((Self { channel }, id))
+    }
+
     /// Create a sealed `memfd` containing `rgba` and transmit `meta` alongside
     /// the descriptor over `SCM_RIGHTS`.
     pub async fn send_frame(

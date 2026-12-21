@@ -75,8 +75,16 @@ pub fn build_browser_app_state<A: EngineAdapter + 'static>(
 /// [`BrowserServerOptions`].
 pub fn build_browser_app_state_with_options<A: EngineAdapter + 'static>(
     adapter: Arc<A>,
-    mut options: BrowserServerOptions,
+    options: BrowserServerOptions,
 ) -> Result<AppState, HostError> {
+    build_browser_app_state_and_state_with_options(adapter, options).map(|(app, _)| app)
+}
+
+/// Build an [`AppState`] together with its backing [`BrowserServerState`] handle.
+pub fn build_browser_app_state_and_state_with_options<A: EngineAdapter + 'static>(
+    adapter: Arc<A>,
+    mut options: BrowserServerOptions,
+) -> Result<(AppState, Arc<BrowserServerState<A>>), HostError> {
     let mcp_edge = options.mcp_edge;
     let mcp_token = if mcp_edge {
         let token = options
@@ -97,7 +105,7 @@ pub fn build_browser_app_state_with_options<A: EngineAdapter + 'static>(
         None
     };
 
-    let (runtime, _state) = build_browser_runtime_with_options(adapter, options)?;
+    let (runtime, state) = build_browser_runtime_with_options(adapter, options)?;
     let cap_names = if mcp_edge {
         MCP_DEFAULT_BROWSER_CAPABILITIES
     } else {
@@ -126,9 +134,10 @@ pub fn build_browser_app_state_with_options<A: EngineAdapter + 'static>(
             .with_bootstrap_token(&token)
             .map_err(|err| HostError::Server(err.to_string()))?;
     }
-    AppState::with_runtime(runtime)
+    let app_state = AppState::with_runtime(runtime)
         .try_with_policy(policy)
-        .map_err(|err| HostError::Server(err.to_string()))
+        .map_err(|err| HostError::Server(err.to_string()))?;
+    Ok((app_state, state))
 }
 
 /// Serve the AXP browser host over a Unix domain socket until process termination.

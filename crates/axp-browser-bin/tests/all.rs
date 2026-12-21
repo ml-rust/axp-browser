@@ -5490,3 +5490,365 @@ async fn bench_mode_defer_script_click_and_tick_loop_updates_score() -> TestResu
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+struct RecordingViewerAdapter {
+    control_gen: std::sync::atomic::AtomicU64,
+    inputs: Arc<std::sync::Mutex<Vec<axp_browser_ipc::WireInputEvent>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl RecordingViewerAdapter {
+    fn new() -> Self {
+        Self {
+            control_gen: std::sync::atomic::AtomicU64::new(0),
+            inputs: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn recorded_inputs(&self) -> Vec<axp_browser_ipc::WireInputEvent> {
+        self.inputs.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl axp_browser_host::EngineAdapter for RecordingViewerAdapter {
+    async fn open_url(
+        &self,
+        tab_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, axp_browser_host::HostError> {
+        Ok(axp_browser_host::NavigatedState {
+            tab_id,
+            frame_id: 1,
+            origin_id: 1,
+            document_epoch: 1,
+            url: url.to_owned(),
+        })
+    }
+
+    async fn navigate(
+        &self,
+        tab_id: u64,
+        _frame_id: u64,
+        url: &str,
+    ) -> Result<axp_browser_host::NavigatedState, axp_browser_host::HostError> {
+        self.open_url(tab_id, url).await
+    }
+
+    async fn watermark(
+        &self,
+        frame_id: u64,
+    ) -> Result<axp_browser_host::WatermarkState, axp_browser_host::HostError> {
+        Ok(axp_browser_host::WatermarkState {
+            frame_id,
+            document_epoch: 1,
+            mutation_seq: 1,
+            cursor: 1,
+        })
+    }
+
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        _quiet_ms: u64,
+        _max_ms: u64,
+    ) -> Result<axp_browser_host::SettledState, axp_browser_host::HostError> {
+        Ok(axp_browser_host::SettledState {
+            frame_id,
+            document_epoch: 1,
+            mutation_seq: 1,
+            cursor: 1,
+            settled: true,
+        })
+    }
+
+    async fn observe(
+        &self,
+        frame_id: u64,
+        _since_cursor: Option<u64>,
+        _max_nodes: u32,
+    ) -> Result<axp_browser_ipc::WireObservation, axp_browser_host::HostError> {
+        Ok(axp_browser_ipc::WireObservation::Patch(
+            axp_browser_ipc::WireProjectionPatch {
+                frame_id,
+                origin_id: 1,
+                document_epoch: 1,
+                cursor: 1,
+                mutation_seq: 1,
+                is_snapshot: true,
+                nodes: Vec::new(),
+                removed_slots: Vec::new(),
+                geometry_scroll_deltas: Vec::new(),
+            },
+        ))
+    }
+
+    async fn find(
+        &self,
+        _frame_id: u64,
+        _query: &str,
+        _limit: u32,
+    ) -> Result<Vec<axp_browser_ipc::WireNodeRef>, axp_browser_host::HostError> {
+        Ok(Vec::new())
+    }
+
+    async fn act(
+        &self,
+        _req: axp_browser_host::ActRequest,
+    ) -> Result<axp_browser_host::ActionResult, axp_browser_host::HostError> {
+        Ok(axp_browser_host::ActionResult {
+            applied: true,
+            mutation_seq: 2,
+            detail: None,
+            dialogs: Vec::new(),
+        })
+    }
+
+    async fn push_control_generation(
+        &self,
+        control_generation: u64,
+    ) -> Result<u64, axp_browser_host::HostError> {
+        self.control_gen
+            .store(control_generation, std::sync::atomic::Ordering::SeqCst);
+        Ok(control_generation)
+    }
+
+    async fn capture(
+        &self,
+        _frame_id: u64,
+        _max_width: u32,
+        _max_height: u32,
+    ) -> Result<axp_browser_host::CaptureResult, axp_browser_host::HostError> {
+        Ok(axp_browser_host::CaptureResult {
+            width: 2,
+            height: 2,
+            rgba: vec![0xAA; 16],
+            sensitive_rects: Vec::new(),
+        })
+    }
+
+    async fn send_input(
+        &self,
+        _frame_id: u64,
+        event: axp_browser_ipc::WireInputEvent,
+    ) -> Result<axp_browser_host::InputResult, axp_browser_host::HostError> {
+        if let Ok(mut guard) = self.inputs.lock() {
+            guard.push(event);
+        }
+        Ok(axp_browser_host::InputResult {
+            applied: true,
+            navigate_url: None,
+            mutation_seq: 1,
+            cursor: 1,
+        })
+    }
+
+    async fn query_devtools(
+        &self,
+        _frame_id: u64,
+    ) -> Result<axp_browser_proto::DevToolsSnapshot, axp_browser_host::HostError> {
+        Ok(axp_browser_proto::DevToolsSnapshot::default())
+    }
+
+    async fn close(&self, _tab_id: u64) -> Result<(), axp_browser_host::HostError> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SidebandE2eHarness {
+    base: PathBuf,
+    axp_sock: PathBuf,
+    sb_sock: PathBuf,
+    adapter: Arc<RecordingViewerAdapter>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    axp_task: tokio::task::JoinHandle<()>,
+    sb_task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(target_os = "linux")]
+async fn spawn_sideband_e2e_harness() -> TestResult<SidebandE2eHarness> {
+    use axp_browser_present::bind_validated_listener;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let base = std::env::temp_dir().join(format!(
+        "axp-sideband-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base)?;
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))?;
+    let axp_sock = base.join("axp.sock");
+    let sb_sock = base.join("sideband.sock");
+    let uid = std::fs::metadata("/proc/self")?.uid();
+
+    let adapter = Arc::new(RecordingViewerAdapter::new());
+    let (app_state, host_state) = axp_browser_host::build_browser_app_state_and_state_with_options(
+        Arc::clone(&adapter),
+        axp_browser_host::BrowserServerOptions {
+            enforce_agent_grants: false,
+            ..axp_browser_host::BrowserServerOptions::default()
+        },
+    )?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let axp_rx = shutdown_rx.clone();
+    let axp_sock_c = axp_sock.clone();
+    let axp_task = tokio::spawn(async move {
+        let _ = axp_browser_host::serve_browser_unix_with_shutdown(
+            &axp_sock_c,
+            app_state,
+            async move {
+                let mut rx = axp_rx;
+                let _ = rx.changed().await;
+            },
+        )
+        .await;
+    });
+    let sb_listener = bind_validated_listener(&sb_sock)?;
+    let sb_task = tokio::spawn(axp_browser_host::run_sideband_accept_loop(
+        sb_listener,
+        host_state,
+        uid,
+        shutdown_rx,
+    ));
+    for _ in 0..100 {
+        if axp_sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !axp_sock.exists() {
+        return Err("timed out waiting for AXP test socket".into());
+    }
+    Ok(SidebandE2eHarness {
+        base,
+        axp_sock,
+        sb_sock,
+        adapter,
+        shutdown_tx,
+        axp_task,
+        sb_task,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_sideband_viewer_dispatches_human_input_and_fences_after_resume() -> TestResult<()> {
+    use axp_browser_present::{SidebandClient, ViewerInputEvent};
+
+    let h = spawn_sideband_e2e_harness().await?;
+
+    // (a) Without request_control, viewer auth must fail closed.
+    let unauth_stream = tokio::net::UnixStream::connect(&h.sb_sock).await?;
+    let mut unauth_client = SidebandClient::connect_authenticated(unauth_stream, "bogus").await?;
+    assert!(unauth_client.recv_frame().await.is_err());
+
+    let (sid, token) = open_v1_session(&h.axp_sock).await?;
+    let opened = run_cap_job(
+        &h.axp_sock,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.test/live" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+
+    // (b) After request_control, viewer receives a frame and forwards input.
+    let takeover = run_cap_job(
+        &h.axp_sock,
+        &sid,
+        &token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "request_control" }),
+    )
+    .await?;
+    let surface_token = takeover["result"]["surface_token"]
+        .as_str()
+        .ok_or("missing surface_token")?
+        .to_owned();
+    let summary = axp_browser_bin::run_viewer_async_with_input(
+        &h.sb_sock,
+        &surface_token,
+        None,
+        1,
+        &[ViewerInputEvent::KeyDown {
+            key: "Enter".to_owned(),
+        }],
+    )
+    .await?;
+    assert_eq!(summary.width, 2);
+    assert_eq!(summary.byte_len, 16);
+    assert_eq!(summary.input_events_sent, 1);
+
+    // Keep a live viewer connected across resume to prove stale-generation fencing.
+    let live_stream = tokio::net::UnixStream::connect(&h.sb_sock).await?;
+    let mut live_client =
+        SidebandClient::connect_authenticated(live_stream, &surface_token).await?;
+    let (_meta, _fd) = live_client.recv_frame().await?;
+
+    let mut saw_enter = false;
+    for _ in 0..40 {
+        if h.adapter.recorded_inputs().iter().any(
+            |ev| matches!(ev, axp_browser_ipc::WireInputEvent::KeyDown { key } if key == "Enter"),
+        ) {
+            saw_enter = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(saw_enter, "expected Enter input to reach renderer");
+
+    // (c) After resume, live viewer input must fail closed; after detach, old token reconnect fails.
+    let _resumed = run_cap_job(
+        &h.axp_sock,
+        &sid,
+        &token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "resume" }),
+    )
+    .await?;
+    live_client
+        .send_input(&ViewerInputEvent::KeyDown {
+            key: "X".to_owned(),
+        })
+        .await?;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !h.adapter
+            .recorded_inputs()
+            .iter()
+            .any(|ev| matches!(ev, axp_browser_ipc::WireInputEvent::KeyDown { key } if key == "X")),
+        "input after resume must be rejected fail-closed"
+    );
+    let _detached = run_cap_job(
+        &h.axp_sock,
+        &sid,
+        &token,
+        "browser.control",
+        json!({ "tab_id": tab_id, "action": "detach" }),
+    )
+    .await?;
+    assert_sideband_rejected(&h.sb_sock, &surface_token).await?;
+
+    // (d) Shutdown cleanly stops accept loop and AXP server.
+    let _ = h.shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), h.sb_task).await?;
+    let _ = tokio::time::timeout(Duration::from_secs(2), h.axp_task).await?;
+    let _ = std::fs::remove_dir_all(&h.base);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_sideband_rejected(sb_sock: &Path, token: &str) -> TestResult<()> {
+    let stream = tokio::net::UnixStream::connect(sb_sock).await?;
+    let mut client =
+        axp_browser_present::SidebandClient::connect_authenticated(stream, token).await?;
+    assert!(client.recv_frame().await.is_err());
+    Ok(())
+}

@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{
-    BrowserServerOptions, ReceiptLedger, SocketPairAdapter, build_browser_app_state_with_options,
-    serve_browser_unix_with_shutdown, validate_profile_id,
+    BrowserServerOptions, ReceiptLedger, SocketPairAdapter,
+    build_browser_app_state_and_state_with_options, serve_browser_unix_with_shutdown,
+    validate_profile_id,
 };
 use axp_browser_ipc::FramedTransport;
 use axp_browser_net::CookieJar;
@@ -24,6 +25,42 @@ const MULTIPROCESS_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 #[allow(clippy::too_many_arguments)]
 pub fn run_serve(
     socket: Option<PathBuf>,
+    multiprocess: bool,
+    sandbox: bool,
+    allow_degraded_sandbox: bool,
+    allow_jit: bool,
+    allow_loopback: bool,
+    proxy: Option<String>,
+    browser_headers: bool,
+    data_dir: Option<PathBuf>,
+    profile: String,
+    enforce_agent_grants: bool,
+    mcp_edge: bool,
+    mcp_bootstrap_token: Option<String>,
+) -> ExitCode {
+    run_serve_with_sideband(
+        socket,
+        None,
+        multiprocess,
+        sandbox,
+        allow_degraded_sandbox,
+        allow_jit,
+        allow_loopback,
+        proxy,
+        browser_headers,
+        data_dir,
+        profile,
+        enforce_agent_grants,
+        mcp_edge,
+        mcp_bootstrap_token,
+    )
+}
+
+/// Run the native AXP v1.0 Unix-socket browser host with an optional viewer sideband socket.
+#[allow(clippy::too_many_arguments)]
+pub fn run_serve_with_sideband(
+    socket: Option<PathBuf>,
+    sideband_socket: Option<PathBuf>,
     multiprocess: bool,
     sandbox: bool,
     allow_degraded_sandbox: bool,
@@ -87,6 +124,7 @@ pub fn run_serve(
     let socket_path = resolve_socket_path(socket);
     match runtime.block_on(serve_until_ctrl_c(
         socket_path,
+        sideband_socket,
         multiprocess,
         sandbox,
         allow_degraded_sandbox,
@@ -199,6 +237,7 @@ fn open_cookie_jar(
 #[allow(clippy::too_many_arguments)]
 async fn serve_until_ctrl_c(
     socket_path: PathBuf,
+    sideband_socket: Option<PathBuf>,
     multiprocess: bool,
     sandbox: bool,
     allow_degraded_sandbox: bool,
@@ -215,6 +254,7 @@ async fn serve_until_ctrl_c(
     if multiprocess {
         serve_multiprocess(
             socket_path,
+            sideband_socket,
             sandbox,
             allow_degraded_sandbox,
             allow_jit,
@@ -231,6 +271,7 @@ async fn serve_until_ctrl_c(
     } else {
         serve_in_process(
             socket_path,
+            sideband_socket,
             allow_loopback,
             proxy,
             browser_headers,
@@ -247,6 +288,7 @@ async fn serve_until_ctrl_c(
 #[allow(clippy::too_many_arguments)]
 async fn serve_in_process(
     socket_path: PathBuf,
+    sideband_socket: Option<PathBuf>,
     allow_loopback: bool,
     proxy: Option<String>,
     browser_headers: bool,
@@ -306,20 +348,34 @@ async fn serve_in_process(
             return Err(err.to_string());
         }
     };
-    let app_state = match build_browser_app_state_with_options(Arc::new(adapter), server_options) {
-        Ok(state) => state,
+    let (app_state, server_state) =
+        match build_browser_app_state_and_state_with_options(Arc::new(adapter), server_options) {
+            Ok(pair) => pair,
+            Err(err) => {
+                renderer_task.abort();
+                let _ = renderer_task.await;
+                return Err(err.to_string());
+            }
+        };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sideband = match start_sideband_server(
+        sideband_socket.as_deref(),
+        server_state,
+        shutdown_rx.clone(),
+    ) {
+        Ok(handle) => handle,
         Err(err) => {
             renderer_task.abort();
             let _ = renderer_task.await;
-            return Err(err.to_string());
+            return Err(err);
         }
     };
-
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+    let shutdown = wait_for_shutdown(shutdown_rx);
     eprintln!("axp-browser serving AXP 1.0 on {}", socket_path.display());
     let serve_result = serve_browser_unix_with_shutdown(&socket_path, app_state, shutdown).await;
+    let _ = shutdown_tx.send(true);
+    stop_sideband_server(sideband).await;
 
     if tokio::time::timeout(RENDERER_SHUTDOWN_TIMEOUT, &mut renderer_task)
         .await
@@ -335,6 +391,7 @@ async fn serve_in_process(
 #[allow(clippy::too_many_arguments)]
 async fn serve_multiprocess(
     socket_path: PathBuf,
+    sideband_socket: Option<PathBuf>,
     sandbox: bool,
     allow_degraded_sandbox: bool,
     allow_jit: bool,
@@ -422,17 +479,24 @@ async fn serve_multiprocess(
         axp_browser_sandbox::probe_sandbox_report(&probe_options)
     });
     let engine = Arc::new(MultiProcessEngine::with_profile_registry(config, registry));
-    let app_state = build_browser_app_state_with_options(Arc::clone(&engine), server_options)
-        .map_err(|err| err.to_string())?;
+    let (app_state, server_state) =
+        build_browser_app_state_and_state_with_options(Arc::clone(&engine), server_options)
+            .map_err(|err| err.to_string())?;
 
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sideband = start_sideband_server(
+        sideband_socket.as_deref(),
+        server_state,
+        shutdown_rx.clone(),
+    )?;
+    let shutdown = wait_for_shutdown(shutdown_rx);
     eprintln!(
         "axp-browser serving AXP 1.0 (multiprocess) on {}",
         socket_path.display()
     );
     let serve_result = serve_browser_unix_with_shutdown(&socket_path, app_state, shutdown).await;
+    let _ = shutdown_tx.send(true);
+    stop_sideband_server(sideband).await;
     drop(engine);
     serve_result.map_err(|err| err.to_string())
 }
@@ -441,6 +505,7 @@ async fn serve_multiprocess(
 #[allow(clippy::too_many_arguments)]
 async fn serve_multiprocess(
     _socket_path: PathBuf,
+    _sideband_socket: Option<PathBuf>,
     _sandbox: bool,
     _allow_degraded_sandbox: bool,
     _allow_jit: bool,
@@ -454,6 +519,69 @@ async fn serve_multiprocess(
     _mcp_bootstrap_token: Option<String>,
 ) -> Result<(), String> {
     Err("--multiprocess is only supported on Unix platforms".to_owned())
+}
+
+async fn wait_for_shutdown(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+    tokio::select! {
+        biased;
+        _ = tokio::signal::ctrl_c() => {}
+        _ = shutdown_rx.changed() => {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_sideband_server<A: axp_browser_host::EngineAdapter + 'static>(
+    sideband_socket: Option<&Path>,
+    state: Arc<axp_browser_host::BrowserServerState<A>>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<(PathBuf, tokio::task::JoinHandle<()>)>, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(path) = sideband_socket else {
+        return Ok(None);
+    };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create sideband dir {}: {err}", parent.display()))?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let listener = axp_browser_present::bind_validated_listener(path)
+        .map_err(|err| format!("failed to bind sideband {}: {err}", path.display()))?;
+    let uid = current_uid().ok_or_else(|| "failed to determine effective uid".to_owned())?;
+    eprintln!("axp-browser sideband listening on {}", path.display());
+    let handle = tokio::spawn(axp_browser_host::run_sideband_accept_loop(
+        listener,
+        state,
+        uid,
+        shutdown_rx,
+    ));
+    Ok(Some((path.to_path_buf(), handle)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_sideband_server<A: axp_browser_host::EngineAdapter + 'static>(
+    sideband_socket: Option<&Path>,
+    _state: Arc<axp_browser_host::BrowserServerState<A>>,
+    _shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<(PathBuf, tokio::task::JoinHandle<()>)>, String> {
+    if sideband_socket.is_some() {
+        return Err("--sideband-socket is only supported on Linux".to_owned());
+    }
+    Ok(None)
+}
+
+async fn stop_sideband_server(sideband: Option<(PathBuf, tokio::task::JoinHandle<()>)>) {
+    let Some((path, mut handle)) = sideband else {
+        return;
+    };
+    if tokio::time::timeout(RENDERER_SHUTDOWN_TIMEOUT, &mut handle)
+        .await
+        .is_err()
+    {
+        handle.abort();
+        let _ = handle.await;
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 #[cfg(unix)]

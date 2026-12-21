@@ -38,6 +38,9 @@ pub enum Command {
         /// Optional Unix socket path for the local AXP endpoint.
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Optional Unix socket path for the authenticated viewer presentation sideband.
+        #[arg(long)]
+        sideband_socket: Option<PathBuf>,
         /// Run the renderer out-of-process under supervision.
         #[arg(long)]
         multiprocess: bool,
@@ -369,6 +372,7 @@ fn dispatch_command(command: Command) -> ExitCode {
         ),
         Command::Serve {
             socket,
+            sideband_socket,
             multiprocess,
             sandbox,
             allow_degraded_sandbox,
@@ -381,8 +385,9 @@ fn dispatch_command(command: Command) -> ExitCode {
             enforce_agent_grants,
             mcp,
             mcp_bootstrap_token,
-        } => crate::serve::run_serve(
+        } => crate::serve::run_serve_with_sideband(
             socket,
+            sideband_socket,
             multiprocess,
             sandbox,
             allow_degraded_sandbox,
@@ -620,6 +625,7 @@ mod tests {
             serve.command,
             Command::Serve {
                 socket: Some(PathBuf::from("/tmp/axp.sock")),
+                sideband_socket: None,
                 multiprocess: false,
                 sandbox: false,
                 allow_degraded_sandbox: false,
@@ -653,6 +659,7 @@ mod tests {
             serve_mp.command,
             Command::Serve {
                 socket: Some(PathBuf::from("/tmp/axp.sock")),
+                sideband_socket: None,
                 multiprocess: true,
                 sandbox: true,
                 allow_degraded_sandbox: true,
@@ -693,6 +700,7 @@ mod tests {
             serve_proxy.command,
             Command::Serve {
                 socket: None,
+                sideband_socket: None,
                 multiprocess: false,
                 sandbox: false,
                 allow_degraded_sandbox: false,

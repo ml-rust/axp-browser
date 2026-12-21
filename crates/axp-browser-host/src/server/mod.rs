@@ -4,6 +4,8 @@ mod approved_uploads;
 mod frame_scope;
 mod options;
 mod provider;
+#[cfg(target_os = "linux")]
+mod sideband_loop;
 mod state;
 mod state_provider;
 mod subsystem_hooks;
@@ -13,6 +15,10 @@ mod transport;
 
 pub use options::BrowserServerOptions;
 pub use provider::{BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider};
+#[cfg(target_os = "linux")]
+pub use sideband_loop::{
+    DEFAULT_SIDEBAND_CAPTURE_HEIGHT, DEFAULT_SIDEBAND_CAPTURE_WIDTH, run_sideband_accept_loop,
+};
 pub use state::{
     BrowserServerState, TabRecord, TabSnapshot, decode_hex_opaque_ref, encode_hex,
     mint_surface_token, validate_profile_id,
@@ -22,6 +28,7 @@ pub use subsystem_hooks::NavigationPlan;
 pub use subsystems::HostSubsystems;
 pub use transport::{
     MCP_DEFAULT_BROWSER_CAPABILITIES, build_browser_app_state,
-    build_browser_app_state_with_options, build_browser_runtime,
-    build_browser_runtime_with_options, serve_browser_unix, serve_browser_unix_with_shutdown,
+    build_browser_app_state_and_state_with_options, build_browser_app_state_with_options,
+    build_browser_runtime, build_browser_runtime_with_options, serve_browser_unix,
+    serve_browser_unix_with_shutdown,
 };
