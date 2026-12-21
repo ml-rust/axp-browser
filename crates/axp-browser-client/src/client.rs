@@ -164,9 +164,45 @@ impl AxpBrowserClient {
             .await
     }
 
+    /// Step or reload an existing tab's session history (`browser.navigate` with `history`).
+    pub async fn navigate_history(&self, tab_id: u64, action: &str) -> Result<Value, ClientError> {
+        self.call_capability(
+            BROWSER_NAVIGATE,
+            json!({ "tab_id": tab_id, "history": action }),
+        )
+        .await
+    }
+
     /// List open browser tabs (`browser.tabs`).
     pub async fn list_tabs(&self) -> Result<Value, ClientError> {
         self.call_capability(BROWSER_TABS, json!({ "action": "list" }))
+            .await
+    }
+
+    /// Mark `tab_id` as the active browser tab (`browser.tabs` with `action: "switch"`).
+    pub async fn switch_tab(&self, tab_id: u64) -> Result<Value, ClientError> {
+        self.call_capability(
+            BROWSER_TABS,
+            json!({ "action": "switch", "tab_id": tab_id }),
+        )
+        .await
+    }
+
+    /// Open a new browser tab (`browser.tabs` with `action: "new"`).
+    pub async fn new_tab(
+        &self,
+        url: Option<&str>,
+        profile_id: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        let mut params = Map::new();
+        params.insert("action".to_owned(), json!("new"));
+        if let Some(url) = url {
+            params.insert("url".to_owned(), json!(url));
+        }
+        if let Some(profile_id) = profile_id {
+            params.insert("profile_id".to_owned(), json!(profile_id));
+        }
+        self.call_capability(BROWSER_TABS, Value::Object(params))
             .await
     }
 
