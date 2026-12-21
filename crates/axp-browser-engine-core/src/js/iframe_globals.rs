@@ -219,7 +219,9 @@ pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
         {
             let _ = vm.set_property(win_val, &entry.key, after);
         }
-        restore_global(vm, &entry.key, entry.prev);
+        if !entry.is_decl || entry.prev.is_some() {
+            restore_global(vm, &entry.key, entry.prev);
+        }
     }
     for (name, prev) in saved.fixed {
         restore_global(vm, name, prev);
