@@ -182,7 +182,23 @@ impl<B: SyncBackend + 'static> SyncScheduler<B> {
                 if *shutdown.borrow() {
                     break;
                 }
-                let report = scheduler.run_once(unix_now_ms());
+                if scheduler.is_disabled() {
+                    if shutdown.changed().await.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                let runner = scheduler.clone();
+                let now_ms = unix_now_ms();
+                let report =
+                    match tokio::task::spawn_blocking(move || runner.run_once(now_ms)).await {
+                        Ok(rep) => rep,
+                        Err(err) => {
+                            let mut fallback = scheduler.report();
+                            fallback.last_error = Some(format!("sync cycle task failed: {err}"));
+                            fallback
+                        }
+                    };
                 let wait_duration = if report.last_error.is_some() {
                     let delay = backoff;
                     backoff = backoff.saturating_mul(2).min(scheduler.config.max_backoff);
@@ -203,6 +219,12 @@ impl<B: SyncBackend + 'static> SyncScheduler<B> {
             }
             scheduler.report()
         })
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.engine
+            .lock()
+            .is_ok_and(|engine| engine.mode() == SyncMode::Disabled)
     }
 
     fn execute_cycle(&self, now_ms: u64) -> Result<(u64, u64), SyncError> {
