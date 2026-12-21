@@ -215,6 +215,7 @@ pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
     clear_doc_custom_elements(vm, doc_id);
     if let Some(store) = child_window_store_mut(vm) {
         store.windows.remove(&doc_id);
+        store.window_proxies.remove(&doc_id);
         store.documents.remove(&doc_id);
     }
     restore_pristine_prototypes(vm);
@@ -447,7 +448,11 @@ fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<String> {
 fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> {
     let child_keys = collect_child_win_keys(vm, child_win);
     let mut extra = Vec::with_capacity(child_keys.len() + PATCHABLE_GLOBALS.len());
+    let mut seen_patchable = [false; PATCHABLE_GLOBALS.len()];
     for key in child_keys {
+        if let Some(idx) = PATCHABLE_GLOBALS.iter().position(|&p| p == key) {
+            seen_patchable[idx] = true;
+        }
         let prev = vm.get_global(&key);
         let child_val = get_prop(vm, child_win, &key).ok();
         if let Some(v) = child_val
@@ -463,8 +468,8 @@ fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> 
             is_decl: false,
         });
     }
-    for &key in PATCHABLE_GLOBALS {
-        if !extra.iter().any(|e| e.key == key) {
+    for (idx, &key) in PATCHABLE_GLOBALS.iter().enumerate() {
+        if !seen_patchable[idx] {
             let prev = vm.get_global(key);
             extra.push(ExtraGlobalEntry {
                 key: key.to_owned(),

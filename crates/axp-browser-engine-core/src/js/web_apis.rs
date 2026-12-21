@@ -2,6 +2,7 @@
 //! `history`, `location`, and bounded `setTimeout`/`clearTimeout`) for `ecmar`.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -38,6 +39,67 @@ const TIMER_STORE_GLOBAL: &str = "__axp_timer_store";
 
 thread_local! {
     static SELECTOR_CACHE: RefCell<HashMap<String, SelectorList>> = RefCell::new(HashMap::new());
+}
+
+/// Fast-path representation of a single simple CSS selector (`#id`, `.class`, or `tag`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimpleSelector<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    Tag(&'a str),
+}
+
+/// Classify `sel` as a single simple selector when it contains only ASCII identifier chars.
+#[must_use]
+pub(crate) fn classify_simple_selector(sel: &str) -> Option<SimpleSelector<'_>> {
+    if let Some(id) = sel.strip_prefix('#') {
+        if !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Some(SimpleSelector::Id(id));
+        }
+        return None;
+    }
+    if let Some(cls) = sel.strip_prefix('.') {
+        if !cls.is_empty()
+            && cls
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Some(SimpleSelector::Class(cls));
+        }
+        return None;
+    }
+    if !sel.is_empty() && sel.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Some(SimpleSelector::Tag(sel));
+    }
+    None
+}
+
+/// Match an element slot directly against a [`SimpleSelector`].
+#[must_use]
+#[inline]
+pub(crate) fn simple_selector_matches(slot: &NodeSlot, simple: SimpleSelector<'_>) -> bool {
+    match simple {
+        SimpleSelector::Id(id) => slot.attr("id") == Some(id),
+        SimpleSelector::Class(cls) => slot
+            .attr("class")
+            .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == cls)),
+        SimpleSelector::Tag(tag) => slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)),
+    }
+}
+
+/// Borrow argument `idx` directly when it is already a JS string, falling back to `arg_str`.
+#[must_use]
+#[inline]
+pub(crate) fn arg_str_cow<'a>(vm: &'a Vm, args: &[JsValue], idx: usize) -> Cow<'a, str> {
+    if let Some(s) = vm.heap.as_str(arg(args, idx)) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(arg_str(vm, args, idx))
+    }
 }
 
 /// Parse a CSS selector list strictly using a bounded thread-local cache.
@@ -244,24 +306,40 @@ pub(crate) fn document_query_selector_all(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let selector = arg_str(vm, args, 0);
+    let selector = arg_str_cow(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
-    let list = parse_selector_cached(&selector)
-        .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
-    let handles = with_doc_dom(vm, doc_id, |state| {
-        find_all_matching(
-            &state.dom,
-            |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
-            MAX_QUERY_RESULTS,
-        )
-        .into_iter()
-        .map(|mut h| {
-            h.doc_id = doc_id;
-            h
-        })
-        .collect::<Vec<_>>()
-    })?;
+    let handles = if let Some(simple) = classify_simple_selector(&selector) {
+        with_doc_dom(vm, doc_id, |state| {
+            find_all_matching(
+                &state.dom,
+                |slot| simple_selector_matches(slot, simple),
+                MAX_QUERY_RESULTS,
+            )
+            .into_iter()
+            .map(|mut h| {
+                h.doc_id = doc_id;
+                h
+            })
+            .collect::<Vec<_>>()
+        })?
+    } else {
+        let list = parse_selector_cached(&selector)
+            .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+        with_doc_dom(vm, doc_id, |state| {
+            find_all_matching(
+                &state.dom,
+                |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
+                MAX_QUERY_RESULTS,
+            )
+            .into_iter()
+            .map(|mut h| {
+                h.doc_id = doc_id;
+                h
+            })
+            .collect::<Vec<_>>()
+        })?
+    };
     let mut elements = Vec::with_capacity(handles.len());
     for handle in handles {
         elements.push(JsValue::from_handle(make_element_object(handle, vm)?));
@@ -276,7 +354,7 @@ pub(crate) fn element_remove_attribute(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let name = arg_str(vm, args, 0);
+    let name = arg_str_cow(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "attribute name")?;
     let outcome = with_doc_dom(vm, handle.doc_id, |state| {
@@ -288,12 +366,12 @@ pub(crate) fn element_remove_attribute(
             && node.remove_attr(&name)
         {
             state.dom_mutated = true;
-            return Ok(true);
+            return Ok(Some(name.into_owned()));
         }
-        Ok(false)
+        Ok(None)
     })?;
-    if outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))? {
-        record_attribute_mutation(vm, handle, &name);
+    if let Some(attr_name) = outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))? {
+        record_attribute_mutation(vm, handle, &attr_name);
     }
     Ok(js_undef())
 }

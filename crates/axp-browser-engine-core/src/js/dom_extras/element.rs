@@ -19,6 +19,7 @@ use crate::js::element::{
 use crate::js::iframe::with_doc_dom;
 use crate::js::iframe_lifecycle::is_callable;
 use crate::js::observer::record_attribute_mutation;
+use crate::js::web_apis::arg_str_cow;
 
 use super::attributes::element_get_attributes;
 use super::node_ops::{
@@ -250,15 +251,16 @@ fn element_set_class_name(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
 fn element_set_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let name = arg_str(vm, args, 1);
-    let value = arg_str(vm, args, 2);
+    let name = arg_str_cow(vm, args, 1);
+    let value = arg_str_cow(vm, args, 2);
     check_string_limit(&name, max_bytes, "attribute name")?;
     check_string_limit(&value, max_bytes, "attribute value")?;
     with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
+            && node.attr(&name) != Some(value.as_ref())
         {
-            node.set_attr(&name, value);
+            node.set_attr(&name, value.into_owned());
             state.dom_mutated = true;
         }
     })?;

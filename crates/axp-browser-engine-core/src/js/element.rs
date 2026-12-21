@@ -31,7 +31,7 @@ use crate::js::observer::{
 };
 use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
 use crate::js::web_apis::{
-    element_get_class_list, element_remove_attribute, parse_selector_cached,
+    arg_str_cow, element_get_class_list, element_remove_attribute, parse_selector_cached,
 };
 use crate::js::web_std::element_get_context;
 
@@ -417,7 +417,7 @@ fn element_has_attributes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
 
 fn element_get_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let name = arg_str(vm, args, 0);
+    let name = arg_str_cow(vm, args, 0);
     let value = with_doc_dom(vm, handle.doc_id, |state| {
         state
             .dom
@@ -433,23 +433,21 @@ fn element_get_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
 
 fn element_set_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let name = arg_str(vm, args, 0);
-    let value = arg_str(vm, args, 1);
+    let (name, value) = (arg_str_cow(vm, args, 0), arg_str_cow(vm, args, 1));
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "attribute name")?;
     check_string_limit(&value, max_bytes, "attribute value")?;
-    let changed = with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
-            node.set_attr(&name, value);
-            state.dom_mutated = true;
-            return true;
+    let changed_name = with_doc_dom(vm, handle.doc_id, |state| {
+        let node = state.dom.get_mut(handle.slot)?;
+        if node.generation != handle.generation || node.attr(&name) == Some(value.as_ref()) {
+            return None;
         }
-        false
+        node.set_attr(&name, value.into_owned());
+        state.dom_mutated = true;
+        Some(name.into_owned())
     })?;
-    if changed {
-        record_attribute_mutation(vm, handle, &name);
+    if let Some(attr_name) = changed_name {
+        record_attribute_mutation(vm, handle, &attr_name);
     }
     Ok(JsValue::undefined())
 }

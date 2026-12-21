@@ -15,7 +15,9 @@ use crate::js::element::{
     require_live_handle,
 };
 use crate::js::iframe::{get_or_create_child_document, with_doc_dom};
-use crate::js::web_apis::parse_selector_cached;
+use crate::js::web_apis::{
+    arg_str_cow, classify_simple_selector, parse_selector_cached, simple_selector_matches,
+};
 
 const MAX_DESCENDANT_VISITS: usize = 65_536;
 const MAX_DESCENDANT_RESULTS: usize = 4_096;
@@ -558,7 +560,9 @@ pub(super) fn el_has_attribute(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let name = limited_arg_str(vm, args, 0, "attribute name")?;
+    let name = arg_str_cow(vm, args, 0);
+    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
+    check_string_limit(&name, max_bytes, "attribute name")?;
     let has = with_doc_dom(vm, handle.doc_id, |st| {
         st.dom
             .get_checked(handle.slot, handle.generation)
@@ -616,11 +620,6 @@ fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<J
     Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
-fn parse_selector_arg(vm: &Vm, args: &[JsValue]) -> EcmaResult<crate::css::SelectorList> {
-    let selector = limited_arg_str(vm, args, 0, "selector")?;
-    parse_selector_cached(&selector).map_err(|()| dom_exception("SyntaxError", "invalid selector"))
-}
-
 fn query_array(
     vm: &mut Vm,
     this: JsValue,
@@ -641,14 +640,28 @@ pub(super) fn el_query_selector(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let list = parse_selector_arg(vm, args)?;
-    let found = with_doc_dom(vm, handle.doc_id, |st| {
-        find_descendants(&st.dom, handle.slot, handle.doc_id, 1, |slot| {
-            selector_list_matches(&st.dom, slot.slot_index, &list)
-        })
-        .into_iter()
-        .next()
-    })?;
+    let selector = arg_str_cow(vm, args, 0);
+    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
+    check_string_limit(&selector, max_bytes, "selector")?;
+    let found = if let Some(simple) = classify_simple_selector(&selector) {
+        with_doc_dom(vm, handle.doc_id, |st| {
+            find_descendants(&st.dom, handle.slot, handle.doc_id, 1, |slot| {
+                simple_selector_matches(slot, simple)
+            })
+            .into_iter()
+            .next()
+        })?
+    } else {
+        let list = parse_selector_cached(&selector)
+            .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+        with_doc_dom(vm, handle.doc_id, |st| {
+            find_descendants(&st.dom, handle.slot, handle.doc_id, 1, |slot| {
+                selector_list_matches(&st.dom, slot.slot_index, &list)
+            })
+            .into_iter()
+            .next()
+        })?
+    };
     handle_to_js_or_null(vm, found)
 }
 
@@ -657,10 +670,34 @@ pub(super) fn el_query_selector_all(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let list = parse_selector_arg(vm, args)?;
-    query_array(vm, this, |dom, slot| {
-        selector_list_matches(dom, slot.slot_index, &list)
-    })
+    let handle = require_live_handle(vm, this)?;
+    let selector = arg_str_cow(vm, args, 0);
+    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
+    check_string_limit(&selector, max_bytes, "selector")?;
+    let handles = if let Some(simple) = classify_simple_selector(&selector) {
+        with_doc_dom(vm, handle.doc_id, |st| {
+            find_descendants(
+                &st.dom,
+                handle.slot,
+                handle.doc_id,
+                MAX_DESCENDANT_RESULTS,
+                |slot| simple_selector_matches(slot, simple),
+            )
+        })?
+    } else {
+        let list = parse_selector_cached(&selector)
+            .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+        with_doc_dom(vm, handle.doc_id, |st| {
+            find_descendants(
+                &st.dom,
+                handle.slot,
+                handle.doc_id,
+                MAX_DESCENDANT_RESULTS,
+                |slot| selector_list_matches(&st.dom, slot.slot_index, &list),
+            )
+        })?
+    };
+    handles_to_js_array(vm, handles)
 }
 
 pub(super) fn el_get_elements_by_tag_name(

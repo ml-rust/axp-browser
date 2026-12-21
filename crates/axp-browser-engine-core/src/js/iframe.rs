@@ -136,6 +136,9 @@ impl HostData for ChildWindowStore {
         for &(_, h) in self.windows.values() {
             visitor(JsValue::from_handle(h));
         }
+        for &(_, h) in self.window_proxies.values() {
+            visitor(JsValue::from_handle(h));
+        }
         for &(_, h) in self.documents.values() {
             visitor(JsValue::from_handle(h));
         }
@@ -187,6 +190,7 @@ pub(crate) fn child_window_store_mut(vm: &mut Vm) -> Option<&mut ChildWindowStor
 #[derive(Default)]
 pub(crate) struct ChildWindowStore {
     pub(crate) windows: HashMap<u32, (u32, Handle)>,
+    pub(crate) window_proxies: HashMap<u32, (u32, Handle)>,
     pub(crate) documents: HashMap<u32, (u32, Handle)>,
     pub(crate) onload_handlers: HashMap<u32, (u32, JsValue)>,
     pub(crate) onerror_handlers: HashMap<u32, (u32, JsValue)>,

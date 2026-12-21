@@ -14,7 +14,9 @@ use crate::js::ecmar_rt::{
     arg, arg_str, define_accessor, define_method, get_prop, get_this_data, get_vm_data,
     install_host_data_object, js_bool, js_str, js_undef, set_prop, set_vm_data, type_error,
 };
-use crate::js::iframe::{ChildWindowHandle, child_window_store_mut, ensure_child_frame_doc};
+use crate::js::iframe::{
+    ChildWindowHandle, child_window_store, child_window_store_mut, ensure_child_frame_doc,
+};
 use crate::js::iframe_lifecycle::{
     ChildScriptEntry, collect_child_scripts, dispatch_iframe_lifecycle_and_load,
     eval_child_script_in_context, is_callable, report_child_script_error, resolve_child_script_src,
@@ -277,6 +279,17 @@ pub(crate) fn wrap_frame_window_proxy(
     target_win: Handle,
     target_doc_id: Option<u32>,
 ) -> EcmaResult<JsValue> {
+    let generation = target_doc_id.and_then(|_| {
+        vm.host_data::<ChildWindowHandle>(target_win)
+            .map(|h| h.generation)
+    });
+    if let (Some(doc_id), Some(g)) = (target_doc_id, generation)
+        && let Some(store) = child_window_store(vm)
+        && let Some(&(cached_gen, proxy_h)) = store.window_proxies.get(&doc_id)
+        && cached_gen == g
+    {
+        return Ok(JsValue::from_handle(proxy_h));
+    }
     let fns = ensure_frame_proxy_fns(vm)?;
     let data = FrameProxyTarget {
         target_doc_id,
@@ -290,6 +303,11 @@ pub(crate) fn wrap_frame_window_proxy(
         handler: JsValue::from_handle(handler),
         revoked: false,
     }))?;
+    if let (Some(doc_id), Some(g)) = (target_doc_id, generation)
+        && let Some(store) = child_window_store_mut(vm)
+    {
+        store.window_proxies.insert(doc_id, (g, proxy));
+    }
     Ok(JsValue::from_handle(proxy))
 }
 
@@ -765,6 +783,7 @@ pub(crate) fn reset_iframe_for_src(
         store.executed_script_counts.remove(&(doc_id, generation));
         store.listeners.remove(&(doc_id, generation));
         store.windows.remove(&doc_id);
+        store.window_proxies.remove(&doc_id);
         store.documents.remove(&doc_id);
     }
     if value

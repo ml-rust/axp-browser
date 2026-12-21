@@ -50,8 +50,8 @@ use crate::js::observer::{
 };
 use crate::js::shadow::install_custom_elements_api;
 use crate::js::web_apis::{
-    document_query_selector_all, find_all_matching, find_first_matching, install_window_web_apis,
-    parse_selector_cached,
+    arg_str_cow, classify_simple_selector, document_query_selector_all, find_all_matching,
+    find_first_matching, install_window_web_apis, parse_selector_cached, simple_selector_matches,
 };
 use crate::js::web_std::install_web_std_apis;
 use crate::js::web_storage::install_web_storage;
@@ -643,24 +643,35 @@ fn document_get_element_by_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
 
 fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let selector = read_str_arg(vm, args, 0);
+    let selector = arg_str_cow(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
-    let list = parse_selector_cached(&selector)
-        .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
-    let found = with_doc_dom(vm, doc_id, |state| {
-        find_all_matching(
-            &state.dom,
-            |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
-            1,
-        )
-        .into_iter()
-        .next()
-        .map(|mut h| {
-            h.doc_id = doc_id;
-            h
-        })
-    })?;
+    let found = if let Some(simple) = classify_simple_selector(&selector) {
+        with_doc_dom(vm, doc_id, |state| {
+            find_first_matching(&state.dom, |slot| simple_selector_matches(slot, simple)).map(
+                |mut h| {
+                    h.doc_id = doc_id;
+                    h
+                },
+            )
+        })?
+    } else {
+        let list = parse_selector_cached(&selector)
+            .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+        with_doc_dom(vm, doc_id, |state| {
+            find_all_matching(
+                &state.dom,
+                |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
+                1,
+            )
+            .into_iter()
+            .next()
+            .map(|mut h| {
+                h.doc_id = doc_id;
+                h
+            })
+        })?
+    };
     match found {
         Some(handle) => Ok(JsValue::from_handle(make_element_object(handle, vm)?)),
         None => Ok(JsValue::null()),
