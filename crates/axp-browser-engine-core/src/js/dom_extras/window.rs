@@ -10,10 +10,11 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::css::{
     Color, ColorScheme, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack, JustifyContent,
-    Length, Position, StyleMap, Visibility, compute_styles_with_media, selector_list_matches,
+    Length, Position, StyleMap, Visibility, compute_styles_with_media_and_extra,
+    selector_list_matches,
 };
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
-use crate::js::cssom_sheet::with_adopted_dom;
+use crate::js::cssom_sheet::active_adopted_css_for_doc;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop, get_this_data,
@@ -324,10 +325,12 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
         env.viewport_height.to_bits(),
         env.color_scheme,
     );
-    let resolved = with_adopted_dom(vm, handle.doc_id, |dom, adopted| {
+    let adopted = active_adopted_css_for_doc(vm, handle.doc_id);
+    let adopted_hash = hash_adopted_styles(&adopted);
+    let resolved = with_doc_dom(vm, handle.doc_id, |state| {
+        let dom = &state.dom;
         let node = dom.get_checked(handle.slot, handle.generation)?;
         let mutation_epoch = dom.mutation_epoch();
-        let adopted_hash = hash_adopted_styles(adopted);
         if let Some(c) = get_vm_data::<ComputedStyleCache>(vm)
             && c.doc_id == handle.doc_id
             && c.viewport_w == vw
@@ -343,8 +346,9 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
             let custom = collect_custom_props(dom, handle.slot, &c.custom_css_blocks);
             return Some((serialize_computed_style(style, rw, rh, custom), None));
         }
-        let styles = compute_styles_with_media(dom, &env);
-        let custom_css_blocks = collect_custom_css_blocks(dom, adopted);
+        let extra: Vec<&str> = adopted.iter().map(String::as_str).collect();
+        let styles = compute_styles_with_media_and_extra(dom, &env, &extra);
+        let custom_css_blocks = collect_custom_css_blocks(dom, &adopted);
         let style = styles.get(&handle.slot)?;
         let rw = resolve_axis_length(style.width, node.attr("width"), DEFAULT_VIEWPORT_WIDTH);
         let rh = resolve_axis_length(style.height, node.attr("height"), DEFAULT_VIEWPORT_HEIGHT);

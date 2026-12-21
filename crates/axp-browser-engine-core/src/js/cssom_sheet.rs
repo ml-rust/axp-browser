@@ -11,7 +11,7 @@ use std::sync::Arc;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::css::{ColorScheme, MediaEnv, compute_styles_with_media_and_extra};
-use crate::dom::{NodeKind, SlabDom};
+use crate::dom::SlabDom;
 use crate::font_face::{FontFaceLoadState, FontFaceRegistry, FontFaceRule, FontFaceSrc};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_extras::current_media_env;
@@ -358,32 +358,6 @@ fn doc_set_adopted_sheets(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         gc.sheets.insert(doc_id, sheets);
     }
     Ok(js_undef())
-}
-
-/// Run `f` against `doc_id`'s DOM with active adopted stylesheets appended as a synthetic `<style>`.
-pub(crate) fn with_adopted_dom<R>(
-    vm: &Vm,
-    doc_id: Option<u32>,
-    f: impl FnOnce(&SlabDom, &[String]) -> R,
-) -> EcmaResult<R> {
-    let adopted = active_adopted_css_for_doc(vm, doc_id);
-    with_doc_dom(vm, doc_id, |state| {
-        if adopted.is_empty() {
-            return f(&state.dom, &adopted);
-        }
-        let mut cloned = state.dom.clone();
-        let style_slot = cloned.alloc_slot(
-            NodeKind::Element {
-                tag: "style".to_owned(),
-            },
-            Vec::new(),
-        );
-        let txt_slot = cloned.alloc_slot(NodeKind::Text(adopted.join("\n")), Vec::new());
-        cloned.append_child(style_slot, txt_slot);
-        let doc_slot = cloned.document_slot();
-        cloned.append_child(doc_slot, style_slot);
-        f(&cloned, &adopted)
-    })
 }
 
 #[derive(PartialEq, Eq)]
