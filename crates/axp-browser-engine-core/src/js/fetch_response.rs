@@ -101,6 +101,8 @@ pub(crate) fn alloc_array_buffer(vm: &mut Vm, bytes: Vec<u8>) -> EcmaResult<Hand
     vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
         data: bytes,
         max_byte_length: None,
+        dirty: false,
+        on_before_read: None,
     }))
 }
 

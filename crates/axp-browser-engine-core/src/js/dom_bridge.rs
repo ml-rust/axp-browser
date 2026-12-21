@@ -383,7 +383,7 @@ fn install_extended_web_apis(
     Ok(())
 }
 
-fn wrap_global_window_proxy(vm: &mut Vm, window_obj: Handle) -> EcmaResult<Handle> {
+pub(crate) fn wrap_global_window_proxy(vm: &mut Vm, window_obj: Handle) -> EcmaResult<Handle> {
     let handler = alloc_object(vm)?;
     define_method(
         vm,

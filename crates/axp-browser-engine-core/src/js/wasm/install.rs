@@ -5,12 +5,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
-use ecmar::heap::{HeapObject, JsArrayBuffer};
+use ecmar::heap::HeapObject;
 use ecmar::{EcmaError, EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
 use wasmtime::{
-    AsContext, AsContextMut, Config, Engine, Func, Global, GlobalType, Memory, MemoryType, Module,
-    Mutability, Ref, RefType, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder, Table,
-    TableType, Val, ValType,
+    AsContext, AsContextMut, Config, Engine, Func, Global, GlobalType, Module, Mutability, Ref,
+    RefType, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder, Table, TableType, Val,
+    ValType,
 };
 
 use crate::js::ecmar_rt::{
@@ -20,6 +20,7 @@ use crate::js::ecmar_rt::{
 };
 
 use super::instance::{build_wasm_func_object, instantiate_module, js_to_wasm_val, wasm_val_to_js};
+use super::memory::wasm_memory_ctor;
 
 const MAX_WASM_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_WASM_TABLES: usize = 32;
@@ -126,29 +127,6 @@ pub(super) struct WasmRuntimeData {
     pub(super) global_proto: Handle,
     pub(super) module_proto: Handle,
     pub(super) instance_proto: Handle,
-}
-
-pub(super) struct WasmMemoryData {
-    pub(super) memory: Memory,
-    pub(super) cached_buffer: Rc<RefCell<Option<Handle>>>,
-}
-
-impl HostData for WasmMemoryData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        if let Ok(guard) = self.cached_buffer.try_borrow()
-            && let Some(h) = *guard
-        {
-            visitor(JsValue::from_handle(h));
-        }
-    }
 }
 
 pub(super) struct WasmTableData {
@@ -309,13 +287,10 @@ pub(super) fn has_active_host(vm: &Vm) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn with_store_ctx<R: Send + 'static>(
-    vm: &Vm,
+pub(super) fn with_runtime_store_ctx<R: Send + 'static>(
+    rt: &WasmRuntimeData,
     f: impl FnOnce(StoreContextMut<'_, WasmStoreState>) -> R + Send + 'static,
 ) -> EcmaResult<R> {
-    let rt = get_vm_data::<WasmRuntimeData>(vm)
-        .ok_or_else(|| type_error("WebAssembly not initialized"))?
-        .clone();
     let mut slot = rt
         .store
         .try_borrow_mut()
@@ -344,6 +319,16 @@ pub(super) fn with_store_ctx<R: Send + 'static>(
             .map_err(|_| type_error("WebAssembly worker reply closed")),
         _ => Err(type_error("WebAssembly worker protocol error")),
     }
+}
+
+pub(super) fn with_store_ctx<R: Send + 'static>(
+    vm: &Vm,
+    f: impl FnOnce(StoreContextMut<'_, WasmStoreState>) -> R + Send + 'static,
+) -> EcmaResult<R> {
+    let rt = get_vm_data::<WasmRuntimeData>(vm)
+        .ok_or_else(|| type_error("WebAssembly not initialized"))?
+        .clone();
+    with_runtime_store_ctx(&rt, f)
 }
 
 pub(super) fn extract_wasm_bytes(vm: &Vm, val: JsValue) -> EcmaResult<Vec<u8>> {
@@ -390,7 +375,7 @@ pub(super) fn extract_wasm_bytes(vm: &Vm, val: JsValue) -> EcmaResult<Vec<u8>> {
     }
 }
 
-fn opt_u32_prop(vm: &mut Vm, obj: Handle, key: &str) -> EcmaResult<Option<u32>> {
+pub(super) fn opt_u32_prop(vm: &mut Vm, obj: Handle, key: &str) -> EcmaResult<Option<u32>> {
     let v = vm.get_property(JsValue::from_handle(obj), key)?;
     if v.is_nullish() {
         return Ok(None);
@@ -400,116 +385,6 @@ fn opt_u32_prop(vm: &mut Vm, obj: Handle, key: &str) -> EcmaResult<Option<u32>> 
         return Err(range_error(&format!("WebAssembly {key} out of range")));
     }
     Ok(Some(n as u32))
-}
-
-fn wasm_memory_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let desc = arg(args, 0)
-        .as_handle()
-        .ok_or_else(|| type_error("Memory descriptor must be an object"))?;
-    let initial = opt_u32_prop(vm, desc, "initial")?
-        .ok_or_else(|| type_error("Memory descriptor missing initial property"))?;
-    let maximum = opt_u32_prop(vm, desc, "maximum")?;
-    let mem = with_store(vm, |store| {
-        Memory::new(store, MemoryType::new(initial, maximum))
-            .map_err(|e| range_error(&format!("Memory alloc error: {e}")))
-    })?;
-    Ok(JsValue::from_handle(build_memory_object(vm, mem)?))
-}
-
-pub(super) fn build_memory_object(vm: &mut Vm, memory: Memory) -> EcmaResult<Handle> {
-    let proto = get_vm_data::<WasmRuntimeData>(vm).map(|r| r.memory_proto);
-    let obj = alloc_object_with_proto(vm, proto)?;
-    vm.set_host_data(
-        obj,
-        Box::new(WasmMemoryData {
-            memory,
-            cached_buffer: Rc::new(RefCell::new(None)),
-        }),
-    )?;
-    define_accessor(vm, obj, "buffer", Some(Box::new(wasm_memory_buffer)), None)?;
-    define_method(vm, obj, "grow", Box::new(wasm_memory_grow))?;
-    Ok(obj)
-}
-
-pub(super) fn refresh_js_memory_buffer(vm: &mut Vm, mem_obj: Handle) -> EcmaResult<Handle> {
-    let (memory, cached) = {
-        let d = vm
-            .host_data::<WasmMemoryData>(mem_obj)
-            .ok_or_else(|| type_error("invalid WebAssembly.Memory"))?;
-        (d.memory, d.cached_buffer.try_borrow().ok().and_then(|g| *g))
-    };
-    let bytes = with_store_ctx(vm, move |store| memory.data(store.as_context()).to_vec())?;
-    if let Some(existing) = cached
-        && let Some(dst) = vm.heap.buffer_bytes_mut(existing)
-        && dst.len() == bytes.len()
-    {
-        dst.copy_from_slice(&bytes);
-        return Ok(existing);
-    }
-    let ab = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data: bytes,
-        max_byte_length: None,
-    }))?;
-    if let Some(d) = vm.host_data::<WasmMemoryData>(mem_obj)
-        && let Ok(mut slot) = d.cached_buffer.try_borrow_mut()
-    {
-        *slot = Some(ab);
-    }
-    Ok(ab)
-}
-
-pub(super) fn sync_js_to_wasm_memory(vm: &Vm, mem_obj: Handle) -> EcmaResult<()> {
-    let (memory, cached) = {
-        let Some(d) = vm.host_data::<WasmMemoryData>(mem_obj) else {
-            return Ok(());
-        };
-        (d.memory, d.cached_buffer.try_borrow().ok().and_then(|g| *g))
-    };
-    let Some(existing) = cached else {
-        return Ok(());
-    };
-    let Some(src) = vm.heap.buffer_bytes(existing).map(<[u8]>::to_vec) else {
-        return Ok(());
-    };
-    with_store_ctx(vm, move |store| {
-        if src.len() == memory.data_size(store.as_context()) {
-            let _ = memory.write(store, 0, &src);
-        }
-    })
-}
-
-fn wasm_memory_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let obj = this
-        .as_handle()
-        .ok_or_else(|| type_error("invalid WebAssembly.Memory"))?;
-    Ok(JsValue::from_handle(refresh_js_memory_buffer(vm, obj)?))
-}
-
-fn wasm_memory_grow(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let obj = this
-        .as_handle()
-        .ok_or_else(|| type_error("invalid WebAssembly.Memory"))?;
-    let memory = vm
-        .host_data::<WasmMemoryData>(obj)
-        .ok_or_else(|| type_error("invalid WebAssembly.Memory"))?
-        .memory;
-    let delta = vm.to_number(arg(args, 0));
-    if !delta.is_finite() || delta < 0.0 || delta > f64::from(u32::MAX) {
-        return Err(range_error("Memory.grow delta out of range"));
-    }
-    sync_js_to_wasm_memory(vm, obj)?;
-    let delta_u64 = delta as u64;
-    let prev = with_store_ctx(vm, move |store| {
-        memory.grow(store, delta_u64).map_err(|e| e.to_string())
-    })?
-    .map_err(|e| range_error(&format!("Memory.grow error: {e}")))?;
-    if let Some(d) = vm.host_data::<WasmMemoryData>(obj)
-        && let Ok(mut slot) = d.cached_buffer.try_borrow_mut()
-    {
-        *slot = None;
-    }
-    let _ = refresh_js_memory_buffer(vm, obj)?;
-    Ok(js_num(prev as f64))
 }
 
 fn parse_table_ref_type(vm: &Vm, val: JsValue) -> EcmaResult<RefType> {

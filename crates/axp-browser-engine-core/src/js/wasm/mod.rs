@@ -2,5 +2,6 @@
 
 mod install;
 mod instance;
+mod memory;
 
 pub(crate) use install::install_wasm_api;

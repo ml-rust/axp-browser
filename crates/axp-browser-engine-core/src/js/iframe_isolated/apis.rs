@@ -8,6 +8,8 @@ use ecmar::heap::{HeapObject, JsArrayBuffer, JsTypedArray, TypedArrayKind};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::blob::make_blob_object;
+use crate::js::dom_bridge::wrap_global_window_proxy;
+use crate::js::dom_extras::format_console_arg;
 use crate::js::ecmar_rt::{
     alloc_object, alloc_object_with_proto, arg, arg_str, define_method, define_readonly_prop,
     get_prop, get_vm_data, js_bool, js_null, js_num, js_str, js_undef, make_rejected_promise,
@@ -60,7 +62,6 @@ pub(super) fn install_isolated_globals(vm: &mut Vm) -> EcmaResult<()> {
         Some(h) => h,
         None => alloc_object(vm)?,
     };
-    let global_val = JsValue::from_handle(global);
 
     let perf = alloc_object(vm)?;
     define_method(vm, perf, "now", Box::new(iso_perf_now))?;
@@ -86,8 +87,15 @@ pub(super) fn install_isolated_globals(vm: &mut Vm) -> EcmaResult<()> {
     define_method(vm, top, "currentResolve", Box::new(iso_resolve))?;
     define_method(vm, top, "currentReject", Box::new(iso_reject))?;
 
-    vm.set_global("window", global_val);
-    vm.set_global("self", global_val);
+    let win_proxy = wrap_global_window_proxy(vm, global)?;
+    let win_val = JsValue::from_handle(win_proxy);
+    set_prop(vm, global, "window", win_val)?;
+    set_prop(vm, global, "self", win_val)?;
+    set_prop(vm, global, "globalThis", win_val)?;
+
+    vm.set_global("window", win_val);
+    vm.set_global("self", win_val);
+    vm.set_global("globalThis", win_val);
     vm.set_global("performance", JsValue::from_handle(perf));
     vm.set_global("console", JsValue::from_handle(console));
     vm.set_global("document", JsValue::from_handle(doc));
@@ -152,7 +160,7 @@ fn iso_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
 
 fn iso_console_err(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if std::env::var_os("AXP_TRACE_CONSOLE").is_some() {
-        let msg: Vec<String> = args.iter().map(|a| vm.format_value(*a)).collect();
+        let msg: Vec<String> = args.iter().map(|a| format_console_arg(vm, *a)).collect();
         eprintln!("[AXP_ISO_CONSOLE] {}", msg.join(" "));
     }
     Ok(js_undef())
@@ -278,6 +286,8 @@ fn iso_xhr_send(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
             let ab = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
                 data: raw,
                 max_byte_length: None,
+                dirty: false,
+                on_before_read: None,
             }))?;
             set_prop(vm, obj, "response", JsValue::from_handle(ab))?;
         } else {
@@ -447,6 +457,8 @@ fn iso_text_encoder_encode(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
     let buffer = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
         data: input,
         max_byte_length: None,
+        dirty: false,
+        on_before_read: None,
     }))?;
     let arr = vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
         kind: TypedArrayKind::Uint8,
@@ -490,6 +502,8 @@ fn iso_resp_ab(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
     let ab = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
         data: bytes,
         max_byte_length: None,
+        dirty: false,
+        on_before_read: None,
     }))?;
     make_resolved_promise(vm, JsValue::from_handle(ab))
 }

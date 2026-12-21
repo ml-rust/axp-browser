@@ -351,3 +351,30 @@ pub(super) fn iso_reject(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
     record_outcome(vm, CapturedOutcome::Reject(arg_str(vm, args, 0)));
     Ok(js_undef())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_global_proxy_mirrors_this_window_self_and_global_this() {
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None))
+            .expect("isolated realm init should succeed");
+        let vm = realm.vm_mut();
+        install_isolated_globals(vm).expect("install_isolated_globals should succeed");
+
+        let res = vm
+            .eval_source("let g = this; g.myHelper = () => 123; myHelper() === 123")
+            .expect("eval should succeed");
+        assert_eq!(res.as_bool(), Some(true));
+
+        let alias_check = vm
+            .eval_source(
+                "window.wProp = 10; self.sProp = 20; globalThis.gProp = 30; \
+                 wProp === 10 && sProp === 20 && gProp === 30 \
+                 && this === window && window === self && self === globalThis",
+            )
+            .expect("alias check eval should succeed");
+        assert_eq!(alias_check.as_bool(), Some(true));
+    }
+}

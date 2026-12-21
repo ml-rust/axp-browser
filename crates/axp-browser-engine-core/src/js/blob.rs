@@ -215,6 +215,8 @@ fn blob_array_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     let ab = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
         data: bytes,
         max_byte_length: None,
+        dirty: false,
+        on_before_read: None,
     }))?;
     make_resolved_promise(vm, JsValue::from_handle(ab))
 }
@@ -225,6 +227,8 @@ fn blob_bytes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     let buffer = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
         data: bytes,
         max_byte_length: None,
+        dirty: false,
+        on_before_read: None,
     }))?;
     let ta = vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
         kind: TypedArrayKind::Uint8,

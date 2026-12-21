@@ -115,7 +115,7 @@ fn console_warn(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     record_console_entry(vm, "warn", args)
 }
 
-fn format_console_arg(vm: &mut Vm, val: JsValue) -> String {
+pub(crate) fn format_console_arg(vm: &mut Vm, val: JsValue) -> String {
     if let Some(h) = val.as_handle()
         && let Ok(msg) = crate::js::ecmar_rt::get_prop(vm, h, "message")
         && !msg.is_nullish()

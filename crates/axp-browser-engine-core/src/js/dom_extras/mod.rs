@@ -22,6 +22,6 @@ pub(crate) use node_ops::{
 };
 pub(crate) use traversal::el_get_child_nodes;
 pub(crate) use window::{
-    document_create_element_ns, document_get_document_element, install_console_extras,
-    install_window_extras,
+    document_create_element_ns, document_get_document_element, format_console_arg,
+    install_console_extras, install_window_extras,
 };

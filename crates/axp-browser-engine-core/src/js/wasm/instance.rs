@@ -18,9 +18,11 @@ use crate::js::ecmar_rt::{
 
 use super::install::{
     ActiveHost, HostArg, HostChannel, HostMsg, WASM_FUEL_BUDGET, WasmFuncData, WasmGlobalData,
-    WasmMemoryData, WasmRuntimeData, WasmStoreState, WasmTableData, WorkerMsg, build_global_object,
-    build_memory_object, build_table_object, create_configured_store, has_active_host,
-    refresh_js_memory_buffer, sync_js_to_wasm_memory, with_store, with_store_ctx,
+    WasmRuntimeData, WasmStoreState, WasmTableData, WorkerMsg, build_global_object,
+    build_table_object, create_configured_store, has_active_host, with_store, with_store_ctx,
+};
+use super::memory::{
+    WasmMemoryData, build_memory_object, mark_wasm_memory_dirty, sync_js_to_wasm_memory,
 };
 
 fn is_callable(val: JsValue) -> bool {
@@ -175,6 +177,9 @@ pub(super) fn instantiate_module(
             _ => js_undef(),
         };
         set_prop(vm, exports_obj, &name, js_val)?;
+    }
+    for &mem in &memories {
+        mark_wasm_memory_dirty(vm, mem);
     }
     for fd in exported_func_data {
         if let Ok(mut slot) = fd.memories.try_borrow_mut() {
@@ -462,7 +467,7 @@ fn invoke_wasm_func(vm: &mut Vm, fd: &WasmFuncData, args: &[JsValue]) -> EcmaRes
         invoke_with_callbacks(vm, func, w_args, &mut w_res, &callbacks, &memories)
     };
     for &mem in &memories {
-        let _ = refresh_js_memory_buffer(vm, mem);
+        mark_wasm_memory_dirty(vm, mem);
     }
     res?;
     Ok(match w_res.first() {
@@ -522,7 +527,7 @@ fn dispatch_host_call(
     result_tys: &[ValType],
 ) -> Result<Vec<HostArg>, String> {
     for &mem in memories {
-        let _ = refresh_js_memory_buffer(vm, mem);
+        mark_wasm_memory_dirty(vm, mem);
     }
     let reply = match callbacks.get(cb_id) {
         Some(&cb) => {
