@@ -269,18 +269,19 @@ fn paint_single_box(
     scale_min: f32,
     resources: &SceneResources<'_, '_, '_>,
 ) {
-    let has_tf = !b.transform.is_identity();
+    let tf = b.transform();
+    let has_tf = !tf.is_identity();
     if has_tf {
-        ctx.set_transform(compute_box_transform(b.transform, rect, scale_min));
+        ctx.set_transform(compute_box_transform(tf, rect, scale_min));
     }
 
-    let radii = scaled_radii(b.border_radii, rect, scale_min);
+    let radii = scaled_radii(b.border_radii(), rect, scale_min);
 
-    if let Some(shadow) = b.box_shadow {
+    if let Some(shadow) = b.box_shadow() {
         paint_box_shadow(ctx, rect, radii, shadow, b.opacity, scale_min);
     }
 
-    if let Some(ref grad) = b.background_gradient {
+    if let Some(grad) = b.background_gradient() {
         paint_linear_gradient(ctx, rect, radii, grad, b.opacity);
     } else if let Some(bg) = b.background
         && let Some(paint) = color_with_opacity(bg, b.opacity)

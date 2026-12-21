@@ -1,11 +1,12 @@
 //! Layout geometry, paint-ordered box records, and stacking-context hit testing.
 
-use std::collections::HashMap;
-
 use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireGeometryScrollDelta};
 
-use crate::css::{BorderRadii, BoxShadow, Color, LinearGradient, Transform2D};
+use crate::css::{BorderRadii, BoxShadow, Color, ComputedStyle, LinearGradient, Transform2D};
 use crate::raster::render_boxes_rgba;
+
+/// Sentinel index in [`LayoutTree::by_slot`] marking a slot with no laid-out box.
+const ABSENT_BOX_INDEX: u32 = u32::MAX;
 
 /// Viewport dimensions and scroll offset in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -90,6 +91,41 @@ pub enum HitLayer {
     TopLayer,
 }
 
+/// Rare visual paint effects boxed lazily onto [`LayoutBox`].
+///
+/// Only allocated when at least one of `background_gradient`, `box_shadow`,
+/// non-zero `border_radii`, or a non-identity `transform` is present.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoxPaintEffects {
+    /// Optional `linear-gradient(...)` background fill.
+    pub background_gradient: Option<LinearGradient>,
+    /// Optional outer `box-shadow`.
+    pub box_shadow: Option<BoxShadow>,
+    /// Per-corner border radii in CSS pixels.
+    pub border_radii: BorderRadii,
+    /// Parsed 2D `transform` (`translate` / `scale`).
+    pub transform: Transform2D,
+}
+
+impl BoxPaintEffects {
+    /// Build boxed paint effects from `style`, returning `None` when all effects are absent/default.
+    #[must_use]
+    pub fn from_style(style: &ComputedStyle) -> Option<Box<Self>> {
+        let has_effects = style.background_gradient.is_some()
+            || style.box_shadow.is_some()
+            || !style.border_radii.is_zero()
+            || !style.transform.is_identity();
+        has_effects.then(|| {
+            Box::new(Self {
+                background_gradient: style.background_gradient.clone(),
+                box_shadow: style.box_shadow,
+                border_radii: style.border_radii,
+                transform: style.transform,
+            })
+        })
+    }
+}
+
 /// Laid-out box stored in paint order inside `LayoutTree`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutBox {
@@ -127,8 +163,6 @@ pub struct LayoutBox {
     pub is_fixed: bool,
     /// Optional background fill color.
     pub background: Option<Color>,
-    /// Optional `linear-gradient(...)` background fill.
-    pub background_gradient: Option<LinearGradient>,
     /// Inherited text foreground color.
     pub color: Option<Color>,
     /// Optional border stroke color.
@@ -137,16 +171,44 @@ pub struct LayoutBox {
     pub border_width: f32,
     /// Uniform border corner radius in CSS pixels.
     pub border_radius: f32,
-    /// Per-corner border radii in CSS pixels.
-    pub border_radii: BorderRadii,
-    /// Optional outer `box-shadow`.
-    pub box_shadow: Option<BoxShadow>,
     /// Inherited font size in CSS pixels.
     pub font_size: f32,
     /// Effective opacity clamped to `0.0..=1.0`.
     pub opacity: f32,
-    /// Parsed 2D `transform` (`translate` / `scale`).
-    pub transform: Transform2D,
+    /// Optional boxed rare paint effects (`None` when gradient, shadow, radii, and transform are absent/default).
+    pub effects: Option<Box<BoxPaintEffects>>,
+}
+
+impl LayoutBox {
+    /// Return the optional `linear-gradient(...)` background fill.
+    #[must_use]
+    pub fn background_gradient(&self) -> Option<&LinearGradient> {
+        self.effects
+            .as_deref()
+            .and_then(|e| e.background_gradient.as_ref())
+    }
+
+    /// Return the optional outer `box-shadow`.
+    #[must_use]
+    pub fn box_shadow(&self) -> Option<BoxShadow> {
+        self.effects.as_deref().and_then(|e| e.box_shadow)
+    }
+
+    /// Return the per-corner border radii (zero when no paint effects are set).
+    #[must_use]
+    pub fn border_radii(&self) -> BorderRadii {
+        self.effects
+            .as_deref()
+            .map_or_else(BorderRadii::default, |e| e.border_radii)
+    }
+
+    /// Return the parsed 2D `transform` (identity when no paint effects are set).
+    #[must_use]
+    pub fn transform(&self) -> Transform2D {
+        self.effects
+            .as_deref()
+            .map_or_else(Transform2D::default, |e| e.transform)
+    }
 }
 
 /// Result of a stacking-context hit test at a document coordinate.
@@ -171,15 +233,26 @@ pub enum HitTestOutcome {
 pub struct LayoutTree {
     viewport: Viewport,
     boxes: Vec<LayoutBox>,
-    by_slot: HashMap<u32, usize>,
+    by_slot: Vec<u32>,
 }
 
 impl LayoutTree {
-    pub(super) fn new(
-        viewport: Viewport,
-        boxes: Vec<LayoutBox>,
-        by_slot: HashMap<u32, usize>,
-    ) -> Self {
+    pub(super) fn new(viewport: Viewport, boxes: Vec<LayoutBox>, slot_capacity: usize) -> Self {
+        let max_slot = boxes
+            .iter()
+            .map(|b| b.slot_index as usize)
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
+        let len = slot_capacity.max(max_slot);
+        let mut by_slot = vec![ABSENT_BOX_INDEX; len];
+        for (idx, b) in boxes.iter().enumerate() {
+            if let Ok(box_idx) = u32::try_from(idx)
+                && box_idx != ABSENT_BOX_INDEX
+                && let Some(entry) = by_slot.get_mut(b.slot_index as usize)
+            {
+                *entry = box_idx;
+            }
+        }
         Self {
             viewport,
             boxes,
@@ -202,9 +275,17 @@ impl LayoutTree {
     /// Return the `LayoutBox` for `slot_index` if rendered.
     #[must_use]
     pub fn get(&self, slot_index: u32) -> Option<&LayoutBox> {
-        self.by_slot
-            .get(&slot_index)
-            .and_then(|&i| self.boxes.get(i))
+        let &box_idx = self.by_slot.get(slot_index as usize)?;
+        if box_idx == ABSENT_BOX_INDEX {
+            return None;
+        }
+        self.boxes.get(box_idx as usize)
+    }
+
+    /// Return the `LayoutBox` for `slot_index` if rendered.
+    #[must_use]
+    pub fn box_for_slot(&self, slot_index: u32) -> Option<&LayoutBox> {
+        self.get(slot_index)
     }
 
     /// Return `[x, y, width, height]` bounds for `slot_index` if present in the layout tree.

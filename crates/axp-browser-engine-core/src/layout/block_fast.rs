@@ -1,7 +1,5 @@
 //! Zero-`taffy::Style` fast-path layout for pure Block/Inline/Table documents.
 
-use std::collections::HashMap;
-
 use crate::css::{ComputedStyle, Display, Length, Position, StyleMap, Visibility};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 
@@ -11,7 +9,7 @@ use super::taffy_bridge::{
     is_open_dialog_slot, is_sensitive_slot, resolve_length_px, resolve_stacking,
     resolve_viewport_origin, should_skip_slot,
 };
-use super::tree::{HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
+use super::tree::{BoxPaintEffects, HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
 
 /// Return `true` when any styled node in `styles` uses Flexbox or Grid layout.
 pub(super) fn uses_flex_or_grid(styles: &StyleMap) -> bool {
@@ -48,7 +46,7 @@ pub(super) fn compute_block_fast_layout(
         default_style: &default_style,
         viewport: safe_viewport,
         visiting: vec![false; dom.len().saturating_add(1)],
-        boxes: Vec::with_capacity(dom.len().min(65_536)),
+        boxes: Vec::with_capacity(dom.len()),
         next_paint_order: 0,
         needs_sort: false,
     };
@@ -78,11 +76,7 @@ pub(super) fn compute_block_fast_layout(
             .sort_by_key(|b| (b.layer, b.z_index, b.paint_order));
     }
 
-    let mut by_slot = HashMap::with_capacity(layouter.boxes.len());
-    for (idx, b) in layouter.boxes.iter().enumerate() {
-        by_slot.insert(b.slot_index, idx);
-    }
-    LayoutTree::new(safe_viewport, layouter.boxes, by_slot)
+    LayoutTree::new(safe_viewport, layouter.boxes, dom.len())
 }
 
 impl<'a> FastLayouter<'a> {
@@ -188,16 +182,13 @@ impl<'a> FastLayouter<'a> {
             is_sticky: style.position == Position::Sticky,
             is_fixed: style.position == Position::Fixed,
             background: style.background,
-            background_gradient: style.background_gradient.clone(),
             color: style.color,
             border_color: style.border_color,
             border_width: style.border_width,
             border_radius: style.border_radius,
-            border_radii: style.border_radii,
-            box_shadow: style.box_shadow,
             font_size: style.font_size,
             opacity: style.opacity,
-            transform: style.transform,
+            effects: BoxPaintEffects::from_style(style),
         });
 
         let bw = finite_or(style.border_width, 0.0).max(0.0);

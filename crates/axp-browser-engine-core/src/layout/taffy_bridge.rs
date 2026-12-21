@@ -1,6 +1,6 @@
 //! Bridge translating `SlabDom` and `StyleMap` into a `taffy` Block/Flex/Grid layout tree.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use skrifa::FontRef;
 use taffy::style_helpers::{
@@ -21,7 +21,7 @@ use crate::fonts::resolve_bundled_orlo_font;
 
 use super::block_fast::{compute_block_fast_layout, uses_flex_or_grid};
 use super::text_measure::measure_text_block;
-use super::tree::{HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
+use super::tree::{BoxPaintEffects, HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
 
 pub(super) const MAX_LAYOUT_DEPTH: usize = 256;
 pub(super) const DEFAULT_CONTROL_WIDTH: f32 = 120.0;
@@ -79,14 +79,14 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
         styles,
         viewport: safe_viewport,
         taffy: TaffyTree::new(),
-        boxes: Vec::with_capacity(dom.len().min(65_536)),
+        boxes: Vec::with_capacity(dom.len()),
         next_paint_order: 0,
     };
 
     let root_slot = dom.document_slot();
     let mut visiting = HashSet::new();
     let Some(root_id) = bridge.build_node(root_slot, None, 0, &mut visiting) else {
-        return LayoutTree::new(safe_viewport, Vec::new(), HashMap::new());
+        return LayoutTree::new(safe_viewport, Vec::new(), 0);
     };
 
     let default_font_bytes = resolve_bundled_orlo_font(None, 400, false);
@@ -133,7 +133,7 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
         },
     );
     if layout_res.is_err() {
-        return LayoutTree::new(safe_viewport, Vec::new(), HashMap::new());
+        return LayoutTree::new(safe_viewport, Vec::new(), 0);
     }
 
     let root_ctx = ExtractCtx {
@@ -156,13 +156,7 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
     bridge
         .boxes
         .sort_by_key(|b| (b.layer, b.z_index, b.paint_order));
-    let by_slot = bridge
-        .boxes
-        .iter()
-        .enumerate()
-        .map(|(idx, b)| (b.slot_index, idx))
-        .collect();
-    LayoutTree::new(safe_viewport, bridge.boxes, by_slot)
+    LayoutTree::new(safe_viewport, bridge.boxes, dom.len())
 }
 
 impl Bridge<'_> {
@@ -287,16 +281,13 @@ impl Bridge<'_> {
             is_sticky: style.position == Position::Sticky,
             is_fixed: style.position == Position::Fixed,
             background: style.background,
-            background_gradient: style.background_gradient.clone(),
             color: style.color,
             border_color: style.border_color,
             border_width: style.border_width,
             border_radius: style.border_radius,
-            border_radii: style.border_radii,
-            box_shadow: style.box_shadow,
             font_size: style.font_size,
             opacity: style.opacity,
-            transform: style.transform,
+            effects: BoxPaintEffects::from_style(style),
         });
 
         let child_ctx = build_child_ctx(

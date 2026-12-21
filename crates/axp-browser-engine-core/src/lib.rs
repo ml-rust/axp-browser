@@ -71,8 +71,8 @@ pub use js::{
     execute_dom_script_with_ecmar, execute_isolated_content_scripts, same_origin_or_cors,
 };
 pub use layout::{
-    ClientMetrics, HitLayer, HitTestOutcome, LayoutBox, LayoutTree, OffsetMetrics, Rect,
-    ScrollMetrics, Viewport, compute_layout, measure_text_block, render_wrapped_line,
+    BoxPaintEffects, ClientMetrics, HitLayer, HitTestOutcome, LayoutBox, LayoutTree, OffsetMetrics,
+    Rect, ScrollMetrics, Viewport, compute_layout, measure_text_block, render_wrapped_line,
     wrap_text_lines, wrap_text_lines_with_mode,
 };
 pub use line_break::{BreakOpportunity, WhiteSpaceMode, find_line_breaks, wrap_with_uax14};
