@@ -8,6 +8,7 @@ mod flex_grid;
 mod nesting;
 mod parser;
 mod property_registry;
+mod rule_index;
 mod selector;
 mod selector_match;
 mod style_map;

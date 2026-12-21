@@ -125,6 +125,13 @@ impl PropertyRegistry {
     pub fn iter(&self) -> impl Iterator<Item = (&String, &RegisteredProperty)> {
         self.props.iter()
     }
+
+    /// Merge all definitions from `other` into `self`, overwriting matching names.
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        for (name, def) in &other.props {
+            self.props.insert(name.clone(), def.clone());
+        }
+    }
 }
 
 /// Check whether `value` matches `syntax`.

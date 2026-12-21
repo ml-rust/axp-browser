@@ -69,6 +69,11 @@ impl LayerRegistry {
             let _ = self.register_named(&full);
         }
     }
+
+    /// Consume the registry and return layer names in first-appearance order.
+    pub(crate) fn into_names(self) -> Vec<String> {
+        self.order
+    }
 }
 
 /// Join an optional parent layer name with a child layer name using `.`.

@@ -1,15 +1,18 @@
 //! UA defaults, selector matching, specificity sorting, and inheritance cascade.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
-use crate::font_face::FontFaceRegistry;
 
 use super::at_rules::{LayerRegistry, MediaEnv};
 use super::at_rules_ext::{ContainerSize, element_in_scope, eval_container_query};
 use super::custom_props::{contains_var_call, resolve_var_references};
-use super::parser::{ParseContext, apply_declaration, parse_declaration_list, parse_stylesheet};
+use super::parser::{apply_declaration, parse_declaration_list};
 use super::property_registry::{PropertyRegistry, validate_syntax_value};
+use super::rule_index::{
+    RuleScratch, RuleSet, media_env_key, merge_parsed_sheet, parse_stylesheet_cached,
+};
 use super::selector::selector_matches_slot_with_state;
 use super::style_map::{StyleInterner, StyleMap};
 use super::types::{
@@ -18,9 +21,18 @@ use super::types::{
 
 struct CascadeContext<'a> {
     rules: &'a [StyleRule],
+    rule_set: &'a RuleSet,
     properties: &'a PropertyRegistry,
     state: &'a InteractionState,
     env: &'a MediaEnv,
+}
+
+#[derive(Default)]
+struct CascadeScratch {
+    rule_scratch: RuleScratch,
+    matched_rules: Vec<usize>,
+    normal_sheet: Vec<(NormalSortKey, usize, usize)>,
+    important_sheet: Vec<(ImportantSortKey, usize, usize)>,
 }
 
 /// Compute cascaded styles for every live node in `dom` using default media values.
@@ -79,30 +91,29 @@ fn compute_styles_with_state_and_extra(
     let mut rules = Vec::new();
     let mut layers = LayerRegistry::default();
     let mut properties = PropertyRegistry::new();
-    let mut font_faces = FontFaceRegistry::new();
-    let mut imports = Vec::new();
     let mut next_order = 0usize;
     let mut style_texts = Vec::new();
+    let env_key = media_env_key(env);
     collect_style_texts(dom, dom.document_slot(), &mut style_texts, 0);
     for css in style_texts
         .iter()
         .map(String::as_str)
         .chain(extra_css.iter().copied())
     {
-        let mut pctx = ParseContext {
-            env,
-            layers: &mut layers,
-            properties: &mut properties,
-            font_faces: &mut font_faces,
-            imports: &mut imports,
-            out: &mut rules,
-            next_order: &mut next_order,
-        };
-        parse_stylesheet(css, &mut pctx);
+        let sheet = parse_stylesheet_cached(css, env, env_key);
+        merge_parsed_sheet(
+            &sheet,
+            &mut layers,
+            &mut properties,
+            &mut rules,
+            &mut next_order,
+        );
     }
 
+    let rule_set = RuleSet::from_rules(&rules);
     let cctx = CascadeContext {
         rules: &rules,
+        rule_set: &rule_set,
         properties: &properties,
         state,
         env,
@@ -110,6 +121,8 @@ fn compute_styles_with_state_and_extra(
     let mut styles = StyleInterner::with_capacity(dom.len());
     let root_style = ComputedStyle::default();
     let mut containers: Vec<ContainerSize> = Vec::new();
+    let mut scratch = CascadeScratch::default();
+    scratch.rule_scratch.ensure_len(rules.len());
     walk_cascade(
         dom,
         dom.document_slot(),
@@ -117,6 +130,7 @@ fn compute_styles_with_state_and_extra(
         None,
         &cctx,
         &mut containers,
+        &mut scratch,
         &mut styles,
         0,
     );
@@ -193,9 +207,10 @@ fn walk_cascade(
     dom: &SlabDom,
     slot_idx: u32,
     parent_style: &ComputedStyle,
-    parent_props: Option<&HashMap<String, String>>,
+    parent_props: Option<&Arc<HashMap<String, String>>>,
     cctx: &CascadeContext<'_>,
     containers: &mut Vec<ContainerSize>,
+    scratch: &mut CascadeScratch,
     out: &mut StyleInterner,
     depth: usize,
 ) {
@@ -213,9 +228,16 @@ fn walk_cascade(
             out.insert(slot_idx, text_child_style(parent_style));
             return;
         }
-        NodeKind::Element { tag } => {
-            resolve_element_style(dom, slot, tag, parent_style, parent_props, cctx, containers)
-        }
+        NodeKind::Element { tag } => resolve_element_style(
+            dom,
+            slot,
+            tag,
+            parent_style,
+            parent_props,
+            cctx,
+            containers,
+            scratch,
+        ),
     };
 
     let open_shadow = slot.shadow_root.filter(|&sr_slot| {
@@ -247,6 +269,7 @@ fn walk_cascade(
             child_props,
             cctx,
             containers,
+            scratch,
             out,
             next_depth,
         );
@@ -261,6 +284,7 @@ fn walk_cascade(
             child_props,
             cctx,
             containers,
+            scratch,
             out,
             next_depth,
         );
@@ -332,20 +356,22 @@ fn important_sort_key(rule: &StyleRule) -> ImportantSortKey {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_element_style(
     dom: &SlabDom,
     slot: &NodeSlot,
     tag: &str,
     parent_style: &ComputedStyle,
-    parent_props: Option<&HashMap<String, String>>,
+    parent_props: Option<&Arc<HashMap<String, String>>>,
     cctx: &CascadeContext<'_>,
     containers: &[ContainerSize],
-) -> (ComputedStyle, Option<HashMap<String, String>>) {
+    scratch: &mut CascadeScratch,
+) -> (ComputedStyle, Option<Arc<HashMap<String, String>>>) {
     let mut style = ua_default_style(tag, slot, parent_style);
     let mut flags = InheritedFlags::default();
 
-    let matched_rules = collect_matching_rules(dom, slot.slot_index, cctx, containers);
-    let (normal_sheet, important_sheet) = partition_rule_decls(&matched_rules);
+    collect_matching_rules(dom, slot, tag, cctx, containers, scratch);
+    partition_rule_decls(cctx.rules, scratch);
 
     let inline_decls = slot
         .attr("style")
@@ -353,27 +379,44 @@ fn resolve_element_style(
         .unwrap_or_default();
     let (normal_inline, important_inline) = partition_inline_decls(&inline_decls);
 
+    let parent_map = parent_props.map(Arc::as_ref);
     let own_props = collect_custom_props(
-        parent_props,
+        parent_map,
         cctx.properties,
-        normal_sheet.iter().map(|(_, d)| *d),
+        scratch.normal_sheet.iter().filter_map(|(_, r, d)| {
+            cctx.rules
+                .get(*r)
+                .and_then(|rule| rule.declarations.get(*d))
+        }),
         normal_inline.iter().copied(),
-        important_sheet.iter().map(|(_, d)| *d),
+        scratch.important_sheet.iter().filter_map(|(_, r, d)| {
+            cctx.rules
+                .get(*r)
+                .and_then(|rule| rule.declarations.get(*d))
+        }),
         important_inline.iter().copied(),
     );
-    let effective_props = own_props.as_ref().or(parent_props);
+    let effective_props = own_props.as_deref().or(parent_map);
 
     apply_non_custom_decls(
         &mut style,
         &mut flags,
-        normal_sheet.into_iter().map(|(_, d)| d),
+        scratch.normal_sheet.iter().filter_map(|(_, r, d)| {
+            cctx.rules
+                .get(*r)
+                .and_then(|rule| rule.declarations.get(*d))
+        }),
         effective_props,
     );
     apply_non_custom_decls(&mut style, &mut flags, normal_inline, effective_props);
     apply_non_custom_decls(
         &mut style,
         &mut flags,
-        important_sheet.into_iter().map(|(_, d)| d),
+        scratch.important_sheet.iter().filter_map(|(_, r, d)| {
+            cctx.rules
+                .get(*r)
+                .and_then(|rule| rule.declarations.get(*d))
+        }),
         effective_props,
     );
     apply_non_custom_decls(&mut style, &mut flags, important_inline, effective_props);
@@ -382,14 +425,29 @@ fn resolve_element_style(
     (style, own_props)
 }
 
-fn collect_matching_rules<'a>(
+fn collect_matching_rules(
     dom: &SlabDom,
-    slot_idx: u32,
-    cctx: &'a CascadeContext<'_>,
+    slot: &NodeSlot,
+    tag: &str,
+    cctx: &CascadeContext<'_>,
     containers: &[ContainerSize],
-) -> Vec<&'a StyleRule> {
-    let mut matched = Vec::new();
-    for rule in cctx.rules {
+    scratch: &mut CascadeScratch,
+) {
+    scratch.matched_rules.clear();
+    if cctx.rules.is_empty() {
+        return;
+    }
+    let candidates = cctx.rule_set.collect_candidates(
+        tag,
+        slot.attr("id"),
+        slot.attr("class"),
+        &mut scratch.rule_scratch,
+    );
+    let slot_idx = slot.slot_index;
+    for &rule_idx in candidates {
+        let Some(rule) = cctx.rules.get(rule_idx) else {
+            continue;
+        };
         if let Some(ref cq) = rule.container_query
             && !eval_container_query(cq, containers)
         {
@@ -401,34 +459,30 @@ fn collect_matching_rules<'a>(
             continue;
         }
         if selector_matches_slot_with_state(dom, slot_idx, &rule.selector, cctx.state) {
-            matched.push(rule);
+            scratch.matched_rules.push(rule_idx);
         }
     }
-    matched
 }
 
-type PartitionedDecls<'a> = (
-    Vec<(NormalSortKey, &'a Declaration)>,
-    Vec<(ImportantSortKey, &'a Declaration)>,
-);
-
-fn partition_rule_decls<'a>(matched_rules: &[&'a StyleRule]) -> PartitionedDecls<'a> {
-    let mut normal_sheet = Vec::new();
-    let mut important_sheet = Vec::new();
-    for rule in matched_rules {
+fn partition_rule_decls(rules: &[StyleRule], scratch: &mut CascadeScratch) {
+    scratch.normal_sheet.clear();
+    scratch.important_sheet.clear();
+    for &rule_idx in &scratch.matched_rules {
+        let Some(rule) = rules.get(rule_idx) else {
+            continue;
+        };
         let n_key = normal_sort_key(rule);
         let i_key = important_sort_key(rule);
-        for decl in &rule.declarations {
+        for (decl_idx, decl) in rule.declarations.iter().enumerate() {
             if decl.important {
-                important_sheet.push((i_key, decl));
+                scratch.important_sheet.push((i_key, rule_idx, decl_idx));
             } else {
-                normal_sheet.push((n_key, decl));
+                scratch.normal_sheet.push((n_key, rule_idx, decl_idx));
             }
         }
     }
-    normal_sheet.sort_by_key(|(key, _)| *key);
-    important_sheet.sort_by_key(|(key, _)| *key);
-    (normal_sheet, important_sheet)
+    scratch.normal_sheet.sort_by_key(|(key, _, _)| *key);
+    scratch.important_sheet.sort_by_key(|(key, _, _)| *key);
 }
 
 fn partition_inline_decls(inline_decls: &[Declaration]) -> (Vec<&Declaration>, Vec<&Declaration>) {
@@ -486,7 +540,7 @@ fn collect_custom_props<'a>(
     normal_inline: impl Iterator<Item = &'a Declaration>,
     important_sheet: impl Iterator<Item = &'a Declaration>,
     important_inline: impl Iterator<Item = &'a Declaration>,
-) -> Option<HashMap<String, String>> {
+) -> Option<Arc<HashMap<String, String>>> {
     let mut own: Option<HashMap<String, String>> = None;
     let init_map = |parent: Option<&HashMap<String, String>>, reg: &PropertyRegistry| {
         let mut map = HashMap::new();
@@ -531,10 +585,25 @@ fn collect_custom_props<'a>(
     for decl in important_inline {
         record(decl);
     }
-    if own.is_none() && !registry.is_empty() {
+    if own.is_none() && !registry.is_empty() && needs_registry_prop_map(parent_props, registry) {
         own = Some(init_map(parent_props, registry));
     }
-    own
+    own.map(Arc::new)
+}
+
+fn needs_registry_prop_map(
+    parent_props: Option<&HashMap<String, String>>,
+    registry: &PropertyRegistry,
+) -> bool {
+    if let Some(p) = parent_props
+        && p.keys()
+            .any(|k| registry.get(k).is_some_and(|def| !def.inherits))
+    {
+        return true;
+    }
+    registry.iter().any(|(name, def)| {
+        def.initial_value.is_some() && parent_props.is_none_or(|p| !p.contains_key(name))
+    })
 }
 
 fn apply_with_vars(

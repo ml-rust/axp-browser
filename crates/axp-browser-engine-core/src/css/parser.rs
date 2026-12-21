@@ -1,5 +1,7 @@
 //! CSS rule, selector, declaration, and value parsing backed by `cssparser`.
 
+use std::borrow::Cow;
+
 use cssparser::{ParseError, Parser, Token};
 
 use crate::font_face::FontFaceRegistry;
@@ -319,16 +321,21 @@ pub(super) fn apply_declaration(
     property: &str,
     value: &str,
 ) {
-    let env_resolved = if value.contains("env(") || value.contains("ENV(") {
-        resolve_env_references(value, SafeAreaInsets::default())
+    let env_resolved: Cow<'_, str> = if value.contains("env(") || value.contains("ENV(") {
+        Cow::Owned(resolve_env_references(value, SafeAreaInsets::default()))
     } else {
-        value.to_owned()
+        Cow::Borrowed(value)
     };
-    let v = env_resolved.trim().to_ascii_lowercase();
+    let trimmed = env_resolved.trim();
+    let v: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    };
     match property {
         "display" => style.display = parse_display(&v, style.display),
         "visibility" => {
-            style.visibility = match v.as_str() {
+            style.visibility = match v.as_ref() {
                 "hidden" | "collapse" => Visibility::Hidden,
                 _ => Visibility::Visible,
             };

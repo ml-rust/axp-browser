@@ -247,14 +247,24 @@ fn attr_matches(slot: &NodeSlot, attr: &AttrSelector) -> bool {
                 return false;
             }
             if attr.case_insensitive {
-                actual
-                    .to_ascii_lowercase()
-                    .contains(&expected.to_ascii_lowercase())
+                contains_ascii_case_insensitive(actual, expected)
             } else {
                 actual.contains(expected.as_str())
             }
         }
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn is_same_or_ancestor(dom: &SlabDom, target_slot: Option<u32>, candidate: u32) -> bool {
@@ -293,12 +303,11 @@ fn pseudo_matches(
         PseudoClass::Has(rel_list) => rel_list.iter().any(|rel| {
             matches_has_relative(dom, slot.slot_index, rel, state, depth + 1, remaining_steps)
         }),
-        PseudoClass::FirstChild => sibling_element_index(dom, slot.slot_index) == Some((1, true)),
+        PseudoClass::FirstChild => {
+            slot.parent != NO_NODE && prev_element_sibling(dom, slot.slot_index).is_none()
+        }
         PseudoClass::LastChild => {
-            if sibling_element_index(dom, slot.slot_index).is_none() {
-                return false;
-            }
-            is_last_element_child(dom, slot.slot_index)
+            slot.parent != NO_NODE && next_element_sibling(dom, slot.slot_index).is_none()
         }
         PseudoClass::Empty => slot.children.iter().all(|&child_idx| {
             let Some(child) = dom.get(child_idx) else {
@@ -444,27 +453,6 @@ fn sibling_element_index(dom: &SlabDom, slot_idx: u32) -> Option<(i32, bool)> {
         }
     }
     None
-}
-
-fn is_last_element_child(dom: &SlabDom, slot_idx: u32) -> bool {
-    let Some(slot) = dom.get(slot_idx) else {
-        return false;
-    };
-    if slot.parent == NO_NODE {
-        return false;
-    }
-    let Some(parent) = dom.get(slot.parent) else {
-        return false;
-    };
-    for &child_idx in parent.children.iter().rev() {
-        if dom
-            .get(child_idx)
-            .is_some_and(|s| matches!(s.kind, NodeKind::Element { .. }))
-        {
-            return child_idx == slot_idx;
-        }
-    }
-    false
 }
 
 fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
