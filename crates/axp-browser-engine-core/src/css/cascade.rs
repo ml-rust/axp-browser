@@ -130,10 +130,9 @@ fn apply_cosmetic_walk(
         && parsed
             .iter()
             .any(|list| super::selector::selector_list_matches(dom, slot_idx, list))
+        && let Some(existing) = styles.get(slot_idx)
     {
-        if let Some(existing) = styles.get(slot_idx)
-            && existing.display != Display::None
-        {
+        if existing.display != Display::None {
             let mut hidden = existing.clone();
             hidden.display = Display::None;
             styles.insert(slot_idx, hidden);
