@@ -521,4 +521,37 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn capture_target_ref_rejects_cross_frame_ref() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_adapter, state, tab_id) = setup_child_frame_state().await?;
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+        let obs_out = handle_observe(&state, &json!({ "tab_id": tab_id }), ctx).await?;
+        let obs_val = obs_out.result.ok_or("missing observe result")?;
+        let child_ref = obs_val["nodes"][1]["opaque_ref"]
+            .as_str()
+            .ok_or("missing child ref")?
+            .to_owned();
+
+        let cap_res = crate::server::provider::capture::handle_capture(
+            &state,
+            &json!({ "tab_id": tab_id, "target_ref": child_ref }),
+        )
+        .await;
+        assert!(
+            cap_res.is_err(),
+            "browser.capture with cross-frame target_ref must fail closed"
+        );
+        Ok(())
+    }
 }

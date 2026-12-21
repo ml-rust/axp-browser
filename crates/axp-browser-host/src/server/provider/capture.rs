@@ -14,6 +14,7 @@ use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
+use crate::server::provider::observe_cache::fetch_consistent_observation;
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u64, require_u64,
 };
@@ -82,13 +83,16 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
         mask_rgba_for_agent(captured.width, captured.height, &mut rgba, &sensitive_rects)
             .map_err(exec_failed)?;
 
+    let eff_scale_x = f64::from(max_width) / f64::from(DEFAULT_VIEWPORT_WIDTH);
+    let eff_scale_y = f64::from(max_height) / f64::from(DEFAULT_VIEWPORT_HEIGHT);
     let crop_rect = match (req.target_ref.as_deref(), req.region) {
         (Some(ref_hex), None) => Some(
             resolve_target_ref_region(
                 state,
                 &tab,
                 ref_hex,
-                req.scale,
+                eff_scale_x,
+                eff_scale_y,
                 captured.width,
                 captured.height,
             )
@@ -250,7 +254,8 @@ async fn resolve_target_ref_region<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab: &TabRecord,
     ref_hex: &str,
-    scale: f64,
+    scale_x: f64,
+    scale_y: f64,
     frame_w: u32,
     frame_h: u32,
 ) -> Result<DamageRect, AxpError> {
@@ -261,6 +266,11 @@ async fn resolve_target_ref_region<A: EngineAdapter + 'static>(
     if payload.session_id != state.session_id() || payload.tab_id != tab.tab_id {
         return Err(invalid_params(
             "target_ref identity does not match live tab state",
+        ));
+    }
+    if payload.frame_id != tab.root_frame_id {
+        return Err(invalid_params(
+            "target_ref must belong to the tab root frame for capture",
         ));
     }
     state
@@ -275,11 +285,13 @@ async fn resolve_target_ref_region<A: EngineAdapter + 'static>(
         .check_tab_subtree_frame_isolation(tab.tab_id, tab.root_frame_id, payload.frame_id)
         .map_err(map_host_err)?;
 
-    let obs = state
-        .adapter()
-        .observe(payload.frame_id, None, MAX_OBSERVE_NODES_FOR_TARGET_CROP)
-        .await
-        .map_err(map_host_err)?;
+    let obs = fetch_consistent_observation(
+        state,
+        tab.tab_id,
+        payload.frame_id,
+        MAX_OBSERVE_NODES_FOR_TARGET_CROP,
+    )
+    .await?;
     let WireObservation::Patch(patch) = obs else {
         return Err(invalid_params(
             "target_ref bounds unavailable for current observation",
@@ -292,13 +304,14 @@ async fn resolve_target_ref_region<A: EngineAdapter + 'static>(
             n.slot_index == payload.slot_index && n.slot_generation == payload.slot_generation
         })
         .ok_or_else(|| invalid_params("target_ref element not found in live frame"))?;
-    bounds_to_clamped_rect(node.bounds, scale, frame_w, frame_h)
+    bounds_to_clamped_rect(node.bounds, scale_x, scale_y, frame_w, frame_h)
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn bounds_to_clamped_rect(
     bounds: [f32; 4],
-    scale: f64,
+    scale_x: f64,
+    scale_y: f64,
     frame_w: u32,
     frame_h: u32,
 ) -> Result<DamageRect, AxpError> {
@@ -314,10 +327,10 @@ fn bounds_to_clamped_rect(
             "target_ref element has empty or invalid bounds",
         ));
     }
-    let x0 = (f64::from(bx) * scale).floor().max(0.0) as u32;
-    let y0 = (f64::from(by) * scale).floor().max(0.0) as u32;
-    let x1 = ((f64::from(bx) + f64::from(bw)) * scale).ceil().max(0.0) as u32;
-    let y1 = ((f64::from(by) + f64::from(bh)) * scale).ceil().max(0.0) as u32;
+    let x0 = (f64::from(bx) * scale_x).floor().max(0.0) as u32;
+    let y0 = (f64::from(by) * scale_y).floor().max(0.0) as u32;
+    let x1 = ((f64::from(bx) + f64::from(bw)) * scale_x).ceil().max(0.0) as u32;
+    let y1 = ((f64::from(by) + f64::from(bh)) * scale_y).ceil().max(0.0) as u32;
     let cx0 = x0.min(frame_w);
     let cy0 = y0.min(frame_h);
     let cx1 = x1.min(frame_w);
