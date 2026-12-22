@@ -1599,7 +1599,7 @@ dependencies = [
 [[package]]
 name = "ecmar"
 version = "0.1.0"
-source = "git+https://github.com/ml-rust/ecmar.git?rev=f876ae4#f876ae44ba68183de8e0d0519b1900974324f68e"
+source = "git+https://github.com/ml-rust/ecmar.git?rev=a5927c0#a5927c0c316eb8f9c1fde1928b513848b312be02"
 dependencies = [
  "cranelift-codegen 0.137.5",
  "cranelift-frontend 0.137.5",
