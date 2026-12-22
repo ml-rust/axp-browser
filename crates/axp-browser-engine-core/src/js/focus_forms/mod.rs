@@ -4,6 +4,8 @@ mod dialogs;
 mod dom_tools;
 mod focus;
 mod forms;
+mod html_forms;
+mod html_tables;
 mod intersection;
 mod node_iterator;
 mod range_ops;

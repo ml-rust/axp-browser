@@ -11,6 +11,8 @@ use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 use super::dom_tools::install_dom_ranges_globals;
 use super::focus::install_focus_and_invoker_apis;
 use super::forms::install_forms_media_table_apis;
+use super::html_forms::install_html_form_control_apis;
+use super::html_tables::install_html_table_apis;
 use super::intersection::install_intersection_observer;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_f64, arg_str, define_accessor, define_method,
@@ -33,6 +35,8 @@ pub(crate) fn install_section5_apis(
     install_intersection_observer(vm, window)?;
     install_focus_and_invoker_apis(vm, doc, el_proto)?;
     install_forms_media_table_apis(vm, el_proto)?;
+    install_html_table_apis(vm, el_proto)?;
+    install_html_form_control_apis(vm, el_proto)?;
     install_window_lifecycle_apis(vm, window)?;
     install_screen_orientation(vm, window)?;
     install_data_transfer(vm, window)?;

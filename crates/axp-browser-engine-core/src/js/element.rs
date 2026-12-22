@@ -589,7 +589,7 @@ fn element_set_disabled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     Ok(JsValue::undefined())
 }
 
-fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let outcome = with_live_node_mut(vm, this, |dom, mutated, _, has_frames, handle| {
         if handle.slot == dom.document_slot() {
             return Err("cannot remove document node");
