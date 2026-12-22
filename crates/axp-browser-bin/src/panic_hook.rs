@@ -6,6 +6,8 @@ use std::io::Write as _;
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "desktop")]
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PANIC_BUF_CAP: usize = 4096;
@@ -174,15 +176,41 @@ pub fn format_panic_json_stack(
     );
     buf.push_json_escaped(env!("CARGO_PKG_VERSION"));
     let _ = write!(buf, "\",\"pid\":{pid},\"location\":\"");
-    // Cap location so message always retains space when both are long.
-    let loc_len = location.len().min(512);
-    let loc_slice = truncate_utf8(location, loc_len);
+    // Redact local absolute prefixes and cap location so message retains space.
+    let redacted = redact_location_path(location);
+    let loc_len = redacted.len().min(512);
+    let loc_slice = truncate_utf8(redacted, loc_len);
     buf.push_json_escaped(loc_slice);
     let _ = write!(buf, "\",\"message\":\"");
     buf.push_json_escaped(message);
     buf.push_raw_unchecked_reserve("\"}");
     let len = buf.as_bytes().len();
     (buf.bytes, len)
+}
+
+fn is_abs_location(location: &str) -> bool {
+    let bytes = location.as_bytes();
+    bytes.first().is_some_and(|b| *b == b'/' || *b == b'\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
+}
+
+fn redact_location_path(location: &str) -> &str {
+    if !is_abs_location(location) {
+        return location;
+    }
+    if let Some(idx) = location.find("crates/") {
+        return &location[idx..];
+    }
+    if let Some(idx) = location.find("crates\\") {
+        return &location[idx..];
+    }
+    if let Some(idx) = location.rfind(['/', '\\']) {
+        return &location[idx + 1..];
+    }
+    location
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -220,6 +248,9 @@ fn write_panic_report(crashes_dir: &Path, info: &PanicHookInfo<'_>) {
     let msg_str = std::str::from_utf8(msg_buf.as_bytes()).unwrap_or("");
 
     let (json_buf, json_len) = format_panic_json_stack(ts_ms, pid, loc_str, msg_str);
+    if axp_browser_proto::check_path_not_symlink(crashes_dir).is_err() {
+        return;
+    }
     let _ = fs::create_dir_all(crashes_dir);
     let mut path_buf = StackBuf::new(0);
     let _ = write!(path_buf, "panic-{ts_ms}-{pid}.json");
@@ -237,6 +268,69 @@ fn write_panic_report(crashes_dir: &Path, info: &PanicHookInfo<'_>) {
     }
     if let Ok(mut file) = opts.open(report_path) {
         let _ = file.write_all(&json_buf[..json_len]);
+    }
+}
+
+#[cfg(feature = "desktop")]
+const CRASH_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Record a renderer task termination as a crash report and return the corresponding host event.
+#[cfg(feature = "desktop")]
+pub(crate) fn record_renderer_crash(
+    tab_id: u64,
+    join_res: Result<(), tokio::task::JoinError>,
+    url: Option<String>,
+    crash_count: &mut u64,
+    last_crash_at: &mut Option<Instant>,
+) -> axp_browser_proto::HostEvent {
+    let now = Instant::now();
+    let in_cooldown = last_crash_at.is_some_and(|t| now.duration_since(t) < CRASH_COOLDOWN);
+    *crash_count = crash_count.saturating_add(1);
+    *last_crash_at = Some(now);
+    let can_auto_restart = *crash_count == 1 || !in_cooldown;
+    let (kind, msg) = match join_res {
+        Err(e) if e.is_panic() => (
+            axp_browser_proto::CrashKind::RendererTaskPanic,
+            "renderer task panicked",
+        ),
+        Err(_) => (
+            axp_browser_proto::CrashKind::RendererExit {
+                exit_code: None,
+                signal: None,
+            },
+            "renderer task cancelled",
+        ),
+        Ok(()) => (
+            axp_browser_proto::CrashKind::RendererExit {
+                exit_code: Some(0),
+                signal: None,
+            },
+            "renderer task exited",
+        ),
+    };
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let report_id = format!("renderer-{ts_ms}-{}", *crash_count);
+    let report = axp_browser_proto::CrashReport {
+        report_id: report_id.clone(),
+        timestamp_ms: ts_ms,
+        kind,
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        message: msg.to_owned(),
+        renderer_slot: Some(tab_id),
+        sanitized_url: url
+            .as_deref()
+            .and_then(axp_browser_proto::sanitize_report_url),
+    };
+    if let Err(err) = axp_browser_host::CrashStore::new(default_crashes_dir(None)).write(&report) {
+        eprintln!("axp-browser desktop: crash report write failed: {err}");
+    }
+    axp_browser_proto::HostEvent::RendererCrashed {
+        tab_id,
+        report_id,
+        crash_count: *crash_count,
+        can_auto_restart,
     }
 }
 
@@ -285,5 +379,28 @@ mod tests {
             default_crashes_dir(Some(explicit)),
             PathBuf::from("/tmp/custom-data/crashes")
         );
+    }
+
+    #[test]
+    fn redacts_absolute_paths_in_panic_json() {
+        let (buf, len) = format_panic_json_stack(
+            1_700_000_000_000,
+            7,
+            "/home/alice/repo/crates/foo/src/bar.rs:12:3",
+            "oops",
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&buf[..len]).expect("valid panic JSON");
+        assert_eq!(parsed["location"], "crates/foo/src/bar.rs:12:3");
+
+        let (buf2, len2) = format_panic_json_stack(
+            1_700_000_000_000,
+            7,
+            "/home/alice/other/main.rs:4:1",
+            "oops",
+        );
+        let parsed2: serde_json::Value =
+            serde_json::from_slice(&buf2[..len2]).expect("valid panic JSON");
+        assert_eq!(parsed2["location"], "main.rs:4:1");
     }
 }

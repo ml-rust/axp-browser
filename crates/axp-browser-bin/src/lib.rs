@@ -37,6 +37,8 @@ pub use cli::{Cli, Command, ExtractFormat, run, run_from};
 #[cfg(feature = "desktop")]
 pub use desktop::run_desktop;
 #[cfg(feature = "desktop")]
+pub use desktop_downloads::{DesktopDownloads, maybe_intercept_navigation_download};
+#[cfg(feature = "desktop")]
 pub use desktop_permissions::handle_permission_control;
 #[cfg(feature = "desktop")]
 pub use desktop_transport::{DesktopLaunchEndpoints, DesktopTransportConfig};

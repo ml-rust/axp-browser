@@ -1,5 +1,7 @@
 //! Site permission broker and prompt coordinator wiring for the live desktop host.
 
+use std::path::Path;
+
 use axp_browser_host::{PermissionPromptCoordinator, SitePermissionBroker};
 use axp_browser_proto::ShellControlCommand;
 
@@ -11,10 +13,25 @@ pub(crate) struct DesktopPermissions {
     pub coordinator: PermissionPromptCoordinator,
 }
 
-/// Construct a [`DesktopPermissions`] instance backed by an in-memory permission broker.
-pub(crate) fn create_desktop_permissions() -> Result<DesktopPermissions, String> {
-    let broker = SitePermissionBroker::in_memory()
-        .map_err(|err| format!("permission broker init failed: {err}"))?;
+/// Construct a [`DesktopPermissions`] instance backed by `<profile_dir>/permissions.redb`
+/// (falling back to in-memory on `None` or error).
+pub(crate) fn create_desktop_permissions(
+    profile_dir: Option<&Path>,
+) -> Result<DesktopPermissions, String> {
+    let broker = match profile_dir {
+        Some(dir) => match SitePermissionBroker::open(&dir.join("permissions.redb")) {
+            Ok(broker) => broker,
+            Err(err) => {
+                eprintln!(
+                    "axp-browser desktop: persistent permission store failed ({err}); falling back to in-memory"
+                );
+                SitePermissionBroker::in_memory()
+                    .map_err(|mem_err| format!("permission broker init failed: {mem_err}"))?
+            }
+        },
+        None => SitePermissionBroker::in_memory()
+            .map_err(|err| format!("permission broker init failed: {err}"))?,
+    };
     let coordinator = PermissionPromptCoordinator::new();
     Ok(DesktopPermissions {
         broker,
