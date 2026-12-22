@@ -628,6 +628,9 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
         fuel: limits.max_loop_iterations,
         max_call_depth: limits.max_recursion_depth,
         max_heap_bytes,
+        hot_threshold: 524_288,
+        jit_loop_free_threshold: u32::MAX,
+        sync_tier2_budget_ns_per_sec: 0,
         watchdog: watchdog_fn,
         ..VmConfig::default()
     }
