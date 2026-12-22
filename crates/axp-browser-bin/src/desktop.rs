@@ -368,7 +368,7 @@ struct DesktopControlCtx<'a> {
     server: &'a mut DesktopSidebandSession,
     adapter: &'a SocketPairAdapter,
     nav_state: &'a mut DesktopNavState,
-    downloads: &'a axp_browser_host::DownloadManager,
+    downloads: &'a DesktopDownloads,
     permissions: &'a DesktopPermissions,
     apply_update_on_restart: &'a mut bool,
     size: (u32, u32),
@@ -379,7 +379,7 @@ async fn handle_desktop_control(
     command: ShellControlCommand,
     ctx: DesktopControlCtx<'_>,
 ) -> Result<(), String> {
-    if desktop_downloads::handle_download_control(&command, ctx.downloads).await {
+    if desktop_downloads::handle_download_control(&command, &ctx.downloads.manager).await {
         return Ok(());
     }
     if desktop_permissions::handle_permission_control(
@@ -391,7 +391,15 @@ async fn handle_desktop_control(
         return Ok(());
     }
     let target = match command {
-        ShellControlCommand::Navigate { url, .. } => Some((url, None)),
+        ShellControlCommand::Navigate { url, .. } => {
+            if desktop_downloads::check_http_download_intercept(ctx.downloads, &url)
+                .await
+                .is_some()
+            {
+                return Ok(());
+            }
+            Some((url, None))
+        }
         ShellControlCommand::Back { .. } => ctx.nav_state.back_target().map(|(i, u)| (u, Some(i))),
         ShellControlCommand::Forward { .. } => {
             ctx.nav_state.forward_target().map(|(i, u)| (u, Some(i)))
@@ -495,6 +503,11 @@ async fn init_desktop_session(
             return Err(err);
         }
     };
+    let _ = desktop_downloads::spawn_desktop_update_checker(
+        &settings,
+        profile_dir.as_deref(),
+        downloads.event_tx.clone(),
+    );
     let permissions = match desktop_permissions::create_desktop_permissions(profile_dir.as_deref())
     {
         Ok(p) => p,
@@ -694,7 +707,7 @@ async fn stream_frames_to_viewer(
                     command,
                     DesktopControlCtx {
                         profile_id, arbiter: &mut arbiter, server: &mut server, adapter,
-                        nav_state: &mut nav_state, downloads: &downloads.manager, permissions: &permissions,
+                        nav_state: &mut nav_state, downloads: &downloads, permissions: &permissions,
                         apply_update_on_restart: &mut apply_update_on_restart, size: (width, height), frame_seq: &mut frame_seq,
                     },
                 ).await?;
