@@ -15,8 +15,9 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::app_events::{
-    UserEventOutcome, apply_internal_page_click, apply_user_event, compute_viewport_size,
-    css_coord_u32, is_profile_dismiss_hit, mouse_button_code, scroll_delta_to_pixels,
+    OverlayClickOutcome, UserEventOutcome, apply_content_left_press, apply_user_event,
+    compute_viewport_size, css_coord_u32, is_profile_dismiss_hit, mouse_button_code,
+    scroll_delta_to_pixels, take_overlay_bar_click,
 };
 use crate::app_input::{
     ChromeClickOutcome, ContextMenuPointerOutcome, apply_chrome_left_click, apply_chrome_wheel,
@@ -42,7 +43,7 @@ use crate::gpu::GpuCompositor;
 use crate::interaction::UiInteractionState;
 use crate::internal_pages::is_internal_url;
 use crate::model::ShellState;
-use crate::omnibox::{OmniboxKeyOutcome, blur_omnibox_for_content_click, handle_omnibox_key};
+use crate::omnibox::{OmniboxKeyOutcome, handle_omnibox_key};
 use crate::rendr_bridge::RendrShellCompositor;
 use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
 use crate::tokens::tokens_for_theme;
@@ -424,6 +425,21 @@ impl ShellApp {
             self.request_redraw_with_chrome();
             return;
         }
+        if is_left_press {
+            let top_y = self
+                .last_layout
+                .as_ref()
+                .map_or(0.0, |l| l.content.y as f32);
+            if let OverlayClickOutcome::Handled(maybe_cmd) =
+                take_overlay_bar_click(&mut self.state, self.transform.width, top_y, cx, cy)
+            {
+                if let Some(cmd) = maybe_cmd {
+                    self.send_control_command(cmd);
+                }
+                self.request_redraw_with_chrome();
+                return;
+            }
+        }
         if let ChromeHitTarget::ContentPane {
             local_x, local_y, ..
         } = hit
@@ -432,21 +448,6 @@ impl ShellApp {
             return;
         }
         if is_left_press {
-            let top_y = self
-                .last_layout
-                .as_ref()
-                .map_or(0.0, |l| l.content.y as f32);
-            if let Some(cmd) = crate::chrome_permissions::take_permission_bar_click(
-                &mut self.state,
-                self.transform.width,
-                top_y,
-                cx,
-                cy,
-            ) {
-                self.send_control_command(cmd);
-                self.request_redraw_with_chrome();
-                return;
-            }
             self.dispatch_chrome_left_click(hit);
         }
     }
@@ -478,31 +479,24 @@ impl ShellApp {
             .active_tab()
             .is_some_and(|t| is_internal_url(&t.url));
         if is_left_press {
-            let mut redraw = blur_omnibox_for_content_click(&mut self.state);
-            if on_internal {
-                let (cx, cy) = self.transform.physical_to_css(
-                    self.last_pointer_phys.0 as f32,
-                    self.last_pointer_phys.1 as f32,
-                );
-                let content = self.last_layout.as_ref().map(|l| l.content);
-                let (r, cmd) = apply_internal_page_click(
-                    &mut self.state,
-                    content,
-                    cx,
-                    cy,
-                    &mut self.interaction.active_dialog_request,
-                    &mut self.next_dialog_request_id,
-                    self.event_loop_proxy.as_ref(),
-                );
-                if let Some(cmd) = cmd {
-                    self.send_control_command(cmd);
-                }
-                redraw |= r;
-            } else if self.state.custom_rule_editor_focused {
-                self.state.custom_rule_editor_focused = false;
-                redraw = true;
+            let (cx, cy) = self.transform.physical_to_css(
+                self.last_pointer_phys.0 as f32,
+                self.last_pointer_phys.1 as f32,
+            );
+            let outcome = apply_content_left_press(
+                &mut self.state,
+                on_internal,
+                self.last_layout.as_ref().map(|l| l.content),
+                cx,
+                cy,
+                &mut self.interaction.active_dialog_request,
+                &mut self.next_dialog_request_id,
+                self.event_loop_proxy.as_ref(),
+            );
+            if let Some(cmd) = outcome.command {
+                self.send_control_command(cmd);
             }
-            if redraw {
+            if outcome.redraw {
                 self.request_redraw_with_chrome();
             }
         }

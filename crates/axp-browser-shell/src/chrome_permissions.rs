@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use axp_browser_proto::{PermissionDecision, PermissionKind};
+use axp_browser_proto::{PermissionDecision, PermissionKind, ShellControlCommand};
 
 use crate::chrome::PixelRect;
 use crate::chrome_font::{GLYPH_H, draw_text_rgba};
@@ -351,6 +351,120 @@ pub(crate) fn paint_permission_infobar_labels(
     );
 }
 
+/// Hit-test target for compact status pills rendered below the chrome or permission bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusBannerHitTarget {
+    /// Apply a downloaded update on restart.
+    ApplyUpdate,
+    /// Dismiss the update-ready status banner.
+    DismissUpdate,
+    /// Allow autoplay for the blocked site.
+    AllowAutoplay,
+    /// Dismiss the autoplay-blocked status banner.
+    DismissAutoplay,
+}
+
+fn status_banner_rects(
+    state: &ShellState,
+    width: u32,
+    top_y: f32,
+) -> (Option<PixelRect>, Option<PixelRect>) {
+    let mut y = if top_y.is_finite() && top_y >= 0.0 {
+        (top_y as u32).saturating_add(6)
+    } else {
+        6
+    };
+    let update = if state.update_ready.is_some() {
+        let pill = PixelRect {
+            x: 12,
+            y,
+            width: 260.min(width.saturating_sub(24)),
+            height: STATUS_PILL_H,
+        };
+        y = y.saturating_add(STATUS_PILL_H + 6);
+        Some(pill)
+    } else {
+        None
+    };
+    let autoplay = state.autoplay_blocked.as_ref().map(|_| PixelRect {
+        x: 12,
+        y,
+        width: 150.min(width.saturating_sub(24)),
+        height: STATUS_PILL_H,
+    });
+    (update, autoplay)
+}
+
+/// Hit-test a coordinate `(x, y)` against the active status banner pills.
+#[must_use]
+pub fn hit_test_status_banners(
+    state: &ShellState,
+    width: u32,
+    top_y: f32,
+    x: f32,
+    y: f32,
+) -> Option<StatusBannerHitTarget> {
+    let (update, autoplay) = status_banner_rects(state, width, top_y);
+    if let Some(pill) = update
+        && point_in_rect(pill, x, y)
+    {
+        let dismiss_x = (pill.x + pill.width).saturating_sub(24) as f32;
+        return Some(if x >= dismiss_x {
+            StatusBannerHitTarget::DismissUpdate
+        } else {
+            StatusBannerHitTarget::ApplyUpdate
+        });
+    }
+    if let Some(pill) = autoplay
+        && point_in_rect(pill, x, y)
+    {
+        let dismiss_x = (pill.x + pill.width).saturating_sub(24) as f32;
+        return Some(if x >= dismiss_x {
+            StatusBannerHitTarget::DismissAutoplay
+        } else {
+            StatusBannerHitTarget::AllowAutoplay
+        });
+    }
+    None
+}
+
+/// Handle a left click against active status banner pills.
+///
+/// Returns `None` if the click missed all banners, `Some(Some(cmd))` when a control
+/// command should be sent, or `Some(None)` when a banner was dismissed without a command.
+pub fn take_status_banner_click(
+    state: &mut ShellState,
+    width: u32,
+    top_y: f32,
+    x: f32,
+    y: f32,
+) -> Option<Option<ShellControlCommand>> {
+    match hit_test_status_banners(state, width, top_y, x, y)? {
+        StatusBannerHitTarget::ApplyUpdate => {
+            state.update_ready = None;
+            Some(Some(ShellControlCommand::ApplyUpdateOnRestart))
+        }
+        StatusBannerHitTarget::DismissUpdate => {
+            state.update_ready = None;
+            Some(None)
+        }
+        StatusBannerHitTarget::AllowAutoplay => {
+            let (tab_id, top_site, origin) = state.autoplay_blocked.take()?;
+            Some(Some(ShellControlCommand::SetSitePermission {
+                tab_id: Some(tab_id),
+                top_site,
+                origin,
+                kind: PermissionKind::Autoplay,
+                decision: PermissionDecision::Allow,
+            }))
+        }
+        StatusBannerHitTarget::DismissAutoplay => {
+            state.autoplay_blocked = None;
+            Some(None)
+        }
+    }
+}
+
 /// Paint compact status pills for ready updates and blocked autoplay.
 pub(crate) fn paint_status_banners(
     painter: &mut VectorPainter,
@@ -360,28 +474,11 @@ pub(crate) fn paint_status_banners(
     palette: &ChromePalette,
     accent: [u8; 4],
 ) {
-    let mut y = if top_y.is_finite() && top_y >= 0.0 {
-        (top_y as u32).saturating_add(6)
-    } else {
-        6
-    };
-    if state.update_ready.is_some() {
-        let pill = PixelRect {
-            x: 12,
-            y,
-            width: 260.min(width.saturating_sub(24)),
-            height: STATUS_PILL_H,
-        };
+    let (update, autoplay) = status_banner_rects(state, width, top_y);
+    if let Some(pill) = update {
         painter.fill_rounded_rect(pill, 13.0, accent);
-        y = y.saturating_add(STATUS_PILL_H + 6);
     }
-    if state.autoplay_blocked.is_some() {
-        let pill = PixelRect {
-            x: 12,
-            y,
-            width: 150.min(width.saturating_sub(24)),
-            height: STATUS_PILL_H,
-        };
+    if let Some(pill) = autoplay {
         painter.fill_rounded_rect(pill, 13.0, palette.banner_bg);
         painter.stroke_rounded_rect(pill, 13.0, 1.0, palette.overlay_border);
     }
@@ -699,6 +796,38 @@ mod tests {
         );
         assert_eq!(
             hit_test_permission_infobar(&state, 800, 72.0, 20.0, 80.0),
+            None
+        );
+    }
+
+    #[test]
+    fn take_status_banner_click_dispatches_apply_and_allow() {
+        let mut state = ShellState::new("default", Some("https://example.com"));
+        state.update_ready = Some(("2.0.0".to_owned(), "https://dl.example/2.0.0".to_owned()));
+        let cmd = take_status_banner_click(&mut state, 800, 0.0, 40.0, 16.0);
+        assert_eq!(cmd, Some(Some(ShellControlCommand::ApplyUpdateOnRestart)));
+        assert!(state.update_ready.is_none());
+
+        state.autoplay_blocked = Some((
+            7,
+            "https://example.com".to_owned(),
+            "https://example.com".to_owned(),
+        ));
+        let cmd = take_status_banner_click(&mut state, 800, 0.0, 40.0, 16.0);
+        assert_eq!(
+            cmd,
+            Some(Some(ShellControlCommand::SetSitePermission {
+                tab_id: Some(7),
+                top_site: "https://example.com".to_owned(),
+                origin: "https://example.com".to_owned(),
+                kind: PermissionKind::Autoplay,
+                decision: PermissionDecision::Allow,
+            }))
+        );
+        assert!(state.autoplay_blocked.is_none());
+
+        assert_eq!(
+            take_status_banner_click(&mut state, 800, 0.0, 40.0, 16.0),
             None
         );
     }

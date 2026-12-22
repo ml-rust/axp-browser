@@ -169,6 +169,16 @@ pub fn control_command_for_internal_target(
             })
         }
         InternalHitTarget::ClearSitePermissions => Some(ShellControlCommand::ClearPermissions),
+        InternalHitTarget::OpenDownloadFolder(id) => {
+            Some(ShellControlCommand::OpenDownloadFolder { id: *id })
+        }
+        InternalHitTarget::DeleteCrashReport(idx) => {
+            let report = state.crash_reports.get(*idx)?;
+            Some(ShellControlCommand::DeleteCrashReport {
+                report_id: report.report_id.clone(),
+            })
+        }
+        InternalHitTarget::ClearCrashReports => Some(ShellControlCommand::ClearCrashReports),
         _ => None,
     }
 }
@@ -673,5 +683,40 @@ mod tests {
             InternalHitTarget::RemoveCustomRule(0)
         ));
         assert!(state.settings.content_blocking.custom_rules.is_empty());
+    }
+
+    #[test]
+    fn control_command_maps_download_folder_and_crash_reports() {
+        let mut state = ShellState::new("default", Some(CRASHES_URL));
+        state.crash_reports.push(axp_browser_proto::CrashReport {
+            report_id: "cr-42".to_owned(),
+            timestamp_ms: 1_000,
+            kind: axp_browser_proto::CrashKind::RendererExit {
+                exit_code: None,
+                signal: None,
+            },
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            message: "oom".to_owned(),
+            renderer_slot: None,
+            sanitized_url: None,
+        });
+        assert_eq!(
+            control_command_for_internal_target(&state, &InternalHitTarget::OpenDownloadFolder(9)),
+            Some(ShellControlCommand::OpenDownloadFolder { id: 9 })
+        );
+        assert_eq!(
+            control_command_for_internal_target(&state, &InternalHitTarget::DeleteCrashReport(0)),
+            Some(ShellControlCommand::DeleteCrashReport {
+                report_id: "cr-42".to_owned(),
+            })
+        );
+        assert_eq!(
+            control_command_for_internal_target(&state, &InternalHitTarget::DeleteCrashReport(5)),
+            None
+        );
+        assert_eq!(
+            control_command_for_internal_target(&state, &InternalHitTarget::ClearCrashReports),
+            Some(ShellControlCommand::ClearCrashReports)
+        );
     }
 }

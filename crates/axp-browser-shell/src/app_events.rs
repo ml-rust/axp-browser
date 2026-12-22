@@ -241,6 +241,84 @@ pub(crate) fn is_profile_dismiss_hit(hit: &ChromeHitTarget) -> bool {
     )
 }
 
+/// Outcome of dispatching permission-bar and status-banner pointer clicks.
+pub(crate) enum OverlayClickOutcome {
+    /// Click was not handled by an overlay bar or banner.
+    Ignored,
+    /// Click was handled; redraw chrome and optionally send a control command.
+    Handled(Option<ShellControlCommand>),
+}
+
+/// Dispatch a left-press against the permission bar or status banner overlays.
+pub(crate) fn take_overlay_bar_click(
+    state: &mut ShellState,
+    width: u32,
+    top_y: f32,
+    cx: f32,
+    cy: f32,
+) -> OverlayClickOutcome {
+    let has_perm = state
+        .active_tab()
+        .is_some_and(|t| state.permissions.active_for_tab(t.tab_id).is_some());
+    if let Some(cmd) =
+        crate::chrome_permissions::take_permission_bar_click(state, width, top_y, cx, cy)
+    {
+        return OverlayClickOutcome::Handled(Some(cmd));
+    }
+    if has_perm && crate::chrome_permissions::permission_infobar_rect(width, top_y).contains(cx, cy)
+    {
+        return OverlayClickOutcome::Handled(None);
+    }
+    let banner_y = if has_perm { top_y + 42.0 } else { top_y };
+    if let Some(maybe_cmd) =
+        crate::chrome_permissions::take_status_banner_click(state, width, banner_y, cx, cy)
+    {
+        return OverlayClickOutcome::Handled(maybe_cmd);
+    }
+    OverlayClickOutcome::Ignored
+}
+
+/// Outcome of handling a left-press inside the content pane.
+pub(crate) struct ContentLeftPressOutcome {
+    /// Whether chrome should be redrawn.
+    pub(crate) redraw: bool,
+    /// Optional control command emitted by an internal page action.
+    pub(crate) command: Option<ShellControlCommand>,
+}
+
+/// Handle omnibox blur, internal page clicks, and custom-rule editor unfocus on left-press.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_content_left_press(
+    state: &mut ShellState,
+    on_internal: bool,
+    content: Option<PixelRect>,
+    cx: f32,
+    cy: f32,
+    active_dialog_request: &mut Option<u64>,
+    next_dialog_request_id: &mut u64,
+    event_loop_proxy: Option<&EventLoopProxy<ShellUserEvent>>,
+) -> ContentLeftPressOutcome {
+    let mut redraw = crate::omnibox::blur_omnibox_for_content_click(state);
+    let mut command = None;
+    if on_internal {
+        let (r, cmd) = apply_internal_page_click(
+            state,
+            content,
+            cx,
+            cy,
+            active_dialog_request,
+            next_dialog_request_id,
+            event_loop_proxy,
+        );
+        command = cmd;
+        redraw |= r;
+    } else if state.custom_rule_editor_focused {
+        state.custom_rule_editor_focused = false;
+        redraw = true;
+    }
+    ContentLeftPressOutcome { redraw, command }
+}
+
 /// Round a finite positive CSS coordinate to `u32`, clamping non-positive/NaN to `0`.
 pub(crate) fn css_coord_u32(v: f32) -> u32 {
     if v.is_finite() && v > 0.0 {
