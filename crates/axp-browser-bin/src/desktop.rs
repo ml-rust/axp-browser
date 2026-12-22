@@ -17,6 +17,7 @@ use axp_browser_proto::{
 };
 use axp_browser_shell::{ShellLaunchConfig, run_desktop_shell};
 
+use crate::desktop_downloads::{self, DesktopDownloads};
 use crate::desktop_transport::{
     BoundControlServer, BoundSidebandListener, DesktopLaunchEndpoints, DesktopSidebandSession,
     DesktopTransportConfig, bind_desktop_endpoints,
@@ -354,27 +355,36 @@ async fn handle_viewer_input(
     Ok(())
 }
 
+struct DesktopControlCtx<'a> {
+    arbiter: &'a mut ControlArbiter,
+    server: &'a mut DesktopSidebandSession,
+    adapter: &'a SocketPairAdapter,
+    nav_state: &'a mut DesktopNavState,
+    downloads: &'a axp_browser_host::DownloadManager,
+    size: (u32, u32),
+    frame_seq: &'a mut u64,
+}
+
 async fn handle_desktop_control(
     command: ShellControlCommand,
-    arbiter: &mut ControlArbiter,
-    server: &mut DesktopSidebandSession,
-    adapter: &SocketPairAdapter,
-    nav_state: &mut DesktopNavState,
-    size: (u32, u32),
-    frame_seq: &mut u64,
+    ctx: DesktopControlCtx<'_>,
 ) -> Result<(), String> {
+    if desktop_downloads::handle_download_control(&command, ctx.downloads).await {
+        return Ok(());
+    }
     let target = match command {
         ShellControlCommand::Navigate { url, .. } => Some((url, None)),
-        ShellControlCommand::Back { .. } => nav_state.back_target().map(|(i, u)| (u, Some(i))),
+        ShellControlCommand::Back { .. } => ctx.nav_state.back_target().map(|(i, u)| (u, Some(i))),
         ShellControlCommand::Forward { .. } => {
-            nav_state.forward_target().map(|(i, u)| (u, Some(i)))
+            ctx.nav_state.forward_target().map(|(i, u)| (u, Some(i)))
         }
-        ShellControlCommand::Reload { .. } => nav_state
+        ShellControlCommand::Reload { .. } => ctx
+            .nav_state
             .current_url()
-            .map(|u| (u, Some(nav_state.history_index))),
+            .map(|u| (u, Some(ctx.nav_state.history_index))),
         other => {
-            if let Some(next_gen) = apply_control_command(arbiter, other)
-                && let Err(err) = adapter.push_control_generation(next_gen).await
+            if let Some(next_gen) = apply_control_command(ctx.arbiter, other)
+                && let Err(err) = ctx.adapter.push_control_generation(next_gen).await
             {
                 eprintln!("axp-browser desktop: push_control_generation({next_gen}) failed: {err}");
             }
@@ -382,9 +392,16 @@ async fn handle_desktop_control(
         }
     };
     if let Some((url, hist_idx)) = target {
-        let _ =
-            navigate_and_push_frame(server, adapter, nav_state, &url, size, frame_seq, hist_idx)
-                .await?;
+        let _ = navigate_and_push_frame(
+            ctx.server,
+            ctx.adapter,
+            ctx.nav_state,
+            &url,
+            ctx.size,
+            ctx.frame_seq,
+            hist_idx,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -460,6 +477,15 @@ async fn host_session_loop(
         }
     };
 
+    let downloads = match desktop_downloads::create_desktop_downloads(allow_loopback) {
+        Ok(dl) => dl,
+        Err(err) => {
+            shutdown_renderer(&mut renderer_task).await;
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+    };
+
     let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(32);
     let ctrl_task = spawn_control_accept_task(control_server, ctrl_tx);
 
@@ -469,6 +495,7 @@ async fn host_session_loop(
     let res = stream_frames_to_viewer(
         listener,
         ctrl_rx,
+        downloads,
         &surface_token,
         &adapter,
         &mut renderer_slot,
@@ -546,6 +573,7 @@ async fn accept_viewer(
 async fn stream_frames_to_viewer(
     listener: BoundSidebandListener,
     mut ctrl_rx: tokio::sync::mpsc::Receiver<ShellControlCommand>,
+    mut downloads: DesktopDownloads,
     surface_token: &str,
     adapter: &SocketPairAdapter,
     renderer_task: &mut Option<tokio::task::JoinHandle<()>>,
@@ -608,11 +636,28 @@ async fn stream_frames_to_viewer(
                     Err(_) => return Ok(()),
                 }
             }
+            dl_ev = downloads.event_rx.recv() => {
+                if let Some(ev) = dl_ev {
+                    let _ = server.send_event(&ev).await;
+                }
+            }
             ctrl_cmd = ctrl_rx.recv() => {
                 let Some(command) = ctrl_cmd else {
                     return Ok(());
                 };
-                handle_desktop_control(command, &mut arbiter, &mut server, adapter, &mut nav_state, (width, height), &mut frame_seq).await?;
+                handle_desktop_control(
+                    command,
+                    DesktopControlCtx {
+                        arbiter: &mut arbiter,
+                        server: &mut server,
+                        adapter,
+                        nav_state: &mut nav_state,
+                        downloads: &downloads.manager,
+                        size: (width, height),
+                        frame_seq: &mut frame_seq,
+                    },
+                )
+                .await?;
             }
         }
     }

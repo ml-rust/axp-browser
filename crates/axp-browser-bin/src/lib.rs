@@ -9,6 +9,8 @@ mod cli;
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
+mod desktop_downloads;
+#[cfg(feature = "desktop")]
 mod desktop_transport;
 #[cfg(feature = "ext")]
 mod ext_cli;
