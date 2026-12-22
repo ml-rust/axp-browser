@@ -157,6 +157,7 @@ pub(crate) fn element_get_tag_name(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let tag_name = with_live_handle(vm, this, |_state, _handle, node| match node.tag() {
+        Some(tag) if tag.contains(':') => Cow::Owned(tag.to_owned()),
         Some(tag) => static_upper_tag(tag)
             .map(Cow::Borrowed)
             .unwrap_or_else(|| Cow::Owned(tag.to_ascii_uppercase())),

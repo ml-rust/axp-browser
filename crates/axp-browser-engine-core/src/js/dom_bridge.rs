@@ -22,9 +22,10 @@ use crate::js::dom_constructors::{
 pub(crate) use crate::js::dom_constructors::{dispatch_lifecycle_event, dispatch_window_event_obj};
 use crate::js::dom_extras::{
     document_close, document_create_element_ns, document_create_html_document,
-    document_get_document_element, document_get_elements_by_class_name,
-    document_get_elements_by_tag_name, document_get_head, document_open, document_write,
-    document_writeln, install_console_extras, install_window_extras,
+    document_element_from_point, document_get_document_element,
+    document_get_elements_by_class_name, document_get_elements_by_tag_name, document_get_head,
+    document_get_title, document_open, document_set_title, document_write, document_writeln,
+    install_console_extras, install_window_extras,
 };
 use crate::js::ecmar_rt::{
     alloc_object, arg_str, cache_wrapper, define_accessor, define_method, define_readonly_prop,
@@ -32,13 +33,10 @@ use crate::js::ecmar_rt::{
     install_host_data_object, js_bool, js_num, js_str, js_undef, range_error, set_prop,
     set_vm_data,
 };
-use crate::js::element::{
-    ElementHandle, install_dom_prototypes, make_element_object, set_text_content,
-};
+use crate::js::element::{ElementHandle, install_dom_prototypes, make_element_object};
 use crate::js::events::{ListenerStore, document_create_event, install_event_constructors};
 use crate::js::iframe::{
     ChildFrameDoc, ChildRealmStore, DocumentHandle, read_doc_id, with_doc_dom, with_target_dom,
-    with_target_dom_mut,
 };
 use crate::js::location::{
     document_get_base_uri, document_get_default_view, document_get_location,
@@ -48,7 +46,7 @@ use crate::js::location::{
 use crate::js::media_mse::install_blob_api;
 use crate::js::observer::{
     document_create_document_fragment, document_create_range, document_create_tree_walker,
-    document_element_from_point, install_mutation_observer, install_resize_observer,
+    install_mutation_observer, install_resize_observer,
 };
 use crate::js::shadow::install_custom_elements_api;
 use crate::js::web_apis::{
@@ -470,6 +468,18 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         "createHTMLDocument",
         Box::new(document_create_html_document),
     )?;
+    define_method(
+        vm,
+        impl_obj,
+        "createDocument",
+        Box::new(crate::js::dom_extras::document_create_document),
+    )?;
+    define_method(
+        vm,
+        impl_obj,
+        "createDocumentType",
+        Box::new(crate::js::dom_extras::document_create_document_type),
+    )?;
     let doc_obj = install_host_data_object(vm, vm.object_proto(), DocumentHandle { doc_id })?;
     attach_document_methods(vm, doc_obj)?;
     let doc_name = js_str(vm, "#document")?;
@@ -483,6 +493,9 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         "implementation",
         JsValue::from_handle(impl_obj),
     )?;
+    for &(k, v) in crate::js::dom_constructors::NODE_TYPE_CONSTANTS {
+        define_readonly_prop(vm, doc_obj, k, js_num(v))?;
+    }
 
     type DocGetter = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
     let getters: [(&str, DocGetter); 8] = [
@@ -510,7 +523,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 23] = [
+    let methods: [(&str, DocMethod); 24] = [
         ("getElementById", document_get_element_by_id),
         ("getElementsByTagName", document_get_elements_by_tag_name),
         (
@@ -530,6 +543,10 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("importNode", crate::js::dom_ranges::document_import_node),
         ("createRange", document_create_range),
         ("createTreeWalker", document_create_tree_walker),
+        (
+            "createNodeIterator",
+            crate::js::focus_forms::document_create_node_iterator,
+        ),
         ("getSelection", document_get_selection),
         ("hasFocus", |_, _, _| Ok(JsValue::from_bool(true))),
         ("elementFromPoint", document_element_from_point),
@@ -681,9 +698,17 @@ fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
 
 fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let tag = read_str_arg(vm, args, 0).to_ascii_lowercase();
+    let raw_tag = read_str_arg(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&tag, max_bytes, "tag name")?;
+    check_string_limit(&raw_tag, max_bytes, "tag name")?;
+    if !crate::js::dom_extras::is_valid_xml_name(&raw_tag) {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "invalid tag name",
+        ));
+    }
+    let tag = raw_tag.to_ascii_lowercase();
     let is_custom = tag.contains('-');
     let el = alloc_dom_node(
         vm,
@@ -754,29 +779,4 @@ fn document_get_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
         find_body_slot_fast(dom).and_then(|slot| slot_to_handle(dom, slot, doc_id))
     })?;
     wrap_opt_element(vm, found)
-}
-
-fn document_get_title(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let title = with_target_dom(vm, doc_id, |dom, _, _| {
-        find_title_slot_fast(dom).map_or_else(String::new, |s| dom.text_content(s))
-    })?;
-    js_str(vm, &title)
-}
-
-fn document_set_title(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let title = read_str_arg(vm, args, 0);
-    let max_string_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&title, max_string_bytes, "document.title")?;
-    with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
-        let title_handle =
-            find_title_slot_fast(dom).and_then(|slot| slot_to_handle(dom, slot, doc_id));
-        if let Some(handle) = title_handle
-            && set_text_content(dom, handle, title)
-        {
-            *mutated = true;
-        }
-    })?;
-    Ok(JsValue::undefined())
 }

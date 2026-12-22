@@ -197,6 +197,96 @@ pub(crate) fn document_create_html_document(
     Ok(JsValue::from_handle(doc))
 }
 
+/// Implementation of `document.implementation.createDocumentType(name, publicId, systemId)`.
+pub(crate) fn document_create_document_type(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let name = arg_str(vm, args, 0);
+    let public_id = arg_str(vm, args, 1);
+    let system_id = arg_str(vm, args, 2);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&name, max_bytes, "doctype name")?;
+    if !super::window::is_valid_xml_name(&name) {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "invalid doctype name",
+        ));
+    }
+    let dt = crate::js::ecmar_rt::alloc_object(vm)?;
+    let name_val = js_str(vm, &name)?;
+    let pub_val = js_str(vm, &public_id)?;
+    let sys_val = js_str(vm, &system_id)?;
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "name", name_val);
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeName", name_val);
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "publicId", pub_val);
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "systemId", sys_val);
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeType", js_num(10.0));
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeValue", js_null());
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "ownerDocument", js_null());
+    Ok(JsValue::from_handle(dt))
+}
+
+/// Implementation of `document.implementation.createDocument(namespaceURI, qualifiedName, doctype)`.
+pub(crate) fn document_create_document(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let qname_raw = arg(args, 1);
+    let qname = if qname_raw.is_nullish() {
+        String::new()
+    } else {
+        let s = vm.format_value(qname_raw);
+        let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+        check_string_limit(&s, max_bytes, "qualifiedName")?;
+        if !s.is_empty() && !super::window::is_valid_xml_name(&s) {
+            return Err(crate::js::ecmar_rt::throw_dom_exception(
+                vm,
+                "InvalidCharacterError",
+                "invalid qualifiedName",
+            ));
+        }
+        s
+    };
+    let doctype_val = if arg(args, 2).is_nullish() {
+        js_null()
+    } else {
+        arg(args, 2)
+    };
+    let (new_doc_id, owner_doc_id) = with_bridge(vm, |state| {
+        let mut id = SYNTHETIC_DOC_ID_BASE;
+        while state.child_frames.contains_key(&id) {
+            id = id.wrapping_add(1).max(SYNTHETIC_DOC_ID_BASE);
+        }
+        let mut dom = SlabDom::new();
+        if !qname.is_empty() {
+            let root = dom.alloc_slot(NodeKind::Element { tag: qname }, Vec::new());
+            let doc_slot = dom.document_slot();
+            dom.append_child(doc_slot, root);
+        }
+        state.child_frames.insert(
+            id,
+            ChildFrameDoc {
+                dom,
+                url: "about:blank".to_owned(),
+                generation: 0,
+                loaded: true,
+                write_buf: String::new(),
+            },
+        );
+        (id, state.active_doc)
+    })?;
+    if let Some(store) = child_window_store_mut(vm) {
+        store.synthetic_doc_owners.insert(new_doc_id, owner_doc_id);
+    }
+    let doc = build_document_object_for(vm, Some(new_doc_id))?;
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, doc, "doctype", doctype_val);
+    Ok(JsValue::from_handle(doc))
+}
+
 fn clone_node_same_dom(
     dom: &mut SlabDom,
     src_idx: u32,

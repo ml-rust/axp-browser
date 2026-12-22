@@ -18,14 +18,16 @@ pub(crate) use media_query::{current_media_env, evict_doc_media_queries};
 #[cfg(test)]
 pub(crate) use media_query::{notify_media_query_changes, set_viewport_media};
 pub(crate) use node_ops::{
-    document_create_html_document, document_get_elements_by_class_name,
-    document_get_elements_by_tag_name, document_get_head, element_get_content_editable,
-    element_is_content_editable, element_set_content_editable, node_normalize,
+    document_create_document, document_create_document_type, document_create_html_document,
+    document_get_elements_by_class_name, document_get_elements_by_tag_name, document_get_head,
+    element_get_content_editable, element_is_content_editable, element_set_content_editable,
+    node_normalize,
 };
 pub(crate) use style::evict_doc_style_proxies;
 pub(crate) use traversal::{el_get_child_nodes, evict_doc_dataset_proxies};
 pub(crate) use window::{
-    document_close, document_create_element_ns, document_get_document_element, document_open,
+    document_close, document_create_element_ns, document_element_from_point,
+    document_get_document_element, document_get_title, document_open, document_set_title,
     document_write, document_writeln, format_console_arg, install_console_extras,
-    install_window_extras,
+    install_window_extras, is_valid_xml_name,
 };

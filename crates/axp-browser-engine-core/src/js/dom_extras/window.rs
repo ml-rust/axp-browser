@@ -180,6 +180,27 @@ pub(crate) fn document_get_document_element(
     }
 }
 
+/// Return `true` when `name` is a valid XML 1.0 Name for `createElement`/`createElementNS`.
+#[must_use]
+pub(crate) fn is_valid_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let valid_start = first.is_ascii_alphabetic()
+        || first == '_'
+        || first == ':'
+        || (first >= '\u{C0}' && !matches!(first, '\u{D7}' | '\u{F7}'));
+    if !valid_start {
+        return false;
+    }
+    chars.all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | '.' | ':')
+            || (c >= '\u{B7}' && !matches!(c, '\u{D7}' | '\u{F7}'))
+    })
+}
+
 /// Implementation of `document.createElementNS(namespace, qualifiedName)`.
 pub(crate) fn document_create_element_ns(
     vm: &mut Vm,
@@ -190,16 +211,26 @@ pub(crate) fn document_create_element_ns(
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let raw_tag = arg_str(vm, args, 1);
     check_string_limit(&raw_tag, max_bytes, "tagName")?;
-    let local_name = raw_tag
-        .split_once(':')
-        .map_or(raw_tag.as_str(), |(_, local)| local);
+    if !is_valid_xml_name(&raw_tag) {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "invalid qualifiedName",
+        ));
+    }
+    let (prefix, local_name) = match raw_tag.split_once(':') {
+        Some((p, l)) => (Some(p), l),
+        None => (None, raw_tag.as_str()),
+    };
+    let stored_tag = if prefix.is_some() {
+        raw_tag.clone()
+    } else {
+        local_name.to_ascii_lowercase()
+    };
     let handle = with_doc_dom(vm, doc_id, |state| {
-        let slot = state.dom.alloc_slot(
-            NodeKind::Element {
-                tag: local_name.to_ascii_lowercase(),
-            },
-            Vec::new(),
-        );
+        let slot = state
+            .dom
+            .alloc_slot(NodeKind::Element { tag: stored_tag }, Vec::new());
         let generation = state.dom.get(slot).map_or(0, |n| n.generation);
         state.dom_mutated = true;
         ElementHandle {
@@ -208,7 +239,15 @@ pub(crate) fn document_create_element_ns(
             doc_id,
         }
     })?;
-    Ok(JsValue::from_handle(make_element_object(handle, vm)?))
+    let obj = make_element_object(handle, vm)?;
+    let local_val = crate::js::ecmar_rt::js_str(vm, local_name)?;
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, obj, "localName", local_val);
+    let prefix_val = match prefix {
+        Some(p) => crate::js::ecmar_rt::js_str(vm, p)?,
+        None => js_null(),
+    };
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, obj, "prefix", prefix_val);
+    Ok(JsValue::from_handle(obj))
 }
 
 fn ensure_write_target(dom: &mut SlabDom) -> (u32, bool) {
@@ -338,6 +377,68 @@ pub(crate) fn document_close(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     Ok(js_undef())
+}
+
+/// Native `document.elementFromPoint(x, y)`.
+pub(crate) fn document_element_from_point(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let found = with_doc_dom(vm, doc_id, |state| {
+        state
+            .dom
+            .iter_slots()
+            .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
+            .map(|s| crate::js::element::ElementHandle {
+                slot: s.slot_index,
+                generation: s.generation,
+                doc_id,
+            })
+    })?;
+    match found {
+        Some(h) => Ok(JsValue::from_handle(
+            crate::js::element::make_element_object(h, vm)?,
+        )),
+        None => Ok(crate::js::ecmar_rt::js_null()),
+    }
+}
+
+/// Native `document.title` getter.
+pub(crate) fn document_get_title(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let title = crate::js::iframe::with_target_dom(vm, doc_id, |dom, _, _| {
+        crate::js::dom_bridge::find_title_slot_fast(dom)
+            .map_or_else(String::new, |s| dom.text_content(s))
+    })?;
+    crate::js::ecmar_rt::js_str(vm, &title)
+}
+
+/// Native `document.title` setter.
+pub(crate) fn document_set_title(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let title = crate::js::ecmar_rt::arg_str(vm, args, 0);
+    let max_string_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&title, max_string_bytes, "document.title")?;
+    crate::js::iframe::with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
+        let title_handle = crate::js::dom_bridge::find_title_slot_fast(dom)
+            .and_then(|slot| crate::js::web_apis::slot_to_handle(dom, slot, doc_id));
+        if let Some(handle) = title_handle
+            && crate::js::element::set_text_content(dom, handle, title)
+        {
+            *mutated = true;
+        }
+    })?;
+    Ok(JsValue::undefined())
 }
 
 #[cfg(test)]

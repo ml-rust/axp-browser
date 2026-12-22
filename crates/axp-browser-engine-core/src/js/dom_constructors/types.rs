@@ -252,17 +252,28 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
     Ok(())
 }
 
+/// All 12 standard DOM `Node` type constants.
+pub(crate) const NODE_TYPE_CONSTANTS: &[(&str, f64)] = &[
+    ("ELEMENT_NODE", 1.0),
+    ("ATTRIBUTE_NODE", 2.0),
+    ("TEXT_NODE", 3.0),
+    ("CDATA_SECTION_NODE", 4.0),
+    ("ENTITY_REFERENCE_NODE", 5.0),
+    ("ENTITY_NODE", 6.0),
+    ("PROCESSING_INSTRUCTION_NODE", 7.0),
+    ("COMMENT_NODE", 8.0),
+    ("DOCUMENT_NODE", 9.0),
+    ("DOCUMENT_TYPE_NODE", 10.0),
+    ("DOCUMENT_FRAGMENT_NODE", 11.0),
+    ("NOTATION_NODE", 12.0),
+];
+
 fn install_ctor_extras(vm: &mut Vm, name: &str, ctor: Handle, proto: Handle) -> EcmaResult<()> {
     match name {
         "Node" => {
-            for (k, v) in [
-                ("ELEMENT_NODE", 1.0),
-                ("TEXT_NODE", 3.0),
-                ("COMMENT_NODE", 8.0),
-                ("DOCUMENT_NODE", 9.0),
-                ("DOCUMENT_FRAGMENT_NODE", 11.0),
-            ] {
+            for &(k, v) in NODE_TYPE_CONSTANTS {
                 define_readonly_prop(vm, ctor, k, js_num(v))?;
+                define_readonly_prop(vm, proto, k, js_num(v))?;
             }
         }
         "HTMLInputElement" => {

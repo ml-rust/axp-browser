@@ -65,11 +65,13 @@ const EVENT_PROTECTED_KEYS: &[&str] = &[
     "preventDefault",
     "initEvent",
     "initCustomEvent",
+    "initUIEvent",
 ];
 
 const EVENT_CTORS: &[&str] = &[
     "Event",
     "CustomEvent",
+    "UIEvent",
     "KeyboardEvent",
     "MouseEvent",
     "InputEvent",
@@ -156,6 +158,7 @@ fn install_event_proto_members(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_stateless_method(vm, proto, "preventDefault", event_prevent_default)?;
     define_stateless_method(vm, proto, "initEvent", event_init_event)?;
     define_stateless_method(vm, proto, "initCustomEvent", event_init_custom_event)?;
+    define_stateless_method(vm, proto, "initUIEvent", event_init_ui_event)?;
     Ok(())
 }
 
@@ -290,8 +293,39 @@ pub(crate) fn document_create_event(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let kind = arg_str(vm, args, 0);
-    let ev = build_event_object(vm, &kind, false, false, None, js_null())?;
+    let lower = kind.to_ascii_lowercase();
+    let proto_name = match lower.as_str() {
+        "uievent" | "uievents" => Some("UIEvent"),
+        "customevent" => Some("CustomEvent"),
+        "mouseevent" | "mouseevents" => Some("MouseEvent"),
+        "keyboardevent" | "keyevents" => Some("KeyboardEvent"),
+        _ => None,
+    };
+    let ev = if let Some(name) = proto_name {
+        let proto = lookup_event_proto(vm, name).or_else(|| vm.object_proto());
+        build_event_object_with_proto(vm, proto, &kind, false, false, None, js_null())?
+    } else {
+        build_event_object(vm, &kind, false, false, None, js_null())?
+    };
     Ok(JsValue::from_handle(ev))
+}
+
+fn event_init_ui_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    event_init_event(vm, this, args)?;
+    let Some(obj) = this.as_handle() else {
+        return Ok(js_undef());
+    };
+    let view = args.get(3).copied().unwrap_or_else(js_null);
+    let detail = args
+        .get(4)
+        .copied()
+        .map(|v| vm.to_number(v))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let ro = PropertyAttributes::new(false, true, true);
+    let _ = vm.define_property(obj, "view", view, ro);
+    let _ = vm.define_property(obj, "detail", js_num(detail), ro);
+    Ok(js_undef())
 }
 
 fn event_init_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

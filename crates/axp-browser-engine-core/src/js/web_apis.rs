@@ -608,6 +608,64 @@ pub(crate) fn drain_timers(
     Ok(())
 }
 
+pub(crate) const DOM_EXCEPTION_CODES: &[(&str, f64)] = &[
+    ("INDEX_SIZE_ERR", 1.0),
+    ("DOMSTRING_SIZE_ERR", 2.0),
+    ("HIERARCHY_REQUEST_ERR", 3.0),
+    ("WRONG_DOCUMENT_ERR", 4.0),
+    ("INVALID_CHARACTER_ERR", 5.0),
+    ("NO_DATA_ALLOWED_ERR", 6.0),
+    ("NO_MODIFICATION_ALLOWED_ERR", 7.0),
+    ("NOT_FOUND_ERR", 8.0),
+    ("NOT_SUPPORTED_ERR", 9.0),
+    ("INUSE_ATTRIBUTE_ERR", 10.0),
+    ("INVALID_STATE_ERR", 11.0),
+    ("SYNTAX_ERR", 12.0),
+    ("INVALID_MODIFICATION_ERR", 13.0),
+    ("NAMESPACE_ERR", 14.0),
+    ("INVALID_ACCESS_ERR", 15.0),
+    ("VALIDATION_ERR", 16.0),
+    ("TYPE_MISMATCH_ERR", 17.0),
+    ("SECURITY_ERR", 18.0),
+    ("NETWORK_ERR", 19.0),
+    ("ABORT_ERR", 20.0),
+    ("URL_MISMATCH_ERR", 21.0),
+    ("QUOTA_EXCEEDED_ERR", 22.0),
+    ("TIMEOUT_ERR", 23.0),
+    ("INVALID_NODE_TYPE_ERR", 24.0),
+    ("DATA_CLONE_ERR", 25.0),
+];
+
+/// Map a standard `DOMException` error name to its legacy numeric `.code`.
+#[must_use]
+pub(crate) fn dom_exception_code(name: &str) -> u16 {
+    match name {
+        "IndexSizeError" => 1,
+        "HierarchyRequestError" => 3,
+        "WrongDocumentError" => 4,
+        "InvalidCharacterError" => 5,
+        "NoModificationAllowedError" => 7,
+        "NotFoundError" => 8,
+        "NotSupportedError" => 9,
+        "InUseAttributeError" => 10,
+        "InvalidStateError" => 11,
+        "SyntaxError" => 12,
+        "InvalidModificationError" => 13,
+        "NamespaceError" => 14,
+        "InvalidAccessError" => 15,
+        "TypeMismatchError" => 17,
+        "SecurityError" => 18,
+        "NetworkError" => 19,
+        "AbortError" => 20,
+        "URLMismatchError" => 21,
+        "QuotaExceededError" => 22,
+        "TimeoutError" => 23,
+        "InvalidNodeTypeError" => 24,
+        "DataCloneError" => 25,
+        _ => 0,
+    }
+}
+
 fn install_dom_exception(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
     let (ctor_h, proto) = vm.create_constructor(Box::new(dom_exception_ctor))?;
     if let Some(err_proto) = vm
@@ -618,6 +676,10 @@ fn install_dom_exception(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
         && let Some(ecmar::HeapObject::Object(o)) = vm.heap.get_mut(proto)
     {
         o.proto = Some(err_proto);
+    }
+    for &(k, v) in DOM_EXCEPTION_CODES {
+        define_readonly_prop(vm, ctor_h, k, js_num(v))?;
+        define_readonly_prop(vm, proto, k, js_num(v))?;
     }
     vm.set_host_state(crate::js::ecmar_rt::DomExceptionProto(proto));
     let ctor = JsValue::from_handle(ctor_h);

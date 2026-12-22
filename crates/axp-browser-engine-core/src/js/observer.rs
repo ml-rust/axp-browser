@@ -12,7 +12,6 @@ use crate::js::dom_bridge::with_bridge;
 use crate::js::dom_ranges::build_dom_rect;
 pub(crate) use crate::js::dom_ranges::{
     document_create_document_fragment, document_create_range, document_create_tree_walker,
-    document_element_from_point,
 };
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, define_method, define_readonly_prop, get_prop, get_this_data,

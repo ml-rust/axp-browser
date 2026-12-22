@@ -5,6 +5,7 @@ mod dom_tools;
 mod focus;
 mod forms;
 mod intersection;
+mod node_iterator;
 mod range_ops;
 mod window_env;
 
@@ -16,6 +17,7 @@ pub(crate) use focus::{evict_doc_focus, evict_doc_selection};
 pub(crate) use forms::evict_doc_form_control_state;
 #[cfg(test)]
 pub(crate) use forms::form_control_state_counts;
+pub(crate) use node_iterator::document_create_node_iterator;
 pub(crate) use range_ops::{
     range_clone_contents, range_delete_contents, range_extract_contents, range_insert_node,
     range_to_string,

@@ -416,6 +416,7 @@ pub(super) fn el_get_node_name(
 ) -> EcmaResult<JsValue> {
     let name = with_live_handle(vm, this, |_st, _h, n| match &n.kind {
         NodeKind::Element { tag } if tag == "#fragment" => Cow::Borrowed("#document-fragment"),
+        NodeKind::Element { tag } if tag.contains(':') => Cow::Owned(tag.clone()),
         NodeKind::Element { tag } => static_upper_tag(tag)
             .map(Cow::Borrowed)
             .unwrap_or_else(|| Cow::Owned(tag.to_ascii_uppercase())),

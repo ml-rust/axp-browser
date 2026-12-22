@@ -490,8 +490,10 @@ pub fn populate_dom_exception_obj(
 ) -> EcmaResult<JsValue> {
     let name_val = js_str(vm, name)?;
     let msg_val = js_str(vm, msg)?;
+    let code = crate::js::web_apis::dom_exception_code(name);
     set_prop(vm, obj, "name", name_val)?;
     set_prop(vm, obj, "message", msg_val)?;
+    set_prop(vm, obj, "code", js_num(f64::from(code)))?;
     define_method(vm, obj, "toString", Box::new(dom_exception_to_string))?;
     Ok(JsValue::from_handle(obj))
 }

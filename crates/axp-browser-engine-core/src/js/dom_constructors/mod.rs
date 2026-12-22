@@ -9,8 +9,8 @@ pub(crate) use registry::{
     upgrade_custom_elements_in_subtree,
 };
 pub(crate) use types::{
-    LifecycleListenerStore, dispatch_lifecycle_event, dispatch_window_event_obj,
-    document_add_event_listener, document_remove_event_listener, event_target_ctor,
-    illegal_dom_ctor, install_dom_constructors, window_add_event_listener, window_dispatch_event,
-    window_remove_event_listener,
+    LifecycleListenerStore, NODE_TYPE_CONSTANTS, dispatch_lifecycle_event,
+    dispatch_window_event_obj, document_add_event_listener, document_remove_event_listener,
+    event_target_ctor, illegal_dom_ctor, install_dom_constructors, window_add_event_listener,
+    window_dispatch_event, window_remove_event_listener,
 };

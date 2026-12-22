@@ -601,24 +601,44 @@ fn range_get_collapsed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     Ok(js_bool(is_range_collapsed(&read_range(vm, this)?)))
 }
 
-fn range_get_start_container(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    match read_range(vm, this)?.start_container {
-        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-        None => Ok(js_null()),
+/// Convert an [`ElementHandle`] to JS, returning the live `document` object for document slots.
+pub(crate) fn node_handle_to_js(vm: &mut Vm, h: ElementHandle) -> EcmaResult<JsValue> {
+    let is_doc = with_doc_dom(vm, h.doc_id, |s| h.slot == s.dom.document_slot()).unwrap_or(false);
+    if is_doc {
+        if h.doc_id.is_none()
+            && let Some(doc) = vm.get_global("document")
+        {
+            return Ok(doc);
+        }
+        if let Some(doc_id) = h.doc_id {
+            let frame_gen = crate::js::dom_bridge::with_bridge(vm, |s| {
+                s.child_frames.get(&doc_id).map(|c| c.generation)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+            if let Ok(doc) = crate::js::iframe::get_or_create_child_document(vm, doc_id, frame_gen)
+            {
+                return Ok(JsValue::from_handle(doc));
+            }
+        }
     }
+    Ok(JsValue::from_handle(make_element_object(h, vm)?))
 }
 
+fn range_get_start_container(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    read_range(vm, this)?
+        .start_container
+        .map_or_else(|| Ok(js_null()), |h| node_handle_to_js(vm, h))
+}
 fn range_get_start_offset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     Ok(js_num(read_range(vm, this)?.start_offset as f64))
 }
-
 fn range_get_end_container(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    match read_range(vm, this)?.end_container {
-        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-        None => Ok(js_null()),
-    }
+    read_range(vm, this)?
+        .end_container
+        .map_or_else(|| Ok(js_null()), |h| node_handle_to_js(vm, h))
 }
-
 fn range_get_end_offset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     Ok(js_num(read_range(vm, this)?.end_offset as f64))
 }
@@ -629,7 +649,7 @@ fn range_get_common_ancestor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
         return Ok(js_null());
     };
     if start == end {
-        return Ok(JsValue::from_handle(make_element_object(start, vm)?));
+        return node_handle_to_js(vm, start);
     }
     let found = with_doc_dom(vm, start.doc_id, |state| {
         common_ancestor(&state.dom, start.slot, end.slot).map(|mut h| {
@@ -637,10 +657,7 @@ fn range_get_common_ancestor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
             h
         })
     })?;
-    match found {
-        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-        None => Ok(js_null()),
-    }
+    found.map_or_else(|| Ok(js_null()), |h| node_handle_to_js(vm, h))
 }
 
 fn range_set_start(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -759,33 +776,20 @@ pub(crate) fn document_create_range(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
+    let doc_handle = with_doc_dom(vm, doc_id, |s| {
+        let slot = s.dom.document_slot();
+        ElementHandle {
+            slot,
+            generation: s.dom.get(slot).map_or(0, |n| n.generation),
+            doc_id,
+        }
+    })?;
     let inner = RangeInner {
+        start_container: Some(doc_handle.clone()),
+        start_offset: 0,
+        end_container: Some(doc_handle),
+        end_offset: 0,
         doc_id,
-        ..RangeInner::default()
     };
     Ok(JsValue::from_handle(make_range_object(vm, inner)?))
-}
-
-/// Native `document.elementFromPoint(x, y)`.
-pub(crate) fn document_element_from_point(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let found = with_doc_dom(vm, doc_id, |state| {
-        state
-            .dom
-            .iter_slots()
-            .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
-            .map(|s| ElementHandle {
-                slot: s.slot_index,
-                generation: s.generation,
-                doc_id,
-            })
-    })?;
-    match found {
-        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-        None => Ok(js_null()),
-    }
 }
