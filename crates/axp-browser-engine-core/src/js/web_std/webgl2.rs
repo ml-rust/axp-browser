@@ -224,25 +224,22 @@ fn ensure_webgl_globals(vm: &mut Vm) -> EcmaResult<Handle> {
             return Ok(holder);
         }
     }
-    let (gl1_ctor, shared_proto) = vm.create_constructor(Box::new(webgl_illegal_ctor))?;
-    let (gl2_ctor, _) = vm.create_constructor(Box::new(webgl_illegal_ctor))?;
-    attach_gl_constants(vm, shared_proto)?;
+    let (gl1_ctor, gl1_proto) = vm.create_constructor(Box::new(webgl_illegal_ctor))?;
+    let (gl2_ctor, gl2_proto) = vm.create_constructor(Box::new(webgl_illegal_ctor))?;
+    attach_gl_constants(vm, gl1_proto)?;
     attach_gl_constants(vm, gl1_ctor)?;
     attach_gl_constants(vm, gl2_ctor)?;
     for &(name, f) in CORE_METHODS {
-        define_stateless_method(vm, shared_proto, name, f)?;
+        define_stateless_method(vm, gl1_proto, name, f)?;
     }
-    attach_gl_ext_methods(vm, shared_proto)?;
-    set_prop(
-        vm,
-        gl2_ctor,
-        "prototype",
-        JsValue::from_handle(shared_proto),
-    )?;
+    attach_gl_ext_methods(vm, gl1_proto)?;
+    if let Some(ecmar::HeapObject::Object(obj)) = vm.heap.get_mut(gl2_proto) {
+        obj.proto = Some(gl1_proto);
+    }
     let cache = WebGlProtoCache {
         gl1_ctor: Some(gl1_ctor),
         gl2_ctor: Some(gl2_ctor),
-        proto: Some(shared_proto),
+        proto: Some(gl2_proto),
         contexts: HashMap::new(),
     };
     let holder = install_host_data_object(vm, None, cache)?;
