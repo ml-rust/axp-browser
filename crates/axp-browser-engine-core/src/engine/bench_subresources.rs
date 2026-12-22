@@ -25,7 +25,9 @@ fn collect_nested_iframe_hints(frame: &mut FrameState, newly_found: &mut Vec<Wir
     let mut nested = Vec::new();
     for child in frame.child_frames.values() {
         for slot in child.dom.iter_slots() {
-            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")) {
+            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe"))
+                || !child.dom.is_connected(slot.slot_index)
+            {
                 continue;
             }
             let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {

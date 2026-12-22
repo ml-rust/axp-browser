@@ -154,6 +154,11 @@ impl HostData for ChildWindowStore {
                 visitor(entry.callback);
             }
         }
+        for globals in self.owned_globals.values() {
+            for val in globals.values().flatten() {
+                visitor(*val);
+            }
+        }
     }
 }
 
@@ -202,6 +207,9 @@ pub(crate) struct ChildWindowStore {
     pub(crate) frame_origins: HashMap<u32, (Option<u32>, u32)>,
     /// Count of `<script>` elements already executed per `(doc_id, generation)` via `document.write`.
     pub(crate) executed_script_counts: HashMap<(u32, u32), usize>,
+    /// Parent-VM globals written by each live child iframe (`doc_id -> { key -> original parent value }`),
+    /// restored or cleared when the child iframe navigates or is torn down.
+    pub(crate) owned_globals: HashMap<u32, HashMap<String, Option<JsValue>>>,
 }
 
 /// Store of isolated per-iframe [`ecmar::Realm`] instances kept on the actor thread.

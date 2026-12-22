@@ -263,7 +263,9 @@ impl CoreRenderer {
             .dom
             .iter_slots()
             .filter_map(|slot| {
-                if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")) {
+                if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe"))
+                    || !frame.dom.is_connected(slot.slot_index)
+                {
                     return None;
                 }
                 let src = slot.attr("src")?.trim();
@@ -333,7 +335,7 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
-        let ready_slots: Vec<u32> = frame
+        let mut ready_slots: Vec<u32> = frame
             .pending_iframes
             .iter()
             .filter_map(|(&slot, p)| p.pending_script_urls.is_empty().then_some(slot))
@@ -341,6 +343,7 @@ impl CoreRenderer {
         if ready_slots.is_empty() {
             return Vec::new();
         }
+        ready_slots.sort_unstable();
         let origin = normalized_origin(&frame.url);
         let local_storage = self.local_storage_by_origin.entry(origin).or_default();
         let before_storage = local_storage.clone();
@@ -350,6 +353,15 @@ impl CoreRenderer {
             let Some(pending) = frame.pending_iframes.remove(&iframe_slot) else {
                 continue;
             };
+            let still_live = frame
+                .dom
+                .get_checked(iframe_slot, pending.generation)
+                .is_some()
+                && frame.dom.is_connected(iframe_slot);
+            if !still_live {
+                frame.child_frames.remove(&iframe_slot);
+                continue;
+            }
             let iframe_url = pending.resolved_url.clone();
             let (mut classic_scripts, module_entries) =
                 collect_iframe_scripts(frame, &iframe_url, pending.pending_script_order);

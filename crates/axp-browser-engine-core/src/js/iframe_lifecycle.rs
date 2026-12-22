@@ -436,7 +436,9 @@ pub(crate) fn with_child_frame_globals<T>(
     f: impl FnOnce(&mut Vm) -> EcmaResult<T>,
 ) -> EcmaResult<Option<T>> {
     let Some(doc_id) = target_doc_id else {
-        return f(vm).map(Some);
+        let res = f(vm);
+        let _ = vm.drain_microtasks();
+        return res.map(Some);
     };
     if with_bridge(vm, |s| s.active_doc)? == Some(doc_id) {
         return f(vm).map(Some);
@@ -445,6 +447,7 @@ pub(crate) fn with_child_frame_globals<T>(
     else {
         return Ok(None);
     };
+    let _ = vm.drain_microtasks();
     let (_, _, saved) = enter_child_frame_globals(vm, doc_id, frame_gen)?;
     let res = f(vm);
     sync_window_globals_to_child(vm, &saved);

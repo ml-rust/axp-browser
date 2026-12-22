@@ -185,6 +185,30 @@ impl SlabDom {
         self.document_slot
     }
 
+    /// Return `true` when `slot` is live and reachable from [`Self::document_slot`]
+    /// through parent / shadow-host links.
+    #[must_use]
+    pub fn is_connected(&self, slot: u32) -> bool {
+        let mut cur = slot;
+        let max_hops = self.slots.len().max(1);
+        for _ in 0..max_hops {
+            if cur == self.document_slot {
+                return true;
+            }
+            let Some(node) = self.get(cur) else {
+                return false;
+            };
+            cur = if node.parent != NO_NODE {
+                node.parent
+            } else if let Some(host) = node.shadow_host {
+                host
+            } else {
+                return false;
+            };
+        }
+        false
+    }
+
     /// Return the number of live allocated nodes.
     #[must_use]
     pub fn len(&self) -> usize {

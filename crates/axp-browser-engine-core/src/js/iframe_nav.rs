@@ -319,9 +319,8 @@ fn frame_proxy_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     vm.set_property(target, &key, val)?;
     if let Some(data) = data
         && with_bridge(vm, |s| s.active_doc).ok() == Some(data.target_doc_id)
-        && !key.starts_with("__axp_")
     {
-        vm.set_global(key, val);
+        crate::js::iframe_globals::mirror_child_global_set(vm, data.target_doc_id, key, val);
     }
     Ok(js_bool(true))
 }
@@ -779,6 +778,7 @@ pub(crate) fn reset_iframe_for_src(
     value: &str,
 ) -> EcmaResult<()> {
     let max_bytes = replace_child_frame_dom(vm, doc_id, None, value, SlabDom::new(), false)?;
+    crate::js::iframe_globals::restore_child_owned_globals(vm, doc_id);
     if let Some(store) = child_window_store_mut(vm) {
         store.executed_script_counts.remove(&(doc_id, generation));
         store.listeners.remove(&(doc_id, generation));

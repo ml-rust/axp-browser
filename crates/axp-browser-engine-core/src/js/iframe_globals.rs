@@ -62,6 +62,51 @@ const PRISTINE_PROTO_CTORS: &[&str] = &[
     "WebSocket",
 ];
 
+const PRISTINE_STATIC_PROPS: &[(&str, &[&str])] = &[
+    ("Date", &["now", "parse", "UTC"]),
+    ("Math", &["random"]),
+    (
+        "Promise",
+        &[
+            "resolve",
+            "reject",
+            "all",
+            "race",
+            "allSettled",
+            "any",
+            "withResolvers",
+        ],
+    ),
+    (
+        "Object",
+        &[
+            "defineProperty",
+            "defineProperties",
+            "create",
+            "assign",
+            "keys",
+            "values",
+            "entries",
+            "getOwnPropertyDescriptor",
+            "getPrototypeOf",
+            "setPrototypeOf",
+        ],
+    ),
+    ("Array", &["from", "isArray", "of"]),
+    ("JSON", &["parse", "stringify"]),
+    (
+        "Reflect",
+        &[
+            "get",
+            "set",
+            "apply",
+            "construct",
+            "defineProperty",
+            "deleteProperty",
+        ],
+    ),
+];
+
 struct PristinePrototypesRoot(Handle);
 
 #[derive(Clone)]
@@ -99,6 +144,7 @@ fn trace_descriptor(desc: &PropertyDescriptor, visitor: &mut dyn FnMut(JsValue))
 
 struct PristinePrototypes {
     entries: Vec<ProtoSnapshotEntry>,
+    static_props: Vec<(JsValue, &'static str, JsValue)>,
 }
 
 impl HostData for PristinePrototypes {
@@ -117,6 +163,10 @@ impl HostData for PristinePrototypes {
                 visitor(*val);
                 trace_descriptor(desc, visitor);
             }
+        }
+        for &(owner, _, val) in &self.static_props {
+            visitor(owner);
+            visitor(val);
         }
     }
 }
@@ -164,8 +214,30 @@ pub(crate) fn snapshot_pristine_prototypes(vm: &mut Vm) -> EcmaResult<()> {
             extensible,
         });
     }
+    let mut static_props = Vec::new();
+    for &(global_name, prop_names) in PRISTINE_STATIC_PROPS {
+        let Some(owner) = vm.get_global(global_name) else {
+            continue;
+        };
+        if owner.as_handle().is_none() {
+            continue;
+        }
+        for &prop_name in prop_names {
+            if let Ok(val) = vm.get_property(owner, prop_name)
+                && !val.is_undefined()
+            {
+                static_props.push((owner, prop_name, val));
+            }
+        }
+    }
     let holder = vm.heap.alloc_object(None)?;
-    vm.set_host_data(holder, Box::new(PristinePrototypes { entries }))?;
+    vm.set_host_data(
+        holder,
+        Box::new(PristinePrototypes {
+            entries,
+            static_props,
+        }),
+    )?;
     vm.set_global(PRISTINE_PROTOTYPES_GLOBAL, JsValue::from_handle(holder));
     set_vm_data(vm, PristinePrototypesRoot(holder));
     Ok(())
@@ -176,12 +248,15 @@ pub(crate) fn restore_pristine_prototypes(vm: &mut Vm) {
     let Some(root) = get_vm_data::<PristinePrototypesRoot>(vm).map(|r| r.0) else {
         return;
     };
-    let Some(entries) = vm
+    let Some((entries, static_props)) = vm
         .host_data::<PristinePrototypes>(root)
-        .map(|store| store.entries.clone())
+        .map(|store| (store.entries.clone(), store.static_props.clone()))
     else {
         return;
     };
+    for (owner, prop_name, orig_val) in static_props {
+        let _ = vm.set_property(owner, prop_name, orig_val);
+    }
     for entry in entries {
         if let Some(HeapObject::Object(obj)) = vm.heap.get_mut(entry.handle) {
             obj.frozen = false;
@@ -207,9 +282,59 @@ pub(crate) fn restore_pristine_prototypes(vm: &mut Vm) {
     }
 }
 
+/// Mirror a child `window`/`globalThis` property assignment onto the parent VM global
+/// scope while recording the original parent value for later restoration.
+pub(crate) fn mirror_child_global_set(
+    vm: &mut Vm,
+    target_doc_id: Option<u32>,
+    key: String,
+    val: JsValue,
+) {
+    if key.starts_with("__axp_") {
+        return;
+    }
+    if let Some(doc_id) = target_doc_id {
+        let prev = vm.get_global(&key).filter(|v| !v.is_undefined());
+        record_child_owned_global(vm, doc_id, key.clone(), prev);
+    }
+    vm.set_global(key, val);
+}
+
+/// Record a parent-VM global written by child iframe `doc_id` so it can be restored
+/// or cleared when the iframe navigates or is torn down.
+pub(crate) fn record_child_owned_global(
+    vm: &mut Vm,
+    doc_id: u32,
+    key: String,
+    prev: Option<JsValue>,
+) {
+    if is_fixed_child_prop(&key) {
+        return;
+    }
+    if let Some(store) = child_window_store_mut(vm) {
+        store
+            .owned_globals
+            .entry(doc_id)
+            .or_default()
+            .entry(key)
+            .or_insert(prev);
+    }
+}
+
+/// Restore or clear all parent-VM globals previously written by child iframe `doc_id`.
+pub(crate) fn restore_child_owned_globals(vm: &mut Vm, doc_id: u32) {
+    let owned = child_window_store_mut(vm).and_then(|s| s.owned_globals.remove(&doc_id));
+    if let Some(owned) = owned {
+        for (key, prev) in owned {
+            restore_global(vm, &key, prev);
+        }
+    }
+}
+
 /// Evict wrappers, timers, rAF/microtasks, DOM listeners, custom elements, and cached
 /// window/document objects belonging to child iframe `doc_id`, and restore pristine prototypes.
 pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
+    restore_child_owned_globals(vm, doc_id);
     evict_wrappers_where(vm, |(d, _, _)| *d == Some(doc_id));
     evict_doc_class_lists(vm, doc_id);
     evict_doc_style_proxies(vm, doc_id);
@@ -414,6 +539,7 @@ struct ExtraGlobalEntry {
 /// Snapshot of parent window globals saved by [`swap_window_globals`].
 pub(crate) struct SavedWindowGlobals {
     prev_doc_id: Option<u32>,
+    target_doc_id: Option<u32>,
     prev_base_url: Option<String>,
     fixed: [(&'static str, Option<JsValue>); 5],
     target_child_win: Option<Handle>,
@@ -458,7 +584,7 @@ fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> 
         if let Some(idx) = PATCHABLE_GLOBALS.iter().position(|&p| p == key) {
             seen_patchable[idx] = true;
         }
-        let prev = vm.get_global(&key);
+        let prev = vm.get_global(&key).filter(|v| !v.is_undefined());
         let child_val = get_prop(vm, child_win, &key).ok();
         if let Some(v) = child_val
             && prev != Some(v)
@@ -500,7 +626,7 @@ pub(crate) fn record_decl_globals(
         if let Some(existing) = saved.extra.iter_mut().find(|e| e.key == *name) {
             existing.is_decl = true;
         } else {
-            let prev = vm.get_global(name);
+            let prev = vm.get_global(name).filter(|v| !v.is_undefined());
             if let Some(v) = prev {
                 push_gc_root(vm, v);
             }
@@ -587,6 +713,7 @@ pub(crate) fn swap_window_globals(
     }
     Ok(SavedWindowGlobals {
         prev_doc_id,
+        target_doc_id,
         prev_base_url,
         fixed,
         target_child_win,
@@ -614,6 +741,27 @@ pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
     for entry in saved.extra {
         if !entry.is_decl || entry.prev.is_some() {
             restore_global(vm, &entry.key, entry.prev);
+        } else if let Some(doc_id) = saved.target_doc_id {
+            record_child_owned_global(vm, doc_id, entry.key, None);
+        }
+    }
+    if let Some(doc_id) = saved.target_doc_id
+        && saved.prev_doc_id != Some(doc_id)
+    {
+        let parent_overwrites: Vec<(String, JsValue)> = child_window_store_mut(vm)
+            .and_then(|s| s.owned_globals.get(&doc_id))
+            .map(|owned| {
+                owned
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        v.filter(|val| !val.is_undefined())
+                            .map(|val| (k.clone(), val))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (key, val) in parent_overwrites {
+            vm.set_global(key, val);
         }
     }
     for (name, prev) in saved.fixed {
@@ -784,5 +932,62 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out_slot.slot_index), "true:true:true");
+    }
+
+    #[test]
+    fn removed_iframe_clears_child_globals_from_parent_vm() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var host = document.getElementById('host');
+            var f1 = document.createElement('iframe');
+            host.appendChild(f1);
+            f1.contentWindow.eval('var app = { id: 1 }; globalThis.__unctx__ = { active: true };');
+            host.removeChild(f1);
+
+            var f2 = document.createElement('iframe');
+            host.appendChild(f2);
+            var clean = f2.contentWindow.eval('String(typeof app) + ":" + String(globalThis.__unctx__ === undefined)');
+            document.getElementById('out').textContent = clean;
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval script");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "undefined:true");
+    }
+
+    #[test]
+    fn removing_iframe_restores_pristine_date_now() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var origNow = Date.now;
+            var host = document.getElementById('host');
+            var f1 = document.createElement('iframe');
+            host.appendChild(f1);
+            f1.contentWindow.eval('Date.now = function() { return 1683880500000; };');
+            var mocked = Date.now() === 1683880500000;
+            host.removeChild(f1);
+            var restored = Date.now === origNow && Date.now() !== 1683880500000;
+            document.getElementById('out').textContent = String(mocked) + ':' + String(restored);
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval script");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true:true");
     }
 }
