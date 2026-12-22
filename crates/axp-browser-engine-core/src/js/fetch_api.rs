@@ -485,9 +485,11 @@ fn parse_fetch_header_record(
     let keys: Vec<String> = match vm.heap.get(obj) {
         Some(HeapObject::Object(o)) => vm
             .shapes
-            .get(o.shape)
-            .map(|s| s.keys().iter().take(MAX_FETCH_HEADERS).cloned().collect())
-            .unwrap_or_default(),
+            .keys(o.shape)
+            .iter()
+            .take(MAX_FETCH_HEADERS)
+            .map(|k| k.as_ref().to_owned())
+            .collect(),
         _ => return Ok(Ok(Vec::new())),
     };
     let mut out = Vec::with_capacity(keys.len());

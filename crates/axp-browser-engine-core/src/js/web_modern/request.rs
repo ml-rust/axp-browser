@@ -71,9 +71,10 @@ pub(super) fn request_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
             let keys: Vec<String> = match vm.heap.get(hdr_h) {
                 Some(HeapObject::Object(o)) => vm
                     .shapes
-                    .get(o.shape)
-                    .map(|s| s.keys().to_vec())
-                    .unwrap_or_default(),
+                    .keys(o.shape)
+                    .iter()
+                    .map(|k| k.as_ref().to_owned())
+                    .collect(),
                 _ => Vec::new(),
             };
             for k in keys {

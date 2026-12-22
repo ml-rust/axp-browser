@@ -212,24 +212,28 @@ fn blob_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
 
 fn blob_array_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (bytes, _) = read_blob_data(vm, this)?;
-    let ab = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data: bytes,
-        max_byte_length: None,
-        dirty: false,
-        on_before_read: None,
-    }))?;
+    let ab = vm
+        .heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data: bytes,
+            max_byte_length: None,
+            dirty: false,
+            on_before_read: None,
+        })))?;
     make_resolved_promise(vm, JsValue::from_handle(ab))
 }
 
 fn blob_bytes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (bytes, _) = read_blob_data(vm, this)?;
     let length = bytes.len();
-    let buffer = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data: bytes,
-        max_byte_length: None,
-        dirty: false,
-        on_before_read: None,
-    }))?;
+    let buffer = vm
+        .heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data: bytes,
+            max_byte_length: None,
+            dirty: false,
+            on_before_read: None,
+        })))?;
     let ta = vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
         kind: TypedArrayKind::Uint8,
         buffer,

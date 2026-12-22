@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ecmar::{EcmaError, EcmaResult, HeapObject, JsValue, Realm, Vm, VmConfig, VmStats};
+use ecmar::{EcmaError, EcmaResult, JsValue, Realm, Vm, VmConfig, VmStats};
 
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
@@ -122,8 +122,7 @@ fn arg_string(vm: &Vm, args: &[JsValue], idx: usize) -> EcmaResult<String> {
 }
 
 fn alloc_string(vm: &mut Vm, text: String) -> EcmaResult<JsValue> {
-    let handle = vm.heap.alloc(HeapObject::String(text))?;
-    Ok(JsValue::from_handle(handle))
+    vm.heap.alloc_string(text)
 }
 
 fn find_element_by_id(dom: &SlabDom, id: &str) -> Option<u32> {

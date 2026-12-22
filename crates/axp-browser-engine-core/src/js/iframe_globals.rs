@@ -3,8 +3,8 @@
 use std::any::Any;
 use std::collections::HashSet;
 
-use ecmar::heap::{DictProperties, HeapObject};
-use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyDescriptor, PropertyKind, ShapeId, Vm};
+use ecmar::heap::HeapObject;
+use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyDescriptor, PropertyKind, Vm};
 
 use crate::dom::SlabDom;
 use crate::js::class_list::evict_doc_class_lists;
@@ -63,36 +63,26 @@ const PRISTINE_PROTO_CTORS: &[&str] = &[
 
 struct PristinePrototypesRoot(Handle);
 
+#[derive(Clone)]
 struct ProtoSnapshotEntry {
     handle: Handle,
-    shape: ShapeId,
-    slots: Vec<JsValue>,
-    descriptors: Option<Vec<(u32, PropertyDescriptor)>>,
-    dict: Option<Box<DictProperties>>,
+    props: Vec<(String, JsValue, PropertyDescriptor)>,
     frozen: bool,
     extensible: bool,
 }
 
-fn clone_dict_properties(dict: &DictProperties) -> DictProperties {
-    DictProperties {
-        entries: dict.entries.clone(),
-        index: dict.index.clone(),
+fn own_keys_of(vm: &Vm, handle: Handle) -> Vec<String> {
+    let Some(HeapObject::Object(obj)) = vm.heap.get(handle) else {
+        return Vec::new();
+    };
+    if let Some(dict) = obj.dict.as_ref() {
+        return dict.entries.iter().map(|(k, _, _)| k.clone()).collect();
     }
-}
-
-fn clone_proto_entry(entry: &ProtoSnapshotEntry) -> ProtoSnapshotEntry {
-    ProtoSnapshotEntry {
-        handle: entry.handle,
-        shape: entry.shape,
-        slots: entry.slots.clone(),
-        descriptors: entry.descriptors.clone(),
-        dict: entry
-            .dict
-            .as_deref()
-            .map(|d| Box::new(clone_dict_properties(d))),
-        frozen: entry.frozen,
-        extensible: entry.extensible,
-    }
+    vm.shapes
+        .keys(obj.shape)
+        .iter()
+        .map(|k| k.as_ref().to_owned())
+        .collect()
 }
 
 fn trace_descriptor(desc: &PropertyDescriptor, visitor: &mut dyn FnMut(JsValue)) {
@@ -122,21 +112,9 @@ impl HostData for PristinePrototypes {
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         for entry in &self.entries {
             visitor(JsValue::from_handle(entry.handle));
-            for &val in &entry.slots {
-                visitor(val);
-            }
-            if let Some(descs) = entry.descriptors.as_ref() {
-                for (_, desc) in descs {
-                    trace_descriptor(desc, visitor);
-                }
-            }
-            if let Some(dict) = entry.dict.as_ref() {
-                for (_, val, desc) in &dict.entries {
-                    visitor(*val);
-                    if let Some(d) = desc {
-                        trace_descriptor(d, visitor);
-                    }
-                }
+            for (_, val, desc) in &entry.props {
+                visitor(*val);
+                trace_descriptor(desc, visitor);
             }
         }
     }
@@ -162,23 +140,27 @@ pub(crate) fn snapshot_pristine_prototypes(vm: &mut Vm) -> EcmaResult<()> {
         if !seen.insert(proto_handle) {
             continue;
         }
-        let Some(HeapObject::Object(obj)) = vm.heap.get(proto_handle) else {
+        let Some((frozen, extensible)) = vm.heap.get(proto_handle).and_then(|o| match o {
+            HeapObject::Object(obj) => Some((obj.frozen, obj.extensible)),
+            _ => None,
+        }) else {
             continue;
         };
+        let keys = own_keys_of(vm, proto_handle);
+        let mut props = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some((val, desc)) =
+                vm.heap
+                    .get_property_descriptor(proto_handle, &key, &vm.shapes)
+            {
+                props.push((key, val, desc));
+            }
+        }
         entries.push(ProtoSnapshotEntry {
             handle: proto_handle,
-            shape: obj.shape,
-            slots: obj.slots.clone(),
-            descriptors: obj
-                .descriptors
-                .as_deref()
-                .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect()),
-            dict: obj
-                .dict
-                .as_deref()
-                .map(|d| Box::new(clone_dict_properties(d))),
-            frozen: obj.frozen,
-            extensible: obj.extensible,
+            props,
+            frozen,
+            extensible,
         });
     }
     let holder = vm.heap.alloc_object(None)?;
@@ -193,21 +175,31 @@ pub(crate) fn restore_pristine_prototypes(vm: &mut Vm) {
     let Some(root) = get_vm_data::<PristinePrototypesRoot>(vm).map(|r| r.0) else {
         return;
     };
-    let Some(entries) = vm.host_data::<PristinePrototypes>(root).map(|store| {
-        store
-            .entries
-            .iter()
-            .map(clone_proto_entry)
-            .collect::<Vec<_>>()
-    }) else {
+    let Some(entries) = vm
+        .host_data::<PristinePrototypes>(root)
+        .map(|store| store.entries.clone())
+    else {
         return;
     };
     for entry in entries {
         if let Some(HeapObject::Object(obj)) = vm.heap.get_mut(entry.handle) {
-            obj.shape = entry.shape;
-            obj.slots = entry.slots;
-            obj.descriptors = entry.descriptors.map(|v| Box::new(v.into_iter().collect()));
-            obj.dict = entry.dict;
+            obj.frozen = false;
+            obj.extensible = true;
+        } else {
+            continue;
+        }
+        let saved_keys: HashSet<&str> = entry.props.iter().map(|(k, _, _)| k.as_str()).collect();
+        for key in own_keys_of(vm, entry.handle) {
+            if !saved_keys.contains(key.as_str()) {
+                let _ = vm.heap.remove_property(entry.handle, &key, &mut vm.shapes);
+            }
+        }
+        for (key, val, desc) in entry.props {
+            let _ = vm
+                .heap
+                .define_property(entry.handle, &key, val, desc, &mut vm.shapes);
+        }
+        if let Some(HeapObject::Object(obj)) = vm.heap.get_mut(entry.handle) {
             obj.frozen = entry.frozen;
             obj.extensible = entry.extensible;
         }
@@ -449,15 +441,11 @@ fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<String> {
             .collect();
     }
     vm.shapes
-        .get(obj.shape)
-        .map(|s| {
-            s.keys()
-                .iter()
-                .filter(|k| !is_fixed_child_prop(k))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+        .keys(obj.shape)
+        .iter()
+        .filter(|k| !is_fixed_child_prop(k))
+        .map(|k| k.as_ref().to_owned())
+        .collect()
 }
 
 fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> {

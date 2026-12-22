@@ -221,7 +221,7 @@ pub(crate) fn simple_selector_matches(slot: &NodeSlot, simple: SimpleSelector<'_
 #[inline]
 pub(crate) fn arg_str_cow<'a>(vm: &'a Vm, args: &[JsValue], idx: usize) -> Cow<'a, str> {
     if let Some(s) = vm.heap.as_str(arg(args, idx)) {
-        Cow::Borrowed(s)
+        s
     } else {
         Cow::Owned(arg_str(vm, args, idx))
     }

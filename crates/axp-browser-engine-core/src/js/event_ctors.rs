@@ -332,9 +332,10 @@ pub(crate) fn copy_custom_event_props(
     let keys: Vec<String> = match vm.heap.get(source) {
         Some(ecmar::HeapObject::Object(obj)) => vm
             .shapes
-            .get(obj.shape)
-            .map(|s| s.keys().to_vec())
-            .unwrap_or_default(),
+            .keys(obj.shape)
+            .iter()
+            .map(|k| k.as_ref().to_owned())
+            .collect(),
         _ => return Ok(()),
     };
     for key in keys {

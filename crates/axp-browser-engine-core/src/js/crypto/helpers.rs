@@ -125,12 +125,13 @@ pub(super) fn extract_buffer_bytes(vm: &Vm, val: JsValue) -> EcmaResult<Vec<u8>>
 }
 
 pub(super) fn bytes_to_array_buffer(vm: &mut Vm, bytes: &[u8]) -> EcmaResult<Handle> {
-    vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data: bytes.to_vec(),
-        max_byte_length: None,
-        dirty: false,
-        on_before_read: None,
-    }))
+    vm.heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data: bytes.to_vec(),
+            max_byte_length: None,
+            dirty: false,
+            on_before_read: None,
+        })))
 }
 
 pub(super) fn parse_key_usages(vm: &mut Vm, val: JsValue) -> EcmaResult<(u8, Vec<String>)> {

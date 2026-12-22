@@ -630,7 +630,10 @@ fn js_to_json_depth(vm: &Vm, value: JsValue, depth: usize) -> Result<Option<Valu
         return Ok(None);
     };
     match vm.heap.get(handle) {
-        Some(HeapObject::String(s)) => Ok(Some(Value::String(s.clone()))),
+        Some(HeapObject::String(_)) => Ok(vm
+            .heap
+            .get_string(handle)
+            .map(|s| Value::String(s.into_owned()))),
         Some(HeapObject::Array(elems)) => {
             let mut out = Vec::with_capacity(elems.len());
             for elem in elems {
@@ -642,20 +645,30 @@ fn js_to_json_depth(vm: &Vm, value: JsValue, depth: usize) -> Result<Option<Valu
         }
         Some(HeapObject::Object(obj)) => {
             let mut map = Map::new();
-            if let Some(shape) = vm.shapes.get(obj.shape) {
-                for (slot_idx, key) in shape.keys().iter().enumerate() {
+            if let Some(dict) = obj.dict.as_ref() {
+                for (key, slot_val, desc) in &dict.entries {
+                    if desc.is_some_and(|d| !d.attrs.enumerable) {
+                        continue;
+                    }
+                    if let Some(json_val) =
+                        js_to_json_depth(vm, *slot_val, depth.saturating_add(1))?
+                    {
+                        map.insert(key.clone(), json_val);
+                    }
+                }
+            } else {
+                for (slot_idx, key) in vm.shapes.keys(obj.shape).iter().enumerate() {
                     let slot_u32 = u32::try_from(slot_idx).unwrap_or(u32::MAX);
                     if !vm.heap.is_enumerable_slot(handle, slot_u32) {
                         continue;
                     }
-                    let slot_val = obj
-                        .slots
-                        .get(slot_idx)
-                        .copied()
+                    let slot_val = vm
+                        .heap
+                        .get_own_property(handle, key, &vm.shapes)
                         .unwrap_or_else(JsValue::undefined);
                     if let Some(json_val) = js_to_json_depth(vm, slot_val, depth.saturating_add(1))?
                     {
-                        map.insert(key.clone(), json_val);
+                        map.insert(key.as_ref().to_owned(), json_val);
                     }
                 }
             }
