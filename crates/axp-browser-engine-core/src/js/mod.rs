@@ -22,6 +22,7 @@ mod events_plain;
 mod fetch_api;
 mod fetch_response;
 pub(crate) mod focus_forms;
+mod frame_promise;
 pub(crate) mod gc_roots;
 mod history;
 mod iframe;

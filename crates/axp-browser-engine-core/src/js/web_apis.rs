@@ -495,8 +495,12 @@ pub(crate) fn element_remove_attribute(
         if handle.slot == state.dom.document_slot() {
             return Err("cannot remove attribute on document node");
         }
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
+        let has_attr = state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_some_and(|n| n.attr(&name).is_some());
+        if has_attr
+            && let Some(node) = state.dom.get_mut(handle.slot)
             && node.remove_attr(&name)
         {
             state.dom_mutated = true;

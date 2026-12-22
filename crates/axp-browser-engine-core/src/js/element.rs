@@ -458,9 +458,13 @@ fn element_set_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         let h = with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
             check_string_limit(&name, limits.max_string_bytes, "attribute name")?;
             check_string_limit(&value, limits.max_string_bytes, "attribute value")?;
-            let Some(node) = dom.get_mut(handle.slot).filter(|n| {
-                n.generation == handle.generation && n.attr(&name) != Some(value.as_ref())
-            }) else {
+            if dom
+                .get(handle.slot)
+                .is_none_or(|n| n.attr(&name) == Some(value.as_ref()))
+            {
+                return EcmaResult::Ok(None);
+            }
+            let Some(node) = dom.get_mut(handle.slot) else {
                 return EcmaResult::Ok(None);
             };
             node.set_attr(&name, value.into_owned());
@@ -495,13 +499,16 @@ fn element_toggle_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
         .map(|v| vm.is_truthy(*v));
     let (present, changed) = with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
         check_string_limit(&name, limits.max_string_bytes, "attribute name")?;
-        let Some(node) = dom
-            .get_mut(handle.slot)
-            .filter(|n| n.generation == handle.generation)
-        else {
+        let Some(present) = dom.get(handle.slot).map(|n| n.attr(&name).is_some()) else {
             return EcmaResult::Ok((false, None));
         };
-        let add = force.unwrap_or_else(|| node.attr(&name).is_none());
+        let add = force.unwrap_or(!present);
+        if add == present {
+            return EcmaResult::Ok((add, None));
+        }
+        let Some(node) = dom.get_mut(handle.slot) else {
+            return EcmaResult::Ok((false, None));
+        };
         let did = set_presence_attr(node, &name, add);
         *mutated |= did;
         EcmaResult::Ok((add, did.then_some(handle)))
@@ -567,8 +574,8 @@ fn element_is_disabled(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 fn element_set_disabled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let disabled = arg_bool(vm, args, 0);
     with_live_node_mut(vm, this, |dom, mutated, _, _, handle| {
-        if let Some(node) = dom.get_mut(handle.slot)
-            && node.generation == handle.generation
+        if dom.get(handle.slot).is_some_and(|n| n.disabled != disabled)
+            && let Some(node) = dom.get_mut(handle.slot)
         {
             node.disabled = disabled;
             *mutated = true;
@@ -771,10 +778,10 @@ fn set_bool_attr(
 ) -> EcmaResult<JsValue> {
     let on = arg_bool(vm, args, 0);
     with_live_node_mut(vm, this, |dom, mutated, _, _, h| {
-        if let Some(n) = dom
-            .get_mut(h.slot)
-            .filter(|n| n.generation == h.generation && has_tag(n, tag))
-        {
+        let change = dom
+            .get(h.slot)
+            .is_some_and(|n| has_tag(n, tag) && n.attr(attr).is_some() != on);
+        if change && let Some(n) = dom.get_mut(h.slot) {
             *mutated |= set_presence_attr(n, attr, on);
         }
     })?;

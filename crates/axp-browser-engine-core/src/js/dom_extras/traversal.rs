@@ -112,18 +112,10 @@ fn handle_to_js_or_null(vm: &mut Vm, found: Option<ElementHandle>) -> EcmaResult
 pub(super) fn el_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     Ok(js_undef())
 }
-pub(super) fn el_get_scroll_top(
-    _vm: &mut Vm,
-    _this: JsValue,
-    _a: &[JsValue],
-) -> EcmaResult<JsValue> {
+pub(super) fn el_get_scroll_top(_: &mut Vm, _: JsValue, _: &[JsValue]) -> EcmaResult<JsValue> {
     Ok(js_num(0.0))
 }
-pub(super) fn el_set_scroll_top(
-    _vm: &mut Vm,
-    _this: JsValue,
-    _a: &[JsValue],
-) -> EcmaResult<JsValue> {
+pub(super) fn el_set_scroll_top(_: &mut Vm, _: JsValue, _: &[JsValue]) -> EcmaResult<JsValue> {
     Ok(js_undef())
 }
 
@@ -134,16 +126,20 @@ pub(super) fn el_get_checked(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
 
 pub(super) fn el_set_checked(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let checked = arg_bool(vm, args, 0);
-    with_live_handle_mut(vm, this, |state, handle| {
-        if let Some(n) = state.dom.get_mut(handle.slot)
-            && n.generation == handle.generation
+    with_live_handle_mut(vm, this, |st, h| {
+        let cur = st
+            .dom
+            .get(h.slot)
+            .is_some_and(|n| n.attr("checked").is_some());
+        if cur != checked
+            && let Some(n) = st.dom.get_mut(h.slot)
         {
             if checked {
                 n.set_attr("checked", String::new());
             } else {
                 n.remove_attr("checked");
             }
-            state.dom_mutated = true;
+            st.dom_mutated = true;
         }
     })?;
     Ok(js_undef())
@@ -184,12 +180,13 @@ fn dataset_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
         return Ok(js_bool(false));
     };
-    let attr = data_attr_key(&arg_str(vm, args, 1));
-    let val = arg_str(vm, args, 2);
+    let (attr, val) = (data_attr_key(&arg_str(vm, args, 1)), arg_str(vm, args, 2));
     with_doc_dom(vm, h.doc_id, |st| {
-        if let Some(n) = st.dom.get_mut(h.slot)
-            && n.generation == h.generation
-        {
+        let diff = st
+            .dom
+            .get_checked(h.slot, h.generation)
+            .is_some_and(|n| n.attr(&attr) != Some(&val));
+        if diff && let Some(n) = st.dom.get_mut(h.slot) {
             n.set_attr(&attr, val);
             st.dom_mutated = true;
         }

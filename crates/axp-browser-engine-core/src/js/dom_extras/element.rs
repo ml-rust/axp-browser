@@ -256,10 +256,14 @@ fn element_set_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     check_string_limit(&name, max_bytes, "attribute name")?;
     check_string_limit(&value, max_bytes, "attribute value")?;
     with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-            && node.attr(&name) != Some(value.as_ref())
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_none_or(|n| n.attr(&name) == Some(value.as_ref()))
         {
+            return;
+        }
+        if let Some(node) = state.dom.get_mut(handle.slot) {
             node.set_attr(&name, value.into_owned());
             state.dom_mutated = true;
         }
@@ -286,8 +290,14 @@ pub(crate) fn element_remove_attribute_node(
         if handle.slot == state.dom.document_slot() {
             return Err("cannot remove attribute on document node");
         }
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_none_or(|n| n.attr(&name).is_none())
+        {
+            return Ok(false);
+        }
         if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
             && node.remove_attr(&name)
         {
             state.dom_mutated = true;
