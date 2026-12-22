@@ -1,6 +1,6 @@
 //! Media autoplay policy evaluation and per-realm activation state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -117,10 +117,10 @@ pub struct AutoplayState {
     pub policy: AutoplayPolicy,
     /// Per-origin overrides (`origin -> PermissionDecision`).
     pub site_overrides: BTreeMap<String, PermissionDecision>,
-    /// Timestamp (ms since epoch) of the most recent transient user activation.
+    /// Monotonic ms since process clock initialization of the most recent transient user activation.
     pub last_user_activation_ms: Option<u64>,
     /// Recent blocked playback attempts as `(origin, media_src)`, bounded to [`MAX_BLOCKED_NOTICES`].
-    pub blocked_notices: Vec<(String, String)>,
+    pub blocked_notices: VecDeque<(String, String)>,
 }
 
 impl Default for AutoplayState {
@@ -137,7 +137,7 @@ impl AutoplayState {
             policy,
             site_overrides: BTreeMap::new(),
             last_user_activation_ms: None,
-            blocked_notices: Vec::new(),
+            blocked_notices: VecDeque::new(),
         }
     }
 
@@ -184,9 +184,10 @@ impl AutoplayState {
         media_src: impl Into<String>,
     ) {
         if self.blocked_notices.len() >= MAX_BLOCKED_NOTICES {
-            self.blocked_notices.remove(0);
+            self.blocked_notices.pop_front();
         }
-        self.blocked_notices.push((origin.into(), media_src.into()));
+        self.blocked_notices
+            .push_back((origin.into(), media_src.into()));
     }
 }
 

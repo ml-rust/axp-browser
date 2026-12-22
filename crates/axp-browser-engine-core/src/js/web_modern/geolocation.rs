@@ -28,6 +28,8 @@ const UNAVAILABLE_MSG: &str = "Geolocation position unavailable";
 pub(crate) struct GeolocationState {
     next_watch_id: u32,
     active_watches: BTreeSet<u32>,
+    next_request_id: u64,
+    pending_requests: Vec<u64>,
     page_url: Option<String>,
     cross_origin_iframe: bool,
 }
@@ -37,9 +39,36 @@ impl Default for GeolocationState {
         Self {
             next_watch_id: 1,
             active_watches: BTreeSet::new(),
+            next_request_id: 1,
+            pending_requests: Vec::new(),
             page_url: None,
             cross_origin_iframe: false,
         }
+    }
+}
+
+/// Clear all active geolocation watches and pending requests on navigation or unload.
+#[allow(dead_code)]
+pub(crate) fn clear_geolocation_watches(vm: &mut Vm) {
+    if let Some(state) = get_vm_data_mut::<GeolocationState>(vm) {
+        state.active_watches.clear();
+        state.pending_requests.clear();
+    }
+}
+
+/// Drain pending geolocation request IDs queued for host IPC dispatch.
+#[allow(dead_code)]
+pub(crate) fn take_pending_geo_requests(vm: &mut Vm) -> Vec<u64> {
+    get_vm_data_mut::<GeolocationState>(vm)
+        .map(|state| std::mem::take(&mut state.pending_requests))
+        .unwrap_or_default()
+}
+
+/// Mark a pending geolocation request as resolved when the host responds.
+#[allow(dead_code)]
+pub(crate) fn resolve_geo_response(vm: &mut Vm, request_id: u64) {
+    if let Some(state) = get_vm_data_mut::<GeolocationState>(vm) {
+        state.pending_requests.retain(|id| *id != request_id);
     }
 }
 
@@ -132,6 +161,14 @@ fn get_current_position(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     let error_cb = arg(args, 1);
     if !check_geo_allowed(vm, error_cb)? {
         return Ok(js_undef());
+    }
+    if let Some(state) = get_vm_data_mut::<GeolocationState>(vm) {
+        if state.pending_requests.len() >= MAX_GEOLOCATION_WATCHES {
+            state.pending_requests.remove(0);
+        }
+        let id = state.next_request_id;
+        state.next_request_id = state.next_request_id.wrapping_add(1).max(1);
+        state.pending_requests.push(id);
     }
     invoke_geo_error(vm, error_cb, GEO_POSITION_UNAVAILABLE, UNAVAILABLE_MSG)?;
     Ok(js_undef())
@@ -305,5 +342,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(realm.format_value(res), "8|0|2|true");
+    }
+
+    #[test]
+    fn tracks_pending_requests_and_clears_watches() {
+        let mut realm = setup(Some("https://example.com/"), false);
+        let _ = realm
+            .eval(
+                r#"
+                navigator.geolocation.getCurrentPosition(function() {}, function() {});
+                navigator.geolocation.watchPosition(function() {});
+            "#,
+            )
+            .unwrap();
+        let pending = take_pending_geo_requests(realm.vm_mut());
+        assert_eq!(pending, vec![1]);
+        assert!(take_pending_geo_requests(realm.vm_mut()).is_empty());
+
+        let _ = realm
+            .eval(r#"navigator.geolocation.getCurrentPosition(function() {}, function() {});"#)
+            .unwrap();
+        resolve_geo_response(realm.vm_mut(), 2);
+        assert!(take_pending_geo_requests(realm.vm_mut()).is_empty());
+
+        clear_geolocation_watches(realm.vm_mut());
+        let active = get_vm_data::<GeolocationState>(realm.vm_mut())
+            .map(|s| s.active_watches.len())
+            .unwrap_or(usize::MAX);
+        assert_eq!(active, 0);
     }
 }

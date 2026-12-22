@@ -2,7 +2,11 @@
 
 #[cfg(unix)]
 use axp_browser_ipc::SyncFramedTransport;
-use axp_browser_ipc::{FramedTransport, HostToRenderer, IpcError, RendererToHost, WireResponse};
+use axp_browser_ipc::{
+    FramedTransport, HostToRenderer, IpcError, RendererToHost, WirePermissionDecision,
+    WirePermissionKind, WireResponse,
+};
+use axp_browser_proto::PermissionDecision;
 
 use crate::error::CoreEngineError;
 
@@ -145,14 +149,6 @@ impl CoreRenderer {
                 frame_id,
                 selectors,
             } => self.set_cosmetic_rules(frame_id, selectors),
-            HostToRenderer::Close { tab_id } => {
-                self.frames.retain(|_, frame| frame.tab_id != tab_id);
-                self.subresources.clear();
-                if self.frames.is_empty() {
-                    self.image_cache.evict_all();
-                }
-                Ok(RendererToHost::Closed { tab_id })
-            }
             HostToRenderer::SubresourceHeaders {
                 stream_id,
                 status,
@@ -167,21 +163,48 @@ impl CoreRenderer {
                 bytes,
                 eof,
             } => Ok(self.handle_subresource_chunk(stream_id, seq, bytes, eof)),
-            HostToRenderer::GeolocationResponse { .. }
-            | HostToRenderer::PermissionPolicyUpdated { .. } => Ok(RendererToHost::ControlGenAck {
-                control_generation: self.live_control_generation,
-            }),
-            other => self.handle_bench_command_sync(other),
+            other => self.handle_aux_command_sync(other),
         };
 
         result.unwrap_or_else(error_to_reply)
     }
 
-    fn handle_bench_command_sync(
+    fn handle_aux_command_sync(
         &mut self,
         command: HostToRenderer,
     ) -> Result<RendererToHost, CoreEngineError> {
         match command {
+            HostToRenderer::Close { tab_id } => {
+                self.frames.retain(|_, frame| frame.tab_id != tab_id);
+                self.subresources.clear();
+                if self.frames.is_empty() {
+                    self.image_cache.evict_all();
+                }
+                Ok(RendererToHost::Closed { tab_id })
+            }
+            HostToRenderer::GeolocationResponse { request_id, result } => {
+                self.geolocation_responses.insert(request_id, result);
+                Ok(RendererToHost::ControlGenAck {
+                    control_generation: self.live_control_generation,
+                })
+            }
+            HostToRenderer::PermissionPolicyUpdated {
+                origin,
+                kind,
+                decision,
+            } => {
+                if kind == WirePermissionKind::Autoplay {
+                    let mapped = match decision {
+                        WirePermissionDecision::Allow => PermissionDecision::Allow,
+                        WirePermissionDecision::Deny => PermissionDecision::Deny,
+                        WirePermissionDecision::Prompt => PermissionDecision::Prompt,
+                    };
+                    self.autoplay_overrides.insert(origin, mapped);
+                }
+                Ok(RendererToHost::ControlGenAck {
+                    control_generation: self.live_control_generation,
+                })
+            }
             HostToRenderer::SetBenchMode { enabled } => Ok(self.set_bench_mode(enabled)),
             HostToRenderer::TickFrame {
                 frame_id,
