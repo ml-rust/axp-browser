@@ -58,8 +58,10 @@ impl TransferLimits {
 /// Sanitize an untrusted `Content-Disposition` filename.
 ///
 /// Strips directory components (`/`, `\`), traversal segments (`..`), NUL and
-/// control characters, and leading dots, then truncates safely to at most
-/// `MAX_FILENAME_BYTES` UTF-8 bytes.
+/// control characters, leading dots, and trailing dots/spaces. Prefixes Windows
+/// reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
+/// `LPT1`..`LPT9`, case-insensitive stem before the first `.`) with `_`, then
+/// truncates safely to at most `MAX_FILENAME_BYTES` UTF-8 bytes.
 pub fn sanitize_filename(raw: &str) -> Result<String, NetError> {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = base
@@ -67,12 +69,18 @@ pub fn sanitize_filename(raw: &str) -> Result<String, NetError> {
         .filter(|ch| !ch.is_control() && *ch != '\0')
         .collect();
     let without_traversal = cleaned.replace("..", "");
-    let trimmed = without_traversal.trim().trim_start_matches('.');
+    let trimmed = without_traversal
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' ']);
     if trimmed.is_empty() {
         return Err(NetError::EmptyFilename);
     }
 
     let mut out = String::new();
+    if is_windows_reserved_name(trimmed) {
+        out.push('_');
+    }
     for ch in trimmed.chars() {
         if out.len() + ch.len_utf8() > MAX_FILENAME_BYTES {
             break;
@@ -83,6 +91,18 @@ pub fn sanitize_filename(raw: &str) -> Result<String, NetError> {
         return Err(NetError::EmptyFilename);
     }
     Ok(out)
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = name
+        .split('.')
+        .next()
+        .map_or(name, |s| s.trim_end_matches(' '));
+    RESERVED.iter().any(|name| stem.eq_ignore_ascii_case(name))
 }
 
 /// Compute the lowercase hex SHA-256 digest for `bytes`.
@@ -117,6 +137,20 @@ mod tests {
             "hidden.step"
         );
         assert_eq!(sanitize_filename("..."), Err(NetError::EmptyFilename));
+        assert_eq!(sanitize_filename("... . "), Err(NetError::EmptyFilename));
+        assert_eq!(sanitize_filename("file.txt... ")?, "file.txt");
+        Ok(())
+    }
+
+    #[test]
+    fn sanitize_prefixes_windows_reserved_names() -> Result<(), NetError> {
+        assert_eq!(sanitize_filename("CON.txt")?, "_CON.txt");
+        assert_eq!(sanitize_filename("CON .txt")?, "_CON .txt");
+        assert_eq!(sanitize_filename("nul")?, "_nul");
+        assert_eq!(sanitize_filename("COM1")?, "_COM1");
+        assert_eq!(sanitize_filename("lpt9.tar.gz")?, "_lpt9.tar.gz");
+        assert_eq!(sanitize_filename("aux.")?, "_aux");
+        assert_eq!(sanitize_filename("console.txt")?, "console.txt");
         Ok(())
     }
 
