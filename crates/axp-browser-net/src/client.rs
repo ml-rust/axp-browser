@@ -117,6 +117,20 @@ impl NetworkRequest {
             cors_request_origin: None,
         }
     }
+
+    /// Build a `HEAD` request targeting `url` with empty headers and no body.
+    #[must_use]
+    pub fn head(url: impl Into<String>) -> Self {
+        Self {
+            method: Method::HEAD,
+            url: url.into(),
+            headers: Vec::new(),
+            body: None,
+            max_body_bytes: None,
+            cookie_context: None,
+            cors_request_origin: None,
+        }
+    }
 }
 
 /// Completed HTTP response returned by [`NetworkClient`].
