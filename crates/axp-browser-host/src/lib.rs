@@ -11,6 +11,7 @@ mod cli_bridge;
 mod compat_sidecar;
 mod control;
 mod cosmetic;
+mod downloads;
 mod error;
 mod frame_tree;
 mod har;
@@ -78,6 +79,11 @@ pub use control::{
     TakeoverPhase, host_protocol_version,
 };
 pub use cosmetic::cosmetic_rules_for_url;
+pub use downloads::{
+    DEFAULT_MAX_DOWNLOAD_BYTES, DownloadManager, DownloadManagerConfig, DownloadStore,
+    MAX_DOWNLOAD_HISTORY_ENTRIES, StoredDownload, allocate_unique_part_path,
+    apply_best_effort_quarantine, resolve_default_download_dir,
+};
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
 pub use har::{MAX_HAR_ENTRIES, export_har_1_2};
