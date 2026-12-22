@@ -55,6 +55,7 @@ pub(crate) enum PseudoClass {
     Where(Vec<Selector>),
     Not(Vec<Selector>),
     Has(Vec<RelativeSelector>),
+    Root,
     FirstChild,
     LastChild,
     Empty,
@@ -360,6 +361,10 @@ fn parse_pseudo_selector(
         Ok(Token::Ident(name)) => {
             let lower = name.to_ascii_lowercase();
             return match lower.as_str() {
+                "root" => {
+                    current.pseudos.push(PseudoClass::Root);
+                    Some((0, 1, 0))
+                }
                 "first-child" => {
                     current.pseudos.push(PseudoClass::FirstChild);
                     Some((0, 1, 0))

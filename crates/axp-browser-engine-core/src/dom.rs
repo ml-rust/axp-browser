@@ -154,6 +154,9 @@ pub struct SlabDom {
     live_count: usize,
     quirks_mode: QuirksMode,
     mutation_epoch: u64,
+    pub(crate) style_slots: Vec<u32>,
+    pub(crate) style_epoch: u64,
+    pub(crate) has_element_in_style: bool,
 }
 
 impl Default for SlabDom {
@@ -174,6 +177,9 @@ impl SlabDom {
             live_count: 0,
             quirks_mode: QuirksMode::NoQuirks,
             mutation_epoch: 0,
+            style_slots: Vec::new(),
+            style_epoch: 0,
+            has_element_in_style: false,
         };
         dom.document_slot = dom.alloc_slot(NodeKind::Document, Vec::new());
         dom
@@ -183,30 +189,6 @@ impl SlabDom {
     #[must_use]
     pub fn document_slot(&self) -> u32 {
         self.document_slot
-    }
-
-    /// Return `true` when `slot` is live and reachable from [`Self::document_slot`]
-    /// through parent / shadow-host links.
-    #[must_use]
-    pub fn is_connected(&self, slot: u32) -> bool {
-        let mut cur = slot;
-        let max_hops = self.slots.len().max(1);
-        for _ in 0..max_hops {
-            if cur == self.document_slot {
-                return true;
-            }
-            let Some(node) = self.get(cur) else {
-                return false;
-            };
-            cur = if node.parent != NO_NODE {
-                node.parent
-            } else if let Some(host) = node.shadow_host {
-                host
-            } else {
-                return false;
-            };
-        }
-        false
     }
 
     /// Return the number of live allocated nodes.
@@ -253,8 +235,12 @@ impl SlabDom {
     /// Return a mutable reference to the live slot at `slot_index`.
     #[must_use]
     pub fn get_mut(&mut self, slot_index: u32) -> Option<&mut NodeSlot> {
+        let affects_style = !self.style_slots.is_empty() && self.slot_affects_style(slot_index);
         let slot = self.slots.get_mut(slot_index as usize)?.as_mut()?;
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        if affects_style {
+            self.style_epoch = self.style_epoch.wrapping_add(1);
+        }
         Some(slot)
     }
 
@@ -267,6 +253,8 @@ impl SlabDom {
 
     /// Allocate a new node slot, reusing a freed slot and bumping its generation when available.
     pub fn alloc_slot(&mut self, kind: NodeKind, attrs: Vec<(String, String)>) -> u32 {
+        let is_style =
+            matches!(&kind, NodeKind::Element { tag } if tag.eq_ignore_ascii_case("style"));
         let disabled = attrs
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("disabled"));
@@ -301,6 +289,9 @@ impl SlabDom {
             shadow_host: None,
         });
         self.live_count = self.live_count.saturating_add(1);
+        if is_style {
+            self.register_style_slot(slot_index);
+        }
         self.bump_mutation_epoch();
         slot_index
     }
@@ -422,6 +413,7 @@ impl SlabDom {
     }
 
     fn insert_child_at(&mut self, parent: u32, child: u32, pos: usize) {
+        self.note_child_inserted_for_style(parent, child);
         let Some(parent_slot) = self.get_mut(parent) else {
             return;
         };
@@ -484,6 +476,7 @@ impl SlabDom {
             }
         }
         if !children.is_empty() {
+            self.note_children_cleared_for_style(parent);
             self.bump_mutation_epoch();
         }
         children
@@ -505,6 +498,7 @@ impl SlabDom {
             else {
                 continue;
             };
+            self.note_slot_removed_for_style(&slot, slot_index);
             if let Some(sr) = slot.shadow_root {
                 stack.push(sr);
             }

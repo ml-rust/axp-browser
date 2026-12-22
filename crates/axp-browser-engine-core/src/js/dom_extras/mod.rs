@@ -4,6 +4,7 @@
 //! `console` methods).
 
 mod attributes;
+mod computed_style;
 mod element;
 mod media_query;
 mod node_ops;
@@ -11,6 +12,7 @@ mod style;
 mod traversal;
 mod window;
 
+pub(crate) use computed_style::invalidate_computed_style_cache;
 pub(crate) use element::{attach_extra_element_apis, element_append, element_remove_child};
 pub(crate) use media_query::{current_media_env, evict_doc_media_queries};
 #[cfg(test)]
@@ -24,5 +26,5 @@ pub(crate) use style::evict_doc_style_proxies;
 pub(crate) use traversal::{el_get_child_nodes, evict_doc_dataset_proxies};
 pub(crate) use window::{
     document_create_element_ns, document_get_document_element, format_console_arg,
-    install_console_extras, install_window_extras, invalidate_computed_style_cache,
+    install_console_extras, install_window_extras,
 };

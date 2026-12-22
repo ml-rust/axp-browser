@@ -19,17 +19,17 @@ use super::types::{
     ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, Length, StyleRule,
 };
 
-struct CascadeContext<'a> {
-    rules: &'a [StyleRule],
-    rule_set: &'a RuleSet,
-    properties: &'a PropertyRegistry,
-    state: &'a InteractionState,
-    env: &'a MediaEnv,
+pub(super) struct CascadeContext<'a> {
+    pub(super) rules: &'a [StyleRule],
+    pub(super) rule_set: &'a RuleSet,
+    pub(super) properties: &'a PropertyRegistry,
+    pub(super) state: &'a InteractionState,
+    pub(super) env: &'a MediaEnv,
 }
 
 #[derive(Default)]
-struct CascadeScratch {
-    rule_scratch: RuleScratch,
+pub(super) struct CascadeScratch {
+    pub(super) rule_scratch: RuleScratch,
     matched_rules: Vec<usize>,
     normal_sheet: Vec<(NormalSortKey, usize, usize)>,
     important_sheet: Vec<(ImportantSortKey, usize, usize)>,
@@ -92,9 +92,8 @@ fn compute_styles_with_state_and_extra(
     let mut layers = LayerRegistry::default();
     let mut properties = PropertyRegistry::new();
     let mut next_order = 0usize;
-    let mut style_texts = Vec::new();
     let env_key = media_env_key(env);
-    collect_style_texts(dom, dom.document_slot(), &mut style_texts, 0);
+    let style_texts = super::single_style::collect_style_texts_fast(dom);
     for css in style_texts
         .iter()
         .map(String::as_str)
@@ -180,25 +179,6 @@ fn apply_cosmetic_walk(
     }
     for &child in &slot.children {
         apply_cosmetic_walk(dom, child, parsed, styles, depth.saturating_add(1));
-    }
-}
-
-fn collect_style_texts(dom: &SlabDom, slot_idx: u32, out: &mut Vec<String>, depth: usize) {
-    if depth > 256 {
-        return;
-    }
-    let Some(slot) = dom.get(slot_idx) else {
-        return;
-    };
-    if slot
-        .tag()
-        .is_some_and(|tag| tag.eq_ignore_ascii_case("style"))
-    {
-        out.push(dom.text_content(slot_idx));
-        return;
-    }
-    for &child in &slot.children {
-        collect_style_texts(dom, child, out, depth.saturating_add(1));
     }
 }
 
@@ -295,7 +275,7 @@ fn walk_cascade(
     }
 }
 
-fn text_child_style(parent_style: &ComputedStyle) -> ComputedStyle {
+pub(super) fn text_child_style(parent_style: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         display: Display::Inline,
         visibility: parent_style.visibility,
@@ -310,7 +290,7 @@ fn text_child_style(parent_style: &ComputedStyle) -> ComputedStyle {
     }
 }
 
-fn compute_container_size(
+pub(super) fn compute_container_size(
     style: &ComputedStyle,
     env: &MediaEnv,
     containers: &[ContainerSize],
@@ -357,7 +337,7 @@ fn important_sort_key(rule: &StyleRule) -> ImportantSortKey {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_element_style(
+pub(super) fn resolve_element_style(
     dom: &SlabDom,
     slot: &NodeSlot,
     tag: &str,

@@ -5,9 +5,111 @@ use html5ever::driver::parse_fragment_for_element;
 use html5ever::tendril::TendrilSink;
 use markup5ever::{LocalName, Namespace, QualName};
 
-use crate::dom::{DomHandle, NO_NODE, NodeKind, ShadowMode, SlabDom, SlabDomSink};
+use crate::dom::{DomHandle, NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom, SlabDomSink};
 
 impl SlabDom {
+    /// Return `true` when `slot` is live and reachable from [`Self::document_slot`]
+    /// through parent / shadow-host links.
+    #[must_use]
+    pub fn is_connected(&self, slot: u32) -> bool {
+        let mut cur = slot;
+        let max_hops = self.slot_capacity().max(1);
+        for _ in 0..max_hops {
+            if cur == self.document_slot() {
+                return true;
+            }
+            let Some(node) = self.get(cur) else {
+                return false;
+            };
+            cur = if node.parent != NO_NODE {
+                node.parent
+            } else if let Some(host) = node.shadow_host {
+                host
+            } else {
+                return false;
+            };
+        }
+        false
+    }
+
+    /// Return the slot indices of all live `<style>` elements in this DOM.
+    #[must_use]
+    pub fn style_slots(&self) -> &[u32] {
+        &self.style_slots
+    }
+
+    /// Return the monotonic stylesheet mutation epoch incremented when `<style>`
+    /// elements or their descendants are created, removed, or mutated.
+    #[must_use]
+    pub fn style_epoch(&self) -> u64 {
+        self.style_epoch
+    }
+
+    pub(crate) fn slot_affects_style(&self, slot_index: u32) -> bool {
+        let Some(slot) = self.get(slot_index) else {
+            return false;
+        };
+        if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
+            return true;
+        }
+        if slot.parent == NO_NODE {
+            return false;
+        }
+        if self
+            .get(slot.parent)
+            .is_some_and(|p| p.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")))
+        {
+            return true;
+        }
+        if !self.has_element_in_style {
+            return false;
+        }
+        let mut cur = slot.parent;
+        let mut hops = 0usize;
+        while cur != NO_NODE && hops < 256 {
+            let Some(node) = self.get(cur) else {
+                return false;
+            };
+            if node.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
+                return true;
+            }
+            cur = node.parent;
+            hops = hops.saturating_add(1);
+        }
+        false
+    }
+
+    pub(crate) fn register_style_slot(&mut self, slot_index: u32) {
+        self.style_slots.push(slot_index);
+        self.style_epoch = self.style_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn note_child_inserted_for_style(&mut self, parent: u32, child: u32) {
+        if !self.style_slots.is_empty()
+            && self
+                .get(parent)
+                .is_some_and(|p| p.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")))
+            && self
+                .get(child)
+                .is_some_and(|c| matches!(c.kind, NodeKind::Element { .. }))
+        {
+            self.has_element_in_style = true;
+        }
+    }
+
+    pub(crate) fn note_children_cleared_for_style(&mut self, parent: u32) {
+        if !self.style_slots.is_empty() && self.slot_affects_style(parent) {
+            self.style_epoch = self.style_epoch.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn note_slot_removed_for_style(&mut self, slot: &NodeSlot, slot_index: u32) {
+        if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
+            self.style_slots.retain(|&s| s != slot_index);
+            self.style_epoch = self.style_epoch.wrapping_add(1);
+        }
+    }
+
     /// Return the value of attribute `name` on `slot_index`.
     #[must_use]
     pub fn attr(&self, slot_index: u32, name: &str) -> Option<&str> {

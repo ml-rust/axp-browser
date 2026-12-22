@@ -1,0 +1,723 @@
+//! `window.getComputedStyle` implementation with two-tier stylesheet and per-element caching.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use ecmar::heap::{HeapObject, JsProxy};
+use ecmar::{EcmaResult, HostData, JsValue, Vm};
+
+use crate::css::{
+    Color, ColorScheme, CompiledStylesheet, ComputedStyle, Display, FlexDirection, FlexWrap,
+    GridTrack, InteractionState, JustifyContent, Length, Position, Visibility,
+};
+use crate::dom::{NO_NODE, SlabDom};
+use crate::js::cssom_sheet::active_adopted_css_for_doc;
+use crate::js::ecmar_rt::{
+    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop, get_this_data,
+    get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_num, js_str, js_undef,
+    set_vm_data,
+};
+use crate::js::element::{ElementHandle, read_handle_from_value};
+use crate::js::iframe::with_doc_dom;
+
+use super::media_query::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, current_media_env};
+
+const MAX_TOPOLOGY_HOPS: usize = 256;
+
+struct ComputedStyleData {
+    props: HashMap<String, String>,
+    ordered_keys: Vec<String>,
+}
+
+impl HostData for ComputedStyleData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone)]
+struct CachedElementStyle {
+    style: ComputedStyle,
+    custom_props: Option<Arc<HashMap<String, String>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StylesheetCacheKey {
+    doc_id: Option<u32>,
+    viewport_w: u32,
+    viewport_h: u32,
+    color_scheme: ColorScheme,
+    adopted_hash: u64,
+    style_epoch: u64,
+    style_topology_hash: u64,
+}
+
+struct ComputedStyleCache {
+    valid: bool,
+    key: StylesheetCacheKey,
+    compiled: CompiledStylesheet,
+    mutation_epoch: u64,
+    element_styles: HashMap<u32, CachedElementStyle>,
+}
+
+enum CacheUpdate {
+    None,
+    InsertElement {
+        mutation_epoch: u64,
+        slot: u32,
+        entry: CachedElementStyle,
+    },
+    ReplaceCache(ComputedStyleCache),
+}
+
+/// Invalidate the cached computed styles if cached for child iframe `doc_id`.
+pub(crate) fn invalidate_computed_style_cache(vm: &mut Vm, doc_id: u32) {
+    if let Some(cache) = get_vm_data_mut::<ComputedStyleCache>(vm)
+        && cache.key.doc_id == Some(doc_id)
+    {
+        cache.valid = false;
+        cache.element_styles.clear();
+    }
+}
+
+/// Implementation of `window.getComputedStyle(element)`.
+pub(super) fn window_get_computed_style(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let data = match read_handle_from_value(vm, arg(args, 0)) {
+        Some(handle) => resolve_computed_style_data(vm, &handle),
+        None => ComputedStyleData {
+            props: HashMap::new(),
+            ordered_keys: Vec::new(),
+        },
+    };
+    let len = data.ordered_keys.len() as f64;
+    let obj = install_host_data_object(vm, vm.object_proto(), data)?;
+    define_readonly_prop(vm, obj, "length", js_num(len))?;
+    define_method(
+        vm,
+        obj,
+        "getPropertyValue",
+        Box::new(computed_get_property_value),
+    )?;
+    define_method(vm, obj, "item", Box::new(computed_item))?;
+    define_method(vm, obj, "setProperty", Box::new(computed_noop))?;
+    define_method(vm, obj, "removeProperty", Box::new(empty_str))?;
+    let handler = alloc_object(vm)?;
+    define_method(vm, handler, "get", Box::new(computed_proxy_get))?;
+    define_method(vm, handler, "set", Box::new(|_, _, _| Ok(js_bool(false))))?;
+    let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
+        target: JsValue::from_handle(obj),
+        handler: JsValue::from_handle(handler),
+        revoked: false,
+    }))?;
+    Ok(JsValue::from_handle(proxy))
+}
+
+fn computed_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_undef())
+}
+
+fn empty_str(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    js_str(vm, "")
+}
+
+fn computed_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let Some(target_obj) = target.as_handle() else {
+        return Ok(js_undef());
+    };
+    let prop_str = arg_str(vm, args, 1);
+    if matches!(
+        prop_str.as_str(),
+        "getPropertyValue" | "item" | "length" | "setProperty" | "removeProperty"
+    ) {
+        return get_prop(vm, target_obj, &prop_str);
+    }
+    js_str(vm, &lookup_computed_prop(vm, target, &prop_str))
+}
+
+fn computed_get_property_value(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    js_str(vm, &lookup_computed_prop(vm, this, &arg_str(vm, args, 0)))
+}
+
+fn unwrap_computed_target(vm: &Vm, val: JsValue) -> JsValue {
+    if let Some(h) = val.as_handle()
+        && let Some(HeapObject::Proxy(p)) = vm.heap.get(h)
+    {
+        return p.target;
+    }
+    val
+}
+
+fn computed_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = unwrap_computed_target(vm, this);
+    let idx = vm.to_number(arg(args, 0));
+    let key = if idx.is_finite() && idx >= 0.0 {
+        get_this_data::<ComputedStyleData>(vm, target)
+            .and_then(|d| d.ordered_keys.get(idx as usize))
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    js_str(vm, &key)
+}
+
+fn lookup_computed_prop(vm: &Vm, target: JsValue, raw_name: &str) -> String {
+    let actual = unwrap_computed_target(vm, target);
+    let Some(data) = get_this_data::<ComputedStyleData>(vm, actual) else {
+        return String::new();
+    };
+    let key = if raw_name.starts_with("--") {
+        raw_name.to_owned()
+    } else {
+        camel_to_kebab(raw_name)
+    };
+    data.props.get(&key).cloned().unwrap_or_default()
+}
+
+fn hash_adopted_styles(adopted: &[String]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    adopted.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_style_topology(dom: &SlabDom) -> u64 {
+    let style_slots = dom.style_slots();
+    let mut hasher = DefaultHasher::new();
+    style_slots.len().hash(&mut hasher);
+    let doc_slot = dom.document_slot();
+    for &slot_idx in style_slots {
+        let mut cur = slot_idx;
+        let mut hops = 0usize;
+        while cur != NO_NODE && hops <= MAX_TOPOLOGY_HOPS {
+            let Some(node) = dom.get(cur) else {
+                break;
+            };
+            cur.hash(&mut hasher);
+            node.prev_sibling.hash(&mut hasher);
+            if cur == doc_slot {
+                break;
+            }
+            cur = node.parent;
+            hops = hops.saturating_add(1);
+        }
+        cur.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedStyleData {
+    let env = current_media_env(vm);
+    let adopted = active_adopted_css_for_doc(vm, handle.doc_id);
+    let adopted_hash = hash_adopted_styles(&adopted);
+    let resolved = with_doc_dom(vm, handle.doc_id, |state| {
+        let dom = &state.dom;
+        let node = dom.get_checked(handle.slot, handle.generation)?;
+        let mutation_epoch = dom.mutation_epoch();
+        let key = StylesheetCacheKey {
+            doc_id: handle.doc_id,
+            viewport_w: env.viewport_width.to_bits(),
+            viewport_h: env.viewport_height.to_bits(),
+            color_scheme: env.color_scheme,
+            adopted_hash,
+            style_epoch: dom.style_epoch(),
+            style_topology_hash: hash_style_topology(dom),
+        };
+        let state_ref = InteractionState::default();
+        if let Some(c) = get_vm_data::<ComputedStyleCache>(vm)
+            && c.valid
+            && c.key == key
+        {
+            if c.mutation_epoch == mutation_epoch
+                && let Some(cached) = c.element_styles.get(&handle.slot)
+            {
+                let data = serialize_for_node(
+                    &cached.style,
+                    node.attr("width"),
+                    node.attr("height"),
+                    cached.custom_props.as_deref(),
+                );
+                return Some((data, CacheUpdate::None));
+            }
+            let (style, custom_props) =
+                c.compiled
+                    .resolve_element_with_custom_props(dom, handle.slot, &state_ref)?;
+            let data = serialize_for_node(
+                &style,
+                node.attr("width"),
+                node.attr("height"),
+                custom_props.as_deref(),
+            );
+            return Some((
+                data,
+                CacheUpdate::InsertElement {
+                    mutation_epoch,
+                    slot: handle.slot,
+                    entry: CachedElementStyle {
+                        style,
+                        custom_props,
+                    },
+                },
+            ));
+        }
+
+        let extra: Vec<&str> = adopted.iter().map(String::as_str).collect();
+        let compiled = CompiledStylesheet::compile(dom, &env, &extra);
+        let (style, custom_props) =
+            compiled.resolve_element_with_custom_props(dom, handle.slot, &state_ref)?;
+        let data = serialize_for_node(
+            &style,
+            node.attr("width"),
+            node.attr("height"),
+            custom_props.as_deref(),
+        );
+        let mut element_styles = HashMap::with_capacity(16);
+        element_styles.insert(
+            handle.slot,
+            CachedElementStyle {
+                style,
+                custom_props,
+            },
+        );
+        let cache = ComputedStyleCache {
+            valid: true,
+            key,
+            compiled,
+            mutation_epoch,
+            element_styles,
+        };
+        Some((data, CacheUpdate::ReplaceCache(cache)))
+    });
+
+    match resolved.ok().flatten() {
+        Some((data, update)) => {
+            apply_cache_update(vm, update);
+            data
+        }
+        None => ComputedStyleData {
+            props: HashMap::new(),
+            ordered_keys: Vec::new(),
+        },
+    }
+}
+
+fn apply_cache_update(vm: &mut Vm, update: CacheUpdate) {
+    match update {
+        CacheUpdate::None => {}
+        CacheUpdate::InsertElement {
+            mutation_epoch,
+            slot,
+            entry,
+        } => {
+            if let Some(cache) = get_vm_data_mut::<ComputedStyleCache>(vm) {
+                if cache.mutation_epoch != mutation_epoch {
+                    cache.element_styles.clear();
+                    cache.mutation_epoch = mutation_epoch;
+                }
+                cache.element_styles.insert(slot, entry);
+            }
+        }
+        CacheUpdate::ReplaceCache(cache) => set_vm_data(vm, cache),
+    }
+}
+
+fn serialize_for_node(
+    style: &ComputedStyle,
+    width_attr: Option<&str>,
+    height_attr: Option<&str>,
+    custom_props: Option<&HashMap<String, String>>,
+) -> ComputedStyleData {
+    let rw = resolve_axis_length(style.width, width_attr, DEFAULT_VIEWPORT_WIDTH);
+    let rh = resolve_axis_length(style.height, height_attr, DEFAULT_VIEWPORT_HEIGHT);
+    serialize_computed_style(style, rw, rh, custom_props)
+}
+
+fn serialize_computed_style(
+    s: &ComputedStyle,
+    resolved_width: String,
+    resolved_height: String,
+    custom_props: Option<&HashMap<String, String>>,
+) -> ComputedStyleData {
+    let mut props = HashMap::new();
+    let mut ordered_keys = Vec::new();
+    let mut push = |k: &str, v: String| {
+        ordered_keys.push(k.to_owned());
+        props.insert(k.to_owned(), v);
+    };
+    lookup_box_style_prop(s, resolved_width, resolved_height, &mut push);
+    for (k, v) in [
+        ("margin-top", s.margin.top),
+        ("margin-right", s.margin.right),
+        ("margin-bottom", s.margin.bottom),
+        ("margin-left", s.margin.left),
+        ("padding-top", s.padding.top),
+        ("padding-right", s.padding.right),
+        ("padding-bottom", s.padding.bottom),
+        ("padding-left", s.padding.left),
+        ("border-width", s.border_width),
+        ("border-top-width", s.border_width),
+        ("border-right-width", s.border_width),
+        ("border-bottom-width", s.border_width),
+        ("border-left-width", s.border_width),
+        ("border-radius", s.border_radius),
+        ("gap", s.gap),
+        ("row-gap", s.row_gap),
+        ("column-gap", s.column_gap),
+    ] {
+        push(k, format_px(v));
+    }
+    lookup_flex_grid_style_prop(s, &mut push);
+    if let Some(custom) = custom_props {
+        for (k, v) in custom {
+            push(k, v.clone());
+        }
+    }
+    ComputedStyleData {
+        props,
+        ordered_keys,
+    }
+}
+
+fn lookup_box_style_prop(
+    s: &ComputedStyle,
+    resolved_width: String,
+    resolved_height: String,
+    push: &mut impl FnMut(&str, String),
+) {
+    push(
+        "display",
+        match s.display {
+            Display::None => "none",
+            Display::Block => "block",
+            Display::Inline => "inline",
+            Display::Flex => "flex",
+            Display::Grid => "grid",
+            Display::Table => "table",
+            Display::TableRow => "table-row",
+            Display::TableCell => "table-cell",
+        }
+        .to_owned(),
+    );
+    push(
+        "visibility",
+        if s.visibility == Visibility::Hidden {
+            "hidden"
+        } else {
+            "visible"
+        }
+        .to_owned(),
+    );
+    push("opacity", format_num(s.opacity));
+    push(
+        "position",
+        match s.position {
+            Position::Static => "static",
+            Position::Relative => "relative",
+            Position::Absolute => "absolute",
+            Position::Fixed => "fixed",
+            Position::Sticky => "sticky",
+        }
+        .to_owned(),
+    );
+    push(
+        "z-index",
+        s.z_index
+            .map_or_else(|| "auto".to_owned(), |z| z.to_string()),
+    );
+    push(
+        "color",
+        s.color
+            .map_or_else(|| "rgb(0, 0, 0)".to_owned(), format_color),
+    );
+    push(
+        "background-color",
+        s.background
+            .map_or_else(|| "rgba(0, 0, 0, 0)".to_owned(), format_color),
+    );
+    push("width", resolved_width);
+    push("height", resolved_height);
+    push("max-width", format_max_length(s.max_width));
+    push("max-height", format_max_length(s.max_height));
+    push("box-sizing", "content-box".to_owned());
+    push("top", format_length(s.top));
+    push("left", format_length(s.left));
+    push("font-size", format_px(s.font_size));
+    push("font-family", s.font_family.clone().unwrap_or_default());
+    push("font-weight", s.font_weight.to_string());
+    push(
+        "font-style",
+        if s.font_italic { "italic" } else { "normal" }.to_owned(),
+    );
+}
+
+fn lookup_flex_grid_style_prop(s: &ComputedStyle, push: &mut impl FnMut(&str, String)) {
+    if let Some(bc) = s.border_color {
+        push("border-color", format_color(bc));
+    }
+    push(
+        "overflow",
+        if s.overflow_hidden {
+            "hidden"
+        } else {
+            "visible"
+        }
+        .to_owned(),
+    );
+    push(
+        "pointer-events",
+        if s.pointer_events_none {
+            "none"
+        } else {
+            "auto"
+        }
+        .to_owned(),
+    );
+    push(
+        "flex-direction",
+        match s.flex_direction {
+            FlexDirection::Row => "row",
+            FlexDirection::Column => "column",
+            FlexDirection::RowReverse => "row-reverse",
+            FlexDirection::ColumnReverse => "column-reverse",
+        }
+        .to_owned(),
+    );
+    push(
+        "flex-wrap",
+        if s.flex_wrap == FlexWrap::Wrap {
+            "wrap"
+        } else {
+            "nowrap"
+        }
+        .to_owned(),
+    );
+    push(
+        "justify-content",
+        match s.justify_content {
+            JustifyContent::FlexStart => "flex-start",
+            JustifyContent::Center => "center",
+            JustifyContent::FlexEnd => "flex-end",
+            JustifyContent::SpaceBetween => "space-between",
+            JustifyContent::SpaceAround => "space-around",
+            JustifyContent::SpaceEvenly => "space-evenly",
+        }
+        .to_owned(),
+    );
+    push("flex-grow", format_num(s.flex_grow));
+    push("flex-shrink", format_num(s.flex_shrink));
+    push(
+        "grid-template-columns",
+        format_grid_tracks(s.grid_template_columns()),
+    );
+    push(
+        "grid-template-rows",
+        format_grid_tracks(s.grid_template_rows()),
+    );
+}
+
+fn format_color(c: Color) -> String {
+    if c.a == 255 {
+        format!("rgb({}, {}, {})", c.r, c.g, c.b)
+    } else {
+        format!(
+            "rgba({}, {}, {}, {})",
+            c.r,
+            c.g,
+            c.b,
+            format_num(f32::from(c.a) / 255.0)
+        )
+    }
+}
+
+fn resolve_axis_length(len: Length, attr_val: Option<&str>, default_px: f64) -> String {
+    match len {
+        Length::Auto => {
+            let px = attr_val
+                .and_then(|raw| raw.trim().trim_end_matches("px").trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(default_px as f32);
+            format_px(px)
+        }
+        other => format_length(other),
+    }
+}
+
+fn format_max_length(l: Length) -> String {
+    match l {
+        Length::Auto => "none".to_owned(),
+        other => format_length(other),
+    }
+}
+
+fn format_length(l: Length) -> String {
+    match l {
+        Length::Auto => "auto".to_owned(),
+        Length::Px(px) => format_px(px),
+        Length::Percent(pct) => format!("{}%", format_num(pct)),
+        Length::Calc { px, pct } => format!("calc({}% + {}px)", format_num(pct), format_num(px)),
+    }
+}
+
+fn format_px(n: f32) -> String {
+    format!("{}px", format_num(n))
+}
+
+fn format_num(n: f32) -> String {
+    if !n.is_finite() {
+        return "0".to_owned();
+    }
+    let rounded = (n * 1000.0).round() / 1000.0;
+    if (rounded - rounded.trunc()).abs() < 1e-6 {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{rounded:.3}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+
+fn format_grid_tracks(tracks: &[GridTrack]) -> String {
+    if tracks.is_empty() {
+        return "none".to_owned();
+    }
+    tracks
+        .iter()
+        .map(|t| match *t {
+            GridTrack::Px(px) => format_px(px),
+            GridTrack::Fr(fr) => format!("{}fr", format_num(fr)),
+            GridTrack::Auto => "auto".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn camel_to_kebab(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
+    use std::rc::Rc;
+
+    use ecmar::Realm;
+
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::cssom_sheet::install_cssom_and_geometry_apis;
+    use crate::js::dom_bridge::{DomBridgeState, install_dom_globals};
+    use crate::js::ecmar_rt::make_vm_config;
+    use crate::js::element::dom_prototypes;
+
+    fn setup_realm(html: &str) -> (Realm, Rc<RefCell<DomBridgeState>>) {
+        let dom = parse_html_chunked(html);
+        let state = Rc::new(RefCell::new(DomBridgeState::new(
+            dom,
+            JsLimits::default(),
+            Some("http://127.0.0.1:8080/".to_owned()),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        )));
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None)).unwrap();
+        let vm = realm.vm_mut();
+        let window = install_dom_globals(vm, Rc::clone(&state)).unwrap();
+        let doc = vm
+            .get_global("document")
+            .and_then(|v| v.as_handle())
+            .unwrap();
+        let el_proto = dom_prototypes(vm).unwrap().element_proto;
+        install_cssom_and_geometry_apis(vm, window, doc, el_proto).unwrap();
+        (realm, state)
+    }
+
+    #[test]
+    fn get_computed_style_on_2000_node_dom_tracks_mutations_and_custom_props() {
+        let mut html = String::from(
+            r#"<!doctype html><html><head><style id="main-style">
+                :root { --foo: #112233; --pad: 12px; }
+                .row { color: var(--foo); padding-left: var(--pad); }
+                .row.active { color: #aa0000; --foo: #aa0000; display: flex; }
+            </style></head><body><div id="list">"#,
+        );
+        for i in 0..2_000 {
+            let _ = write!(html, r#"<div id="n{i}" class="row">item {i}</div>"#);
+        }
+        html.push_str("</div></body></html>");
+
+        let (mut realm, _state) = setup_realm(&html);
+        let out = realm
+            .eval(
+                r##"
+                var target = document.getElementById("n1999");
+                var cs1 = window.getComputedStyle(target);
+                var cs1Repeat = window.getComputedStyle(target);
+                var before = [
+                    cs1.color,
+                    cs1.paddingLeft,
+                    cs1.display,
+                    cs1.getPropertyValue("--foo"),
+                    cs1Repeat.color === cs1.color,
+                ].join("|");
+
+                // Mutate DOM without touching <style>
+                var extra = document.createElement("div");
+                extra.className = "row";
+                document.getElementById("list").appendChild(extra);
+                target.className = "row active";
+                target.style.paddingLeft = "20px";
+
+                var cs2 = window.getComputedStyle(target);
+                var afterDomMutation = [
+                    cs2.color,
+                    cs2.paddingLeft,
+                    cs2.display,
+                    cs2.getPropertyValue("--foo"),
+                ].join("|");
+
+                // Mutate <style> textContent and verify stylesheet cache invalidates
+                document.getElementById("main-style").textContent =
+                    ":root { --foo: #004488; --pad: 16px; } .row.active { color: #004488; --foo: #004488; display: grid; }";
+                var cs3 = window.getComputedStyle(target);
+                var afterStyleMutation = [
+                    cs3.color,
+                    cs3.display,
+                    cs3.getPropertyValue("--foo"),
+                ].join("|");
+
+                before + "||" + afterDomMutation + "||" + afterStyleMutation;
+                "##,
+            )
+            .unwrap();
+        assert_eq!(
+            realm.format_value(out),
+            "rgb(17, 34, 51)|12px|block|#112233|true||rgb(170, 0, 0)|20px|flex|#aa0000||rgb(0, 68, 136)|grid|#004488"
+        );
+    }
+}

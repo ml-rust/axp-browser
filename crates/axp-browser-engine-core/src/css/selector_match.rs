@@ -303,6 +303,13 @@ fn pseudo_matches(
         PseudoClass::Has(rel_list) => rel_list.iter().any(|rel| {
             matches_has_relative(dom, slot.slot_index, rel, state, depth + 1, remaining_steps)
         }),
+        PseudoClass::Root => {
+            matches!(slot.kind, NodeKind::Element { .. })
+                && slot.parent != NO_NODE
+                && dom
+                    .get(slot.parent)
+                    .is_some_and(|p| matches!(p.kind, NodeKind::Document))
+        }
         PseudoClass::FirstChild => {
             slot.parent != NO_NODE && prev_element_sibling(dom, slot.slot_index).is_none()
         }

@@ -11,6 +11,7 @@ mod property_registry;
 mod rule_index;
 mod selector;
 mod selector_match;
+mod single_style;
 mod style_map;
 mod types;
 mod values;
@@ -31,6 +32,7 @@ pub use property_registry::{
 pub(crate) use selector::{
     Selector, SelectorList, parse_selector_list_strict, selector_list_matches,
 };
+pub use single_style::{CompiledStylesheet, compute_single_element_style};
 pub use style_map::StyleMap;
 pub use types::{
     AlignItems, BorderRadii, BoxEdges, BoxShadow, Color, ComputedStyle, Display, FlexDirection,
