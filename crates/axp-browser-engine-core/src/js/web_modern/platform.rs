@@ -7,8 +7,9 @@ use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
-    dom_exception, get_prop, get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object,
-    js_null, js_num, js_str, js_undef, make_resolved_promise, set_prop, type_error,
+    dom_exception, get_prop, get_this_data, get_this_data_mut, get_vm_data, get_vm_data_mut,
+    install_host_data_object, js_null, js_num, js_str, js_undef, make_resolved_promise, set_prop,
+    type_error,
 };
 use crate::storage_engine::{OpfsDirectory, OpfsRoot, OpfsSyncAccessHandle};
 
@@ -165,6 +166,18 @@ impl HostData for BcData {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(onmessage) = self.onmessage.try_borrow()
+            && let Some(cb) = *onmessage
+        {
+            visitor(cb);
+        }
+        if let Ok(listeners) = self.listeners.try_borrow() {
+            for &cb in listeners.iter() {
+                visitor(cb);
+            }
+        }
+    }
 }
 
 pub(super) fn broadcast_channel_ctor(
@@ -197,10 +210,11 @@ pub(super) fn broadcast_channel_ctor(
                 .unwrap_or_else(js_null))
         })),
         Some(Box::new(|vm, this, args| {
-            let d = get_this_data::<BcData>(vm, this)
-                .ok_or_else(|| type_error("invalid BroadcastChannel"))?;
             let v = arg(args, 0);
-            *d.onmessage.borrow_mut() = is_callable(v).then_some(v);
+            let next = is_callable(v).then_some(v);
+            let d = get_this_data_mut::<BcData>(vm, this)
+                .ok_or_else(|| type_error("invalid BroadcastChannel"))?;
+            *d.onmessage.borrow_mut() = next;
             Ok(v)
         })),
     )?;
@@ -228,13 +242,14 @@ pub(super) fn broadcast_channel_ctor(
         obj,
         "addEventListener",
         Box::new(|vm, this, args| {
+            let cb = arg(args, 1);
             if arg_str(vm, args, 0) == "message"
-                && is_callable(arg(args, 1))
-                && let Some(d) = get_this_data::<BcData>(vm, this)
+                && is_callable(cb)
+                && let Some(d) = get_this_data_mut::<BcData>(vm, this)
             {
                 let mut l = d.listeners.borrow_mut();
                 if l.len() < MAX_BC_LISTENERS {
-                    l.push(arg(args, 1));
+                    l.push(cb);
                 }
             }
             Ok(js_undef())
@@ -245,8 +260,9 @@ pub(super) fn broadcast_channel_ctor(
         obj,
         "removeEventListener",
         Box::new(|vm, this, args| {
-            if let Some(d) = get_this_data::<BcData>(vm, this) {
-                d.listeners.borrow_mut().retain(|cb| *cb != arg(args, 1));
+            let cb = arg(args, 1);
+            if let Some(d) = get_this_data_mut::<BcData>(vm, this) {
+                d.listeners.borrow_mut().retain(|c| *c != cb);
             }
             Ok(js_undef())
         }),

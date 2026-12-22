@@ -15,6 +15,7 @@ use crate::js::ecmar_rt::{
     set_vm_data, type_error,
 };
 use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object, reject_type_error};
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 
 const MAX_FETCH_HEADERS: usize = 64;
 const MAX_PENDING_FETCHES_PER_TICK: usize = 16;
@@ -304,30 +305,41 @@ pub(crate) fn resolve_pending_fetch_promises(vm: &mut Vm) -> EcmaResult<usize> {
     }
 
     let resolved_count = ready.len();
-    for (entry, mut resp) in ready {
-        let _ = crate::js::iframe_lifecycle::with_child_frame_globals(vm, entry.doc_id, |vm| {
-            if resp.timed_out {
-                let reason =
-                    make_dom_exception_obj(vm, "TimeoutError", "The operation timed out.")?;
-                let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
-            } else if resp.status == 0 {
-                let reason = make_type_error_obj(vm, "fetch network error")?;
-                let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
-            } else {
-                if entry.method == "HEAD" {
-                    resp.body_bytes.clear();
-                }
-                let obj = build_fetch_response_object(resp, vm)?;
-                let _ = vm.call_value(
-                    entry.resolve,
-                    JsValue::undefined(),
-                    &[JsValue::from_handle(obj)],
-                );
-            }
-            let _ = vm.drain_microtasks();
-            Ok(())
-        })?;
+    let mark = save_gc_roots(vm);
+    for (entry, _) in &ready {
+        push_gc_root(vm, entry.resolve);
+        push_gc_root(vm, entry.reject);
     }
+    let res = (|| -> EcmaResult<()> {
+        for (entry, mut resp) in ready {
+            let _ =
+                crate::js::iframe_lifecycle::with_child_frame_globals(vm, entry.doc_id, |vm| {
+                    if resp.timed_out {
+                        let reason =
+                            make_dom_exception_obj(vm, "TimeoutError", "The operation timed out.")?;
+                        let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
+                    } else if resp.status == 0 {
+                        let reason = make_type_error_obj(vm, "fetch network error")?;
+                        let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
+                    } else {
+                        if entry.method == "HEAD" {
+                            resp.body_bytes.clear();
+                        }
+                        let obj = build_fetch_response_object(resp, vm)?;
+                        let _ = vm.call_value(
+                            entry.resolve,
+                            JsValue::undefined(),
+                            &[JsValue::from_handle(obj)],
+                        );
+                    }
+                    let _ = vm.drain_microtasks();
+                    Ok(())
+                })?;
+        }
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    res?;
     Ok(resolved_count)
 }
 
