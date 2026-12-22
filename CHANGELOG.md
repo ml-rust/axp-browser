@@ -21,3 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Raised minimum supported Rust version to `1.89`.
 - Rewrote project documentation for public readability and accurate CLI usage.
+
+### Fixed
+
+- Scripts that a page adds by setting `src` on a new `script` element are now loaded and run. Setting `type` this way also works.
