@@ -952,25 +952,19 @@ mod tests {
             "import { b } from './b.js'; export const y = 'a-' + b;",
         ));
 
-        let tick = renderer
+        let RendererToHost::TickFrameResult {
+            pending_subresources: pending,
+            ..
+        } = renderer
             .tick_frame(frame_id, 0)
-            .expect("tick for transitive");
-        let pending = match tick {
-            RendererToHost::TickFrameResult {
-                pending_subresources,
-                ..
-            } => pending_subresources,
-            other => panic!("expected TickFrameResult, got {other:?}"),
+            .expect("tick for transitive")
+        else {
+            panic!("expected TickFrameResult");
         };
-        assert!(
-            pending.iter().any(|h| {
-                h.kind == WireSubresourceKind::Script
-                    && h.raw_url == "http://127.0.0.1:8080/libs/pkg/sub/b.js"
-            }),
-            "expected transitive './b.js' script hint, got {pending:?}"
-        );
-
-        // Ingest transitive pkg/sub/b.js -> triggers module execution.
+        assert!(pending.iter().any(|h| {
+            h.kind == WireSubresourceKind::Script
+                && h.raw_url == "http://127.0.0.1:8080/libs/pkg/sub/b.js"
+        }));
         let _ = renderer.ingest_completed_subresource(make_completed(
             3,
             frame_id,
@@ -979,7 +973,6 @@ mod tests {
             "application/javascript",
             "export const b = 'world';",
         ));
-
         assert_eq!(renderer.last_script_error(frame_id), None);
         let q = renderer
             .query_selector_text(frame_id, "#out")

@@ -531,18 +531,34 @@ fn restore_global(vm: &mut Vm, key: &str, prev: Option<JsValue>) {
     }
 }
 
-fn collect_swap_extras(vm: &mut Vm, doc_id: u32, child_win: Handle) -> Vec<ExtraGlobalEntry> {
-    let owned_keys: Vec<String> = match child_window_store(vm)
-        .and_then(|s| s.owned_globals.get(&doc_id))
-        .filter(|owned| !owned.is_empty())
-    {
-        Some(owned) => owned.keys().cloned().collect(),
-        None => return Vec::new(),
+fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<String> {
+    let Some(HeapObject::Object(obj)) = vm.heap.get(child_win) else {
+        return Vec::new();
     };
-    let mut extra = Vec::with_capacity(owned_keys.len());
-    for key in owned_keys {
-        if is_fixed_child_prop(&key) {
-            continue;
+    if let Some(dict) = obj.dict.as_ref() {
+        return dict
+            .entries
+            .iter()
+            .map(|(k, _, _)| k)
+            .filter(|k| !is_fixed_child_prop(k))
+            .cloned()
+            .collect();
+    }
+    vm.shapes
+        .keys(obj.shape)
+        .iter()
+        .filter(|k| !is_fixed_child_prop(k))
+        .map(|k| k.as_ref().to_owned())
+        .collect()
+}
+
+fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> {
+    let child_keys = collect_child_win_keys(vm, child_win);
+    let mut extra = Vec::with_capacity(child_keys.len() + PATCHABLE_GLOBALS.len());
+    let mut seen_patchable = [false; PATCHABLE_GLOBALS.len()];
+    for key in child_keys {
+        if let Some(idx) = PATCHABLE_GLOBALS.iter().position(|&p| p == key) {
+            seen_patchable[idx] = true;
         }
         let prev = vm.get_global(&key).filter(|v| !v.is_undefined());
         let child_val = get_prop(vm, child_win, &key).ok();
@@ -558,6 +574,18 @@ fn collect_swap_extras(vm: &mut Vm, doc_id: u32, child_win: Handle) -> Vec<Extra
             write_back: true,
             is_decl: false,
         });
+    }
+    for (idx, &key) in PATCHABLE_GLOBALS.iter().enumerate() {
+        if !seen_patchable[idx] {
+            let prev = vm.get_global(key);
+            extra.push(ExtraGlobalEntry {
+                key: key.to_owned(),
+                prev,
+                pushed: prev,
+                write_back: !is_fixed_child_prop(key),
+                is_decl: false,
+            });
+        }
     }
     extra
 }
@@ -644,7 +672,7 @@ pub(crate) fn swap_window_globals(
         && prev_doc_id != Some(doc_id)
     {
         match unwrap_window_target(vm, target_win) {
-            Some(child_win) => (Some(child_win), collect_swap_extras(vm, doc_id, child_win)),
+            Some(child_win) => (Some(child_win), collect_swap_extras(vm, child_win)),
             None => (None, Vec::new()),
         }
     } else {
