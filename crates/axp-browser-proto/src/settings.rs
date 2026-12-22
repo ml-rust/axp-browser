@@ -1,12 +1,11 @@
 //! Shared browser settings schema and atomic symlink-safe persistence.
 
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::atomic_fs::{check_path_not_symlink, unique_temp_path, write_and_sync_temp};
 use crate::error::ProtoError;
 use crate::privacy::ShieldMode;
 
@@ -45,9 +44,6 @@ const SETTINGS_FILE_NAME: &str = "settings.json";
 
 /// Temporary filename prefix used for atomic settings writes.
 const SETTINGS_TEMP_PREFIX: &str = ".settings.json.tmp.";
-
-/// Monotonic counter keeping concurrent temp filenames unique within a process.
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Built-in accent color presets shown in onboarding and appearance settings.
 pub const ACCENT_SWATCHES: &[[u8; 3]] = &[
@@ -454,7 +450,7 @@ pub fn save_settings(data_dir: &Path, settings: &BrowserSettings) -> Result<(), 
 
     let payload = serde_json::to_vec_pretty(settings)
         .map_err(|err| ProtoError::Serialization(err.to_string()))?;
-    let temp_path = unique_temp_path(data_dir);
+    let temp_path = unique_temp_path(data_dir, SETTINGS_TEMP_PREFIX);
 
     let write_result = write_and_sync_temp(&temp_path, &payload);
     if let Err(err) = write_result {
@@ -471,42 +467,6 @@ pub fn save_settings(data_dir: &Path, settings: &BrowserSettings) -> Result<(), 
 
 fn check_dir_not_symlink(data_dir: &Path) -> Result<bool, ProtoError> {
     check_path_not_symlink(data_dir)
-}
-
-fn check_path_not_symlink(path: &Path) -> Result<bool, ProtoError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(ProtoError::SymlinkRejected(path.display().to_string()));
-            }
-            Ok(true)
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(ProtoError::Io(err.to_string())),
-    }
-}
-
-fn unique_temp_path(data_dir: &Path) -> PathBuf {
-    let pid = std::process::id();
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    data_dir.join(format!("{SETTINGS_TEMP_PREFIX}{pid}.{seq}"))
-}
-
-fn write_and_sync_temp(temp_path: &Path, payload: &[u8]) -> Result<(), ProtoError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(temp_path)
-        .map_err(|err| ProtoError::Io(err.to_string()))?;
-    file.write_all(payload)
-        .map_err(|err| ProtoError::Io(err.to_string()))?;
-    file.sync_all()
-        .map_err(|err| ProtoError::Io(err.to_string()))
 }
 
 fn percent_encode_query(input: &str) -> String {
@@ -527,10 +487,14 @@ fn percent_encode_query(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn unique_test_dir(name: &str) -> PathBuf {
         let pid = std::process::id();
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("axp-browser-settings-{name}-{pid}-{seq}"))
     }
 

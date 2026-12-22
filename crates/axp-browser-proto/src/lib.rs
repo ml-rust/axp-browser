@@ -2,11 +2,13 @@
 //! and action receipt contracts bound to AXP `1.0`.
 
 mod ai;
+mod atomic_fs;
 mod backend;
 mod capabilities;
 mod devtools;
 mod error;
 mod ext;
+mod host_event;
 mod lifecycle;
 mod opaque_ref;
 mod permissions;
@@ -16,6 +18,7 @@ mod shell_control;
 mod svg;
 
 pub use ai::{AiCapabilityKind, AiMode, AiProviderKind};
+pub use atomic_fs::{check_path_not_symlink, unique_temp_path, write_and_sync_temp};
 pub use backend::{CompatSwitchFencingOutcome, EngineBackendKind, MissingCapabilityEvent};
 pub use capabilities::{
     ALL_BROWSER_CAPABILITIES, ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_BATCH,
@@ -31,6 +34,7 @@ pub use error::ProtoError;
 pub use ext::{
     ExtensionCapability, ExtensionEntry, ExtensionId, ExtensionKind, ext_capability_name,
 };
+pub use host_event::{DownloadProgressEvent, DownloadState, HostEvent, MAX_HOST_EVENT_BYTES};
 pub use lifecycle::{DiscardBlocker, DiscardBlockers, TabLifecycleState};
 pub use opaque_ref::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
 pub use permissions::{AgentGrantScope, ModalityKind, PermissionDecision, PermissionKind};
