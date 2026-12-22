@@ -75,6 +75,15 @@ fn ensure_pending_fetches(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(holder)
 }
 
+/// Drop any pending `fetch()` promises belonging to torn-down child iframe `doc_id`.
+pub(crate) fn cancel_doc_fetches(vm: &mut Vm, doc_id: u32) {
+    if let Some(root) = get_vm_data::<PendingFetchRoot>(vm).copied()
+        && let Some(store) = vm.host_data_mut::<PendingFetchPromises>(root.0)
+    {
+        store.entries.retain(|e| e.doc_id != Some(doc_id));
+    }
+}
+
 struct ParsedFetchInit {
     method: String,
     headers: HeaderList,
