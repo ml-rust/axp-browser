@@ -176,6 +176,9 @@ fn run_dispatch_dom_event(
 fn run_reset_epoch(realm: &mut FrameJsRealm, epoch: &mut u64, new_epoch: u64) -> TurnReply {
     *epoch = new_epoch;
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(r) = realm.realm.as_mut() {
+            super::web_modern::clear_geolocation_watches(r.vm_mut());
+        }
         realm.reset_for_epoch(new_epoch);
     }));
     if res.is_err() {
@@ -414,6 +417,9 @@ fn execute_tick_or_click_command(
             reply.clicked = clicked;
             reply
         }
+        RealmCommand::ResolveGeolocation { request_id, result } => {
+            run_resolve_geolocation(realm, *epoch, request_id, result)
+        }
         RealmCommand::ResetEpoch { new_epoch } => run_reset_epoch(realm, epoch, new_epoch),
         other => execute_control_command(realm, epoch, other),
     }
@@ -443,11 +449,6 @@ fn execute_control_command(
                 ap.site_overrides.insert(origin, decision);
             }
         }
-        RealmCommand::ResolveGeolocation { request_id, result } => {
-            if let Some(r) = realm.realm.as_mut() {
-                super::web_modern::resolve_geo_response(r.vm_mut(), request_id, &result);
-            }
-        }
         _ => {}
     }
     TurnReply {
@@ -459,4 +460,18 @@ fn execute_control_command(
         clicked: false,
         error: None,
     }
+}
+
+fn run_resolve_geolocation(
+    realm: &mut FrameJsRealm,
+    epoch: u64,
+    request_id: u64,
+    result: axp_browser_ipc::WireGeolocationResult,
+) -> TurnReply {
+    run_guarded_turn(realm, epoch, empty_turn_state(), |realm, _state| {
+        if let Some(r) = realm.realm.as_mut() {
+            super::web_modern::resolve_geo_response(r.vm_mut(), request_id, &result);
+        }
+        (JsRunOutcome::default(), None, None)
+    })
 }

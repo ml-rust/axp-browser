@@ -183,12 +183,33 @@ impl CoreRenderer {
                 Ok(RendererToHost::Closed { tab_id })
             }
             HostToRenderer::GeolocationResponse { request_id, result } => {
-                for frame in self.frames.values_mut() {
-                    if let Some(actor) = frame.js_actor.as_mut() {
-                        actor.resolve_geolocation(request_id, result.clone());
+                const MAX_GEOLOCATION_RESPONSES: usize = 64;
+                let mut actor_count = self
+                    .frames
+                    .values()
+                    .filter(|f| f.js_actor.is_some())
+                    .count();
+                if actor_count > 0 {
+                    let mut remaining = Some(result);
+                    for frame in self.frames.values_mut() {
+                        if let Some(actor) = frame.js_actor.as_mut() {
+                            actor_count -= 1;
+                            let msg = if actor_count == 0 {
+                                remaining.take()
+                            } else {
+                                remaining.clone()
+                            };
+                            if let Some(msg) = msg {
+                                actor.resolve_geolocation(request_id, msg);
+                            }
+                        }
                     }
+                } else {
+                    if self.geolocation_responses.len() >= MAX_GEOLOCATION_RESPONSES {
+                        self.geolocation_responses.pop_front();
+                    }
+                    self.geolocation_responses.push_back((request_id, result));
                 }
-                self.geolocation_responses.insert(request_id, result);
                 Ok(RendererToHost::ControlGenAck {
                     control_generation: self.live_control_generation,
                 })

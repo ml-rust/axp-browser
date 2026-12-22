@@ -47,7 +47,7 @@ pub struct CoreRenderer {
     pub(super) bench_mode: bool,
     pub(super) allow_jit: bool,
     pub(super) autoplay_overrides: HashMap<String, PermissionDecision>,
-    pub(super) geolocation_responses: HashMap<u64, WireGeolocationResult>,
+    pub(super) geolocation_responses: std::collections::VecDeque<(u64, WireGeolocationResult)>,
 }
 
 impl Default for CoreRenderer {
@@ -76,7 +76,7 @@ impl CoreRenderer {
             bench_mode: false,
             allow_jit: true,
             autoplay_overrides: HashMap::new(),
-            geolocation_responses: HashMap::new(),
+            geolocation_responses: std::collections::VecDeque::new(),
         }
     }
 
@@ -213,7 +213,11 @@ impl CoreRenderer {
 
     /// Take a host geolocation response stored for `request_id`, if any.
     pub fn take_geolocation_response(&mut self, request_id: u64) -> Option<WireGeolocationResult> {
-        self.geolocation_responses.remove(&request_id)
+        let pos = self
+            .geolocation_responses
+            .iter()
+            .position(|(id, _)| *id == request_id)?;
+        self.geolocation_responses.remove(pos).map(|(_, res)| res)
     }
 
     /// Return a reference to the active `SlabDom` for `frame_id`.

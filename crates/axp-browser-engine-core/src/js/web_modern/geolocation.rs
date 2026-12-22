@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ecmar::{EcmaResult, Handle, HeapKind, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HeapKind, JsValue, PropertyAttributes, Vm};
 use url::Url;
 
 use crate::js::dom_bridge::with_bridge;
@@ -19,18 +19,73 @@ pub const MAX_GEOLOCATION_WATCHES: usize = 8;
 
 static NEXT_GEO_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+const GEO_CALLBACKS_GLOBAL: &str = "__axp_geo_callbacks__";
 const GEO_PERMISSION_DENIED: f64 = 1.0;
 const GEO_POSITION_UNAVAILABLE: f64 = 2.0;
 const SECURE_CONTEXT_MSG: &str = "Geolocation requires a secure context";
 const CROSS_ORIGIN_MSG: &str = "Geolocation is disabled in cross-origin iframes";
 const WATCH_LIMIT_MSG: &str = "Maximum number of geolocation watches reached";
 
+#[derive(Clone, Copy)]
+struct GeoCallbacksRoot(Handle);
+
+fn ensure_geo_callbacks(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<GeoCallbacksRoot>(vm) {
+        return Ok(root.0);
+    }
+    let holder = alloc_object(vm)?;
+    if let Some(global) = vm.get_global("globalThis").and_then(|v| v.as_handle()) {
+        let _ = vm.define_property(
+            global,
+            GEO_CALLBACKS_GLOBAL,
+            JsValue::from_handle(holder),
+            PropertyAttributes::new(false, false, false),
+        );
+    } else {
+        vm.set_global(GEO_CALLBACKS_GLOBAL, JsValue::from_handle(holder));
+    }
+    set_vm_data(vm, GeoCallbacksRoot(holder));
+    Ok(holder)
+}
+
+fn store_geo_callbacks(
+    vm: &mut Vm,
+    id: u64,
+    success_cb: JsValue,
+    error_cb: JsValue,
+) -> EcmaResult<()> {
+    let holder = ensure_geo_callbacks(vm)?;
+    let pair = alloc_object(vm)?;
+    set_prop(vm, pair, "s", success_cb)?;
+    set_prop(vm, pair, "e", error_cb)?;
+    set_prop(vm, holder, &id.to_string(), JsValue::from_handle(pair))?;
+    Ok(())
+}
+
+fn take_geo_callbacks(vm: &mut Vm, id: u64) -> Option<(JsValue, JsValue)> {
+    let root = get_vm_data::<GeoCallbacksRoot>(vm).copied()?.0;
+    let key = id.to_string();
+    let pair = get_prop(vm, root, &key).ok()?.as_handle()?;
+    let success_cb = get_prop(vm, pair, "s").unwrap_or_else(|_| js_undef());
+    let error_cb = get_prop(vm, pair, "e").unwrap_or_else(|_| js_undef());
+    let _ = vm.heap.remove_property(root, &key, &mut vm.shapes);
+    Some((success_cb, error_cb))
+}
+
+fn remove_geo_callbacks(vm: &mut Vm, id: u64) {
+    if let Some(root) = get_vm_data::<GeoCallbacksRoot>(vm).copied() {
+        let _ = vm
+            .heap
+            .remove_property(root.0, &id.to_string(), &mut vm.shapes);
+    }
+}
+
 /// Per-realm state for `navigator.geolocation`.
 #[derive(Debug, Clone)]
 pub(crate) struct GeolocationState {
     next_watch_id: u32,
-    active_watches: BTreeSet<u32>,
-    pending_requests: BTreeMap<u64, (JsValue, JsValue)>,
+    active_watches: BTreeMap<u32, u64>,
+    pending_requests: BTreeSet<u64>,
     page_url: Option<String>,
     cross_origin_iframe: bool,
 }
@@ -39,8 +94,8 @@ impl Default for GeolocationState {
     fn default() -> Self {
         Self {
             next_watch_id: 1,
-            active_watches: BTreeSet::new(),
-            pending_requests: BTreeMap::new(),
+            active_watches: BTreeMap::new(),
+            pending_requests: BTreeSet::new(),
             page_url: None,
             cross_origin_iframe: false,
         }
@@ -48,19 +103,26 @@ impl Default for GeolocationState {
 }
 
 /// Clear all active geolocation watches and pending requests on navigation or unload.
-#[allow(dead_code)]
 pub(crate) fn clear_geolocation_watches(vm: &mut Vm) {
-    if let Some(state) = get_vm_data_mut::<GeolocationState>(vm) {
+    let ids: Vec<u64> = if let Some(state) = get_vm_data_mut::<GeolocationState>(vm) {
+        let mut all: Vec<u64> = state.pending_requests.iter().copied().collect();
+        all.extend(state.active_watches.values().copied());
         state.active_watches.clear();
         state.pending_requests.clear();
+        all
+    } else {
+        Vec::new()
+    };
+    for id in ids {
+        remove_geo_callbacks(vm, id);
     }
 }
 
 /// Return pending geolocation request IDs queued for host IPC dispatch.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn pending_geo_requests(vm: &mut Vm) -> Vec<u64> {
-    get_vm_data_mut::<GeolocationState>(vm)
-        .map(|state| state.pending_requests.keys().copied().collect())
+    get_vm_data::<GeolocationState>(vm)
+        .map(|state| state.pending_requests.iter().copied().collect())
         .unwrap_or_default()
 }
 
@@ -70,9 +132,10 @@ pub(crate) fn resolve_geo_response(
     request_id: u64,
     result: &axp_browser_ipc::WireGeolocationResult,
 ) {
-    let Some((success_cb, error_cb)) = get_vm_data_mut::<GeolocationState>(vm)
-        .and_then(|s| s.pending_requests.remove(&request_id))
-    else {
+    if let Some(state) = get_vm_data_mut::<GeolocationState>(vm) {
+        state.pending_requests.remove(&request_id);
+    }
+    let Some((success_cb, error_cb)) = take_geo_callbacks(vm, request_id) else {
         return;
     };
     match result {
@@ -195,13 +258,27 @@ fn get_current_position(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     if !check_geo_allowed(vm, error_cb)? {
         return Ok(js_undef());
     }
-    if let Some(state) = get_vm_data_mut::<GeolocationState>(vm) {
-        if state.pending_requests.len() >= MAX_GEOLOCATION_WATCHES {
-            state.pending_requests.pop_first();
-        }
+    let evicted = {
+        let Some(state) = get_vm_data_mut::<GeolocationState>(vm) else {
+            return Ok(js_undef());
+        };
+        let evicted = if state.pending_requests.len() >= MAX_GEOLOCATION_WATCHES {
+            let old_id = state.pending_requests.pop_first();
+            if let Some(id) = old_id {
+                state.active_watches.retain(|_, &mut req| req != id);
+            }
+            old_id
+        } else {
+            None
+        };
         let id = NEXT_GEO_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        state.pending_requests.insert(id, (success_cb, error_cb));
+        state.pending_requests.insert(id);
+        (evicted, id)
+    };
+    if let Some(old_id) = evicted.0 {
+        remove_geo_callbacks(vm, old_id);
     }
+    store_geo_callbacks(vm, evicted.1, success_cb, error_cb)?;
     Ok(js_undef())
 }
 
@@ -216,21 +293,26 @@ fn watch_position(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     if !check_geo_allowed(vm, error_cb)? {
         return Ok(js_num(0.0));
     }
-    let watch_id = {
+    let watch_entry = {
         let Some(state) = get_vm_data_mut::<GeolocationState>(vm) else {
             return Err(type_error("geolocation state not initialized"));
         };
         if state.active_watches.len() >= MAX_GEOLOCATION_WATCHES {
             None
         } else {
-            let id = state.next_watch_id;
+            let watch_id = state.next_watch_id;
             state.next_watch_id = state.next_watch_id.wrapping_add(1).max(1);
-            state.active_watches.insert(id);
-            Some(id)
+            let req_id = NEXT_GEO_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+            state.active_watches.insert(watch_id, req_id);
+            state.pending_requests.insert(req_id);
+            Some((watch_id, req_id))
         }
     };
-    match watch_id {
-        Some(id) => Ok(js_num(f64::from(id))),
+    match watch_entry {
+        Some((watch_id, req_id)) => {
+            store_geo_callbacks(vm, req_id, success_cb, error_cb)?;
+            Ok(js_num(f64::from(watch_id)))
+        }
         None => {
             invoke_geo_error(vm, error_cb, GEO_POSITION_UNAVAILABLE, WATCH_LIMIT_MSG)?;
             Ok(js_num(0.0))
@@ -245,8 +327,13 @@ fn clear_watch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         && raw <= f64::from(u32::MAX)
     {
         let id = raw as u32;
-        if let Some(state) = get_vm_data_mut::<GeolocationState>(vm) {
-            state.active_watches.remove(&id);
+        let removed_req = get_vm_data_mut::<GeolocationState>(vm).and_then(|state| {
+            let req_id = state.active_watches.remove(&id)?;
+            state.pending_requests.remove(&req_id);
+            Some(req_id)
+        });
+        if let Some(req_id) = removed_req {
+            remove_geo_callbacks(vm, req_id);
         }
     }
     Ok(js_undef())
@@ -387,34 +474,47 @@ mod tests {
             )
             .unwrap();
         let pending = pending_geo_requests(realm.vm_mut());
-        assert_eq!(pending, vec![1]);
-
-        let _ = realm
-            .eval(r#"navigator.geolocation.getCurrentPosition(function() {}, function() {});"#)
-            .unwrap();
-        resolve_geo_response(
-            realm.vm_mut(),
-            1,
-            &axp_browser_ipc::WireGeolocationResult::Error {
-                code: 2,
-                message: "unavailable".to_owned(),
-            },
-        );
-        resolve_geo_response(
-            realm.vm_mut(),
-            2,
-            &axp_browser_ipc::WireGeolocationResult::Error {
-                code: 2,
-                message: "unavailable".to_owned(),
-            },
-        );
-        assert!(pending_geo_requests(realm.vm_mut()).is_empty());
+        assert_eq!(pending.len(), 2);
 
         clear_geolocation_watches(realm.vm_mut());
+        assert!(pending_geo_requests(realm.vm_mut()).is_empty());
         let active = get_vm_data::<GeolocationState>(realm.vm_mut())
             .map(|s| s.active_watches.len())
             .unwrap_or(usize::MAX);
         assert_eq!(active, 0);
+        for id in pending {
+            assert!(take_geo_callbacks(realm.vm_mut(), id).is_none());
+        }
+    }
+
+    #[test]
+    fn rooted_callbacks_survive_holder_lookup_and_clear() {
+        let mut realm = setup(Some("https://example.com/"), false);
+        let _ = realm
+            .eval(
+                r#"
+                var called = '';
+                navigator.geolocation.getCurrentPosition(
+                    function(pos) { called = pos.coords.latitude.toString(); },
+                    function() { called = 'err'; }
+                );
+            "#,
+            )
+            .unwrap();
+        let pending = pending_geo_requests(realm.vm_mut());
+        assert_eq!(pending.len(), 1);
+        let id = pending[0];
+        let holder = get_vm_data::<GeoCallbacksRoot>(realm.vm_mut())
+            .copied()
+            .expect("geo callback holder must be rooted")
+            .0;
+        let entry = get_prop(realm.vm_mut(), holder, &id.to_string()).unwrap();
+        assert!(entry.as_handle().is_some());
+
+        clear_geolocation_watches(realm.vm_mut());
+        let cleared = get_prop(realm.vm_mut(), holder, &id.to_string()).unwrap();
+        assert!(cleared.is_undefined());
+        assert!(pending_geo_requests(realm.vm_mut()).is_empty());
     }
 
     #[test]
