@@ -669,41 +669,7 @@ fn extract_fetch_input(vm: &mut Vm, input: JsValue) -> EcmaResult<(String, Optio
     Ok((coerced, None))
 }
 
-/// Decode a `data:` URL into a synthetic [`JsFetchResponse`] bounded by `max_bytes`.
-pub(crate) fn decode_data_url(raw_url: &str, max_bytes: usize) -> Option<JsFetchResponse> {
-    let rest = raw_url.get(5..)?;
-    let (meta, payload) = rest.split_once(',')?;
-    let mut is_base64 = false;
-    let mut mime_parts = Vec::new();
-    for part in meta.split(';') {
-        let trimmed = part.trim();
-        if trimmed.eq_ignore_ascii_case("base64") {
-            is_base64 = true;
-        } else if !trimmed.is_empty() {
-            mime_parts.push(trimmed);
-        }
-    }
-    let content_type = if mime_parts.is_empty() {
-        "text/plain;charset=US-ASCII".to_owned()
-    } else {
-        mime_parts.join(";")
-    };
-    let bytes = if is_base64 {
-        decode_base64(payload)?
-    } else {
-        percent_decode(payload)
-    };
-    if bytes.len() > max_bytes {
-        return None;
-    }
-    Some(JsFetchResponse {
-        status: 200,
-        url: raw_url.to_owned(),
-        headers: vec![("content-type".to_owned(), content_type)],
-        body_bytes: bytes,
-        timed_out: false,
-    })
-}
+pub(crate) use crate::js::data_url::decode_data_url;
 
 pub(crate) fn parse_fetch_method(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
@@ -731,61 +697,6 @@ pub(crate) fn validate_fetch_header_name(name: &str) -> Result<(), &'static str>
         return Err("invalid fetch header name");
     }
     Ok(())
-}
-
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%'
-            && idx + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[idx + 1] as char).to_digit(16),
-                (bytes[idx + 2] as char).to_digit(16),
-            )
-        {
-            out.push(((hi as u8) << 4) | (lo as u8));
-            idx += 3;
-            continue;
-        }
-        out.push(bytes[idx]);
-        idx += 1;
-    }
-    out
-}
-
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !clean.len().is_multiple_of(4) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.as_chunks::<4>().0 {
-        let a = base64_val(chunk[0])?;
-        let b = base64_val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = base64_val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = base64_val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Some(out)
-}
-
-fn base64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

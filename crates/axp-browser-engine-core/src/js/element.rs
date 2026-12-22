@@ -11,7 +11,7 @@ use crate::js::dom_bridge::{
     DomBridgeState, cache_element_wrapper, check_string_limit, get_cached_element_wrapper,
     with_bridge,
 };
-use crate::js::dom_extras::attach_extra_element_apis;
+use crate::js::dom_extras::{attach_extra_element_apis, node_normalize};
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
 use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::ecmar_rt::{
@@ -119,6 +119,7 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
     for (name, f) in [
         ("appendChild", element_append_child as MethodFn),
         ("insertBefore", element_insert_before_impl),
+        ("normalize", node_normalize),
     ] {
         define_stateless_method(vm, node_proto, name, f)?;
     }

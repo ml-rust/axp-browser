@@ -24,6 +24,7 @@ pub(super) const MAX_MODULE_GRAPH_SCRIPTS: usize = 256;
 
 use super::bench_subresources::{
     append_missing_module_hints, discover_dynamic_dom_subresources, is_modulepreload_rel,
+    push_inline_data_script,
 };
 use super::frame_state::{
     FetchCacheMap, FrameState, append_pending_fetch_hints, apply_turn_side_effects,
@@ -117,6 +118,13 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
             }
 
             if let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+                if src
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                {
+                    push_inline_data_script(&mut manifest, base_url, src, is_module, is_classic);
+                    continue;
+                }
                 let resolved_url = resolve_url_against_base(base_url, src);
                 if is_module {
                     manifest.has_external = true;
@@ -182,7 +190,11 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
     manifest
 }
 
-fn collect_inline_module_deps(manifest: &mut ScriptManifest, base_url: &str, source: &str) {
+pub(super) fn collect_inline_module_deps(
+    manifest: &mut ScriptManifest,
+    base_url: &str,
+    source: &str,
+) {
     for spec in parse_static_module_imports(source) {
         if manifest.module_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
             return;

@@ -580,6 +580,87 @@ pub(crate) fn element_is_content_editable(
     Ok(js_bool(editable))
 }
 
+/// Implementation of `Node.prototype.normalize()` per the WHATWG DOM spec.
+///
+/// Removes empty `Text` nodes and merges adjacent `Text` sibling nodes into the
+/// first `Text` node throughout the subtree rooted at `this`.
+pub(crate) fn node_normalize(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    const MAX_NORMALIZE_NODES: usize = 65_536;
+    const MAX_NORMALIZE_DEPTH: usize = 64;
+    let handle = require_live_handle(vm, this)?;
+    with_doc_dom(vm, handle.doc_id, |state| {
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_none()
+        {
+            return;
+        }
+        let mut stack = vec![(handle.slot, 0usize)];
+        let mut visited = 0usize;
+        let mut mutated = false;
+        while let Some((parent_idx, depth)) = stack.pop() {
+            if visited >= MAX_NORMALIZE_NODES || depth > MAX_NORMALIZE_DEPTH {
+                break;
+            }
+            visited = visited.saturating_add(1);
+            let Some(children) = state.dom.get(parent_idx).map(|n| n.children.clone()) else {
+                continue;
+            };
+            let mut prev_text_slot: Option<u32> = None;
+            let mut child_parents = Vec::new();
+            for child_idx in children {
+                let is_text = state
+                    .dom
+                    .get(child_idx)
+                    .map(|n| match &n.kind {
+                        NodeKind::Text(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or(None);
+                if let Some(text) = is_text {
+                    if text.is_empty() {
+                        state.dom.detach(child_idx);
+                        mutated = true;
+                    } else if let Some(first_idx) = prev_text_slot {
+                        if let Some(NodeKind::Text(dst)) =
+                            state.dom.get_mut(first_idx).map(|n| &mut n.kind)
+                        {
+                            dst.push_str(&text);
+                        }
+                        state.dom.detach(child_idx);
+                        mutated = true;
+                    } else {
+                        prev_text_slot = Some(child_idx);
+                    }
+                } else {
+                    prev_text_slot = None;
+                    if depth < MAX_NORMALIZE_DEPTH
+                        && state.dom.get(child_idx).is_some_and(|n| {
+                            !n.children.is_empty()
+                                && matches!(
+                                    n.kind,
+                                    NodeKind::Element { .. }
+                                        | NodeKind::Document
+                                        | NodeKind::ShadowRoot(_)
+                                )
+                        })
+                    {
+                        child_parents.push((child_idx, depth.saturating_add(1)));
+                    }
+                }
+            }
+            for item in child_parents.into_iter().rev() {
+                stack.push(item);
+            }
+        }
+        if mutated {
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(js_undef())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -638,5 +719,50 @@ mod tests {
             dom.text_content(out_slot.slot_index),
             "9,#document,CSS1Compat,true,true|1|true|2|1|true|true|true|0,20,10,4,2,1"
         );
+    }
+
+    #[test]
+    fn node_normalize_merges_adjacent_text_and_removes_empty_recursively() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="root"><span id="nested"></span></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var root = document.getElementById("root");
+                var nested = document.getElementById("nested");
+                root.appendChild(document.createTextNode(""));
+                var first = document.createTextNode("a");
+                root.appendChild(first);
+                root.appendChild(document.createTextNode(""));
+                root.appendChild(document.createTextNode("b"));
+                nested.appendChild(document.createTextNode(""));
+                nested.appendChild(document.createTextNode("x"));
+                nested.appendChild(document.createTextNode("y"));
+                nested.appendChild(document.createTextNode(""));
+                root.normalize();
+                var out = [
+                    root.childNodes.length,
+                    nested.childNodes.length,
+                    nested.firstChild.nodeValue,
+                    root.childNodes[1].nodeValue,
+                    first.nodeValue
+                ].join("|");
+                document.getElementById("out").textContent = out;
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval normalize");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "2|1|xy|ab|ab");
     }
 }

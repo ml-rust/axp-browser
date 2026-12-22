@@ -10,6 +10,7 @@ use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 pub use crate::js::backend::{JsFetchResponse, JsLimits, JsRunOutcome, StoragePair};
 use crate::js::backend::{WatchdogTimer, configure_realm_limits};
+use crate::js::data_url::decode_data_url_script;
 use crate::js::dom_bridge::{
     DomBridgeState, FetchCacheKey, dispatch_lifecycle_event, install_dom_globals,
 };
@@ -410,11 +411,26 @@ pub(crate) fn collect_script_items(dom: &SlabDom) -> Vec<ScriptItem> {
         if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
             let raw_type = slot.attr("type");
             if let Some(src) = slot.attr("src") {
-                if raw_type.is_some_and(|t| t.trim().eq_ignore_ascii_case("module"))
-                    && !src.trim().is_empty()
+                let trimmed = src.trim();
+                if trimmed
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                {
+                    if let Some(kind) = classify_script_type(raw_type)
+                        && let Some(decoded) = decode_data_url_script(trimmed)
+                        && !decoded.trim().is_empty()
+                    {
+                        scripts.push(match kind {
+                            InlineScriptKind::Classic => ScriptItem::Classic(decoded),
+                            InlineScriptKind::Module => ScriptItem::Module(decoded),
+                            InlineScriptKind::ImportMap => ScriptItem::ImportMap(decoded),
+                        });
+                    }
+                } else if raw_type.is_some_and(|t| t.trim().eq_ignore_ascii_case("module"))
+                    && !trimmed.is_empty()
                 {
                     scripts.push(ScriptItem::ExternalModule {
-                        src: src.trim().to_owned(),
+                        src: trimmed.to_owned(),
                         crossorigin: slot.attr("crossorigin").map(str::to_owned),
                     });
                 }

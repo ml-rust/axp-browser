@@ -8,6 +8,7 @@ mod blob;
 mod class_list;
 mod crypto;
 mod cssom_sheet;
+mod data_url;
 mod dom_bridge;
 mod dom_constructors;
 mod dom_extras;
@@ -65,6 +66,7 @@ pub use autoplay::{
 };
 
 pub use backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, WatchdogTimer};
+pub(crate) use data_url::decode_data_url_script;
 pub use dom_bridge::JsPendingFetch;
 pub use ecmar_backend::{EcmarEvalReport, JsEngineKind, eval_with_ecmar};
 pub use ecmar_dom::{

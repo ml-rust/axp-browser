@@ -20,7 +20,7 @@ pub(crate) use media_query::{notify_media_query_changes, set_viewport_media};
 pub(crate) use node_ops::{
     document_create_html_document, document_get_elements_by_class_name,
     document_get_elements_by_tag_name, document_get_head, element_get_content_editable,
-    element_is_content_editable, element_set_content_editable,
+    element_is_content_editable, element_set_content_editable, node_normalize,
 };
 pub(crate) use style::evict_doc_style_proxies;
 pub(crate) use traversal::{el_get_child_nodes, evict_doc_dataset_proxies};

@@ -9,11 +9,37 @@ use std::sync::Arc;
 use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
 
 use crate::dom::NodeKind;
-use crate::js::{parse_dynamic_module_imports, parse_static_module_imports};
+use crate::js::{
+    decode_data_url_script, parse_dynamic_module_imports, parse_static_module_imports,
+};
 
-use super::bench::MAX_MODULE_GRAPH_SCRIPTS;
+use super::bench::{
+    MAX_MODULE_GRAPH_SCRIPTS, PendingScriptEntry, ScriptManifest, collect_inline_module_deps,
+};
 use super::frame_state::FrameState;
 use super::subresource_ingest::{has_document_hint, resolve_url_against_base, strip_url_fragment};
+
+pub(super) fn push_inline_data_script(
+    manifest: &mut ScriptManifest,
+    base_url: &str,
+    src: &str,
+    is_module: bool,
+    is_classic: bool,
+) {
+    let Some(decoded) = decode_data_url_script(src).filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    if is_module {
+        collect_inline_module_deps(manifest, base_url, &decoded);
+        manifest
+            .entries
+            .push(PendingScriptEntry::InlineModule(decoded));
+    } else if is_classic {
+        manifest
+            .entries
+            .push(PendingScriptEntry::InlineClassic(decoded));
+    }
+}
 
 pub(super) fn is_stylesheet_rel(rel: Option<&str>) -> bool {
     rel.is_some_and(|v| {
@@ -508,5 +534,45 @@ mod tests {
             found_initial || found_tick,
             "expected dynamic import Script hint for {target}, initial={initial_subs:?}, tick={tick_subs:?}"
         );
+    }
+
+    #[test]
+    fn acid3_data_url_scripts_run_inline_without_http_hints_and_fire_onload() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <script src="data:text/javascript,d1%20%3D%20'one'%3B"></script>
+            <script src="data:text/javascript;base64,ZDIgPSAndHdvJzs%3D"></script>
+            <script src="data:text/javascript;base64,%5a%44%4d%67%50%53%41%6e%64%47%68%79%5a%57%55%6e%4f%77%3D%3D"></script>
+            <script src="data:text/javascript;base64,%20ZD%20Qg%0D%0APS%20An%20Zm91cic%0D%0A%207%20"></script>
+            <script src="data:text/javascript,d5%20%3D%20'five%5Cu0027s'%3B"></script>
+            <script>window.afterInline = [d1, d2, d3, d4, d5].join(',');</script>
+        </head><body onload="document.getElementById('out').textContent = window.afterInline + '|onload';">
+            <div id="out">pending</div>
+        </body></html>"#;
+        let reply = renderer
+            .open_url(1, "http://acid3.acidtests.org/", Some(html), Vec::new())
+            .expect("open acid3 data script page");
+        let (frame_id, subresources) = match reply {
+            RendererToHost::Navigated {
+                frame_id,
+                subresources,
+                ..
+            } => (frame_id, subresources),
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        assert!(
+            subresources
+                .iter()
+                .all(|h| h.kind != WireSubresourceKind::Script),
+            "data: scripts must not emit HTTP Script hints, got {subresources:?}"
+        );
+        let query = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query #out");
+        let text = match query {
+            RendererToHost::QuerySelectorTextResult { text, .. } => text,
+            other => panic!("expected QuerySelectorTextResult, got {other:?}"),
+        };
+        assert_eq!(text.as_deref(), Some("one,two,three,four,five's|onload"));
     }
 }

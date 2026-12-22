@@ -220,7 +220,15 @@ pub(crate) fn collect_child_scripts(parsed: &crate::dom::SlabDom) -> Vec<ChildSc
         .filter_map(|s| match s.attr("src") {
             Some(src) => {
                 let trimmed = src.trim();
-                (!trimmed.is_empty()).then(|| ChildScriptEntry::External(trimmed.to_owned()))
+                if trimmed
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                    && let Some(code) = crate::js::data_url::decode_data_url_script(trimmed)
+                {
+                    (!code.trim().is_empty()).then_some(ChildScriptEntry::Inline(code))
+                } else {
+                    (!trimmed.is_empty()).then(|| ChildScriptEntry::External(trimmed.to_owned()))
+                }
             }
             None => {
                 let text = parsed.text_content(s.slot_index);
