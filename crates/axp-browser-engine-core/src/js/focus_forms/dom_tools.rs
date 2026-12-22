@@ -102,12 +102,13 @@ pub(super) fn walker_accepts(
     let node_val = node_handle_to_js(vm, candidate.clone())?;
     let res = if is_callable(filter) {
         vm.call_value(filter, js_undef(), &[node_val])?
-    } else if let Ok(accept_fn) = get_prop(vm, fh, "acceptNode")
-        && is_callable(accept_fn)
-    {
-        vm.call_value(accept_fn, filter, &[node_val])?
     } else {
-        return Ok(FILTER_ACCEPT);
+        let accept_fn = get_prop(vm, fh, "acceptNode")?;
+        if is_callable(accept_fn) {
+            vm.call_value(accept_fn, filter, &[node_val])?
+        } else {
+            return Ok(FILTER_ACCEPT);
+        }
     };
     Ok(match vm.to_number(res) as i32 {
         1 => FILTER_ACCEPT,
@@ -712,7 +713,11 @@ pub(crate) fn install_dom_ranges_globals(
         ),
         ("XMLSerializer", xml_serializer_ctor),
     ] {
-        let (c, _) = vm.create_constructor(Box::new(ctor_fn))?;
+        let (c, proto) = vm.create_constructor(Box::new(ctor_fn))?;
+        if name == "Range" {
+            super::range_ops::install_range_constants(vm, c)?;
+            super::range_ops::install_range_constants(vm, proto)?;
+        }
         let val = JsValue::from_handle(c);
         set_prop(vm, window, name, val)?;
         vm.set_global(name, val);

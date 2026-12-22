@@ -255,7 +255,7 @@ pub(super) fn el_get_dataset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     Ok(JsValue::from_handle(proxy))
 }
 
-pub(super) fn el_replace_child(
+pub(crate) fn el_replace_child(
     vm: &mut Vm,
     this: JsValue,
     args: &[JsValue],
@@ -520,32 +520,35 @@ pub(super) fn el_get_namespace_uri(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let ns = with_live_handle(vm, this, |st, _h, node| {
+    let ns: Option<String> = with_live_handle(vm, this, |st, h, node| {
         let NodeKind::Element { tag } = &node.kind else {
             return None;
         };
         if tag == "#fragment" {
             return None;
         }
+        if let Some(explicit) = st.element_namespaces.get(&(h.doc_id, h.slot, h.generation)) {
+            return explicit.clone();
+        }
         if let Some(uri) = tag_ns(tag) {
-            return Some(uri);
+            return Some(uri.to_owned());
         }
         let mut cur = node.parent;
         for _ in 0..MAX_ANCESTOR_HOPS {
             let Some(anc) = st.dom.get(cur) else { break };
             if let Some(t) = anc.tag() {
                 if t.eq_ignore_ascii_case("foreignobject") {
-                    return Some("http://www.w3.org/1999/xhtml");
+                    return Some("http://www.w3.org/1999/xhtml".to_owned());
                 }
                 if let Some(uri) = tag_ns(t) {
-                    return Some(uri);
+                    return Some(uri.to_owned());
                 }
             }
             cur = anc.parent;
         }
-        Some("http://www.w3.org/1999/xhtml")
+        Some("http://www.w3.org/1999/xhtml".to_owned())
     })?;
-    ns.map_or_else(|| Ok(js_null()), |uri| js_str(vm, uri))
+    ns.map_or_else(|| Ok(js_null()), |uri| js_str(vm, &uri))
 }
 
 fn check_arg_cow<'a>(vm: &'a Vm, args: &[JsValue], label: &str) -> EcmaResult<Cow<'a, str>> {

@@ -119,6 +119,7 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
     for (name, f) in [
         ("appendChild", element_append_child as MethodFn),
         ("insertBefore", element_insert_before_impl),
+        ("hasChildNodes", crate::js::dom_extras::node_has_child_nodes),
         ("normalize", node_normalize),
     ] {
         define_stateless_method(vm, node_proto, name, f)?;

@@ -502,4 +502,94 @@ mod tests {
             "true|5|1|prefix:localname|prefix:localname|localname|prefix|10|ROOT|true|click|true|true|true|42"
         );
     }
+
+    #[test]
+    fn acid3_batch4_dom_mutations_range_ns_iterator_and_metadata() {
+        let got = eval_out(
+            r#"<!doctype html><html><head><meta id="m" http-equiv="refresh" content="5"/><meta id="m2"/></head><body><div id="p"><span id="c1">a</span><span id="c2">b</span></div><div id="out"></div></body></html>"#,
+            r#"
+            // 1. document tree mutation + hasChildNodes + HierarchyRequestError
+            var subDoc = document.implementation.createDocument(null, "", null);
+            var rootEl = subDoc.createElement("root");
+            subDoc.appendChild(rootEl);
+            var docHas = document.hasChildNodes() && subDoc.hasChildNodes();
+            var p = document.getElementById("p");
+            var c1 = document.getElementById("c1");
+            var c2 = document.getElementById("c2");
+            var leafHas = c1.hasChildNodes() && !document.createElement("br").hasChildNodes();
+            var cycleErr = false;
+            try { c1.appendChild(p); } catch (e) {
+                cycleErr = e.HIERARCHY_REQUEST_ERR === 3 && e.code === 3 && e.name === "HierarchyRequestError";
+            }
+            var selfErr = false;
+            try { p.insertBefore(p, c1); } catch (e) {
+                selfErr = e.HIERARCHY_REQUEST_ERR === 3 && e.code === 3;
+            }
+            // 2. Range.compareBoundaryPoints + constants
+            var consts = Range.START_TO_START === 0 && Range.START_TO_END === 1 &&
+                Range.END_TO_END === 2 && Range.END_TO_START === 3 &&
+                Range.prototype.START_TO_START === 0;
+            var r1 = document.createRange();
+            var r2 = document.createRange();
+            r1.setStart(c1, 0); r1.setEnd(c1, 1);
+            r2.setStart(c2, 0); r2.setEnd(c2, 1);
+            var cmpOk = r1.compareBoundaryPoints(Range.START_TO_START, r2) === -1 &&
+                r2.compareBoundaryPoints(Range.START_TO_START, r1) === 1 &&
+                r1.compareBoundaryPoints(Range.START_TO_START, r1) === 0 &&
+                r1.compareBoundaryPoints(Range.END_TO_END, r2) === -1;
+            var badHow = false;
+            try { r1.compareBoundaryPoints(99, r2); } catch (e) { badHow = e.name === "NotSupportedError"; }
+            var rSub = subDoc.createRange();
+            var wrongDoc = false;
+            try { r1.compareBoundaryPoints(0, rSub); } catch (e) { wrongDoc = e.name === "WrongDocumentError"; }
+            // 3. createElementNS namespaceURI tracking + QName validation
+            var customNs = document.createElementNS("http://ns.example.com/", "item");
+            var nullNs = document.createElementNS(null, "plain");
+            var htmlEl = document.createElement("div");
+            var colonBad = false;
+            try { document.createElementNS("null", ":div"); } catch (e) { colonBad = e.code === 14 || e.code === 5; }
+            var prefixNullBad = false;
+            try { document.createElementNS(null, "p:div"); } catch (e) { prefixNullBad = e.code === 14; }
+            var nsOk = customNs.namespaceURI === "http://ns.example.com/" &&
+                nullNs.namespaceURI === null &&
+                htmlEl.namespaceURI === "http://www.w3.org/1999/xhtml" &&
+                colonBad && prefixNullBad;
+            // 4. NodeIterator.previousNode() exception propagation (fn + throwing getter)
+            var it = document.createNodeIterator(p, NodeFilter.SHOW_ELEMENT, {
+                acceptNode: function(n) { if (n === c1) throw "boom"; return NodeFilter.FILTER_ACCEPT; }
+            });
+            var threwPrev = false;
+            it.nextNode();
+            try { it.nextNode(); } catch (e) { threwPrev = (e === "boom"); }
+            var badGetter = {};
+            Object.defineProperty(badGetter, "acceptNode", { get: function() { throw "getter-boom"; } });
+            var it2 = document.createNodeIterator(p, NodeFilter.SHOW_ELEMENT, badGetter);
+            var threwGetter = false;
+            try { it2.nextNode(); } catch (e) { threwGetter = (e === "getter-boom"); }
+            var it3 = document.createNodeIterator(p, NodeFilter.SHOW_ELEMENT, {
+                acceptNode: function() { return NodeFilter.FILTER_ACCEPT; }
+            });
+            it3.nextNode();
+            try { it3.previousNode(); } catch (e) { threwGetter = false; }
+            // 5. meta.httpEquiv + doctype.ownerDocument
+            var m = document.getElementById("m");
+            var m2 = document.getElementById("m2");
+            var httpOk = m.httpEquiv === "refresh" && m2.httpEquiv === "";
+            m2.httpEquiv = "content-type";
+            httpOk = httpOk && m2.getAttribute("http-equiv") === "content-type";
+            var dt = document.implementation.createDocumentType("foo", "", "");
+            var dtInit = dt.ownerDocument === null;
+            var d2 = document.implementation.createDocument(null, "foo", dt);
+            var dtUpdated = dt.ownerDocument === d2;
+            document.getElementById("out").textContent = [
+                docHas, leafHas, cycleErr, selfErr, consts, cmpOk, badHow, wrongDoc,
+                nsOk, threwPrev, threwGetter, httpOk, dtInit, dtUpdated
+            ].join("|");
+            "#,
+        );
+        assert_eq!(
+            got,
+            "true|true|true|true|true|true|true|true|true|true|true|true|true|true"
+        );
+    }
 }

@@ -129,6 +129,7 @@ pub(crate) struct DomBridgeState {
     pub(crate) session_storage: HashMap<String, String>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(crate) dom_indices: HashMap<Option<u32>, DomLookupIndex>,
+    pub(crate) element_namespaces: HashMap<(Option<u32>, u32, u32), Option<String>>,
     pub(crate) active_doc: Option<u32>,
     origin: Instant,
     time_origin_ms: f64,
@@ -166,6 +167,7 @@ impl DomBridgeState {
             session_storage,
             child_frames: HashMap::new(),
             dom_indices: HashMap::new(),
+            element_namespaces: HashMap::new(),
             active_doc: None,
             origin: Instant::now(),
             time_origin_ms,
@@ -523,7 +525,15 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 24] = [
+    let methods: [(&str, DocMethod); 29] = [
+        ("appendChild", crate::js::element::element_append_child),
+        (
+            "insertBefore",
+            crate::js::dom_ranges::element_insert_before_impl,
+        ),
+        ("removeChild", crate::js::dom_extras::element_remove_child),
+        ("replaceChild", crate::js::dom_extras::el_replace_child),
+        ("hasChildNodes", crate::js::dom_extras::node_has_child_nodes),
         ("getElementById", document_get_element_by_id),
         ("getElementsByTagName", document_get_elements_by_tag_name),
         (

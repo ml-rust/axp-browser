@@ -201,6 +201,16 @@ pub(crate) fn is_valid_xml_name(name: &str) -> bool {
     })
 }
 
+/// Return `true` when `this` has one or more child nodes.
+pub(crate) fn node_has_child_nodes(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let has = crate::js::element::with_live_node(vm, this, |_, _, n| !n.children.is_empty())?;
+    Ok(crate::js::ecmar_rt::js_bool(has))
+}
+
 /// Implementation of `document.createElementNS(namespace, qualifiedName)`.
 pub(crate) fn document_create_element_ns(
     vm: &mut Vm,
@@ -209,19 +219,41 @@ pub(crate) fn document_create_element_ns(
 ) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let ns_uri = match args.first().copied() {
+        Some(v) if !v.is_nullish() => {
+            let s = vm.format_value(v);
+            check_string_limit(&s, max_bytes, "namespaceURI")?;
+            (!s.is_empty()).then_some(s)
+        }
+        _ => None,
+    };
     let raw_tag = arg_str(vm, args, 1);
     check_string_limit(&raw_tag, max_bytes, "tagName")?;
-    if !is_valid_xml_name(&raw_tag) {
+    if raw_tag.is_empty() || !is_valid_xml_name(&raw_tag) {
         return Err(crate::js::ecmar_rt::throw_dom_exception(
             vm,
             "InvalidCharacterError",
             "invalid qualifiedName",
         ));
     }
+    if raw_tag.starts_with(':') || raw_tag.ends_with(':') || raw_tag.matches(':').count() > 1 {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "NamespaceError",
+            "invalid QName",
+        ));
+    }
     let (prefix, local_name) = match raw_tag.split_once(':') {
         Some((p, l)) => (Some(p), l),
         None => (None, raw_tag.as_str()),
     };
+    if prefix.is_some() && ns_uri.is_none() {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "NamespaceError",
+            "prefix requires a non-null namespaceURI",
+        ));
+    }
     let stored_tag = if prefix.is_some() {
         raw_tag.clone()
     } else {
@@ -232,6 +264,9 @@ pub(crate) fn document_create_element_ns(
             .dom
             .alloc_slot(NodeKind::Element { tag: stored_tag }, Vec::new());
         let generation = state.dom.get(slot).map_or(0, |n| n.generation);
+        state
+            .element_namespaces
+            .insert((doc_id, slot, generation), ns_uri);
         state.dom_mutated = true;
         ElementHandle {
             slot,

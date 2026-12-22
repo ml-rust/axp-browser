@@ -225,7 +225,7 @@ pub(crate) fn document_create_document_type(
     let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "systemId", sys_val);
     let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeType", js_num(10.0));
     let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeValue", js_null());
-    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "ownerDocument", js_null());
+    let _ = crate::js::ecmar_rt::set_prop(vm, dt, "ownerDocument", js_null());
     Ok(JsValue::from_handle(dt))
 }
 
@@ -284,6 +284,9 @@ pub(crate) fn document_create_document(
     }
     let doc = build_document_object_for(vm, Some(new_doc_id))?;
     let _ = crate::js::ecmar_rt::define_readonly_prop(vm, doc, "doctype", doctype_val);
+    if let Some(dt_h) = doctype_val.as_handle() {
+        let _ = crate::js::ecmar_rt::set_prop(vm, dt_h, "ownerDocument", JsValue::from_handle(doc));
+    }
     Ok(JsValue::from_handle(doc))
 }
 

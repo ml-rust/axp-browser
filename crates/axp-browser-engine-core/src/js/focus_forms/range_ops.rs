@@ -1,13 +1,17 @@
 //! DOM `Range` content mutation helpers (`cloneContents`, `extractContents`,
 //! `deleteContents`, `insertNode`, `toString`).
 
-use ecmar::{EcmaResult, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_ranges::{
-    append_node_or_fragment, is_fragment_node, read_range, update_range, utf16_offset_to_byte,
+    append_node_or_fragment, is_fragment_node, make_range_object, read_range, update_range,
+    utf16_offset_to_byte,
 };
-use crate::js::ecmar_rt::{arg, dom_exception, js_str, js_undef};
+use crate::js::ecmar_rt::{
+    arg, arg_bool, arg_f64, define_readonly_prop, dom_exception, js_num, js_str, js_undef,
+    throw_dom_exception,
+};
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::iframe::with_doc_dom;
 
@@ -406,6 +410,140 @@ pub(crate) fn range_insert_node(
     Ok(js_undef())
 }
 
+pub(crate) fn install_range_constants(vm: &mut Vm, target: Handle) -> EcmaResult<()> {
+    for (k, v) in [
+        ("START_TO_START", 0.0),
+        ("START_TO_END", 1.0),
+        ("END_TO_END", 2.0),
+        ("END_TO_START", 3.0),
+    ] {
+        define_readonly_prop(vm, target, k, js_num(v))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn range_compare_boundary_points(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let how_raw = arg_f64(vm, args, 0).unwrap_or(f64::NAN);
+    let how = if how_raw.is_finite() {
+        how_raw.trunc() as i32
+    } else {
+        -1
+    };
+    if !(0..=3).contains(&how) {
+        return Err(throw_dom_exception(
+            vm,
+            "NotSupportedError",
+            "invalid compareBoundaryPoints how value",
+        ));
+    }
+    let this_r = read_range(vm, this)?;
+    let src_r = read_range(vm, arg(args, 1))?;
+    if this_r.doc_id != src_r.doc_id {
+        return Err(throw_dom_exception(
+            vm,
+            "WrongDocumentError",
+            "ranges are in different documents",
+        ));
+    }
+    let (a, b) = match how {
+        0 => (
+            (this_r.start_container, this_r.start_offset),
+            (src_r.start_container, src_r.start_offset),
+        ),
+        1 => (
+            (this_r.start_container, this_r.start_offset),
+            (src_r.end_container, src_r.end_offset),
+        ),
+        2 => (
+            (this_r.end_container, this_r.end_offset),
+            (src_r.end_container, src_r.end_offset),
+        ),
+        _ => (
+            (this_r.end_container, this_r.end_offset),
+            (src_r.start_container, src_r.start_offset),
+        ),
+    };
+    let (Some(a_h), Some(b_h)) = (a.0, b.0) else {
+        return Ok(js_num(0.0));
+    };
+    let ord = with_doc_dom(vm, a_h.doc_id, |state| {
+        compare_boundary_points(&state.dom, a_h.slot, a.1, b_h.slot, b.1)
+    })?;
+    Ok(js_num(f64::from(ord)))
+}
+
+fn ancestor_chain(dom: &SlabDom, start: u32) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut cur = start;
+    for _ in 0..512 {
+        chain.push(cur);
+        let Some(node) = dom.get(cur) else { break };
+        if node.parent == NO_NODE {
+            break;
+        }
+        cur = node.parent;
+    }
+    chain.reverse();
+    chain
+}
+
+fn compare_boundary_points(
+    dom: &SlabDom,
+    a_slot: u32,
+    a_off: usize,
+    b_slot: u32,
+    b_off: usize,
+) -> i8 {
+    if a_slot == b_slot {
+        return match a_off.cmp(&b_off) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        };
+    }
+    let a_chain = ancestor_chain(dom, a_slot);
+    let b_chain = ancestor_chain(dom, b_slot);
+    if a_chain.first() != b_chain.first() {
+        return 0;
+    }
+    let min_len = a_chain.len().min(b_chain.len());
+    let mut diverge = min_len;
+    for i in 0..min_len {
+        if a_chain[i] != b_chain[i] {
+            diverge = i;
+            break;
+        }
+    }
+    if diverge == a_chain.len() {
+        let idx = dom
+            .get(a_slot)
+            .and_then(|n| n.children.iter().position(|&c| c == b_chain[diverge]))
+            .unwrap_or(0);
+        return if a_off <= idx { -1 } else { 1 };
+    }
+    if diverge == b_chain.len() {
+        let idx = dom
+            .get(b_slot)
+            .and_then(|n| n.children.iter().position(|&c| c == a_chain[diverge]))
+            .unwrap_or(0);
+        return if b_off <= idx { 1 } else { -1 };
+    }
+    let Some(parent) = dom.get(a_chain[diverge - 1]) else {
+        return 0;
+    };
+    let pos_a = parent.children.iter().position(|&c| c == a_chain[diverge]);
+    let pos_b = parent.children.iter().position(|&c| c == b_chain[diverge]);
+    match (pos_a, pos_b) {
+        (Some(pa), Some(pb)) if pa < pb => -1,
+        (Some(pa), Some(pb)) if pa > pb => 1,
+        _ => 0,
+    }
+}
+
 pub(crate) fn range_to_string(
     vm: &mut Vm,
     this: JsValue,
@@ -444,4 +582,27 @@ pub(crate) fn range_to_string(
         )
     })?;
     js_str(vm, &text)
+}
+
+pub(crate) fn range_collapse(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let to_start = arg_bool(vm, args, 0);
+    update_range(vm, this, |r| {
+        if to_start {
+            r.end_container = r.start_container.clone();
+            r.end_offset = r.start_offset;
+        } else {
+            r.start_container = r.end_container.clone();
+            r.start_offset = r.end_offset;
+        }
+    })?;
+    Ok(js_undef())
+}
+
+pub(crate) fn range_clone_range(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let inner = read_range(vm, this)?;
+    Ok(JsValue::from_handle(make_range_object(vm, inner)?))
 }

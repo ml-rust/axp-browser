@@ -308,6 +308,9 @@ pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
     clear_doc_custom_elements(vm, doc_id);
     let _ = with_bridge(vm, |state| {
         state.dom_indices.remove(&Some(doc_id));
+        state
+            .element_namespaces
+            .retain(|(d, _, _), _| *d != Some(doc_id));
     });
     if let Some(store) = child_window_store_mut(vm) {
         store.windows.remove(&doc_id);

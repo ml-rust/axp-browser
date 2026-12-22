@@ -361,7 +361,7 @@ fn pseudo_matches(
         PseudoClass::Hover => is_same_or_ancestor(dom, state.hovered_slot, slot.slot_index),
         PseudoClass::Focus => state.focused_slot == Some(slot.slot_index),
         PseudoClass::Active => is_same_or_ancestor(dom, state.active_slot, slot.slot_index),
-        PseudoClass::Checked => slot.attr("checked").is_some(),
+        PseudoClass::Checked => is_checked_element(slot),
     }
 }
 
@@ -449,6 +449,22 @@ fn matches_lang(dom: &SlabDom, start: &NodeSlot, target: &str) -> bool {
         }
         cur = (node.parent != NO_NODE).then_some(node.parent);
         steps += 1;
+    }
+    false
+}
+
+fn is_checked_element(slot: &NodeSlot) -> bool {
+    let Some(tag) = slot.tag() else {
+        return false;
+    };
+    if tag.eq_ignore_ascii_case("input") {
+        let is_checkable = slot
+            .attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"));
+        return is_checkable && slot.attr("checked").is_some();
+    }
+    if tag.eq_ignore_ascii_case("option") {
+        return slot.attr("selected").is_some();
     }
     false
 }
@@ -648,4 +664,37 @@ fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
         return true;
     }
     (diff % a == 0) && ((diff > 0) == (a > 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::parse_html_chunked;
+
+    #[test]
+    fn checked_pseudo_matches_only_checkable_inputs_and_selected_options() {
+        let dom = parse_html_chunked(
+            r#"<!doctype html><html><body>
+                <input id="cb_on" type="checkbox" checked/>
+                <input id="cb_off" type="checkbox"/>
+                <input id="rd_on" type="RADIO" checked/>
+                <input id="txt" type="text" checked/>
+                <select><option id="op_on" selected>A</option><option id="op_off">B</option></select>
+            </body></html>"#,
+        );
+        let check = |id: &str| {
+            let slot = dom
+                .iter_slots()
+                .find(|s| s.attr("id") == Some(id))
+                .expect("element present")
+                .slot_index;
+            matches_selector_str(&dom, slot, ":checked").expect("parse :checked")
+        };
+        assert!(check("cb_on"));
+        assert!(!check("cb_off"));
+        assert!(check("rd_on"));
+        assert!(!check("txt"));
+        assert!(check("op_on"));
+        assert!(!check("op_off"));
+    }
 }
