@@ -12,7 +12,8 @@ use axp_browser_present::{
     DamageRect, SidebandFrameMeta, ViewerInputEvent, validate_canvas_budget,
 };
 use axp_browser_proto::{
-    ControlPrivilege, DevToolsPerfMetrics, DevToolsSnapshot, ShellControlCommand,
+    ControlPrivilege, DevToolsPerfMetrics, DevToolsSnapshot, HostEvent, ShellControlCommand,
+    WELCOME_URL,
 };
 use axp_browser_shell::{ShellLaunchConfig, run_desktop_shell};
 
@@ -32,36 +33,15 @@ pub fn run_desktop(
     height: u32,
     allow_loopback: bool,
 ) -> ExitCode {
-    if let Some(target_url) = url {
-        return run_desktop_with_transport(
-            profile,
-            target_url,
-            width,
-            height,
-            allow_loopback,
-            DesktopTransportConfig::platform_default(),
-        );
-    }
-
-    let config = ShellLaunchConfig {
+    let target_url = url.unwrap_or_else(|| WELCOME_URL.to_owned());
+    run_desktop_with_transport(
         profile,
-        initial_url: None,
+        target_url,
         width,
         height,
-        sideband_socket: None,
-        sideband_endpoint: None,
-        surface_token: None,
-        control_socket: None,
-        control_endpoint: None,
-        control_token: None,
-    };
-    match run_desktop_shell(config) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("desktop shell error: {err}");
-            ExitCode::FAILURE
-        }
-    }
+        allow_loopback,
+        DesktopTransportConfig::platform_default(),
+    )
 }
 
 struct HostSessionGuard {
@@ -475,11 +455,13 @@ async fn host_session_loop(
 
     let _ = ready_tx.send(Ok(endpoints));
 
+    let mut renderer_slot = Some(renderer_task);
     let res = stream_frames_to_viewer(
         listener,
         ctrl_rx,
         &surface_token,
         &adapter,
+        &mut renderer_slot,
         nav.frame_id,
         nav.url,
         width,
@@ -492,7 +474,9 @@ async fn host_session_loop(
     let _ = ctrl_task.await;
     let _ = adapter.close(DESKTOP_TAB_ID).await;
     drop(adapter);
-    shutdown_renderer(&mut renderer_task).await;
+    if let Some(mut task) = renderer_slot.take() {
+        shutdown_renderer(&mut task).await;
+    }
     res
 }
 
@@ -554,6 +538,7 @@ async fn stream_frames_to_viewer(
     mut ctrl_rx: tokio::sync::mpsc::Receiver<ShellControlCommand>,
     surface_token: &str,
     adapter: &SocketPairAdapter,
+    renderer_task: &mut Option<tokio::task::JoinHandle<()>>,
     frame_id: u64,
     initial_url: String,
     width: u32,
@@ -583,6 +568,28 @@ async fn stream_frames_to_viewer(
         tokio::select! {
             biased;
             () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+            join_res = async {
+                match renderer_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                *renderer_task = None;
+                let report_id = match join_res {
+                    Err(join_err) if join_err.is_panic() => "renderer-panic".to_owned(),
+                    Err(_) => "renderer-cancelled".to_owned(),
+                    Ok(()) => "renderer-exit".to_owned(),
+                };
+                let _ = server
+                    .send_event(&HostEvent::RendererCrashed {
+                        tab_id: DESKTOP_TAB_ID,
+                        report_id,
+                        crash_count: 1,
+                        can_auto_restart: false,
+                    })
+                    .await;
+                return Err("renderer task terminated unexpectedly".to_owned());
+            }
             input_res = server.recv_input() => {
                 match input_res {
                     Ok(event) => {

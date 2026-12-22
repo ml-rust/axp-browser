@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axp_browser_present::{
-    SidebandFrameMeta, TcpSidebandServer, TcpSidebandSession, ViewerInputEvent,
+    PresentError, SidebandFrameMeta, TcpSidebandServer, TcpSidebandSession, ViewerInputEvent,
 };
 use axp_browser_proto::{
-    ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth, ShellControlCommand,
+    ControlPrivilege, HostEvent, MAX_CONTROL_FRAME_BYTES, ShellControlAuth, ShellControlCommand,
     ShellControlResponse, decode_control_request, encode_control_response,
 };
 use axp_browser_shell::ControlEndpoint;
@@ -109,6 +109,14 @@ impl DesktopSidebandSession {
                 .send_frame(meta, rgba)
                 .await
                 .map_err(|err| format!("tcp sideband send_frame failed: {err}")),
+        }
+    }
+
+    pub(crate) async fn send_event(&mut self, event: &HostEvent) -> Result<(), PresentError> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Unix(server) => server.send_event(event).await,
+            Self::Tcp(session) => session.send_event(event).await,
         }
     }
 
