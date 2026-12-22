@@ -63,48 +63,22 @@ const PRISTINE_PROTO_CTORS: &[&str] = &[
     "WebSocket",
 ];
 
-const PRISTINE_STATIC_PROPS: &[(&str, &[&str])] = &[
-    ("Date", &["now", "parse", "UTC"]),
-    ("Math", &["random"]),
+const PRISTINE_STATIC_PROPS: &[(&str, &str)] = &[
+    ("Date", "now parse UTC"),
+    ("Math", "random"),
     (
         "Promise",
-        &[
-            "resolve",
-            "reject",
-            "all",
-            "race",
-            "allSettled",
-            "any",
-            "withResolvers",
-        ],
+        "resolve reject all race allSettled any withResolvers",
     ),
     (
         "Object",
-        &[
-            "defineProperty",
-            "defineProperties",
-            "create",
-            "assign",
-            "keys",
-            "values",
-            "entries",
-            "getOwnPropertyDescriptor",
-            "getPrototypeOf",
-            "setPrototypeOf",
-        ],
+        "defineProperty defineProperties create assign keys values entries getOwnPropertyDescriptor getPrototypeOf setPrototypeOf",
     ),
-    ("Array", &["from", "isArray", "of"]),
-    ("JSON", &["parse", "stringify"]),
+    ("Array", "from isArray of"),
+    ("JSON", "parse stringify"),
     (
         "Reflect",
-        &[
-            "get",
-            "set",
-            "apply",
-            "construct",
-            "defineProperty",
-            "deleteProperty",
-        ],
+        "get set apply construct defineProperty deleteProperty",
     ),
 ];
 
@@ -216,14 +190,14 @@ pub(crate) fn snapshot_pristine_prototypes(vm: &mut Vm) -> EcmaResult<()> {
         });
     }
     let mut static_props = Vec::new();
-    for &(global_name, prop_names) in PRISTINE_STATIC_PROPS {
+    for &(global_name, prop_list) in PRISTINE_STATIC_PROPS {
         let Some(owner) = vm.get_global(global_name) else {
             continue;
         };
         if owner.as_handle().is_none() {
             continue;
         }
-        for &prop_name in prop_names {
+        for prop_name in prop_list.split_ascii_whitespace() {
             if let Ok(val) = vm.get_property(owner, prop_name)
                 && !val.is_undefined()
             {
@@ -354,6 +328,7 @@ pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
         store.window_proxies.remove(&doc_id);
         store.documents.remove(&doc_id);
     }
+    let _ = vm.evict_modules_with_prefix(&format!("axp-frame://{doc_id}/"));
     restore_pristine_prototypes(vm);
 }
 
@@ -476,6 +451,9 @@ pub(crate) fn cleanup_removed_iframes(
         for cid in nested_children {
             queue.push((cid, None));
         }
+    }
+    if !visited.is_empty() {
+        let _ = vm.collect_garbage();
     }
 }
 

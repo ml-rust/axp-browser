@@ -779,6 +779,7 @@ pub(crate) fn reset_iframe_for_src(
 ) -> EcmaResult<()> {
     let max_bytes = replace_child_frame_dom(vm, doc_id, None, value, SlabDom::new(), false)?;
     crate::js::iframe_globals::restore_child_owned_globals(vm, doc_id);
+    let _ = vm.evict_modules_with_prefix(&format!("axp-frame://{doc_id}/"));
     if let Some(store) = child_window_store_mut(vm) {
         store.executed_script_counts.remove(&(doc_id, generation));
         store.listeners.remove(&(doc_id, generation));
