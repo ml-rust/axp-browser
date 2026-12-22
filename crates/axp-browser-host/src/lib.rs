@@ -38,6 +38,8 @@ mod spawn;
 #[cfg(unix)]
 mod supervisor;
 mod updater;
+mod updater_client;
+mod updater_extract;
 mod validity;
 mod vault;
 #[cfg(target_os = "linux")]
@@ -145,7 +147,13 @@ pub use spawn::{
 #[cfg(unix)]
 pub use supervisor::SupervisedRenderer;
 pub use updater::{
-    UpdateManifest, canonical_manifest_payload, verify_artifact_sha256, verify_update_manifest,
+    RELEASE_PUBLIC_KEYS, SemVer, UpdateManifest, canonical_manifest_payload, is_newer_version,
+    parse_semver, verify_artifact_sha256, verify_manifest_with_keyring, verify_update_manifest,
+};
+pub use updater_client::{UpdateClient, UpdateClientConfig};
+pub use updater_extract::{
+    MAX_UNPACKED_BYTES, MAX_UNPACKED_FILES, apply_staged_binary, extract_tar_gz_safe,
+    extract_zip_safe,
 };
 pub use validity::{MAX_VALIDITY_NODES, NO_PARENT, NodeValidityTable, ValidityEntry};
 pub use vault::{CredentialVault, VaultSecret, derive_key_pbkdf2};

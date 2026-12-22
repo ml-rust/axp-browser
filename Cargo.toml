@@ -64,6 +64,7 @@ skrifa = { version = "0.49", default-features = false, features = ["std"] }
 smallvec = "1"
 subtle = "2"
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "block_layout", "flexbox", "grid"] }
+tar = { version = "0.4", default-features = false }
 tendril = "0.5"
 thiserror = "2"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "rt-multi-thread", "macros", "signal"] }
@@ -75,6 +76,7 @@ webpki-roots = "1"
 wgpu = "30.0.2"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 zeroize = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Workspace crates
 axp-browser-proto = { path = "crates/axp-browser-proto", version = "0.1.0" }

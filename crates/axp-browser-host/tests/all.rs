@@ -5550,6 +5550,7 @@ fn update_manifest_verifies_ed25519_signature_and_artifact_sha256()
         sha256_hex: sha256_hex.clone(),
         published_at: "2026-12-20T00:00:00Z".to_owned(),
         signature_hex: String::new(),
+        key_id: String::new(),
     };
     let payload = canonical_manifest_payload(&manifest);
     let sig = key_pair.sign(&payload);

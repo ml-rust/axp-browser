@@ -31,16 +31,19 @@ axp-browser-sync = { workspace = true, optional = true }
 axp-core = { workspace = true }
 axp-proto = { workspace = true }
 axp-transport = { workspace = true }
+flate2 = { workspace = true }
 getrandom = { workspace = true }
 http = { workspace = true }
 redb = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tar = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
 zeroize = { workspace = true }
+zip = { workspace = true }
 
 [lints]
 workspace = true
