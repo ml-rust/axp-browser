@@ -194,7 +194,17 @@ fn spawn_control_accept_task(
                         | ShellControlCommand::Navigate { .. }
                         | ShellControlCommand::Back { .. }
                         | ShellControlCommand::Forward { .. }
-                        | ShellControlCommand::Reload { .. } => ctrl_tx
+                        | ShellControlCommand::Reload { .. }
+                        | ShellControlCommand::ApprovePermission { .. }
+                        | ShellControlCommand::SetSitePermission { .. }
+                        | ShellControlCommand::RevokePermission { .. }
+                        | ShellControlCommand::ClearPermissions
+                        | ShellControlCommand::PauseDownload { .. }
+                        | ShellControlCommand::ResumeDownload { .. }
+                        | ShellControlCommand::CancelDownload { .. }
+                        | ShellControlCommand::RetryDownload { .. }
+                        | ShellControlCommand::ClearDownloads
+                        | ShellControlCommand::ApplyUpdateOnRestart => ctrl_tx
                             .try_send(command)
                             .map_err(|err| format!("control channel unavailable: {err}")),
                         other => Err(format!(

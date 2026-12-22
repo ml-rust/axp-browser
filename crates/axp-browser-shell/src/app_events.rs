@@ -2,7 +2,7 @@
 
 use winit::event::{MouseButton, MouseScrollDelta};
 
-use crate::devtools::DevToolsState;
+use crate::model::ShellState;
 use crate::sideband_bridge::ShellUserEvent;
 
 /// Follow-up action requested after handling a [`ShellUserEvent`].
@@ -12,6 +12,8 @@ pub(crate) enum UserEventOutcome {
     None,
     /// Composite a new frame and request a window redraw.
     CompositeAndRedraw,
+    /// Settings changed (e.g. download folder picked); persist settings and redraw.
+    SettingsChangedAndRedraw,
     /// Sideband bridge disconnected; caller should clear its handle.
     Disconnected,
 }
@@ -21,9 +23,10 @@ pub(crate) fn apply_user_event(
     event: ShellUserEvent,
     latest_web_frame: &mut Option<(u32, u32, Vec<u8>)>,
     web_pane_generation: &mut u64,
-    devtools: &mut DevToolsState,
+    state: &mut ShellState,
     has_layout: bool,
     chrome_dirty: &mut bool,
+    active_dialog_request: &mut Option<u64>,
 ) -> UserEventOutcome {
     match event {
         ShellUserEvent::Frame {
@@ -35,9 +38,9 @@ pub(crate) fn apply_user_event(
         } => {
             *latest_web_frame = Some((width, height, rgba));
             *web_pane_generation = web_pane_generation.wrapping_add(1);
-            let dt_open = devtools.open;
+            let dt_open = state.devtools.open;
             if let Some(snapshot) = snapshot {
-                devtools.apply_snapshot(*snapshot);
+                state.devtools.apply_snapshot(*snapshot);
             }
             if !has_layout || dt_open {
                 *chrome_dirty = true;
@@ -45,7 +48,17 @@ pub(crate) fn apply_user_event(
             UserEventOutcome::CompositeAndRedraw
         }
         ShellUserEvent::HostEvent(_host_event) => UserEventOutcome::None,
-        ShellUserEvent::FileDialogResult { .. } => UserEventOutcome::None,
+        ShellUserEvent::FileDialogResult { request_id, path } => {
+            if *active_dialog_request == Some(request_id) {
+                *active_dialog_request = None;
+                if let Some(dir) = path {
+                    state.settings.download_dir = Some(dir.to_string_lossy().into_owned());
+                    *chrome_dirty = true;
+                    return UserEventOutcome::SettingsChangedAndRedraw;
+                }
+            }
+            UserEventOutcome::None
+        }
         ShellUserEvent::Disconnected(_reason) => UserEventOutcome::Disconnected,
     }
 }

@@ -2,7 +2,8 @@
 //! `browsr://downloads`, `browsr://passwords`, and `browsr://extensions`.
 
 use axp_browser_proto::{
-    BOOKMARKS_URL, DOWNLOADS_URL, EXTENSIONS_URL, ExtensionEntry, HISTORY_URL, PASSWORDS_URL,
+    BOOKMARKS_URL, CRASHES_URL, DOWNLOADS_URL, EXTENSIONS_URL, ExtensionEntry, HISTORY_URL,
+    PASSWORDS_URL, REPORT_SITE_URL,
 };
 
 use crate::chrome::PixelRect;
@@ -35,9 +36,67 @@ pub(super) fn build_manager_scene(
         DOWNLOADS_URL => build_downloads_scene(painter, scene, state, rect, palette, accent),
         PASSWORDS_URL => build_passwords_scene(painter, scene, state, rect, palette, accent),
         EXTENSIONS_URL => build_extensions_scene(painter, scene, state, rect, palette, accent),
+        CRASHES_URL => build_placeholder_scene(
+            painter,
+            scene,
+            rect,
+            palette,
+            accent,
+            "Crash Reports",
+            "Local crash reports and diagnostic status.",
+            "No crash reports",
+            "Crash reporting UI will be available in a future update.",
+        ),
+        REPORT_SITE_URL => build_placeholder_scene(
+            painter,
+            scene,
+            rect,
+            palette,
+            accent,
+            "Report Broken Site",
+            "Share sanitized compatibility details for a broken page.",
+            "Reporting unavailable",
+            "Broken-site reporting UI will be available in a future update.",
+        ),
         _ => return false,
     }
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_placeholder_scene(
+    mut painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
+    rect: PixelRect,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+    title: &str,
+    subtitle: &str,
+    empty_title: &str,
+    empty_subtitle: &str,
+) {
+    let (x, y, w) = page_header(
+        painter.as_deref_mut(),
+        scene,
+        rect,
+        palette,
+        accent,
+        title,
+        subtitle,
+    );
+    draw_empty_card(
+        painter,
+        scene,
+        PixelRect {
+            x,
+            y,
+            width: w,
+            height: 76,
+        },
+        palette,
+        empty_title,
+        empty_subtitle,
+    );
 }
 
 pub(super) fn build_bookmarks_scene(

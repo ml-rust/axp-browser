@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use axp_browser_proto::{
-    BOOKMARKS_URL, BrowserSettings, DOWNLOADS_URL, EXTENSIONS_URL, FilterListKind, HISTORY_URL,
-    LayoutPreference, PASSWORDS_URL, SETTINGS_URL, SearchEngine, SettingsCategory, ShieldMode,
-    ThemePreference, WELCOME_URL, save_settings,
+    BOOKMARKS_URL, BrowserSettings, CRASHES_URL, DOWNLOADS_URL, EXTENSIONS_URL, FilterListKind,
+    HISTORY_URL, LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL, SETTINGS_URL, SearchEngine,
+    SettingsCategory, ShieldMode, ThemePreference, WELCOME_URL, save_settings,
 };
 
 use crate::chrome::PixelRect;
@@ -111,6 +111,10 @@ pub enum InternalHitTarget {
     SelectSyncBackend(SyncBackendOption),
     /// Trigger a manual sync cycle on `browsr://settings#sync`.
     SyncNow,
+    /// Open the native directory picker to change the default downloads folder.
+    ChangeDownloadDir,
+    /// Toggle asking where to save each downloaded file.
+    ToggleAskDownloadLocation,
 }
 
 /// Return `true` when `url` is a built-in `browsr://` screen rendered by the shell.
@@ -126,6 +130,8 @@ pub fn is_internal_url(url: &str) -> bool {
             | DOWNLOADS_URL
             | PASSWORDS_URL
             | EXTENSIONS_URL
+            | CRASHES_URL
+            | REPORT_SITE_URL
     )
 }
 
@@ -179,23 +185,6 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
         false
     };
     match target {
-        InternalHitTarget::SelectSearchEngine(engine) => state.settings.search_engine = engine,
-        InternalHitTarget::ToggleSearchSuggestions => {
-            state.settings.search_suggestions = !state.settings.search_suggestions;
-        }
-        InternalHitTarget::SelectLayout(layout) => state.settings.layout = layout,
-        InternalHitTarget::SelectAccent(rgb) => state.settings.accent_rgb = rgb,
-        InternalHitTarget::ToggleShield => {
-            state.settings.content_blocking.shield_mode =
-                if state.settings.content_blocking.shield_mode == ShieldMode::Off {
-                    ShieldMode::Standard
-                } else {
-                    ShieldMode::Off
-                };
-        }
-        InternalHitTarget::ToggleCheckForUpdates => {
-            state.settings.check_for_updates = !state.settings.check_for_updates;
-        }
         InternalHitTarget::StartBrowsing => {
             state.settings.onboarding_completed = true;
             navigate_active_tab(state, "about:blank", "New Tab");
@@ -210,23 +199,6 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
                 navigate_active_tab(state, SETTINGS_URL, "Settings");
             }
             persist = false;
-        }
-        InternalHitTarget::SelectTheme(theme) => state.settings.theme = theme,
-        InternalHitTarget::ZoomOut => {
-            let cur = state.settings.clamped_zoom();
-            state.settings.default_zoom_percent = cur.saturating_sub(ZOOM_STEP).max(ZOOM_MIN);
-        }
-        InternalHitTarget::ZoomIn => {
-            let cur = state.settings.clamped_zoom();
-            state.settings.default_zoom_percent = cur.saturating_add(ZOOM_STEP).min(ZOOM_MAX);
-        }
-        InternalHitTarget::ToggleFilterList(list) => {
-            let lists = &mut state.settings.content_blocking.enabled_lists;
-            if let Some(pos) = lists.iter().position(|item| *item == list) {
-                lists.remove(pos);
-            } else {
-                lists.push(list);
-            }
         }
         InternalHitTarget::FocusCustomRuleInput => {
             state.custom_rule_editor_focused = true;
@@ -258,12 +230,59 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
             apply_sync_action(state, target);
             persist = false;
         }
+        InternalHitTarget::ChangeDownloadDir => {
+            persist = false;
+        }
+        other => apply_settings_action(state, other),
     }
     state.sync_from_settings();
     if persist && let Some(dir) = state.data_dir.as_deref() {
         let _ = save_settings(dir, &state.settings);
     }
     true
+}
+
+fn apply_settings_action(state: &mut ShellState, target: InternalHitTarget) {
+    match target {
+        InternalHitTarget::SelectSearchEngine(engine) => state.settings.search_engine = engine,
+        InternalHitTarget::ToggleSearchSuggestions => {
+            state.settings.search_suggestions = !state.settings.search_suggestions;
+        }
+        InternalHitTarget::SelectLayout(layout) => state.settings.layout = layout,
+        InternalHitTarget::SelectAccent(rgb) => state.settings.accent_rgb = rgb,
+        InternalHitTarget::ToggleShield => {
+            state.settings.content_blocking.shield_mode =
+                if state.settings.content_blocking.shield_mode == ShieldMode::Off {
+                    ShieldMode::Standard
+                } else {
+                    ShieldMode::Off
+                };
+        }
+        InternalHitTarget::ToggleCheckForUpdates => {
+            state.settings.check_for_updates = !state.settings.check_for_updates;
+        }
+        InternalHitTarget::SelectTheme(theme) => state.settings.theme = theme,
+        InternalHitTarget::ZoomOut => {
+            let cur = state.settings.clamped_zoom();
+            state.settings.default_zoom_percent = cur.saturating_sub(ZOOM_STEP).max(ZOOM_MIN);
+        }
+        InternalHitTarget::ZoomIn => {
+            let cur = state.settings.clamped_zoom();
+            state.settings.default_zoom_percent = cur.saturating_add(ZOOM_STEP).min(ZOOM_MAX);
+        }
+        InternalHitTarget::ToggleFilterList(list) => {
+            let lists = &mut state.settings.content_blocking.enabled_lists;
+            if let Some(pos) = lists.iter().position(|item| *item == list) {
+                lists.remove(pos);
+            } else {
+                lists.push(list);
+            }
+        }
+        InternalHitTarget::ToggleAskDownloadLocation => {
+            state.settings.ask_download_location = !state.settings.ask_download_location;
+        }
+        _ => {}
+    }
 }
 
 fn apply_sync_action(state: &mut ShellState, target: InternalHitTarget) {

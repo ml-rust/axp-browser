@@ -13,7 +13,7 @@ use crate::model::ShellState;
 
 use super::actions::InternalHitTarget;
 use super::managers::build_manager_scene;
-use super::sync_settings::{SYNC_SETTINGS_URL, build_sync_panel};
+use super::sync_settings::{SYNC_SETTINGS_URL, build_downloads_panel, build_sync_panel};
 use super::welcome::build_welcome_scene;
 use super::widgets::{
     PageScene, build_accent_swatches, build_layout_cards, build_search_grid, build_toggle_row,
@@ -152,6 +152,11 @@ pub(super) fn build_settings_scene(
         }
         SettingsCategory::Sync => {
             build_sync_panel(
+                painter, scene, state, main_x, body_y, main_w, palette, accent,
+            );
+        }
+        SettingsCategory::Downloads => {
+            build_downloads_panel(
                 painter, scene, state, main_x, body_y, main_w, palette, accent,
             );
         }

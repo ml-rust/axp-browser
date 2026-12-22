@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axp_browser_present::{DamageRect, ViewerInputEvent, ViewportTransform};
-use axp_browser_proto::ShellControlCommand;
+use axp_browser_proto::{ShellControlCommand, save_settings};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -35,11 +35,14 @@ use crate::chrome_vector::blit_web_pane;
 use crate::control::{ControlEndpoint, ControlSender};
 use crate::error::ShellError;
 use crate::file_dialog::{
-    FileDialogBackend, OsFileDialogBackend, build_fallback_page_html, write_saved_page_atomic,
+    FileDialogBackend, FileDialogMode, FileDialogRequest, OsFileDialogBackend,
+    build_fallback_page_html, spawn_file_dialog, write_saved_page_atomic,
 };
 use crate::gpu::GpuCompositor;
 use crate::interaction::UiInteractionState;
-use crate::internal_pages::{apply_internal_action, hit_test_internal_page, is_internal_url};
+use crate::internal_pages::{
+    InternalHitTarget, apply_internal_action, hit_test_internal_page, is_internal_url,
+};
 use crate::model::ShellState;
 use crate::omnibox::{OmniboxKeyOutcome, blur_omnibox_for_content_click, handle_omnibox_key};
 use crate::rendr_bridge::RendrShellCompositor;
@@ -473,7 +476,28 @@ impl ShellApp {
                     self.last_pointer_phys.1 as f32,
                 );
                 if let Some(target) = hit_test_internal_page(&self.state, content, cx, cy) {
+                    let is_change_download_dir =
+                        matches!(target, InternalHitTarget::ChangeDownloadDir);
                     redraw |= apply_internal_action(&mut self.state, target);
+                    if is_change_download_dir
+                        && self.interaction.active_dialog_request.is_none()
+                        && let Some(proxy) = self.event_loop_proxy.clone()
+                    {
+                        let request_id = 1;
+                        self.interaction.active_dialog_request = Some(request_id);
+                        let req = FileDialogRequest {
+                            mode: FileDialogMode::PickDirectory,
+                            title: "Choose Download Folder".to_owned(),
+                            default_path: self
+                                .state
+                                .settings
+                                .download_dir
+                                .as_ref()
+                                .map(PathBuf::from),
+                            filters: Vec::new(),
+                        };
+                        spawn_file_dialog(Arc::new(OsFileDialogBackend), request_id, req, proxy);
+                    }
                 } else if self.state.custom_rule_editor_focused {
                     self.state.custom_rule_editor_focused = false;
                     redraw = true;
@@ -622,12 +646,19 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
             event,
             &mut self.latest_web_frame,
             &mut self.web_pane_generation,
-            &mut self.state.devtools,
+            &mut self.state,
             self.last_layout.is_some(),
             &mut self.chrome_dirty,
+            &mut self.interaction.active_dialog_request,
         ) {
             UserEventOutcome::None => {}
             UserEventOutcome::CompositeAndRedraw => self.redraw_or_exit(event_loop),
+            UserEventOutcome::SettingsChangedAndRedraw => {
+                if let Some(dir) = self.state.data_dir.as_deref() {
+                    let _ = save_settings(dir, &self.state.settings);
+                }
+                self.redraw_or_exit(event_loop);
+            }
             UserEventOutcome::Disconnected => self.sideband = None,
         }
     }

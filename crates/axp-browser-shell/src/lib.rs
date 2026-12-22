@@ -61,7 +61,7 @@ pub use devtools::{DevToolsState, DevToolsTab};
 pub use error::ShellError;
 pub use file_dialog::{
     FileDialogBackend, FileDialogFilter, FileDialogMode, FileDialogRequest, MockFileDialogBackend,
-    OsFileDialogBackend,
+    OsFileDialogBackend, spawn_file_dialog,
 };
 pub use gpu::{
     COPY_BYTES_PER_ROW_ALIGNMENT, GpuCompositor, PackedDamageUpload, align_bytes_per_row,
