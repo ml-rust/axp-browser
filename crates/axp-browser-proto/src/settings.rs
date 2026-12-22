@@ -30,8 +30,35 @@ pub const PASSWORDS_URL: &str = "browsr://passwords";
 /// Internal page URL for installed extension management.
 pub const EXTENSIONS_URL: &str = "browsr://extensions";
 
+/// Internal page URL for local crash reports.
+pub const CRASHES_URL: &str = "browsr://crashes";
+
+/// Internal page URL for reporting broken websites.
+pub const REPORT_SITE_URL: &str = "browsr://report";
+
 /// Minimum allowed default page zoom percentage.
 const MIN_ZOOM_PERCENT: u16 = 80;
+
+/// Minimum allowed concurrent download count.
+const MIN_CONCURRENT_DOWNLOADS: u8 = 1;
+
+/// Maximum allowed concurrent download count.
+const MAX_CONCURRENT_DOWNLOADS: u8 = 8;
+
+/// Default maximum concurrent download count.
+const DEFAULT_CONCURRENT_DOWNLOADS: u8 = 4;
+
+/// Default policy for media autoplay across sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AutoplayPolicy {
+    /// Block audible autoplay unless allowed for the site (default).
+    #[default]
+    BlockAudible,
+    /// Block all autoplay including muted media.
+    BlockAll,
+    /// Allow all media autoplay.
+    AllowAll,
+}
 
 /// Maximum allowed default page zoom percentage.
 const MAX_ZOOM_PERCENT: u16 = 150;
@@ -332,6 +359,8 @@ pub enum SettingsCategory {
     AgentAxp,
     /// Account-free end-to-end encrypted profile sync settings.
     Sync,
+    /// Download directory and concurrency preferences.
+    Downloads,
 }
 
 impl SettingsCategory {
@@ -344,6 +373,7 @@ impl SettingsCategory {
         Self::Profiles,
         Self::AgentAxp,
         Self::Sync,
+        Self::Downloads,
     ];
 
     /// Return the human-readable display label for this category.
@@ -357,6 +387,7 @@ impl SettingsCategory {
             Self::Profiles => "Profiles",
             Self::AgentAxp => "Agent & AXP",
             Self::Sync => "Sync",
+            Self::Downloads => "Downloads",
         }
     }
 }
@@ -387,6 +418,25 @@ pub struct BrowserSettings {
     pub home_url: String,
     /// Content-blocking and filter-list settings.
     pub content_blocking: ContentBlockingSettings,
+    /// Optional custom directory path for saved downloads.
+    #[serde(default)]
+    pub download_dir: Option<String>,
+    /// Whether to prompt for a save location before starting each download.
+    #[serde(default)]
+    pub ask_download_location: bool,
+    /// Maximum number of concurrent downloads (effective range `1..=8`).
+    #[serde(default = "default_max_concurrent_downloads")]
+    pub max_concurrent_downloads: u8,
+    /// Default media autoplay policy.
+    #[serde(default)]
+    pub autoplay_policy: AutoplayPolicy,
+    /// Optional opt-in crash report upload endpoint URL.
+    #[serde(default)]
+    pub crash_report_endpoint: Option<String>,
+}
+
+const fn default_max_concurrent_downloads() -> u8 {
+    DEFAULT_CONCURRENT_DOWNLOADS
 }
 
 impl Default for BrowserSettings {
@@ -403,6 +453,11 @@ impl Default for BrowserSettings {
             show_home_button: false,
             home_url: WELCOME_URL.to_owned(),
             content_blocking: ContentBlockingSettings::default(),
+            download_dir: None,
+            ask_download_location: false,
+            max_concurrent_downloads: DEFAULT_CONCURRENT_DOWNLOADS,
+            autoplay_policy: AutoplayPolicy::default(),
+            crash_report_endpoint: None,
         }
     }
 }
@@ -417,6 +472,18 @@ impl BrowserSettings {
             MAX_ZOOM_PERCENT
         } else {
             self.default_zoom_percent
+        }
+    }
+
+    /// Return `max_concurrent_downloads` clamped to the supported `1..=8` range.
+    #[must_use]
+    pub const fn clamped_max_concurrent_downloads(&self) -> u8 {
+        if self.max_concurrent_downloads < MIN_CONCURRENT_DOWNLOADS {
+            MIN_CONCURRENT_DOWNLOADS
+        } else if self.max_concurrent_downloads > MAX_CONCURRENT_DOWNLOADS {
+            MAX_CONCURRENT_DOWNLOADS
+        } else {
+            self.max_concurrent_downloads
         }
     }
 }
@@ -580,6 +647,7 @@ mod tests {
                     "@@||ok.ads.example^".to_owned(),
                 ],
             },
+            ..BrowserSettings::default()
         };
         let json = serde_json::to_string(&settings)
             .map_err(|err| ProtoError::Serialization(err.to_string()))?;
@@ -648,6 +716,33 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn serde_backward_compat_defaults_new_fields() -> Result<(), ProtoError> {
+        let legacy_json = r#"{"onboarding_completed":true,"default_zoom_percent":120}"#;
+        let decoded: BrowserSettings = serde_json::from_str(legacy_json)
+            .map_err(|err| ProtoError::Serialization(err.to_string()))?;
+        assert!(decoded.onboarding_completed);
+        assert_eq!(decoded.default_zoom_percent, 120);
+        assert_eq!(decoded.download_dir, None);
+        assert!(!decoded.ask_download_location);
+        assert_eq!(decoded.max_concurrent_downloads, 4);
+        assert_eq!(decoded.autoplay_policy, AutoplayPolicy::BlockAudible);
+        assert_eq!(decoded.crash_report_endpoint, None);
+        assert_eq!(decoded.clamped_max_concurrent_downloads(), 4);
+
+        let low = BrowserSettings {
+            max_concurrent_downloads: 0,
+            ..BrowserSettings::default()
+        };
+        assert_eq!(low.clamped_max_concurrent_downloads(), 1);
+        let high = BrowserSettings {
+            max_concurrent_downloads: 99,
+            ..BrowserSettings::default()
+        };
+        assert_eq!(high.clamped_max_concurrent_downloads(), 8);
         Ok(())
     }
 }

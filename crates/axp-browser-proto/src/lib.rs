@@ -6,6 +6,7 @@ mod atomic_fs;
 mod backend;
 mod capabilities;
 mod devtools;
+mod diagnostics;
 mod error;
 mod ext;
 mod host_event;
@@ -30,6 +31,9 @@ pub use devtools::{
     DevToolsConsoleEntry, DevToolsDomNode, DevToolsNetworkEntry, DevToolsPerfMetrics,
     DevToolsSnapshot, DevToolsSourceEntry, DevToolsStorageEntry, MAX_DEVTOOLS_ROWS,
 };
+pub use diagnostics::{
+    BrokenSiteCategory, BrokenSiteReport, CrashKind, CrashReport, sanitize_report_url,
+};
 pub use error::ProtoError;
 pub use ext::{
     ExtensionCapability, ExtensionEntry, ExtensionId, ExtensionKind, ext_capability_name,
@@ -40,9 +44,10 @@ pub use opaque_ref::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
 pub use permissions::{AgentGrantScope, ModalityKind, PermissionDecision, PermissionKind};
 pub use privacy::{ShieldMode, ThirdPartyCookiePolicy, TlsCertSummary};
 pub use settings::{
-    ACCENT_SWATCHES, BOOKMARKS_URL, BrowserSettings, ContentBlockingSettings, DOWNLOADS_URL,
-    EXTENSIONS_URL, FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, SETTINGS_URL,
-    SearchEngine, SettingsCategory, ThemePreference, WELCOME_URL, load_settings, save_settings,
+    ACCENT_SWATCHES, AutoplayPolicy, BOOKMARKS_URL, BrowserSettings, CRASHES_URL,
+    ContentBlockingSettings, DOWNLOADS_URL, EXTENSIONS_URL, FilterListKind, HISTORY_URL,
+    LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL, SETTINGS_URL, SearchEngine, SettingsCategory,
+    ThemePreference, WELCOME_URL, load_settings, save_settings,
 };
 pub use shell_control::{
     ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth, ShellControlCommand,

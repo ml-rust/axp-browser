@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use subtle::ConstantTimeEq;
 
 use crate::error::ProtoError;
-use crate::permissions::PermissionKind;
+use crate::permissions::{PermissionDecision, PermissionKind};
 
 /// Maximum permitted byte length of a serialized JSON shell control payload (`256 KiB`).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 256 * 1024;
@@ -48,7 +48,58 @@ pub enum ShellControlCommand {
         kind: PermissionKind,
         /// Whether the permission is granted.
         allow: bool,
+        /// Whether to persist the decision for the site/origin.
+        #[serde(default)]
+        persist: bool,
     },
+    /// Set a persisted site permission decision (privileged shell only).
+    SetSitePermission {
+        /// Optional tab identifier associated with the change.
+        tab_id: Option<u64>,
+        /// Top-level site key.
+        top_site: String,
+        /// Requesting origin.
+        origin: String,
+        /// Permission category.
+        kind: PermissionKind,
+        /// Decision to store.
+        decision: PermissionDecision,
+    },
+    /// Revoke a stored site permission decision (privileged shell only).
+    RevokePermission {
+        /// Top-level site key.
+        top_site: String,
+        /// Requesting origin.
+        origin: String,
+        /// Permission category.
+        kind: PermissionKind,
+    },
+    /// Clear all stored site permissions (privileged shell only).
+    ClearPermissions,
+    /// Pause an active download (privileged shell only).
+    PauseDownload {
+        /// Download identifier.
+        id: u64,
+    },
+    /// Resume a paused download (privileged shell only).
+    ResumeDownload {
+        /// Download identifier.
+        id: u64,
+    },
+    /// Cancel an active or paused download (privileged shell only).
+    CancelDownload {
+        /// Download identifier.
+        id: u64,
+    },
+    /// Retry a failed or canceled download (privileged shell only).
+    RetryDownload {
+        /// Download identifier.
+        id: u64,
+    },
+    /// Clear completed/failed download entries (privileged shell only).
+    ClearDownloads,
+    /// Apply a staged browser update on restart (privileged shell only).
+    ApplyUpdateOnRestart,
     /// Fill a stored credential into the active origin (privileged shell only).
     FillCredential {
         /// Credential vault entry identifier.
@@ -127,6 +178,15 @@ impl ShellControlCommand {
             Self::Back { .. } => "Back",
             Self::Forward { .. } => "Forward",
             Self::Reload { .. } => "Reload",
+            Self::SetSitePermission { .. } => "SetSitePermission",
+            Self::RevokePermission { .. } => "RevokePermission",
+            Self::ClearPermissions => "ClearPermissions",
+            Self::PauseDownload { .. } => "PauseDownload",
+            Self::ResumeDownload { .. } => "ResumeDownload",
+            Self::CancelDownload { .. } => "CancelDownload",
+            Self::RetryDownload { .. } => "RetryDownload",
+            Self::ClearDownloads => "ClearDownloads",
+            Self::ApplyUpdateOnRestart => "ApplyUpdateOnRestart",
         }
     }
 }
@@ -384,6 +444,45 @@ mod tests {
         assert!(matches!(
             encode_control_frame(&cmd),
             Err(ProtoError::ControlFrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn new_m1_variants_require_privileged_shell_and_have_kind_names() {
+        let cmds = [
+            ShellControlCommand::SetSitePermission {
+                tab_id: Some(1),
+                top_site: "https://example.com".to_owned(),
+                origin: "https://example.com".to_owned(),
+                kind: PermissionKind::Geolocation,
+                decision: PermissionDecision::Allow,
+            },
+            ShellControlCommand::RevokePermission {
+                top_site: "https://example.com".to_owned(),
+                origin: "https://example.com".to_owned(),
+                kind: PermissionKind::Geolocation,
+            },
+            ShellControlCommand::ClearPermissions,
+            ShellControlCommand::PauseDownload { id: 1 },
+            ShellControlCommand::ResumeDownload { id: 1 },
+            ShellControlCommand::CancelDownload { id: 1 },
+            ShellControlCommand::RetryDownload { id: 1 },
+            ShellControlCommand::ClearDownloads,
+            ShellControlCommand::ApplyUpdateOnRestart,
+        ];
+        for cmd in &cmds {
+            assert!(cmd.requires_privileged_shell());
+            assert!(!cmd.kind_name().is_empty());
+            let frame = encode_control_frame(cmd).expect("encode");
+            assert_eq!(decode_control_frame(&frame).expect("decode"), *cmd);
+        }
+
+        let legacy_approve =
+            r#"{"ApprovePermission":{"request_id":"r1","kind":"camera","allow":true}}"#;
+        let parsed: ShellControlCommand = serde_json::from_str(legacy_approve).expect("parse");
+        assert!(matches!(
+            parsed,
+            ShellControlCommand::ApprovePermission { persist: false, .. }
         ));
     }
 }
