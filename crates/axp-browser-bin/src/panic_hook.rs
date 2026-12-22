@@ -334,6 +334,61 @@ pub(crate) fn record_renderer_crash(
     }
 }
 
+/// Load persisted crash reports and forward them to `event_tx` as `RendererCrashed` events.
+#[cfg(feature = "desktop")]
+pub(crate) async fn forward_persisted_crashes(
+    event_tx: &tokio::sync::mpsc::Sender<axp_browser_proto::HostEvent>,
+) {
+    let crashes_dir = default_crashes_dir(None);
+    let Ok(Ok(reports)) =
+        tokio::task::spawn_blocking(move || axp_browser_host::CrashStore::new(crashes_dir).list())
+            .await
+    else {
+        return;
+    };
+    for (idx, report) in reports.into_iter().enumerate() {
+        let ev = axp_browser_proto::HostEvent::RendererCrashed {
+            tab_id: report.renderer_slot.unwrap_or(0),
+            report_id: report.report_id,
+            crash_count: (idx + 1) as u64,
+            can_auto_restart: false,
+        };
+        if event_tx.try_send(ev).is_err() {
+            break;
+        }
+    }
+}
+
+/// Dispatch crash-report [`ShellControlCommand`] variants to [`axp_browser_host::CrashStore`].
+#[cfg(feature = "desktop")]
+pub(crate) async fn handle_crash_control(cmd: &axp_browser_proto::ShellControlCommand) -> bool {
+    let crashes_dir = default_crashes_dir(None);
+    match cmd {
+        axp_browser_proto::ShellControlCommand::DeleteCrashReport { report_id } => {
+            let id = report_id.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                axp_browser_host::CrashStore::new(crashes_dir).delete(&id)
+            })
+            .await;
+            if let Ok(Err(err)) = res {
+                eprintln!("axp-browser desktop: delete crash report failed: {err}");
+            }
+            true
+        }
+        axp_browser_proto::ShellControlCommand::ClearCrashReports => {
+            let res = tokio::task::spawn_blocking(move || {
+                axp_browser_host::CrashStore::new(crashes_dir).clear()
+            })
+            .await;
+            if let Ok(Err(err)) = res {
+                eprintln!("axp-browser desktop: clear crash reports failed: {err}");
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -104,12 +104,95 @@ pub(crate) async fn handle_download_control(
         ShellControlCommand::CancelDownload { id } => manager.cancel(*id).await,
         ShellControlCommand::RetryDownload { id } => manager.retry(*id).await,
         ShellControlCommand::ClearDownloads => manager.clear_finished().await,
+        ShellControlCommand::OpenDownloadFolder { id } => {
+            open_download_folder(*id, manager).await;
+            return true;
+        }
         _ => return false,
     };
     if let Err(err) = res {
         eprintln!("axp-browser desktop: download command {cmd:?} failed: {err}");
     }
     true
+}
+
+async fn open_download_folder(id: u64, manager: &DownloadManager) {
+    let items = manager.list().await;
+    let Some(item) = items.into_iter().find(|d| d.id == id) else {
+        return;
+    };
+    let dest = PathBuf::from(&item.dest_path);
+    let Some(parent) = dest.parent() else {
+        return;
+    };
+    if axp_browser_proto::check_path_not_symlink(parent).is_err() || !parent.is_dir() {
+        return;
+    }
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    if let Err(err) = std::process::Command::new(opener).arg(parent).spawn() {
+        eprintln!("axp-browser desktop: open download folder failed: {err}");
+    }
+}
+
+/// Apply a staged update archive in `updates_dir` if one is present.
+pub(crate) async fn apply_pending_update_if_staged(profile_dir: Option<&Path>) {
+    let updates_dir = profile_dir
+        .map(|d| d.join("updates"))
+        .unwrap_or_else(|| std::env::temp_dir().join("axp-browser-updates"));
+    let res = tokio::task::spawn_blocking(move || apply_staged_update_sync(&updates_dir)).await;
+    match res {
+        Ok(Ok(true)) => eprintln!("axp-browser desktop: staged update applied"),
+        Ok(Ok(false)) => {}
+        Ok(Err(err)) => eprintln!("axp-browser desktop: staged update apply failed: {err}"),
+        Err(err) => eprintln!("axp-browser desktop: staged update task failed: {err}"),
+    }
+}
+
+fn apply_staged_update_sync(updates_dir: &Path) -> Result<bool, String> {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return Ok(false);
+    };
+    let Some(archive) = entries.flatten().map(|e| e.path()).find(|p| {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        p.is_file() && (name.ends_with(".tar.gz") || name.ends_with(".zip"))
+    }) else {
+        return Ok(false);
+    };
+    let staging = updates_dir.join("extracted");
+    let _ = std::fs::remove_dir_all(&staging);
+    const MAX_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_FILES: usize = 64;
+    let is_zip = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".zip"));
+    let extracted = if is_zip {
+        axp_browser_host::extract_zip_safe(&archive, &staging, MAX_BYTES, MAX_FILES)
+    } else {
+        axp_browser_host::extract_tar_gz_safe(&archive, &staging, MAX_BYTES, MAX_FILES)
+    }
+    .map_err(|err| err.to_string())?;
+    let bin_name = if cfg!(target_os = "windows") {
+        "axp-browser.exe"
+    } else {
+        "axp-browser"
+    };
+    let Some(extracted_bin) = extracted
+        .into_iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(bin_name))
+    else {
+        return Err(format!("staged archive missing {bin_name}"));
+    };
+    let current_exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    axp_browser_host::apply_staged_binary(&extracted_bin, &current_exe)
+        .map_err(|err| err.to_string())?;
+    Ok(true)
 }
 
 /// Intercept a navigation response whose headers indicate a file download rather than inline
@@ -208,7 +291,16 @@ pub(crate) async fn check_http_download_intercept(
         return None;
     }
     let req = NetworkRequest::head(url);
-    let resp = downloads.client.send(req).await.ok()?;
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        downloads.client.send(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
     let content_disposition = resp
         .headers
         .iter()
@@ -228,7 +320,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    async fn spawn_head_server(headers: &'static str) -> String {
+    async fn spawn_head_server_status(status: &'static str, headers: &'static str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
@@ -238,11 +330,15 @@ mod tests {
                 };
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf).await;
-                let resp = format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n");
+                let resp = format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n");
                 let _ = stream.write_all(resp.as_bytes()).await;
             }
         });
         format!("http://{addr}/sample.bin")
+    }
+
+    async fn spawn_head_server(headers: &'static str) -> String {
+        spawn_head_server_status("200 OK", headers).await
     }
 
     #[tokio::test]
@@ -266,6 +362,35 @@ mod tests {
         .await;
         let id = check_http_download_intercept(&dl, &bin_url).await;
         assert!(id.is_some(), "expected attachment HEAD to start download");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn head_skips_non_2xx_error_responses() {
+        let dir =
+            std::env::temp_dir().join(format!("axp-desktop-dl-err-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let settings = BrowserSettings {
+            download_dir: Some(dir.to_string_lossy().into_owned()),
+            ..BrowserSettings::default()
+        };
+        let dl = create_desktop_downloads(None, &settings, true).expect("downloads");
+
+        let not_found = spawn_head_server_status(
+            "404 Not Found",
+            "Content-Type: application/octet-stream\r\n",
+        )
+        .await;
+        assert_eq!(check_http_download_intercept(&dl, &not_found).await, None);
+
+        let server_err = spawn_head_server_status(
+            "500 Internal Server Error",
+            "Content-Type: application/octet-stream\r\n",
+        )
+        .await;
+        assert_eq!(check_http_download_intercept(&dl, &server_err).await, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

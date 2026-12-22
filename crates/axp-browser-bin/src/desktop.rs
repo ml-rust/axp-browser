@@ -79,8 +79,7 @@ fn run_desktop_with_transport(
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<DesktopLaunchEndpoints, String>>();
-    let host_url = target_url.clone();
-    let host_profile = profile.clone();
+    let (host_url, host_profile) = (target_url.clone(), profile.clone());
 
     let thread = match std::thread::Builder::new()
         .name("axp-desktop-host".to_owned())
@@ -211,6 +210,9 @@ fn spawn_control_accept_task(
                         | ShellControlCommand::CancelDownload { .. }
                         | ShellControlCommand::RetryDownload { .. }
                         | ShellControlCommand::ClearDownloads
+                        | ShellControlCommand::OpenDownloadFolder { .. }
+                        | ShellControlCommand::DeleteCrashReport { .. }
+                        | ShellControlCommand::ClearCrashReports
                         | ShellControlCommand::ApplyUpdateOnRestart => ctrl_tx
                             .try_send(command)
                             .map_err(|err| format!("control channel unavailable: {err}")),
@@ -382,6 +384,9 @@ async fn handle_desktop_control(
     if desktop_downloads::handle_download_control(&command, &ctx.downloads.manager).await {
         return Ok(());
     }
+    if crate::panic_hook::handle_crash_control(&command).await {
+        return Ok(());
+    }
     if desktop_permissions::handle_permission_control(
         &command,
         ctx.profile_id,
@@ -457,6 +462,7 @@ struct DesktopSessionInit {
     renderer_task: tokio::task::JoinHandle<()>,
     frame_id: u64,
     url: String,
+    profile_dir: Option<PathBuf>,
     downloads: desktop_downloads::DesktopDownloads,
     permissions: desktop_permissions::DesktopPermissions,
 }
@@ -503,6 +509,7 @@ async fn init_desktop_session(
             return Err(err);
         }
     };
+    crate::panic_hook::forward_persisted_crashes(&downloads.event_tx).await;
     let _ = desktop_downloads::spawn_desktop_update_checker(
         &settings,
         profile_dir.as_deref(),
@@ -521,6 +528,7 @@ async fn init_desktop_session(
         renderer_task,
         frame_id: nav.frame_id,
         url: nav.url,
+        profile_dir,
         downloads,
         permissions,
     })
@@ -564,6 +572,7 @@ async fn host_session_loop(
         ctrl_rx,
         init.downloads,
         init.permissions,
+        init.profile_dir.as_deref(),
         &profile_id,
         &surface_token,
         &init.adapter,
@@ -644,6 +653,7 @@ async fn stream_frames_to_viewer(
     mut ctrl_rx: tokio::sync::mpsc::Receiver<ShellControlCommand>,
     mut downloads: DesktopDownloads,
     permissions: DesktopPermissions,
+    profile_dir: Option<&std::path::Path>,
     profile_id: &str,
     surface_token: &str,
     adapter: &SocketPairAdapter,
@@ -680,7 +690,7 @@ async fn stream_frames_to_viewer(
     while !*shutdown.borrow() {
         tokio::select! {
             biased;
-            () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+            () = wait_for_shutdown(&mut shutdown) => break,
             join_res = async { match renderer_task.as_mut() { Some(t) => t.await, None => std::future::pending().await } } => {
                 *renderer_task = None;
                 let ev = crate::panic_hook::record_renderer_crash(
@@ -695,14 +705,14 @@ async fn stream_frames_to_viewer(
             }
             input_res = server.recv_input() => match input_res {
                 Ok(event) => handle_viewer_input(&mut server, adapter, &mut nav_state, event, (width, height), &mut frame_seq).await?,
-                Err(_) => return Ok(()),
+                Err(_) => break,
             },
             dl_ev = downloads.event_rx.recv(), if dl_open => match dl_ev {
                 Some(ev) => server.send_event(&ev).await.map_err(|err| format!("send event failed: {err}"))?,
                 None => dl_open = false,
             },
             ctrl_cmd = ctrl_rx.recv() => {
-                let Some(command) = ctrl_cmd else { return Ok(()); };
+                let Some(command) = ctrl_cmd else { break; };
                 handle_desktop_control(
                     command,
                     DesktopControlCtx {
@@ -715,7 +725,7 @@ async fn stream_frames_to_viewer(
         }
     }
     if apply_update_on_restart {
-        eprintln!("axp-browser desktop: update requested; will apply on next restart");
+        desktop_downloads::apply_pending_update_if_staged(profile_dir).await;
     }
     Ok(())
 }
