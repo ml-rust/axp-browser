@@ -83,11 +83,19 @@ pub(super) fn is_callable(val: JsValue) -> bool {
     })
 }
 
-fn illegal_dom_ctor(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn illegal_dom_ctor(
+    _vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     Err(type_error("Illegal constructor"))
 }
 
-fn event_target_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn event_target_ctor(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     if this
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::Object)
@@ -211,23 +219,25 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
     let dom_protos = crate::js::element::dom_prototypes(vm);
     let mut protos: HashMap<&'static str, Handle> = HashMap::with_capacity(DOM_CTORS.len());
     for &(name, parent_name) in DOM_CTORS {
-        let ctor_fn: HostMethodFn = match name {
-            "HTMLElement" => Box::new(html_element_ctor),
-            "EventTarget" => Box::new(event_target_ctor),
-            _ => Box::new(illegal_dom_ctor),
-        };
-        let (ctor, fresh_proto) = vm.create_constructor(ctor_fn)?;
         let shared = dom_protos.and_then(|dp| match name {
-            "EventTarget" => Some(dp.event_target_proto),
-            "Node" => Some(dp.node_proto),
-            "Element" => Some(dp.element_proto),
-            "HTMLElement" => Some(dp.html_element_proto),
+            "EventTarget" => Some((dp.event_target_ctor, dp.event_target_proto)),
+            "Node" => Some((dp.node_ctor, dp.node_proto)),
+            "Element" => Some((dp.element_ctor, dp.element_proto)),
+            "HTMLElement" => Some((dp.html_element_ctor, dp.html_element_proto)),
             _ => None,
         });
-        let proto = shared.unwrap_or(fresh_proto);
+        let (ctor, proto) = if let Some(pair) = shared {
+            pair
+        } else {
+            let ctor_fn: HostMethodFn = match name {
+                "HTMLElement" => Box::new(html_element_ctor),
+                "EventTarget" => Box::new(event_target_ctor),
+                _ => Box::new(illegal_dom_ctor),
+            };
+            vm.create_constructor(ctor_fn)?
+        };
         let ctor_val = JsValue::from_handle(ctor);
         let _ = set_prop(vm, proto, "constructor", ctor_val);
-        let _ = set_prop(vm, ctor, "prototype", JsValue::from_handle(proto));
         if shared.is_none()
             && let Some(parent_proto) = parent_name.and_then(|p| protos.get(p).copied())
             && let Some(HeapObject::Object(obj)) = vm.heap.get_mut(proto)

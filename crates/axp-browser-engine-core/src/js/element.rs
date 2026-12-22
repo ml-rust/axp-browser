@@ -65,6 +65,10 @@ impl HostData for ElementHandle {
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
 pub(crate) struct DomPrototypes {
+    pub(crate) event_target_ctor: Handle,
+    pub(crate) node_ctor: Handle,
+    pub(crate) element_ctor: Handle,
+    pub(crate) html_element_ctor: Handle,
     pub(crate) event_target_proto: Handle,
     pub(crate) node_proto: Handle,
     pub(crate) element_proto: Handle,
@@ -80,12 +84,22 @@ pub(crate) fn dom_prototypes(vm: &Vm) -> Option<DomPrototypes> {
 /// Allocate and populate the shared `EventTarget -> Node -> Element -> HTMLElement`
 /// prototype chain on `vm`.
 pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
-    let event_target_proto = alloc_object_with_proto(vm, vm.object_proto())?;
-    let node_proto = alloc_object_with_proto(vm, Some(event_target_proto))?;
-    let element_proto = alloc_object_with_proto(vm, Some(node_proto))?;
-    let html_element_proto = alloc_object_with_proto(vm, Some(element_proto))?;
-
-    // Root all four prototypes in globals so GC keeps them alive indefinitely.
+    use crate::js::dom_constructors::{event_target_ctor, html_element_ctor, illegal_dom_ctor};
+    let (event_target_ctor, event_target_proto) =
+        vm.create_constructor(Box::new(event_target_ctor))?;
+    let (node_ctor, node_proto) = vm.create_constructor(Box::new(illegal_dom_ctor))?;
+    let (element_ctor, element_proto) = vm.create_constructor(Box::new(illegal_dom_ctor))?;
+    let (html_element_ctor, html_element_proto) =
+        vm.create_constructor(Box::new(html_element_ctor))?;
+    for (child, parent) in [
+        (node_proto, event_target_proto),
+        (element_proto, node_proto),
+        (html_element_proto, element_proto),
+    ] {
+        if let Some(ecmar::HeapObject::Object(obj)) = vm.heap.get_mut(child) {
+            obj.proto = Some(parent);
+        }
+    }
     for (name, proto) in [
         ("__axp_proto_event_target", event_target_proto),
         ("__axp_proto_node", node_proto),
@@ -94,25 +108,16 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
     ] {
         vm.set_global(name, JsValue::from_handle(proto));
     }
-
-    // EventTarget.prototype
-    for (name, func) in [
-        (
-            "addEventListener",
-            element_add_event_listener as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
-        ),
+    type MethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+    for (name, f) in [
+        ("addEventListener", element_add_event_listener as MethodFn),
         ("removeEventListener", element_remove_event_listener),
         ("dispatchEvent", element_dispatch_event),
     ] {
-        define_stateless_method(vm, event_target_proto, name, func)?;
+        define_stateless_method(vm, event_target_proto, name, f)?;
     }
-
-    // Node.prototype
     for (name, f) in [
-        (
-            "appendChild",
-            element_append_child as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
-        ),
+        ("appendChild", element_append_child as MethodFn),
         ("insertBefore", element_insert_before_impl),
     ] {
         define_stateless_method(vm, node_proto, name, f)?;
@@ -131,18 +136,17 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
         Some(element_get_text),
         Some(element_set_text),
     )?;
-
-    // Element.prototype
     attach_element_proto_methods(vm, element_proto)?;
     attach_element_proto_accessors(vm, element_proto)?;
     attach_extra_element_apis(vm, element_proto)?;
-
-    // HTMLElement.prototype standard on* event handler properties
     for name in STANDARD_EVENT_HANDLER_PROPS.split_ascii_whitespace() {
         set_prop(vm, html_element_proto, name, JsValue::null())?;
     }
-
     let protos = DomPrototypes {
+        event_target_ctor,
+        node_ctor,
+        element_ctor,
+        html_element_ctor,
         event_target_proto,
         node_proto,
         element_proto,

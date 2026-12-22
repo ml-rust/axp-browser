@@ -26,7 +26,7 @@ const MAX_CE_TREE_NODES: usize = 16_384;
 const CE_ROOTS_GLOBAL: &str = "__axp_custom_element_roots";
 
 /// Native constructor for `HTMLElement`, supporting both element upgrades and direct subclass `new`.
-pub(super) fn html_element_ctor(
+pub(crate) fn html_element_ctor(
     vm: &mut Vm,
     this: JsValue,
     _args: &[JsValue],
