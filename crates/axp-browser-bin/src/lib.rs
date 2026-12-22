@@ -11,6 +11,8 @@ mod desktop;
 #[cfg(feature = "desktop")]
 mod desktop_downloads;
 #[cfg(feature = "desktop")]
+mod desktop_permissions;
+#[cfg(feature = "desktop")]
 mod desktop_transport;
 #[cfg(feature = "ext")]
 mod ext_cli;
@@ -33,6 +35,8 @@ pub use bench_url::{BenchUrlOptions, BenchUrlReport, bench_url_async, run_bench_
 pub use cli::{Cli, Command, ExtractFormat, run, run_from};
 #[cfg(feature = "desktop")]
 pub use desktop::run_desktop;
+#[cfg(feature = "desktop")]
+pub use desktop_permissions::handle_permission_control;
 #[cfg(feature = "desktop")]
 pub use desktop_transport::{DesktopLaunchEndpoints, DesktopTransportConfig};
 #[cfg(feature = "ext")]

@@ -18,6 +18,7 @@ use axp_browser_proto::{
 use axp_browser_shell::{ShellLaunchConfig, run_desktop_shell};
 
 use crate::desktop_downloads::{self, DesktopDownloads};
+use crate::desktop_permissions::{self, DesktopPermissions};
 use crate::desktop_transport::{
     BoundControlServer, BoundSidebandListener, DesktopLaunchEndpoints, DesktopSidebandSession,
     DesktopTransportConfig, bind_desktop_endpoints,
@@ -79,12 +80,14 @@ fn run_desktop_with_transport(
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<DesktopLaunchEndpoints, String>>();
     let host_url = target_url.clone();
+    let host_profile = profile.clone();
 
     let thread = match std::thread::Builder::new()
         .name("axp-desktop-host".to_owned())
         .spawn(move || {
             run_host_thread(
                 transport,
+                host_profile,
                 host_url,
                 width,
                 height,
@@ -141,8 +144,10 @@ fn run_desktop_with_transport(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_host_thread(
     transport: DesktopTransportConfig,
+    profile_id: String,
     target_url: String,
     width: u32,
     height: u32,
@@ -164,6 +169,7 @@ fn run_host_thread(
 
     if let Err(err) = runtime.block_on(host_session_loop(
         transport,
+        profile_id,
         target_url,
         width,
         height,
@@ -356,11 +362,13 @@ async fn handle_viewer_input(
 }
 
 struct DesktopControlCtx<'a> {
+    profile_id: &'a str,
     arbiter: &'a mut ControlArbiter,
     server: &'a mut DesktopSidebandSession,
     adapter: &'a SocketPairAdapter,
     nav_state: &'a mut DesktopNavState,
     downloads: &'a axp_browser_host::DownloadManager,
+    permissions: &'a DesktopPermissions,
     size: (u32, u32),
     frame_seq: &'a mut u64,
 }
@@ -370,6 +378,14 @@ async fn handle_desktop_control(
     ctx: DesktopControlCtx<'_>,
 ) -> Result<(), String> {
     if desktop_downloads::handle_download_control(&command, ctx.downloads).await {
+        return Ok(());
+    }
+    if desktop_permissions::handle_permission_control(
+        &command,
+        ctx.profile_id,
+        &ctx.permissions.broker,
+        &ctx.permissions.coordinator,
+    ) {
         return Ok(());
     }
     let target = match command {
@@ -392,6 +408,7 @@ async fn handle_desktop_control(
         }
     };
     if let Some((url, hist_idx)) = target {
+        ctx.permissions.coordinator.cancel_tab(DESKTOP_TAB_ID, None);
         let _ = navigate_and_push_frame(
             ctx.server,
             ctx.adapter,
@@ -421,8 +438,10 @@ fn apply_control_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn host_session_loop(
     transport: DesktopTransportConfig,
+    profile_id: String,
     target_url: String,
     width: u32,
     height: u32,
@@ -485,6 +504,14 @@ async fn host_session_loop(
             return Err(err);
         }
     };
+    let permissions = match desktop_permissions::create_desktop_permissions() {
+        Ok(p) => p,
+        Err(err) => {
+            shutdown_renderer(&mut renderer_task).await;
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+    };
 
     let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(32);
     let ctrl_task = spawn_control_accept_task(control_server, ctrl_tx);
@@ -496,6 +523,8 @@ async fn host_session_loop(
         listener,
         ctrl_rx,
         downloads,
+        permissions,
+        &profile_id,
         &surface_token,
         &adapter,
         &mut renderer_slot,
@@ -574,6 +603,8 @@ async fn stream_frames_to_viewer(
     listener: BoundSidebandListener,
     mut ctrl_rx: tokio::sync::mpsc::Receiver<ShellControlCommand>,
     mut downloads: DesktopDownloads,
+    permissions: DesktopPermissions,
+    profile_id: &str,
     surface_token: &str,
     adapter: &SocketPairAdapter,
     renderer_task: &mut Option<tokio::task::JoinHandle<()>>,
@@ -648,11 +679,13 @@ async fn stream_frames_to_viewer(
                 handle_desktop_control(
                     command,
                     DesktopControlCtx {
+                        profile_id,
                         arbiter: &mut arbiter,
                         server: &mut server,
                         adapter,
                         nav_state: &mut nav_state,
                         downloads: &downloads.manager,
+                        permissions: &permissions,
                         size: (width, height),
                         frame_seq: &mut frame_seq,
                     },
@@ -776,6 +809,7 @@ mod tests {
         let host_thread = std::thread::spawn(move || {
             run_host_thread(
                 DesktopTransportConfig::loopback_tcp(),
+                "default".to_owned(),
                 start_url,
                 320,
                 200,
@@ -870,6 +904,7 @@ mod tests {
         let host_thread = std::thread::spawn(move || {
             run_host_thread(
                 DesktopTransportConfig::platform_default(),
+                "default".to_owned(),
                 start_url,
                 320,
                 200,
