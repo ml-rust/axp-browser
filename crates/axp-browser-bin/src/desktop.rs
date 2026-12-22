@@ -35,6 +35,7 @@ pub fn run_desktop(
     height: u32,
     allow_loopback: bool,
 ) -> ExitCode {
+    crate::panic_hook::install_host_panic_hook(crate::panic_hook::default_crashes_dir(None));
     let target_url = url.unwrap_or_else(|| WELCOME_URL.to_owned());
     run_desktop_with_transport(
         profile,

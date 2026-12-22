@@ -19,6 +19,7 @@ mod ext_cli;
 mod extract;
 #[cfg(feature = "media")]
 mod media_cli;
+mod panic_hook;
 mod profile_storage;
 mod renderer_child;
 mod screenshot;
@@ -48,6 +49,7 @@ pub use media_cli::{
     pdf_async_with_options, record_async, record_async_with_options, run_audio, run_pdf,
     run_record, run_stream, stream_async,
 };
+pub use panic_hook::{default_crashes_dir, format_panic_json_stack, install_host_panic_hook};
 pub use profile_storage::{ProfileStorageLayout, prepare_profile_storage};
 pub use renderer_child::run_renderer_child;
 pub use screenshot::{

@@ -74,6 +74,9 @@ pub fn run_serve_with_sideband(
     mcp_edge: bool,
     mcp_bootstrap_token: Option<String>,
 ) -> ExitCode {
+    crate::panic_hook::install_host_panic_hook(crate::panic_hook::default_crashes_dir(
+        data_dir.as_deref(),
+    ));
     if sandbox && !multiprocess {
         eprintln!(
             "axp-browser serve: --sandbox requires --multiprocess (in-process mode cannot isolate the host)"
