@@ -98,6 +98,18 @@ pub enum ShellControlCommand {
     },
     /// Clear completed/failed download entries (privileged shell only).
     ClearDownloads,
+    /// Open the containing folder for a download entry (privileged shell only).
+    OpenDownloadFolder {
+        /// Download identifier.
+        id: u64,
+    },
+    /// Delete a stored crash report (privileged shell only).
+    DeleteCrashReport {
+        /// Crash report identifier.
+        report_id: String,
+    },
+    /// Clear all stored crash reports (privileged shell only).
+    ClearCrashReports,
     /// Apply a staged browser update on restart (privileged shell only).
     ApplyUpdateOnRestart,
     /// Fill a stored credential into the active origin (privileged shell only).
@@ -186,6 +198,9 @@ impl ShellControlCommand {
             Self::CancelDownload { .. } => "CancelDownload",
             Self::RetryDownload { .. } => "RetryDownload",
             Self::ClearDownloads => "ClearDownloads",
+            Self::OpenDownloadFolder { .. } => "OpenDownloadFolder",
+            Self::DeleteCrashReport { .. } => "DeleteCrashReport",
+            Self::ClearCrashReports => "ClearCrashReports",
             Self::ApplyUpdateOnRestart => "ApplyUpdateOnRestart",
         }
     }
@@ -468,6 +483,11 @@ mod tests {
             ShellControlCommand::CancelDownload { id: 1 },
             ShellControlCommand::RetryDownload { id: 1 },
             ShellControlCommand::ClearDownloads,
+            ShellControlCommand::OpenDownloadFolder { id: 1 },
+            ShellControlCommand::DeleteCrashReport {
+                report_id: "crash-1".to_owned(),
+            },
+            ShellControlCommand::ClearCrashReports,
             ShellControlCommand::ApplyUpdateOnRestart,
         ];
         for cmd in &cmds {
