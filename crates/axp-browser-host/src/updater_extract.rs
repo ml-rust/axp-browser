@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use axp_browser_proto::check_path_not_symlink;
+use axp_browser_proto::{check_path_not_symlink, unique_temp_path};
 use flate2::read::GzDecoder;
 use tar::{Archive, EntryType};
 use zip::ZipArchive;
@@ -138,6 +138,8 @@ pub fn extract_zip_safe(
 
 /// Replace `target_path` with `staged_path` atomically on Unix, or via `.old` rename-aside on Windows.
 pub fn apply_staged_binary(staged_path: &Path, target_path: &Path) -> Result<(), HostError> {
+    ensure_not_symlink(staged_path, "staged_path")?;
+    ensure_not_symlink(target_path, "target_path")?;
     if let Some(parent) = target_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -147,8 +149,16 @@ pub fn apply_staged_binary(staged_path: &Path, target_path: &Path) -> Result<(),
     }
     #[cfg(unix)]
     {
-        fs::rename(staged_path, target_path)
-            .map_err(|err| HostError::Storage(format!("failed to apply staged binary: {err}")))
+        set_executable_mode(staged_path)?;
+        match fs::rename(staged_path, target_path) {
+            Ok(()) => Ok(()),
+            Err(err) if is_cross_device_error(&err) => {
+                copy_and_rename_cross_device(staged_path, target_path)
+            }
+            Err(err) => Err(HostError::Storage(format!(
+                "failed to apply staged binary: {err}"
+            ))),
+        }
     }
     #[cfg(windows)]
     {
@@ -229,6 +239,48 @@ fn ensure_not_symlink(path: &Path, label: &str) -> Result<(), HostError> {
     check_path_not_symlink(path)
         .map_err(|err| HostError::Storage(format!("{label} rejected: {err}")))?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn set_executable_mode(path: &Path) -> Result<(), HostError> {
+    use std::os::unix::fs::PermissionsExt;
+    let perms = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(path, perms)
+        .map_err(|err| HostError::Storage(format!("failed to set binary permissions: {err}")))
+}
+
+#[cfg(unix)]
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::CrossesDevices || err.raw_os_error() == Some(18)
+}
+
+#[cfg(unix)]
+fn copy_and_rename_cross_device(staged_path: &Path, target_path: &Path) -> Result<(), HostError> {
+    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let temp_path = unique_temp_path(parent, ".update-tmp-");
+    let copy_res = (|| -> Result<(), HostError> {
+        let mut src = File::open(staged_path)
+            .map_err(|err| HostError::Storage(format!("failed to open staged binary: {err}")))?;
+        let mut dst = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|err| HostError::Storage(format!("failed to create temp binary: {err}")))?;
+        std::io::copy(&mut src, &mut dst)
+            .map_err(|err| HostError::Storage(format!("failed to copy staged binary: {err}")))?;
+        dst.sync_all()
+            .map_err(|err| HostError::Storage(format!("failed to sync temp binary: {err}")))?;
+        drop(dst);
+        set_executable_mode(&temp_path)?;
+        fs::rename(&temp_path, target_path)
+            .map_err(|err| HostError::Storage(format!("failed to apply staged binary: {err}")))?;
+        let _ = fs::remove_file(staged_path);
+        Ok(())
+    })();
+    if copy_res.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    copy_res
 }
 
 fn ensure_parent_dirs_no_symlink(parent: &Path) -> Result<(), HostError> {

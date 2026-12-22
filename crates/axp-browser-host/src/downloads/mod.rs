@@ -3,6 +3,7 @@
 mod fs;
 mod manager;
 mod store;
+mod worker;
 
 pub use fs::{
     allocate_unique_part_path, apply_best_effort_quarantine, resolve_default_download_dir,

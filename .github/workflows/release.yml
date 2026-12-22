@@ -127,11 +127,12 @@ jobs:
           mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications"
           cp dist/bin/axp-browser "$DEB_ROOT/usr/bin/axp-browser"
           chmod 755 "$DEB_ROOT/usr/bin/axp-browser"
-          ln -s axp-browser "$DEB_ROOT/usr/bin/browsr"
+          ln -sf axp-browser "$DEB_ROOT/usr/bin/browsr"
           cp packaging/linux/browsr.desktop "$DEB_ROOT/usr/share/applications/browsr.desktop"
+          DEB_VERSION="${VERSION//-/\~}"
           cat > "$DEB_ROOT/DEBIAN/control" <<EOF
           Package: browsr
-          Version: ${VERSION}
+          Version: ${DEB_VERSION}
           Section: web
           Priority: optional
           Architecture: amd64

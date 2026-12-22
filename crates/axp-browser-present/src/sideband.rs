@@ -554,7 +554,25 @@ async fn recv_packet_from_channel(
         .map_err(|e| PresentError::Io(format!("invalid host packet: {e}")))?;
     match packet {
         SidebandHostPacket::Event(event) => {
-            if !channel.pending_fds.is_empty() && channel.read_buf.is_empty() {
+            let unexpected_fd = if channel.read_buf.is_empty() {
+                true
+            } else if channel.read_buf.len() >= FRAME_LEN_BYTES {
+                let next_len = u32::from_le_bytes([
+                    channel.read_buf[0],
+                    channel.read_buf[1],
+                    channel.read_buf[2],
+                    channel.read_buf[3],
+                ]) as usize;
+                let frame_end = FRAME_LEN_BYTES.saturating_add(next_len);
+                channel.read_buf.len() >= frame_end
+                    && !serde_json::from_slice::<SidebandHostPacket>(
+                        &channel.read_buf[FRAME_LEN_BYTES..frame_end],
+                    )
+                    .is_ok_and(|pkt| matches!(pkt, SidebandHostPacket::Frame(_)))
+            } else {
+                false
+            };
+            if !channel.pending_fds.is_empty() && unexpected_fd {
                 channel.pending_fds.clear();
                 return Err(PresentError::Ipc(
                     "unexpected attached fd on host event packet".to_string(),

@@ -102,8 +102,10 @@ impl CrashStore {
             let entry =
                 entry.map_err(|err| HostError::Storage(format!("read crashes entry: {err}")))?;
             let path = entry.path();
-            ensure_not_symlink(&path)?;
             if !is_report_json_file(&path) {
+                continue;
+            }
+            if ensure_not_symlink(&path).is_err() {
                 continue;
             }
             let bytes = fs::read(&path)
@@ -458,6 +460,38 @@ mod tests {
             real_store.delete("s-1"),
             Err(HostError::Storage(_))
         ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_and_write_ignore_stray_non_json_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_crashes_dir("stray-symlink");
+        fs::create_dir_all(&base).expect("create dir");
+        let target = base.join("other.txt");
+        fs::write(&target, b"hello").expect("write target");
+        let store_dir = base.join("crashes");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        symlink(&target, store_dir.join("notes.link")).expect("create stray symlink");
+
+        let store = CrashStore::new(store_dir);
+        let report = sample_report(
+            "ok-1",
+            1000,
+            CrashKind::HostPanic,
+            Some("https://example.com"),
+        );
+        assert!(
+            store
+                .write(&report)
+                .expect("write should ignore stray symlink")
+        );
+        let listed = store.list().expect("list should ignore stray symlink");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].report_id, "ok-1");
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -126,6 +126,35 @@ impl DownloadStore {
         Ok(next_id)
     }
 
+    /// Allocate the next unique monotonic download identifier and insert `record`
+    /// in a single `redb` write transaction while enforcing the 500-entry FIFO cap.
+    pub fn insert_new(&self, record: &mut StoredDownload) -> Result<u64, HostError> {
+        let write_txn = self.db.begin_write().map_err(storage_err)?;
+        let allocated = {
+            let next = {
+                let mut meta = write_txn.open_table(META_TABLE).map_err(storage_err)?;
+                let current = meta
+                    .get(NEXT_ID_KEY)
+                    .map_err(storage_err)?
+                    .map_or(0, |guard| guard.value());
+                let next = current.saturating_add(1);
+                meta.insert(NEXT_ID_KEY, next).map_err(storage_err)?;
+                next
+            };
+            record.id = next;
+            let encoded = serde_json::to_vec(record).map_err(storage_err)?;
+            let mut table = write_txn.open_table(DOWNLOADS_TABLE).map_err(storage_err)?;
+            table
+                .insert(next, encoded.as_slice())
+                .map_err(storage_err)?;
+            evict_excess_entries(&mut table)?;
+            next
+        };
+        write_txn.commit().map_err(storage_err)?;
+        self.write_count.fetch_add(1, Ordering::Relaxed);
+        Ok(allocated)
+    }
+
     /// Insert or update a download record and enforce the 500-entry FIFO cap.
     pub fn upsert(&self, record: &StoredDownload) -> Result<(), HostError> {
         let encoded = serde_json::to_vec(record).map_err(storage_err)?;
@@ -135,20 +164,7 @@ impl DownloadStore {
             table
                 .insert(record.id, encoded.as_slice())
                 .map_err(storage_err)?;
-
-            let len = table.len().map_err(storage_err)?;
-            let cap = MAX_DOWNLOAD_HISTORY_ENTRIES as u64;
-            if len > cap {
-                let excess = usize::try_from(len - cap).unwrap_or(usize::MAX);
-                let mut evict_ids = Vec::with_capacity(excess);
-                for entry in table.iter().map_err(storage_err)?.take(excess) {
-                    let (key, _val) = entry.map_err(storage_err)?;
-                    evict_ids.push(key.value());
-                }
-                for id in evict_ids {
-                    let _ = table.remove(id).map_err(storage_err)?;
-                }
-            }
+            evict_excess_entries(&mut table)?;
         }
         write_txn.commit().map_err(storage_err)?;
         self.write_count.fetch_add(1, Ordering::Relaxed);
@@ -220,6 +236,23 @@ impl DownloadStore {
     pub fn write_count(&self) -> u64 {
         self.write_count.load(Ordering::Relaxed)
     }
+}
+
+fn evict_excess_entries(table: &mut redb::Table<'_, u64, &[u8]>) -> Result<(), HostError> {
+    let len = table.len().map_err(storage_err)?;
+    let cap = MAX_DOWNLOAD_HISTORY_ENTRIES as u64;
+    if len > cap {
+        let excess = usize::try_from(len - cap).unwrap_or(usize::MAX);
+        let mut evict_ids = Vec::with_capacity(excess);
+        for entry in table.iter().map_err(storage_err)?.take(excess) {
+            let (key, _val) = entry.map_err(storage_err)?;
+            evict_ids.push(key.value());
+        }
+        for id in evict_ids {
+            let _ = table.remove(id).map_err(storage_err)?;
+        }
+    }
+    Ok(())
 }
 
 fn storage_err(err: impl std::fmt::Display) -> HostError {
@@ -299,5 +332,22 @@ mod tests {
             .map(|r| r.id)
             .collect();
         assert_eq!(ids, vec![2, 3]);
+    }
+
+    #[test]
+    fn insert_new_allocates_id_and_persists_in_one_write() {
+        let store = DownloadStore::in_memory().expect("store");
+        let mut first = sample_record(0, DownloadState::Queued);
+        let id1 = store.insert_new(&mut first).expect("insert 1");
+        assert_eq!(id1, 1);
+        assert_eq!(first.id, 1);
+        assert_eq!(store.write_count(), 1);
+        assert_eq!(store.get(1).expect("get 1"), Some(first));
+
+        let mut second = sample_record(0, DownloadState::Queued);
+        let id2 = store.insert_new(&mut second).expect("insert 2");
+        assert_eq!(id2, 2);
+        assert_eq!(second.id, 2);
+        assert_eq!(store.write_count(), 2);
     }
 }

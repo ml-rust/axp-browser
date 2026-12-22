@@ -106,11 +106,15 @@ impl UpdateClient {
 
         validate_version_filename(&manifest.version)?;
         let safe_version = &manifest.version;
-        ensure_not_symlink(&self.config.updates_dir, "updates_dir")?;
-        std::fs::create_dir_all(&self.config.updates_dir).map_err(|err| {
-            HostError::Storage(format!("failed to create updates directory: {err}"))
-        })?;
-        ensure_not_symlink(&self.config.updates_dir, "updates_dir")?;
+        let updates_dir = self.config.updates_dir.clone();
+        run_blocking("create updates directory", move || {
+            ensure_not_symlink(&updates_dir, "updates_dir")?;
+            std::fs::create_dir_all(&updates_dir).map_err(|err| {
+                HostError::Storage(format!("failed to create updates directory: {err}"))
+            })?;
+            ensure_not_symlink(&updates_dir, "updates_dir")
+        })
+        .await?;
 
         let part_path =
             unique_temp_path(&self.config.updates_dir, &format!("update-{safe_version}-"));
@@ -119,18 +123,29 @@ impl UpdateClient {
             .config
             .updates_dir
             .join(format!("verified-{safe_version}.{ext}"));
-        ensure_not_symlink(&part_path, "part_path")?;
-        ensure_not_symlink(&final_path, "final_path")?;
+        let part_check = part_path.clone();
+        let final_check = final_path.clone();
+        run_blocking("check staging paths", move || {
+            ensure_not_symlink(&part_check, "part_path")?;
+            ensure_not_symlink(&final_check, "final_path")
+        })
+        .await?;
 
         if let Err(err) = self.stream_and_verify_artifact(&manifest, &part_path).await {
-            let _ = std::fs::remove_file(&part_path);
+            let rm_path = part_path.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&rm_path)).await;
             return Err(err);
         }
 
-        std::fs::rename(&part_path, &final_path).map_err(|err| {
-            let _ = std::fs::remove_file(&part_path);
-            HostError::Storage(format!("failed to finalize staged update artifact: {err}"))
-        })?;
+        let src_path = part_path.clone();
+        let dst_path = final_path.clone();
+        run_blocking("finalize staged update artifact", move || {
+            std::fs::rename(&src_path, &dst_path).map_err(|err| {
+                let _ = std::fs::remove_file(&src_path);
+                HostError::Storage(format!("failed to finalize staged update artifact: {err}"))
+            })
+        })
+        .await?;
 
         if let Some(tx) = event_tx {
             let _ = tx
@@ -181,12 +196,16 @@ impl UpdateClient {
         validate_update_url(resp.final_url(), "artifact_url", self.allow_loopback_http())?;
         ensure_http_success(&resp, "update artifact")?;
 
-        ensure_not_symlink(part_path, "part_path")?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(part_path)
-            .map_err(|err| HostError::Storage(format!("failed to create .part file: {err}")))?;
+        let open_path = part_path.to_path_buf();
+        let mut file = run_blocking("create .part file", move || {
+            ensure_not_symlink(&open_path, "part_path")?;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&open_path)
+                .map_err(|err| HostError::Storage(format!("failed to create .part file: {err}")))
+        })
+        .await?;
         let mut hasher = Context::new(&SHA256);
         let mut total_bytes: u64 = 0;
 
@@ -205,18 +224,26 @@ impl UpdateClient {
                 )));
             }
             hasher.update(&chunk);
-            file.write_all(&chunk).map_err(|err| {
-                HostError::Storage(format!("failed writing update .part file: {err}"))
-            })?;
+            file = run_blocking("write update .part file", move || {
+                file.write_all(&chunk).map_err(|err| {
+                    HostError::Storage(format!("failed writing update .part file: {err}"))
+                })?;
+                Ok(file)
+            })
+            .await?;
         }
 
-        file.flush().map_err(|err| {
-            HostError::Storage(format!("failed flushing update .part file: {err}"))
-        })?;
-        file.sync_all().map_err(|err| {
-            HostError::Storage(format!("failed syncing update .part file: {err}"))
-        })?;
-        drop(file);
+        run_blocking("sync update .part file", move || {
+            file.flush().map_err(|err| {
+                HostError::Storage(format!("failed flushing update .part file: {err}"))
+            })?;
+            file.sync_all().map_err(|err| {
+                HostError::Storage(format!("failed syncing update .part file: {err}"))
+            })?;
+            drop(file);
+            Ok(())
+        })
+        .await?;
 
         let digest = hasher.finish();
         verify_digest_hex_constant_time(digest.as_ref(), &manifest.sha256_hex)
@@ -234,11 +261,26 @@ fn ensure_http_success(resp: &StreamingResponse, label: &str) -> Result<(), Host
     }
 }
 
+async fn run_blocking<T, F>(label: &'static str, f: F) -> Result<T, HostError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, HostError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| HostError::Storage(format!("{label} task failed: {err}")))?
+}
+
 async fn read_bounded_body(
     resp: &mut StreamingResponse,
     max_bytes: usize,
 ) -> Result<Vec<u8>, HostError> {
-    let mut out = Vec::new();
+    let initial_cap = resp
+        .header("content-length")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&len| len <= max_bytes)
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(initial_cap);
     while let Some(chunk) = resp
         .next_chunk()
         .await
