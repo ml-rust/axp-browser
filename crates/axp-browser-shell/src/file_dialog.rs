@@ -357,11 +357,7 @@ pub(crate) fn write_saved_page_atomic(
     path: &std::path::Path,
     bytes: &[u8],
 ) -> Result<(), ShellError> {
-    use std::fs::{self, OpenOptions};
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    use axp_browser_proto::{check_path_not_symlink, unique_temp_path, write_and_sync_temp};
 
     if bytes.len() > MAX_SAVED_PAGE_BYTES {
         return Err(ShellError::InvalidState(format!(
@@ -374,61 +370,31 @@ pub(crate) fn write_saved_page_atomic(
             "save-page destination path is invalid".to_owned(),
         ));
     }
-    reject_symlink_target(path)?;
+    check_path_not_symlink(path)
+        .map_err(|err| ShellError::InvalidState(format!("save-page target rejected: {err}")))?;
 
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => std::path::Path::new("."),
     };
-    let pid = std::process::id();
-    let (tmp_path, mut tmp_file) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".axp-save-{pid}-{seq}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(f) => break (candidate, f),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(ShellError::InvalidState(format!(
-                    "failed to create temp file for save-page: {err}"
-                )));
-            }
-        }
-    };
-
-    let write_res = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all());
-    drop(tmp_file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+    let tmp_path = unique_temp_path(parent, ".axp-save-");
+    if let Err(err) = write_and_sync_temp(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(ShellError::InvalidState(format!(
             "failed to write save-page temp file: {err}"
         )));
     }
-    if let Err(err) = reject_symlink_target(path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+    if let Err(err) = check_path_not_symlink(path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ShellError::InvalidState(format!(
+            "save-page target rejected: {err}"
+        )));
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(ShellError::InvalidState(format!(
             "failed to commit saved page to destination: {err}"
         )));
     }
     Ok(())
-}
-
-fn reject_symlink_target(path: &std::path::Path) -> Result<(), ShellError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(ShellError::InvalidState(
-            "refusing to save page through a symlink target".to_owned(),
-        )),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(ShellError::InvalidState(format!(
-            "failed to inspect save-page destination: {err}"
-        ))),
-    }
 }

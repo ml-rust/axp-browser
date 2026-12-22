@@ -160,7 +160,11 @@ fn record_renderer_crash(
         0,
         CrashReport {
             report_id,
-            timestamp_ms: monotonic_now_ms(),
+            timestamp_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .unwrap_or(0),
             kind: CrashKind::RendererExit {
                 exit_code: None,
                 signal: None,

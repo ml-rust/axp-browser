@@ -3,9 +3,10 @@
 use std::path::PathBuf;
 
 use axp_browser_proto::{
-    BOOKMARKS_URL, BrokenSiteCategory, BrowserSettings, CRASHES_URL, DOWNLOADS_URL, EXTENSIONS_URL,
-    FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL, SETTINGS_URL,
-    SearchEngine, SettingsCategory, ShieldMode, ThemePreference, WELCOME_URL, save_settings,
+    BOOKMARKS_URL, BrokenSiteCategory, BrowserSettings, CRASHES_URL, DOWNLOADS_URL, DownloadState,
+    EXTENSIONS_URL, FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL,
+    SETTINGS_URL, SearchEngine, SettingsCategory, ShellControlCommand, ShieldMode, ThemePreference,
+    WELCOME_URL, save_settings,
 };
 
 use crate::chrome::PixelRect;
@@ -125,6 +126,51 @@ pub enum InternalHitTarget {
     ClearCrashReports,
     /// Select a broken-site issue category on `browsr://report`.
     SelectReportCategory(BrokenSiteCategory),
+    /// Pause an active download by identifier.
+    PauseDownload(u64),
+    /// Resume a paused download by identifier.
+    ResumeDownload(u64),
+    /// Cancel an active or paused download by identifier.
+    CancelDownload(u64),
+    /// Retry a failed or canceled download by identifier.
+    RetryDownload(u64),
+    /// Clear finished (completed, failed, or canceled) download entries.
+    ClearFinishedDownloads,
+    /// Reveal a completed download in the system file manager.
+    OpenDownloadFolder(u64),
+}
+
+/// Map an [`InternalHitTarget`] to a privileged [`ShellControlCommand`], if applicable.
+#[must_use]
+pub fn control_command_for_internal_target(
+    state: &ShellState,
+    target: &InternalHitTarget,
+) -> Option<ShellControlCommand> {
+    match target {
+        InternalHitTarget::PauseDownload(id) => {
+            Some(ShellControlCommand::PauseDownload { id: *id })
+        }
+        InternalHitTarget::ResumeDownload(id) => {
+            Some(ShellControlCommand::ResumeDownload { id: *id })
+        }
+        InternalHitTarget::CancelDownload(id) => {
+            Some(ShellControlCommand::CancelDownload { id: *id })
+        }
+        InternalHitTarget::RetryDownload(id) => {
+            Some(ShellControlCommand::RetryDownload { id: *id })
+        }
+        InternalHitTarget::ClearFinishedDownloads => Some(ShellControlCommand::ClearDownloads),
+        InternalHitTarget::RevokeSitePermission(idx) => {
+            let entry = state.stored_permissions.get(*idx)?;
+            Some(ShellControlCommand::RevokePermission {
+                top_site: entry.top_site.clone(),
+                origin: entry.origin.clone(),
+                kind: entry.kind,
+            })
+        }
+        InternalHitTarget::ClearSitePermissions => Some(ShellControlCommand::ClearPermissions),
+        _ => None,
+    }
 }
 
 /// Return `true` when `url` is a built-in `browsr://` screen rendered by the shell.
@@ -244,7 +290,23 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
             apply_sync_action(state, target);
             persist = false;
         }
-        InternalHitTarget::ChangeDownloadDir => {
+        InternalHitTarget::ChangeDownloadDir
+        | InternalHitTarget::PauseDownload(_)
+        | InternalHitTarget::ResumeDownload(_)
+        | InternalHitTarget::CancelDownload(_)
+        | InternalHitTarget::RetryDownload(_)
+        | InternalHitTarget::OpenDownloadFolder(_) => {
+            persist = false;
+        }
+        InternalHitTarget::ClearFinishedDownloads => {
+            state.downloads.retain(|d| {
+                !matches!(
+                    d.state,
+                    DownloadState::Completed
+                        | DownloadState::Failed { .. }
+                        | DownloadState::Canceled
+                )
+            });
             persist = false;
         }
         InternalHitTarget::RevokeSitePermission(idx) => {

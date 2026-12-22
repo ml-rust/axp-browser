@@ -101,6 +101,7 @@ pub struct ShellApp {
     last_upload_skipped: bool,
     interaction: UiInteractionState,
     pending_inputs: Vec<ViewerInputEvent>,
+    next_dialog_request_id: u64,
     init_error: Option<ShellError>,
 }
 
@@ -144,6 +145,7 @@ impl ShellApp {
             last_upload_skipped: false,
             interaction,
             pending_inputs: Vec::new(),
+            next_dialog_request_id: 1,
             init_error: None,
         }
     }
@@ -438,6 +440,21 @@ impl ShellApp {
             return;
         }
         if is_left_press {
+            let top_y = self
+                .last_layout
+                .as_ref()
+                .map_or(0.0, |l| l.content.y as f32);
+            if let Some(cmd) = crate::chrome_permissions::take_permission_bar_click(
+                &mut self.state,
+                self.transform.width,
+                top_y,
+                cx,
+                cy,
+            ) {
+                self.send_control_command(cmd);
+                self.request_redraw_with_chrome();
+                return;
+            }
             self.dispatch_chrome_left_click(hit);
         }
     }
@@ -476,27 +493,30 @@ impl ShellApp {
                     self.last_pointer_phys.1 as f32,
                 );
                 if let Some(target) = hit_test_internal_page(&self.state, content, cx, cy) {
-                    let is_change_download_dir =
-                        matches!(target, InternalHitTarget::ChangeDownloadDir);
+                    let pick_dir = matches!(target, InternalHitTarget::ChangeDownloadDir);
+                    if let Some(cmd) = crate::internal_pages::control_command_for_internal_target(
+                        &self.state,
+                        &target,
+                    ) {
+                        self.send_control_command(cmd);
+                    }
                     redraw |= apply_internal_action(&mut self.state, target);
-                    if is_change_download_dir
+                    if pick_dir
                         && self.interaction.active_dialog_request.is_none()
                         && let Some(proxy) = self.event_loop_proxy.clone()
                     {
-                        let request_id = 1;
-                        self.interaction.active_dialog_request = Some(request_id);
+                        let req_id = self.next_dialog_request_id;
+                        self.next_dialog_request_id = req_id.saturating_add(1);
+                        self.interaction.active_dialog_request = Some(req_id);
+                        let default_path =
+                            self.state.settings.download_dir.as_ref().map(PathBuf::from);
                         let req = FileDialogRequest {
                             mode: FileDialogMode::PickDirectory,
                             title: "Choose Download Folder".to_owned(),
-                            default_path: self
-                                .state
-                                .settings
-                                .download_dir
-                                .as_ref()
-                                .map(PathBuf::from),
+                            default_path,
                             filters: Vec::new(),
                         };
-                        spawn_file_dialog(Arc::new(OsFileDialogBackend), request_id, req, proxy);
+                        spawn_file_dialog(Arc::new(OsFileDialogBackend), req_id, req, proxy);
                     }
                 } else if self.state.custom_rule_editor_focused {
                     self.state.custom_rule_editor_focused = false;
@@ -513,9 +533,11 @@ impl ShellApp {
         if on_internal {
             return;
         }
-        let x = css_coord_u32(local_x);
-        let y = css_coord_u32(local_y);
-        let btn = mouse_button_code(button);
+        let (x, y, btn) = (
+            css_coord_u32(local_x),
+            css_coord_u32(local_y),
+            mouse_button_code(button),
+        );
         let ev = match state {
             ElementState::Pressed => ViewerInputEvent::PointerDown { x, y, button: btn },
             ElementState::Released => ViewerInputEvent::PointerUp { x, y, button: btn },

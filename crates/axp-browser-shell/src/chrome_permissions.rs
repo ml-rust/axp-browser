@@ -5,6 +5,20 @@ use std::time::Instant;
 
 use axp_browser_proto::{PermissionDecision, PermissionKind};
 
+use crate::chrome::PixelRect;
+use crate::chrome_font::{GLYPH_H, draw_text_rgba};
+use crate::chrome_paint::ChromePalette;
+use crate::chrome_vector::VectorPainter;
+use crate::model::ShellState;
+
+const PERMISSION_BAR_H: u32 = 36;
+const PERMISSION_BTN_H: u32 = 24;
+const PERMISSION_BTN_GAP: u32 = 8;
+const PERMISSION_BTN_W_ALLOW: u32 = 64;
+const PERMISSION_BTN_W_ALLOW_ONCE: u32 = 92;
+const PERMISSION_BTN_W_BLOCK: u32 = 64;
+const STATUS_PILL_H: u32 = 26;
+
 /// Minimum time a permission prompt must stay visible before an Allow click is accepted.
 ///
 /// Mitigates clickjacking where a page triggers a prompt directly under the user's cursor.
@@ -119,6 +133,368 @@ impl PermissionQueue {
     pub fn pending_count(&self) -> usize {
         self.prompts.len()
     }
+}
+
+/// Hit-test target for buttons rendered inside the permission infobar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionBarHitTarget {
+    /// Persist allow decision for the requesting origin and permission kind.
+    Allow,
+    /// Allow the permission request once without persisting.
+    AllowOnce,
+    /// Block the permission request.
+    Block,
+}
+
+/// Compute the bounding rectangle of the permission infobar anchored at `top_y`.
+#[must_use]
+pub fn permission_infobar_rect(width: u32, top_y: f32) -> PixelRect {
+    let margin = 12_u32;
+    let bar_w = width.saturating_sub(margin * 2);
+    let y = if top_y.is_finite() && top_y >= 0.0 {
+        top_y as u32
+    } else {
+        0
+    };
+    PixelRect {
+        x: margin,
+        y: y.saturating_add(6),
+        width: bar_w,
+        height: PERMISSION_BAR_H,
+    }
+}
+
+fn permission_button_rects(bar: PixelRect) -> (PixelRect, PixelRect, PixelRect) {
+    let y = bar.y + (bar.height.saturating_sub(PERMISSION_BTN_H)) / 2;
+    let right = bar.x + bar.width;
+    let block_x = right.saturating_sub(10 + PERMISSION_BTN_W_BLOCK);
+    let allow_once_x = block_x.saturating_sub(PERMISSION_BTN_GAP + PERMISSION_BTN_W_ALLOW_ONCE);
+    let allow_x = allow_once_x.saturating_sub(PERMISSION_BTN_GAP + PERMISSION_BTN_W_ALLOW);
+    (
+        PixelRect {
+            x: allow_x,
+            y,
+            width: PERMISSION_BTN_W_ALLOW,
+            height: PERMISSION_BTN_H,
+        },
+        PixelRect {
+            x: allow_once_x,
+            y,
+            width: PERMISSION_BTN_W_ALLOW_ONCE,
+            height: PERMISSION_BTN_H,
+        },
+        PixelRect {
+            x: block_x,
+            y,
+            width: PERMISSION_BTN_W_BLOCK,
+            height: PERMISSION_BTN_H,
+        },
+    )
+}
+
+fn point_in_rect(r: PixelRect, x: f32, y: f32) -> bool {
+    let rx = r.x as f32;
+    let ry = r.y as f32;
+    x >= rx && x < rx + r.width as f32 && y >= ry && y < ry + r.height as f32
+}
+
+/// Hit-test a coordinate `(x, y)` against the active permission infobar buttons.
+#[must_use]
+pub fn hit_test_permission_infobar(
+    state: &ShellState,
+    width: u32,
+    top_y: f32,
+    x: f32,
+    y: f32,
+) -> Option<PermissionBarHitTarget> {
+    let tab_id = state.active_tab()?.tab_id;
+    let _prompt = state.permissions.active_for_tab(tab_id)?;
+    let bar = permission_infobar_rect(width, top_y);
+    let (allow, allow_once, block) = permission_button_rects(bar);
+    if point_in_rect(allow, x, y) {
+        Some(PermissionBarHitTarget::Allow)
+    } else if point_in_rect(allow_once, x, y) {
+        Some(PermissionBarHitTarget::AllowOnce)
+    } else if point_in_rect(block, x, y) {
+        Some(PermissionBarHitTarget::Block)
+    } else {
+        None
+    }
+}
+
+/// Paint the vector chrome for the active tab's permission infobar.
+pub(crate) fn paint_permission_infobar(
+    painter: &mut VectorPainter,
+    state: &ShellState,
+    width: u32,
+    top_y: f32,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+    now_ms: u64,
+) {
+    let Some(tab_id) = state.active_tab().map(|t| t.tab_id) else {
+        return;
+    };
+    let Some(prompt) = state.permissions.active_for_tab(tab_id) else {
+        return;
+    };
+    let bar = permission_infobar_rect(width, top_y);
+    if bar.width == 0 {
+        return;
+    }
+    painter.fill_rounded_rect(bar, 8.0, palette.overlay_bg);
+    painter.stroke_rounded_rect(bar, 8.0, 1.0, palette.overlay_border);
+
+    let (allow, allow_once, block) = permission_button_rects(bar);
+    let allow_ready = PermissionQueue::can_accept_allow(prompt, now_ms);
+    let allow_bg = if allow_ready {
+        accent
+    } else {
+        [accent[0], accent[1], accent[2], 100]
+    };
+    let once_bg = if allow_ready {
+        palette.hover_bg
+    } else {
+        [
+            palette.hover_bg[0],
+            palette.hover_bg[1],
+            palette.hover_bg[2],
+            120,
+        ]
+    };
+    painter.fill_rounded_rect(allow, 6.0, allow_bg);
+    painter.fill_rounded_rect(allow_once, 6.0, once_bg);
+    painter.stroke_rounded_rect(allow_once, 6.0, 1.0, palette.overlay_border);
+    painter.fill_rounded_rect(block, 6.0, palette.hover_bg);
+    painter.stroke_rounded_rect(block, 6.0, 1.0, palette.overlay_border);
+}
+
+/// Draw text labels inside the active tab's permission infobar.
+pub(crate) fn paint_permission_infobar_labels(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    state: &ShellState,
+    top_y: f32,
+    palette: &ChromePalette,
+    now_ms: u64,
+) {
+    let Some(tab_id) = state.active_tab().map(|t| t.tab_id) else {
+        return;
+    };
+    let Some(prompt) = state.permissions.active_for_tab(tab_id) else {
+        return;
+    };
+    let bar = permission_infobar_rect(width, top_y);
+    if bar.width == 0 {
+        return;
+    }
+    let text_y = bar.y + (bar.height.saturating_sub(GLYPH_H)) / 2;
+    let label = format!("{} requests {:?}", prompt.origin, prompt.kind);
+    draw_text_rgba(
+        buf,
+        width,
+        height,
+        bar.x + 12,
+        text_y,
+        bar.width.saturating_sub(260),
+        1,
+        palette.text,
+        &label,
+    );
+
+    let (allow, allow_once, block) = permission_button_rects(bar);
+    let allow_ready = PermissionQueue::can_accept_allow(prompt, now_ms);
+    let btn_y = allow.y + (allow.height.saturating_sub(GLYPH_H)) / 2;
+    let allow_fg = if allow_ready {
+        [255, 255, 255, 255]
+    } else {
+        palette.text_muted
+    };
+    let once_fg = if allow_ready {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+    draw_text_rgba(
+        buf,
+        width,
+        height,
+        allow.x + 12,
+        btn_y,
+        allow.width,
+        1,
+        allow_fg,
+        "Allow",
+    );
+    draw_text_rgba(
+        buf,
+        width,
+        height,
+        allow_once.x + 8,
+        btn_y,
+        allow_once.width,
+        1,
+        once_fg,
+        "Allow Once",
+    );
+    draw_text_rgba(
+        buf,
+        width,
+        height,
+        block.x + 12,
+        btn_y,
+        block.width,
+        1,
+        palette.text,
+        "Block",
+    );
+}
+
+/// Paint compact status pills for ready updates and blocked autoplay.
+pub(crate) fn paint_status_banners(
+    painter: &mut VectorPainter,
+    state: &ShellState,
+    width: u32,
+    top_y: f32,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+) {
+    let mut y = if top_y.is_finite() && top_y >= 0.0 {
+        (top_y as u32).saturating_add(6)
+    } else {
+        6
+    };
+    if state.update_ready.is_some() {
+        let pill = PixelRect {
+            x: 12,
+            y,
+            width: 260.min(width.saturating_sub(24)),
+            height: STATUS_PILL_H,
+        };
+        painter.fill_rounded_rect(pill, 13.0, accent);
+        y = y.saturating_add(STATUS_PILL_H + 6);
+    }
+    if state.autoplay_blocked.is_some() {
+        let pill = PixelRect {
+            x: 12,
+            y,
+            width: 150.min(width.saturating_sub(24)),
+            height: STATUS_PILL_H,
+        };
+        painter.fill_rounded_rect(pill, 13.0, palette.banner_bg);
+        painter.stroke_rounded_rect(pill, 13.0, 1.0, palette.overlay_border);
+    }
+}
+
+/// Draw text labels for compact status pills.
+pub(crate) fn paint_status_banner_labels(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    state: &ShellState,
+    top_y: f32,
+    palette: &ChromePalette,
+) {
+    let mut y = if top_y.is_finite() && top_y >= 0.0 {
+        (top_y as u32).saturating_add(6)
+    } else {
+        6
+    };
+    if let Some((version, _)) = state.update_ready.as_ref() {
+        let msg = format!("Update v{version} ready — restart to apply");
+        let text_y = y + (STATUS_PILL_H.saturating_sub(GLYPH_H)) / 2;
+        draw_text_rgba(
+            buf,
+            width,
+            height,
+            22,
+            text_y,
+            240,
+            1,
+            [255, 255, 255, 255],
+            &msg,
+        );
+        y = y.saturating_add(STATUS_PILL_H + 6);
+    }
+    if state.autoplay_blocked.is_some() {
+        let text_y = y + (STATUS_PILL_H.saturating_sub(GLYPH_H)) / 2;
+        draw_text_rgba(
+            buf,
+            width,
+            height,
+            22,
+            text_y,
+            130,
+            1,
+            palette.banner_text,
+            "Autoplay blocked",
+        );
+    }
+}
+
+/// Paint permission infobar and status banners when active on the current frame.
+pub(crate) fn draw_permission_and_status_bars(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    state: &ShellState,
+    top_y: f32,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+) {
+    let has_perm = state
+        .active_tab()
+        .is_some_and(|t| state.permissions.active_for_tab(t.tab_id).is_some());
+    let has_banner = state.update_ready.is_some() || state.autoplay_blocked.is_some();
+    if !has_perm && !has_banner {
+        return;
+    }
+    let now_ms = monotonic_now_ms();
+    let mut bar_vec = VectorPainter::new(width, height);
+    paint_permission_infobar(&mut bar_vec, state, width, top_y, palette, accent, now_ms);
+    let banner_y = if has_perm { top_y + 42.0 } else { top_y };
+    paint_status_banners(&mut bar_vec, state, width, banner_y, palette, accent);
+    bar_vec.render_into_rgba(buf, width, height);
+    paint_permission_infobar_labels(buf, width, height, state, top_y, palette, now_ms);
+    paint_status_banner_labels(buf, width, height, state, banner_y, palette);
+}
+
+/// Handle a left click against the active permission infobar.
+///
+/// Returns `Some(ApprovePermission)` when a decision should be sent,
+/// or `None` if the click missed or was blocked by the allow guard.
+pub(crate) fn take_permission_bar_click(
+    state: &mut ShellState,
+    width: u32,
+    top_y: f32,
+    cx: f32,
+    cy: f32,
+) -> Option<axp_browser_proto::ShellControlCommand> {
+    let btn = hit_test_permission_infobar(state, width, top_y, cx, cy)?;
+    let tab_id = state.active_tab().map(|t| t.tab_id)?;
+    let prompt = state.permissions.active_for_tab(tab_id)?;
+    let now_ms = monotonic_now_ms();
+    let is_allow = matches!(
+        btn,
+        PermissionBarHitTarget::Allow | PermissionBarHitTarget::AllowOnce
+    );
+    if is_allow && !PermissionQueue::can_accept_allow(prompt, now_ms) {
+        return None;
+    }
+    let (allow, persist) = match btn {
+        PermissionBarHitTarget::Allow => (true, true),
+        PermissionBarHitTarget::AllowOnce => (true, false),
+        PermissionBarHitTarget::Block => (false, true),
+    };
+    let (request_id, kind) = (prompt.request_id.clone(), prompt.kind);
+    state.permissions.cancel_by_id(&request_id);
+    Some(axp_browser_proto::ShellControlCommand::ApprovePermission {
+        request_id,
+        kind,
+        allow,
+        persist,
+    })
 }
 
 /// Return a monotonic timestamp in milliseconds relative to process initialization.
@@ -276,5 +652,54 @@ mod tests {
         assert_eq!(q.clear_tab(1), 0);
         assert!(q.active_for_tab(1).is_none());
         assert_eq!(q.pending_count(), 1);
+    }
+
+    #[test]
+    fn hit_test_permission_infobar_hits_all_buttons() {
+        let mut state = ShellState::new("default", Some("https://example.com"));
+        let tab_id = state.active_tab().map(|t| t.tab_id).unwrap_or(1);
+        state.permissions.push(sample_prompt(
+            "req-1",
+            tab_id,
+            "https://example.com",
+            PermissionKind::Camera,
+            100,
+        ));
+        let bar = permission_infobar_rect(800, 72.0);
+        let (allow, allow_once, block) = permission_button_rects(bar);
+        assert_eq!(
+            hit_test_permission_infobar(
+                &state,
+                800,
+                72.0,
+                (allow.x + allow.width / 2) as f32,
+                (allow.y + allow.height / 2) as f32,
+            ),
+            Some(PermissionBarHitTarget::Allow)
+        );
+        assert_eq!(
+            hit_test_permission_infobar(
+                &state,
+                800,
+                72.0,
+                (allow_once.x + allow_once.width / 2) as f32,
+                (allow_once.y + allow_once.height / 2) as f32,
+            ),
+            Some(PermissionBarHitTarget::AllowOnce)
+        );
+        assert_eq!(
+            hit_test_permission_infobar(
+                &state,
+                800,
+                72.0,
+                (block.x + block.width / 2) as f32,
+                (block.y + block.height / 2) as f32,
+            ),
+            Some(PermissionBarHitTarget::Block)
+        );
+        assert_eq!(
+            hit_test_permission_infobar(&state, 800, 72.0, 20.0, 80.0),
+            None
+        );
     }
 }
