@@ -4766,6 +4766,28 @@ async fn spawn_unit9a_http_server(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn extract_returns_without_waiting_for_the_shutdown_timeout() -> TestResult {
+    use axp_browser_bin::{ExtractFormat, extract_async};
+
+    let html = "<!doctype html><html><body><p>Ready</p></body></html>";
+    let (url, shutdown_tx, server_task) = spawn_unit9a_http_server(html).await?;
+
+    let started = std::time::Instant::now();
+    let text = extract_async(&url, ExtractFormat::Text, true, 512).await?;
+    let elapsed = started.elapsed();
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+
+    assert!(text.contains("Ready"), "unexpected text: {text}");
+    // The renderer shutdown timeout is 2 s; reaching it means the renderer never saw EOF.
+    assert!(
+        elapsed < Duration::from_millis(1_800),
+        "extract took {elapsed:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn extract_formats_markdown_json_text_and_masks_password() -> TestResult {
     use axp_browser_bin::{ExtractFormat, extract_async, format_observation};
     use axp_browser_ipc::{NO_PARENT_SLOT, WireNodeEntry, WireObservation, WireProjectionPatch};

@@ -155,6 +155,8 @@ pub async fn extract_async_with_options(
     }
     .await;
 
+    // The renderer exits once the host side of its transport closes.
+    drop(adapter);
     shutdown_renderer(&mut renderer_task).await;
     result
 }
