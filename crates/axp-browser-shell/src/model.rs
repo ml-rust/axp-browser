@@ -424,6 +424,8 @@ pub struct ShellState {
     pub report_site_category: BrokenSiteCategory,
     /// Pre-filled sanitized URL preview on `browsr://report`.
     pub report_site_url: Option<String>,
+    /// Available update notification `(version, channel)` received from host.
+    pub update_ready: Option<(String, String)>,
     next_tab_id: u64,
 }
 
@@ -514,6 +516,7 @@ impl ShellState {
             crash_reports: Vec::new(),
             report_site_category: BrokenSiteCategory::Layout,
             report_site_url: None,
+            update_ready: None,
             next_tab_id: 2,
         };
         state.sync_from_settings();

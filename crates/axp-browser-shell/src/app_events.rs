@@ -132,7 +132,11 @@ fn apply_host_event(
             *chrome_dirty = true;
             UserEventOutcome::CompositeAndRedraw
         }
-        _ => UserEventOutcome::None,
+        HostEvent::UpdateReady { version, channel } => {
+            state.update_ready = Some((version, channel));
+            *chrome_dirty = true;
+            UserEventOutcome::CompositeAndRedraw
+        }
     }
 }
 
@@ -213,5 +217,30 @@ pub(crate) fn css_coord_u32(v: f32) -> u32 {
         v.round() as u32
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_ready_event_populates_shell_state() {
+        let mut state = ShellState::new("default", None);
+        let mut chrome_dirty = false;
+        let outcome = apply_host_event(
+            HostEvent::UpdateReady {
+                version: "1.2.3".to_owned(),
+                channel: "stable".to_owned(),
+            },
+            &mut state,
+            &mut chrome_dirty,
+        );
+        assert_eq!(outcome, UserEventOutcome::CompositeAndRedraw);
+        assert!(chrome_dirty);
+        assert_eq!(
+            state.update_ready,
+            Some(("1.2.3".to_owned(), "stable".to_owned()))
+        );
     }
 }
