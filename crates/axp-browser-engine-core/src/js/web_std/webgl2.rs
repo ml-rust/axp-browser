@@ -23,6 +23,7 @@ use super::webgl2_ext::{
     ACTIVE_ATTRIBUTES, ACTIVE_UNIFORMS, DELETE_STATUS, VALIDATE_STATUS, attach_gl_constants,
     attach_gl_ext_methods,
 };
+use super::webgl2_v2::{attach_gl2_constants, attach_gl2_methods};
 
 const MAX_WEBGL_SURFACES: usize = 16;
 const WEBGL_PROTO_CACHE_GLOBAL: &str = "__axp_webgl_proto_cache__";
@@ -229,10 +230,14 @@ fn ensure_webgl_globals(vm: &mut Vm) -> EcmaResult<Handle> {
     attach_gl_constants(vm, gl1_proto)?;
     attach_gl_constants(vm, gl1_ctor)?;
     attach_gl_constants(vm, gl2_ctor)?;
+    attach_gl2_constants(vm, gl1_proto)?;
+    attach_gl2_constants(vm, gl1_ctor)?;
+    attach_gl2_constants(vm, gl2_ctor)?;
     for &(name, f) in CORE_METHODS {
         define_stateless_method(vm, gl1_proto, name, f)?;
     }
     attach_gl_ext_methods(vm, gl1_proto)?;
+    attach_gl2_methods(vm, gl1_proto)?;
     if let Some(ecmar::HeapObject::Object(obj)) = vm.heap.get_mut(gl2_proto) {
         obj.proto = Some(gl1_proto);
     }
@@ -583,16 +588,23 @@ fn gl_bind_buffer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
 
 fn gl_buffer_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = arg_f64(vm, args, 0).unwrap_or(0.0) as u32;
-    let data_obj = arg(args, 1)
-        .as_handle()
-        .ok_or_else(|| type_error("bufferData expects array-like data"))?;
-    let len = object_length_fast(vm, data_obj)?;
-    if len > MAX_BUFFER_FLOATS {
-        return Err(range_error(&format!(
-            "bufferData length {len} exceeds maximum ({MAX_BUFFER_FLOATS})"
-        )));
-    }
-    let floats = read_f32_slice(vm, data_obj, MAX_BUFFER_FLOATS)?;
+    let data_arg = arg(args, 1);
+    let floats = if let Some(byte_size) = data_arg.as_number() {
+        let count = ((byte_size.max(0.0) as usize).div_ceil(4)).min(MAX_BUFFER_FLOATS);
+        vec![0.0f32; count]
+    } else if let Some(data_obj) = data_arg.as_handle() {
+        let len = object_length_fast(vm, data_obj)?;
+        if len > MAX_BUFFER_FLOATS {
+            return Err(range_error(&format!(
+                "bufferData length {len} exceeds maximum ({MAX_BUFFER_FLOATS})"
+            )));
+        }
+        read_f32_slice(vm, data_obj, MAX_BUFFER_FLOATS)?
+    } else {
+        return Err(type_error(
+            "bufferData expects array-like data or byte size",
+        ));
+    };
     with_gl_mut(vm, this, |gl| {
         gl.buffer_data(target, floats)
             .map_err(|e| type_error(&e.to_string()))
@@ -872,6 +884,75 @@ mod tests {
         let mut dom = crate::dom::parse_html_chunked(html);
         crate::js::execute_document_scripts(&mut dom, crate::js::JsLimits::default())
             .expect("WebGL script should succeed");
+        assert!(dom.text_content(dom.document_slot()).contains("true"));
+    }
+
+    #[test]
+    fn supports_threejs_webgl_renderer_init_and_webgl2_surface() {
+        let html = r#"<!doctype html><html><body><canvas id="c" width="32" height="32"></canvas><div id="out"></div><script>
+            var gl = document.getElementById('c').getContext('webgl2');
+            var ok = gl instanceof WebGL2RenderingContext
+                && gl instanceof WebGLRenderingContext
+                && gl.getParameter(gl.MAX_VIEWPORT_DIMS).length === 2
+                && gl.getParameter(gl.MAX_VIEWPORT_DIMS)[0] >= 2048
+                && gl.getParameter(gl.MAX_SAMPLES) >= 4
+                && gl.getContextAttributes().depth === true
+                && gl.getShaderPrecisionFormat(gl.VERTEX_SHADER, gl.HIGH_FLOAT).rangeMin === 127
+                && gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.MEDIUM_INT).rangeMax === 30;
+            gl.enable(gl.DEPTH_TEST);
+            ok = ok && gl.isEnabled(gl.DEPTH_TEST) === true;
+            gl.disable(gl.DEPTH_TEST);
+            ok = ok && gl.isEnabled(gl.DEPTH_TEST) === false;
+            gl.depthRange(0, 1);
+            gl.stencilFunc(gl.ALWAYS, 0, 0xff);
+            gl.stencilFuncSeparate(gl.FRONT, gl.ALWAYS, 0, 0xff);
+            gl.stencilMask(0xff);
+            gl.stencilMaskSeparate(gl.BACK, 0xff);
+            gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+            gl.stencilOpSeparate(gl.FRONT, gl.KEEP, gl.KEEP, gl.REPLACE);
+            gl.blendColor(0, 0, 0, 1);
+            var tex = gl.createTexture();
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, [0, 255, 0, 255]);
+            gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 1, 1);
+            gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, 1, 1, 1);
+            gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            gl.compressedTexImage2D(gl.TEXTURE_2D, 0, 0, 1, 1, 0, null);
+            var vao = gl.createVertexArray();
+            gl.bindVertexArray(vao);
+            gl.vertexAttribDivisor(0, 1);
+            var vbo = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+            gl.bufferData(gl.ARRAY_BUFFER, 24, gl.DYNAMIC_DRAW);
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, [0, 0, 1, 0, 0, 1]);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, 2);
+            var ebo = gl.createBuffer();
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, [0, 1, 2], gl.STATIC_DRAW);
+            gl.drawElementsInstanced(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0, 2);
+            gl.deleteVertexArray(vao);
+            var rbo = gl.createRenderbuffer();
+            gl.bindRenderbuffer(gl.RENDERBUFFER, rbo);
+            gl.renderbufferStorageMultisample(gl.RENDERBUFFER, 4, gl.DEPTH24_STENCIL8, 32, 32);
+            gl.blitFramebuffer(0, 0, 32, 32, 0, 0, 32, 32, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+            gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+            ok = ok
+                && !!vao
+                && gl.getBufferParameter(gl.ARRAY_BUFFER, 0) === 0
+                && gl.getTexParameter(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER) === 0
+                && gl.getRenderbufferParameter(gl.RENDERBUFFER, 0) === 0
+                && gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, 0) === 0
+                && gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_ENABLED) === false
+                && gl.getVertexAttribOffset(0, 0) === 0;
+            document.getElementById('out').textContent = String(ok);
+        </script></body></html>"#;
+        let mut dom = crate::dom::parse_html_chunked(html);
+        crate::js::execute_document_scripts(&mut dom, crate::js::JsLimits::default())
+            .expect("Three.js-style WebGL2 script should succeed");
         assert!(dom.text_content(dom.document_slot()).contains("true"));
     }
 }

@@ -13,3 +13,4 @@ pub use geolocation::MAX_GEOLOCATION_WATCHES;
 #[allow(unused_imports)]
 pub(crate) use geolocation::{clear_geolocation_watches, resolve_geo_response};
 pub(crate) use install::install_modern_web_apis;
+pub(crate) use request::extract_request_body_bytes;

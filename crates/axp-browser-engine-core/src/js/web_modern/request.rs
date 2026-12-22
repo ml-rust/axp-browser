@@ -40,10 +40,51 @@ impl HostData for RequestData {
     }
 }
 
+/// Extract raw body bytes if `obj` is a native `Request` instance.
+pub(crate) fn extract_request_body_bytes(vm: &Vm, obj: Handle) -> Option<Vec<u8>> {
+    vm.host_data::<RequestData>(obj)
+        .map(|d| d.body_bytes.clone())
+}
+
 fn opt_str_prop(vm: &mut Vm, init: Option<Handle>, key: &str, fallback: &str) -> String {
     init.and_then(|o| get_prop(vm, o, key).ok())
         .filter(|v| !v.is_undefined())
         .map_or_else(|| fallback.to_owned(), |v| vm.format_value(v))
+}
+
+fn parse_request_headers(
+    vm: &mut Vm,
+    init: Option<Handle>,
+    base: Option<&RequestData>,
+) -> Vec<(String, String)> {
+    let mut headers = base.map_or_else(Vec::new, |r| r.headers.clone());
+    let Some(hdr_h) = init
+        .and_then(|o| get_prop(vm, o, "headers").ok())
+        .and_then(|v| v.as_handle())
+    else {
+        return headers;
+    };
+    if let Some(existing) = vm.host_data::<FetchHeadersData>(hdr_h) {
+        return existing.headers.clone();
+    }
+    if let Some(existing) = crate::js::web_std::extract_headers_entries(vm, hdr_h) {
+        return existing;
+    }
+    let keys: Vec<String> = match vm.heap.get(hdr_h) {
+        Some(HeapObject::Object(o)) => vm
+            .shapes
+            .keys(o.shape)
+            .iter()
+            .map(|k| k.as_ref().to_owned())
+            .collect(),
+        _ => Vec::new(),
+    };
+    for k in keys {
+        if let Ok(v) = get_prop(vm, hdr_h, &k) {
+            headers.push((k, vm.format_value(v)));
+        }
+    }
+    headers
 }
 
 pub(super) fn request_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -60,30 +101,7 @@ pub(super) fn request_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         base.as_ref().map_or("GET", |r| r.method.as_str()),
     )
     .to_ascii_uppercase();
-    let mut headers = base.as_ref().map_or_else(Vec::new, |r| r.headers.clone());
-    if let Some(hdr_h) = init
-        .and_then(|o| get_prop(vm, o, "headers").ok())
-        .and_then(|v| v.as_handle())
-    {
-        if let Some(existing) = vm.host_data::<FetchHeadersData>(hdr_h) {
-            headers = existing.headers.clone();
-        } else {
-            let keys: Vec<String> = match vm.heap.get(hdr_h) {
-                Some(HeapObject::Object(o)) => vm
-                    .shapes
-                    .keys(o.shape)
-                    .iter()
-                    .map(|k| k.as_ref().to_owned())
-                    .collect(),
-                _ => Vec::new(),
-            };
-            for k in keys {
-                if let Ok(v) = get_prop(vm, hdr_h, &k) {
-                    headers.push((k, vm.format_value(v)));
-                }
-            }
-        }
-    }
+    let headers = parse_request_headers(vm, init, base.as_ref());
     let body_bytes = if let Some(bv) = init
         .and_then(|o| get_prop(vm, o, "body").ok())
         .filter(|v| !v.is_nullish())
@@ -96,10 +114,28 @@ pub(super) fn request_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         base.as_ref()
             .map_or_else(Vec::new, |r| r.body_bytes.clone())
     };
+    let url = if let Some(r) = base.as_ref() {
+        r.url.clone()
+    } else if let Some(h) = input.as_handle()
+        && let Ok(href_val) = get_prop(vm, h, "href")
+        && let Some(href_h) = href_val.as_handle()
+        && let Some(href_s) = vm.heap.get_string(href_h)
+    {
+        href_s.into_owned()
+    } else {
+        vm.format_value(input)
+    };
+    let signal = init
+        .and_then(|o| get_prop(vm, o, "signal").ok())
+        .filter(|v| !v.is_undefined())
+        .or_else(|| {
+            input
+                .as_handle()
+                .and_then(|h| get_prop(vm, h, "signal").ok())
+                .filter(|v| !v.is_undefined())
+        });
     let data = RequestData {
-        url: base
-            .as_ref()
-            .map_or_else(|| vm.format_value(input), |r| r.url.clone()),
+        url,
         method,
         headers,
         body_bytes,
@@ -130,7 +166,11 @@ pub(super) fn request_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         ),
         body_used: Rc::new(Cell::new(false)),
     };
-    Ok(JsValue::from_handle(build_request_object(vm, data)?))
+    let obj = build_request_object(vm, data)?;
+    if let Some(sig) = signal {
+        define_readonly_prop(vm, obj, "signal", sig)?;
+    }
+    Ok(JsValue::from_handle(obj))
 }
 
 fn build_request_object(vm: &mut Vm, data: RequestData) -> EcmaResult<Handle> {

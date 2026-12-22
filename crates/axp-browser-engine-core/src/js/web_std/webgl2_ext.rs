@@ -19,6 +19,7 @@ use crate::webgl2::{
 
 use super::helpers::{alloc_typed_array, read_str_arg};
 use super::webgl2::{read_f32_slice, read_opt_id, read_u8_slice, require_id, with_gl_mut, wrap_id};
+use super::webgl2_v2::gl2_get_parameter_extra;
 
 pub(super) const DELETE_STATUS: u32 = 0x8B80;
 pub(super) const VALIDATE_STATUS: u32 = 0x8B83;
@@ -410,6 +411,9 @@ fn gl_get_parameter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         }
         let arr = alloc_typed_array(vm, TypedArrayKind::Int32, bytes)?;
         return Ok(JsValue::from_handle(arr));
+    }
+    if let Some(extra) = gl2_get_parameter_extra(vm, pname)? {
+        return Ok(extra);
     }
     Ok(js_null())
 }

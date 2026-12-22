@@ -53,6 +53,12 @@ pub(super) fn install_collections(vm: &mut Vm, window: Handle) -> EcmaResult<()>
     Ok(())
 }
 
+/// Extract header `(name, value)` pairs if `obj` is a `Headers` instance.
+pub(crate) fn extract_headers_entries(vm: &Vm, obj: Handle) -> Option<Vec<(String, String)>> {
+    let data = vm.host_data::<HeadersData>(obj)?;
+    data.entries.try_borrow().ok().map(|guard| guard.clone())
+}
+
 fn validate_header(name: &str, value: &str) -> EcmaResult<String> {
     let valid_name = !name.is_empty()
         && name.bytes().all(|b| {

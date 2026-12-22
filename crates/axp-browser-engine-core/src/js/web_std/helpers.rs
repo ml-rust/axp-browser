@@ -57,7 +57,7 @@ pub(super) fn register_fn(
     Ok(())
 }
 
-pub(super) fn is_callable(vm: &Vm, val: JsValue) -> bool {
+pub(crate) fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|h| {
         matches!(
             vm.heap.get(h),
