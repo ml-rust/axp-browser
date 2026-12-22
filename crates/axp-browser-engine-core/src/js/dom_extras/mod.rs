@@ -25,6 +25,7 @@ pub(crate) use node_ops::{
 pub(crate) use style::evict_doc_style_proxies;
 pub(crate) use traversal::{el_get_child_nodes, evict_doc_dataset_proxies};
 pub(crate) use window::{
-    document_create_element_ns, document_get_document_element, format_console_arg,
-    install_console_extras, install_window_extras,
+    document_close, document_create_element_ns, document_get_document_element, document_open,
+    document_write, document_writeln, format_console_arg, install_console_extras,
+    install_window_extras,
 };

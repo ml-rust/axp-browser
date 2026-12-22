@@ -21,9 +21,10 @@ use crate::js::dom_constructors::{
 };
 pub(crate) use crate::js::dom_constructors::{dispatch_lifecycle_event, dispatch_window_event_obj};
 use crate::js::dom_extras::{
-    document_create_element_ns, document_create_html_document, document_get_document_element,
-    document_get_elements_by_class_name, document_get_elements_by_tag_name, document_get_head,
-    install_console_extras, install_window_extras,
+    document_close, document_create_element_ns, document_create_html_document,
+    document_get_document_element, document_get_elements_by_class_name,
+    document_get_elements_by_tag_name, document_get_head, document_open, document_write,
+    document_writeln, install_console_extras, install_window_extras,
 };
 use crate::js::ecmar_rt::{
     alloc_object, arg_str, cache_wrapper, define_accessor, define_method, define_readonly_prop,
@@ -509,7 +510,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 19] = [
+    let methods: [(&str, DocMethod); 23] = [
         ("getElementById", document_get_element_by_id),
         ("getElementsByTagName", document_get_elements_by_tag_name),
         (
@@ -534,6 +535,10 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("elementFromPoint", document_element_from_point),
         ("addEventListener", document_add_event_listener),
         ("removeEventListener", document_remove_event_listener),
+        ("write", document_write),
+        ("writeln", document_writeln),
+        ("open", document_open),
+        ("close", document_close),
     ];
     for (name, f) in methods {
         define_stateless_method(vm, doc_obj, name, f)?;

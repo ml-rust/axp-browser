@@ -20,8 +20,9 @@ use crate::js::ecmar_rt::{
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::iframe_lifecycle::{
-    child_doc_close, child_doc_open, child_doc_write, child_window_add_event_listener,
-    child_window_dispatch_event, child_window_eval, child_window_remove_event_listener,
+    child_doc_close, child_doc_open, child_doc_write, child_doc_writeln,
+    child_window_add_event_listener, child_window_dispatch_event, child_window_eval,
+    child_window_remove_event_listener,
 };
 pub(crate) use crate::js::iframe_lifecycle::{
     dispatch_iframe_lifecycle_and_load, eval_child_script_in_context, record_child_listener,
@@ -447,6 +448,7 @@ pub(crate) fn get_or_create_child_document(
     )?;
     define_method(vm, doc_obj, "open", Box::new(child_doc_open))?;
     define_method(vm, doc_obj, "write", Box::new(child_doc_write))?;
+    define_method(vm, doc_obj, "writeln", Box::new(child_doc_writeln))?;
     define_method(vm, doc_obj, "close", Box::new(child_doc_close))?;
     if let Some(store) = child_window_store_mut(vm) {
         store.documents.insert(iframe_slot, (generation, doc_obj));

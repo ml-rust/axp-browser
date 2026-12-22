@@ -3,13 +3,13 @@
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::dom::NodeKind;
-use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::dom::{NodeKind, SlabDom};
+use crate::js::dom_bridge::{check_string_limit, find_body_slot_fast, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg_str, define_method, define_readonly_prop, get_prop, js_null, js_num,
-    js_undef, set_prop,
+    js_undef, range_error, set_prop,
 };
-use crate::js::element::{ElementHandle, make_element_object};
+use crate::js::element::{ElementHandle, make_element_object, reclaim_unwrapped_subtrees};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 
 use super::computed_style::window_get_computed_style;
@@ -209,4 +209,188 @@ pub(crate) fn document_create_element_ns(
         }
     })?;
     Ok(JsValue::from_handle(make_element_object(handle, vm)?))
+}
+
+fn ensure_write_target(dom: &mut SlabDom) -> (u32, bool) {
+    if let Some(body) = find_body_slot_fast(dom) {
+        return (body, false);
+    }
+    let doc_slot = dom.document_slot();
+    let html_slot = dom.get(doc_slot).and_then(|doc| {
+        doc.children.iter().copied().find(|&c| {
+            dom.get(c)
+                .and_then(|n| n.tag())
+                .is_some_and(|t| t.eq_ignore_ascii_case("html"))
+        })
+    });
+    if let Some(html) = html_slot {
+        let body = dom.alloc_slot(
+            NodeKind::Element {
+                tag: "body".to_owned(),
+            },
+            Vec::new(),
+        );
+        dom.append_child(html, body);
+        return (body, true);
+    }
+    (doc_slot, false)
+}
+
+fn document_write_impl(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    append_newline: bool,
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let (max_bytes, at_limit) = with_bridge(vm, |state| {
+        (
+            state.limits.max_string_bytes,
+            state.created_elements >= state.limits.max_created_elements,
+        )
+    })?;
+    let mut html = String::new();
+    for &arg_val in args {
+        let part = vm.format_value(arg_val);
+        if html.len().saturating_add(part.len()) > max_bytes {
+            return Err(range_error(&format!(
+                "document.write exceeded maximum length of {max_bytes} bytes"
+            )));
+        }
+        html.push_str(&part);
+    }
+    if append_newline {
+        if html.len().saturating_add(1) > max_bytes {
+            return Err(range_error(&format!(
+                "document.write exceeded maximum length of {max_bytes} bytes"
+            )));
+        }
+        html.push('\n');
+    }
+    if html.is_empty() {
+        return Ok(js_undef());
+    }
+    if at_limit {
+        return Err(range_error("document.write limit exceeded"));
+    }
+    let is_plain_text = !html.contains('<') && !html.contains('&');
+    with_doc_dom(vm, doc_id, |state| {
+        let (target_slot, created_body) = ensure_write_target(&mut state.dom);
+        if created_body {
+            state.created_elements = state.created_elements.saturating_add(1);
+        }
+        if is_plain_text {
+            let txt = state.dom.alloc_slot(NodeKind::Text(html), Vec::new());
+            state.dom.append_child(target_slot, txt);
+            state.created_elements = state.created_elements.saturating_add(1);
+        } else {
+            let nodes = state
+                .dom
+                .parse_html_fragment_into(target_slot, "body", &html);
+            state.created_elements = state.created_elements.saturating_add(nodes.len());
+        }
+        state.dom_mutated = true;
+    })?;
+    Ok(js_undef())
+}
+
+/// Implementation of `document.write(...args)`.
+pub(crate) fn document_write(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    document_write_impl(vm, this, args, false)
+}
+
+/// Implementation of `document.writeln(...args)`.
+pub(crate) fn document_writeln(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    document_write_impl(vm, this, args, true)
+}
+
+/// Implementation of `document.open()`.
+pub(crate) fn document_open(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let removed_iframes = with_doc_dom(vm, doc_id, |state| {
+        let target = find_body_slot_fast(&state.dom).unwrap_or_else(|| state.dom.document_slot());
+        let existing_children = state.dom.clear_children(target);
+        let iframes = if !state.child_frames.is_empty() && !existing_children.is_empty() {
+            crate::js::iframe_globals::collect_removed_iframes(&state.dom, &existing_children)
+        } else {
+            Vec::new()
+        };
+        if !existing_children.is_empty() {
+            reclaim_unwrapped_subtrees(vm, &mut state.dom, doc_id, &existing_children);
+        }
+        state.dom_mutated = true;
+        iframes
+    })?;
+    if !removed_iframes.is_empty() {
+        crate::js::iframe_globals::cleanup_removed_iframes(vm, doc_id, &removed_iframes);
+    }
+    Ok(this)
+}
+
+/// Implementation of `document.close()`.
+pub(crate) fn document_close(
+    _vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    Ok(js_undef())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::realm::FrameJsRealm;
+
+    #[test]
+    fn document_write_writeln_open_close_on_main_and_created_documents() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><p id="old">old</p></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let logs = realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var opened = document.open() === document;
+                var afterOpen = document.getElementById("old") === null;
+                document.write('<div id="w">hello</div>');
+                document.writeln('<span>line</span>');
+                var closed = document.close() === undefined;
+                var mainW = document.getElementById("w").textContent;
+                var mainSpan = document.getElementsByTagName("span")[0].textContent;
+                var mainHasNl = document.body.lastChild.nodeValue === "\n";
+
+                var sub = document.implementation.createHTMLDocument("Sub");
+                var subOpened = sub.open() === sub;
+                sub.write('<div id="w">sub-hello</div>');
+                sub.writeln('<span>sub-line</span>');
+                var subClosed = sub.close() === undefined;
+                var subW = sub.getElementById("w").textContent;
+                var subSpan = sub.getElementsByTagName("span")[0].textContent;
+                var subHasNl = sub.body.lastChild.nodeValue === "\n";
+
+                console.log([
+                    opened, afterOpen, closed, mainW, mainSpan, mainHasNl,
+                    subOpened, subClosed, subW, subSpan, subHasNl
+                ].join("|"));
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval document.write suite");
+        assert_eq!(
+            logs.console_logs,
+            vec!["true|true|true|hello|line|true|true|true|sub-hello|sub-line|true"]
+        );
+        assert!(logs.dom_mutated);
+    }
 }

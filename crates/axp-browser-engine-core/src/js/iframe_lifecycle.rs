@@ -175,14 +175,21 @@ pub(crate) fn child_doc_open(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     Ok(this)
 }
 
-/// Append HTML markup to a child iframe's document via `document.write()`.
-pub(crate) fn child_doc_write(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+fn child_doc_write_inner(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    trailing_newline: bool,
+) -> EcmaResult<JsValue> {
     let Some(doc_id) = read_doc_id(vm, this) else {
         return Ok(js_undef());
     };
     let mut chunk = String::new();
     for &arg_val in args {
         chunk.push_str(&vm.format_value(arg_val));
+    }
+    if trailing_newline {
+        chunk.push('\n');
     }
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let should_flush = with_bridge(vm, |state| {
@@ -200,6 +207,20 @@ pub(crate) fn child_doc_write(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
         flush_child_doc(vm, doc_id, false)?;
     }
     Ok(js_undef())
+}
+
+/// Append HTML markup to a child iframe's document via `document.write()`.
+pub(crate) fn child_doc_write(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    child_doc_write_inner(vm, this, args, false)
+}
+
+/// Append HTML markup and a trailing newline to a child iframe's document via `document.writeln()`.
+pub(crate) fn child_doc_writeln(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    child_doc_write_inner(vm, this, args, true)
 }
 
 pub(crate) enum ChildScriptEntry {
