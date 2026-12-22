@@ -114,6 +114,36 @@ jobs:
           echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
         id: pkg_linux
 
+      - name: Package Linux .deb artifact
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEB_NAME="browsr-${VERSION}-${MATRIX_TARGET}"
+          DEB_ROOT="dist/${DEB_NAME}-deb"
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications"
+          cp dist/bin/axp-browser "$DEB_ROOT/usr/bin/axp-browser"
+          chmod 755 "$DEB_ROOT/usr/bin/axp-browser"
+          ln -s axp-browser "$DEB_ROOT/usr/bin/browsr"
+          cp packaging/linux/browsr.desktop "$DEB_ROOT/usr/share/applications/browsr.desktop"
+          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          Package: browsr
+          Version: ${VERSION}
+          Section: web
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Browsr Maintainers <noreply@browsr.invalid>
+          Description: Browsr desktop web browser
+          EOF
+          DEB_ARTIFACT="${DEB_NAME}.deb"
+          dpkg-deb --build "$DEB_ROOT" "dist/${DEB_ARTIFACT}"
+          DEB_SHA256="$(python3 -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" "dist/${DEB_ARTIFACT}")"
+          printf "%s  %s\n" "$DEB_SHA256" "$DEB_ARTIFACT" > "dist/${DEB_ARTIFACT}.sha256"
+          rm -rf "$DEB_ROOT"
+
       - name: Package macOS artifact
         if: matrix.os == 'macos-latest'
         env:
@@ -231,6 +261,16 @@ jobs:
             dist/browsr-${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.archive_ext }}
             dist/browsr-${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.archive_ext }}.sha256
             dist/update-manifest-${{ matrix.target }}.json
+          if-no-files-found: error
+
+      - name: Upload Linux .deb artifacts
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}-deb
+          path: |
+            dist/browsr-${{ steps.meta.outputs.version }}-${{ matrix.target }}.deb
+            dist/browsr-${{ steps.meta.outputs.version }}-${{ matrix.target }}.deb.sha256
           if-no-files-found: error
 
   publish-release:
