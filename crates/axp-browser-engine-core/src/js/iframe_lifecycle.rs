@@ -27,7 +27,9 @@ use crate::js::iframe_globals::{
 };
 pub(crate) use crate::js::iframe_globals::{restore_window_globals, swap_window_globals};
 use crate::js::iframe_nav::extract_top_level_decls;
-use crate::js::modules::{ImportMapModuleLoader, evaluate_module_source_with_loader};
+use crate::js::modules::{
+    ImportMapModuleLoader, evaluate_module_source_with_loader, scope_iframe_module_url,
+};
 
 pub(crate) fn is_callable(val: JsValue) -> bool {
     val.as_handle().is_some_and(|h| {
@@ -486,8 +488,15 @@ pub(crate) fn eval_child_module_in_context(
 ) -> Result<(), CoreEngineError> {
     let (_, _, saved) = enter_child_frame_globals(vm, iframe_slot, generation)
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let result =
-        evaluate_module_source_with_loader(source, Some(entry_url), loader, shared, vm, watchdog);
+    let scoped_entry = scope_iframe_module_url(iframe_slot, generation, entry_url);
+    let result = evaluate_module_source_with_loader(
+        source,
+        Some(&scoped_entry),
+        loader,
+        shared,
+        vm,
+        watchdog,
+    );
     let _ = vm.drain_microtasks();
     restore_window_globals(vm, saved);
     result

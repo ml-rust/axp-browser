@@ -376,19 +376,45 @@ impl ImportMapModuleLoader {
     }
 }
 
+const IFRAME_MODULE_SCOPE_PREFIX: &str = "axp-frame://";
+
+/// Scope a child-iframe ES module URL by browsing-context identity `(iframe_slot, generation)`
+/// so recreated or sibling iframes loading the same URL do not collide in the shared VM module map.
+pub(crate) fn scope_iframe_module_url(iframe_slot: u32, generation: u32, url: &str) -> String {
+    let (_, raw) = split_iframe_module_scope(url);
+    format!("{IFRAME_MODULE_SCOPE_PREFIX}{iframe_slot}/{generation}|{raw}")
+}
+
+fn split_iframe_module_scope(spec: &str) -> (Option<&str>, &str) {
+    if spec.starts_with(IFRAME_MODULE_SCOPE_PREFIX)
+        && let Some(pipe) = spec.find('|')
+    {
+        return (Some(&spec[..=pipe]), &spec[pipe + 1..]);
+    }
+    (None, spec)
+}
+
 impl ModuleLoader for ImportMapModuleLoader {
     fn resolve(&self, specifier: &str, referrer: &str) -> EcmaResult<String> {
-        let ref_opt = if referrer.is_empty() {
+        let (scope, real_referrer) = split_iframe_module_scope(referrer);
+        let (_, real_spec) = split_iframe_module_scope(specifier);
+        let ref_opt = if real_referrer.is_empty() {
             self.base_url.as_deref()
         } else {
-            Some(referrer)
+            Some(real_referrer)
         };
-        self.resolve_specifier(specifier, ref_opt)
-            .map_err(|err| EcmaError::TypeError(err.to_string()))
+        let resolved = self
+            .resolve_specifier(real_spec, ref_opt)
+            .map_err(|err| EcmaError::TypeError(err.to_string()))?;
+        Ok(match scope {
+            Some(prefix) => format!("{prefix}{resolved}"),
+            None => resolved,
+        })
     }
 
     fn load(&self, resolved: &str, _import_type: Option<&str>) -> EcmaResult<String> {
-        self.fetch_module_source(resolved)
+        let (_, real_resolved) = split_iframe_module_scope(resolved);
+        self.fetch_module_source(real_resolved)
             .map_err(|err| EcmaError::TypeError(err.to_string()))
     }
 }
@@ -414,4 +440,34 @@ pub(crate) fn evaluate_module_source_with_loader(
     eval_res?;
     drain_res?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iframe_module_scope_preserves_relative_resolution_and_isolates_generations() {
+        let loader =
+            ImportMapModuleLoader::new(Some("https://example.test/app/index.html".to_owned()));
+        loader.register_source_with_cors(
+            "https://example.test/app/dep.js",
+            "export const value = 42;",
+            None,
+        );
+        let gen1 = scope_iframe_module_url(7, 1, "https://example.test/app/main.js");
+        let gen2 = scope_iframe_module_url(7, 2, "https://example.test/app/main.js");
+        assert_ne!(gen1, gen2);
+        let dep1 = loader.resolve("./dep.js", &gen1).expect("resolve gen1");
+        let dep2 = loader.resolve("./dep.js", &gen2).expect("resolve gen2");
+        assert_ne!(dep1, dep2);
+        assert_eq!(
+            loader.load(&dep1, None).expect("load dep1"),
+            "export const value = 42;"
+        );
+        assert_eq!(
+            loader.load(&dep2, None).expect("load dep2"),
+            "export const value = 42;"
+        );
+    }
 }
