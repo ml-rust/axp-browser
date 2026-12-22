@@ -11,6 +11,7 @@ mod cli_bridge;
 mod compat_sidecar;
 mod control;
 mod cosmetic;
+mod crash_store;
 mod downloads;
 mod error;
 mod frame_tree;
@@ -80,6 +81,9 @@ pub use control::{
     TakeoverPhase, host_protocol_version,
 };
 pub use cosmetic::cosmetic_rules_for_url;
+pub use crash_store::{
+    CRASH_DEDUP_WINDOW_SECS, CrashStore, MAX_CRASH_REPORT_BYTES, MAX_CRASH_REPORTS, submit_report,
+};
 pub use downloads::{
     DEFAULT_MAX_DOWNLOAD_BYTES, DownloadManager, DownloadManagerConfig, DownloadStore,
     MAX_DOWNLOAD_HISTORY_ENTRIES, StoredDownload, allocate_unique_part_path,
@@ -135,7 +139,8 @@ pub use socket_adapter::{
 };
 #[cfg(unix)]
 pub use spawn::{
-    ChildRendererConfig, ChildRendererHandle, DEFAULT_RENDERER_BUILD_ID, spawn_renderer_child,
+    ChildExitStatus, ChildRendererConfig, ChildRendererHandle, DEFAULT_RENDERER_BUILD_ID,
+    spawn_renderer_child,
 };
 #[cfg(unix)]
 pub use supervisor::SupervisedRenderer;
