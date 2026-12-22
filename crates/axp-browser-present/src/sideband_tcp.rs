@@ -8,9 +8,23 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
+use axp_browser_proto::{HostEvent, MAX_HOST_EVENT_BYTES};
+
 use crate::capture::validate_canvas_budget;
 use crate::error::PresentError;
-use crate::sideband::{SIDEBAND_AUTH_TIMEOUT, SidebandFrameMeta, SidebandHello, ViewerInputEvent};
+use crate::sideband_protocol::{
+    SIDEBAND_AUTH_TIMEOUT, SidebandFrameMeta, SidebandHello, SidebandHostPacket,
+    SidebandHostPacketRef, ViewerInputEvent,
+};
+
+/// Decoded host-to-viewer packet received over the loopback TCP sideband.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TcpSidebandPacket {
+    /// Frame metadata paired with its raw RGBA8 pixel buffer.
+    Frame(SidebandFrameMeta, Vec<u8>),
+    /// Asynchronous host-to-viewer event.
+    Event(HostEvent),
+}
 
 /// Byte length of the `u32` little-endian payload length prefix.
 const FRAME_LEN_BYTES: usize = 4;
@@ -120,8 +134,9 @@ impl TcpSidebandSession {
             });
         }
 
-        let meta_bytes = serde_json::to_vec(meta)
-            .map_err(|e| PresentError::Io(format!("failed to encode frame meta: {e}")))?;
+        let packet = SidebandHostPacketRef::Frame(meta);
+        let meta_bytes = serde_json::to_vec(&packet)
+            .map_err(|e| PresentError::Io(format!("failed to encode frame packet: {e}")))?;
         write_len_prefixed(&mut self.stream, &meta_bytes).await?;
         self.stream
             .write_all(rgba)
@@ -131,6 +146,24 @@ impl TcpSidebandSession {
             .flush()
             .await
             .map_err(|e| PresentError::Io(format!("flush tcp sideband frame: {e}")))
+    }
+
+    /// Transmit an asynchronous [`HostEvent`] over the loopback TCP sideband.
+    pub async fn send_event(&mut self, event: &HostEvent) -> Result<(), PresentError> {
+        let packet = SidebandHostPacketRef::Event(event);
+        let payload = serde_json::to_vec(&packet)
+            .map_err(|e| PresentError::Io(format!("failed to encode host event: {e}")))?;
+        if payload.len() > MAX_HOST_EVENT_BYTES {
+            return Err(PresentError::Protocol(format!(
+                "host event payload exceeds {MAX_HOST_EVENT_BYTES} bytes: {}",
+                payload.len()
+            )));
+        }
+        write_len_prefixed(&mut self.stream, &payload).await?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|e| PresentError::Io(format!("flush tcp sideband event: {e}")))
     }
 
     /// Receive the next [`ViewerInputEvent`] sent by the viewer.
@@ -152,9 +185,19 @@ pub struct TcpSidebandReader {
 }
 
 impl TcpSidebandReader {
+    /// Receive the next host packet (either a frame with RGBA bytes or a [`HostEvent`]).
+    pub async fn recv_packet(&mut self) -> Result<TcpSidebandPacket, PresentError> {
+        recv_tcp_packet(&mut self.stream).await
+    }
+
     /// Receive the next frame metadata and its raw RGBA8 pixel buffer.
     pub async fn recv_frame(&mut self) -> Result<(SidebandFrameMeta, Vec<u8>), PresentError> {
-        recv_tcp_frame(&mut self.stream).await
+        match self.recv_packet().await? {
+            TcpSidebandPacket::Frame(meta, rgba) => Ok((meta, rgba)),
+            TcpSidebandPacket::Event(_) => Err(PresentError::Protocol(
+                "expected frame packet, received host event".to_string(),
+            )),
+        }
     }
 }
 
@@ -213,9 +256,19 @@ impl TcpSidebandClient {
         )
     }
 
+    /// Receive the next host packet (either a frame with RGBA bytes or a [`HostEvent`]).
+    pub async fn recv_packet(&mut self) -> Result<TcpSidebandPacket, PresentError> {
+        recv_tcp_packet(&mut self.stream).await
+    }
+
     /// Receive the next frame metadata and its raw RGBA8 pixel buffer.
     pub async fn recv_frame(&mut self) -> Result<(SidebandFrameMeta, Vec<u8>), PresentError> {
-        recv_tcp_frame(&mut self.stream).await
+        match self.recv_packet().await? {
+            TcpSidebandPacket::Frame(meta, rgba) => Ok((meta, rgba)),
+            TcpSidebandPacket::Event(_) => Err(PresentError::Protocol(
+                "expected frame packet, received host event".to_string(),
+            )),
+        }
     }
 
     /// Send a [`ViewerInputEvent`] back to the host.
@@ -224,27 +277,40 @@ impl TcpSidebandClient {
     }
 }
 
-async fn recv_tcp_frame<R: AsyncReadExt + Unpin>(
+async fn recv_tcp_packet<R: AsyncReadExt + Unpin>(
     stream: &mut R,
-) -> Result<(SidebandFrameMeta, Vec<u8>), PresentError> {
+) -> Result<TcpSidebandPacket, PresentError> {
     let meta_bytes = read_len_prefixed(stream).await?;
-    let meta: SidebandFrameMeta = serde_json::from_slice(&meta_bytes)
-        .map_err(|e| PresentError::Io(format!("invalid frame meta: {e}")))?;
-    let expected_bytes = validate_canvas_budget(meta.width, meta.height)?;
-    if meta.byte_len != expected_bytes {
-        return Err(PresentError::InvalidBufferSize {
-            expected: expected_bytes as usize,
-            actual: meta.byte_len as usize,
-        });
+    let packet: SidebandHostPacket = serde_json::from_slice(&meta_bytes)
+        .map_err(|e| PresentError::Io(format!("invalid host packet: {e}")))?;
+    match packet {
+        SidebandHostPacket::Event(event) => {
+            if meta_bytes.len() > MAX_HOST_EVENT_BYTES {
+                return Err(PresentError::Protocol(format!(
+                    "host event payload exceeds {MAX_HOST_EVENT_BYTES} bytes: {}",
+                    meta_bytes.len()
+                )));
+            }
+            Ok(TcpSidebandPacket::Event(event))
+        }
+        SidebandHostPacket::Frame(meta) => {
+            let expected_bytes = validate_canvas_budget(meta.width, meta.height)?;
+            if meta.byte_len != expected_bytes {
+                return Err(PresentError::InvalidBufferSize {
+                    expected: expected_bytes as usize,
+                    actual: meta.byte_len as usize,
+                });
+            }
+            let expected_len = usize::try_from(expected_bytes)
+                .map_err(|_| PresentError::Io("frame byte length overflow".to_owned()))?;
+            let mut rgba = vec![0u8; expected_len];
+            stream
+                .read_exact(&mut rgba)
+                .await
+                .map_err(|e| PresentError::Io(format!("read tcp sideband rgba: {e}")))?;
+            Ok(TcpSidebandPacket::Frame(meta, rgba))
+        }
     }
-    let expected_len = usize::try_from(expected_bytes)
-        .map_err(|_| PresentError::Io("frame byte length overflow".to_owned()))?;
-    let mut rgba = vec![0u8; expected_len];
-    stream
-        .read_exact(&mut rgba)
-        .await
-        .map_err(|e| PresentError::Io(format!("read tcp sideband rgba: {e}")))?;
-    Ok((meta, rgba))
 }
 
 async fn send_tcp_input<W: AsyncWriteExt + Unpin>(
@@ -387,5 +453,41 @@ mod tests {
 
         let res = accept_task.await.expect("join");
         assert!(matches!(res, Err(PresentError::AuthFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn tcp_sideband_event_round_trips_and_rejects_oversized() {
+        let server = TcpSidebandServer::bind_loopback().await.expect("bind");
+        let addr = server.local_addr();
+        let token = "unit-tcp-event-token";
+        let accept_task = tokio::spawn(async move { server.accept_authenticated(token).await });
+
+        let mut client = TcpSidebandClient::connect_authenticated(addr, token)
+            .await
+            .expect("client connect");
+        let mut session = accept_task.await.expect("join").expect("server accept");
+
+        let ev = HostEvent::AutoplayBlocked {
+            tab_id: 11,
+            top_site: "https://example.com".to_owned(),
+            origin: "https://cdn.example.com".to_owned(),
+        };
+        session.send_event(&ev).await.expect("send event");
+        match client.recv_packet().await.expect("recv packet") {
+            TcpSidebandPacket::Event(got) => assert_eq!(got, ev),
+            TcpSidebandPacket::Frame(_, _) => panic!("expected event packet"),
+        }
+
+        let oversized = HostEvent::RendererCrashed {
+            tab_id: 1,
+            report_id: "y".repeat(MAX_HOST_EVENT_BYTES),
+            crash_count: 1,
+            can_auto_restart: false,
+        };
+        let err = session
+            .send_event(&oversized)
+            .await
+            .expect_err("oversized event must fail");
+        assert!(matches!(err, PresentError::Protocol(_)));
     }
 }

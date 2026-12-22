@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::capture::validate_canvas_budget;
 use crate::error::PresentError;
 use crate::masking::{SensitiveRect, mask_rgba_for_agent};
-use crate::sideband::{SidebandFrameMeta, ViewerInputEvent};
+use crate::sideband_protocol::{SidebandFrameMeta, ViewerInputEvent};
 
 /// Multimodal tracks negotiated for a remote browser session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
