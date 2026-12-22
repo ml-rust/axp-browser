@@ -12,6 +12,35 @@ use crate::error::HostError;
 const PERMISSIONS_TABLE: TableDefinition<(&str, &str, &str, &str), u8> =
     TableDefinition::new("site_permissions");
 
+/// A single persisted human site permission record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPermission {
+    /// Top-level site owning the tab.
+    pub top_site: String,
+    /// Requesting frame origin.
+    pub origin: String,
+    /// Requested permission kind.
+    pub kind: PermissionKind,
+    /// Persisted human decision.
+    pub decision: PermissionDecision,
+}
+
+fn parse_permission_kind(value: &str) -> Option<PermissionKind> {
+    match value {
+        "camera" => Some(PermissionKind::Camera),
+        "microphone" => Some(PermissionKind::Microphone),
+        "notifications" => Some(PermissionKind::Notifications),
+        "javascript" => Some(PermissionKind::JavaScript),
+        "clipboard_read" => Some(PermissionKind::ClipboardRead),
+        "clipboard_write" => Some(PermissionKind::ClipboardWrite),
+        "geolocation" => Some(PermissionKind::Geolocation),
+        "autoplay" => Some(PermissionKind::Autoplay),
+        "webauthn" => Some(PermissionKind::WebAuthn),
+        "local_network" => Some(PermissionKind::LocalNetwork),
+        _ => None,
+    }
+}
+
 /// Human-plane site permission broker backed by `redb`.
 ///
 /// Shares zero mutable state with [`AgentGrantBroker`]: AXP agent sessions cannot
@@ -103,6 +132,68 @@ impl SitePermissionBroker {
             .commit()
             .map_err(|err| HostError::Storage(format!("commit permission write: {err}")))?;
         Ok(())
+    }
+
+    /// List all persisted decisions belonging to `profile_id`.
+    pub fn list_profile(&self, profile_id: &str) -> Result<Vec<StoredPermission>, HostError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|err| HostError::Storage(format!("begin permissions read txn: {err}")))?;
+        let table = read_txn
+            .open_table(PERMISSIONS_TABLE)
+            .map_err(|err| HostError::Storage(format!("open permissions table: {err}")))?;
+        let mut out = Vec::new();
+        for entry in table
+            .iter()
+            .map_err(|err| HostError::Storage(format!("iterate permissions: {err}")))?
+        {
+            let (key, val) =
+                entry.map_err(|err| HostError::Storage(format!("read permission entry: {err}")))?;
+            let (p, top_site, origin, kind_str) = key.value();
+            if p != profile_id {
+                continue;
+            }
+            if let Some(kind) = parse_permission_kind(kind_str) {
+                out.push(StoredPermission {
+                    top_site: top_site.to_owned(),
+                    origin: origin.to_owned(),
+                    kind,
+                    decision: PermissionDecision::from_u8(val.value()),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remove a single persisted decision for `(profile_id, top_site, origin, kind)`.
+    ///
+    /// Returns `true` if a row existed and was removed.
+    pub fn remove(
+        &self,
+        profile_id: &str,
+        top_site: &str,
+        origin: &str,
+        kind: PermissionKind,
+    ) -> Result<bool, HostError> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|err| HostError::Storage(format!("begin permissions write txn: {err}")))?;
+        let removed = {
+            let mut table = write_txn
+                .open_table(PERMISSIONS_TABLE)
+                .map_err(|err| HostError::Storage(format!("open permissions table: {err}")))?;
+            let key = (profile_id, top_site, origin, kind.as_str());
+            table
+                .remove(key)
+                .map_err(|err| HostError::Storage(format!("remove permission: {err}")))?
+                .is_some()
+        };
+        write_txn
+            .commit()
+            .map_err(|err| HostError::Storage(format!("commit permission remove: {err}")))?;
+        Ok(removed)
     }
 
     /// Remove all persisted decisions matching `(profile_id, origin)`.
@@ -444,6 +535,76 @@ mod tests {
         broker.revoke_session(7);
         assert!(!broker.check_modality(7, 1, "work", ModalityKind::Semantic));
         assert!(broker.consume_action_budget(7).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn list_profile_and_remove_operate_on_exact_rows() -> Result<(), HostError> {
+        let broker = SitePermissionBroker::in_memory()?;
+        broker.set(
+            "work",
+            "https://a.test",
+            "https://a.test",
+            PermissionKind::Geolocation,
+            PermissionDecision::Allow,
+        )?;
+        broker.set(
+            "work",
+            "https://b.test",
+            "https://b.test",
+            PermissionKind::Camera,
+            PermissionDecision::Deny,
+        )?;
+        broker.set(
+            "personal",
+            "https://c.test",
+            "https://c.test",
+            PermissionKind::Microphone,
+            PermissionDecision::Allow,
+        )?;
+
+        let work_entries = broker.list_profile("work")?;
+        assert_eq!(
+            work_entries,
+            vec![
+                StoredPermission {
+                    top_site: "https://a.test".to_owned(),
+                    origin: "https://a.test".to_owned(),
+                    kind: PermissionKind::Geolocation,
+                    decision: PermissionDecision::Allow,
+                },
+                StoredPermission {
+                    top_site: "https://b.test".to_owned(),
+                    origin: "https://b.test".to_owned(),
+                    kind: PermissionKind::Camera,
+                    decision: PermissionDecision::Deny,
+                },
+            ]
+        );
+
+        assert!(broker.remove(
+            "work",
+            "https://a.test",
+            "https://a.test",
+            PermissionKind::Geolocation,
+        )?);
+        assert!(!broker.remove(
+            "work",
+            "https://a.test",
+            "https://a.test",
+            PermissionKind::Geolocation,
+        )?);
+        assert_eq!(
+            broker.get(
+                "work",
+                "https://a.test",
+                "https://a.test",
+                PermissionKind::Geolocation,
+            )?,
+            PermissionDecision::Prompt
+        );
+        assert_eq!(broker.list_profile("work")?.len(), 1);
+        assert_eq!(broker.list_profile("personal")?.len(), 1);
         Ok(())
     }
 }

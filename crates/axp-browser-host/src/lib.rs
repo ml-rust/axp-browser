@@ -14,6 +14,7 @@ mod cosmetic;
 mod downloads;
 mod error;
 mod frame_tree;
+mod geolocation;
 mod har;
 mod lifecycle;
 mod link_router;
@@ -86,6 +87,11 @@ pub use downloads::{
 };
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
+pub use geolocation::{
+    DEFAULT_PERMISSION_PROMPT_TIMEOUT, DisabledProvider, GeolocationError, GeolocationErrorCode,
+    GeolocationPosition, GeolocationProvider, MockGeolocationProvider, PermissionPromptCoordinator,
+    PermissionRequestParams,
+};
 pub use har::{MAX_HAR_ENTRIES, export_har_1_2};
 pub use lifecycle::{DemotionOutcome, TabLifecycleController, WakeOutcome};
 pub use link_router::{
@@ -96,7 +102,7 @@ pub use link_router::{
 pub use multi_process_adapter::MultiProcessEngine;
 pub use oopif::{OpenerEdge, OpenerOp, OpenerRegistry};
 pub use os_keyring::{FallbackVaultKeyring, KeyringBackend, KeyringManager, OsKeyringBackend};
-pub use permissions::{AgentGrantBroker, SitePermissionBroker};
+pub use permissions::{AgentGrantBroker, SitePermissionBroker, StoredPermission};
 pub use process_pool::{
     BfCacheEntry, CoopCoepGroup, MAX_PROCESS_SLOTS, ProcessSlotId, ProcessSwapOutcome,
     SiteInstanceKey, SiteProcessPool,
