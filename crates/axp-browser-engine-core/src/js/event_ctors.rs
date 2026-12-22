@@ -458,7 +458,7 @@ pub(crate) fn prepare_in_place_event(
     target_obj: JsValue,
     cancelable: bool,
 ) {
-    if let Some(state) = vm.host_data::<EventDispatchState>(event_obj) {
+    if let Some(state) = vm.host_data_mut::<EventDispatchState>(event_obj) {
         state.cancelable.set(cancelable);
         state.stop_propagation.set(false);
         state.stop_immediate_propagation.set(false);
@@ -473,7 +473,7 @@ pub(crate) fn prepare_in_place_event(
 
 /// Reset transient dispatch fields after in-place dispatch finishes.
 pub(crate) fn finalize_in_place_event(vm: &mut Vm, event_obj: Handle) {
-    if let Some(state) = vm.host_data::<EventDispatchState>(event_obj) {
+    if let Some(state) = vm.host_data_mut::<EventDispatchState>(event_obj) {
         state.stop_propagation.set(false);
         state.stop_immediate_propagation.set(false);
         state.event_phase.set(EVENT_PHASE_NONE);
@@ -520,7 +520,7 @@ pub(crate) fn build_dispatched_event_object(
 
 /// Update `eventPhase` and `currentTarget` on a native-backed `Event` object.
 pub(crate) fn set_event_cursor(vm: &mut Vm, event_obj: Handle, phase: u8, current: JsValue) {
-    if let Some(state) = vm.host_data::<EventDispatchState>(event_obj) {
+    if let Some(state) = vm.host_data_mut::<EventDispatchState>(event_obj) {
         state.event_phase.set(phase);
         if let Ok(mut slot) = state.current_target.try_borrow_mut() {
             *slot = current;
@@ -539,7 +539,7 @@ pub(crate) fn sync_source_event(
         return;
     };
     let (_, _, default_prevented) = event_flags(vm, event_obj);
-    if let Some(state) = vm.host_data::<EventDispatchState>(src) {
+    if let Some(state) = vm.host_data_mut::<EventDispatchState>(src) {
         if default_prevented && state.cancelable.get() {
             state.default_prevented.set(true);
         }

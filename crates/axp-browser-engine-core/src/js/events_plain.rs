@@ -14,6 +14,7 @@ use crate::js::events::{
     EVENT_PHASE_AT_TARGET, enter_dispatch, exit_dispatch, is_valid_listener,
     parse_dispatch_event_args, parse_listener_options,
 };
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::web_apis::arg_str_cow;
 
 #[derive(Default)]
@@ -175,57 +176,83 @@ pub(crate) fn plain_dispatch_event(
     let (event_type, bubbles, cancelable, _composed, source_obj) =
         parse_dispatch_event_args(vm, args)?;
     let listeners = snapshot_plain_listeners(vm, target, &event_type);
-    let (event_obj, in_place) = match source_obj.filter(|&s| has_event_state(vm, s)) {
-        Some(src) => {
-            prepare_in_place_event(vm, src, this, cancelable);
-            (src, true)
-        }
-        None => (
-            build_dispatched_event_object(
-                vm,
-                &event_type,
-                bubbles,
-                cancelable,
-                None,
-                this,
-                source_obj,
-            )?,
-            false,
-        ),
-    };
-    enter_dispatch(vm)?;
-    let event_val = JsValue::from_handle(event_obj);
-    set_event_cursor(vm, event_obj, EVENT_PHASE_AT_TARGET, this);
-    let call_result = match listeners {
-        PlainListenerSnapshot::Empty => Ok(()),
-        PlainListenerSnapshot::One(entry) => {
-            invoke_plain_entry(vm, target, this, &event_type, event_obj, event_val, entry)
-                .map(|_| ())
-        }
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, this);
+    if let Some(src) = source_obj {
+        push_gc_root(vm, JsValue::from_handle(src));
+    }
+    match &listeners {
+        PlainListenerSnapshot::Empty => {}
+        PlainListenerSnapshot::One((_, _, cb)) => push_gc_root(vm, *cb),
         PlainListenerSnapshot::Many(list) => {
-            let mut res = Ok(());
-            for entry in list {
-                match invoke_plain_entry(vm, target, this, &event_type, event_obj, event_val, entry)
-                {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(err) => {
-                        res = Err(err);
-                        break;
+            for &(_, _, cb) in list {
+                push_gc_root(vm, cb);
+            }
+        }
+    }
+    let dispatch_res = (|| -> EcmaResult<bool> {
+        let (event_obj, in_place) = match source_obj.filter(|&s| has_event_state(vm, s)) {
+            Some(src) => {
+                prepare_in_place_event(vm, src, this, cancelable);
+                (src, true)
+            }
+            None => (
+                build_dispatched_event_object(
+                    vm,
+                    &event_type,
+                    bubbles,
+                    cancelable,
+                    None,
+                    this,
+                    source_obj,
+                )?,
+                false,
+            ),
+        };
+        let event_val = JsValue::from_handle(event_obj);
+        push_gc_root(vm, event_val);
+        enter_dispatch(vm)?;
+        set_event_cursor(vm, event_obj, EVENT_PHASE_AT_TARGET, this);
+        let call_result = match listeners {
+            PlainListenerSnapshot::Empty => Ok(()),
+            PlainListenerSnapshot::One(entry) => {
+                invoke_plain_entry(vm, target, this, &event_type, event_obj, event_val, entry)
+                    .map(|_| ())
+            }
+            PlainListenerSnapshot::Many(list) => {
+                let mut res = Ok(());
+                for entry in list {
+                    match invoke_plain_entry(
+                        vm,
+                        target,
+                        this,
+                        &event_type,
+                        event_obj,
+                        event_val,
+                        entry,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(err) => {
+                            res = Err(err);
+                            break;
+                        }
                     }
                 }
+                res
             }
-            res
+        };
+        let prevented = event_flags(vm, event_obj).2;
+        if in_place {
+            finalize_in_place_event(vm, event_obj);
+        } else {
+            set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
+            sync_source_event(vm, source_obj, event_obj, this);
         }
-    };
-    let prevented = event_flags(vm, event_obj).2;
-    if in_place {
-        finalize_in_place_event(vm, event_obj);
-    } else {
-        set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
-        sync_source_event(vm, source_obj, event_obj, this);
-    }
-    exit_dispatch(vm);
-    call_result?;
-    Ok(js_bool(!prevented))
+        exit_dispatch(vm);
+        call_result?;
+        Ok(prevented)
+    })();
+    restore_gc_roots(vm, mark);
+    Ok(js_bool(!dispatch_res?))
 }

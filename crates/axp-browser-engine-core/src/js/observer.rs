@@ -22,6 +22,7 @@ use crate::js::ecmar_rt::{
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{with_doc_dom, with_target_dom};
 pub(crate) use crate::js::observer_proto::{
     element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
@@ -289,18 +290,26 @@ fn deliver_next_resize_observer(
     let Some((observer, target)) = next else {
         return Ok(js_undef());
     };
-    let cb = {
-        let Some(st) = get_this_data::<ResizeObsState>(vm, observer) else {
-            return Ok(js_undef());
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, observer);
+    let res = (|| -> EcmaResult<()> {
+        let cb = {
+            let Some(st) = get_this_data::<ResizeObsState>(vm, observer) else {
+                return Ok(());
+            };
+            if !st.targets.borrow().contains(&target) {
+                return Ok(());
+            }
+            st.callback
         };
-        if !st.targets.borrow().contains(&target) {
-            return Ok(js_undef());
-        }
-        st.callback
-    };
-    let entry = build_resize_entry(vm, target)?;
-    let arr = alloc_array(vm, vec![entry])?;
-    let _ = vm.call_value(cb, observer, &[JsValue::from_handle(arr), observer])?;
+        push_gc_root(vm, cb);
+        let entry = build_resize_entry(vm, target)?;
+        let arr = alloc_array(vm, vec![entry])?;
+        let _ = vm.call_value(cb, observer, &[JsValue::from_handle(arr), observer])?;
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    res?;
     Ok(js_undef())
 }
 
@@ -676,14 +685,23 @@ pub(crate) fn drain_mutation_observers(
             (entry.id, entry.callback, records)
         };
         let (observer_id, callback, records) = pending;
-        let records_val =
-            build_record_array(vm, records).map_err(|e| CoreEngineError::Script(e.to_string()))?;
-        let observer_val = JsValue::from_handle(
-            get_or_build_observer_object(vm, observer_id)
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?,
-        );
-        vm.call_value(callback, js_undef(), &[records_val, observer_val])
-            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+        let mark = save_gc_roots(vm);
+        push_gc_root(vm, callback);
+        let res = (|| -> Result<(), CoreEngineError> {
+            let records_val = build_record_array(vm, records)
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            push_gc_root(vm, records_val);
+            let observer_val = JsValue::from_handle(
+                get_or_build_observer_object(vm, observer_id)
+                    .map_err(|e| CoreEngineError::Script(e.to_string()))?,
+            );
+            push_gc_root(vm, observer_val);
+            vm.call_value(callback, js_undef(), &[records_val, observer_val])
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            Ok(())
+        })();
+        restore_gc_roots(vm, mark);
+        res?;
     }
     Ok(())
 }

@@ -22,6 +22,7 @@ use crate::js::ecmar_rt::{
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::fetch_api::global_fetch;
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::history::install_history_api;
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 use crate::js::iframe_lifecycle::with_child_frame_globals;
@@ -601,6 +602,8 @@ fn invoke_timer_callback(
     entry: &TimerEntry,
     watchdog: Option<&WatchdogTimer>,
 ) -> Result<(), CoreEngineError> {
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, entry.callback);
     let prev = timer_store_mut(vm).map_or(0, |s| {
         std::mem::replace(&mut s.nesting_level, entry.nesting_level)
     });
@@ -611,8 +614,9 @@ fn invoke_timer_callback(
     if let Ok(store) = timer_store_mut(vm) {
         store.nesting_level = prev;
     }
-    let _ = res?;
-    drain_mutation_observers(vm, watchdog)
+    let call_res = res.and_then(|_| drain_mutation_observers(vm, watchdog));
+    restore_gc_roots(vm, mark);
+    call_res
 }
 
 /// Advance queued timers by `advance_ms`, firing every due timer once (and zero-delay
@@ -643,14 +647,26 @@ pub(crate) fn drain_due_timers(
         store.entries = remaining;
     }
     ready.sort_by_key(|e| (e.delay_ms, e.id));
+    let mark = save_gc_roots(vm);
+    for entry in &ready {
+        push_gc_root(vm, entry.callback);
+    }
     let mut drains = 0usize;
-    for entry in ready {
-        if drains >= max_drains {
-            return Ok(());
+    let ready_res = (|| -> Result<(), CoreEngineError> {
+        for entry in ready {
+            if drains >= max_drains {
+                return Ok(());
+            }
+            check_watchdog(watchdog)?;
+            drains = drains.saturating_add(1);
+            invoke_timer_callback(vm, &entry, watchdog)?;
         }
-        check_watchdog(watchdog)?;
-        drains = drains.saturating_add(1);
-        invoke_timer_callback(vm, &entry, watchdog)?;
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    ready_res?;
+    if drains >= max_drains {
+        return Ok(());
     }
     drain_zero_delay_timers(vm, &mut fired_ids, &mut drains, max_drains, watchdog)
 }

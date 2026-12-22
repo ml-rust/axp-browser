@@ -23,6 +23,7 @@ pub(crate) use crate::js::event_ctors::{document_create_event, install_event_con
 use crate::js::events_plain::{
     plain_add_event_listener, plain_dispatch_event, plain_remove_event_listener,
 };
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{get_or_create_child_document, get_or_create_child_window, with_doc_dom};
 use crate::js::iframe_lifecycle::{restore_window_globals, swap_window_globals};
 use crate::js::iframe_nav::wrap_frame_window_proxy;
@@ -544,35 +545,54 @@ fn invoke_node_listeners(
     if listeners.is_empty() && inline_handler.is_none() {
         return Ok(());
     }
-    let current_target = JsValue::from_handle(make_element_object(node_handle.clone(), vm)?);
+    let mark = save_gc_roots(vm);
     let event_val = JsValue::from_handle(event_obj);
-    set_event_cursor(vm, event_obj, phase, current_target);
-    match listeners {
+    push_gc_root(vm, event_val);
+    match &listeners {
         ListenerSnapshot::Empty => {}
-        ListenerSnapshot::One(entry) => {
-            let _ = invoke_snapshot_entry(entry, current_target, event_obj, event_val, vm)?;
-        }
+        ListenerSnapshot::One((_, _, cb)) => push_gc_root(vm, *cb),
         ListenerSnapshot::Many(list) => {
-            for entry in list {
-                if !invoke_snapshot_entry(entry, current_target, event_obj, event_val, vm)? {
-                    break;
-                }
+            for &(_, _, cb) in list {
+                push_gc_root(vm, cb);
             }
         }
     }
     if let Some(handler) = inline_handler {
-        let (_, stop_immediate, _) = event_flags(vm, event_obj);
-        if !stop_immediate {
-            let ret = vm.call_value(handler, current_target, &[event_val])?;
-            if ret.as_bool() == Some(false)
-                && let Ok(pd) = get_prop(vm, event_obj, "preventDefault")
-                && is_callable(pd)
-            {
-                let _ = vm.call_value(pd, event_val, &[]);
+        push_gc_root(vm, handler);
+    }
+    let res = (|| -> EcmaResult<()> {
+        let current_target = JsValue::from_handle(make_element_object(node_handle.clone(), vm)?);
+        push_gc_root(vm, current_target);
+        set_event_cursor(vm, event_obj, phase, current_target);
+        match listeners {
+            ListenerSnapshot::Empty => {}
+            ListenerSnapshot::One(entry) => {
+                let _ = invoke_snapshot_entry(entry, current_target, event_obj, event_val, vm)?;
+            }
+            ListenerSnapshot::Many(list) => {
+                for entry in list {
+                    if !invoke_snapshot_entry(entry, current_target, event_obj, event_val, vm)? {
+                        break;
+                    }
+                }
             }
         }
-    }
-    Ok(())
+        if let Some(handler) = inline_handler {
+            let (_, stop_immediate, _) = event_flags(vm, event_obj);
+            if !stop_immediate {
+                let ret = vm.call_value(handler, current_target, &[event_val])?;
+                if ret.as_bool() == Some(false)
+                    && let Ok(pd) = get_prop(vm, event_obj, "preventDefault")
+                    && is_callable(pd)
+                {
+                    let _ = vm.call_value(pd, event_val, &[]);
+                }
+            }
+        }
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    res
 }
 
 /// Dispatch an event on `handle` with full W3C 3-phase propagation and optional `event.key`.
@@ -631,38 +651,48 @@ fn dispatch_three_phase(
         ),
     };
 
-    let current_active_doc = with_bridge(vm, |s| s.active_doc)?;
-    let saved = if let Some(doc_id) = handle.doc_id
-        && current_active_doc != Some(doc_id)
-    {
-        let frame_gen =
-            with_bridge(vm, |s| s.child_frames.get(&doc_id).map(|c| c.generation))?.unwrap_or(0);
-        let child_win = get_or_create_child_window(vm, doc_id, frame_gen)?;
-        let child_doc = get_or_create_child_document(vm, doc_id, frame_gen)?;
-        let child_loc = get_prop(vm, child_win, "location")?;
-        let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(doc_id))?;
-        Some(swap_window_globals(
-            vm,
-            Some(doc_id),
-            child_win_proxy,
-            JsValue::from_handle(child_doc),
-            child_loc,
-        )?)
-    } else {
-        None
-    };
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, target_obj);
+    push_gc_root(vm, JsValue::from_handle(event_obj));
+    if let Some(src) = source_obj {
+        push_gc_root(vm, JsValue::from_handle(src));
+    }
+    let result = (|| -> EcmaResult<bool> {
+        let current_active_doc = with_bridge(vm, |s| s.active_doc)?;
+        let saved = if let Some(doc_id) = handle.doc_id
+            && current_active_doc != Some(doc_id)
+        {
+            let frame_gen = with_bridge(vm, |s| s.child_frames.get(&doc_id).map(|c| c.generation))?
+                .unwrap_or(0);
+            let child_win = get_or_create_child_window(vm, doc_id, frame_gen)?;
+            let child_doc = get_or_create_child_document(vm, doc_id, frame_gen)?;
+            let child_loc = get_prop(vm, child_win, "location")?;
+            let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(doc_id))?;
+            Some(swap_window_globals(
+                vm,
+                Some(doc_id),
+                child_win_proxy,
+                JsValue::from_handle(child_doc),
+                child_loc,
+            )?)
+        } else {
+            None
+        };
 
-    let result = run_three_phases(vm, &ancestors, &handle, event_type, bubbles, event_obj);
-    if let Some(prev) = saved {
-        let _ = vm.drain_microtasks();
-        restore_window_globals(vm, prev);
-    }
-    if in_place {
-        finalize_in_place_event(vm, event_obj);
-    } else {
-        set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
-        sync_source_event(vm, source_obj, event_obj, target_obj);
-    }
+        let result = run_three_phases(vm, &ancestors, &handle, event_type, bubbles, event_obj);
+        if let Some(prev) = saved {
+            let _ = vm.drain_microtasks();
+            restore_window_globals(vm, prev);
+        }
+        if in_place {
+            finalize_in_place_event(vm, event_obj);
+        } else {
+            set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
+            sync_source_event(vm, source_obj, event_obj, target_obj);
+        }
+        result
+    })();
+    restore_gc_roots(vm, mark);
     result
 }
 

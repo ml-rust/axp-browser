@@ -16,6 +16,7 @@ use crate::js::dom_extras::{
 };
 use crate::js::ecmar_rt::{evict_wrappers_where, get_prop, get_vm_data, js_undef, set_vm_data};
 use crate::js::events::remove_doc_listeners;
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{
     child_window_store_mut, ensure_child_frame_doc, get_or_create_child_document,
     get_or_create_child_window, is_iframe_tag, swap_active_doc,
@@ -417,6 +418,7 @@ pub(crate) struct SavedWindowGlobals {
     fixed: [(&'static str, Option<JsValue>); 5],
     target_child_win: Option<Handle>,
     extra: Vec<ExtraGlobalEntry>,
+    gc_root_mark: usize,
 }
 
 fn restore_global(vm: &mut Vm, key: &str, prev: Option<JsValue>) {
@@ -486,7 +488,11 @@ fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> 
     extra
 }
 
-pub(crate) fn record_decl_globals(vm: &Vm, saved: &mut SavedWindowGlobals, decl_names: &[String]) {
+pub(crate) fn record_decl_globals(
+    vm: &mut Vm,
+    saved: &mut SavedWindowGlobals,
+    decl_names: &[String],
+) {
     for name in decl_names {
         if is_fixed_child_prop(name) {
             continue;
@@ -494,9 +500,13 @@ pub(crate) fn record_decl_globals(vm: &Vm, saved: &mut SavedWindowGlobals, decl_
         if let Some(existing) = saved.extra.iter_mut().find(|e| e.key == *name) {
             existing.is_decl = true;
         } else {
+            let prev = vm.get_global(name);
+            if let Some(v) = prev {
+                push_gc_root(vm, v);
+            }
             saved.extra.push(ExtraGlobalEntry {
                 key: name.clone(),
-                prev: vm.get_global(name),
+                prev,
                 pushed: None,
                 write_back: true,
                 is_decl: true,
@@ -539,8 +549,14 @@ pub(crate) fn swap_window_globals(
     if let Some(id) = replaced_id {
         cleanup_child_frame_state(vm, id);
     }
+    let gc_root_mark = save_gc_roots(vm);
     let fixed =
         ["document", "location", "window", "self", "globalThis"].map(|k| (k, vm.get_global(k)));
+    for &(_, prev) in &fixed {
+        if let Some(v) = prev {
+            push_gc_root(vm, v);
+        }
+    }
     for (k, v) in [
         ("document", target_doc),
         ("location", target_loc),
@@ -558,12 +574,24 @@ pub(crate) fn swap_window_globals(
     } else {
         (None, Vec::new())
     };
+    if let Some(child_win) = target_child_win {
+        push_gc_root(vm, JsValue::from_handle(child_win));
+    }
+    for entry in &extra {
+        if let Some(v) = entry.prev {
+            push_gc_root(vm, v);
+        }
+        if let Some(v) = entry.pushed {
+            push_gc_root(vm, v);
+        }
+    }
     Ok(SavedWindowGlobals {
         prev_doc_id,
         prev_base_url,
         fixed,
         target_child_win,
         extra,
+        gc_root_mark,
     })
 }
 
@@ -595,6 +623,7 @@ pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
         let _ = swap_active_doc(state, saved.prev_doc_id);
         state.base_url = saved.prev_base_url;
     });
+    restore_gc_roots(vm, saved.gc_root_mark);
 }
 
 pub(crate) fn enter_child_frame_globals(

@@ -15,6 +15,7 @@ use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, get_prop, get_vm_data, js_bool, js_null, js_num, js_str, js_undef,
     make_vm_config, set_vm_data,
 };
+use crate::js::gc_roots::{push_gc_root, push_gc_roots, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{ensure_child_frame_doc, swap_active_doc};
 use crate::js::iframe_lifecycle::is_callable;
 
@@ -196,10 +197,10 @@ pub(crate) fn eval_written_doc_scripts_isolated(
     first_err
 }
 
-fn with_timers_mut<R>(vm: &Vm, f: impl FnOnce(&mut Vec<PendingTimer>) -> R) -> Option<R> {
+fn with_timers_mut<R>(vm: &mut Vm, f: impl FnOnce(&mut Vec<PendingTimer>) -> R) -> Option<R> {
     let holder = get_vm_data::<IsolatedHostData>(vm)?.timers_holder;
     let mut q = vm
-        .host_data::<TimerListData>(holder)?
+        .host_data_mut::<TimerListData>(holder)?
         .0
         .try_borrow_mut()
         .ok()?;
@@ -228,12 +229,17 @@ fn drain_jobs_and_timers(vm: &mut Vm, max_drains: usize) -> Option<String> {
         else {
             break;
         };
+        let mark = save_gc_roots(vm);
+        push_gc_root(vm, global);
+        push_gc_root(vm, timer.callback);
+        push_gc_roots(vm, &timer.args);
         if let Err(e) = vm.call_value(timer.callback, global, &timer.args)
             && first_err.is_none()
         {
             first_err = Some(e.to_string());
         }
         drain_microtasks_and_rejections(vm, &mut first_err);
+        restore_gc_roots(vm, mark);
     }
     first_err
 }
