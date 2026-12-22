@@ -217,6 +217,7 @@ fn blob_array_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
         .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
             data: bytes,
             max_byte_length: None,
+            detached: false,
             dirty: false,
             on_before_read: None,
         })))?;
@@ -231,6 +232,7 @@ fn blob_bytes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
         .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
             data: bytes,
             max_byte_length: None,
+            detached: false,
             dirty: false,
             on_before_read: None,
         })))?;

@@ -511,6 +511,7 @@ fn buffer_get_channel_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
             data: raw,
             max_byte_length: None,
+            detached: false,
             dirty: false,
             on_before_read: None,
         })))?;

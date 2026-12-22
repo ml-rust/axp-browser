@@ -163,6 +163,7 @@ pub(super) fn refresh_js_memory_buffer(vm: &mut Vm, mem_obj: Handle) -> EcmaResu
         .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
             data: bytes,
             max_byte_length: None,
+            detached: false,
             dirty: false,
             on_before_read: Some(hook),
         })))?;
