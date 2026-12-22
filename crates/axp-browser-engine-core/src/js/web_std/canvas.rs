@@ -79,6 +79,30 @@ pub(super) fn install_canvas_store(vm: &mut Vm) {
     super::webgl2::install_webgl2_store(vm);
 }
 
+/// Evict cached 2D canvas contexts and pixel surfaces belonging to child iframe `doc_id`.
+pub(crate) fn evict_doc_canvas_contexts(vm: &mut Vm, doc_id: u32) {
+    let mut removed_keys = Vec::new();
+    if let Some(root) = get_vm_data::<CanvasCtxCacheRoot>(vm).map(|r| r.0)
+        && let Some(cache) = vm.host_data_mut::<CanvasCtxCache>(root)
+    {
+        cache.contexts.retain(|&(d, slot, generation), _| {
+            if d == Some(doc_id) {
+                removed_keys.push((slot, generation));
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if !removed_keys.is_empty()
+        && let Some(store) = get_vm_data_mut::<CanvasStore>(vm)
+    {
+        for key in removed_keys {
+            store.surfaces.remove(&key);
+        }
+    }
+}
+
 /// Snapshot all allocated `<canvas>` 2D and WebGL2 RGBA8 buffers keyed by DOM slot index.
 pub(crate) fn snapshot_canvas_frames(vm: &mut Vm) -> HashMap<u32, (u32, u32, Vec<u8>)> {
     let mut frames = HashMap::new();

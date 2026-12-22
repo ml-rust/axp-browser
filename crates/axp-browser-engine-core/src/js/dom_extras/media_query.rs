@@ -43,6 +43,7 @@ impl HostData for MqlGcRoots {
 
 struct MqlEntry {
     id: u64,
+    doc_id: Option<u32>,
     media: String,
     matches: bool,
     listeners: Vec<JsValue>,
@@ -128,6 +129,41 @@ fn is_callable(val: JsValue) -> bool {
             HeapKind::Function | HeapKind::NativeFn | HeapKind::Proxy
         )
     })
+}
+
+/// Evict `MediaQueryList` entries and listener GC roots belonging to child iframe `doc_id`.
+pub(crate) fn evict_doc_media_queries(vm: &mut Vm, doc_id: u32) {
+    let (removed_ids, remaining_listeners, gc_root) = {
+        let Some(store) = get_vm_data_mut::<MediaQueryStore>(vm) else {
+            return;
+        };
+        let mut removed = Vec::new();
+        store.entries.retain(|e| {
+            if e.doc_id == Some(doc_id) {
+                removed.push(e.id);
+                false
+            } else {
+                true
+            }
+        });
+        if removed.is_empty() {
+            return;
+        }
+        let listeners: Vec<JsValue> = store
+            .entries
+            .iter()
+            .flat_map(|e| e.listeners.iter().copied())
+            .collect();
+        (removed, listeners, store.gc_root)
+    };
+    if let Some(root) = gc_root
+        && let Some(roots) = vm.host_data_mut::<MqlGcRoots>(root)
+    {
+        for id in removed_ids {
+            roots.objects.remove(&id);
+        }
+        roots.listeners = remaining_listeners;
+    }
 }
 
 /// Return the current viewport and color-scheme [`MediaEnv`] for `vm`.
@@ -329,6 +365,9 @@ pub(super) fn window_match_media(
         env.color_scheme,
     );
     let root = ensure_mql_gc_root(vm)?;
+    let active_doc = crate::js::dom_bridge::with_bridge(vm, |s| s.active_doc)
+        .ok()
+        .flatten();
     let id = match get_vm_data_mut::<MediaQueryStore>(vm) {
         Some(store) => {
             let id = store.next_id;
@@ -336,6 +375,7 @@ pub(super) fn window_match_media(
             if store.entries.len() < MAX_MQL_ENTRIES {
                 store.entries.push(MqlEntry {
                     id,
+                    doc_id: active_doc,
                     media: media.clone(),
                     matches,
                     listeners: Vec::new(),

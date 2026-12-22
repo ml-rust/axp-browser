@@ -196,10 +196,33 @@ struct CustomElementRegistry {
 /// Clear custom element definitions, pending promises, and upgrade marks for `doc_id`.
 pub(crate) fn clear_doc_custom_elements(vm: &mut Vm, doc_id: u32) {
     let target = Some(doc_id);
-    if let Some(reg) = get_vm_data_mut::<CustomElementRegistry>(vm) {
+    let sync = if let Some(reg) = get_vm_data_mut::<CustomElementRegistry>(vm) {
+        let before = reg.definitions.len() + reg.pending.len();
         reg.definitions.retain(|(d, _), _| *d != target);
         reg.pending.retain(|(d, _), _| *d != target);
         reg.upgraded.retain(|(d, _, _)| *d != target);
+        if reg.definitions.len() + reg.pending.len() == before {
+            None
+        } else {
+            reg.gc_root.map(|root| {
+                let mut vals = Vec::with_capacity(reg.definitions.len() + reg.pending.len() * 2);
+                vals.extend(reg.definitions.values().copied());
+                for list in reg.pending.values() {
+                    for &(promise, resolve) in list {
+                        vals.push(JsValue::from_handle(promise));
+                        vals.push(resolve);
+                    }
+                }
+                (root, vals)
+            })
+        }
+    } else {
+        None
+    };
+    if let Some((root, vals)) = sync
+        && let Some(roots) = vm.host_data_mut::<CustomElementGcRoots>(root)
+    {
+        roots.values = vals;
     }
 }
 

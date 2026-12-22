@@ -12,7 +12,8 @@ use crate::js::cssom_sheet::cleanup_doc_cssom;
 use crate::js::dom_bridge::with_bridge;
 use crate::js::dom_constructors::clear_doc_custom_elements;
 use crate::js::dom_extras::{
-    evict_doc_dataset_proxies, evict_doc_style_proxies, invalidate_computed_style_cache,
+    evict_doc_dataset_proxies, evict_doc_media_queries, evict_doc_style_proxies,
+    invalidate_computed_style_cache,
 };
 use crate::js::ecmar_rt::{evict_wrappers_where, get_prop, get_vm_data, js_undef, set_vm_data};
 use crate::js::events::remove_doc_listeners;
@@ -24,7 +25,7 @@ use crate::js::iframe::{
 use crate::js::iframe_nav::wrap_frame_window_proxy;
 use crate::js::observer::remove_doc_observers;
 use crate::js::web_apis::cancel_doc_timers;
-use crate::js::web_std::cancel_doc_raf_and_microtasks;
+use crate::js::web_std::{cancel_doc_raf_and_microtasks, evict_doc_canvas_contexts};
 
 const MAX_REMOVED_SCAN_NODES: usize = 65_536;
 const PRISTINE_PROTOTYPES_GLOBAL: &str = "__axp_pristine_prototypes";
@@ -339,6 +340,8 @@ pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
     evict_doc_class_lists(vm, doc_id);
     evict_doc_style_proxies(vm, doc_id);
     evict_doc_dataset_proxies(vm, doc_id);
+    evict_doc_media_queries(vm, doc_id);
+    evict_doc_canvas_contexts(vm, doc_id);
     remove_doc_observers(vm, doc_id);
     cleanup_doc_cssom(vm, doc_id);
     invalidate_computed_style_cache(vm, doc_id);

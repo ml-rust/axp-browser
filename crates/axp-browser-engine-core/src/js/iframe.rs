@@ -443,10 +443,6 @@ pub(crate) fn get_or_create_child_document(
     define_method(vm, doc_obj, "open", Box::new(child_doc_open))?;
     define_method(vm, doc_obj, "write", Box::new(child_doc_write))?;
     define_method(vm, doc_obj, "close", Box::new(child_doc_close))?;
-    vm.set_global(
-        format!("__axp_iframe_doc_{iframe_slot}_{generation}"),
-        JsValue::from_handle(doc_obj),
-    );
     if let Some(store) = child_window_store_mut(vm) {
         store.documents.insert(iframe_slot, (generation, doc_obj));
     }
@@ -559,7 +555,6 @@ pub(crate) fn get_or_create_child_window(
     set_prop(vm, win_obj, "location", JsValue::from_handle(location_obj))?;
     set_prop(vm, win_obj, "frameElement", JsValue::from_handle(frame_el))?;
 
-    vm.set_global(format!("__axp_iframe_win_{doc_id}_{generation}"), win_val);
     if let Some(store) = child_window_store_mut(vm) {
         store.windows.insert(doc_id, (generation, win_obj));
     }
