@@ -42,180 +42,10 @@ thread_local! {
     static SELECTOR_CACHE: RefCell<HashMap<String, SelectorList>> = RefCell::new(HashMap::new());
 }
 
-/// Fast-path representation of a single simple CSS selector (`#id`, `.class`, or `tag`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SimpleSelector<'a> {
-    Id(&'a str),
-    Class(&'a str),
-    Tag(&'a str),
-}
-
-/// Classify `sel` as a single simple selector when it contains only ASCII identifier chars.
-#[must_use]
-pub(crate) fn classify_simple_selector(sel: &str) -> Option<SimpleSelector<'_>> {
-    let is_ident = |s: &str, allow_underscore: bool| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || (allow_underscore && b == b'_'))
-    };
-    if let Some(id) = sel.strip_prefix('#') {
-        return is_ident(id, true).then_some(SimpleSelector::Id(id));
-    }
-    if let Some(cls) = sel.strip_prefix('.') {
-        return is_ident(cls, true).then_some(SimpleSelector::Class(cls));
-    }
-    is_ident(sel, false).then_some(SimpleSelector::Tag(sel))
-}
-
-/// Lazy `mutation_epoch`-keyed lookup index for connected element nodes in document order.
-#[derive(Debug, Default)]
-pub(crate) struct DomLookupIndex {
-    epoch: u64,
-    doc_gen: Option<u32>,
-    doc_slot: u32,
-    built: bool,
-    last_query_epoch: u64,
-    queries_on_epoch: u32,
-    pub(crate) by_id: HashMap<String, Vec<u32>>,
-    pub(crate) by_tag: HashMap<String, Vec<u32>>,
-    pub(crate) by_class: HashMap<String, Vec<u32>>,
-}
-
-fn push_index_entry(map: &mut HashMap<String, Vec<u32>>, key: &str, idx: u32, dedup_last: bool) {
-    if let Some(list) = map.get_mut(key) {
-        if !dedup_last || list.last() != Some(&idx) {
-            list.push(idx);
-        }
-    } else {
-        map.insert(key.to_owned(), vec![idx]);
-    }
-}
-
-impl DomLookupIndex {
-    #[must_use]
-    pub(crate) fn is_fresh(&self, epoch: u64, doc_gen: Option<u32>, doc_slot: u32) -> bool {
-        self.built && self.epoch == epoch && self.doc_gen == doc_gen && self.doc_slot == doc_slot
-    }
-
-    pub(crate) fn prepare_query(&mut self, dom: &SlabDom, doc_gen: Option<u32>) -> bool {
-        let (epoch, doc_slot) = (dom.mutation_epoch(), dom.document_slot());
-        if self.is_fresh(epoch, doc_gen, doc_slot) {
-            return true;
-        }
-        if self.last_query_epoch == epoch && self.doc_gen == doc_gen && self.doc_slot == doc_slot {
-            self.queries_on_epoch = self.queries_on_epoch.saturating_add(1);
-        } else {
-            self.last_query_epoch = epoch;
-            self.doc_gen = doc_gen;
-            self.doc_slot = doc_slot;
-            self.queries_on_epoch = 1;
-        }
-        if self.queries_on_epoch < 2 {
-            return false;
-        }
-        self.rebuild(dom, doc_gen);
-        true
-    }
-
-    fn index_element(&mut self, idx: u32, tag: &str, slot: &NodeSlot) {
-        let lower: Cow<'_, str> = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(tag.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(tag)
-        };
-        push_index_entry(&mut self.by_tag, lower.as_ref(), idx, false);
-        if let Some(id) = slot.attr("id") {
-            push_index_entry(&mut self.by_id, id, idx, false);
-        }
-        if let Some(cls) = slot.attr("class") {
-            for token in cls.split_ascii_whitespace() {
-                push_index_entry(&mut self.by_class, token, idx, true);
-            }
-        }
-    }
-
-    pub(crate) fn rebuild(&mut self, dom: &SlabDom, doc_gen: Option<u32>) {
-        self.epoch = dom.mutation_epoch();
-        self.doc_gen = doc_gen;
-        self.doc_slot = dom.document_slot();
-        self.built = true;
-        self.by_id.values_mut().for_each(Vec::clear);
-        self.by_tag.values_mut().for_each(Vec::clear);
-        self.by_class.values_mut().for_each(Vec::clear);
-
-        let mut stack = vec![self.doc_slot];
-        let mut visited = 0usize;
-        while let Some(idx) = stack.pop() {
-            if visited >= MAX_TRAVERSAL_NODES {
-                break;
-            }
-            let Some(slot) = dom.get(idx) else {
-                continue;
-            };
-            visited = visited.saturating_add(1);
-            if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
-                continue;
-            }
-            if let NodeKind::Element { tag } = &slot.kind {
-                self.index_element(idx, tag, slot);
-            }
-            stack.extend(slot.children.iter().rev().copied());
-        }
-        self.by_id.retain(|_, v| !v.is_empty());
-        self.by_tag.retain(|_, v| !v.is_empty());
-        self.by_class.retain(|_, v| !v.is_empty());
-    }
-
-    #[must_use]
-    pub(crate) fn first_simple(&self, simple: SimpleSelector<'_>) -> Option<u32> {
-        self.all_simple(simple, 1).first().copied()
-    }
-
-    #[must_use]
-    pub(crate) fn all_simple(&self, simple: SimpleSelector<'_>, limit: usize) -> &[u32] {
-        let slice = match simple {
-            SimpleSelector::Id(id) => self.by_id.get(id).map_or(&[][..], Vec::as_slice),
-            SimpleSelector::Class(cls) => self.by_class.get(cls).map_or(&[][..], Vec::as_slice),
-            SimpleSelector::Tag(tag) => {
-                let key = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
-                    Cow::Owned(tag.to_ascii_lowercase())
-                } else {
-                    Cow::Borrowed(tag)
-                };
-                self.by_tag.get(key.as_ref()).map_or(&[][..], Vec::as_slice)
-            }
-        };
-        &slice[..slice.len().min(limit)]
-    }
-}
-
-/// Convert a connected slot index into an [`ElementHandle`] scoped to `doc_id`.
-#[must_use]
-pub(crate) fn slot_to_handle(
-    dom: &SlabDom,
-    slot: u32,
-    doc_id: Option<u32>,
-) -> Option<ElementHandle> {
-    let node = dom.get(slot)?;
-    Some(ElementHandle {
-        slot: node.slot_index,
-        generation: node.generation,
-        doc_id,
-    })
-}
-
-/// Match an element slot directly against a [`SimpleSelector`].
-#[must_use]
-#[inline]
-pub(crate) fn simple_selector_matches(slot: &NodeSlot, simple: SimpleSelector<'_>) -> bool {
-    match simple {
-        SimpleSelector::Id(id) => slot.attr("id") == Some(id),
-        SimpleSelector::Class(cls) => slot
-            .attr("class")
-            .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == cls)),
-        SimpleSelector::Tag(tag) => slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)),
-    }
-}
+pub(crate) use crate::js::dom_index::{
+    DomLookupIndex, SimpleSelector, classify_simple_selector, query_list_indexed,
+    simple_selector_matches, slot_to_handle,
+};
 
 /// Borrow argument `idx` directly when it is already a JS string, falling back to `arg_str`.
 #[must_use]
@@ -465,6 +295,11 @@ pub(crate) fn document_query_selector_all(
         let list = parse_selector_cached(&selector)
             .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
         with_doc_dom(vm, doc_id, |state| {
+            if let Some(Some(indexed)) = state.with_dom_index_if_ready(doc_id, |dom, index| {
+                query_list_indexed(dom, index, &list, None, doc_id, MAX_QUERY_RESULTS)
+            }) {
+                return indexed;
+            }
             let mut out = find_all_matching(
                 &state.dom,
                 |slot| selector_list_matches(&state.dom, slot.slot_index, &list),

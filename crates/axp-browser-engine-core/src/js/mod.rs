@@ -11,6 +11,7 @@ mod cssom_sheet;
 mod dom_bridge;
 mod dom_constructors;
 mod dom_extras;
+mod dom_index;
 mod dom_ranges;
 mod ecmar_backend;
 mod ecmar_dom;

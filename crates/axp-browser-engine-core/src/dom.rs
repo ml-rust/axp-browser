@@ -307,11 +307,58 @@ impl SlabDom {
 
     /// Append `child` as the last child of `parent`, detaching from any previous parent.
     pub fn append_child(&mut self, parent: u32, child: u32) {
-        self.detach(child);
-        if self.get(child).is_none() || self.get(parent).is_none() {
+        let Some(child_parent) = self.get(child).map(|c| c.parent) else {
+            return;
+        };
+        if self.get(parent).is_none() {
             return;
         }
+        if child_parent != NO_NODE {
+            self.detach(child);
+        }
         self.insert_child_at(parent, child, usize::MAX);
+    }
+
+    fn slot_links(&self, slot: u32) -> Option<(u32, u32, u32)> {
+        self.get(slot)
+            .map(|s| (s.parent, s.prev_sibling, s.next_sibling))
+    }
+
+    fn endpoint_pos(parent: &NodeSlot, target: u32, prev: u32, next: u32) -> Option<usize> {
+        if prev == NO_NODE && parent.children.first() == Some(&target) {
+            Some(0)
+        } else if next == NO_NODE && parent.children.last() == Some(&target) {
+            parent.children.len().checked_sub(1)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_insert_positions(
+        pslot: &NodeSlot,
+        before: u32,
+        b_ends: (u32, u32),
+        child: Option<(u32, u32, u32)>,
+    ) -> (Option<usize>, Option<usize>) {
+        let mut bpos = Self::endpoint_pos(pslot, before, b_ends.0, b_ends.1);
+        let mut cpos = child.and_then(|(c, p, n)| Self::endpoint_pos(pslot, c, p, n));
+        if bpos.is_some() && (child.is_none() || cpos.is_some()) {
+            return (bpos, cpos);
+        }
+        for (idx, &c) in pslot.children.iter().enumerate() {
+            if bpos.is_none() && c == before {
+                bpos = Some(idx);
+            } else if let Some((ch, _, _)) = child
+                && cpos.is_none()
+                && c == ch
+            {
+                cpos = Some(idx);
+            }
+            if bpos.is_some() && (child.is_none() || cpos.is_some()) {
+                break;
+            }
+        }
+        (bpos, cpos)
     }
 
     /// Insert `child` immediately before direct child `before` under `parent`.
@@ -319,110 +366,110 @@ impl SlabDom {
     /// Returns `false` if `child` is missing or `before` is not a direct child of `parent`,
     /// leaving the DOM unchanged.
     pub fn insert_before(&mut self, parent: u32, child: u32, before: u32) -> bool {
-        let Some(child_parent) = self.get(child).map(|c| c.parent) else {
+        let (Some((cp, cprev, cnext)), Some((bp, bprev, bnext))) =
+            (self.slot_links(child), self.slot_links(before))
+        else {
             return false;
         };
-        let Some(parent_slot) = self.get(parent) else {
+        if bp != parent {
             return false;
-        };
-        let mut before_pos = None;
-        let mut child_pos = None;
-        for (idx, &c) in parent_slot.children.iter().enumerate() {
-            if c == before {
-                before_pos = Some(idx);
-                if child_parent != parent || child_pos.is_some() {
-                    break;
-                }
-            } else if child_parent == parent && c == child {
-                child_pos = Some(idx);
-                if before_pos.is_some() {
-                    break;
-                }
-            }
         }
-        let Some(mut pos) = before_pos else {
-            return false;
-        };
-        if child == before {
+        if child == before || (cp == parent && cnext == before) {
             return true;
         }
-        if child_pos.is_some_and(|cp| cp < pos) {
-            pos = pos.saturating_sub(1);
+        let Some(pslot) = self.get(parent) else {
+            return false;
+        };
+        let same = (cp == parent).then_some((child, cprev, cnext));
+        let (Some(mut pos), cpos) =
+            Self::resolve_insert_positions(pslot, before, (bprev, bnext), same)
+        else {
+            return false;
+        };
+        if let Some(old_pos) = cpos {
+            pos = if old_pos < pos { pos - 1 } else { pos };
+            self.unlink_siblings(cprev, cnext);
+            if let Some(ps) = self.get_mut(parent)
+                && ps.children.get(old_pos) == Some(&child)
+            {
+                ps.children.remove(old_pos);
+            }
+            self.set_links(child, NO_NODE, NO_NODE, NO_NODE);
+        } else if cp != NO_NODE {
+            self.detach(child);
         }
-        self.detach(child);
         self.insert_child_at(parent, child, pos);
         true
     }
 
-    fn insert_child_at(&mut self, parent: u32, child: u32, pos: usize) {
-        let (prev, next) = {
-            let Some(parent_slot) = self.get_mut(parent) else {
-                return;
-            };
-            let clamped = pos.min(parent_slot.children.len());
-            let prev = clamped
-                .checked_sub(1)
-                .and_then(|i| parent_slot.children.get(i).copied())
-                .unwrap_or(NO_NODE);
-            let next = parent_slot
-                .children
-                .get(clamped)
-                .copied()
-                .unwrap_or(NO_NODE);
-            parent_slot.children.insert(clamped, child);
-            (prev, next)
-        };
+    fn set_links(&mut self, slot: u32, parent: u32, prev: u32, next: u32) {
+        if let Some(s) = self.get_mut(slot) {
+            (s.parent, s.prev_sibling, s.next_sibling) = (parent, prev, next);
+        }
+    }
+
+    fn unlink_siblings(&mut self, prev: u32, next: u32) {
         if prev != NO_NODE
-            && let Some(prev_slot) = self.get_mut(prev)
+            && let Some(s) = self.get_mut(prev)
         {
-            prev_slot.next_sibling = child;
+            s.next_sibling = next;
         }
         if next != NO_NODE
-            && let Some(next_slot) = self.get_mut(next)
+            && let Some(s) = self.get_mut(next)
         {
-            next_slot.prev_sibling = child;
+            s.prev_sibling = prev;
         }
-        if let Some(child_slot) = self.get_mut(child) {
-            (
-                child_slot.parent,
-                child_slot.prev_sibling,
-                child_slot.next_sibling,
-            ) = (parent, prev, next);
+    }
+
+    fn insert_child_at(&mut self, parent: u32, child: u32, pos: usize) {
+        let Some(parent_slot) = self.get_mut(parent) else {
+            return;
+        };
+        let clamped = pos.min(parent_slot.children.len());
+        let prev = clamped
+            .checked_sub(1)
+            .and_then(|i| parent_slot.children.get(i).copied())
+            .unwrap_or(NO_NODE);
+        let next = parent_slot
+            .children
+            .get(clamped)
+            .copied()
+            .unwrap_or(NO_NODE);
+        parent_slot.children.insert(clamped, child);
+        if prev != NO_NODE
+            && let Some(s) = self.get_mut(prev)
+        {
+            s.next_sibling = child;
         }
+        if next != NO_NODE
+            && let Some(s) = self.get_mut(next)
+        {
+            s.prev_sibling = child;
+        }
+        self.set_links(child, parent, prev, next);
     }
 
     /// Detach `child` from its current parent without freeing it.
     pub fn detach(&mut self, child: u32) {
-        let Some(slot) = self.get(child) else {
+        let Some((parent, prev, next)) = self.slot_links(child) else {
             return;
         };
-        let (parent, prev, next) = (slot.parent, slot.prev_sibling, slot.next_sibling);
-        if prev != NO_NODE
-            && let Some(prev_slot) = self.get_mut(prev)
-        {
-            prev_slot.next_sibling = next;
+        if parent == NO_NODE && prev == NO_NODE && next == NO_NODE {
+            return;
         }
-        if next != NO_NODE
-            && let Some(next_slot) = self.get_mut(next)
-        {
-            next_slot.prev_sibling = prev;
-        }
+        self.unlink_siblings(prev, next);
         if parent != NO_NODE
             && let Some(parent_slot) = self.get_mut(parent)
         {
             if parent_slot.children.last() == Some(&child) {
                 parent_slot.children.pop();
-            } else {
-                parent_slot.children.retain(|&c| c != child);
+            } else if prev == NO_NODE && parent_slot.children.first() == Some(&child) {
+                parent_slot.children.remove(0);
+            } else if let Some(pos) = parent_slot.children.iter().position(|&c| c == child) {
+                parent_slot.children.remove(pos);
             }
         }
-        if let Some(child_slot) = self.get_mut(child) {
-            (
-                child_slot.parent,
-                child_slot.prev_sibling,
-                child_slot.next_sibling,
-            ) = (NO_NODE, NO_NODE, NO_NODE);
-        }
+        self.set_links(child, NO_NODE, NO_NODE, NO_NODE);
     }
 
     /// Detach all direct children of `parent` in one pass and return their slot indices.

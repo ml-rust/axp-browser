@@ -8,8 +8,12 @@ use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::css::selector_list_matches;
-use crate::dom::{NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom};
+use crate::dom::{NO_NODE, NodeKind, NodeSlot};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_index::{
+    find_descendants, try_descendants_by_name_indexed, try_descendants_list_indexed,
+    try_descendants_simple_indexed,
+};
 use crate::js::ecmar_rt::{
     MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_array, alloc_object, arg, arg_bool, arg_str,
     define_method, dom_exception, get_vm_data, install_host_data_object, js_bool, js_null, js_num,
@@ -54,7 +58,6 @@ impl HostData for DatasetProxyCache {
     }
 }
 
-const MAX_DESCENDANT_VISITS: usize = 65_536;
 const MAX_DESCENDANT_RESULTS: usize = 4_096;
 const MAX_ANCESTOR_HOPS: usize = 512;
 fn tag_ns(tag: &str) -> Option<&'static str> {
@@ -564,47 +567,6 @@ pub(super) fn el_has_attribute(
     Ok(js_bool(has))
 }
 
-fn find_descendants(
-    dom: &SlabDom,
-    root_slot: u32,
-    doc_id: Option<u32>,
-    limit: usize,
-    predicate: impl Fn(&NodeSlot) -> bool,
-) -> Vec<ElementHandle> {
-    let mut results = Vec::new();
-    let Some(root) = dom.get(root_slot) else {
-        return results;
-    };
-    let mut stack: Vec<u32> = root.children.iter().rev().copied().collect();
-    let mut visited = 0usize;
-    while let Some(idx) = stack.pop() {
-        if visited >= MAX_DESCENDANT_VISITS || results.len() >= limit {
-            break;
-        }
-        let Some(slot) = dom.get(idx) else {
-            continue;
-        };
-        visited = visited.saturating_add(1);
-        if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
-            continue;
-        }
-        if matches!(slot.kind, NodeKind::Element { .. }) && predicate(slot) {
-            results.push(ElementHandle {
-                slot: slot.slot_index,
-                generation: slot.generation,
-                doc_id,
-            });
-            if results.len() >= limit {
-                break;
-            }
-        }
-        for &child in slot.children.iter().rev() {
-            stack.push(child);
-        }
-    }
-    results
-}
-
 fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<JsValue> {
     let mut vals = Vec::with_capacity(handles.len());
     for h in handles {
@@ -623,17 +585,24 @@ fn query_selector_handles(
     let selector = check_arg_cow(vm, args, "selector")?;
     if let Some(simple) = classify_simple_selector(&selector) {
         return with_doc_dom(vm, handle.doc_id, |st| {
-            find_descendants(&st.dom, handle.slot, handle.doc_id, limit, |slot| {
-                simple_selector_matches(slot, simple)
-            })
+            try_descendants_simple_indexed(st, handle.slot, handle.doc_id, simple, limit)
+                .unwrap_or_else(|| {
+                    find_descendants(&st.dom, handle.slot, handle.doc_id, limit, |slot| {
+                        simple_selector_matches(slot, simple)
+                    })
+                })
         });
     }
     let list = parse_selector_cached(&selector)
         .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
     with_doc_dom(vm, handle.doc_id, |st| {
-        find_descendants(&st.dom, handle.slot, handle.doc_id, limit, |slot| {
-            selector_list_matches(&st.dom, slot.slot_index, &list)
-        })
+        try_descendants_list_indexed(st, handle.slot, handle.doc_id, &list, limit).unwrap_or_else(
+            || {
+                find_descendants(&st.dom, handle.slot, handle.doc_id, limit, |slot| {
+                    selector_list_matches(&st.dom, slot.slot_index, &list)
+                })
+            },
+        )
     })
 }
 
@@ -676,6 +645,19 @@ fn el_matching_descendants(
     }
     let match_all = !by_class && raw.as_ref() == "*";
     with_doc_dom(vm, handle.doc_id, |st| {
+        if !match_all
+            && let Some(indexed) = try_descendants_by_name_indexed(
+                st,
+                handle.slot,
+                handle.doc_id,
+                raw.as_ref(),
+                &wanted,
+                by_class,
+                MAX_DESCENDANT_RESULTS,
+            )
+        {
+            return indexed;
+        }
         find_descendants(
             &st.dom,
             handle.slot,

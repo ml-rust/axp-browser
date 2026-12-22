@@ -53,7 +53,7 @@ use crate::js::shadow::install_custom_elements_api;
 use crate::js::web_apis::{
     DomLookupIndex, SimpleSelector, arg_str_cow, classify_simple_selector,
     document_query_selector_all, find_all_matching, find_first_matching, find_first_simple,
-    install_window_web_apis, parse_selector_cached, slot_to_handle,
+    install_window_web_apis, parse_selector_cached, query_list_indexed, slot_to_handle,
 };
 use crate::js::web_std::install_web_std_apis;
 use crate::js::web_storage::install_web_storage;
@@ -653,6 +653,11 @@ fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         let list = parse_selector_cached(&selector)
             .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
         with_doc_dom(vm, doc_id, |state| {
+            if let Some(Some(indexed)) = state.with_dom_index_if_ready(doc_id, |dom, index| {
+                query_list_indexed(dom, index, &list, None, doc_id, 1)
+            }) {
+                return indexed.into_iter().next();
+            }
             find_all_matching(
                 &state.dom,
                 |slot| selector_list_matches(&state.dom, slot.slot_index, &list),

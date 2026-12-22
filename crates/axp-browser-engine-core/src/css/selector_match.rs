@@ -320,7 +320,11 @@ fn pseudo_matches(
             }
         }),
         PseudoClass::NthChild(a, b) => {
-            let Some((idx, _)) = sibling_element_index(dom, slot.slot_index) else {
+            if *a <= 0 && *b <= 0 {
+                return false;
+            }
+            let max_index = (*a <= 0).then_some(*b);
+            let Some(idx) = sibling_element_index(dom, slot.slot_index, max_index) else {
                 return false;
             };
             matches_an_plus_b(idx, *a, *b)
@@ -434,10 +438,28 @@ fn next_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
     None
 }
 
-fn sibling_element_index(dom: &SlabDom, slot_idx: u32) -> Option<(i32, bool)> {
+fn sibling_element_index(dom: &SlabDom, slot_idx: u32, max_index: Option<i32>) -> Option<i32> {
     let slot = dom.get(slot_idx)?;
-    if slot.parent == NO_NODE {
+    if slot.parent == NO_NODE || !matches!(slot.kind, NodeKind::Element { .. }) {
         return None;
+    }
+    if slot.prev_sibling == NO_NODE {
+        return Some(1);
+    }
+    if let Some(limit) = max_index {
+        let mut index = 1i32;
+        let mut cur = slot.prev_sibling;
+        while cur != NO_NODE {
+            let s = dom.get(cur)?;
+            if matches!(s.kind, NodeKind::Element { .. }) {
+                index = index.saturating_add(1);
+                if index > limit {
+                    return None;
+                }
+            }
+            cur = s.prev_sibling;
+        }
+        return Some(index);
     }
     let parent = dom.get(slot.parent)?;
     let mut index = 0i32;
@@ -448,7 +470,7 @@ fn sibling_element_index(dom: &SlabDom, slot_idx: u32) -> Option<(i32, bool)> {
         {
             index = index.saturating_add(1);
             if child_idx == slot_idx {
-                return Some((index, index == 1));
+                return Some(index);
             }
         }
     }
