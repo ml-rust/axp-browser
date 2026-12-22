@@ -36,11 +36,11 @@ pub use canvas2d::{
 };
 pub use css::{
     AlignItems, BoxEdges, Color, ColorScheme, CompiledStylesheet, ComputedStyle, ContainerQuery,
-    ContainerSize, Display, FlexDirection, FlexWrap, GridLine, GridPlacement, GridTrack,
-    GridTracks, ImageSetCandidate, ImportRule, JustifyContent, Length, MAX_GRID_TRACKS, MediaEnv,
-    Position, PropertyRegistry, PropertySyntax, RegisteredProperty, SafeAreaInsets, ScopeRule,
-    StyleMap, Visibility, compute_single_element_style, compute_styles,
-    compute_styles_with_cosmetic, compute_styles_with_media, eval_container_query,
+    ContainerSize, Cursor, Display, FlexDirection, FlexWrap, Float, GridLine, GridPlacement,
+    GridTrack, GridTracks, ImageSetCandidate, ImportRule, JustifyContent, Length, MAX_GRID_TRACKS,
+    MediaEnv, Position, PropertyRegistry, PropertySyntax, RegisteredProperty, SafeAreaInsets,
+    ScopeRule, StyleMap, TextTransform, Visibility, WhiteSpace, compute_single_element_style,
+    compute_styles, compute_styles_with_cosmetic, compute_styles_with_media, eval_container_query,
     eval_supports_query, parse_container_prelude, parse_image_set, parse_import_rule,
     parse_scope_prelude, resolve_env_references, resolve_image_set, validate_syntax_value,
 };

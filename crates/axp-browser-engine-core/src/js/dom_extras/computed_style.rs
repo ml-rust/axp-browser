@@ -183,6 +183,8 @@ fn lookup_computed_prop(vm: &Vm, target: JsValue, raw_name: &str) -> String {
     };
     let key = if raw_name.starts_with("--") {
         raw_name.to_owned()
+    } else if raw_name == "cssFloat" {
+        "float".to_owned()
     } else {
         camel_to_kebab(raw_name)
     };
@@ -462,6 +464,10 @@ fn lookup_box_style_prop(
         "font-style",
         if s.font_italic { "italic" } else { "normal" }.to_owned(),
     );
+    push("white-space", s.white_space.as_str().to_owned());
+    push("float", s.float.as_str().to_owned());
+    push("text-transform", s.text_transform.as_str().to_owned());
+    push("cursor", s.cursor.as_str().to_owned());
 }
 
 fn lookup_flex_grid_style_prop(s: &ComputedStyle, push: &mut impl FnMut(&str, String)) {
@@ -718,6 +724,52 @@ mod tests {
         assert_eq!(
             realm.format_value(out),
             "rgb(17, 34, 51)|12px|block|#112233|true||rgb(170, 0, 0)|20px|flex|#aa0000||rgb(0, 68, 136)|grid|#004488"
+        );
+    }
+
+    #[test]
+    fn get_computed_style_exposes_white_space_float_text_transform_cursor() {
+        let html = r#"<!doctype html><html><head><style>
+            #parent {
+                white-space: pre-wrap;
+                float: right;
+                text-transform: uppercase;
+                cursor: pointer;
+            }
+            #def { cursor: auto; }
+        </style></head><body>
+            <div id="parent"><span id="child">text</span></div>
+            <div id="def"></div>
+        </body></html>"#;
+        let (mut realm, _state) = setup_realm(html);
+        let out = realm
+            .eval(
+                r#"
+                var p = window.getComputedStyle(document.getElementById("parent"));
+                var c = window.getComputedStyle(document.getElementById("child"));
+                var d = window.getComputedStyle(document.getElementById("def"));
+                [
+                    p.whiteSpace,
+                    p.getPropertyValue("white-space"),
+                    c.whiteSpace,
+                    p.cssFloat,
+                    p.float,
+                    p.getPropertyValue("float"),
+                    c.cssFloat,
+                    p.textTransform,
+                    p.getPropertyValue("text-transform"),
+                    c.textTransform,
+                    p.cursor,
+                    c.cursor,
+                    d.cursor,
+                    d.getPropertyValue("cursor"),
+                ].join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            realm.format_value(out),
+            "pre-wrap|pre-wrap|pre-wrap|right|right|right|none|uppercase|uppercase|uppercase|pointer|pointer|auto|auto"
         );
     }
 }

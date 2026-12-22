@@ -286,6 +286,9 @@ pub(super) fn text_child_style(parent_style: &ComputedStyle) -> ComputedStyle {
         font_family: parent_style.font_family.clone(),
         font_weight: parent_style.font_weight,
         font_italic: parent_style.font_italic,
+        white_space: parent_style.white_space,
+        text_transform: parent_style.text_transform,
+        cursor: parent_style.cursor,
         ..ComputedStyle::default()
     }
 }
@@ -510,6 +513,15 @@ fn apply_inherited_fallbacks(
     }
     if !flags.font_size_set {
         style.font_size = parent_style.font_size;
+    }
+    if !flags.white_space_set {
+        style.white_space = parent_style.white_space;
+    }
+    if !flags.text_transform_set {
+        style.text_transform = parent_style.text_transform;
+    }
+    if !flags.cursor_set {
+        style.cursor = parent_style.cursor;
     }
 }
 

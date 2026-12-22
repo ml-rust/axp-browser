@@ -58,8 +58,19 @@ pub(crate) enum PseudoClass {
     Root,
     FirstChild,
     LastChild,
+    OnlyChild,
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
     Empty,
     NthChild(i32, i32),
+    NthLastChild(i32, i32),
+    NthOfType(i32, i32),
+    NthLastOfType(i32, i32),
+    Lang(String),
+    Enabled,
+    Disabled,
+    Indeterminate,
     Hover,
     Focus,
     Active,
@@ -360,44 +371,7 @@ fn parse_pseudo_selector(
         Ok(Token::Colon) => None,
         Ok(Token::Ident(name)) => {
             let lower = name.to_ascii_lowercase();
-            return match lower.as_str() {
-                "root" => {
-                    current.pseudos.push(PseudoClass::Root);
-                    Some((0, 1, 0))
-                }
-                "first-child" => {
-                    current.pseudos.push(PseudoClass::FirstChild);
-                    Some((0, 1, 0))
-                }
-                "last-child" => {
-                    current.pseudos.push(PseudoClass::LastChild);
-                    Some((0, 1, 0))
-                }
-                "empty" => {
-                    current.pseudos.push(PseudoClass::Empty);
-                    Some((0, 1, 0))
-                }
-                "hover" => {
-                    current.pseudos.push(PseudoClass::Hover);
-                    Some((0, 1, 0))
-                }
-                "focus" => {
-                    current.pseudos.push(PseudoClass::Focus);
-                    Some((0, 1, 0))
-                }
-                "active" => {
-                    current.pseudos.push(PseudoClass::Active);
-                    Some((0, 1, 0))
-                }
-                "checked" => {
-                    current.pseudos.push(PseudoClass::Checked);
-                    Some((0, 1, 0))
-                }
-                _ => {
-                    current.never_match = true;
-                    Some((0, 1, 0))
-                }
-            };
+            return parse_simple_pseudo(&lower, current);
         }
         Ok(Token::Function(name)) => Some(name.to_ascii_lowercase()),
         _ => return None,
@@ -414,6 +388,32 @@ fn parse_pseudo_selector(
         });
     }
     Some((0, 0, 1))
+}
+
+fn parse_simple_pseudo(name: &str, current: &mut CompoundSelector) -> Option<(u32, u32, u32)> {
+    let pseudo = match name {
+        "root" => PseudoClass::Root,
+        "first-child" => PseudoClass::FirstChild,
+        "last-child" => PseudoClass::LastChild,
+        "only-child" => PseudoClass::OnlyChild,
+        "first-of-type" => PseudoClass::FirstOfType,
+        "last-of-type" => PseudoClass::LastOfType,
+        "only-of-type" => PseudoClass::OnlyOfType,
+        "empty" => PseudoClass::Empty,
+        "enabled" => PseudoClass::Enabled,
+        "disabled" => PseudoClass::Disabled,
+        "indeterminate" => PseudoClass::Indeterminate,
+        "hover" => PseudoClass::Hover,
+        "focus" => PseudoClass::Focus,
+        "active" => PseudoClass::Active,
+        "checked" => PseudoClass::Checked,
+        _ => {
+            current.never_match = true;
+            return Some((0, 1, 0));
+        }
+    };
+    current.pseudos.push(pseudo);
+    Some((0, 1, 0))
 }
 
 fn parse_functional_pseudo(
@@ -493,9 +493,20 @@ fn parse_functional_pseudo(
             current.pseudos.push(PseudoClass::Has(rel_sels));
             Some(spec)
         }
-        "nth-child" => {
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
             let (a, b) = parse_an_plus_b(&raw_inner)?;
-            current.pseudos.push(PseudoClass::NthChild(a, b));
+            let pseudo = match name {
+                "nth-child" => PseudoClass::NthChild(a, b),
+                "nth-last-child" => PseudoClass::NthLastChild(a, b),
+                "nth-of-type" => PseudoClass::NthOfType(a, b),
+                _ => PseudoClass::NthLastOfType(a, b),
+            };
+            current.pseudos.push(pseudo);
+            Some((0, 1, 0))
+        }
+        "lang" => {
+            let lang = parse_lang_arg(&raw_inner)?;
+            current.pseudos.push(PseudoClass::Lang(lang));
             Some((0, 1, 0))
         }
         _ => {
@@ -503,6 +514,20 @@ fn parse_functional_pseudo(
             Some((0, 1, 0))
         }
     }
+}
+
+fn parse_lang_arg(raw: &str) -> Option<String> {
+    let mut parser = Parser::new(raw);
+    parser.skip_whitespace();
+    let tag = match parser.next() {
+        Ok(Token::Ident(s)) | Ok(Token::QuotedString(s)) => s.to_owned(),
+        _ => return None,
+    };
+    parser.skip_whitespace();
+    if parser.expect_exhausted().is_err() || tag.is_empty() {
+        return None;
+    }
+    Some(tag.to_string())
 }
 
 fn parse_an_plus_b(raw: &str) -> Option<(i32, i32)> {
@@ -779,6 +804,186 @@ mod tests {
         assert_eq!(
             matches_selector_str(&dom, slot_by_id(&dom, "t"), sel),
             Ok(false)
+        );
+    }
+
+    #[test]
+    fn root_and_detached_elements_do_not_match_structural_child_pseudos() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="only"></div></body></html>"#);
+        let html_slot = (0..dom.len() as u32)
+            .find(|&idx| dom.get(idx).and_then(|s| s.tag()) == Some("html"))
+            .expect("html element");
+        assert_eq!(
+            matches_selector_str(&dom, html_slot, ":first-child"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, html_slot, ":last-child"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, html_slot, ":only-child"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, html_slot, ":first-of-type"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, html_slot, ":nth-child(1)"),
+            Ok(false)
+        );
+        assert_eq!(matches_selector_str(&dom, html_slot, ":root"), Ok(true));
+
+        let detached = dom.alloc_slot(
+            crate::dom::NodeKind::Element {
+                tag: "div".to_owned(),
+            },
+            Vec::new(),
+        );
+        assert_eq!(
+            matches_selector_str(&dom, detached, ":first-child"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, detached, ":last-child"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, detached, ":only-child"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "only"), ":only-child"),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn of_type_and_nth_last_structural_pseudos() {
+        let html = r#"<div id="box">
+            <p id="p1">1</p>
+            <span id="s1">a</span>
+            <p id="p2">2</p>
+            <p id="p3">3</p>
+        </div>"#;
+        let dom = parse_html_chunked(html);
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "p1"), "p:first-of-type"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "p2"), "p:first-of-type"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "p3"), "p:last-of-type"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "s1"), "span:only-of-type"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "p1"), "p:only-of-type"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "s1"), ":only-child"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "p2"), "p:nth-last-child(2)"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "p2"), "p:nth-of-type(2)"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "p1"), "p:nth-last-of-type(3)"),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn lang_pseudo_matches_prefix_and_ancestors() {
+        let html = r#"<div lang="en-GB">
+            <p id="gb">hello</p>
+            <span id="fr" lang="fr">bonjour</span>
+            <em id="none" lang="">?</em>
+        </div>"#;
+        let dom = parse_html_chunked(html);
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "gb"), ":lang(en)"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "gb"), r#":lang("EN-gb")"#),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "gb"), ":lang(e)"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "fr"), ":lang(fr)"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "fr"), ":lang(en)"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "none"), ":lang(en)"),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn enabled_and_disabled_match_form_controls_only() {
+        let html = r#"<div>
+            <div id="plain"></div>
+            <input id="inp-en" type="text" />
+            <input id="inp-dis" type="text" disabled />
+            <button id="btn-en">ok</button>
+            <fieldset disabled>
+                <legend><input id="in-legend" type="text" /></legend>
+                <button id="in-fs">nope</button>
+            </fieldset>
+        </div>"#;
+        let dom = parse_html_chunked(html);
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "plain"), ":enabled"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "plain"), ":disabled"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "inp-en"), ":enabled"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "inp-en"), ":disabled"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "inp-dis"), ":disabled"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "btn-en"), ":enabled"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "in-legend"), ":enabled"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_by_id(&dom, "in-fs"), ":disabled"),
+            Ok(true)
         );
     }
 }

@@ -287,6 +287,10 @@ fn hash_paint_and_text_fields<H: Hasher>(s: &ComputedStyle, h: &mut H) {
     s.font_family.hash(h);
     s.font_weight.hash(h);
     s.font_italic.hash(h);
+    s.white_space.hash(h);
+    s.float.hash(h);
+    s.text_transform.hash(h);
+    s.cursor.hash(h);
     s.webkit_text_security.hash(h);
     s.isolation_isolate.hash(h);
     s.has_transform.hash(h);
@@ -450,6 +454,10 @@ fn paint_and_text_fields_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         && a.font_family == b.font_family
         && a.font_weight == b.font_weight
         && a.font_italic == b.font_italic
+        && a.white_space == b.white_space
+        && a.float == b.float
+        && a.text_transform == b.text_transform
+        && a.cursor == b.cursor
         && a.webkit_text_security == b.webkit_text_security
         && a.isolation_isolate == b.isolation_isolate
         && a.has_transform == b.has_transform
