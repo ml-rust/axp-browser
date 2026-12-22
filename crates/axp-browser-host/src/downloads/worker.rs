@@ -185,9 +185,15 @@ async fn maybe_apply_content_disposition_path(
         cd_filename.clone(),
     );
     let (new_dest, new_part) = spawn_blocking_res(move || {
-        let pair = allocate_unique_part_path(&dir, &name)?;
+        let (new_dest, new_part) = allocate_unique_part_path(&dir, &name)?;
+        if new_dest.parent() != new_part.parent() || new_dest.parent() != old_part.parent() {
+            remove_part_file_if_present(&new_part);
+            return Err(HostError::Storage(
+                "download destination directory mismatch".to_owned(),
+            ));
+        }
         remove_part_file_if_present(&old_part);
-        Ok(pair)
+        Ok((new_dest, new_part))
     })
     .await?;
     let display_name = new_dest
@@ -202,6 +208,37 @@ async fn maybe_apply_content_disposition_path(
         entry.record.part_path = part_path.display().to_string();
     }
     Ok(())
+}
+
+const WRITE_BATCH_BYTES: usize = 256 * 1024;
+
+fn checked_downloaded_bytes(
+    offset: u64,
+    buf_len: usize,
+    chunk_len: usize,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    let total = offset
+        .checked_add(u64::try_from(buf_len).unwrap_or(u64::MAX))
+        .and_then(|v| v.checked_add(u64::try_from(chunk_len).unwrap_or(u64::MAX)))
+        .ok_or_else(|| "download size overflow".to_owned())?;
+    if total > max_bytes {
+        return Err(format!("download size exceeds limit {max_bytes} bytes"));
+    }
+    Ok(total)
+}
+
+async fn flush_buf_if_nonempty(
+    file: std::fs::File,
+    offset: u64,
+    buf: Vec<u8>,
+    max_bytes: u64,
+    part_path: &Path,
+) -> Result<(std::fs::File, u64), String> {
+    if buf.is_empty() {
+        return Ok((file, offset));
+    }
+    write_chunk_blocking(file, buf, offset, max_bytes, part_path).await
 }
 
 async fn flush_and_drop_file(mut file: std::fs::File) {
@@ -266,23 +303,45 @@ async fn stream_response_to_part(
     }
     let open_path = part_path.clone();
     let truncate = meta.truncate;
-    let mut file = match spawn_blocking_res(move || open_part_file(&open_path, truncate)).await {
+    let file = match spawn_blocking_res(move || open_part_file(&open_path, truncate)).await {
         Ok(f) => f,
         Err(err) => return fail_download(ctx, err.to_string(), false).await,
     };
-    let mut offset = meta.offset;
+    let offset = meta.offset;
+    update_progress_metadata(ctx, offset, &meta, 0).await;
+    let Some((file, next_offset)) =
+        pump_download_chunks(ctx, &mut resp, file, offset, &meta, &part_path).await
+    else {
+        return;
+    };
+    finalize_completed_download(ctx, file, &dest_path, &part_path, next_offset, &meta).await;
+}
+
+async fn pump_download_chunks(
+    ctx: &mut TaskContext,
+    resp: &mut StreamingResponse,
+    mut file: std::fs::File,
+    mut offset: u64,
+    meta: &StreamMeta,
+    part_path: &Path,
+) -> Option<(std::fs::File, u64)> {
+    let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BATCH_BYTES);
     let started_at = Instant::now();
     let started_bytes = offset;
     let mut last_emit = Instant::now();
     let mut last_emit_bytes = offset;
     let mut last_persist = Instant::now();
-    update_progress_metadata(ctx, offset, &meta, 0).await;
     loop {
         let chunk_res = tokio::select! {
             biased;
             changed = wait_for_stop(&mut ctx.control_rx) => {
-                flush_and_drop_file(file).await;
-                return handle_stop_signal(ctx, changed, Some(offset), Some(&meta)).await;
+                let (f, next) = match flush_buf_if_nonempty(file, offset, buf, ctx.max_download_bytes, part_path).await {
+                    Ok(pair) => pair,
+                    Err(reason) => { fail_download(ctx, reason, false).await; return None; }
+                };
+                flush_and_drop_file(f).await;
+                handle_stop_signal(ctx, changed, Some(next), Some(meta)).await;
+                return None;
             }
             next = resp.next_chunk() => next,
         };
@@ -291,33 +350,86 @@ async fn stream_response_to_part(
             Ok(None) => break,
             Err(err) => {
                 flush_and_drop_file(file).await;
-                return fail_download(ctx, err.to_string(), false).await;
+                fail_download(ctx, err.to_string(), false).await;
+                return None;
             }
         };
-        match write_chunk_blocking(file, chunk, offset, ctx.max_download_bytes, &part_path).await {
-            Ok((f, next)) => (file, offset) = (f, next),
-            Err(reason) => return fail_download(ctx, reason, false).await,
+        let downloaded = match checked_downloaded_bytes(
+            offset,
+            buf.len(),
+            chunk.len(),
+            ctx.max_download_bytes,
+        ) {
+            Ok(n) => n,
+            Err(reason) => {
+                flush_and_drop_file(file).await;
+                fail_download(ctx, reason, false).await;
+                return None;
+            }
+        };
+        buf.extend_from_slice(&chunk);
+        if buf.len() >= WRITE_BATCH_BYTES {
+            let batch = std::mem::replace(&mut buf, Vec::with_capacity(WRITE_BATCH_BYTES));
+            match write_chunk_blocking(file, batch, offset, ctx.max_download_bytes, part_path).await
+            {
+                Ok((f, next)) => (file, offset) = (f, next),
+                Err(reason) => {
+                    fail_download(ctx, reason, false).await;
+                    return None;
+                }
+            }
         }
-        let speed_bps =
-            compute_speed_bps(offset.saturating_sub(started_bytes), started_at.elapsed());
-        let should_emit = last_emit.elapsed() >= EVENT_THROTTLE_INTERVAL
-            || offset.saturating_sub(last_emit_bytes) >= EVENT_THROTTLE_BYTES;
-        let should_persist = last_persist.elapsed() >= PERSIST_THROTTLE_INTERVAL;
-        if (should_emit || should_persist)
-            && let Some(rec) = update_progress_metadata(ctx, offset, &meta, speed_bps).await
-        {
-            if should_emit {
-                emit_progress_event(&ctx.event_tx, rec.to_progress_event(speed_bps));
-                last_emit = Instant::now();
-                last_emit_bytes = offset;
-            }
-            if should_persist {
-                let _ = persist_upsert(&ctx.store, rec).await;
-                last_persist = Instant::now();
-            }
+        let speed_bps = compute_speed_bps(
+            downloaded.saturating_sub(started_bytes),
+            started_at.elapsed(),
+        );
+        maybe_emit_progress(
+            ctx,
+            downloaded,
+            meta,
+            speed_bps,
+            &mut last_emit,
+            &mut last_emit_bytes,
+            &mut last_persist,
+        )
+        .await;
+    }
+    match flush_buf_if_nonempty(file, offset, buf, ctx.max_download_bytes, part_path).await {
+        Ok(pair) => Some(pair),
+        Err(reason) => {
+            fail_download(ctx, reason, false).await;
+            None
         }
     }
-    finalize_completed_download(ctx, file, &dest_path, &part_path, offset, &meta).await;
+}
+
+async fn maybe_emit_progress(
+    ctx: &mut TaskContext,
+    downloaded: u64,
+    meta: &StreamMeta,
+    speed_bps: u64,
+    last_emit: &mut Instant,
+    last_emit_bytes: &mut u64,
+    last_persist: &mut Instant,
+) {
+    let should_emit = last_emit.elapsed() >= EVENT_THROTTLE_INTERVAL
+        || downloaded.saturating_sub(*last_emit_bytes) >= EVENT_THROTTLE_BYTES;
+    let should_persist = last_persist.elapsed() >= PERSIST_THROTTLE_INTERVAL;
+    if !(should_emit || should_persist) {
+        return;
+    }
+    let Some(rec) = update_progress_metadata(ctx, downloaded, meta, speed_bps).await else {
+        return;
+    };
+    if should_emit {
+        emit_progress_event(&ctx.event_tx, rec.to_progress_event(speed_bps));
+        *last_emit = Instant::now();
+        *last_emit_bytes = downloaded;
+    }
+    if should_persist {
+        let _ = persist_upsert(&ctx.store, rec).await;
+        *last_persist = Instant::now();
+    }
 }
 
 fn write_bounded_chunk(
