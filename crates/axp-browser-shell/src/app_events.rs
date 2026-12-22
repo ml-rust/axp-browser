@@ -1,11 +1,25 @@
 //! Event-dispatch helpers for [`crate::app::ShellApp`] (`user_event`, viewport, and pointer).
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use winit::event::{MouseButton, MouseScrollDelta};
+use winit::event_loop::EventLoopProxy;
 
-use axp_browser_proto::{CrashKind, CrashReport, HostEvent, sanitize_report_url};
+use axp_browser_proto::{
+    CrashKind, CrashReport, HostEvent, ShellControlCommand, sanitize_report_url,
+};
 
+use crate::chrome::{ChromeHitTarget, PixelRect};
 use crate::chrome_permissions::{PendingPermissionPrompt, monotonic_now_ms};
 use crate::daily_data::DownloadEntry;
+use crate::file_dialog::{
+    FileDialogMode, FileDialogRequest, OsFileDialogBackend, spawn_file_dialog,
+};
+use crate::internal_pages::{
+    InternalHitTarget, apply_internal_action, control_command_for_internal_target,
+    hit_test_internal_page,
+};
 use crate::model::ShellState;
 use crate::sideband_bridge::ShellUserEvent;
 
@@ -215,6 +229,18 @@ pub(crate) fn mouse_button_code(button: MouseButton) -> u8 {
     }
 }
 
+/// Whether a left-click on `hit` should dismiss an open profile switcher popover.
+pub(crate) fn is_profile_dismiss_hit(hit: &ChromeHitTarget) -> bool {
+    matches!(
+        hit,
+        ChromeHitTarget::ContentPane { .. }
+            | ChromeHitTarget::Omnibox
+            | ChromeHitTarget::Tab(_)
+            | ChromeHitTarget::ChromeBackground
+            | ChromeHitTarget::TakeoverBanner
+    )
+}
+
 /// Round a finite positive CSS coordinate to `u32`, clamping non-positive/NaN to `0`.
 pub(crate) fn css_coord_u32(v: f32) -> u32 {
     if v.is_finite() && v > 0.0 {
@@ -222,6 +248,49 @@ pub(crate) fn css_coord_u32(v: f32) -> u32 {
     } else {
         0
     }
+}
+
+/// Handle a left-click inside an internal page (`axp://`), returning `(redraw, control_cmd)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_internal_page_click(
+    state: &mut ShellState,
+    content: Option<PixelRect>,
+    cx: f32,
+    cy: f32,
+    active_dialog_request: &mut Option<u64>,
+    next_dialog_request_id: &mut u64,
+    event_loop_proxy: Option<&EventLoopProxy<ShellUserEvent>>,
+) -> (bool, Option<ShellControlCommand>) {
+    let Some(content) = content else {
+        let redraw = state.custom_rule_editor_focused;
+        state.custom_rule_editor_focused = false;
+        return (redraw, None);
+    };
+    let Some(target) = hit_test_internal_page(state, content, cx, cy) else {
+        let redraw = state.custom_rule_editor_focused;
+        state.custom_rule_editor_focused = false;
+        return (redraw, None);
+    };
+    let pick_dir = matches!(target, InternalHitTarget::ChangeDownloadDir);
+    let cmd = control_command_for_internal_target(state, &target);
+    let redraw = apply_internal_action(state, target);
+    if pick_dir
+        && active_dialog_request.is_none()
+        && let Some(proxy) = event_loop_proxy.cloned()
+    {
+        let req_id = *next_dialog_request_id;
+        *next_dialog_request_id = req_id.saturating_add(1);
+        *active_dialog_request = Some(req_id);
+        let default_path = state.settings.download_dir.as_ref().map(PathBuf::from);
+        let req = FileDialogRequest {
+            mode: FileDialogMode::PickDirectory,
+            title: "Choose Download Folder".to_owned(),
+            default_path,
+            filters: Vec::new(),
+        };
+        spawn_file_dialog(Arc::new(OsFileDialogBackend), req_id, req, proxy);
+    }
+    (redraw, cmd)
 }
 
 #[cfg(test)]

@@ -15,8 +15,8 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::app_events::{
-    UserEventOutcome, apply_user_event, compute_viewport_size, css_coord_u32, mouse_button_code,
-    scroll_delta_to_pixels,
+    UserEventOutcome, apply_internal_page_click, apply_user_event, compute_viewport_size,
+    css_coord_u32, is_profile_dismiss_hit, mouse_button_code, scroll_delta_to_pixels,
 };
 use crate::app_input::{
     ChromeClickOutcome, ContextMenuPointerOutcome, apply_chrome_left_click, apply_chrome_wheel,
@@ -35,14 +35,11 @@ use crate::chrome_vector::blit_web_pane;
 use crate::control::{ControlEndpoint, ControlSender};
 use crate::error::ShellError;
 use crate::file_dialog::{
-    FileDialogBackend, FileDialogMode, FileDialogRequest, OsFileDialogBackend,
-    build_fallback_page_html, spawn_file_dialog, write_saved_page_atomic,
+    FileDialogBackend, OsFileDialogBackend, build_fallback_page_html, write_saved_page_atomic,
 };
 use crate::gpu::GpuCompositor;
 use crate::interaction::UiInteractionState;
-use crate::internal_pages::{
-    InternalHitTarget, apply_internal_action, hit_test_internal_page, is_internal_url,
-};
+use crate::internal_pages::is_internal_url;
 use crate::model::ShellState;
 use crate::omnibox::{OmniboxKeyOutcome, blur_omnibox_for_content_click, handle_omnibox_key};
 use crate::rendr_bridge::RendrShellCompositor;
@@ -417,17 +414,7 @@ impl ShellApp {
                 return;
             }
         }
-        if is_left_press
-            && self.state.profile_switcher.open
-            && matches!(
-                hit,
-                ChromeHitTarget::ContentPane { .. }
-                    | ChromeHitTarget::Omnibox
-                    | ChromeHitTarget::Tab(_)
-                    | ChromeHitTarget::ChromeBackground
-                    | ChromeHitTarget::TakeoverBanner
-            )
-        {
+        if is_left_press && self.state.profile_switcher.open && is_profile_dismiss_hit(&hit) {
             self.state.toggle_profile_switcher();
             self.request_redraw_with_chrome();
             return;
@@ -487,41 +474,25 @@ impl ShellApp {
             .is_some_and(|t| is_internal_url(&t.url));
         if is_left_press {
             let mut redraw = blur_omnibox_for_content_click(&mut self.state);
-            if on_internal && let Some(content) = self.last_layout.as_ref().map(|l| l.content) {
+            if on_internal {
                 let (cx, cy) = self.transform.physical_to_css(
                     self.last_pointer_phys.0 as f32,
                     self.last_pointer_phys.1 as f32,
                 );
-                if let Some(target) = hit_test_internal_page(&self.state, content, cx, cy) {
-                    let pick_dir = matches!(target, InternalHitTarget::ChangeDownloadDir);
-                    if let Some(cmd) = crate::internal_pages::control_command_for_internal_target(
-                        &self.state,
-                        &target,
-                    ) {
-                        self.send_control_command(cmd);
-                    }
-                    redraw |= apply_internal_action(&mut self.state, target);
-                    if pick_dir
-                        && self.interaction.active_dialog_request.is_none()
-                        && let Some(proxy) = self.event_loop_proxy.clone()
-                    {
-                        let req_id = self.next_dialog_request_id;
-                        self.next_dialog_request_id = req_id.saturating_add(1);
-                        self.interaction.active_dialog_request = Some(req_id);
-                        let default_path =
-                            self.state.settings.download_dir.as_ref().map(PathBuf::from);
-                        let req = FileDialogRequest {
-                            mode: FileDialogMode::PickDirectory,
-                            title: "Choose Download Folder".to_owned(),
-                            default_path,
-                            filters: Vec::new(),
-                        };
-                        spawn_file_dialog(Arc::new(OsFileDialogBackend), req_id, req, proxy);
-                    }
-                } else if self.state.custom_rule_editor_focused {
-                    self.state.custom_rule_editor_focused = false;
-                    redraw = true;
+                let content = self.last_layout.as_ref().map(|l| l.content);
+                let (r, cmd) = apply_internal_page_click(
+                    &mut self.state,
+                    content,
+                    cx,
+                    cy,
+                    &mut self.interaction.active_dialog_request,
+                    &mut self.next_dialog_request_id,
+                    self.event_loop_proxy.as_ref(),
+                );
+                if let Some(cmd) = cmd {
+                    self.send_control_command(cmd);
                 }
+                redraw |= r;
             } else if self.state.custom_rule_editor_focused {
                 self.state.custom_rule_editor_focused = false;
                 redraw = true;
