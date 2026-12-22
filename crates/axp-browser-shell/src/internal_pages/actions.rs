@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use axp_browser_proto::{
-    BOOKMARKS_URL, BrowserSettings, CRASHES_URL, DOWNLOADS_URL, EXTENSIONS_URL, FilterListKind,
-    HISTORY_URL, LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL, SETTINGS_URL, SearchEngine,
-    SettingsCategory, ShieldMode, ThemePreference, WELCOME_URL, save_settings,
+    BOOKMARKS_URL, BrokenSiteCategory, BrowserSettings, CRASHES_URL, DOWNLOADS_URL, EXTENSIONS_URL,
+    FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL, SETTINGS_URL,
+    SearchEngine, SettingsCategory, ShieldMode, ThemePreference, WELCOME_URL, save_settings,
 };
 
 use crate::chrome::PixelRect;
@@ -119,6 +119,12 @@ pub enum InternalHitTarget {
     RevokeSitePermission(usize),
     /// Clear all stored site permissions.
     ClearSitePermissions,
+    /// Delete a single crash report row by index.
+    DeleteCrashReport(usize),
+    /// Clear all recorded crash reports.
+    ClearCrashReports,
+    /// Select a broken-site issue category on `browsr://report`.
+    SelectReportCategory(BrokenSiteCategory),
 }
 
 /// Return `true` when `url` is a built-in `browsr://` screen rendered by the shell.
@@ -177,17 +183,21 @@ pub fn hit_test_internal_page(
         .map(|hb| hb.target)
 }
 
-/// Apply an [`InternalHitTarget`] action, sync live chrome, and persist settings when `data_dir` is set.
-pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) -> bool {
-    let mut persist = true;
-    let blurred = if !matches!(target, InternalHitTarget::FocusCustomRuleInput)
+fn blur_rule_editor_if_needed(state: &mut ShellState, target: &InternalHitTarget) -> bool {
+    if !matches!(target, InternalHitTarget::FocusCustomRuleInput)
         && state.custom_rule_editor_focused
     {
         state.custom_rule_editor_focused = false;
         true
     } else {
         false
-    };
+    }
+}
+
+/// Apply an [`InternalHitTarget`] action, sync live chrome, and persist settings when `data_dir` is set.
+pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) -> bool {
+    let mut persist = true;
+    let blurred = blur_rule_editor_if_needed(state, &target);
     match target {
         InternalHitTarget::StartBrowsing => {
             state.settings.onboarding_completed = true;
@@ -253,6 +263,14 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
                 return blurred;
             }
         }
+        InternalHitTarget::DeleteCrashReport(_)
+        | InternalHitTarget::ClearCrashReports
+        | InternalHitTarget::SelectReportCategory(_) => {
+            if !apply_diagnostics_action(state, target) {
+                return blurred;
+            }
+            persist = false;
+        }
         other => apply_settings_action(state, other),
     }
     state.sync_from_settings();
@@ -302,6 +320,32 @@ fn apply_settings_action(state: &mut ShellState, target: InternalHitTarget) {
             state.settings.ask_download_location = !state.settings.ask_download_location;
         }
         _ => {}
+    }
+}
+
+fn apply_diagnostics_action(state: &mut ShellState, target: InternalHitTarget) -> bool {
+    match target {
+        InternalHitTarget::DeleteCrashReport(idx) => {
+            if idx < state.crash_reports.len() {
+                state.crash_reports.remove(idx);
+                true
+            } else {
+                false
+            }
+        }
+        InternalHitTarget::ClearCrashReports => {
+            if !state.crash_reports.is_empty() {
+                state.crash_reports.clear();
+                true
+            } else {
+                false
+            }
+        }
+        InternalHitTarget::SelectReportCategory(cat) => {
+            state.report_site_category = cat;
+            true
+        }
+        _ => false,
     }
 }
 

@@ -2,7 +2,7 @@
 
 use winit::event::{MouseButton, MouseScrollDelta};
 
-use axp_browser_proto::HostEvent;
+use axp_browser_proto::{CrashKind, CrashReport, HostEvent, sanitize_report_url};
 
 use crate::chrome_permissions::{PendingPermissionPrompt, monotonic_now_ms};
 use crate::daily_data::DownloadEntry;
@@ -10,6 +10,7 @@ use crate::model::ShellState;
 use crate::sideband_bridge::ShellUserEvent;
 
 const MAX_DOWNLOAD_ENTRIES: usize = 500;
+const MAX_CRASH_REPORTS: usize = 20;
 
 /// Follow-up action requested after handling a [`ShellUserEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,55 +54,7 @@ pub(crate) fn apply_user_event(
             }
             UserEventOutcome::CompositeAndRedraw
         }
-        ShellUserEvent::HostEvent(host_event) => match host_event {
-            HostEvent::DownloadUpdated(ev) => {
-                let entry = DownloadEntry::from_progress_event(&ev);
-                if let Some(existing) = state.downloads.iter_mut().find(|d| d.id == ev.id) {
-                    *existing = entry;
-                } else {
-                    state.downloads.push(entry);
-                    if state.downloads.len() > MAX_DOWNLOAD_ENTRIES {
-                        let excess = state.downloads.len() - MAX_DOWNLOAD_ENTRIES;
-                        state.downloads.drain(0..excess);
-                    }
-                }
-                *chrome_dirty = true;
-                UserEventOutcome::CompositeAndRedraw
-            }
-            HostEvent::PermissionRequested {
-                request_id,
-                tab_id,
-                origin,
-                top_site,
-                kind,
-            } => {
-                state.permissions.push(PendingPermissionPrompt {
-                    request_id,
-                    tab_id,
-                    origin,
-                    top_site,
-                    kind,
-                    shown_at_ms: monotonic_now_ms(),
-                });
-                *chrome_dirty = true;
-                UserEventOutcome::CompositeAndRedraw
-            }
-            HostEvent::PermissionCanceled { request_id, .. } => {
-                state.permissions.cancel_by_id(&request_id);
-                *chrome_dirty = true;
-                UserEventOutcome::CompositeAndRedraw
-            }
-            HostEvent::AutoplayBlocked {
-                tab_id,
-                top_site,
-                origin,
-            } => {
-                state.autoplay_blocked = Some((tab_id, top_site, origin));
-                *chrome_dirty = true;
-                UserEventOutcome::CompositeAndRedraw
-            }
-            _ => UserEventOutcome::None,
-        },
+        ShellUserEvent::HostEvent(host_event) => apply_host_event(host_event, state, chrome_dirty),
         ShellUserEvent::FileDialogResult { request_id, path } => {
             if *active_dialog_request == Some(request_id) {
                 *active_dialog_request = None;
@@ -115,6 +68,108 @@ pub(crate) fn apply_user_event(
         }
         ShellUserEvent::Disconnected(_reason) => UserEventOutcome::Disconnected,
     }
+}
+
+fn apply_host_event(
+    host_event: HostEvent,
+    state: &mut ShellState,
+    chrome_dirty: &mut bool,
+) -> UserEventOutcome {
+    match host_event {
+        HostEvent::DownloadUpdated(ev) => {
+            let entry = DownloadEntry::from_progress_event(&ev);
+            if let Some(existing) = state.downloads.iter_mut().find(|d| d.id == ev.id) {
+                *existing = entry;
+            } else {
+                state.downloads.push(entry);
+                if state.downloads.len() > MAX_DOWNLOAD_ENTRIES {
+                    let excess = state.downloads.len() - MAX_DOWNLOAD_ENTRIES;
+                    state.downloads.drain(0..excess);
+                }
+            }
+            *chrome_dirty = true;
+            UserEventOutcome::CompositeAndRedraw
+        }
+        HostEvent::PermissionRequested {
+            request_id,
+            tab_id,
+            origin,
+            top_site,
+            kind,
+        } => {
+            state.permissions.push(PendingPermissionPrompt {
+                request_id,
+                tab_id,
+                origin,
+                top_site,
+                kind,
+                shown_at_ms: monotonic_now_ms(),
+            });
+            *chrome_dirty = true;
+            UserEventOutcome::CompositeAndRedraw
+        }
+        HostEvent::PermissionCanceled { request_id, .. } => {
+            state.permissions.cancel_by_id(&request_id);
+            *chrome_dirty = true;
+            UserEventOutcome::CompositeAndRedraw
+        }
+        HostEvent::AutoplayBlocked {
+            tab_id,
+            top_site,
+            origin,
+        } => {
+            state.autoplay_blocked = Some((tab_id, top_site, origin));
+            *chrome_dirty = true;
+            UserEventOutcome::CompositeAndRedraw
+        }
+        HostEvent::RendererCrashed {
+            tab_id,
+            report_id,
+            crash_count,
+            can_auto_restart,
+        } => {
+            record_renderer_crash(state, tab_id, report_id, crash_count, can_auto_restart);
+            *chrome_dirty = true;
+            UserEventOutcome::CompositeAndRedraw
+        }
+        _ => UserEventOutcome::None,
+    }
+}
+
+fn record_renderer_crash(
+    state: &mut ShellState,
+    tab_id: u64,
+    report_id: String,
+    crash_count: u64,
+    can_auto_restart: bool,
+) {
+    let sanitized_url = state
+        .active_workspace()
+        .and_then(|ws| ws.tabs.iter().find(|t| t.tab_id == tab_id))
+        .and_then(|t| sanitize_report_url(&t.url));
+    let restart_note = if can_auto_restart {
+        "auto-restart available"
+    } else {
+        "manual reload required"
+    };
+    state.crash_reports.insert(
+        0,
+        CrashReport {
+            report_id,
+            timestamp_ms: monotonic_now_ms(),
+            kind: CrashKind::RendererExit {
+                exit_code: None,
+                signal: None,
+            },
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            message: format!(
+                "Renderer crashed on tab {tab_id} (count {crash_count}; {restart_note})"
+            ),
+            renderer_slot: Some(tab_id),
+            sanitized_url,
+        },
+    );
+    state.crash_reports.truncate(MAX_CRASH_REPORTS);
 }
 
 /// Convert physical window dimensions to CSS pixels using `scale`.

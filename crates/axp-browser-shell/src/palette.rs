@@ -1,5 +1,7 @@
 //! Command palette overlay state and case-insensitive fuzzy matcher.
 
+use axp_browser_proto::{REPORT_SITE_URL, sanitize_report_url};
+
 use crate::model::ShellState;
 
 /// Entry displayed inside the command palette.
@@ -77,6 +79,11 @@ impl CommandPalette {
                 label: "Focus Omnibox".to_owned(),
                 detail: "Ctrl+L".to_owned(),
             },
+            PaletteEntry {
+                kind: "command",
+                label: "Report Broken Site".to_owned(),
+                detail: "Open redacted compatibility report".to_owned(),
+            },
         ];
 
         for profile in &state.profiles {
@@ -103,5 +110,42 @@ impl CommandPalette {
                     || Self::fuzzy_matches(&self.query, &entry.detail)
             })
             .collect()
+    }
+}
+
+impl ShellState {
+    /// Capture a sanitized URL from the active tab and open `browsr://report`.
+    pub fn open_report_broken_site(&mut self) {
+        self.report_site_url = self.active_tab().and_then(|t| sanitize_report_url(&t.url));
+        self.open_tab("Report Broken Site", REPORT_SITE_URL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_matches_report_broken_site_and_redacts_url() {
+        let mut state = ShellState::new(
+            "default",
+            Some("https://user:secret@example.com/path/page?token=123#frag"),
+        );
+        state.command_palette.query = "report broken".to_owned();
+        let hits = state.command_palette.matching_entries(&state);
+        assert!(
+            hits.iter()
+                .any(|e| e.kind == "command" && e.label == "Report Broken Site")
+        );
+
+        state.open_report_broken_site();
+        assert_eq!(
+            state.report_site_url.as_deref(),
+            Some("https://example.com/path/page")
+        );
+        assert_eq!(
+            state.active_tab().map(|t| t.url.as_str()),
+            Some(REPORT_SITE_URL)
+        );
     }
 }

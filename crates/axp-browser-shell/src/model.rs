@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use axp_browser_proto::{BrowserSettings, ExtensionEntry, SettingsCategory, WELCOME_URL};
+use axp_browser_proto::{
+    BrokenSiteCategory, BrowserSettings, CrashReport, ExtensionEntry, SettingsCategory, WELCOME_URL,
+};
 
 use crate::{
     ai_drawer::AiDrawerState,
@@ -416,6 +418,12 @@ pub struct ShellState {
     pub autoplay_blocked: Option<(u64, String, String)>,
     /// Persisted site permission rows rendered on `browsr://settings`.
     pub stored_permissions: Vec<StoredPermissionRow>,
+    /// Crash report summaries recorded from host crash events.
+    pub crash_reports: Vec<CrashReport>,
+    /// Selected issue category on `browsr://report`.
+    pub report_site_category: BrokenSiteCategory,
+    /// Pre-filled sanitized URL preview on `browsr://report`.
+    pub report_site_url: Option<String>,
     next_tab_id: u64,
 }
 
@@ -503,6 +511,9 @@ impl ShellState {
             permissions: PermissionQueue::new(),
             autoplay_blocked: None,
             stored_permissions: Vec::new(),
+            crash_reports: Vec::new(),
+            report_site_category: BrokenSiteCategory::Layout,
+            report_site_url: None,
             next_tab_id: 2,
         };
         state.sync_from_settings();

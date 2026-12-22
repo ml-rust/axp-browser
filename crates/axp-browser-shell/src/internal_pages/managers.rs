@@ -36,67 +36,19 @@ pub(super) fn build_manager_scene(
         DOWNLOADS_URL => build_downloads_scene(painter, scene, state, rect, palette, accent),
         PASSWORDS_URL => build_passwords_scene(painter, scene, state, rect, palette, accent),
         EXTENSIONS_URL => build_extensions_scene(painter, scene, state, rect, palette, accent),
-        CRASHES_URL => build_placeholder_scene(
-            painter,
-            scene,
-            rect,
-            palette,
-            accent,
-            "Crash Reports",
-            "Local crash reports and diagnostic status.",
-            "No crash reports",
-            "Crash reporting UI will be available in a future update.",
-        ),
-        REPORT_SITE_URL => build_placeholder_scene(
-            painter,
-            scene,
-            rect,
-            palette,
-            accent,
-            "Report Broken Site",
-            "Share sanitized compatibility details for a broken page.",
-            "Reporting unavailable",
-            "Broken-site reporting UI will be available in a future update.",
-        ),
+        CRASHES_URL => {
+            super::diagnostics_pages::build_crashes_scene(
+                painter, scene, state, rect, palette, accent,
+            );
+        }
+        REPORT_SITE_URL => {
+            super::diagnostics_pages::build_report_site_scene(
+                painter, scene, state, rect, palette, accent,
+            );
+        }
         _ => return false,
     }
     true
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_placeholder_scene(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    rect: PixelRect,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-    title: &str,
-    subtitle: &str,
-    empty_title: &str,
-    empty_subtitle: &str,
-) {
-    let (x, y, w) = page_header(
-        painter.as_deref_mut(),
-        scene,
-        rect,
-        palette,
-        accent,
-        title,
-        subtitle,
-    );
-    draw_empty_card(
-        painter,
-        scene,
-        PixelRect {
-            x,
-            y,
-            width: w,
-            height: 76,
-        },
-        palette,
-        empty_title,
-        empty_subtitle,
-    );
 }
 
 pub(super) fn build_bookmarks_scene(
@@ -533,7 +485,7 @@ fn draw_extension_row(
     scene.hit(pill_rect, InternalHitTarget::ToggleExtensionEnabled(idx));
 }
 
-fn page_header(
+pub(super) fn page_header(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     rect: PixelRect,
@@ -569,7 +521,7 @@ fn page_header(
     (x, y.saturating_add(54), w)
 }
 
-fn draw_empty_card(
+pub(super) fn draw_empty_card(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     rect: PixelRect,
