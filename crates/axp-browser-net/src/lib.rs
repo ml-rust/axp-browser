@@ -13,6 +13,7 @@ mod client_http;
 mod client_pool;
 mod client_privacy;
 mod client_proxy;
+mod client_stream;
 mod client_tls;
 mod content_encoding;
 mod cookies;
@@ -45,6 +46,7 @@ pub use byte_range::{
 pub use client::{
     DEFAULT_USER_AGENT, NetworkClient, NetworkClientConfig, NetworkRequest, NetworkResponse,
 };
+pub use client_stream::StreamingResponse;
 pub use content_encoding::{
     ContentEncoding, DEFAULT_ACCEPT_ENCODING, decode_response_headers_and_body, decompress_body,
     parse_content_encoding,

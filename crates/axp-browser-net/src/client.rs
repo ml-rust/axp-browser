@@ -141,20 +141,20 @@ pub struct NetworkResponse {
 /// Open-web HTTP/1.1 + HTTP/2 + TLS client with pinned single-resolution SSRF dialing.
 #[derive(Debug, Clone)]
 pub struct NetworkClient {
-    config: NetworkClientConfig,
-    proxy: Option<ProxyConfig>,
+    pub(crate) config: NetworkClientConfig,
+    pub(crate) proxy: Option<ProxyConfig>,
     root_store: Arc<RootCertStore>,
-    tls_config: Arc<rustls::ClientConfig>,
-    http1_only_tls_config: Arc<rustls::ClientConfig>,
-    cookie_jar: Option<Arc<Mutex<CookieJar>>>,
-    shield_mode: ShieldMode,
-    filter_engine: Option<Arc<FilterEngine>>,
-    hsts_store: Option<Arc<Mutex<HstsStore>>>,
+    pub(crate) tls_config: Arc<rustls::ClientConfig>,
+    pub(crate) http1_only_tls_config: Arc<rustls::ClientConfig>,
+    pub(crate) cookie_jar: Option<Arc<Mutex<CookieJar>>>,
+    pub(crate) shield_mode: ShieldMode,
+    pub(crate) filter_engine: Option<Arc<FilterEngine>>,
+    pub(crate) hsts_store: Option<Arc<Mutex<HstsStore>>>,
     http_cache: Option<Arc<Mutex<HttpCache>>>,
     http3_enabled: bool,
     alt_svc: Arc<Mutex<AltSvcStore>>,
     h3_client: Option<Arc<H3Client>>,
-    h2_pool: Arc<H2Pool>,
+    pub(crate) h2_pool: Arc<H2Pool>,
     singleflight: Arc<SingleFlight<NetworkResponse>>,
 }
 
@@ -484,7 +484,7 @@ impl NetworkClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare_next_hop(
+    pub(crate) fn prepare_next_hop(
         &self,
         current: &TargetUrl,
         location: &str,
@@ -514,7 +514,11 @@ impl NetworkClient {
         Ok(next_target)
     }
 
-    fn request_options(&self, is_http2: bool, use_absolute_uri: bool) -> RequestOptions<'_> {
+    pub(crate) fn request_options(
+        &self,
+        is_http2: bool,
+        use_absolute_uri: bool,
+    ) -> RequestOptions<'_> {
         RequestOptions {
             default_user_agent: &self.config.user_agent,
             is_http2,
@@ -682,7 +686,7 @@ impl NetworkClient {
         Ok((status, resp_headers, resp_body, None))
     }
 
-    fn headers_with_jar_cookies(
+    pub(crate) fn headers_with_jar_cookies(
         &self,
         target: &TargetUrl,
         cookie_context: Option<&(String, String)>,
@@ -717,7 +721,7 @@ impl NetworkClient {
         hop_headers
     }
 
-    fn store_response_cookies(
+    pub(crate) fn store_response_cookies(
         &self,
         target: &TargetUrl,
         cookie_context: Option<&(String, String)>,
@@ -761,7 +765,7 @@ fn cached_network_response(
     }
 }
 
-fn redirect_location(status: u16, resp_headers: &[(String, String)]) -> Option<String> {
+pub(crate) fn redirect_location(status: u16, resp_headers: &[(String, String)]) -> Option<String> {
     if is_redirect_status(status) {
         find_header_value(resp_headers, "location").map(ToOwned::to_owned)
     } else {

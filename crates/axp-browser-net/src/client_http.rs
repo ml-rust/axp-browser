@@ -315,7 +315,7 @@ where
     Ok((status, headers, body, sender))
 }
 
-fn collect_response_headers(map: &HeaderMap) -> Vec<(String, String)> {
+pub(crate) fn collect_response_headers(map: &HeaderMap) -> Vec<(String, String)> {
     map.iter()
         .filter_map(|(name, value)| {
             value
