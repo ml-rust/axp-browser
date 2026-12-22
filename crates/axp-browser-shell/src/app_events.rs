@@ -4,6 +4,7 @@ use winit::event::{MouseButton, MouseScrollDelta};
 
 use axp_browser_proto::HostEvent;
 
+use crate::chrome_permissions::{PendingPermissionPrompt, monotonic_now_ms};
 use crate::daily_data::DownloadEntry;
 use crate::model::ShellState;
 use crate::sideband_bridge::ShellUserEvent;
@@ -52,8 +53,8 @@ pub(crate) fn apply_user_event(
             }
             UserEventOutcome::CompositeAndRedraw
         }
-        ShellUserEvent::HostEvent(host_event) => {
-            if let HostEvent::DownloadUpdated(ev) = host_event {
+        ShellUserEvent::HostEvent(host_event) => match host_event {
+            HostEvent::DownloadUpdated(ev) => {
                 let entry = DownloadEntry::from_progress_event(&ev);
                 if let Some(existing) = state.downloads.iter_mut().find(|d| d.id == ev.id) {
                     *existing = entry;
@@ -65,10 +66,42 @@ pub(crate) fn apply_user_event(
                     }
                 }
                 *chrome_dirty = true;
-                return UserEventOutcome::CompositeAndRedraw;
+                UserEventOutcome::CompositeAndRedraw
             }
-            UserEventOutcome::None
-        }
+            HostEvent::PermissionRequested {
+                request_id,
+                tab_id,
+                origin,
+                top_site,
+                kind,
+            } => {
+                state.permissions.push(PendingPermissionPrompt {
+                    request_id,
+                    tab_id,
+                    origin,
+                    top_site,
+                    kind,
+                    shown_at_ms: monotonic_now_ms(),
+                });
+                *chrome_dirty = true;
+                UserEventOutcome::CompositeAndRedraw
+            }
+            HostEvent::PermissionCanceled { request_id, .. } => {
+                state.permissions.cancel_by_id(&request_id);
+                *chrome_dirty = true;
+                UserEventOutcome::CompositeAndRedraw
+            }
+            HostEvent::AutoplayBlocked {
+                tab_id,
+                top_site,
+                origin,
+            } => {
+                state.autoplay_blocked = Some((tab_id, top_site, origin));
+                *chrome_dirty = true;
+                UserEventOutcome::CompositeAndRedraw
+            }
+            _ => UserEventOutcome::None,
+        },
         ShellUserEvent::FileDialogResult { request_id, path } => {
             if *active_dialog_request == Some(request_id) {
                 *active_dialog_request = None;

@@ -2,6 +2,7 @@
 
 mod actions;
 mod managers;
+mod privacy_panel;
 mod render;
 mod sync_settings;
 mod welcome;

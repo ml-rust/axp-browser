@@ -10,6 +10,7 @@ use crate::{
     ai_drawer::AiDrawerState,
     bookmarks::BookmarkEntry,
     chrome::PixelRect,
+    chrome_permissions::{PermissionQueue, StoredPermissionRow},
     context_menu::ContextMenuState,
     daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry},
     devtools::DevToolsState,
@@ -409,6 +410,12 @@ pub struct ShellState {
     pub sync_ui: SyncSettingsUiState,
     /// Right-click context menu overlay state.
     pub context_menu: ContextMenuState,
+    /// Pending human permission prompt queue across tabs.
+    pub permissions: PermissionQueue,
+    /// Most recent blocked autoplay notification `(tab_id, top_site, origin)`.
+    pub autoplay_blocked: Option<(u64, String, String)>,
+    /// Persisted site permission rows rendered on `browsr://settings`.
+    pub stored_permissions: Vec<StoredPermissionRow>,
     next_tab_id: u64,
 }
 
@@ -493,6 +500,9 @@ impl ShellState {
             ai_drawer: AiDrawerState::new(),
             sync_ui: SyncSettingsUiState::default(),
             context_menu: ContextMenuState::default(),
+            permissions: PermissionQueue::new(),
+            autoplay_blocked: None,
+            stored_permissions: Vec::new(),
             next_tab_id: 2,
         };
         state.sync_from_settings();

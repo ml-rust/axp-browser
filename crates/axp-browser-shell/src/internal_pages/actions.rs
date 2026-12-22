@@ -115,6 +115,10 @@ pub enum InternalHitTarget {
     ChangeDownloadDir,
     /// Toggle asking where to save each downloaded file.
     ToggleAskDownloadLocation,
+    /// Revoke a single stored site permission row by index.
+    RevokeSitePermission(usize),
+    /// Clear all stored site permissions.
+    ClearSitePermissions,
 }
 
 /// Return `true` when `url` is a built-in `browsr://` screen rendered by the shell.
@@ -232,6 +236,22 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
         }
         InternalHitTarget::ChangeDownloadDir => {
             persist = false;
+        }
+        InternalHitTarget::RevokeSitePermission(idx) => {
+            if idx < state.stored_permissions.len() {
+                state.stored_permissions.remove(idx);
+                persist = false;
+            } else {
+                return blurred;
+            }
+        }
+        InternalHitTarget::ClearSitePermissions => {
+            if !state.stored_permissions.is_empty() {
+                state.stored_permissions.clear();
+                persist = false;
+            } else {
+                return blurred;
+            }
         }
         other => apply_settings_action(state, other),
     }
