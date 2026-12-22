@@ -34,7 +34,7 @@ struct WebGlProtoCache {
     gl1_ctor: Option<Handle>,
     gl2_ctor: Option<Handle>,
     proto: Option<Handle>,
-    contexts: HashMap<(u32, u32), Handle>,
+    contexts: HashMap<(Option<u32>, u32, u32), Handle>,
 }
 
 impl HostData for WebGlProtoCache {
@@ -61,11 +61,12 @@ impl HostData for WebGlProtoCache {
 
 #[derive(Default)]
 struct WebGl2Store {
-    surfaces: HashMap<(u32, u32), WebGl2Context>,
+    surfaces: HashMap<(Option<u32>, u32, u32), WebGl2Context>,
 }
 
 #[derive(Clone)]
 struct WebGl2CtxHandle {
+    doc_id: Option<u32>,
     slot: u32,
     generation: u32,
 }
@@ -124,8 +125,21 @@ pub(super) fn install_webgl2_store(vm: &mut Vm) {
     let _ = ensure_webgl_globals(vm);
 }
 
-pub(super) fn has_webgl2_context(vm: &Vm, slot: u32, generation: u32) -> bool {
-    get_vm_data::<WebGl2Store>(vm).is_some_and(|s| s.surfaces.contains_key(&(slot, generation)))
+pub(super) fn has_webgl2_context(vm: &Vm, doc_id: Option<u32>, slot: u32, generation: u32) -> bool {
+    get_vm_data::<WebGl2Store>(vm)
+        .is_some_and(|s| s.surfaces.contains_key(&(doc_id, slot, generation)))
+}
+
+/// Evict cached WebGL contexts and pixel surfaces belonging to child iframe `doc_id`.
+pub(super) fn evict_doc_webgl2_contexts(vm: &mut Vm, doc_id: u32) {
+    if let Some(root) = get_vm_data::<WebGlProtoCacheRoot>(vm).map(|r| r.0)
+        && let Some(cache) = vm.host_data_mut::<WebGlProtoCache>(root)
+    {
+        cache.contexts.retain(|&(d, _, _), _| d != Some(doc_id));
+    }
+    if let Some(store) = get_vm_data_mut::<WebGl2Store>(vm) {
+        store.surfaces.retain(|&(d, _, _), _| d != Some(doc_id));
+    }
 }
 
 /// Snapshot all allocated WebGL2 RGBA8 buffers keyed by DOM slot index.
@@ -134,8 +148,10 @@ pub(super) fn snapshot_webgl2_frames(vm: &Vm) -> HashMap<u32, (u32, u32, Vec<u8>
         return HashMap::new();
     };
     let mut frames = HashMap::new();
-    for (&(slot, _gen), gl) in &store.surfaces {
-        if let Some(frame) = gl.snapshot_rgba() {
+    for (&(doc_id, slot, _gen), gl) in &store.surfaces {
+        if doc_id.is_none()
+            && let Some(frame) = gl.snapshot_rgba()
+        {
             frames.insert(slot, frame);
         }
     }
@@ -145,12 +161,11 @@ pub(super) fn snapshot_webgl2_frames(vm: &Vm) -> HashMap<u32, (u32, u32, Vec<u8>
 pub(super) fn get_webgl2_context(
     vm: &mut Vm,
     canvas_val: JsValue,
-    slot: u32,
-    generation: u32,
+    key: (Option<u32>, u32, u32),
     width: u32,
     height: u32,
 ) -> EcmaResult<JsValue> {
-    let key = (slot, generation);
+    let (doc_id, slot, generation) = key;
     let store = get_vm_data_mut::<WebGl2Store>(vm)
         .ok_or_else(|| type_error("WebGL2 store not initialized"))?;
     if !store.surfaces.contains_key(&key) {
@@ -177,7 +192,15 @@ pub(super) fn get_webgl2_context(
     let proto = vm
         .host_data::<WebGlProtoCache>(holder)
         .and_then(|c| c.proto);
-    let obj = install_host_data_object(vm, proto, WebGl2CtxHandle { slot, generation })?;
+    let obj = install_host_data_object(
+        vm,
+        proto,
+        WebGl2CtxHandle {
+            doc_id,
+            slot,
+            generation,
+        },
+    )?;
     define_readonly_prop(vm, obj, "canvas", canvas_val)?;
     define_readonly_prop(vm, obj, "drawingBufferWidth", js_num(f64::from(width)))?;
     define_readonly_prop(vm, obj, "drawingBufferHeight", js_num(f64::from(height)))?;
@@ -250,7 +273,7 @@ pub(super) fn with_gl_mut<R>(
 ) -> EcmaResult<R> {
     let handle = get_this_data::<WebGl2CtxHandle>(vm, this)
         .ok_or_else(|| type_error("invalid WebGL2RenderingContext"))?;
-    let key = (handle.slot, handle.generation);
+    let key = (handle.doc_id, handle.slot, handle.generation);
     let store = get_vm_data_mut::<WebGl2Store>(vm)
         .ok_or_else(|| type_error("WebGL2 store not initialized"))?;
     let gl = store
@@ -785,7 +808,7 @@ mod tests {
     fn exposes_webgl_constructors_and_instanceof() -> EcmaResult<()> {
         let mut realm = setup_webgl_realm()?;
         let canvas = JsValue::from_handle(alloc_object(realm.vm_mut())?);
-        let gl = get_webgl2_context(realm.vm_mut(), canvas, 1, 1, 64, 32)?;
+        let gl = get_webgl2_context(realm.vm_mut(), canvas, (None, 1, 1), 64, 32)?;
         realm.vm_mut().set_global("__gl", gl);
         let ok = realm.eval(
             "typeof window.WebGLRenderingContext === 'function' \

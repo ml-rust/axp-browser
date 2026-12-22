@@ -21,6 +21,21 @@ struct FormControlState {
     template_fragments: HashMap<(Option<u32>, u32, u32), ElementHandle>,
 }
 
+/// Evict cached `<template>` fragments and custom validity messages for child iframe `doc_id`.
+pub(crate) fn evict_doc_form_control_state(vm: &mut Vm, doc_id: u32) {
+    if let Some(st) = get_vm_data_mut::<FormControlState>(vm) {
+        st.template_fragments.retain(|k, _| k.0 != Some(doc_id));
+        st.custom_validity.retain(|k, _| k.0 != Some(doc_id));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn form_control_state_counts(vm: &Vm) -> (usize, usize) {
+    get_vm_data::<FormControlState>(vm).map_or((0, 0), |s| {
+        (s.template_fragments.len(), s.custom_validity.len())
+    })
+}
+
 /// Install template, form validation, image, and table APIs on `el_proto`.
 pub(crate) fn install_forms_media_table_apis(vm: &mut Vm, el_proto: Handle) -> EcmaResult<()> {
     set_vm_data(vm, FormControlState::default());

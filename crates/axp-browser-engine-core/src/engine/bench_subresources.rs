@@ -101,6 +101,33 @@ fn current_scan_epoch(frame: &FrameState) -> SubresourceScanEpoch {
     }
 }
 
+fn parse_iframe_seen_key(key: &str) -> Option<(u32, u32)> {
+    let rest = key.strip_prefix("iframe:")?;
+    let (slot_str, rest) = rest.split_once(':')?;
+    let (gen_str, _) = rest.split_once(':')?;
+    Some((slot_str.parse().ok()?, gen_str.parse().ok()?))
+}
+
+fn prune_stale_iframe_seen_urls(frame: &mut FrameState) {
+    let dom = &frame.dom;
+    let child_frames = &frame.child_frames;
+    let pending_iframes = &frame.pending_iframes;
+    frame.seen_subresource_urls.retain(|key| {
+        let Some((slot, generation)) = parse_iframe_seen_key(key) else {
+            return true;
+        };
+        child_frames
+            .get(&slot)
+            .is_some_and(|c| c.generation == generation)
+            || pending_iframes
+                .get(&slot)
+                .is_some_and(|p| p.generation == generation)
+            || dom.get_checked(slot, generation).is_some_and(|n| {
+                n.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")) && dom.is_connected(slot)
+            })
+    });
+}
+
 /// Scan the live DOM tree (skipping inert `<template>` subtrees and `<script nomodule>`)
 /// for any newly added `<script src>` or `<iframe src>` elements not yet seen.
 pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hints: usize) {
@@ -113,6 +140,7 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
     if unchanged {
         return;
     }
+    prune_stale_iframe_seen_urls(frame);
     let mut newly_found = Vec::new();
     let mut stack = vec![frame.dom.document_slot()];
     let mut visited = 0usize;

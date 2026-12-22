@@ -750,6 +750,7 @@ fn replace_child_frame_dom(
 ) -> EcmaResult<usize> {
     crate::js::iframe_globals::cleanup_child_frame_state(vm, doc_id);
     with_bridge(vm, |st| {
+        st.dom_indices.remove(&Some(doc_id));
         if let Some(g) = ensure_gen {
             let _ = ensure_child_frame_doc(st, doc_id, g);
         }
@@ -778,15 +779,11 @@ pub(crate) fn reset_iframe_for_src(
     value: &str,
 ) -> EcmaResult<()> {
     let max_bytes = replace_child_frame_dom(vm, doc_id, None, value, SlabDom::new(), false)?;
-    crate::js::iframe_globals::restore_child_owned_globals(vm, doc_id);
-    let _ = vm.evict_modules_with_prefix(&format!("axp-frame://{doc_id}/"));
     if let Some(store) = child_window_store_mut(vm) {
         store.executed_script_counts.remove(&(doc_id, generation));
         store.listeners.remove(&(doc_id, generation));
-        store.windows.remove(&doc_id);
-        store.window_proxies.remove(&doc_id);
-        store.documents.remove(&doc_id);
     }
+    let _ = vm.collect_garbage();
     if value
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))

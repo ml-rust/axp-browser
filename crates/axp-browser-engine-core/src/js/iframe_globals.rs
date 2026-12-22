@@ -7,6 +7,7 @@ use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyDescriptor, PropertyKind, Vm};
 
 use crate::dom::SlabDom;
+use crate::js::blob::evict_doc_blobs;
 use crate::js::class_list::evict_doc_class_lists;
 use crate::js::cssom_sheet::cleanup_doc_cssom;
 use crate::js::dom_bridge::with_bridge;
@@ -18,7 +19,9 @@ use crate::js::dom_extras::{
 use crate::js::ecmar_rt::{evict_wrappers_where, get_prop, get_vm_data, js_undef, set_vm_data};
 use crate::js::events::remove_doc_listeners;
 use crate::js::fetch_api::cancel_doc_fetches;
-use crate::js::focus_forms::cancel_doc_idle_callbacks;
+use crate::js::focus_forms::{
+    cancel_doc_idle_callbacks, evict_doc_focus, evict_doc_form_control_state, evict_doc_selection,
+};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{
     child_window_store_mut, ensure_child_frame_doc, get_or_create_child_document,
@@ -31,39 +34,11 @@ use crate::js::web_std::{cancel_doc_raf_and_microtasks, evict_doc_canvas_context
 
 const MAX_REMOVED_SCAN_NODES: usize = 65_536;
 const PRISTINE_PROTOTYPES_GLOBAL: &str = "__axp_pristine_prototypes";
-const PRISTINE_PROTO_CTORS: &[&str] = &[
-    "Object",
-    "Function",
-    "Array",
-    "String",
-    "Number",
-    "Boolean",
-    "Error",
-    "RegExp",
-    "Date",
-    "Map",
-    "Set",
-    "EventTarget",
-    "Node",
-    "Element",
-    "HTMLElement",
-    "Document",
-    "Window",
-    "CharacterData",
-    "Text",
-    "DocumentFragment",
-    "ShadowRoot",
-    "Event",
-    "CustomEvent",
-    "Promise",
-    "XMLHttpRequest",
-    "MutationObserver",
-    "ResizeObserver",
-    "IntersectionObserver",
-    "AbortSignal",
-    "MessagePort",
-    "WebSocket",
-];
+const PRISTINE_PROTO_CTORS: &str = "\
+    Object Function Array String Number Boolean Error RegExp Date Map Set \
+    EventTarget Node Element HTMLElement Document Window CharacterData Text \
+    DocumentFragment ShadowRoot Event CustomEvent Promise XMLHttpRequest \
+    MutationObserver ResizeObserver IntersectionObserver AbortSignal MessagePort WebSocket";
 
 const PRISTINE_STATIC_PROPS: &[(&str, &str)] = &[
     ("Date", "now parse UTC"),
@@ -151,8 +126,8 @@ impl HostData for PristinePrototypes {
 /// Capture GC-rooted snapshots of intrinsic DOM and Web API prototypes before page scripts run.
 pub(crate) fn snapshot_pristine_prototypes(vm: &mut Vm) -> EcmaResult<()> {
     let mut seen = HashSet::new();
-    let mut entries = Vec::with_capacity(PRISTINE_PROTO_CTORS.len());
-    for &ctor_name in PRISTINE_PROTO_CTORS {
+    let mut entries = Vec::with_capacity(32);
+    for ctor_name in PRISTINE_PROTO_CTORS.split_ascii_whitespace() {
         let Some(ctor_val) = vm.get_global(ctor_name) else {
             continue;
         };
@@ -318,6 +293,10 @@ pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
     evict_doc_dataset_proxies(vm, doc_id);
     evict_doc_media_queries(vm, doc_id);
     evict_doc_canvas_contexts(vm, doc_id);
+    evict_doc_form_control_state(vm, doc_id);
+    evict_doc_blobs(vm, doc_id);
+    evict_doc_focus(vm, doc_id);
+    evict_doc_selection(vm, doc_id);
     remove_doc_observers(vm, doc_id);
     cleanup_doc_cssom(vm, doc_id);
     invalidate_computed_style_cache(vm, doc_id);
@@ -327,6 +306,9 @@ pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
     cancel_doc_fetches(vm, doc_id);
     remove_doc_listeners(vm, doc_id);
     clear_doc_custom_elements(vm, doc_id);
+    let _ = with_bridge(vm, |state| {
+        state.dom_indices.remove(&Some(doc_id));
+    });
     if let Some(store) = child_window_store_mut(vm) {
         store.windows.remove(&doc_id);
         store.window_proxies.remove(&doc_id);
@@ -427,6 +409,7 @@ pub(crate) fn cleanup_removed_iframes(
                 .is_some_and(|c| expected_gen.is_none_or(|g| c.generation == g));
             if matches {
                 state.child_frames.remove(&doc_id);
+                state.dom_indices.remove(&Some(doc_id));
             }
             matches
         })
@@ -443,11 +426,19 @@ pub(crate) fn cleanup_removed_iframes(
                 .executed_script_counts
                 .retain(|(d, _), _| *d != doc_id);
             store.nested_ids.retain(|(pid, _), _| *pid != doc_id);
-            store
+            store.synthetic_doc_owners.remove(&doc_id);
+            let mut kids: Vec<u32> = store
                 .frame_origins
                 .iter()
                 .filter_map(|(&cid, &(p, _))| (p == Some(doc_id)).then_some(cid))
-                .collect::<Vec<_>>()
+                .collect();
+            kids.extend(
+                store
+                    .synthetic_doc_owners
+                    .iter()
+                    .filter_map(|(&sid, &owner)| (owner == Some(doc_id)).then_some(sid)),
+            );
+            kids
         } else {
             Vec::new()
         };
@@ -974,5 +965,132 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out_slot.slot_index), "true:true");
+    }
+
+    #[test]
+    fn replace_child_teardown_reclaims_dom_indices_synthetic_docs_observers_blobs_forms_and_focus()
+    {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var host = document.getElementById('host');
+            var f1 = document.createElement('iframe');
+            host.appendChild(f1);
+            f1.contentWindow.eval(`
+                var d = document.createElement('div');
+                d.id = 'probe';
+                document.body.appendChild(d);
+                document.getElementById('probe');
+                var syn = document.implementation.createHTMLDocument('s');
+                syn.body.appendChild(syn.createElement('span'));
+                new MutationObserver(function() {});
+                URL.createObjectURL(new Blob(['hello'], { type: 'text/plain' }));
+                var tpl = document.createElement('template');
+                document.body.appendChild(tpl);
+                void tpl.content;
+                var inp = document.createElement('input');
+                document.body.appendChild(inp);
+                inp.setCustomValidity('invalid');
+                inp.focus();
+            `);
+            var repl = document.createElement('div');
+            host.replaceChild(repl, f1);
+            document.getElementById('out').textContent = 'ok';
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval teardown script");
+        let bridge = realm.bridge_state.as_ref().expect("bridge").borrow();
+        assert!(
+            bridge.child_frames.is_empty(),
+            "child iframe and synthetic createHTMLDocument should be torn down"
+        );
+        assert!(
+            bridge.dom_indices.keys().all(Option::is_none),
+            "child dom_indices entries should be evicted"
+        );
+        let vm = realm.realm.as_ref().expect("realm").vm();
+        assert!(
+            crate::js::iframe::child_window_store(vm)
+                .is_none_or(|s| s.synthetic_doc_owners.is_empty()),
+            "synthetic_doc_owners should be empty after parent iframe teardown"
+        );
+        assert!(
+            crate::js::ecmar_rt::get_vm_data::<crate::js::observer::ObserverStore>(vm)
+                .is_none_or(|s| s.entries.is_empty()),
+            "un-observed MutationObserver should be dropped on iframe teardown"
+        );
+        assert!(
+            crate::js::blob::snapshot_blobs(vm).is_empty(),
+            "child iframe blob URLs should be revoked on teardown"
+        );
+        assert_eq!(
+            crate::js::focus_forms::form_control_state_counts(vm),
+            (0, 0),
+            "FormControlState template_fragments and custom_validity should be evicted"
+        );
+        assert_eq!(
+            crate::js::focus_forms::focus_active_count(vm),
+            0,
+            "FocusState.active should not retain torn-down child iframe"
+        );
+    }
+
+    #[test]
+    fn reset_iframe_for_src_reclaims_dom_indices_observers_and_blobs() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var host = document.getElementById('host');
+            var f = document.createElement('iframe');
+            host.appendChild(f);
+            f.contentWindow.eval(`
+                var el = document.createElement('div');
+                el.id = 'k';
+                document.body.appendChild(el);
+                document.getElementById('k');
+                new MutationObserver(function() {});
+                URL.createObjectURL(new Blob(['abc']));
+                var inp = document.createElement('input');
+                document.body.appendChild(inp);
+                inp.setCustomValidity('x');
+                inp.focus();
+            `);
+            f.src = 'about:blank';
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval iframe src reset");
+        let bridge = realm.bridge_state.as_ref().expect("bridge").borrow();
+        assert!(
+            bridge.dom_indices.keys().all(Option::is_none),
+            "reset_iframe_for_src should evict child dom_indices"
+        );
+        let vm = realm.realm.as_ref().expect("realm").vm();
+        assert!(
+            crate::js::ecmar_rt::get_vm_data::<crate::js::observer::ObserverStore>(vm)
+                .is_none_or(|s| s.entries.is_empty()),
+            "reset_iframe_for_src should drop un-observed MutationObserver"
+        );
+        assert!(
+            crate::js::blob::snapshot_blobs(vm).is_empty(),
+            "reset_iframe_for_src should revoke child blob URLs"
+        );
+        assert_eq!(
+            crate::js::focus_forms::form_control_state_counts(vm),
+            (0, 0),
+            "reset_iframe_for_src should evict FormControlState"
+        );
+        assert_eq!(
+            crate::js::focus_forms::focus_active_count(vm),
+            0,
+            "reset_iframe_for_src should evict FocusState"
+        );
     }
 }

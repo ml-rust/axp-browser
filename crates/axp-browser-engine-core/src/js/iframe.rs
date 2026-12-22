@@ -203,6 +203,10 @@ pub(crate) struct ChildWindowStore {
     pub(crate) listeners: HashMap<(u32, u32), Vec<ChildListener>>,
     /// Maps `(parent_doc_id, iframe_slot)` to a collision-free synthetic `doc_id`.
     pub(crate) nested_ids: HashMap<(u32, u32), u32>,
+    /// Monotonic counter for allocating collision-free nested iframe `doc_id`s.
+    pub(crate) next_nested_id: u32,
+    /// Maps synthetic `createHTMLDocument()` `doc_id`s to their creator's `active_doc`.
+    pub(crate) synthetic_doc_owners: HashMap<u32, Option<u32>>,
     /// Reverse map from `doc_id` to `(parent_doc_id, iframe_slot)`.
     pub(crate) frame_origins: HashMap<u32, (Option<u32>, u32)>,
     /// Count of `<script>` elements already executed per `(doc_id, generation)` via `document.write`.
@@ -259,7 +263,8 @@ pub(crate) fn resolve_child_doc_id(
     let doc_id = if let Some(&existing) = store.nested_ids.get(&(parent_id, iframe_slot)) {
         existing
     } else {
-        let next = NESTED_DOC_ID_BASE.wrapping_add(store.nested_ids.len() as u32);
+        let next = NESTED_DOC_ID_BASE.wrapping_add(store.next_nested_id);
+        store.next_nested_id = store.next_nested_id.wrapping_add(1);
         store.nested_ids.insert((parent_id, iframe_slot), next);
         next
     };

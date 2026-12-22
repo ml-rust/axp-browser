@@ -13,7 +13,7 @@ use crate::js::ecmar_rt::{
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
-use crate::js::iframe::{ChildFrameDoc, read_doc_id, with_doc_dom};
+use crate::js::iframe::{ChildFrameDoc, child_window_store_mut, read_doc_id, with_doc_dom};
 use crate::js::web_apis::{
     SimpleSelector, arg_str_cow, find_all_matching, find_first_matching, slot_to_handle,
 };
@@ -159,7 +159,7 @@ pub(crate) fn document_create_html_document(
         }
         _ => None,
     };
-    let new_doc_id = with_bridge(vm, |state| {
+    let (new_doc_id, owner_doc_id) = with_bridge(vm, |state| {
         let mut id = SYNTHETIC_DOC_ID_BASE;
         while state.child_frames.contains_key(&id) {
             id = id.wrapping_add(1).max(SYNTHETIC_DOC_ID_BASE);
@@ -188,8 +188,11 @@ pub(crate) fn document_create_html_document(
                 write_buf: String::new(),
             },
         );
-        id
+        (id, state.active_doc)
     })?;
+    if let Some(store) = child_window_store_mut(vm) {
+        store.synthetic_doc_owners.insert(new_doc_id, owner_doc_id);
+    }
     let doc = build_document_object_for(vm, Some(new_doc_id))?;
     Ok(JsValue::from_handle(doc))
 }

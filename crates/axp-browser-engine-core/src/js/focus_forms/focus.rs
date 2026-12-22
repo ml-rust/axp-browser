@@ -5,7 +5,9 @@ use std::collections::HashMap;
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
+use super::dom_tools::{SelectionRoot, SelectionState};
 use crate::js::dom_bridge::with_bridge;
+use crate::js::dom_ranges::read_range;
 use crate::js::ecmar_rt::{
     define_accessor, define_method, get_vm_data, get_vm_data_mut, js_bool, js_null, js_str,
     js_undef, set_prop, set_vm_data,
@@ -29,6 +31,50 @@ impl FocusState {
             active: HashMap::new(),
             has_focus: true,
         }
+    }
+}
+
+/// Remove focused element tracking for torn-down child iframe `doc_id`.
+pub(crate) fn evict_doc_focus(vm: &mut Vm, doc_id: u32) {
+    if let Some(state) = get_vm_data_mut::<FocusState>(vm) {
+        state.active.remove(&Some(doc_id));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn focus_active_count(vm: &Vm) -> usize {
+    get_vm_data::<FocusState>(vm).map_or(0, |s| s.active.len())
+}
+
+/// Remove selection ranges belonging to torn-down child iframe `doc_id`.
+pub(crate) fn evict_doc_selection(vm: &mut Vm, doc_id: u32) {
+    let Some(root) = get_vm_data::<SelectionRoot>(vm).map(|r| r.0) else {
+        return;
+    };
+    let keep: Vec<JsValue> = {
+        let Some(st) = vm.host_data::<SelectionState>(root) else {
+            return;
+        };
+        st.ranges
+            .iter()
+            .copied()
+            .filter(|&r| {
+                read_range(vm, r).map_or(true, |inner| {
+                    inner.doc_id != Some(doc_id)
+                        && inner
+                            .start_container
+                            .as_ref()
+                            .is_none_or(|c| c.doc_id != Some(doc_id))
+                        && inner
+                            .end_container
+                            .as_ref()
+                            .is_none_or(|c| c.doc_id != Some(doc_id))
+                })
+            })
+            .collect()
+    };
+    if let Some(st) = vm.host_data_mut::<SelectionState>(root) {
+        st.ranges = keep;
     }
 }
 

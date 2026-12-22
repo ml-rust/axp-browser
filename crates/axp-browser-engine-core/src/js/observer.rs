@@ -48,6 +48,7 @@ pub(crate) struct MutationRecordData {
 #[derive(Clone)]
 pub(crate) struct ObserverEntry {
     pub(crate) id: u64,
+    pub(crate) owner_doc_id: Option<u32>,
     pub(crate) callback: JsValue,
     pub(crate) active: bool,
     pub(crate) target: Option<ElementHandle>,
@@ -396,10 +397,10 @@ fn mutation_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
     if !is_callable(callback) {
         return Err(type_error("MutationObserver requires a callable callback"));
     }
-    let (id, max_observers) = with_bridge(vm, |state| {
+    let (id, max_observers, owner_doc_id) = with_bridge(vm, |state| {
         let next = state.next_observer_id;
         state.next_observer_id = state.next_observer_id.saturating_add(1);
-        (next, state.limits.max_observers)
+        (next, state.limits.max_observers, state.active_doc)
     })?;
     let root = ensure_observer_gc_root(vm)?;
     let store = get_vm_data_mut::<ObserverStore>(vm)
@@ -409,6 +410,7 @@ fn mutation_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
     }
     store.entries.push(ObserverEntry {
         id,
+        owner_doc_id,
         callback,
         active: false,
         target: None,
@@ -476,10 +478,11 @@ pub(crate) fn remove_doc_observers(vm: &mut Vm, doc_id: u32) {
         };
         let mut removed = Vec::new();
         store.entries.retain(|entry| {
-            let drop = entry
-                .target
-                .as_ref()
-                .is_some_and(|t| t.doc_id == Some(doc_id));
+            let drop = entry.owner_doc_id == Some(doc_id)
+                || entry
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| t.doc_id == Some(doc_id));
             if drop {
                 removed.push(entry.id);
             }

@@ -20,6 +20,7 @@ use crate::js::element::{
     require_live_handle, with_live_handle, with_live_handle_mut,
 };
 use crate::js::iframe::{get_or_create_child_document, with_doc_dom};
+use crate::js::iframe_globals::{cleanup_removed_iframes, collect_removed_iframes};
 use crate::js::observer_proto::static_upper_tag;
 use crate::js::web_apis::{
     arg_str_cow, classify_simple_selector, parse_selector_cached, simple_selector_matches,
@@ -261,21 +262,29 @@ pub(super) fn el_replace_child(
     let old_val = arg(args, 1);
     let old_c = read_handle_from_value(vm, old_val)
         .ok_or_else(|| type_error("replaceChild requires oldChild node"))?;
-    let ok = with_live_handle_mut(vm, this, |st, parent| {
+    let (parent_doc_id, removed_iframes) = with_live_handle_mut(vm, this, |st, parent| {
         if st
             .dom
             .get_checked(old_c.slot, old_c.generation)
             .is_none_or(|n| n.parent != parent.slot)
         {
-            return false;
+            return (parent.doc_id, None);
         }
+        let iframes = if !st.child_frames.is_empty() && new_c.slot != old_c.slot {
+            collect_removed_iframes(&st.dom, &[old_c.slot])
+        } else {
+            Vec::new()
+        };
         st.dom.insert_before(parent.slot, new_c.slot, old_c.slot);
         st.dom.detach(old_c.slot);
         st.dom_mutated = true;
-        true
+        (parent.doc_id, Some(iframes))
     })?;
-    if !ok {
+    let Some(removed_iframes) = removed_iframes else {
         return Err(dom_exception("NotFoundError", "oldChild not found"));
+    };
+    if !removed_iframes.is_empty() {
+        cleanup_removed_iframes(vm, parent_doc_id, &removed_iframes);
     }
     Ok(old_val)
 }
@@ -315,53 +324,44 @@ fn el_sibling_step(
     vm: &mut Vm,
     this: JsValue,
     forward: bool,
-    elements_only: bool,
+    el_only: bool,
 ) -> EcmaResult<JsValue> {
-    let found = with_live_handle(vm, this, |st, handle, node| {
-        let mut cur = if forward {
-            node.next_sibling
+    let step = |n: &NodeSlot| {
+        if forward {
+            n.next_sibling
         } else {
-            node.prev_sibling
-        };
+            n.prev_sibling
+        }
+    };
+    let found = with_live_handle(vm, this, |st, handle, node| {
+        let mut cur = step(node);
         while cur != NO_NODE {
             let s = st.dom.get(cur)?;
-            if !elements_only || matches!(s.kind, NodeKind::Element { .. }) {
+            if !el_only || matches!(s.kind, NodeKind::Element { .. }) {
                 return Some(ElementHandle {
                     slot: s.slot_index,
                     generation: s.generation,
                     doc_id: handle.doc_id,
                 });
             }
-            cur = if forward {
-                s.next_sibling
-            } else {
-                s.prev_sibling
-            };
+            cur = step(s);
         }
         None
     })?;
     handle_to_js_or_null(vm, found)
 }
 
-pub(super) fn el_get_next_el_sib(
-    vm: &mut Vm,
-    this: JsValue,
-    _a: &[JsValue],
-) -> EcmaResult<JsValue> {
-    el_sibling_step(vm, this, true, true)
+pub(super) fn el_get_next_el_sib(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
+    el_sibling_step(vm, t, true, true)
 }
-pub(super) fn el_get_prev_el_sib(
-    vm: &mut Vm,
-    this: JsValue,
-    _a: &[JsValue],
-) -> EcmaResult<JsValue> {
-    el_sibling_step(vm, this, false, true)
+pub(super) fn el_get_prev_el_sib(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
+    el_sibling_step(vm, t, false, true)
 }
-pub(super) fn el_get_next_sib(vm: &mut Vm, this: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
-    el_sibling_step(vm, this, true, false)
+pub(super) fn el_get_next_sib(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
+    el_sibling_step(vm, t, true, false)
 }
-pub(super) fn el_get_prev_sib(vm: &mut Vm, this: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
-    el_sibling_step(vm, this, false, false)
+pub(super) fn el_get_prev_sib(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
+    el_sibling_step(vm, t, false, false)
 }
 
 fn el_last_child_step(vm: &mut Vm, this: JsValue, elements_only: bool) -> EcmaResult<JsValue> {
@@ -380,22 +380,14 @@ fn el_last_child_step(vm: &mut Vm, this: JsValue, elements_only: bool) -> EcmaRe
     handle_to_js_or_null(vm, found)
 }
 
-pub(super) fn el_get_last_child(vm: &mut Vm, this: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
-    el_last_child_step(vm, this, false)
+pub(super) fn el_get_last_child(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
+    el_last_child_step(vm, t, false)
 }
-pub(super) fn el_get_last_el_child(
-    vm: &mut Vm,
-    this: JsValue,
-    _a: &[JsValue],
-) -> EcmaResult<JsValue> {
-    el_last_child_step(vm, this, true)
+pub(super) fn el_get_last_el_child(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
+    el_last_child_step(vm, t, true)
 }
-pub(crate) fn el_get_child_nodes(
-    vm: &mut Vm,
-    this: JsValue,
-    _a: &[JsValue],
-) -> EcmaResult<JsValue> {
-    el_child_handles_array(vm, this, None)
+pub(crate) fn el_get_child_nodes(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
+    el_child_handles_array(vm, t, None)
 }
 
 pub(super) fn el_get_node_type(
@@ -765,7 +757,7 @@ pub(super) fn el_replace_children(
                 .copied()
                 .filter(|s| !kept_slots.contains(s))
                 .collect();
-            crate::js::iframe_globals::collect_removed_iframes(&st.dom, &dropped)
+            collect_removed_iframes(&st.dom, &dropped)
         } else {
             Vec::new()
         };
@@ -790,7 +782,7 @@ pub(super) fn el_replace_children(
         ));
     };
     if !removed_iframes.is_empty() {
-        crate::js::iframe_globals::cleanup_removed_iframes(vm, parent_doc_id, &removed_iframes);
+        cleanup_removed_iframes(vm, parent_doc_id, &removed_iframes);
     }
     Ok(js_undef())
 }

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use ecmar::heap::{HeapObject, JsArrayBuffer, JsTypedArray, TypedArrayKind};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
+use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
     arg, arg_str, define_method, define_readonly_prop, dom_exception, get_prop, get_this_data,
     get_vm_data, get_vm_data_mut, install_host_data_object, js_num, js_str, make_resolved_promise,
@@ -38,9 +39,16 @@ impl HostData for BlobData {
     }
 }
 
+#[derive(Clone)]
+struct BlobEntry {
+    bytes: Vec<u8>,
+    mime_type: String,
+    doc_id: Option<u32>,
+}
+
 #[derive(Default)]
 struct BlobStore {
-    blobs: HashMap<String, (Vec<u8>, String)>,
+    blobs: HashMap<String, BlobEntry>,
     total_bytes: usize,
     next_id: u64,
 }
@@ -48,14 +56,21 @@ struct BlobStore {
 /// Look up a `blob:` URL created via `URL.createObjectURL(blob)`.
 #[must_use]
 pub(crate) fn lookup_blob(vm: &Vm, url: &str) -> Option<(Vec<u8>, String)> {
-    get_vm_data::<BlobStore>(vm)?.blobs.get(url).cloned()
+    let entry = get_vm_data::<BlobStore>(vm)?.blobs.get(url)?;
+    Some((entry.bytes.clone(), entry.mime_type.clone()))
 }
 
 /// Return a cloned snapshot of all live `blob:` URLs registered in `vm`.
 #[must_use]
 pub(crate) fn snapshot_blobs(vm: &Vm) -> HashMap<String, (Vec<u8>, String)> {
     get_vm_data::<BlobStore>(vm)
-        .map(|store| store.blobs.clone())
+        .map(|store| {
+            store
+                .blobs
+                .iter()
+                .map(|(url, entry)| (url.clone(), (entry.bytes.clone(), entry.mime_type.clone())))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -89,6 +104,7 @@ pub(crate) fn register_blob_url(vm: &mut Vm, obj: Handle) -> EcmaResult<Option<S
     let Some(entry) = entry else {
         return Ok(None);
     };
+    let doc_id = with_bridge(vm, |state| state.active_doc).unwrap_or(None);
     let added = entry.0.len();
     let store =
         get_vm_data_mut::<BlobStore>(vm).ok_or_else(|| type_error("blob store not initialized"))?;
@@ -102,16 +118,39 @@ pub(crate) fn register_blob_url(vm: &mut Vm, obj: Handle) -> EcmaResult<Option<S
     store.next_id = store.next_id.wrapping_add(1);
     let url = format!("blob:axp://{}", store.next_id);
     store.total_bytes = next_total;
-    store.blobs.insert(url.clone(), entry);
+    store.blobs.insert(
+        url.clone(),
+        BlobEntry {
+            bytes: entry.0,
+            mime_type: entry.1,
+            doc_id,
+        },
+    );
     Ok(Some(url))
 }
 
 /// Revoke a `blob:` URL previously registered via [`register_blob_url`].
 pub(crate) fn revoke_blob_url(vm: &mut Vm, url: &str) {
     if let Some(store) = get_vm_data_mut::<BlobStore>(vm)
-        && let Some((bytes, _)) = store.blobs.remove(url)
+        && let Some(entry) = store.blobs.remove(url)
     {
-        store.total_bytes = store.total_bytes.saturating_sub(bytes.len());
+        store.total_bytes = store.total_bytes.saturating_sub(entry.bytes.len());
+    }
+}
+
+/// Revoke all `blob:` object URLs created while child iframe `doc_id` was active.
+pub(crate) fn evict_doc_blobs(vm: &mut Vm, doc_id: u32) {
+    if let Some(store) = get_vm_data_mut::<BlobStore>(vm) {
+        let mut freed = 0usize;
+        store.blobs.retain(|_, entry| {
+            if entry.doc_id == Some(doc_id) {
+                freed = freed.saturating_add(entry.bytes.len());
+                false
+            } else {
+                true
+            }
+        });
+        store.total_bytes = store.total_bytes.saturating_sub(freed);
     }
 }
 

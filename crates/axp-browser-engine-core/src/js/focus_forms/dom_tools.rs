@@ -473,8 +473,8 @@ pub(crate) fn document_create_tree_walker(
 }
 
 #[derive(Default)]
-struct SelectionState {
-    ranges: Vec<JsValue>,
+pub(super) struct SelectionState {
+    pub(super) ranges: Vec<JsValue>,
 }
 
 impl HostData for SelectionState {
@@ -494,7 +494,7 @@ impl HostData for SelectionState {
 }
 
 #[derive(Clone, Copy)]
-struct SelectionRoot(Handle);
+pub(super) struct SelectionRoot(pub(super) Handle);
 
 fn ensure_selection_root(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = get_vm_data::<SelectionRoot>(vm) {
