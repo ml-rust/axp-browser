@@ -1,0 +1,95 @@
+//! Event-dispatch helpers for [`crate::app::ShellApp`] (`user_event`, viewport, and pointer).
+
+use winit::event::{MouseButton, MouseScrollDelta};
+
+use crate::devtools::DevToolsState;
+use crate::sideband_bridge::ShellUserEvent;
+
+/// Follow-up action requested after handling a [`ShellUserEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserEventOutcome {
+    /// No compositor upload or window action needed.
+    None,
+    /// Composite a new frame and request a window redraw.
+    CompositeAndRedraw,
+    /// Sideband bridge disconnected; caller should clear its handle.
+    Disconnected,
+}
+
+/// Apply a [`ShellUserEvent`] to shell frame and devtools state.
+pub(crate) fn apply_user_event(
+    event: ShellUserEvent,
+    latest_web_frame: &mut Option<(u32, u32, Vec<u8>)>,
+    web_pane_generation: &mut u64,
+    devtools: &mut DevToolsState,
+    has_layout: bool,
+    chrome_dirty: &mut bool,
+) -> UserEventOutcome {
+    match event {
+        ShellUserEvent::Frame {
+            width,
+            height,
+            damage: _,
+            rgba,
+            devtools: snapshot,
+        } => {
+            *latest_web_frame = Some((width, height, rgba));
+            *web_pane_generation = web_pane_generation.wrapping_add(1);
+            let dt_open = devtools.open;
+            if let Some(snapshot) = snapshot {
+                devtools.apply_snapshot(*snapshot);
+            }
+            if !has_layout || dt_open {
+                *chrome_dirty = true;
+            }
+            UserEventOutcome::CompositeAndRedraw
+        }
+        ShellUserEvent::HostEvent(_host_event) => UserEventOutcome::None,
+        ShellUserEvent::FileDialogResult { .. } => UserEventOutcome::None,
+        ShellUserEvent::Disconnected(_reason) => UserEventOutcome::Disconnected,
+    }
+}
+
+/// Convert physical window dimensions to CSS pixels using `scale`.
+pub(crate) fn compute_viewport_size(phys_width: u32, phys_height: u32, scale: f32) -> (u32, u32) {
+    if scale.is_finite() && scale > 0.0 {
+        (
+            (phys_width as f32 / scale).round().max(0.0) as u32,
+            (phys_height as f32 / scale).round().max(0.0) as u32,
+        )
+    } else {
+        (phys_width, phys_height)
+    }
+}
+
+/// Convert a [`MouseScrollDelta`] into CSS pixel deltas.
+pub(crate) fn scroll_delta_to_pixels(delta: MouseScrollDelta, scale: f32) -> (f32, f32) {
+    match delta {
+        MouseScrollDelta::LineDelta(lx, ly) => (lx * 16.0, ly * 16.0),
+        MouseScrollDelta::PixelDelta(pos) => {
+            let s = scale.max(0.01);
+            (pos.x as f32 / s, pos.y as f32 / s)
+        }
+    }
+}
+
+/// Map a `winit` [`MouseButton`] to the wire button code used by `ViewerInputEvent`.
+pub(crate) fn mouse_button_code(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+        MouseButton::Back => 3,
+        MouseButton::Forward => 4,
+        MouseButton::Other(n) => u8::try_from(n).unwrap_or(5),
+    }
+}
+
+/// Round a finite positive CSS coordinate to `u32`, clamping non-positive/NaN to `0`.
+pub(crate) fn css_coord_u32(v: f32) -> u32 {
+    if v.is_finite() && v > 0.0 {
+        v.round() as u32
+    } else {
+        0
+    }
+}
