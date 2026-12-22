@@ -354,6 +354,18 @@ pub(crate) fn window_add_event_listener(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    if let Some(doc_id) = crate::js::dom_bridge::with_bridge(vm, |s| s.active_doc)
+        .ok()
+        .flatten()
+    {
+        let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+        let callback = arg(args, 1);
+        if !is_callable(callback) {
+            return Err(type_error("addEventListener requires a callable listener"));
+        }
+        record_child_listener(vm, doc_id, false, event_type, callback);
+        return Ok(js_undef());
+    }
     add_lifecycle_listener(vm, LifecycleTarget::Window, args)
 }
 
@@ -379,6 +391,23 @@ pub(crate) fn window_remove_event_listener(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    if let Some(doc_id) = crate::js::dom_bridge::with_bridge(vm, |s| s.active_doc)
+        .ok()
+        .flatten()
+    {
+        let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+        let callback = arg(args, 1);
+        if let Some(store) = crate::js::iframe::child_window_store_mut(vm) {
+            for ((d, _), list) in &mut store.listeners {
+                if *d == doc_id {
+                    list.retain(|e| {
+                        e.is_document || e.event_type != event_type || e.callback != callback
+                    });
+                }
+            }
+        }
+        return Ok(js_undef());
+    }
     remove_lifecycle_listener(vm, LifecycleTarget::Window, args)
 }
 

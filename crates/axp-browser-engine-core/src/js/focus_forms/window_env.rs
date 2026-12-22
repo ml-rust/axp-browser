@@ -342,7 +342,7 @@ fn attach_data_transfer_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
 #[derive(Default)]
 struct IdleCallbackStore {
     next_id: u64,
-    entries: Vec<(u64, JsValue)>,
+    entries: Vec<(u64, Option<u32>, JsValue)>,
 }
 
 impl HostData for IdleCallbackStore {
@@ -355,9 +355,18 @@ impl HostData for IdleCallbackStore {
     }
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &(_, cb) in &self.entries {
+        for &(_, _, cb) in &self.entries {
             visitor(cb);
         }
+    }
+}
+
+/// Cancel every queued `requestIdleCallback` entry belonging to child iframe `doc_id`.
+pub(crate) fn cancel_doc_idle_callbacks(vm: &mut Vm, doc_id: u32) {
+    if let Some(root) = get_vm_data::<IdleRoot>(vm).map(|r| r.0)
+        && let Some(store) = vm.host_data_mut::<IdleCallbackStore>(root)
+    {
+        store.entries.retain(|&(_, d, _)| d != Some(doc_id));
     }
 }
 
@@ -397,12 +406,15 @@ fn request_idle_callback(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
             "requestIdleCallback requires a callback function",
         ));
     }
+    let doc_id = crate::js::dom_bridge::with_bridge(vm, |s| s.active_doc)
+        .ok()
+        .flatten();
     let root = ensure_idle_root(vm)?;
     let id = match vm.host_data_mut::<IdleCallbackStore>(root) {
         Some(store) => {
             let id = store.next_id;
             store.next_id = store.next_id.saturating_add(1);
-            store.entries.push((id, cb));
+            store.entries.push((id, doc_id, cb));
             id
         }
         None => 1,
@@ -414,7 +426,7 @@ fn cancel_idle_callback(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     let id = arg_f64(vm, args, 0).map_or(0, |n| n as u64);
     let root = ensure_idle_root(vm)?;
     if let Some(store) = vm.host_data_mut::<IdleCallbackStore>(root) {
-        store.entries.retain(|(entry_id, _)| *entry_id != id);
+        store.entries.retain(|&(entry_id, _, _)| entry_id != id);
     }
     Ok(js_undef())
 }

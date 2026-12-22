@@ -42,6 +42,7 @@ struct RafStoreRoot(Handle);
 #[derive(Clone)]
 struct AbortSignalEntry {
     id: u64,
+    doc_id: Option<u32>,
     aborted: bool,
     reason: JsValue,
     onabort: Option<JsValue>,
@@ -293,12 +294,15 @@ pub(crate) fn drain_animation_frames(
     drain_animation_frames_with_mode(vm, raf_mode, watchdog)
 }
 
-/// Cancel every queued `requestAnimationFrame` and `queueMicrotask` callback for `doc_id`.
+/// Cancel every queued `requestAnimationFrame`, `queueMicrotask`, and `AbortSignal` entry for `doc_id`.
 pub(crate) fn cancel_doc_raf_and_microtasks(vm: &mut Vm, doc_id: u32) {
     if let Some(store) = raf_store_mut(vm) {
         store.entries.retain(|e| e.doc_id != Some(doc_id));
     }
     if let Some(store) = microtask_store_mut(vm) {
+        store.entries.retain(|e| e.doc_id != Some(doc_id));
+    }
+    if let Some(store) = abort_signal_store_mut(vm) {
         store.entries.retain(|e| e.doc_id != Some(doc_id));
     }
 }
@@ -391,6 +395,7 @@ pub(crate) fn drain_animation_frames_with_mode(
 }
 
 fn alloc_abort_entry(vm: &mut Vm, aborted: bool, reason: JsValue) -> EcmaResult<u64> {
+    let doc_id = with_bridge(vm, |s| s.active_doc).ok().flatten();
     let store = abort_signal_store_mut(vm)
         .ok_or_else(|| type_error("AbortSignal store not initialized"))?;
     if store.entries.len() >= MAX_ABORT_CONTROLLERS {
@@ -400,6 +405,7 @@ fn alloc_abort_entry(vm: &mut Vm, aborted: bool, reason: JsValue) -> EcmaResult<
     let id = store.next_id;
     store.entries.push(AbortSignalEntry {
         id,
+        doc_id,
         aborted,
         reason,
         onabort: None,

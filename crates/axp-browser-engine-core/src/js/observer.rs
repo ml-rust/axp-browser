@@ -496,6 +496,13 @@ pub(crate) fn remove_doc_observers(vm: &mut Vm, doc_id: u32) {
             roots.wrappers.remove(&id);
         }
     }
+    if let Some(root) = get_vm_data::<ResizeQueueRoot>(vm).map(|r| r.0)
+        && let Some(queue) = vm.host_data_mut::<ResizeObserverQueue>(root)
+    {
+        queue
+            .entries
+            .retain(|(_, target)| target.doc_id != Some(doc_id));
+    }
 }
 
 fn record_kind_matches(entry: &ObserverEntry, record_type: &str) -> bool {

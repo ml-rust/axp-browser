@@ -17,6 +17,7 @@ use crate::js::dom_extras::{
 };
 use crate::js::ecmar_rt::{evict_wrappers_where, get_prop, get_vm_data, js_undef, set_vm_data};
 use crate::js::events::remove_doc_listeners;
+use crate::js::focus_forms::cancel_doc_idle_callbacks;
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{
     child_window_store_mut, ensure_child_frame_doc, get_or_create_child_document,
@@ -321,6 +322,7 @@ pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
     invalidate_computed_style_cache(vm, doc_id);
     cancel_doc_timers(vm, doc_id);
     cancel_doc_raf_and_microtasks(vm, doc_id);
+    cancel_doc_idle_callbacks(vm, doc_id);
     remove_doc_listeners(vm, doc_id);
     clear_doc_custom_elements(vm, doc_id);
     if let Some(store) = child_window_store_mut(vm) {

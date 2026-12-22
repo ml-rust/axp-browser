@@ -14,4 +14,4 @@ pub(crate) use range_ops::{
     range_clone_contents, range_delete_contents, range_extract_contents, range_insert_node,
     range_to_string,
 };
-pub(crate) use window_env::install_section5_apis;
+pub(crate) use window_env::{cancel_doc_idle_callbacks, install_section5_apis};
