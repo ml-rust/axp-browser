@@ -20,9 +20,10 @@ use crate::app_events::{
 };
 use crate::app_input::{
     ChromeClickOutcome, ContextMenuPointerOutcome, apply_chrome_left_click, apply_chrome_wheel,
-    apply_context_menu_key, apply_context_menu_pointer, apply_find_bar_key,
-    apply_internal_editor_key, apply_primary_shortcut, apply_profile_switcher_key,
-    is_new_window_shortcut, save_page_dialog_request, translate_page_key,
+    apply_command_palette_key, apply_context_menu_key, apply_context_menu_pointer,
+    apply_find_bar_key, apply_internal_editor_key, apply_primary_shortcut,
+    apply_profile_switcher_key, is_new_window_shortcut, save_page_dialog_request,
+    translate_page_key,
 };
 use crate::app_windows::{
     MAX_SECONDARY_WINDOWS, close_secondary_window, content_damage_rect, create_secondary_window,
@@ -343,6 +344,10 @@ impl ShellApp {
             return;
         }
         if apply_context_menu_key(&mut self.state, event) {
+            self.request_redraw_with_chrome();
+            return;
+        }
+        if self.state.command_palette.open && apply_command_palette_key(&mut self.state, event) {
             self.request_redraw_with_chrome();
             return;
         }

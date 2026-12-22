@@ -10,6 +10,7 @@ use crate::context_menu::ContextMenuAction;
 use crate::file_dialog::{FileDialogFilter, FileDialogMode, FileDialogRequest};
 use crate::internal_pages::{handle_internal_key, open_or_focus_settings, toggle_theme_mode};
 use crate::model::{ShellState, SplitAxis};
+use crate::palette::execute_selected_palette_entry;
 
 impl std::fmt::Debug for ShellLaunchConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -108,6 +109,57 @@ pub(crate) fn apply_primary_shortcut(
         state.custom_rule_editor_focused = false;
     }
     handled
+}
+
+/// Handle a key event while the command palette overlay is open.
+pub(crate) fn apply_command_palette_key(state: &mut ShellState, event: &KeyEvent) -> bool {
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => {
+            state.command_palette.open = false;
+            state.command_palette.selected_index = 0;
+            true
+        }
+        Key::Named(NamedKey::ArrowUp) => {
+            state.command_palette.selected_index =
+                state.command_palette.selected_index.saturating_sub(1);
+            true
+        }
+        Key::Named(NamedKey::ArrowDown) => {
+            let max_idx = state
+                .command_palette
+                .matching_entries(state)
+                .len()
+                .saturating_sub(1);
+            state.command_palette.selected_index =
+                (state.command_palette.selected_index + 1).min(max_idx);
+            true
+        }
+        Key::Named(NamedKey::Enter) => {
+            let _ = execute_selected_palette_entry(state);
+            true
+        }
+        Key::Named(NamedKey::Backspace) => {
+            state.command_palette.query.pop();
+            state.command_palette.selected_index = 0;
+            true
+        }
+        _ => {
+            let text = event.text.as_deref().or(match &event.logical_key {
+                Key::Character(s) => Some(s.as_str()),
+                _ => None,
+            });
+            let Some(text) = text else {
+                return false;
+            };
+            let printable: String = text.chars().filter(|c| !c.is_control()).collect();
+            if printable.is_empty() {
+                return false;
+            }
+            state.command_palette.query.push_str(&printable);
+            state.command_palette.selected_index = 0;
+            true
+        }
+    }
 }
 
 /// Handle a key event while the right-click context menu is open (Escape closes it).
