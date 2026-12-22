@@ -183,6 +183,11 @@ impl CoreRenderer {
                 Ok(RendererToHost::Closed { tab_id })
             }
             HostToRenderer::GeolocationResponse { request_id, result } => {
+                for frame in self.frames.values_mut() {
+                    if let Some(actor) = frame.js_actor.as_mut() {
+                        actor.resolve_geolocation(request_id, result.clone());
+                    }
+                }
                 self.geolocation_responses.insert(request_id, result);
                 Ok(RendererToHost::ControlGenAck {
                     control_generation: self.live_control_generation,
@@ -199,6 +204,11 @@ impl CoreRenderer {
                         WirePermissionDecision::Deny => PermissionDecision::Deny,
                         WirePermissionDecision::Prompt => PermissionDecision::Prompt,
                     };
+                    for frame in self.frames.values_mut() {
+                        if let Some(actor) = frame.js_actor.as_mut() {
+                            actor.set_autoplay_override(origin.clone(), mapped);
+                        }
+                    }
                     self.autoplay_overrides.insert(origin, mapped);
                 }
                 Ok(RendererToHost::ControlGenAck {

@@ -56,10 +56,12 @@ mod worker;
 mod xhr;
 
 pub(crate) use actor::{JsRealmActor, TurnState};
+pub(crate) use autoplay::monotonic_now_ms;
 pub use autoplay::{
     AutoplayDecision, AutoplayState, MAX_BLOCKED_NOTICES, USER_ACTIVATION_WINDOW_MS,
     evaluate_autoplay, has_transient_user_activation,
 };
+
 pub use backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, WatchdogTimer};
 pub use dom_bridge::JsPendingFetch;
 pub use ecmar_backend::{EcmarEvalReport, JsEngineKind, eval_with_ecmar};

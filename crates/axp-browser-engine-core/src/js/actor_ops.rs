@@ -415,6 +415,48 @@ fn execute_tick_or_click_command(
             reply
         }
         RealmCommand::ResetEpoch { new_epoch } => run_reset_epoch(realm, epoch, new_epoch),
-        _ => run_reset_epoch(realm, epoch, *epoch),
+        other => execute_control_command(realm, epoch, other),
+    }
+}
+
+fn execute_control_command(
+    realm: &mut FrameJsRealm,
+    _epoch: &mut u64,
+    cmd: RealmCommand,
+) -> TurnReply {
+    match cmd {
+        RealmCommand::RecordUserActivation { now_ms } => {
+            if let Some(r) = realm.realm.as_mut()
+                && let Some(ap) = crate::js::ecmar_rt::get_vm_data_mut::<
+                    crate::js::autoplay::AutoplayState,
+                >(r.vm_mut())
+            {
+                ap.record_user_activation(now_ms);
+            }
+        }
+        RealmCommand::SetAutoplayOverride { origin, decision } => {
+            if let Some(r) = realm.realm.as_mut()
+                && let Some(ap) = crate::js::ecmar_rt::get_vm_data_mut::<
+                    crate::js::autoplay::AutoplayState,
+                >(r.vm_mut())
+            {
+                ap.site_overrides.insert(origin, decision);
+            }
+        }
+        RealmCommand::ResolveGeolocation { request_id, result } => {
+            if let Some(r) = realm.realm.as_mut() {
+                super::web_modern::resolve_geo_response(r.vm_mut(), request_id, &result);
+            }
+        }
+        _ => {}
+    }
+    TurnReply {
+        state: empty_turn_state(),
+        outcome: JsRunOutcome::default(),
+        eval_value: None,
+        pending_timers: 0,
+        pending_raf: 0,
+        clicked: false,
+        error: None,
     }
 }

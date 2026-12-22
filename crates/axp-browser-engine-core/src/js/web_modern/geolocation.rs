@@ -1,14 +1,15 @@
 //! W3C Geolocation API (`navigator.geolocation`) bindings for `ecmar`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ecmar::{EcmaResult, Handle, HeapKind, JsValue, Vm};
 use url::Url;
 
 use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_f64, define_method, get_prop, get_vm_data, get_vm_data_mut, js_num,
-    js_str, js_undef, set_prop, set_vm_data, type_error,
+    alloc_object, arg, arg_f64, define_method, get_prop, get_vm_data, get_vm_data_mut, js_null,
+    js_num, js_str, js_undef, set_prop, set_vm_data, type_error,
 };
 
 use super::install::is_callable;
@@ -16,20 +17,20 @@ use super::install::is_callable;
 /// Maximum number of concurrent geolocation watches per realm.
 pub const MAX_GEOLOCATION_WATCHES: usize = 8;
 
+static NEXT_GEO_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
 const GEO_PERMISSION_DENIED: f64 = 1.0;
 const GEO_POSITION_UNAVAILABLE: f64 = 2.0;
 const SECURE_CONTEXT_MSG: &str = "Geolocation requires a secure context";
 const CROSS_ORIGIN_MSG: &str = "Geolocation is disabled in cross-origin iframes";
 const WATCH_LIMIT_MSG: &str = "Maximum number of geolocation watches reached";
-const UNAVAILABLE_MSG: &str = "Geolocation position unavailable";
 
 /// Per-realm state for `navigator.geolocation`.
 #[derive(Debug, Clone)]
 pub(crate) struct GeolocationState {
     next_watch_id: u32,
     active_watches: BTreeSet<u32>,
-    next_request_id: u64,
-    pending_requests: Vec<u64>,
+    pending_requests: BTreeMap<u64, (JsValue, JsValue)>,
     page_url: Option<String>,
     cross_origin_iframe: bool,
 }
@@ -39,8 +40,7 @@ impl Default for GeolocationState {
         Self {
             next_watch_id: 1,
             active_watches: BTreeSet::new(),
-            next_request_id: 1,
-            pending_requests: Vec::new(),
+            pending_requests: BTreeMap::new(),
             page_url: None,
             cross_origin_iframe: false,
         }
@@ -56,19 +56,52 @@ pub(crate) fn clear_geolocation_watches(vm: &mut Vm) {
     }
 }
 
-/// Drain pending geolocation request IDs queued for host IPC dispatch.
+/// Return pending geolocation request IDs queued for host IPC dispatch.
 #[allow(dead_code)]
-pub(crate) fn take_pending_geo_requests(vm: &mut Vm) -> Vec<u64> {
+pub(crate) fn pending_geo_requests(vm: &mut Vm) -> Vec<u64> {
     get_vm_data_mut::<GeolocationState>(vm)
-        .map(|state| std::mem::take(&mut state.pending_requests))
+        .map(|state| state.pending_requests.keys().copied().collect())
         .unwrap_or_default()
 }
 
-/// Mark a pending geolocation request as resolved when the host responds.
-#[allow(dead_code)]
-pub(crate) fn resolve_geo_response(vm: &mut Vm, request_id: u64) {
-    if let Some(state) = get_vm_data_mut::<GeolocationState>(vm) {
-        state.pending_requests.retain(|id| *id != request_id);
+/// Resolve a pending geolocation request when the host responds.
+pub(crate) fn resolve_geo_response(
+    vm: &mut Vm,
+    request_id: u64,
+    result: &axp_browser_ipc::WireGeolocationResult,
+) {
+    let Some((success_cb, error_cb)) = get_vm_data_mut::<GeolocationState>(vm)
+        .and_then(|s| s.pending_requests.remove(&request_id))
+    else {
+        return;
+    };
+    match result {
+        axp_browser_ipc::WireGeolocationResult::Position {
+            latitude,
+            longitude,
+            accuracy_m,
+            timestamp_ms,
+        } => {
+            if !is_callable(success_cb) {
+                return;
+            }
+            let (Ok(coords), Ok(pos_obj)) = (alloc_object(vm), alloc_object(vm)) else {
+                return;
+            };
+            let _ = set_prop(vm, coords, "latitude", js_num(*latitude));
+            let _ = set_prop(vm, coords, "longitude", js_num(*longitude));
+            let _ = set_prop(vm, coords, "accuracy", js_num(*accuracy_m));
+            let _ = set_prop(vm, coords, "altitude", js_null());
+            let _ = set_prop(vm, coords, "altitudeAccuracy", js_null());
+            let _ = set_prop(vm, coords, "heading", js_null());
+            let _ = set_prop(vm, coords, "speed", js_null());
+            let _ = set_prop(vm, pos_obj, "coords", JsValue::from_handle(coords));
+            let _ = set_prop(vm, pos_obj, "timestamp", js_num(*timestamp_ms as f64));
+            let _ = vm.call_value(success_cb, js_undef(), &[JsValue::from_handle(pos_obj)]);
+        }
+        axp_browser_ipc::WireGeolocationResult::Error { code, message } => {
+            let _ = invoke_geo_error(vm, error_cb, f64::from(*code), message);
+        }
     }
 }
 
@@ -164,13 +197,11 @@ fn get_current_position(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     }
     if let Some(state) = get_vm_data_mut::<GeolocationState>(vm) {
         if state.pending_requests.len() >= MAX_GEOLOCATION_WATCHES {
-            state.pending_requests.remove(0);
+            state.pending_requests.pop_first();
         }
-        let id = state.next_request_id;
-        state.next_request_id = state.next_request_id.wrapping_add(1).max(1);
-        state.pending_requests.push(id);
+        let id = NEXT_GEO_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        state.pending_requests.insert(id, (success_cb, error_cb));
     }
-    invoke_geo_error(vm, error_cb, GEO_POSITION_UNAVAILABLE, UNAVAILABLE_MSG)?;
     Ok(js_undef())
 }
 
@@ -355,20 +386,79 @@ mod tests {
             "#,
             )
             .unwrap();
-        let pending = take_pending_geo_requests(realm.vm_mut());
+        let pending = pending_geo_requests(realm.vm_mut());
         assert_eq!(pending, vec![1]);
-        assert!(take_pending_geo_requests(realm.vm_mut()).is_empty());
 
         let _ = realm
             .eval(r#"navigator.geolocation.getCurrentPosition(function() {}, function() {});"#)
             .unwrap();
-        resolve_geo_response(realm.vm_mut(), 2);
-        assert!(take_pending_geo_requests(realm.vm_mut()).is_empty());
+        resolve_geo_response(
+            realm.vm_mut(),
+            1,
+            &axp_browser_ipc::WireGeolocationResult::Error {
+                code: 2,
+                message: "unavailable".to_owned(),
+            },
+        );
+        resolve_geo_response(
+            realm.vm_mut(),
+            2,
+            &axp_browser_ipc::WireGeolocationResult::Error {
+                code: 2,
+                message: "unavailable".to_owned(),
+            },
+        );
+        assert!(pending_geo_requests(realm.vm_mut()).is_empty());
 
         clear_geolocation_watches(realm.vm_mut());
         let active = get_vm_data::<GeolocationState>(realm.vm_mut())
             .map(|s| s.active_watches.len())
             .unwrap_or(usize::MAX);
         assert_eq!(active, 0);
+    }
+
+    #[test]
+    fn resolve_geo_response_invokes_success_and_error_callbacks() {
+        let mut realm = setup(Some("https://example.com/"), false);
+        let _ = realm
+            .eval(
+                r#"
+                var posOut = '';
+                var errOut = '';
+                navigator.geolocation.getCurrentPosition(
+                    function(pos) {
+                        posOut = pos.coords.latitude + ',' + pos.coords.longitude;
+                    },
+                    function(err) { errOut = 'unexpected'; }
+                );
+                navigator.geolocation.getCurrentPosition(
+                    function() { errOut = 'unexpected-ok'; },
+                    function(err) { errOut = err.code + ':' + err.message; }
+                );
+            "#,
+            )
+            .unwrap();
+
+        resolve_geo_response(
+            realm.vm_mut(),
+            1,
+            &axp_browser_ipc::WireGeolocationResult::Position {
+                latitude: 3.139,
+                longitude: 101.6869,
+                accuracy_m: 12.5,
+                timestamp_ms: 1_700_000_000_000,
+            },
+        );
+        resolve_geo_response(
+            realm.vm_mut(),
+            2,
+            &axp_browser_ipc::WireGeolocationResult::Error {
+                code: 1,
+                message: "denied".to_owned(),
+            },
+        );
+
+        let res = realm.eval("posOut + '|' + errOut").unwrap();
+        assert_eq!(realm.format_value(res), "3.139,101.6869|1:denied");
     }
 }

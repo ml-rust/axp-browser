@@ -131,6 +131,17 @@ pub(super) enum RealmCommand {
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
+    RecordUserActivation {
+        now_ms: u64,
+    },
+    SetAutoplayOverride {
+        origin: String,
+        decision: axp_browser_proto::PermissionDecision,
+    },
+    ResolveGeolocation {
+        request_id: u64,
+        result: axp_browser_ipc::WireGeolocationResult,
+    },
     ResetEpoch {
         new_epoch: u64,
     },
@@ -152,7 +163,10 @@ impl RealmCommand {
             | Self::TickFrame { state, .. }
             | Self::ClickSelector { state, .. }
             | Self::DispatchDomEvent { state, .. } => Some(state),
-            Self::ResetEpoch { .. } => None,
+            Self::RecordUserActivation { .. }
+            | Self::SetAutoplayOverride { .. }
+            | Self::ResolveGeolocation { .. }
+            | Self::ResetEpoch { .. } => None,
         }
     }
 }
@@ -593,6 +607,38 @@ impl JsRealmActor {
             farbling_seed,
         });
         (reply.state, reply.outcome, reply.clicked, reply.error)
+    }
+
+    /// Record a transient user activation timestamp in the realm's autoplay state.
+    pub(crate) fn record_user_activation(&mut self, now_ms: u64) {
+        if !self.use_thread_local && self.tx.is_none() {
+            return;
+        }
+        let _ = self.send_or_run(RealmCommand::RecordUserActivation { now_ms });
+    }
+
+    /// Set or replace the autoplay permission override for `origin` in the realm.
+    pub(crate) fn set_autoplay_override(
+        &mut self,
+        origin: String,
+        decision: axp_browser_proto::PermissionDecision,
+    ) {
+        if !self.use_thread_local && self.tx.is_none() {
+            return;
+        }
+        let _ = self.send_or_run(RealmCommand::SetAutoplayOverride { origin, decision });
+    }
+
+    /// Resolve a pending geolocation callback in the realm with a host IPC result.
+    pub(crate) fn resolve_geolocation(
+        &mut self,
+        request_id: u64,
+        result: axp_browser_ipc::WireGeolocationResult,
+    ) {
+        if !self.use_thread_local && self.tx.is_none() {
+            return;
+        }
+        let _ = self.send_or_run(RealmCommand::ResolveGeolocation { request_id, result });
     }
 
     /// Reset the realm context for `new_epoch`, clearing all globals and listeners.

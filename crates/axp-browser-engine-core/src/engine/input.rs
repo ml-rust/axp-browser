@@ -109,6 +109,9 @@ fn handle_pointer_down(frame: &mut FrameState, x: u32, y: u32, button: u8) -> Wi
     if button != 0 {
         return unchanged_outcome(frame);
     }
+    if let Some(actor) = frame.js_actor.as_mut() {
+        actor.record_user_activation(crate::js::monotonic_now_ms());
+    }
     match hit_test_viewport(frame, x, y) {
         HitTestOutcome::Hit { slot_index } => {
             let Some(slot_gen) = frame.dom.get(slot_index).map(|slot| slot.generation) else {
@@ -355,6 +358,9 @@ fn handle_key_down(
     fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut std::collections::HashMap<String, String>,
 ) -> WireInputOutcome {
+    if let Some(actor) = frame.js_actor.as_mut() {
+        actor.record_user_activation(crate::js::monotonic_now_ms());
+    }
     if let Some((slot_index, slot_gen)) = frame.focused_slot {
         let prevented = dispatch_dom_event_to_frame(
             frame,
