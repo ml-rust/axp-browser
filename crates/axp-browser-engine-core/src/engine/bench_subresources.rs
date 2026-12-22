@@ -15,6 +15,48 @@ use super::bench::MAX_MODULE_GRAPH_SCRIPTS;
 use super::frame_state::FrameState;
 use super::subresource_ingest::{has_document_hint, resolve_url_against_base, strip_url_fragment};
 
+pub(super) fn is_stylesheet_rel(rel: Option<&str>) -> bool {
+    rel.is_some_and(|v| {
+        v.split_ascii_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+    })
+}
+
+pub(super) fn is_modulepreload_rel(rel: Option<&str>) -> bool {
+    rel.is_some_and(|v| {
+        v.split_ascii_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("modulepreload"))
+    })
+}
+
+/// Queue resolved ES module URLs missed during runtime `import()` as `Script` fetch hints.
+pub(super) fn append_missing_module_hints(
+    frame: &mut FrameState,
+    urls: &[String],
+    max_hints: usize,
+) {
+    for raw_url in urls {
+        if frame.pending_tick_subresources.len() >= max_hints
+            || frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS
+        {
+            break;
+        }
+        let resolved = resolve_url_against_base(&frame.url, raw_url);
+        if frame.module_sources.contains_key(&resolved)
+            || !frame.seen_subresource_urls.insert(resolved.clone())
+        {
+            continue;
+        }
+        frame.module_script_urls.insert(resolved.clone());
+        frame
+            .pending_tick_subresources
+            .push(WireSubresourceHint::get(
+                WireSubresourceKind::Script,
+                resolved,
+            ));
+    }
+}
+
 fn should_skip_subresource_src(src: &str, is_iframe: bool) -> bool {
     let is_data = src
         .get(..5)
@@ -132,8 +174,30 @@ fn prune_stale_iframe_seen_urls(frame: &mut FrameState) {
     });
 }
 
+fn queue_dynamic_modulepreload_hint(
+    frame: &mut FrameState,
+    href: &str,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    if should_skip_subresource_src(href, false)
+        || frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS
+    {
+        return;
+    }
+    let resolved = resolve_url_against_base(&frame.url, href);
+    if !frame.module_sources.contains_key(&resolved)
+        && frame.seen_subresource_urls.insert(resolved.clone())
+    {
+        frame.module_script_urls.insert(resolved.clone());
+        newly_found.push(WireSubresourceHint::get(
+            WireSubresourceKind::Script,
+            resolved,
+        ));
+    }
+}
+
 /// Scan the live DOM tree (skipping inert `<template>` subtrees and `<script nomodule>`)
-/// for any newly added `<script src>` or `<iframe src>` elements not yet seen.
+/// for any newly added `<script src>`, `<link rel="modulepreload">`, or `<iframe src>` elements.
 pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hints: usize) {
     let scan_epoch = current_scan_epoch(frame);
     let unchanged = SUBRESOURCE_SCAN_EPOCHS.with(|c| {
@@ -170,6 +234,13 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
         let Some(tag) = slot.tag() else {
             continue;
         };
+        if tag.eq_ignore_ascii_case("link") && is_modulepreload_rel(slot.attr("rel")) {
+            if let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty()) {
+                let href_owned = href.to_owned();
+                queue_dynamic_modulepreload_hint(frame, &href_owned, &mut newly_found);
+            }
+            continue;
+        }
         let is_script = tag.eq_ignore_ascii_case("script");
         let is_iframe = tag.eq_ignore_ascii_case("iframe");
         if (!is_script && !is_iframe) || (is_script && slot.attr("nomodule").is_some()) {
@@ -181,8 +252,7 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
                 let generation = slot.generation;
                 let raw_type = slot.attr("type").map(str::trim).unwrap_or("");
                 let is_importmap = raw_type.eq_ignore_ascii_case("importmap");
-                let is_module = raw_type.eq_ignore_ascii_case("module");
-                if is_importmap || is_module {
+                if is_importmap || raw_type.eq_ignore_ascii_case("module") {
                     collect_inline_script_module_hints(
                         frame,
                         slot_index,
@@ -197,9 +267,8 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
         if should_skip_subresource_src(src, is_iframe) {
             continue;
         }
-        let slot_index = slot.slot_index;
-        let generation = slot.generation;
-        let src_owned = src.to_owned();
+        let (slot_index, generation, src_owned) =
+            (slot.slot_index, slot.generation, src.to_owned());
         let resolved = resolve_url_against_base(&frame.url, &src_owned);
         if is_iframe {
             queue_dynamic_iframe_hint(
@@ -218,6 +287,15 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
         }
     }
     collect_nested_iframe_hints(frame, &mut newly_found);
+    commit_dynamic_subresource_hints(frame, newly_found, max_hints, scan_epoch);
+}
+
+fn commit_dynamic_subresource_hints(
+    frame: &mut FrameState,
+    newly_found: Vec<WireSubresourceHint>,
+    max_hints: usize,
+    scan_epoch: SubresourceScanEpoch,
+) {
     let mut truncated = false;
     for hint in newly_found {
         if frame.pending_tick_subresources.len() >= max_hints {
@@ -308,5 +386,127 @@ fn collect_inline_script_module_hints(
                 resolved,
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axp_browser_ipc::{RendererToHost, WireSubresourceKind};
+
+    use crate::engine::CoreRenderer;
+    use crate::subresource::CompletedSubresource;
+
+    #[test]
+    fn modulepreload_emits_script_hint_and_loads_transitive_module_graph() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <link rel="modulepreload" href="/_astro/chunk.js">
+        </head><body><div id="out"></div></body></html>"#;
+        let reply = renderer
+            .open_url(
+                1,
+                "https://example.test/app/index.html",
+                Some(html),
+                Vec::new(),
+            )
+            .expect("open modulepreload page");
+        let (frame_id, subresources) = match reply {
+            RendererToHost::Navigated {
+                frame_id,
+                subresources,
+                ..
+            } => (frame_id, subresources),
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        assert!(
+            subresources.iter().any(|h| {
+                h.kind == WireSubresourceKind::Script
+                    && (h.raw_url == "/_astro/chunk.js"
+                        || h.raw_url == "https://example.test/_astro/chunk.js")
+            }),
+            "expected modulepreload Script hint, got {subresources:?}"
+        );
+
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/_astro/chunk.js".to_owned(),
+                ),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "content-type".to_owned(),
+                    "application/javascript".to_owned(),
+                ),
+            ],
+            body: b"import { helper } from './dep.js'; export const x = helper();".to_vec(),
+        });
+
+        let tick = renderer.tick_frame(frame_id, 0).expect("tick frame");
+        let pending = match tick {
+            RendererToHost::TickFrameResult {
+                pending_subresources,
+                ..
+            } => pending_subresources,
+            other => panic!("expected TickFrameResult, got {other:?}"),
+        };
+        assert!(
+            pending.iter().any(|h| {
+                h.kind == WireSubresourceKind::Script
+                    && h.raw_url == "https://example.test/_astro/dep.js"
+            }),
+            "expected transitive static import Script hint, got {pending:?}"
+        );
+        assert!(
+            renderer.last_script_error(frame_id).is_none(),
+            "modulepreload chunk must not be executed as classic script"
+        );
+    }
+
+    #[test]
+    fn runtime_dynamic_import_miss_emits_deduplicated_script_hint() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <astro-island component-url="/_astro/AccountMenu.js"></astro-island>
+            <script>
+                setTimeout(function() {
+                    var el = document.querySelector('astro-island');
+                    import(el.getAttribute('component-url')).catch(function() {});
+                }, 0);
+            </script>
+        </body></html>"#;
+        let reply = renderer
+            .open_url(1, "https://example.test/index.html", Some(html), Vec::new())
+            .expect("open dynamic import page");
+        let (frame_id, initial_subs) = match reply {
+            RendererToHost::Navigated {
+                frame_id,
+                subresources,
+                ..
+            } => (frame_id, subresources),
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        let tick = renderer.tick_frame(frame_id, 16).expect("tick frame");
+        let tick_subs = match tick {
+            RendererToHost::TickFrameResult {
+                pending_subresources,
+                ..
+            } => pending_subresources,
+            other => panic!("expected TickFrameResult, got {other:?}"),
+        };
+        let target = "https://example.test/_astro/AccountMenu.js";
+        let found_initial = initial_subs
+            .iter()
+            .any(|h| h.kind == WireSubresourceKind::Script && h.raw_url == target);
+        let found_tick = tick_subs
+            .iter()
+            .any(|h| h.kind == WireSubresourceKind::Script && h.raw_url == target);
+        assert!(
+            found_initial || found_tick,
+            "expected dynamic import Script hint for {target}, initial={initial_subs:?}, tick={tick_subs:?}"
+        );
     }
 }

@@ -84,5 +84,5 @@ pub(crate) use runtime::eval_script_on_dom_with_fetch;
 #[allow(unused_imports)]
 pub(crate) use runtime::execute_document_scripts_with_partial;
 pub use runtime::{execute_document_scripts, execute_document_scripts_with_modules};
-pub(crate) use web_apis::parse_selector_cached;
+pub(crate) use web_apis::{has_body_onload_attr, parse_selector_cached};
 pub use web_modern::MAX_GEOLOCATION_WATCHES;

@@ -316,6 +316,7 @@ pub(crate) struct ImportMapModuleLoader {
     import_map: Rc<RefCell<ImportMap>>,
     sources: Rc<RefCell<HashMap<String, ModuleFetchResponse>>>,
     fetched_count: Rc<RefCell<usize>>,
+    missing_module_urls: Rc<RefCell<Vec<String>>>,
     fetcher: Option<Rc<dyn ModuleFetcher>>,
     base_url: Option<String>,
 }
@@ -327,8 +328,34 @@ impl ImportMapModuleLoader {
             import_map: Rc::new(RefCell::new(ImportMap::new())),
             sources: Rc::new(RefCell::new(HashMap::new())),
             fetched_count: Rc::new(RefCell::new(0)),
+            missing_module_urls: Rc::new(RefCell::new(Vec::new())),
             fetcher: None,
             base_url,
+        }
+    }
+
+    /// Drain resolved module URLs requested via `load` that were absent from the cache.
+    pub(crate) fn take_missing_module_urls(&self) -> Vec<String> {
+        self.missing_module_urls
+            .try_borrow_mut()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+
+    fn record_missing_module_url(&self, resolved: &str) {
+        let trimmed = resolved.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("blob:"))
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.missing_module_urls.try_borrow_mut()
+            && guard.len() < MAX_MODULES
+            && !guard.iter().any(|u| u == trimmed)
+        {
+            guard.push(trimmed.to_owned());
         }
     }
 
@@ -414,6 +441,7 @@ impl ImportMapModuleLoader {
         }
 
         let Some(ref fetcher) = self.fetcher else {
+            self.record_missing_module_url(resolved);
             return Err(CoreEngineError::Script(format!(
                 "module not found: `{resolved}`"
             )));
@@ -430,7 +458,13 @@ impl ImportMapModuleLoader {
         *count = count.saturating_add(1);
         drop(count);
 
-        let resp = fetcher.fetch(resolved)?;
+        let resp = match fetcher.fetch(resolved) {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.record_missing_module_url(resolved);
+                return Err(err);
+            }
+        };
         if !same_origin_or_cors(
             self.base_url.as_deref(),
             resolved,

@@ -26,7 +26,7 @@ use crate::js::observer::drain_mutation_observers;
 use crate::js::runtime::{
     collect_script_items, drain_all_microtasks_watched, execute_script_items,
 };
-use crate::js::web_apis::{dispatch_document_load_event, drain_timers};
+use crate::js::web_apis::{dispatch_document_load_event, drain_timers, has_body_onload_attr};
 use crate::js::web_std::{drain_animation_frames_with_mode, snapshot_canvas_frames};
 
 /// Lazy persistent JavaScript realm bound to a single frame `document_epoch`.
@@ -177,7 +177,7 @@ impl FrameJsRealm {
                 )
             });
         }
-        if items.is_empty() {
+        if items.is_empty() && !has_body_onload_attr(dom) {
             return (JsRunOutcome::default(), None);
         }
         let watchdog = WatchdogTimer::new(limits);
@@ -577,6 +577,11 @@ impl FrameJsRealm {
             .as_mut()
             .map(|r| crate::js::focus_forms::drain_vm_dialogs(r.vm_mut()))
             .unwrap_or_default();
+        let missing_module_urls = self
+            .module_loader
+            .as_ref()
+            .map(|loader| loader.take_missing_module_urls())
+            .unwrap_or_default();
         let Some(shared) = self.bridge_state.as_ref() else {
             return Err(CoreEngineError::Script(
                 "JS realm bridge state missing after turn".to_owned(),
@@ -601,6 +606,7 @@ impl FrameJsRealm {
             history_entries: std::mem::take(&mut guard.history_entries),
             submitted_forms: std::mem::take(&mut guard.submitted_forms),
             pending_fetches: std::mem::take(&mut guard.pending_fetches),
+            missing_module_urls,
             default_prevented,
             canvas_frames,
             dialogs,

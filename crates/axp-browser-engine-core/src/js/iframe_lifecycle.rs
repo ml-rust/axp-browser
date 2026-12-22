@@ -549,6 +549,32 @@ pub(crate) fn dispatch_iframe_lifecycle_and_load(
             let _ = vm.call_value(cb, child_doc_val, &[dcl_ev])?;
         }
         let load_ev = make_simple_event(vm, "load", child_win_val)?;
+        let child_onload = get_prop(vm, child_win, "onload")
+            .ok()
+            .filter(|&val| is_callable(val));
+        if let Some(cb) = child_onload {
+            let _ = vm.call_value(cb, child_win_val, &[load_ev])?;
+        } else {
+            let body_onload = with_bridge(vm, |state| {
+                state
+                    .child_frames
+                    .get(&iframe_slot)
+                    .filter(|c| c.generation == generation)
+                    .and_then(|c| {
+                        c.dom.iter_slots().find(|slot| {
+                            slot.tag().is_some_and(|t| {
+                                t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("frameset")
+                            })
+                        })
+                    })
+                    .and_then(|node| node.attr("onload"))
+                    .map(str::to_owned)
+                    .filter(|src| !src.trim().is_empty())
+            })?;
+            if let Some(src) = body_onload {
+                let _ = vm.eval_source(&src)?;
+            }
+        }
         for cb in win_load {
             let _ = vm.call_value(cb, child_win_val, &[load_ev])?;
         }

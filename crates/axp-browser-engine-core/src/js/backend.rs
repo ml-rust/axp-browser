@@ -168,6 +168,8 @@ pub struct JsRunOutcome {
     pub submitted_forms: Vec<String>,
     /// Requests emitted via `fetch(...)` that were not present in the prefetched response cache.
     pub pending_fetches: Vec<JsPendingFetch>,
+    /// Resolved ES module URLs requested at runtime (e.g. dynamic `import()`) absent from cache.
+    pub missing_module_urls: Vec<String>,
     /// Whether a dispatched DOM event called `preventDefault()`.
     pub default_prevented: bool,
     /// Snapshot of allocated `<canvas>` 2D RGBA8 pixel buffers keyed by DOM slot index.

@@ -22,7 +22,9 @@ use crate::js::{
 /// Maximum total external module scripts queued while expanding an ES module graph.
 pub(super) const MAX_MODULE_GRAPH_SCRIPTS: usize = 256;
 
-use super::bench_subresources::discover_dynamic_dom_subresources;
+use super::bench_subresources::{
+    append_missing_module_hints, discover_dynamic_dom_subresources, is_modulepreload_rel,
+};
 use super::frame_state::{
     FetchCacheMap, FrameState, append_pending_fetch_hints, apply_turn_side_effects,
     diff_local_storage, normalized_origin,
@@ -67,6 +69,23 @@ pub(super) struct ScriptManifest {
     pub(super) has_module_deps: bool,
 }
 
+fn collect_modulepreload_link(
+    manifest: &mut ScriptManifest,
+    slot: &crate::dom::NodeSlot,
+    base_url: &str,
+) {
+    if let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty())
+        && !href
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        && manifest.module_urls.len() < MAX_MODULE_GRAPH_SCRIPTS
+    {
+        manifest
+            .module_urls
+            .insert(resolve_url_against_base(base_url, href));
+    }
+}
+
 /// Collect all `<script>` elements in document tree order, separating inline,
 /// external classic, `defer`, `module`, and `importmap` scripts.
 pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptManifest {
@@ -81,6 +100,12 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
             continue;
         };
         visited = visited.saturating_add(1);
+        if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("link"))
+            && is_modulepreload_rel(slot.attr("rel"))
+        {
+            collect_modulepreload_link(&mut manifest, slot, base_url);
+            continue;
+        }
         if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
             let raw_type = slot.attr("type").map(str::trim).unwrap_or("");
             let is_module = raw_type.eq_ignore_ascii_case("module");
@@ -293,42 +318,45 @@ impl CoreRenderer {
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
 
-        let (pending_timers, pending_raf, pending_fetches) = if frame.js_actor.is_some() {
-            let origin = normalized_origin(&frame.url);
-            let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-            let turn_state = take_turn_state(frame, local_storage);
-            let url = frame.url.clone();
-            let raf_mode = frame.js_raf_mode;
-            let farbling_seed = frame.js_farbling_seed;
-            let module_sources = Arc::clone(&frame.module_sources);
-            let fetch_cache = Arc::clone(&self.fetch_cache);
-            let (returned, tick, err) = match frame.js_actor.as_mut() {
-                Some(actor) => actor.tick_frame(
-                    turn_state,
-                    advance_ms,
-                    limits,
-                    Some(url),
-                    fetch_cache,
-                    module_sources,
-                    raf_mode,
-                    farbling_seed,
-                ),
-                None => (turn_state, Default::default(), None),
+        let (pending_timers, pending_raf, pending_fetches, missing_modules) =
+            if frame.js_actor.is_some() {
+                let origin = normalized_origin(&frame.url);
+                let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+                let turn_state = take_turn_state(frame, local_storage);
+                let url = frame.url.clone();
+                let raf_mode = frame.js_raf_mode;
+                let farbling_seed = frame.js_farbling_seed;
+                let module_sources = Arc::clone(&frame.module_sources);
+                let fetch_cache = Arc::clone(&self.fetch_cache);
+                let (returned, tick, err) = match frame.js_actor.as_mut() {
+                    Some(actor) => actor.tick_frame(
+                        turn_state,
+                        advance_ms,
+                        limits,
+                        Some(url),
+                        fetch_cache,
+                        module_sources,
+                        raf_mode,
+                        farbling_seed,
+                    ),
+                    None => (turn_state, Default::default(), None),
+                };
+                restore_turn_state(frame, local_storage, returned);
+                if let Some(error) = err {
+                    frame.last_script_error = Some(error.to_string());
+                }
+                apply_turn_side_effects(frame, &tick.outcome);
+                (
+                    tick.pending_timers,
+                    tick.pending_raf,
+                    tick.outcome.pending_fetches,
+                    tick.outcome.missing_module_urls,
+                )
+            } else {
+                (0, 0, Vec::new(), Vec::new())
             };
-            restore_turn_state(frame, local_storage, returned);
-            if let Some(error) = err {
-                frame.last_script_error = Some(error.to_string());
-            }
-            apply_turn_side_effects(frame, &tick.outcome);
-            (
-                tick.pending_timers,
-                tick.pending_raf,
-                tick.outcome.pending_fetches,
-            )
-        } else {
-            (0, 0, Vec::new())
-        };
 
+        append_missing_module_hints(frame, &missing_modules, max_hints);
         discover_dynamic_dom_subresources(frame, max_hints);
         let mut pending_subresources = std::mem::take(&mut frame.pending_tick_subresources);
         pending_subresources.truncate(max_hints);
@@ -382,6 +410,7 @@ impl CoreRenderer {
             frame.last_script_error = Some(error.to_string());
         }
         apply_turn_side_effects(frame, &outcome);
+        append_missing_module_hints(frame, &outcome.missing_module_urls, max_hints);
         discover_dynamic_dom_subresources(frame, max_hints);
         append_pending_fetch_hints(
             &mut frame.pending_tick_subresources,
@@ -748,6 +777,7 @@ fn finish_turn_outcome(
     max_hints: usize,
 ) {
     apply_turn_side_effects(frame, outcome);
+    append_missing_module_hints(frame, &outcome.missing_module_urls, max_hints);
     append_pending_fetch_hints(
         &mut frame.pending_tick_subresources,
         &outcome.pending_fetches,

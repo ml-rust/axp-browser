@@ -10,6 +10,7 @@ use axp_browser_ipc::{
 use url::Url;
 
 use super::bench::PendingScriptEntry;
+use super::bench_subresources::{is_modulepreload_rel, is_stylesheet_rel};
 pub(super) use super::ime::ImeTraceEvent;
 use super::subresource_ingest::resolve_url_against_base;
 use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_styles_with_state};
@@ -18,7 +19,7 @@ use crate::error::CoreEngineError;
 use crate::js::{
     ChildFrameDoc, FarblingSeed, ImportMap, IsolatedWorldOutcome, JsFetchResponse, JsLimits,
     JsPendingFetch, JsRealmActor, JsRunOutcome, ModuleFetchResponse, RafMode, TurnState,
-    collect_script_items, execute_isolated_content_scripts,
+    collect_script_items, execute_isolated_content_scripts, has_body_onload_attr,
 };
 use crate::layout::{LayoutTree, Viewport, compute_layout};
 
@@ -189,6 +190,7 @@ pub(super) struct BuiltDocumentState {
     pub(super) layout_us: u32,
     pub(super) script_us: u32,
     pub(super) pending_fetches: Vec<JsPendingFetch>,
+    pub(super) missing_module_urls: Vec<String>,
     pub(super) canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     pub(super) js_actor: Option<JsRealmActor>,
 }
@@ -205,7 +207,8 @@ pub(super) fn build_document_state(
     session_storage: &mut HashMap<String, String>,
 ) -> BuiltDocumentState {
     let mut viewport = Viewport::default();
-    let has_scripts = !defer_scripts && !collect_script_items(&dom).is_empty();
+    let has_scripts =
+        !defer_scripts && (!collect_script_items(&dom).is_empty() || has_body_onload_attr(&dom));
     let script_start = std::time::Instant::now();
     let (outcome, last_script_error, js_actor) = if has_scripts {
         let mut actor = JsRealmActor::new(document_epoch);
@@ -256,6 +259,7 @@ pub(super) fn build_document_state(
         layout_us,
         script_us,
         pending_fetches: outcome.pending_fetches,
+        missing_module_urls: outcome.missing_module_urls,
         canvas_frames: outcome.canvas_frames,
         js_actor,
     }
@@ -360,38 +364,29 @@ pub(super) fn append_pending_fetch_hints(
 fn slot_subresource_hint(slot: &NodeSlot) -> Option<(WireSubresourceKind, &str)> {
     let tag = slot.tag()?;
     if tag.eq_ignore_ascii_case("img") {
-        return slot
-            .attr("src")
-            .map(|url| (WireSubresourceKind::Image, url));
+        return slot.attr("src").map(|u| (WireSubresourceKind::Image, u));
     }
-    if tag.eq_ignore_ascii_case("link") && is_stylesheet_rel(slot.attr("rel")) {
-        return slot
-            .attr("href")
-            .map(|url| (WireSubresourceKind::Stylesheet, url));
+    if tag.eq_ignore_ascii_case("link") {
+        let rel = slot.attr("rel");
+        let kind = if is_stylesheet_rel(rel) {
+            Some(WireSubresourceKind::Stylesheet)
+        } else if is_modulepreload_rel(rel) {
+            Some(WireSubresourceKind::Script)
+        } else {
+            None
+        };
+        return kind.and_then(|k| slot.attr("href").map(|u| (k, u)));
     }
-    if tag.eq_ignore_ascii_case("script") {
-        if slot.attr("nomodule").is_some() {
-            return None;
-        }
-        return slot
-            .attr("src")
-            .map(|url| (WireSubresourceKind::Script, url));
+    if tag.eq_ignore_ascii_case("script") && slot.attr("nomodule").is_none() {
+        return slot.attr("src").map(|u| (WireSubresourceKind::Script, u));
     }
     if tag.eq_ignore_ascii_case("iframe") {
         return slot
             .attr("src")
-            .filter(|url| !url.trim().eq_ignore_ascii_case("about:blank"))
-            .map(|url| (WireSubresourceKind::Document, url));
+            .filter(|u| !u.trim().eq_ignore_ascii_case("about:blank"))
+            .map(|u| (WireSubresourceKind::Document, u));
     }
     None
-}
-
-fn is_stylesheet_rel(rel: Option<&str>) -> bool {
-    rel.is_some_and(|value| {
-        value
-            .split_ascii_whitespace()
-            .any(|token| token.eq_ignore_ascii_case("stylesheet"))
-    })
 }
 
 fn is_data_url(url: &str) -> bool {
@@ -580,37 +575,38 @@ pub(super) fn replay_document_scripts(
     if let Some(saved_session) = frame.replay_session_storage.take() {
         frame.session_storage = saved_session;
     }
-    let (outcome, err, next_actor) = if !collect_script_items(&dom).is_empty() {
-        let mut actor = JsRealmActor::new(frame.document_epoch);
-        let turn_state = TurnState {
-            dom,
-            local_storage: std::mem::take(local_storage),
-            session_storage: std::mem::take(&mut frame.session_storage),
-            child_frames: std::mem::take(&mut frame.child_frames),
+    let (outcome, err, next_actor) =
+        if !collect_script_items(&dom).is_empty() || has_body_onload_attr(&dom) {
+            let mut actor = JsRealmActor::new(frame.document_epoch);
+            let turn_state = TurnState {
+                dom,
+                local_storage: std::mem::take(local_storage),
+                session_storage: std::mem::take(&mut frame.session_storage),
+                child_frames: std::mem::take(&mut frame.child_frames),
+            };
+            let limits = JsLimits {
+                allow_jit: frame.allow_jit,
+                ..JsLimits::default()
+            };
+            let (returned, outcome, err) = actor.eval_document_scripts(
+                turn_state,
+                limits,
+                Some(frame.url.clone()),
+                Some(0),
+                false,
+                Arc::clone(fetch_cache),
+                Arc::clone(&frame.module_sources),
+                frame.js_raf_mode,
+                frame.js_farbling_seed,
+            );
+            dom = returned.dom;
+            *local_storage = returned.local_storage;
+            frame.session_storage = returned.session_storage;
+            frame.child_frames = returned.child_frames;
+            (outcome, err, Some(actor))
+        } else {
+            (JsRunOutcome::default(), None, None)
         };
-        let limits = JsLimits {
-            allow_jit: frame.allow_jit,
-            ..JsLimits::default()
-        };
-        let (returned, outcome, err) = actor.eval_document_scripts(
-            turn_state,
-            limits,
-            Some(frame.url.clone()),
-            Some(0),
-            false,
-            Arc::clone(fetch_cache),
-            Arc::clone(&frame.module_sources),
-            frame.js_raf_mode,
-            frame.js_farbling_seed,
-        );
-        dom = returned.dom;
-        *local_storage = returned.local_storage;
-        frame.session_storage = returned.session_storage;
-        frame.child_frames = returned.child_frames;
-        (outcome, err, Some(actor))
-    } else {
-        (JsRunOutcome::default(), None, None)
-    };
     frame.js_actor = next_actor;
     if let Some((x, y)) = outcome.scroll_to {
         frame.viewport.scroll_x = x.max(0.0);

@@ -5,8 +5,8 @@ use ecmar::heap::TypedArrayKind;
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
-    StatelessMethodFn, arg, arg_f64, define_readonly_prop, define_stateless_method, js_bool,
-    js_null, js_num, js_undef, range_error, type_error,
+    StatelessMethodFn, alloc_array, arg, arg_f64, define_readonly_prop, define_stateless_method,
+    js_bool, js_null, js_num, js_str, js_undef, range_error, type_error,
 };
 use crate::webgl2::{MAX_VERTICES, MAX_WEBGL_DIM, TRIANGLES, UNSIGNED_INT, UNSIGNED_SHORT};
 
@@ -31,6 +31,25 @@ const VERTEX_ATTRIB_ARRAY_STRIDE: u32 = 0x8624;
 const VERTEX_ATTRIB_ARRAY_TYPE: u32 = 0x8625;
 const VERTEX_ATTRIB_ARRAY_NORMALIZED: u32 = 0x886A;
 const FLOAT_ENUM: u32 = 0x1406;
+const UNIFORM_BUFFER: u32 = 0x8A11;
+const UNIFORM_BLOCK_DATA_SIZE: u32 = 0x8A40;
+const UNIFORM_BLOCK_ACTIVE_UNIFORMS: u32 = 0x8A42;
+const UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES: u32 = 0x8A43;
+const UNIFORM_OFFSET: u32 = 0x8A3B;
+const INVALID_INDEX: u32 = 0xFFFF_FFFF;
+const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+const ALREADY_SIGNALED: u32 = 0x911A;
+const CONDITION_SATISFIED: u32 = 0x911C;
+const TIMEOUT_EXPIRED: u32 = 0x911B;
+const WAIT_FAILED: u32 = 0x911D;
+const SYNC_STATUS: u32 = 0x9114;
+const SIGNALED: u32 = 0x9119;
+const UNSIGNALED: u32 = 0x9118;
+const QUERY_RESULT: u32 = 0x8866;
+const QUERY_RESULT_AVAILABLE: u32 = 0x8867;
+const ANY_SAMPLES_PASSED: u32 = 0x8C2F;
+const ANY_SAMPLES_PASSED_CONSERVATIVE: u32 = 0x8D6A;
+const TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN: u32 = 0x8C88;
 
 const GL2_CONSTANTS: &[(&str, u32)] = &[
     ("MAX_VIEWPORT_DIMS", MAX_VIEWPORT_DIMS),
@@ -75,6 +94,37 @@ const GL2_CONSTANTS: &[(&str, u32)] = &[
         "VERTEX_ATTRIB_ARRAY_NORMALIZED",
         VERTEX_ATTRIB_ARRAY_NORMALIZED,
     ),
+    ("UNIFORM_BUFFER", UNIFORM_BUFFER),
+    ("UNIFORM_BLOCK_DATA_SIZE", UNIFORM_BLOCK_DATA_SIZE),
+    (
+        "UNIFORM_BLOCK_ACTIVE_UNIFORMS",
+        UNIFORM_BLOCK_ACTIVE_UNIFORMS,
+    ),
+    (
+        "UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES",
+        UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES,
+    ),
+    ("UNIFORM_OFFSET", UNIFORM_OFFSET),
+    ("INVALID_INDEX", INVALID_INDEX),
+    ("SYNC_GPU_COMMANDS_COMPLETE", SYNC_GPU_COMMANDS_COMPLETE),
+    ("ALREADY_SIGNALED", ALREADY_SIGNALED),
+    ("CONDITION_SATISFIED", CONDITION_SATISFIED),
+    ("TIMEOUT_EXPIRED", TIMEOUT_EXPIRED),
+    ("WAIT_FAILED", WAIT_FAILED),
+    ("SYNC_STATUS", SYNC_STATUS),
+    ("SIGNALED", SIGNALED),
+    ("UNSIGNALED", UNSIGNALED),
+    ("QUERY_RESULT", QUERY_RESULT),
+    ("QUERY_RESULT_AVAILABLE", QUERY_RESULT_AVAILABLE),
+    ("ANY_SAMPLES_PASSED", ANY_SAMPLES_PASSED),
+    (
+        "ANY_SAMPLES_PASSED_CONSERVATIVE",
+        ANY_SAMPLES_PASSED_CONSERVATIVE,
+    ),
+    (
+        "TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN",
+        TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN,
+    ),
 ];
 
 const GL2_METHODS: &[(&str, StatelessMethodFn)] = &[
@@ -111,6 +161,50 @@ const GL2_METHODS: &[(&str, StatelessMethodFn)] = &[
     ("uniform2i", gl_noop),
     ("uniform3i", gl_noop),
     ("uniform4i", gl_noop),
+    ("bindAttribLocation", gl_noop),
+    ("detachShader", gl_noop),
+    ("getAttachedShaders", gl_get_attached_shaders),
+    ("getShaderSource", gl_get_shader_source),
+    ("getUniform", gl_return_null),
+    ("vertexAttrib1f", gl_noop),
+    ("vertexAttrib2f", gl_noop),
+    ("vertexAttrib3f", gl_noop),
+    ("vertexAttrib4f", gl_noop),
+    ("vertexAttrib4fv", gl_noop),
+    ("vertexAttribIPointer", gl_noop),
+    ("getUniformBlockIndex", gl_return_zero),
+    ("uniformBlockBinding", gl_noop),
+    (
+        "getActiveUniformBlockParameter",
+        gl_get_active_uniform_block_parameter,
+    ),
+    ("getActiveUniforms", gl_get_active_uniforms),
+    ("bindBufferBase", gl_noop),
+    ("bindBufferRange", gl_noop),
+    ("createSampler", gl_create_opaque_id),
+    ("deleteSampler", gl_noop),
+    ("bindSampler", gl_noop),
+    ("samplerParameteri", gl_noop),
+    ("samplerParameterf", gl_noop),
+    ("createQuery", gl_create_opaque_id),
+    ("deleteQuery", gl_noop),
+    ("beginQuery", gl_noop),
+    ("endQuery", gl_noop),
+    ("getQueryParameter", gl_get_query_parameter),
+    ("createSync", gl_create_opaque_id),
+    ("fenceSync", gl_create_opaque_id),
+    ("deleteSync", gl_noop),
+    ("clientWaitSync", gl_client_wait_sync),
+    ("getSyncParameter", gl_get_sync_parameter),
+    ("invalidateFramebuffer", gl_noop),
+    ("readBuffer", gl_noop),
+    ("getFragDataLocation", gl_return_zero),
+    ("copyTexImage2D", gl_noop),
+    ("copyTexSubImage2D", gl_noop),
+    ("copyTexSubImage3D", gl_noop),
+    ("compressedTexSubImage2D", gl_noop),
+    ("compressedTexImage3D", gl_noop),
+    ("compressedTexSubImage3D", gl_noop),
 ];
 
 pub(super) fn attach_gl2_constants(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
@@ -153,6 +247,61 @@ fn gl_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn gl_return_zero(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_num(0.0))
+}
+
+fn gl_return_null(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_null())
+}
+
+fn gl_create_opaque_id(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    wrap_id(vm, 1)
+}
+
+fn gl_get_attached_shaders(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let arr = alloc_array(vm, Vec::new())?;
+    Ok(JsValue::from_handle(arr))
+}
+
+fn gl_get_shader_source(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    js_str(vm, "")
+}
+
+fn gl_get_active_uniform_block_parameter(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let pname = arg_f64(vm, args, 2).unwrap_or(0.0) as u32;
+    if pname == UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES {
+        let arr = alloc_typed_array(vm, TypedArrayKind::Uint32, Vec::new())?;
+        return Ok(JsValue::from_handle(arr));
+    }
+    Ok(js_num(0.0))
+}
+
+fn gl_get_active_uniforms(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let arr = alloc_array(vm, Vec::new())?;
+    Ok(JsValue::from_handle(arr))
+}
+
+fn gl_get_query_parameter(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let pname = arg_f64(vm, args, 1).unwrap_or(0.0) as u32;
+    if pname == QUERY_RESULT_AVAILABLE {
+        return Ok(js_bool(true));
+    }
+    Ok(js_num(0.0))
+}
+
+fn gl_client_wait_sync(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_num(f64::from(ALREADY_SIGNALED)))
+}
+
+fn gl_get_sync_parameter(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let pname = arg_f64(vm, args, 1).unwrap_or(0.0) as u32;
+    if pname == SYNC_STATUS {
+        return Ok(js_num(f64::from(SIGNALED)));
+    }
     Ok(js_num(0.0))
 }
 
@@ -229,4 +378,78 @@ fn gl_draw_elements_instanced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
         })?;
     }
     Ok(js_undef())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn supports_program_ubo_sampler_query_sync_and_copy_tex_methods() {
+        let html = r#"<!doctype html><html><body><canvas id="c" width="16" height="16"></canvas><div id="out"></div><script>
+            var gl = document.getElementById('c').getContext('webgl2');
+            var vs = gl.createShader(gl.VERTEX_SHADER);
+            gl.shaderSource(vs, 'void main() {}');
+            gl.compileShader(vs);
+            var prog = gl.createProgram();
+            gl.attachShader(prog, vs);
+            gl.bindAttribLocation(prog, 0, 'position');
+            gl.linkProgram(prog);
+            gl.validateProgram(prog);
+            var ok = Array.isArray(gl.getAttachedShaders(prog))
+                && gl.getShaderSource(vs) === ''
+                && gl.getUniform(prog, gl.getUniformLocation(prog, 'u')) === null
+                && gl.getFragDataLocation(prog, 'outColor') === 0;
+            gl.detachShader(prog, vs);
+            gl.disableVertexAttribArray(0);
+            gl.vertexAttrib1f(0, 1);
+            gl.vertexAttrib2f(0, 1, 2);
+            gl.vertexAttrib3f(0, 1, 2, 3);
+            gl.vertexAttrib4f(0, 1, 2, 3, 4);
+            gl.vertexAttrib4fv(0, [1, 2, 3, 4]);
+            gl.vertexAttribIPointer(0, 1, gl.INT, 0, 0);
+            var blockIdx = gl.getUniformBlockIndex(prog, 'Globals');
+            gl.uniformBlockBinding(prog, blockIdx, 0);
+            var ubo = gl.createBuffer();
+            gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, ubo);
+            gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubo, 0, 64);
+            ok = ok
+                && blockIdx === 0
+                && gl.getActiveUniformBlockParameter(prog, 0, gl.UNIFORM_BLOCK_DATA_SIZE) === 0
+                && gl.getActiveUniformBlockParameter(prog, 0, gl.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES).length === 0
+                && Array.isArray(gl.getActiveUniforms(prog, [0], gl.UNIFORM_OFFSET));
+            var sampler = gl.createSampler();
+            gl.bindSampler(0, sampler);
+            gl.samplerParameteri(sampler, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.samplerParameterf(sampler, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.deleteSampler(sampler);
+            var query = gl.createQuery();
+            gl.beginQuery(gl.ANY_SAMPLES_PASSED, query);
+            gl.endQuery(gl.ANY_SAMPLES_PASSED);
+            ok = ok
+                && !!sampler && !!query
+                && gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE) === true
+                && gl.getQueryParameter(query, gl.QUERY_RESULT) === 0;
+            gl.deleteQuery(query);
+            var sync = gl.createSync();
+            var fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            ok = ok
+                && !!sync && !!fence
+                && gl.clientWaitSync(fence, 0, 0) === gl.ALREADY_SIGNALED
+                && gl.getSyncParameter(fence, gl.SYNC_STATUS) === gl.SIGNALED;
+            gl.deleteSync(sync);
+            gl.deleteSync(fence);
+            gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0]);
+            gl.readBuffer(gl.COLOR_ATTACHMENT0);
+            gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 0, 0, 4, 4, 0);
+            gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, 4, 4);
+            gl.copyTexSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 0, 0, 4, 4);
+            gl.compressedTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 4, 4, 0, null);
+            gl.compressedTexImage3D(gl.TEXTURE_3D, 0, 0, 4, 4, 1, 0, null);
+            gl.compressedTexSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 4, 4, 1, 0, null);
+            document.getElementById('out').textContent = String(ok);
+        </script></body></html>"#;
+        let mut dom = crate::dom::parse_html_chunked(html);
+        crate::js::execute_document_scripts(&mut dom, crate::js::JsLimits::default())
+            .expect("WebGL2 Three.js program/UBO/sampler/query/sync script should succeed");
+        assert!(dom.text_content(dom.document_slot()).contains("true"));
+    }
 }

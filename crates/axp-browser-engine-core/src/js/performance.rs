@@ -370,6 +370,33 @@ mod tests {
     }
 
     #[test]
+    fn body_onload_executes_without_script_tags_and_window_onload_overrides_body_attr() {
+        let html_no_script = r#"<!doctype html><html><body onload="document.getElementById('out').textContent = 'ran-without-script'">
+            <div id="out"></div>
+        </body></html>"#;
+        let mut dom = parse_html_chunked(html_no_script);
+        execute_document_scripts(&mut dom, JsLimits::default())
+            .expect("body onload without <script> should execute");
+        assert_eq!(text_by_id(&dom, "out"), "ran-without-script");
+
+        let html_override = r#"<!doctype html><html><body onload="document.getElementById('out').textContent += 'body;'">
+            <div id="out"></div>
+            <script>
+                window.onload = function(e) {
+                    document.getElementById('out').textContent += 'win-prop-' + e.type + ';';
+                };
+                window.addEventListener('load', function(e) {
+                    document.getElementById('out').textContent += 'listener;';
+                });
+            </script>
+        </body></html>"#;
+        let mut dom2 = parse_html_chunked(html_override);
+        execute_document_scripts(&mut dom2, JsLimits::default())
+            .expect("window.onload override should execute");
+        assert_eq!(text_by_id(&dom2, "out"), "win-prop-load;listener;");
+    }
+
+    #[test]
     fn element_click_runs_inline_onclick_and_event_listeners() {
         let html = r#"<!doctype html><html><body>
             <button id="btn" onclick="document.getElementById('log').textContent += 'inline;'">Go</button>

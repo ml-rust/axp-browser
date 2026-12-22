@@ -489,7 +489,7 @@ impl CoreRenderer {
         merge_local_storage_seed(local_storage, local_storage_seed);
         let before_local_storage = local_storage.clone();
         let parsed_dom = crate::dom::parse_html_chunked(html);
-        let manifest = collect_ordered_scripts(&parsed_dom, url);
+        let mut manifest = collect_ordered_scripts(&parsed_dom, url);
         let defer_scripts = self.bench_mode && manifest.has_external;
         let skip_initial_modules = !defer_scripts && manifest.has_module_deps;
         let built = build_document_state(
@@ -502,6 +502,12 @@ impl CoreRenderer {
             local_storage,
             session_storage,
         );
+        for missing_url in &built.missing_module_urls {
+            if manifest.module_urls.len() >= super::bench::MAX_MODULE_GRAPH_SCRIPTS {
+                break;
+            }
+            manifest.module_urls.insert(missing_url.clone());
+        }
         let pending_script_order =
             filter_pending_script_order(manifest.entries, defer_scripts, skip_initial_modules);
         let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);

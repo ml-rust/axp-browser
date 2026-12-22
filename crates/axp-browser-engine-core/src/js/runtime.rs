@@ -19,7 +19,7 @@ use crate::js::modules::{
     evaluate_module_source_with_loader,
 };
 use crate::js::observer::drain_mutation_observers;
-use crate::js::web_apis::{dispatch_document_load_event, drain_timers};
+use crate::js::web_apis::{dispatch_document_load_event, drain_timers, has_body_onload_attr};
 use crate::js::web_std::{drain_animation_frames, drain_microtasks};
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
@@ -48,7 +48,7 @@ pub fn execute_document_scripts_with_modules(
     fetcher: Rc<dyn ModuleFetcher>,
 ) -> Result<JsRunOutcome, CoreEngineError> {
     let items = collect_script_items(dom);
-    if items.is_empty() {
+    if items.is_empty() && !has_body_onload_attr(dom) {
         return Ok(JsRunOutcome::default());
     }
     let (outcome, err) = run_script_items_with_partial(
@@ -98,7 +98,7 @@ pub(crate) fn execute_document_scripts_with_modules_partial(
     storage: Option<StoragePair<'_>>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     let items = collect_script_items(dom);
-    if items.is_empty() {
+    if items.is_empty() && !has_body_onload_attr(dom) {
         return (JsRunOutcome::default(), None);
     }
     run_script_items_with_partial(
@@ -329,6 +329,7 @@ fn run_script_items_with_partial(
 
     let canvas_frames = crate::js::web_std::snapshot_canvas_frames(realm.vm_mut());
     let dialogs = crate::js::focus_forms::drain_vm_dialogs(realm.vm_mut());
+    let missing_module_urls = loader.take_missing_module_urls();
 
     // Drop the realm before extracting the DOM so no Rc clones remain in host state.
     drop(realm);
@@ -342,6 +343,7 @@ fn run_script_items_with_partial(
         &watchdog,
         canvas_frames,
         dialogs,
+        missing_module_urls,
     )
 }
 
@@ -355,6 +357,7 @@ fn extract_script_outcome(
     watchdog: &WatchdogTimer,
     canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     dialogs: Vec<axp_browser_ipc::WireDialogEvent>,
+    missing_module_urls: Vec<String>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     match shared.try_borrow_mut() {
         Ok(mut guard) => {
@@ -372,6 +375,7 @@ fn extract_script_outcome(
                 history_entries: std::mem::take(&mut guard.history_entries),
                 submitted_forms: std::mem::take(&mut guard.submitted_forms),
                 pending_fetches: std::mem::take(&mut guard.pending_fetches),
+                missing_module_urls,
                 default_prevented: false,
                 canvas_frames,
                 dialogs,

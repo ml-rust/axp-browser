@@ -17,7 +17,7 @@ pub(crate) use crate::js::class_list::element_get_class_list;
 use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_f64, arg_str, define_method, define_readonly_prop,
-    dom_exception, get_vm_data, js_num, js_str, js_undef, make_dom_exception_obj,
+    dom_exception, get_prop, get_vm_data, js_num, js_str, js_undef, make_dom_exception_obj,
     populate_dom_exception_obj, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
@@ -181,26 +181,49 @@ pub(crate) fn install_window_web_apis(vm: &mut Vm, window_obj: Handle) -> EcmaRe
     Ok(())
 }
 
-/// Fire `<body onload="...">` (if present) and dispatch `load` listeners on `window`.
+/// Return whether `dom` has a `<body>` or `<frameset>` element with a non-empty `onload` attribute.
+pub(crate) fn has_body_onload_attr(dom: &SlabDom) -> bool {
+    find_first_matching(dom, |slot| {
+        slot.tag()
+            .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("frameset"))
+    })
+    .and_then(|handle| dom.get_checked(handle.slot, handle.generation))
+    .and_then(|node| node.attr("onload"))
+    .is_some_and(|src| !src.trim().is_empty())
+}
+
+/// Fire `window.onload` or `<body onload="...">` / `<frameset onload="...">` and dispatch `load` listeners on `window`.
 pub(crate) fn dispatch_document_load_event(vm: &mut Vm) -> EcmaResult<()> {
-    let onload_src = with_doc_dom(vm, None, |state| {
-        find_first_matching(&state.dom, |slot| {
-            slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("body"))
-        })
-        .and_then(|handle| state.dom.get_checked(handle.slot, handle.generation))
-        .and_then(|node| node.attr("onload"))
-        .map(str::to_owned)
-        .filter(|src| !src.trim().is_empty())
-    })?;
-    if let Some(src) = onload_src {
-        let _ = vm.eval_source(&src)?;
-    }
     let window_val = vm.get_global("window").unwrap_or_else(JsValue::undefined);
     let event_obj = alloc_object(vm)?;
     let ev_type = js_str(vm, "load")?;
     define_readonly_prop(vm, event_obj, "type", ev_type)?;
     define_readonly_prop(vm, event_obj, "target", window_val)?;
-    dispatch_window_event_obj(vm, "load", JsValue::from_handle(event_obj))
+    let event_val = JsValue::from_handle(event_obj);
+
+    let win_onload = window_val
+        .as_handle()
+        .and_then(|win_h| get_prop(vm, win_h, "onload").ok())
+        .filter(|&val| is_callable(vm, val));
+    if let Some(handler) = win_onload {
+        let _ = vm.call_value(handler, window_val, &[event_val])?;
+    } else {
+        let onload_src = with_doc_dom(vm, None, |state| {
+            find_first_matching(&state.dom, |slot| {
+                slot.tag().is_some_and(|t| {
+                    t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("frameset")
+                })
+            })
+            .and_then(|handle| state.dom.get_checked(handle.slot, handle.generation))
+            .and_then(|node| node.attr("onload"))
+            .map(str::to_owned)
+            .filter(|src| !src.trim().is_empty())
+        })?;
+        if let Some(src) = onload_src {
+            let _ = vm.eval_source(&src)?;
+        }
+    }
+    dispatch_window_event_obj(vm, "load", event_val)
 }
 
 /// Find the first element in document order matching `predicate`.
