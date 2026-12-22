@@ -24,8 +24,8 @@ use crate::js::focus_forms::{
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{
-    child_window_store_mut, ensure_child_frame_doc, get_or_create_child_document,
-    get_or_create_child_window, is_iframe_tag, swap_active_doc,
+    child_window_store, child_window_store_mut, ensure_child_frame_doc,
+    get_or_create_child_document, get_or_create_child_window, is_iframe_tag, swap_active_doc,
 };
 use crate::js::iframe_nav::wrap_frame_window_proxy;
 use crate::js::observer::remove_doc_observers;
@@ -531,34 +531,18 @@ fn restore_global(vm: &mut Vm, key: &str, prev: Option<JsValue>) {
     }
 }
 
-fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<String> {
-    let Some(HeapObject::Object(obj)) = vm.heap.get(child_win) else {
-        return Vec::new();
+fn collect_swap_extras(vm: &mut Vm, doc_id: u32, child_win: Handle) -> Vec<ExtraGlobalEntry> {
+    let owned_keys: Vec<String> = match child_window_store(vm)
+        .and_then(|s| s.owned_globals.get(&doc_id))
+        .filter(|owned| !owned.is_empty())
+    {
+        Some(owned) => owned.keys().cloned().collect(),
+        None => return Vec::new(),
     };
-    if let Some(dict) = obj.dict.as_ref() {
-        return dict
-            .entries
-            .iter()
-            .map(|(k, _, _)| k)
-            .filter(|k| !is_fixed_child_prop(k))
-            .cloned()
-            .collect();
-    }
-    vm.shapes
-        .keys(obj.shape)
-        .iter()
-        .filter(|k| !is_fixed_child_prop(k))
-        .map(|k| k.as_ref().to_owned())
-        .collect()
-}
-
-fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> {
-    let child_keys = collect_child_win_keys(vm, child_win);
-    let mut extra = Vec::with_capacity(child_keys.len() + PATCHABLE_GLOBALS.len());
-    let mut seen_patchable = [false; PATCHABLE_GLOBALS.len()];
-    for key in child_keys {
-        if let Some(idx) = PATCHABLE_GLOBALS.iter().position(|&p| p == key) {
-            seen_patchable[idx] = true;
+    let mut extra = Vec::with_capacity(owned_keys.len());
+    for key in owned_keys {
+        if is_fixed_child_prop(&key) {
+            continue;
         }
         let prev = vm.get_global(&key).filter(|v| !v.is_undefined());
         let child_val = get_prop(vm, child_win, &key).ok();
@@ -574,18 +558,6 @@ fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> 
             write_back: true,
             is_decl: false,
         });
-    }
-    for (idx, &key) in PATCHABLE_GLOBALS.iter().enumerate() {
-        if !seen_patchable[idx] {
-            let prev = vm.get_global(key);
-            extra.push(ExtraGlobalEntry {
-                key: key.to_owned(),
-                prev,
-                pushed: prev,
-                write_back: !is_fixed_child_prop(key),
-                is_decl: false,
-            });
-        }
     }
     extra
 }
@@ -668,9 +640,11 @@ pub(crate) fn swap_window_globals(
     ] {
         vm.set_global(k, v);
     }
-    let (target_child_win, extra) = if target_doc_id.is_some() && prev_doc_id != target_doc_id {
+    let (target_child_win, extra) = if let Some(doc_id) = target_doc_id
+        && prev_doc_id != Some(doc_id)
+    {
         match unwrap_window_target(vm, target_win) {
-            Some(child_win) => (Some(child_win), collect_swap_extras(vm, child_win)),
+            Some(child_win) => (Some(child_win), collect_swap_extras(vm, doc_id, child_win)),
             None => (None, Vec::new()),
         }
     } else {
@@ -724,20 +698,22 @@ pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
     if let Some(doc_id) = saved.target_doc_id
         && saved.prev_doc_id != Some(doc_id)
     {
-        let parent_overwrites: Vec<(String, JsValue)> = child_window_store_mut(vm)
+        let parent_restores: Vec<(String, Option<JsValue>)> = child_window_store(vm)
             .and_then(|s| s.owned_globals.get(&doc_id))
+            .filter(|owned| !owned.is_empty())
             .map(|owned| {
                 owned
                     .iter()
-                    .filter_map(|(k, v)| {
-                        v.filter(|val| !val.is_undefined())
-                            .map(|val| (k.clone(), val))
+                    .filter(|(k, v)| {
+                        v.is_some_and(|val| !val.is_undefined())
+                            || PATCHABLE_GLOBALS.contains(&k.as_str())
                     })
+                    .map(|(k, &v)| (k.clone(), v.filter(|val| !val.is_undefined())))
                     .collect()
             })
             .unwrap_or_default();
-        for (key, val) in parent_overwrites {
-            vm.set_global(key, val);
+        for (key, prev) in parent_restores {
+            restore_global(vm, &key, prev);
         }
     }
     for (name, prev) in saved.fixed {

@@ -98,6 +98,69 @@ pub(crate) fn parse_static_module_imports(source: &str) -> Vec<String> {
     out
 }
 
+/// Extract deduplicated string-literal specifiers from dynamic `import("...")` expressions.
+#[must_use]
+pub(crate) fn parse_dynamic_module_imports(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let (_, next) = read_string_literal(bytes, i);
+            i = next;
+            continue;
+        }
+        if b == b'`' {
+            i = skip_template_literal(bytes, i);
+            continue;
+        }
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_part(bytes[i]) {
+                i += 1;
+            }
+            if &source[start..i] == "import" {
+                let open = skip_ws(bytes, i);
+                if bytes.get(open) == Some(&b'(') {
+                    let arg = skip_ws(bytes, open + 1);
+                    if matches!(bytes.get(arg), Some(b'\'' | b'"')) {
+                        let (lit, after) = read_string_literal(bytes, arg);
+                        let close = skip_ws(bytes, after);
+                        if matches!(bytes.get(close), Some(b')' | b','))
+                            && !lit.is_empty()
+                            && !out.contains(&lit)
+                        {
+                            out.push(lit);
+                        }
+                        i = after;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
@@ -151,7 +214,7 @@ fn skip_template_literal(bytes: &[u8], start: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_static_module_imports;
+    use super::{parse_dynamic_module_imports, parse_static_module_imports};
 
     #[test]
     fn extracts_static_imports_and_reexports_ignoring_comments_and_strings() {
@@ -179,6 +242,22 @@ mod tests {
                 "./reexport.js",
                 "./all.js",
             ]
+        );
+    }
+
+    #[test]
+    fn extracts_dynamic_import_string_literals_only() {
+        let src = r#"
+            // import("./commented.js")
+            const s = "import('./in-string.js')";
+            const a = import('three');
+            const b = import(  "three/addons/controls/OrbitControls.js" , { with: {} } );
+            const c = import(dynamicVar);
+            const d = import('three');
+        "#;
+        assert_eq!(
+            parse_dynamic_module_imports(src),
+            vec!["three", "three/addons/controls/OrbitControls.js"]
         );
     }
 }

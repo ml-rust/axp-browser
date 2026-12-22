@@ -28,7 +28,10 @@ use super::frame_state::{
     discover_subresource_hints, merge_local_storage_seed, normalized_origin,
     primary_document_font_style, record_ime_cancel, seed_seen_subresources,
 };
-use super::navigation::{NavigationCommit, commit_navigation_frame, resolve_navigation_html};
+use super::navigation::{
+    NavigationCommit, append_module_url_hints, commit_navigation_frame,
+    filter_pending_script_order, resolve_navigation_html,
+};
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
 pub struct CoreRenderer {
@@ -349,10 +352,11 @@ impl CoreRenderer {
             last_frame_bytes: 0,
             pending_fetch_urls: prep.pending_fetch_urls,
             module_sources: Arc::new(HashMap::new()),
+            module_script_urls: prep.manifest.module_urls,
             pending_script_urls: prep.manifest.external_urls,
             pending_script_order: prep.pending_script_order,
             script_sources: HashMap::new(),
-            import_map: prep.manifest.import_map,
+            import_map: Arc::new(prep.manifest.import_map),
             lifecycle_dispatched: !prep.manifest.has_external,
             seen_subresource_urls: prep.seen_subresource_urls,
             pending_tick_subresources: Vec::new(),
@@ -435,7 +439,8 @@ impl CoreRenderer {
                 pending_fetch_urls: prep.pending_fetch_urls,
                 pending_script_urls: prep.manifest.external_urls,
                 pending_script_order: prep.pending_script_order,
-                import_map: prep.manifest.import_map,
+                module_script_urls: prep.manifest.module_urls,
+                import_map: Arc::new(prep.manifest.import_map),
                 lifecycle_dispatched: !prep.manifest.has_external,
                 seen_subresource_urls: prep.seen_subresource_urls,
                 initial_html: prep.initial_html,
@@ -486,18 +491,22 @@ impl CoreRenderer {
         let parsed_dom = crate::dom::parse_html_chunked(html);
         let manifest = collect_ordered_scripts(&parsed_dom, url);
         let defer_scripts = self.bench_mode && manifest.has_external;
+        let skip_initial_modules = !defer_scripts && manifest.has_module_deps;
         let built = build_document_state(
             url,
             parsed_dom,
             epoch,
             limits,
             defer_scripts,
+            skip_initial_modules,
             local_storage,
             session_storage,
         );
-        let pending_script_order = filter_pending_script_order(manifest.entries, defer_scripts);
+        let pending_script_order =
+            filter_pending_script_order(manifest.entries, defer_scripts, skip_initial_modules);
         let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
         let mut subresources = discover_subresource_hints(&built.dom, max_hints);
+        append_module_url_hints(&mut subresources, url, &manifest.module_urls, max_hints);
         append_pending_fetch_hints(&mut subresources, &built.pending_fetches, max_hints);
         let seen_subresource_urls = seed_seen_subresources(url, &subresources);
         let pending_fetch_urls = collect_pending_fetch_keys(&subresources);
@@ -506,6 +515,7 @@ impl CoreRenderer {
             built,
             manifest: PreparedScriptManifest {
                 external_urls: manifest.external_urls,
+                module_urls: manifest.module_urls,
                 import_map: manifest.import_map,
                 has_external: manifest.has_external,
             },
@@ -678,6 +688,7 @@ impl CoreRenderer {
 
 struct PreparedScriptManifest {
     external_urls: std::collections::HashSet<String>,
+    module_urls: std::collections::HashSet<String>,
     import_map: crate::js::ImportMap,
     has_external: bool,
 }
@@ -693,26 +704,6 @@ struct PreparedNavigation {
     initial_html: Option<String>,
     replay_local_storage: Option<HashMap<String, String>>,
     replay_session_storage: Option<HashMap<String, String>>,
-}
-
-fn filter_pending_script_order(
-    entries: Vec<super::bench::PendingScriptEntry>,
-    defer_scripts: bool,
-) -> Vec<super::bench::PendingScriptEntry> {
-    if defer_scripts {
-        return entries;
-    }
-    entries
-        .into_iter()
-        .filter(|e| {
-            matches!(
-                e,
-                super::bench::PendingScriptEntry::ExternalClassic { .. }
-                    | super::bench::PendingScriptEntry::ExternalDefer { .. }
-                    | super::bench::PendingScriptEntry::ExternalModule { .. }
-            )
-        })
-        .collect()
 }
 
 #[cfg(target_os = "linux")]

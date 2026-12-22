@@ -151,7 +151,7 @@ impl CompiledStylesheet {
 /// and `extra_css` by resolving only its ancestor chain (`O(depth)`).
 ///
 /// Produces bit-for-bit identical output to
-/// [`super::compute_styles_with_media_and_extra`] for `target_slot`.
+/// `compute_styles_with_media_and_extra` for `target_slot`.
 #[must_use]
 pub fn compute_single_element_style(
     dom: &SlabDom,

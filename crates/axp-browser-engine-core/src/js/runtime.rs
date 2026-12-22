@@ -202,7 +202,7 @@ pub(crate) fn execute_script_items(
             let mut map = import_map
                 .try_borrow_mut()
                 .map_err(|_| CoreEngineError::Script("import map re-entrancy error".to_owned()))?;
-            map.merge_json(source)?;
+            map.merge_json_with_base(source, base_url)?;
         }
     }
     for item in items {

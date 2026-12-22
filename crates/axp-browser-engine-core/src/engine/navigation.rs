@@ -4,12 +4,15 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+
 use crate::error::CoreEngineError;
 use crate::js::ImportMap;
 use crate::pdf_viewer::{is_pdf_bytes, parse_pdf_document, render_pdf_viewer_html};
 
 use super::bench::PendingScriptEntry;
 use super::frame_state::{BuiltDocumentState, FrameState};
+use super::subresource_ingest::resolve_url_against_base;
 
 pub(super) fn resolve_navigation_html<'a>(
     url: &str,
@@ -30,7 +33,8 @@ pub(super) struct NavigationCommit<'a> {
     pub(super) pending_fetch_urls: HashSet<(String, String, String, String)>,
     pub(super) pending_script_urls: HashSet<String>,
     pub(super) pending_script_order: Vec<PendingScriptEntry>,
-    pub(super) import_map: ImportMap,
+    pub(super) module_script_urls: HashSet<String>,
+    pub(super) import_map: Arc<ImportMap>,
     pub(super) lifecycle_dispatched: bool,
     pub(super) seen_subresource_urls: HashSet<String>,
     pub(super) initial_html: Option<String>,
@@ -73,6 +77,7 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.last_frame_bytes = 0;
     frame.pending_fetch_urls = commit.pending_fetch_urls;
     Arc::make_mut(&mut frame.module_sources).clear();
+    frame.module_script_urls = commit.module_script_urls;
     frame.pending_script_urls = commit.pending_script_urls;
     frame.pending_script_order = commit.pending_script_order;
     frame.script_sources.clear();
@@ -86,4 +91,58 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.replay_local_storage = commit.replay_local_storage;
     frame.replay_session_storage = commit.replay_session_storage;
     frame.session_storage = commit.session_storage;
+}
+
+pub(super) fn append_module_url_hints(
+    subresources: &mut Vec<WireSubresourceHint>,
+    base_url: &str,
+    module_urls: &HashSet<String>,
+    max_hints: usize,
+) {
+    if module_urls.is_empty() || subresources.len() >= max_hints {
+        return;
+    }
+    let mut sorted: Vec<&String> = module_urls.iter().collect();
+    sorted.sort();
+    for mod_url in sorted {
+        if subresources.len() >= max_hints {
+            break;
+        }
+        let already_present = subresources.iter().any(|h| {
+            h.kind == WireSubresourceKind::Script
+                && (h.raw_url == *mod_url
+                    || resolve_url_against_base(base_url, &h.raw_url) == *mod_url)
+        });
+        if !already_present {
+            subresources.push(WireSubresourceHint::get(
+                WireSubresourceKind::Script,
+                mod_url.clone(),
+            ));
+        }
+    }
+}
+
+pub(super) fn filter_pending_script_order(
+    entries: Vec<PendingScriptEntry>,
+    defer_scripts: bool,
+    keep_modules: bool,
+) -> Vec<PendingScriptEntry> {
+    if defer_scripts {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                PendingScriptEntry::ExternalClassic { .. }
+                    | PendingScriptEntry::ExternalDefer { .. }
+                    | PendingScriptEntry::ExternalModule { .. }
+            ) || (keep_modules
+                && matches!(
+                    e,
+                    PendingScriptEntry::InlineModule(_) | PendingScriptEntry::ImportMap(_)
+                ))
+        })
+        .collect()
 }

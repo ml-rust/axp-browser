@@ -20,7 +20,7 @@ use crate::error::CoreEngineError;
 use crate::js::backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode};
 use crate::js::dom_bridge::FetchCacheKey;
 use crate::js::iframe::ChildFrameDoc;
-use crate::js::modules::ModuleFetchResponse;
+use crate::js::modules::{ImportMap, ModuleFetchResponse};
 use crate::js::realm::FrameJsRealm;
 use crate::js::realm_ops::TickOutcome;
 
@@ -49,6 +49,7 @@ pub(super) enum RealmCommand {
         limits: JsLimits,
         base_url: Option<String>,
         max_timer_delay_ms: Option<u64>,
+        skip_modules: bool,
         fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
@@ -61,6 +62,7 @@ pub(super) enum RealmCommand {
         base_url: Option<String>,
         fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
@@ -72,6 +74,7 @@ pub(super) enum RealmCommand {
         base_url: Option<String>,
         fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
@@ -94,6 +97,7 @@ pub(super) enum RealmCommand {
         base_url: Option<String>,
         fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
@@ -345,6 +349,7 @@ impl JsRealmActor {
         limits: JsLimits,
         base_url: Option<String>,
         max_timer_delay_ms: Option<u64>,
+        skip_modules: bool,
         fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
@@ -355,6 +360,7 @@ impl JsRealmActor {
             limits,
             base_url,
             max_timer_delay_ms,
+            skip_modules,
             fetch_cache,
             module_sources,
             raf_mode,
@@ -373,6 +379,7 @@ impl JsRealmActor {
         base_url: Option<String>,
         fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, Result<JsRunOutcome, CoreEngineError>) {
@@ -383,6 +390,7 @@ impl JsRealmActor {
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         });
@@ -403,6 +411,7 @@ impl JsRealmActor {
         base_url: Option<String>,
         fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, JsRunOutcome, Result<String, CoreEngineError>) {
@@ -413,6 +422,7 @@ impl JsRealmActor {
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         });
@@ -475,6 +485,7 @@ impl JsRealmActor {
         base_url: Option<String>,
         fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
@@ -486,6 +497,7 @@ impl JsRealmActor {
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         });
@@ -530,6 +542,7 @@ impl JsRealmActor {
         base_url: Option<String>,
         fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
@@ -543,6 +556,7 @@ impl JsRealmActor {
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         });

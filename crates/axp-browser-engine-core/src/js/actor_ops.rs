@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::error::CoreEngineError;
 use crate::js::backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode};
 use crate::js::dom_bridge::FetchCacheKey;
-use crate::js::modules::ModuleFetchResponse;
+use crate::js::modules::{ImportMap, ModuleFetchResponse};
 use crate::js::realm::FrameJsRealm;
 
 use super::actor::{RealmCommand, TurnReply, TurnState, empty_turn_state, panic_payload_message};
@@ -86,6 +86,7 @@ fn run_eval_document_scripts(
     limits: JsLimits,
     base_url: Option<String>,
     max_timer_delay_ms: Option<u64>,
+    skip_modules: bool,
     fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
     module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     raf_mode: RafMode,
@@ -98,6 +99,7 @@ fn run_eval_document_scripts(
             limits,
             base_url.as_deref(),
             max_timer_delay_ms,
+            skip_modules,
             Some((&mut state.local_storage, &mut state.session_storage)),
             &fetch_cache,
         );
@@ -115,11 +117,15 @@ fn run_eval_script(
     base_url: Option<String>,
     fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
     module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+    import_map: Arc<ImportMap>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
 ) -> TurnReply {
     run_guarded_turn(realm, epoch, state, |realm, state| {
         apply_turn_config(realm, raf_mode, module_sources, farbling_seed);
+        if !import_map.is_empty() {
+            realm.set_import_map(import_map);
+        }
         let (outcome, result) = realm.eval_script_with_value(
             &mut state.dom,
             &script,
@@ -206,6 +212,7 @@ pub(super) fn execute_command_on_realm(
             limits,
             base_url,
             max_timer_delay_ms,
+            skip_modules,
             fetch_cache,
             module_sources,
             raf_mode,
@@ -217,6 +224,7 @@ pub(super) fn execute_command_on_realm(
             limits,
             base_url,
             max_timer_delay_ms,
+            skip_modules,
             fetch_cache,
             module_sources,
             raf_mode,
@@ -229,6 +237,7 @@ pub(super) fn execute_command_on_realm(
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         } => run_eval_script(
@@ -240,6 +249,7 @@ pub(super) fn execute_command_on_realm(
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         ),
@@ -290,10 +300,14 @@ fn execute_bench_command(
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         } => run_guarded_turn(realm, *epoch, state, |r, s| {
             apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            if !import_map.is_empty() {
+                r.set_import_map(import_map);
+            }
             let st = Some((&mut s.local_storage, &mut s.session_storage));
             let (out, err) = r.eval_module_graph(
                 &mut s.dom,
@@ -331,10 +345,14 @@ fn execute_bench_command(
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         } => run_guarded_turn(realm, *epoch, state, |r, s| {
             apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            if !import_map.is_empty() {
+                r.set_import_map(import_map);
+            }
             let st = Some((&mut s.local_storage, &mut s.session_storage));
             let (out, err) = r.run_child_iframe(
                 &mut s.dom,

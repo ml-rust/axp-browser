@@ -4,10 +4,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use std::sync::Arc;
+
 use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
 
 use crate::dom::NodeKind;
+use crate::js::{parse_dynamic_module_imports, parse_static_module_imports};
 
+use super::bench::MAX_MODULE_GRAPH_SCRIPTS;
 use super::frame_state::FrameState;
 use super::subresource_ingest::{has_document_hint, resolve_url_against_base, strip_url_fragment};
 
@@ -172,38 +176,44 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
             continue;
         }
         let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+            if is_script {
+                let slot_index = slot.slot_index;
+                let generation = slot.generation;
+                let raw_type = slot.attr("type").map(str::trim).unwrap_or("");
+                let is_importmap = raw_type.eq_ignore_ascii_case("importmap");
+                let is_module = raw_type.eq_ignore_ascii_case("module");
+                if is_importmap || is_module {
+                    collect_inline_script_module_hints(
+                        frame,
+                        slot_index,
+                        generation,
+                        is_importmap,
+                        &mut newly_found,
+                    );
+                }
+            }
             continue;
         };
         if should_skip_subresource_src(src, is_iframe) {
             continue;
         }
-        let resolved = resolve_url_against_base(&frame.url, src);
+        let slot_index = slot.slot_index;
+        let generation = slot.generation;
+        let src_owned = src.to_owned();
+        let resolved = resolve_url_against_base(&frame.url, &src_owned);
         if is_iframe {
-            let no_frag = strip_url_fragment(&resolved);
-            let key = format!("iframe:{}:{}:{no_frag}", slot.slot_index, slot.generation);
-            let loaded = frame.child_frames.get(&slot.slot_index).is_some_and(|c| {
-                c.generation == slot.generation && c.loaded && strip_url_fragment(&c.url) == no_frag
-            });
-            let pending = frame
-                .pending_iframes
-                .get(&slot.slot_index)
-                .is_some_and(|p| {
-                    p.generation == slot.generation
-                        && strip_url_fragment(&p.resolved_url) == no_frag
-                });
-            let queued =
-                has_document_hint(&frame.pending_tick_subresources, &frame.url, src, &resolved)
-                    || has_document_hint(&newly_found, &frame.url, src, &resolved);
-            if !loaded && !pending && !queued && frame.seen_subresource_urls.insert(key) {
-                newly_found.push(WireSubresourceHint::get(
-                    WireSubresourceKind::Document,
-                    src.to_owned(),
-                ));
-            }
+            queue_dynamic_iframe_hint(
+                frame,
+                slot_index,
+                generation,
+                &src_owned,
+                &resolved,
+                &mut newly_found,
+            );
         } else if frame.seen_subresource_urls.insert(resolved) {
             newly_found.push(WireSubresourceHint::get(
                 WireSubresourceKind::Script,
-                src.to_owned(),
+                src_owned,
             ));
         }
     }
@@ -224,5 +234,79 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
             }
             map.insert(frame.frame_id, scan_epoch);
         });
+    }
+}
+
+fn queue_dynamic_iframe_hint(
+    frame: &mut FrameState,
+    slot_index: u32,
+    generation: u32,
+    src: &str,
+    resolved: &str,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    let no_frag = strip_url_fragment(resolved);
+    let key = format!("iframe:{slot_index}:{generation}:{no_frag}");
+    let loaded = frame.child_frames.get(&slot_index).is_some_and(|c| {
+        c.generation == generation && c.loaded && strip_url_fragment(&c.url) == no_frag
+    });
+    let pending = frame.pending_iframes.get(&slot_index).is_some_and(|p| {
+        p.generation == generation && strip_url_fragment(&p.resolved_url) == no_frag
+    });
+    let queued = has_document_hint(&frame.pending_tick_subresources, &frame.url, src, resolved)
+        || has_document_hint(newly_found, &frame.url, src, resolved);
+    if !loaded && !pending && !queued && frame.seen_subresource_urls.insert(key) {
+        newly_found.push(WireSubresourceHint::get(
+            WireSubresourceKind::Document,
+            src.to_owned(),
+        ));
+    }
+}
+
+fn collect_inline_script_module_hints(
+    frame: &mut FrameState,
+    slot_index: u32,
+    generation: u32,
+    is_importmap: bool,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    if is_importmap {
+        let key = format!("importmap:{slot_index}:{generation}");
+        if frame.seen_subresource_urls.insert(key) {
+            let text = frame.dom.text_content(slot_index);
+            if !text.trim().is_empty() {
+                let base = frame.url.clone();
+                let _ =
+                    Arc::make_mut(&mut frame.import_map).merge_json_with_base(&text, Some(&base));
+            }
+        }
+        return;
+    }
+    let text = frame.dom.text_content(slot_index);
+    if text.trim().is_empty() {
+        return;
+    }
+    let mut specs = parse_static_module_imports(&text);
+    for dyn_spec in parse_dynamic_module_imports(&text) {
+        if !specs.contains(&dyn_spec) {
+            specs.push(dyn_spec);
+        }
+    }
+    for spec in specs {
+        if frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
+            break;
+        }
+        let Some(resolved) = frame.import_map.resolve(&spec, Some(&frame.url)) else {
+            continue;
+        };
+        if !frame.module_sources.contains_key(&resolved)
+            && frame.seen_subresource_urls.insert(resolved.clone())
+        {
+            frame.module_script_urls.insert(resolved.clone());
+            newly_found.push(WireSubresourceHint::get(
+                WireSubresourceKind::Script,
+                resolved,
+            ));
+        }
     }
 }

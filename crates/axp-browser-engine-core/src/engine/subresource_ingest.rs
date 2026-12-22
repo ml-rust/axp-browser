@@ -182,6 +182,7 @@ impl CoreRenderer {
             let resolved = resolve_url_against_base(&frame.url, raw_url);
             let is_mod = is_module_script_url(&frame.dom, &frame.url, raw_url)
                 || is_module_script_url(&frame.dom, &frame.url, &resolved)
+                || frame.module_script_urls.contains(&resolved)
                 || (frame.pending_script_urls.contains(&resolved)
                     && !is_tracked_script_url(frame, raw_url));
             let module_sources = Arc::make_mut(&mut frame.module_sources);
@@ -304,6 +305,7 @@ impl CoreRenderer {
             };
             let child_dom = parse_html_chunked(html);
             let manifest = collect_ordered_scripts(&child_dom, &effective_url);
+            let iframe_import_map = Arc::new(manifest.import_map);
             frame.child_frames.insert(
                 iframe_slot,
                 ChildFrameDoc {
@@ -314,8 +316,13 @@ impl CoreRenderer {
                     write_buf: String::new(),
                 },
             );
-            let missing_scripts =
-                collect_iframe_missing_scripts(frame, &manifest.entries, &effective_url, max_hints);
+            let missing_scripts = collect_iframe_missing_scripts(
+                frame,
+                &iframe_import_map,
+                &manifest.entries,
+                &effective_url,
+                max_hints,
+            );
             frame.pending_iframes.insert(
                 iframe_slot,
                 PendingIframeLoad {
@@ -323,6 +330,7 @@ impl CoreRenderer {
                     resolved_url: effective_url,
                     pending_script_urls: missing_scripts,
                     pending_script_order: manifest.entries,
+                    import_map: iframe_import_map,
                 },
             );
         }
@@ -396,6 +404,7 @@ impl CoreRenderer {
                 Some(iframe_url),
                 Arc::clone(&fetch_cache),
                 module_sources,
+                pending.import_map,
                 raf_mode,
                 farbling_seed,
             );
@@ -419,6 +428,7 @@ impl CoreRenderer {
 
 fn collect_iframe_missing_scripts(
     frame: &mut super::frame_state::FrameState,
+    import_map: &crate::js::ImportMap,
     entries: &[PendingScriptEntry],
     iframe_url: &str,
     max_hints: usize,
@@ -436,7 +446,7 @@ fn collect_iframe_missing_scripts(
                 {
                     let rem = budget.saturating_sub(new_hints.len());
                     queue_iframe_module_imports(
-                        &frame.import_map,
+                        import_map,
                         &frame.module_sources,
                         &mut frame.seen_subresource_urls,
                         &mut missing,
@@ -470,7 +480,7 @@ fn collect_iframe_missing_scripts(
             PendingScriptEntry::InlineModule(src) => {
                 let rem = budget.saturating_sub(new_hints.len());
                 queue_iframe_module_imports(
-                    &frame.import_map,
+                    import_map,
                     &frame.module_sources,
                     &mut frame.seen_subresource_urls,
                     &mut missing,
@@ -526,7 +536,7 @@ fn mark_iframe_script_completed(
         let mut new_hints = Vec::new();
         if let Some(pending) = frame.pending_iframes.get_mut(&slot) {
             queue_iframe_module_imports(
-                &frame.import_map,
+                &pending.import_map,
                 &frame.module_sources,
                 &mut frame.seen_subresource_urls,
                 &mut pending.pending_script_urls,
@@ -864,6 +874,120 @@ mod tests {
             RendererToHost::QuerySelectorTextResult { found, text } => {
                 assert!(found);
                 assert_eq!(text.as_deref(), Some("raf:1"));
+            }
+            other => panic!("unexpected query result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn importmap_inline_module_discovers_mapped_and_transitive_deps_and_executes() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <script type="importmap">
+            {
+                "imports": {
+                    "pkg": "/libs/pkg/index.js",
+                    "pkg/": "/libs/pkg/"
+                }
+            }
+            </script>
+        </head><body>
+            <div id="out">pending</div>
+            <script type="module">
+                import { x } from 'pkg';
+                import { y } from 'pkg/sub/a.js';
+                document.getElementById('out').textContent = x + ':' + y;
+            </script>
+        </body></html>"#;
+
+        let nav = renderer
+            .open_url(
+                1,
+                "http://127.0.0.1:8080/app/index.html",
+                Some(html),
+                Vec::new(),
+            )
+            .expect("open importmap page");
+        let (frame_id, subresources) = match nav {
+            RendererToHost::Navigated {
+                frame_id,
+                subresources,
+                ..
+            } => (frame_id, subresources),
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        assert!(
+            subresources.iter().any(|h| {
+                h.kind == WireSubresourceKind::Script
+                    && h.raw_url == "http://127.0.0.1:8080/libs/pkg/index.js"
+            }),
+            "expected mapped 'pkg' script hint, got {subresources:?}"
+        );
+        assert!(
+            subresources.iter().any(|h| {
+                h.kind == WireSubresourceKind::Script
+                    && h.raw_url == "http://127.0.0.1:8080/libs/pkg/sub/a.js"
+            }),
+            "expected mapped 'pkg/sub/a.js' script hint, got {subresources:?}"
+        );
+        assert_eq!(renderer.last_script_error(frame_id), None);
+
+        // Ingest pkg/index.js (leaf module).
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            1,
+            frame_id,
+            "script",
+            "http://127.0.0.1:8080/libs/pkg/index.js",
+            "application/javascript",
+            "export const x = 'hello';",
+        ));
+
+        // Ingest pkg/sub/a.js which transitively imports ./b.js.
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            2,
+            frame_id,
+            "script",
+            "http://127.0.0.1:8080/libs/pkg/sub/a.js",
+            "application/javascript",
+            "import { b } from './b.js'; export const y = 'a-' + b;",
+        ));
+
+        let tick = renderer
+            .tick_frame(frame_id, 0)
+            .expect("tick for transitive");
+        let pending = match tick {
+            RendererToHost::TickFrameResult {
+                pending_subresources,
+                ..
+            } => pending_subresources,
+            other => panic!("expected TickFrameResult, got {other:?}"),
+        };
+        assert!(
+            pending.iter().any(|h| {
+                h.kind == WireSubresourceKind::Script
+                    && h.raw_url == "http://127.0.0.1:8080/libs/pkg/sub/b.js"
+            }),
+            "expected transitive './b.js' script hint, got {pending:?}"
+        );
+
+        // Ingest transitive pkg/sub/b.js -> triggers module execution.
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            3,
+            frame_id,
+            "script",
+            "http://127.0.0.1:8080/libs/pkg/sub/b.js",
+            "application/javascript",
+            "export const b = 'world';",
+        ));
+
+        assert_eq!(renderer.last_script_error(frame_id), None);
+        let q = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query out");
+        match q {
+            RendererToHost::QuerySelectorTextResult { found, text } => {
+                assert!(found);
+                assert_eq!(text.as_deref(), Some("hello:a-world"));
             }
             other => panic!("unexpected query result: {other:?}"),
         }

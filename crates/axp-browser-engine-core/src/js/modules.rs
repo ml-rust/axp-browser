@@ -130,8 +130,37 @@ impl ImportMap {
         Self::default()
     }
 
+    /// Return whether this import map has no `imports` or `scopes` entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.imports.is_empty() && self.scopes.is_empty()
+    }
+
+    /// Merge all `imports` and `scopes` entries from `other` into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        for (key, target) in &other.imports {
+            self.imports.insert(key.clone(), target.clone());
+        }
+        for (scope, map) in &other.scopes {
+            let entry = self.scopes.entry(scope.clone()).or_default();
+            for (key, target) in map {
+                entry.insert(key.clone(), target.clone());
+            }
+        }
+    }
+
     /// Parse a `<script type="importmap">` JSON payload and merge it into `self`.
     pub fn merge_json(&mut self, json: &str) -> Result<(), CoreEngineError> {
+        self.merge_json_with_base(json, None)
+    }
+
+    /// Parse a `<script type="importmap">` JSON payload, resolving relative target URLs
+    /// and scope prefixes against `base_url` per WHATWG Import Maps.
+    pub fn merge_json_with_base(
+        &mut self,
+        json: &str,
+        base_url: Option<&str>,
+    ) -> Result<(), CoreEngineError> {
         let value: Value = serde_json::from_str(json)
             .map_err(|err| CoreEngineError::Script(format!("invalid importmap JSON: {err}")))?;
         let Some(root) = value.as_object() else {
@@ -140,7 +169,7 @@ impl ImportMap {
             ));
         };
         if let Some(imports_val) = root.get("imports") {
-            let map = parse_specifier_map(imports_val, "imports")?;
+            let map = parse_specifier_map(imports_val, "imports", base_url)?;
             self.imports.extend(map);
         }
         if let Some(scopes_val) = root.get("scopes") {
@@ -150,9 +179,14 @@ impl ImportMap {
                 ));
             };
             for (scope_prefix, scope_map_val) in scopes_obj {
-                let scope_map = parse_specifier_map(scope_map_val, scope_prefix)?;
+                let normalized_scope = if base_url.is_some() {
+                    resolve_target_url(scope_prefix, base_url)
+                } else {
+                    scope_prefix.clone()
+                };
+                let scope_map = parse_specifier_map(scope_map_val, scope_prefix, base_url)?;
                 self.scopes
-                    .entry(scope_prefix.clone())
+                    .entry(normalized_scope)
                     .or_default()
                     .extend(scope_map);
             }
@@ -163,6 +197,12 @@ impl ImportMap {
     /// Resolve `specifier` relative to an optional `referrer_url`.
     #[must_use]
     pub fn resolve(&self, specifier: &str, referrer_url: Option<&str>) -> Option<String> {
+        let is_url_like = Url::parse(specifier).is_ok()
+            || specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || specifier.starts_with('/');
+        let normalized_spec = is_url_like.then(|| resolve_target_url(specifier, referrer_url));
+
         if let Some(referrer) = referrer_url {
             let mut matching_scopes: Vec<(&str, &BTreeMap<String, String>)> = self
                 .scopes
@@ -175,30 +215,28 @@ impl ImportMap {
                 .collect();
             matching_scopes.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
             for (_, scope_map) in matching_scopes {
-                if let Some(resolved) = resolve_in_map(scope_map, specifier) {
+                if let Some(resolved) =
+                    resolve_in_map_with_normalized(scope_map, specifier, normalized_spec.as_deref())
+                {
                     return Some(resolve_target_url(&resolved, referrer_url));
                 }
             }
         }
 
-        if let Some(resolved) = resolve_in_map(&self.imports, specifier) {
+        if let Some(resolved) =
+            resolve_in_map_with_normalized(&self.imports, specifier, normalized_spec.as_deref())
+        {
             return Some(resolve_target_url(&resolved, referrer_url));
         }
 
-        if Url::parse(specifier).is_ok() {
-            return Some(specifier.to_owned());
-        }
-        if specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/')
-        {
-            return Some(resolve_target_url(specifier, referrer_url));
-        }
-        None
+        normalized_spec
     }
 }
 
 fn parse_specifier_map(
     value: &Value,
     label: &str,
+    base_url: Option<&str>,
 ) -> Result<BTreeMap<String, String>, CoreEngineError> {
     let Some(obj) = value.as_object() else {
         return Err(CoreEngineError::Script(format!(
@@ -212,9 +250,33 @@ fn parse_specifier_map(
                 "importmap `{label}` entry `{key}` must be a string"
             )));
         };
-        out.insert(key.clone(), target_str.to_owned());
+        let resolved_key = if base_url.is_some()
+            && (key.starts_with("./") || key.starts_with("../") || key.starts_with('/'))
+        {
+            resolve_target_url(key, base_url)
+        } else {
+            key.clone()
+        };
+        let resolved_target = if base_url.is_some() {
+            resolve_target_url(target_str, base_url)
+        } else {
+            target_str.to_owned()
+        };
+        if resolved_key.ends_with('/') && !resolved_target.ends_with('/') {
+            continue;
+        }
+        out.insert(resolved_key, resolved_target);
     }
     Ok(out)
+}
+
+fn resolve_in_map_with_normalized(
+    map: &BTreeMap<String, String>,
+    specifier: &str,
+    normalized_spec: Option<&str>,
+) -> Option<String> {
+    resolve_in_map(map, specifier)
+        .or_else(|| normalized_spec.and_then(|ns| resolve_in_map(map, ns)))
 }
 
 fn resolve_in_map(map: &BTreeMap<String, String>, specifier: &str) -> Option<String> {
@@ -230,7 +292,10 @@ fn resolve_in_map(map: &BTreeMap<String, String>, specifier: &str) -> Option<Str
             best_prefix = Some((prefix.as_str(), target.as_str()));
         }
     }
-    best_prefix.map(|(prefix, target)| format!("{target}{}", &specifier[prefix.len()..]))
+    best_prefix.map(|(prefix, target)| {
+        let joined = format!("{target}{}", &specifier[prefix.len()..]);
+        Url::parse(&joined).map_or(joined, |u| u.to_string())
+    })
 }
 
 fn resolve_target_url(target: &str, referrer_url: Option<&str>) -> String {
@@ -270,6 +335,13 @@ impl ImportMapModuleLoader {
     /// Return a shared handle to the underlying [`ImportMap`].
     pub(crate) fn import_map(&self) -> Rc<RefCell<ImportMap>> {
         Rc::clone(&self.import_map)
+    }
+
+    /// Merge entries from `other` into this loader's [`ImportMap`].
+    pub(crate) fn merge_import_map(&self, other: &ImportMap) {
+        if let Ok(mut guard) = self.import_map.try_borrow_mut() {
+            guard.merge(other);
+        }
     }
 
     /// Attach a pluggable [`ModuleFetcher`] for uncached external module URLs.
@@ -468,6 +540,87 @@ mod tests {
         assert_eq!(
             loader.load(&dep2, None).expect("load dep2"),
             "export const value = 42;"
+        );
+    }
+
+    #[test]
+    fn import_map_resolves_exact_prefix_and_scopes_against_document_base_url() {
+        let mut map = ImportMap::new();
+        map.merge_json_with_base(
+            r#"{
+                "imports": {
+                    "three": "../build/three.module.js",
+                    "three/addons/": "./jsm/",
+                    "pkg/": "/vendor/pkg/",
+                    "pkg/sub/": "/vendor/pkg-sub-v2/"
+                },
+                "scopes": {
+                    "./jsm/": {
+                        "pkg": "/scoped/pkg-jsm.js"
+                    },
+                    "./jsm/controls/": {
+                        "pkg": "/scoped/pkg-controls.js"
+                    }
+                }
+            }"#,
+            Some("https://example.test/examples/webgl_cube.html"),
+        )
+        .expect("parse importmap");
+
+        // Exact match resolved against document base URL even from a nested referrer.
+        assert_eq!(
+            map.resolve(
+                "three",
+                Some("https://example.test/examples/jsm/controls/OrbitControls.js")
+            )
+            .as_deref(),
+            Some("https://example.test/build/three.module.js")
+        );
+
+        // Trailing-slash prefix resolution.
+        assert_eq!(
+            map.resolve(
+                "three/addons/controls/OrbitControls.js",
+                Some("https://example.test/examples/webgl_cube.html")
+            )
+            .as_deref(),
+            Some("https://example.test/examples/jsm/controls/OrbitControls.js")
+        );
+
+        // Longest trailing-slash prefix wins.
+        assert_eq!(
+            map.resolve(
+                "pkg/sub/a.js",
+                Some("https://example.test/examples/page.html")
+            )
+            .as_deref(),
+            Some("https://example.test/vendor/pkg-sub-v2/a.js")
+        );
+        assert_eq!(
+            map.resolve(
+                "pkg/other.js",
+                Some("https://example.test/examples/page.html")
+            )
+            .as_deref(),
+            Some("https://example.test/vendor/pkg/other.js")
+        );
+
+        // Scopes: longest matching scope prefix wins over shorter scope.
+        assert_eq!(
+            map.resolve(
+                "pkg",
+                Some("https://example.test/examples/jsm/controls/OrbitControls.js")
+            )
+            .as_deref(),
+            Some("https://example.test/scoped/pkg-controls.js")
+        );
+        assert_eq!(
+            map.resolve(
+                "pkg",
+                Some("https://example.test/examples/jsm/loaders/GLTFLoader.js")
+            )
+            .as_deref(),
+            Some("https://example.test/scoped/pkg-jsm.js")
         );
     }
 }

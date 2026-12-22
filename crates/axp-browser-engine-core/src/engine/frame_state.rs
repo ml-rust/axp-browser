@@ -30,6 +30,7 @@ pub(super) struct PendingIframeLoad {
     pub(super) resolved_url: String,
     pub(super) pending_script_urls: HashSet<String>,
     pub(super) pending_script_order: Vec<PendingScriptEntry>,
+    pub(super) import_map: Arc<ImportMap>,
 }
 
 #[derive(Debug)]
@@ -63,10 +64,11 @@ pub(super) struct FrameState {
     pub(super) last_frame_bytes: u64,
     pub(super) pending_fetch_urls: HashSet<(String, String, String, String)>,
     pub(super) module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+    pub(super) module_script_urls: HashSet<String>,
     pub(super) pending_script_urls: HashSet<String>,
     pub(super) pending_script_order: Vec<PendingScriptEntry>,
     pub(super) script_sources: HashMap<String, String>,
-    pub(super) import_map: ImportMap,
+    pub(super) import_map: Arc<ImportMap>,
     pub(super) lifecycle_dispatched: bool,
     pub(super) seen_subresource_urls: HashSet<String>,
     pub(super) pending_tick_subresources: Vec<WireSubresourceHint>,
@@ -191,12 +193,14 @@ pub(super) struct BuiltDocumentState {
     pub(super) js_actor: Option<JsRealmActor>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_document_state(
     url: &str,
     mut dom: SlabDom,
     document_epoch: u64,
     limits: JsLimits,
     defer_scripts: bool,
+    skip_modules: bool,
     local_storage: &mut HashMap<String, String>,
     session_storage: &mut HashMap<String, String>,
 ) -> BuiltDocumentState {
@@ -216,6 +220,7 @@ pub(super) fn build_document_state(
             limits,
             Some(url.to_owned()),
             Some(0),
+            skip_modules,
             Arc::new(HashMap::new()),
             Arc::new(HashMap::new()),
             limits.raf_mode,
@@ -592,6 +597,7 @@ pub(super) fn replay_document_scripts(
             limits,
             Some(frame.url.clone()),
             Some(0),
+            false,
             Arc::clone(fetch_cache),
             Arc::clone(&frame.module_sources),
             frame.js_raf_mode,
@@ -631,6 +637,7 @@ pub(super) fn apply_script_to_frame(
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
     let module_sources = Arc::clone(&frame.module_sources);
+    let import_map = Arc::clone(&frame.import_map);
     let turn_state = TurnState {
         dom: std::mem::take(&mut frame.dom),
         local_storage: std::mem::take(local_storage),
@@ -651,6 +658,7 @@ pub(super) fn apply_script_to_frame(
         Some(url),
         Arc::clone(fetch_cache),
         module_sources,
+        import_map,
         raf_mode,
         farbling_seed,
     );
@@ -750,9 +758,7 @@ pub(super) fn dispatch_dom_event_to_frame(
 fn elapsed_us(start: std::time::Instant) -> u32 {
     u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX)
 }
-
 const MAX_CONSOLE_LOGS: usize = 256;
-
 pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOutcome) {
     if !outcome.dialogs.is_empty() {
         frame

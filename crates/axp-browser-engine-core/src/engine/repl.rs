@@ -70,6 +70,7 @@ impl CoreRenderer {
         let raf_mode = frame.js_raf_mode;
         let farbling_seed = frame.js_farbling_seed;
         let module_sources = Arc::clone(&frame.module_sources);
+        let import_map = Arc::clone(&frame.import_map);
         let turn_state = TurnState {
             dom: std::mem::take(&mut frame.dom),
             local_storage: std::mem::take(local_storage),
@@ -86,6 +87,7 @@ impl CoreRenderer {
             Some(url.clone()),
             Arc::clone(&self.fetch_cache),
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         );

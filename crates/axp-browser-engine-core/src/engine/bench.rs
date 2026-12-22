@@ -14,7 +14,13 @@ use crate::css::selector_list_matches;
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::js::parse_selector_cached;
-use crate::js::{ImportMap, JsLimits, JsRealmActor, TurnState, parse_static_module_imports};
+use crate::js::{
+    ImportMap, JsLimits, JsRealmActor, TurnState, parse_dynamic_module_imports,
+    parse_static_module_imports,
+};
+
+/// Maximum total external module scripts queued while expanding an ES module graph.
+pub(super) const MAX_MODULE_GRAPH_SCRIPTS: usize = 256;
 
 use super::bench_subresources::discover_dynamic_dom_subresources;
 use super::frame_state::{
@@ -55,8 +61,10 @@ pub(super) enum PendingScriptEntry {
 pub(super) struct ScriptManifest {
     pub(super) entries: Vec<PendingScriptEntry>,
     pub(super) external_urls: HashSet<String>,
+    pub(super) module_urls: HashSet<String>,
     pub(super) import_map: ImportMap,
     pub(super) has_external: bool,
+    pub(super) has_module_deps: bool,
 }
 
 /// Collect all `<script>` elements in document tree order, separating inline,
@@ -87,7 +95,9 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
                 let resolved_url = resolve_url_against_base(base_url, src);
                 if is_module {
                     manifest.has_external = true;
+                    manifest.has_module_deps = true;
                     manifest.external_urls.insert(resolved_url.clone());
+                    manifest.module_urls.insert(resolved_url.clone());
                     let raw_url = src.to_owned();
                     manifest.entries.push(PendingScriptEntry::ExternalModule {
                         raw_url,
@@ -118,9 +128,12 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
                 continue;
             }
             if is_importmap {
-                let _ = manifest.import_map.merge_json(&text);
+                let _ = manifest
+                    .import_map
+                    .merge_json_with_base(&text, Some(base_url));
                 manifest.entries.push(PendingScriptEntry::ImportMap(text));
             } else if is_module {
+                collect_inline_module_deps(&mut manifest, base_url, &text);
                 manifest
                     .entries
                     .push(PendingScriptEntry::InlineModule(text));
@@ -142,6 +155,28 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
         }
     }
     manifest
+}
+
+fn collect_inline_module_deps(manifest: &mut ScriptManifest, base_url: &str, source: &str) {
+    for spec in parse_static_module_imports(source) {
+        if manifest.module_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
+            return;
+        }
+        if let Some(resolved) = manifest.import_map.resolve(&spec, Some(base_url)) {
+            manifest.external_urls.insert(resolved.clone());
+            manifest.module_urls.insert(resolved);
+            manifest.has_external = true;
+            manifest.has_module_deps = true;
+        }
+    }
+    for spec in parse_dynamic_module_imports(source) {
+        if manifest.module_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
+            return;
+        }
+        if let Some(resolved) = manifest.import_map.resolve(&spec, Some(base_url)) {
+            manifest.module_urls.insert(resolved);
+        }
+    }
 }
 
 fn is_classic_script_type(raw_type: &str) -> bool {
@@ -172,17 +207,26 @@ pub(super) fn is_tracked_script_url(frame: &FrameState, raw_or_resolved: &str) -
     })
 }
 
-/// Extract static ES module imports from `source`, resolve against `module_url`,
+/// Extract static and dynamic ES module imports from `source`, resolve against `module_url`,
 /// and queue any un-fetched URLs into `frame.pending_script_urls` and
-/// `frame.pending_tick_subresources`.
+/// `frame.pending_tick_subresources`, bounded by [`MAX_MODULE_GRAPH_SCRIPTS`].
 pub(super) fn queue_module_static_imports(
     frame: &mut FrameState,
     module_url: &str,
     source: &str,
     max_hints: usize,
 ) {
-    let specifiers = parse_static_module_imports(source);
-    for spec in specifiers {
+    let mut specifiers = parse_static_module_imports(source);
+    let static_count = specifiers.len();
+    for dyn_spec in parse_dynamic_module_imports(source) {
+        if !specifiers.contains(&dyn_spec) {
+            specifiers.push(dyn_spec);
+        }
+    }
+    for (idx, spec) in specifiers.into_iter().enumerate() {
+        if frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
+            break;
+        }
         let Some(resolved) = frame.import_map.resolve(&spec, Some(module_url)) else {
             continue;
         };
@@ -191,9 +235,14 @@ pub(super) fn queue_module_static_imports(
         {
             continue;
         }
-        frame.pending_script_urls.insert(resolved.clone());
-        frame.seen_subresource_urls.insert(resolved.clone());
-        if frame.pending_tick_subresources.len() < max_hints {
+        if frame.pending_tick_subresources.len() >= max_hints {
+            break;
+        }
+        if frame.seen_subresource_urls.insert(resolved.clone()) {
+            frame.module_script_urls.insert(resolved.clone());
+            if idx < static_count {
+                frame.pending_script_urls.insert(resolved.clone());
+            }
             frame
                 .pending_tick_subresources
                 .push(WireSubresourceHint::get(
@@ -536,6 +585,7 @@ fn eval_classic_step(
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
     let module_sources = Arc::clone(&frame.module_sources);
+    let import_map = Arc::clone(&frame.import_map);
     let turn_state = take_turn_state(frame, local_storage);
     let actor = frame
         .js_actor
@@ -547,6 +597,7 @@ fn eval_classic_step(
         Some(url),
         Arc::clone(fetch_cache),
         module_sources,
+        import_map,
         raf_mode,
         farbling_seed,
     );
@@ -571,6 +622,7 @@ fn eval_module_step(
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
     let module_sources = Arc::clone(&frame.module_sources);
+    let import_map = Arc::clone(&frame.import_map);
     let turn_state = take_turn_state(frame, local_storage);
     let actor = frame
         .js_actor
@@ -583,6 +635,7 @@ fn eval_module_step(
         Some(url),
         Arc::clone(fetch_cache),
         module_sources,
+        import_map,
         raf_mode,
         farbling_seed,
     );

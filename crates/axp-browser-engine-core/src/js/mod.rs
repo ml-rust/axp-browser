@@ -72,7 +72,7 @@ pub use ecmar_dom::{
 };
 pub(crate) use iframe::ChildFrameDoc;
 pub use isolated_world::{IsolatedWorldOutcome, execute_isolated_content_scripts};
-pub(crate) use module_imports::parse_static_module_imports;
+pub(crate) use module_imports::{parse_dynamic_module_imports, parse_static_module_imports};
 pub use modules::{
     ImportMap, MAX_MODULES, MapModuleFetcher, ModuleFetchResponse, ModuleFetcher,
     same_origin_or_cors,
