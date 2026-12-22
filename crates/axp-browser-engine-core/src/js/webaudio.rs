@@ -512,6 +512,7 @@ fn buffer_get_channel_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
             data: raw,
             max_byte_length: None,
             detached: false,
+            immutable: false,
             dirty: false,
             on_before_read: None,
         })))?;
@@ -520,6 +521,7 @@ fn buffer_get_channel_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         buffer: ab,
         byte_offset: 0,
         length: samples.len(),
+        auto_length: false,
     }))?;
     Ok(JsValue::from_handle(ta))
 }

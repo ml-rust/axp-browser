@@ -103,6 +103,7 @@ pub(super) fn alloc_array_buffer(vm: &mut Vm, data: Vec<u8>) -> EcmaResult<Handl
             data,
             max_byte_length: None,
             detached: false,
+            immutable: false,
             dirty: false,
             on_before_read: None,
         })))
@@ -120,6 +121,7 @@ pub(super) fn alloc_typed_array(
         buffer,
         byte_offset: 0,
         length,
+        auto_length: false,
     }))
 }
 

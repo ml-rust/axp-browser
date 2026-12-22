@@ -103,6 +103,7 @@ pub(crate) fn alloc_array_buffer(vm: &mut Vm, bytes: Vec<u8>) -> EcmaResult<Hand
             data: bytes,
             max_byte_length: None,
             detached: false,
+            immutable: false,
             dirty: false,
             on_before_read: None,
         })))
@@ -117,6 +118,7 @@ pub(crate) fn alloc_uint8_array(vm: &mut Vm, bytes: Vec<u8>) -> EcmaResult<Handl
         buffer,
         byte_offset: 0,
         length,
+        auto_length: false,
     }))
 }
 

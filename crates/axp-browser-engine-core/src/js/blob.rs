@@ -257,6 +257,7 @@ fn blob_array_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
             data: bytes,
             max_byte_length: None,
             detached: false,
+            immutable: false,
             dirty: false,
             on_before_read: None,
         })))?;
@@ -272,6 +273,7 @@ fn blob_bytes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
             data: bytes,
             max_byte_length: None,
             detached: false,
+            immutable: false,
             dirty: false,
             on_before_read: None,
         })))?;
@@ -280,6 +282,7 @@ fn blob_bytes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
         buffer,
         byte_offset: 0,
         length,
+        auto_length: false,
     }))?;
     make_resolved_promise(vm, JsValue::from_handle(ta))
 }

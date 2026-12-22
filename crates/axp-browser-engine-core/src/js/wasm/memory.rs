@@ -164,6 +164,7 @@ pub(super) fn refresh_js_memory_buffer(vm: &mut Vm, mem_obj: Handle) -> EcmaResu
             data: bytes,
             max_byte_length: None,
             detached: false,
+            immutable: false,
             dirty: false,
             on_before_read: Some(hook),
         })))?;

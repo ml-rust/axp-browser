@@ -215,7 +215,8 @@ pub(crate) fn document_get_location(
 
 /// Register the global `DOMParser` constructor on `window` and global scope.
 pub(crate) fn install_dom_parser_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
-    let ctor = vm.alloc_host_method(Box::new(dom_parser_ctor))?;
+    let (ctor_h, _proto) = vm.create_constructor(Box::new(dom_parser_ctor))?;
+    let ctor = JsValue::from_handle(ctor_h);
     set_prop(vm, window_obj, "DOMParser", ctor)?;
     vm.set_global("DOMParser", ctor);
     Ok(())

@@ -289,6 +289,7 @@ fn iso_xhr_send(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
                     data: raw,
                     max_byte_length: None,
                     detached: false,
+                    immutable: false,
                     dirty: false,
                     on_before_read: None,
                 })))?;
@@ -463,6 +464,7 @@ fn iso_text_encoder_encode(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
             data: input,
             max_byte_length: None,
             detached: false,
+            immutable: false,
             dirty: false,
             on_before_read: None,
         })))?;
@@ -471,6 +473,7 @@ fn iso_text_encoder_encode(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         buffer,
         byte_offset: 0,
         length,
+        auto_length: false,
     }))?;
     Ok(JsValue::from_handle(arr))
 }
@@ -511,6 +514,7 @@ fn iso_resp_ab(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
             data: bytes,
             max_byte_length: None,
             detached: false,
+            immutable: false,
             dirty: false,
             on_before_read: None,
         })))?;

@@ -130,6 +130,7 @@ pub(super) fn bytes_to_array_buffer(vm: &mut Vm, bytes: &[u8]) -> EcmaResult<Han
             data: bytes.to_vec(),
             max_byte_length: None,
             detached: false,
+            immutable: false,
             dirty: false,
             on_before_read: None,
         })))
