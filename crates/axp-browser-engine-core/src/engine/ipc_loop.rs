@@ -167,6 +167,10 @@ impl CoreRenderer {
                 bytes,
                 eof,
             } => Ok(self.handle_subresource_chunk(stream_id, seq, bytes, eof)),
+            HostToRenderer::GeolocationResponse { .. }
+            | HostToRenderer::PermissionPolicyUpdated { .. } => Ok(RendererToHost::ControlGenAck {
+                control_generation: self.live_control_generation,
+            }),
             other => self.handle_bench_command_sync(other),
         };
 

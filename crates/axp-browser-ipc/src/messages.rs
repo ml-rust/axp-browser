@@ -7,6 +7,10 @@ use crate::codec::{
 };
 use crate::error::IpcError;
 use crate::input_wire::{WireInputEvent, WireInputOutcome};
+use crate::messages_permissions::{
+    WireCredentialsMode, WireGeolocationResult, WirePermissionDecision, WirePermissionKind,
+    WireSubresourceKind,
+};
 
 /// Sentinel `parent_slot` indicating a root semantic node with no parent.
 pub const NO_PARENT_SLOT: u32 = u32::MAX;
@@ -40,66 +44,6 @@ pub fn fnv1a_64_hex(bytes: &[u8]) -> String {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{hash:016x}")
-}
-
-/// Kind of subresource discovered during document parsing.
-// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
-// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
-#[allow(unsafe_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub enum WireSubresourceKind {
-    /// Image subresource referenced by the document.
-    Image,
-    /// Stylesheet subresource referenced by the document.
-    Stylesheet,
-    /// Script subresource referenced by the document.
-    Script,
-    /// Programmatic JavaScript `fetch()` network request.
-    Fetch,
-    /// Same-origin HTML document subresource referenced by an `<iframe>`.
-    Document,
-}
-
-/// Fetch and XMLHttpRequest credentials mode governing cookie attachment and CORS checks.
-// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
-// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
-#[allow(unsafe_code)]
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
-pub enum WireCredentialsMode {
-    /// Omit cookies on both same-origin and cross-origin requests.
-    Omit,
-    /// Attach cookies only on same-origin requests (default).
-    #[default]
-    SameOrigin,
-    /// Attach cookies on same-origin and cross-origin requests.
-    Include,
-}
-
-impl WireCredentialsMode {
-    /// Return the lowercase string representation (`"omit"`, `"same-origin"`, or `"include"`).
-    #[must_use]
-    pub const fn as_header_str(self) -> &'static str {
-        match self {
-            Self::Omit => "omit",
-            Self::SameOrigin => "same-origin",
-            Self::Include => "include",
-        }
-    }
-
-    /// Parse a credentials mode string (`"omit"` or `"include"`), defaulting to `SameOrigin`.
-    #[must_use]
-    pub fn from_header_str(raw: &str) -> Self {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("omit") {
-            Self::Omit
-        } else if trimmed.eq_ignore_ascii_case("include") {
-            Self::Include
-        } else {
-            Self::SameOrigin
-        }
-    }
 }
 
 /// Hint for a subresource referenced by a navigated document.
@@ -414,6 +358,22 @@ pub enum HostToRenderer {
         frame_id: u64,
         /// CSS selector matching the target element.
         selector: String,
+    },
+    /// Deliver the host's response to a renderer `GeolocationRequest`.
+    GeolocationResponse {
+        /// Correlation identifier from the originating request.
+        request_id: u64,
+        /// Resolved position or error result.
+        result: WireGeolocationResult,
+    },
+    /// Notify the renderer of an updated permission policy for an origin.
+    PermissionPolicyUpdated {
+        /// Affected origin string.
+        origin: String,
+        /// Updated permission category.
+        kind: WirePermissionKind,
+        /// New permission decision.
+        decision: WirePermissionDecision,
     },
 }
 
@@ -747,6 +707,32 @@ pub enum RendererToHost {
         /// Trimmed `textContent` of the matched element when found.
         text: Option<String>,
     },
+    /// Renderer request asking the host to resolve a geolocation fix.
+    GeolocationRequest {
+        /// Renderer-assigned request identifier.
+        request_id: u64,
+        /// Control generation fencing stale renderer requests.
+        control_generation: u64,
+        /// Requesting origin string.
+        origin: String,
+        /// Top-level site key.
+        top_site: String,
+        /// Whether high-accuracy positioning was requested.
+        high_accuracy: bool,
+        /// Request timeout in milliseconds.
+        timeout_ms: u32,
+        /// Maximum acceptable cached position age in milliseconds.
+        maximum_age_ms: u32,
+    },
+    /// Notice emitted when media autoplay is blocked by policy.
+    AutoplayBlockedNotice {
+        /// Control generation fencing stale renderer notices.
+        control_generation: u64,
+        /// Top-level site key.
+        top_site: String,
+        /// Origin attempting autoplay.
+        origin: String,
+    },
 }
 
 impl WireRequest {
@@ -1063,5 +1049,76 @@ mod tests {
         let decoded = WireResponse::decode_checked(&encoded)
             .expect("decode subresource ack with local_storage_writes");
         assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn geolocation_and_permission_policy_messages_round_trip() {
+        let geo_req = WireResponse {
+            request_id: 201,
+            reply: RendererToHost::GeolocationRequest {
+                request_id: 77,
+                control_generation: 3,
+                origin: "https://maps.example".to_owned(),
+                top_site: "https://maps.example".to_owned(),
+                high_accuracy: true,
+                timeout_ms: 5000,
+                maximum_age_ms: 1000,
+            },
+        };
+        let enc = geo_req
+            .encode_checked()
+            .expect("encode geolocation request");
+        assert_eq!(
+            WireResponse::decode_checked(&enc).expect("decode geolocation request"),
+            geo_req
+        );
+
+        let autoplay = WireResponse {
+            request_id: 202,
+            reply: RendererToHost::AutoplayBlockedNotice {
+                control_generation: 4,
+                top_site: "https://video.example".to_owned(),
+                origin: "https://cdn.video.example".to_owned(),
+            },
+        };
+        let enc = autoplay.encode_checked().expect("encode autoplay notice");
+        assert_eq!(
+            WireResponse::decode_checked(&enc).expect("decode autoplay notice"),
+            autoplay
+        );
+
+        let geo_resp = WireRequest {
+            request_id: 203,
+            command: HostToRenderer::GeolocationResponse {
+                request_id: 77,
+                result: WireGeolocationResult::Position {
+                    latitude: 3.139,
+                    longitude: 101.6869,
+                    accuracy_m: 12.5,
+                    timestamp_ms: 1_700_000_000_000,
+                },
+            },
+        };
+        let enc = geo_resp
+            .encode_checked()
+            .expect("encode geolocation response");
+        assert_eq!(
+            WireRequest::decode_checked(&enc).expect("decode geolocation response"),
+            geo_resp
+        );
+
+        let policy = WireRequest {
+            request_id: 204,
+            command: HostToRenderer::PermissionPolicyUpdated {
+                origin: "https://maps.example".to_owned(),
+                kind: WirePermissionKind::Geolocation,
+                decision: WirePermissionDecision::Allow,
+            },
+        };
+        let enc = policy.encode_checked().expect("encode policy update");
+        assert_eq!(
+            WireRequest::decode_checked(&enc).expect("decode policy update"),
+            policy
+        );
     }
 }
