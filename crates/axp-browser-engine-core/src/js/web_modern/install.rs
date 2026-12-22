@@ -10,6 +10,7 @@ use crate::js::fetch_response::ResponseBlobData;
 use crate::storage_engine::{DEFAULT_OPFS_QUOTA_BYTES, OpfsRoot};
 
 use super::files_codec::{file_ctor, file_reader_ctor, text_decoder_ctor, text_encoder_ctor};
+use super::geolocation::install_navigator_geolocation;
 use super::platform::{
     BroadcastRegistry, CookieStoreState, OpfsStateHolder, broadcast_channel_ctor,
     install_cookie_store, install_navigator_storage, reporting_observer_ctor,
@@ -82,6 +83,7 @@ pub(crate) fn install_modern_web_apis(vm: &mut Vm, window: Handle, doc: Handle) 
         }),
     )?;
     install_navigator_storage(vm, window)?;
+    install_navigator_geolocation(vm, window)?;
     define_accessor(
         vm,
         window,

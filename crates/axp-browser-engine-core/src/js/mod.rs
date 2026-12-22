@@ -2,6 +2,7 @@
 
 mod actor;
 mod actor_ops;
+mod autoplay;
 mod backend;
 mod blob;
 mod class_list;
@@ -55,6 +56,10 @@ mod worker;
 mod xhr;
 
 pub(crate) use actor::{JsRealmActor, TurnState};
+pub use autoplay::{
+    AutoplayDecision, AutoplayState, MAX_BLOCKED_NOTICES, USER_ACTIVATION_WINDOW_MS,
+    evaluate_autoplay, has_transient_user_activation,
+};
 pub use backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, WatchdogTimer};
 pub use dom_bridge::JsPendingFetch;
 pub use ecmar_backend::{EcmarEvalReport, JsEngineKind, eval_with_ecmar};
@@ -76,3 +81,4 @@ pub(crate) use runtime::eval_script_on_dom_with_fetch;
 pub(crate) use runtime::execute_document_scripts_with_partial;
 pub use runtime::{execute_document_scripts, execute_document_scripts_with_modules};
 pub(crate) use web_apis::parse_selector_cached;
+pub use web_modern::MAX_GEOLOCATION_WATCHES;

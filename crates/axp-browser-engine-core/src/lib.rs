@@ -66,11 +66,13 @@ pub use images::{
     decode_image_rgba, probe_image_dimensions,
 };
 pub use js::{
-    EcmarDomOutcome, EcmarEvalReport, FarblingSeed, FrameJsRealm, ImportMap, IsolatedWorldOutcome,
-    JsEngineKind, JsLimits, JsPendingFetch, JsRunOutcome, MAX_DOM_MUTATIONS, MAX_MODULES,
-    MAX_TEXT_BYTES, MapModuleFetcher, ModuleFetchResponse, ModuleFetcher, RafMode, WatchdogTimer,
-    eval_with_ecmar, execute_document_scripts, execute_document_scripts_with_modules,
-    execute_dom_script_with_ecmar, execute_isolated_content_scripts, same_origin_or_cors,
+    AutoplayDecision, AutoplayState, EcmarDomOutcome, EcmarEvalReport, FarblingSeed, FrameJsRealm,
+    ImportMap, IsolatedWorldOutcome, JsEngineKind, JsLimits, JsPendingFetch, JsRunOutcome,
+    MAX_BLOCKED_NOTICES, MAX_DOM_MUTATIONS, MAX_GEOLOCATION_WATCHES, MAX_MODULES, MAX_TEXT_BYTES,
+    MapModuleFetcher, ModuleFetchResponse, ModuleFetcher, RafMode, USER_ACTIVATION_WINDOW_MS,
+    WatchdogTimer, eval_with_ecmar, evaluate_autoplay, execute_document_scripts,
+    execute_document_scripts_with_modules, execute_dom_script_with_ecmar,
+    execute_isolated_content_scripts, has_transient_user_activation, same_origin_or_cors,
 };
 pub use layout::{
     BoxPaintEffects, ClientMetrics, HitLayer, HitTestOutcome, LayoutBox, LayoutTree, OffsetMetrics,
