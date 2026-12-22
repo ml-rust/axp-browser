@@ -2,8 +2,13 @@
 
 use winit::event::{MouseButton, MouseScrollDelta};
 
+use axp_browser_proto::HostEvent;
+
+use crate::daily_data::DownloadEntry;
 use crate::model::ShellState;
 use crate::sideband_bridge::ShellUserEvent;
+
+const MAX_DOWNLOAD_ENTRIES: usize = 500;
 
 /// Follow-up action requested after handling a [`ShellUserEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +52,23 @@ pub(crate) fn apply_user_event(
             }
             UserEventOutcome::CompositeAndRedraw
         }
-        ShellUserEvent::HostEvent(_host_event) => UserEventOutcome::None,
+        ShellUserEvent::HostEvent(host_event) => {
+            if let HostEvent::DownloadUpdated(ev) = host_event {
+                let entry = DownloadEntry::from_progress_event(&ev);
+                if let Some(existing) = state.downloads.iter_mut().find(|d| d.id == ev.id) {
+                    *existing = entry;
+                } else {
+                    state.downloads.push(entry);
+                    if state.downloads.len() > MAX_DOWNLOAD_ENTRIES {
+                        let excess = state.downloads.len() - MAX_DOWNLOAD_ENTRIES;
+                        state.downloads.drain(0..excess);
+                    }
+                }
+                *chrome_dirty = true;
+                return UserEventOutcome::CompositeAndRedraw;
+            }
+            UserEventOutcome::None
+        }
         ShellUserEvent::FileDialogResult { request_id, path } => {
             if *active_dialog_request == Some(request_id) {
                 *active_dialog_request = None;

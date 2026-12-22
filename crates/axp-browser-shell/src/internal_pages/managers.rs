@@ -2,8 +2,8 @@
 //! `browsr://downloads`, `browsr://passwords`, and `browsr://extensions`.
 
 use axp_browser_proto::{
-    BOOKMARKS_URL, CRASHES_URL, DOWNLOADS_URL, EXTENSIONS_URL, ExtensionEntry, HISTORY_URL,
-    PASSWORDS_URL, REPORT_SITE_URL,
+    BOOKMARKS_URL, CRASHES_URL, DOWNLOADS_URL, DownloadState, EXTENSIONS_URL, ExtensionEntry,
+    HISTORY_URL, PASSWORDS_URL, REPORT_SITE_URL,
 };
 
 use crate::chrome::PixelRect;
@@ -241,22 +241,113 @@ pub(super) fn build_downloads_scene(
         return;
     }
     for entry in state.downloads.iter().rev().take(MAX_ROWS) {
-        let subtitle = format!("{} - {} bytes", entry.status, entry.bytes_received);
+        let subtitle = format_download_subtitle(entry);
+        let row_rect = PixelRect {
+            x,
+            y,
+            width: w,
+            height: ROW_H,
+        };
         draw_list_row(
             painter.as_deref_mut(),
             scene,
-            PixelRect {
-                x,
-                y,
-                width: w,
-                height: ROW_H,
-            },
+            row_rect,
             palette,
             accent,
             &entry.filename,
             &subtitle,
         );
+        if matches!(entry.state, DownloadState::InProgress)
+            && let Some(p) = painter.as_deref_mut()
+        {
+            draw_download_progress_bar(
+                p,
+                row_rect,
+                entry.bytes_received,
+                entry.total_bytes,
+                palette,
+                accent,
+            );
+        }
         y = y.saturating_add(ROW_H + ROW_GAP);
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_download_subtitle(entry: &crate::daily_data::DownloadEntry) -> String {
+    let size = match entry.total_bytes {
+        Some(total) => format!(
+            "{} / {}",
+            format_bytes(entry.bytes_received),
+            format_bytes(total)
+        ),
+        None => format_bytes(entry.bytes_received),
+    };
+    if entry.speed_bps > 0 && matches!(entry.state, DownloadState::InProgress) {
+        format!(
+            "{} · {} · {}/s",
+            entry.status,
+            size,
+            format_bytes(entry.speed_bps)
+        )
+    } else {
+        format!("{} · {}", entry.status, size)
+    }
+}
+
+fn draw_download_progress_bar(
+    painter: &mut VectorPainter,
+    row_rect: PixelRect,
+    received: u64,
+    total: Option<u64>,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+) {
+    let bar_h = 4u32;
+    let bar_w = row_rect.width.saturating_sub(28);
+    if bar_w == 0 {
+        return;
+    }
+    let bar_x = row_rect.x.saturating_add(14);
+    let bar_y = row_rect
+        .y
+        .saturating_add(row_rect.height.saturating_sub(bar_h + 4));
+    let track_rect = PixelRect {
+        x: bar_x,
+        y: bar_y,
+        width: bar_w,
+        height: bar_h,
+    };
+    painter.fill_rounded_rect(track_rect, 2.0, palette.input_border);
+    let fill_w = match total {
+        Some(t) if t > 0 => {
+            ((received as f64 / t as f64).clamp(0.0, 1.0) * bar_w as f64).round() as u32
+        }
+        _ => (bar_w / 3).max(8),
+    };
+    if fill_w > 0 {
+        let fill_rect = PixelRect {
+            x: bar_x,
+            y: bar_y,
+            width: fill_w.min(bar_w),
+            height: bar_h,
+        };
+        painter.fill_rounded_rect(fill_rect, 2.0, accent);
     }
 }
 
