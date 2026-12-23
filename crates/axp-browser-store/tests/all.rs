@@ -4,11 +4,12 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_browser_store::{
-    BrowserStore, ClipboardRecord, ClosedTabRecord, DevToolsBreakpointRecord,
+    BrowserStore, ClipboardRecord, ClosedTabRecord, ContainerRecord, DevToolsBreakpointRecord,
     DevToolsNetRuleRecord, DevToolsSessionRecord, DialogRecord, DownloadRecord, FindBarStateRecord,
-    FramesStateRecord, InteractionStateRecord, MediaStateRecord, ProfileRecord, ReadingListRecord,
-    SearchEngineRecord, StoreError, StoredBookmark, StoredBookmarkFolder, StoredHistoryEntry,
-    StoredSetting, StoredTabGroup, StoredWorkspace, TabMetaRecord, WindowRecord,
+    FramesStateRecord, InteractionStateRecord, MediaStateRecord, PasskeyRecord,
+    PrivacyConfigRecord, ProfileRecord, ReadingListRecord, SearchEngineRecord, StoreError,
+    StoredBookmark, StoredBookmarkFolder, StoredCookieRecord, StoredHistoryEntry, StoredSetting,
+    StoredTabGroup, StoredWorkspace, TabMetaRecord, WindowRecord,
 };
 use serde_json::json;
 
@@ -526,6 +527,95 @@ fn reopen_persists_wave4a_media_reading_list_and_frames() -> Result<(), StoreErr
         assert_eq!(store.get_frames_state("tab-42")?, Some(frames.clone()));
         assert_eq!(store.get_frames_state("missing")?, None);
         assert_eq!(store.list_frames_states()?, vec![frames]);
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn reopen_persists_wave4b_privacy_cookies_containers_and_passkeys() -> Result<(), StoreError> {
+    let path = temp_db_path("wave4b");
+    let privacy = PrivacyConfigRecord {
+        tracking_protection_mode: "strict".into(),
+        content_blocker_enabled: true,
+        content_blocker_disabled_sites: vec!["example.org".into()],
+        content_blocker_rules: vec!["||ads.example^".into()],
+        doh_enabled: true,
+        doh_provider: "https://dns.example/dns-query".into(),
+        proxy_mode: "manual".into(),
+        proxy_url: "http://127.0.0.1:8080".into(),
+        proxy_bypass: vec!["localhost".into()],
+        tls_exceptions: vec!["internal.local".into()],
+        referrer_policy: "strict-origin-when-cross-origin".into(),
+        third_party_cookie_exceptions: vec!["sso.example".into()],
+        updated_at_ms: 1_700_000_001_000,
+    };
+    let cookie_a = StoredCookieRecord {
+        key: "example.com|session".into(),
+        domain: "example.com".into(),
+        name: "session".into(),
+        value: "abc".into(),
+        path: "/".into(),
+        secure: true,
+        http_only: true,
+        same_site: "Lax".into(),
+        expires_ms: Some(1_800_000_000_000),
+    };
+    let cookie_b = StoredCookieRecord {
+        key: "other.com|prefs".into(),
+        domain: "other.com".into(),
+        name: "prefs".into(),
+        value: "dark".into(),
+        path: "/".into(),
+        secure: false,
+        http_only: false,
+        same_site: "None".into(),
+        expires_ms: None,
+    };
+    let container = ContainerRecord {
+        id: "ctr-work".into(),
+        name: "Work".into(),
+        color: "#0066cc".into(),
+        assigned_tabs: vec!["tab-1".into()],
+        created_at_ms: 1_700_000_001_001,
+    };
+    let passkey = PasskeyRecord {
+        id: "pk-1".into(),
+        rp_id: "example.com".into(),
+        user_name: "alice".into(),
+        label: "Laptop".into(),
+        created_at_ms: 1_700_000_001_002,
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.put_privacy_config(&privacy)?;
+        store.put_cookie(&cookie_a)?;
+        store.put_cookie(&cookie_b)?;
+        store.put_container(&container)?;
+        store.put_passkey(&passkey)?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_privacy_config()?, Some(privacy));
+
+        assert_eq!(store.list_cookies()?.len(), 2);
+        assert_eq!(store.clear_cookies(Some("example.com"))?, 1);
+        assert_eq!(store.list_cookies()?, vec![cookie_b.clone()]);
+        assert!(store.delete_cookie(&cookie_b.key)?);
+        assert!(!store.delete_cookie(&cookie_b.key)?);
+        assert_eq!(store.clear_cookies(None)?, 0);
+
+        assert_eq!(store.get_container("ctr-work")?, Some(container.clone()));
+        assert_eq!(store.get_container("missing")?, None);
+        assert_eq!(store.list_containers()?, vec![container]);
+        assert!(store.delete_container("ctr-work")?);
+        assert!(!store.delete_container("ctr-work")?);
+
+        assert_eq!(store.get_passkey("pk-1")?, Some(passkey.clone()));
+        assert_eq!(store.get_passkey("missing")?, None);
+        assert_eq!(store.list_passkeys()?, vec![passkey]);
+        assert!(store.delete_passkey("pk-1")?);
+        assert!(!store.delete_passkey("pk-1")?);
     }
     let _ = std::fs::remove_file(&path);
     Ok(())

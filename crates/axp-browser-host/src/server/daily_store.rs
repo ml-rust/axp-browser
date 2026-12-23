@@ -245,4 +245,42 @@ impl DailyStoreHandle {
             "states": states,
         })
     }
+
+    /// Serialize privacy config and cookie count for `state://browser/privacy`.
+    #[must_use]
+    pub(crate) fn snapshot_privacy(&self) -> Value {
+        let config = self.store.get_privacy_config().ok().flatten();
+        let cookie_count = self.store.list_cookies().map(|c| c.len()).unwrap_or(0);
+        json!({
+            "revision": self.revision(),
+            "config": config,
+            "cookie_count": cookie_count,
+        })
+    }
+
+    /// Serialize containers and passkey metadata (no secrets) for `state://browser/auth`.
+    #[must_use]
+    pub(crate) fn snapshot_auth(&self) -> Value {
+        let containers = self.store.list_containers().unwrap_or_default();
+        let passkeys: Vec<Value> = self
+            .store
+            .list_passkeys()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "rp_id": p.rp_id,
+                    "user_name": p.user_name,
+                    "label": p.label,
+                    "created_at_ms": p.created_at_ms,
+                })
+            })
+            .collect();
+        json!({
+            "revision": self.revision(),
+            "containers": containers,
+            "passkeys": passkeys,
+        })
+    }
 }

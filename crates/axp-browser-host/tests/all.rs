@@ -8740,3 +8740,90 @@ async fn b4a_wave4a_media_page_actions_frames_78_ops() -> TestResult {
     .await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn b4b_wave4b_privacy_and_auth_40_ops() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_browser_proto::DAILY_WAVE4B_CAPABILITIES;
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    assert_eq!(DAILY_WAVE4B_CAPABILITIES.len(), 40);
+
+    let sp = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = sp.list(None);
+    for uri in ["state://browser/privacy", "state://browser/auth"] {
+        assert!(uris.iter().any(|u| u.uri == uri), "missing URI `{uri}`");
+        assert!(sp.read(uri).is_some(), "unreadable URI `{uri}`");
+    }
+
+    let call = |op, p| {
+        let state = &state;
+        async move { dispatch_browser_capability(state, op, &p).await }
+    };
+
+    // Privacy: dry_run + cookies + tracking protection + DoH
+    let dry = call(
+        "browser.privacy.cookies_write",
+        json!({ "domain": "example.com", "name": "sid", "value": "v1", "dry_run": true }),
+    )
+    .await?;
+    assert!(dry["dry_run"].as_bool().unwrap_or(false));
+    call(
+        "browser.privacy.cookies_write",
+        json!({ "domain": "example.com", "name": "sid", "value": "v1" }),
+    )
+    .await?;
+    call("browser.privacy.cookies_list", json!({})).await?;
+    call(
+        "browser.privacy.tracking_protection_set",
+        json!({ "mode": "strict" }),
+    )
+    .await?;
+    call(
+        "browser.privacy.doh_configure",
+        json!({ "enabled": true, "provider": "https://dns.example.com/dns-query" }),
+    )
+    .await?;
+
+    // Auth: container create/list + passkey create/rename/delete + site_session_reset
+    call("browser.auth.container_create", json!({ "name": "Work" })).await?;
+    call("browser.auth.container_list", json!({})).await?;
+    let pk = call(
+        "browser.auth.passkey_create",
+        json!({ "rp_id": "example.com", "user_name": "alice", "label": "Primary" }),
+    )
+    .await?;
+    let pk_id = pk["passkey"]["id"]
+        .as_str()
+        .ok_or("missing passkey id")?
+        .to_owned();
+    call(
+        "browser.auth.passkey_rename",
+        json!({ "id": pk_id, "label": "Renamed" }),
+    )
+    .await?;
+    call("browser.auth.passkey_delete", json!({ "id": pk_id })).await?;
+    call(
+        "browser.auth.site_session_reset",
+        json!({ "origin": "https://example.com" }),
+    )
+    .await?;
+
+    // Verify state URIs reflect updates
+    let priv_entry = sp
+        .read("state://browser/privacy")
+        .ok_or("missing privacy")?;
+    assert_eq!(priv_entry.value["cookie_count"], 0);
+    let auth_entry = sp.read("state://browser/auth").ok_or("missing auth")?;
+    assert!(auth_entry.value["containers"].is_array());
+    assert!(auth_entry.value["passkeys"].is_array());
+    Ok(())
+}

@@ -11,6 +11,7 @@ mod daily_tables;
 mod daily_tabs_nav;
 mod daily_tabs_ws;
 mod daily_wave4a;
+mod daily_wave4b;
 mod error;
 mod store;
 mod tables;
@@ -26,12 +27,14 @@ pub use daily_tables::{
 };
 pub use daily_tabs_nav::{ClosedTabRecord, FindBarStateRecord, SearchEngineRecord, TabMetaRecord};
 pub use daily_wave4a::{FramesStateRecord, MediaStateRecord, ReadingListRecord};
+pub use daily_wave4b::{ContainerRecord, PasskeyRecord, PrivacyConfigRecord, StoredCookieRecord};
 pub use error::StoreError;
 pub use store::BrowserStore;
 pub use tables::{
-    CLIPBOARD_TABLE, CLOSED_TABS_TABLE, CLOSED_WINDOWS_TABLE, DEVTOOLS_BREAKPOINTS_TABLE,
-    DEVTOOLS_NET_RULES_TABLE, DEVTOOLS_SESSIONS_TABLE, DIALOGS_TABLE, DOWNLOADS_TABLE,
-    FIND_BAR_TABLE, FRAMES_STATE_TABLE, INTERACTION_STATE_TABLE, MEDIA_STATE_TABLE, PROFILES_TABLE,
-    READING_LIST_TABLE, SEARCH_ENGINES_TABLE, SESSIONS_TABLE, StoredTabRecord, TAB_META_TABLE,
-    TABS_TABLE, UNDO_TABLE, UndoEntry, WINDOWS_TABLE,
+    AUTH_CONTAINERS_TABLE, CLIPBOARD_TABLE, CLOSED_TABS_TABLE, CLOSED_WINDOWS_TABLE, COOKIES_TABLE,
+    DEVTOOLS_BREAKPOINTS_TABLE, DEVTOOLS_NET_RULES_TABLE, DEVTOOLS_SESSIONS_TABLE, DIALOGS_TABLE,
+    DOWNLOADS_TABLE, FIND_BAR_TABLE, FRAMES_STATE_TABLE, INTERACTION_STATE_TABLE,
+    MEDIA_STATE_TABLE, PASSKEYS_TABLE, PRIVACY_CONFIG_TABLE, PROFILES_TABLE, READING_LIST_TABLE,
+    SEARCH_ENGINES_TABLE, SESSIONS_TABLE, StoredTabRecord, TAB_META_TABLE, TABS_TABLE, UNDO_TABLE,
+    UndoEntry, WINDOWS_TABLE,
 };

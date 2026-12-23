@@ -69,6 +69,20 @@ pub const READING_LIST_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::ne
 /// Per-tab frames state records table (`tab_id -> JSON bytes`).
 pub const FRAMES_STATE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("frames_state");
 
+/// Privacy configuration records table (`key -> JSON bytes`).
+pub const PRIVACY_CONFIG_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("privacy_config");
+
+/// Cookie store records table (`key -> JSON bytes`).
+pub const COOKIES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("cookies_store");
+
+/// Auth isolation container records table (`id -> JSON bytes`).
+pub const AUTH_CONTAINERS_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("auth_containers");
+
+/// Passkey metadata records table (`id -> JSON bytes`).
+pub const PASSKEYS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("passkeys");
+
 /// Durable representation of an open browser tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTabRecord {

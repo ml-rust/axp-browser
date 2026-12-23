@@ -32,6 +32,8 @@ pub(super) const DIALOGS_URI: &str = "state://browser/dialogs";
 pub(super) const MEDIA_URI: &str = "state://browser/media";
 pub(super) const READING_LIST_URI: &str = "state://browser/reading_list";
 pub(super) const FRAMES_URI: &str = "state://browser/frames";
+pub(super) const PRIVACY_URI: &str = "state://browser/privacy";
+pub(super) const AUTH_URI: &str = "state://browser/auth";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -115,6 +117,8 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
             MEDIA_URI,
             READING_LIST_URI,
             FRAMES_URI,
+            PRIVACY_URI,
+            AUTH_URI,
         ] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
@@ -215,6 +219,8 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
             MEDIA_URI => ds.snapshot_media(),
             READING_LIST_URI => ds.snapshot_reading_list(),
             FRAMES_URI => ds.snapshot_frames(),
+            PRIVACY_URI => ds.snapshot_privacy(),
+            AUTH_URI => ds.snapshot_auth(),
             _ => return None,
         };
         Some(StateEntry::new(
