@@ -537,10 +537,7 @@ pub(crate) struct SavedWindowGlobals {
 fn restore_global(vm: &mut Vm, key: &str, prev: Option<JsValue>) {
     match prev {
         Some(val) => vm.set_global(key.to_owned(), val),
-        None if vm.get_global(key).is_some() => {
-            vm.remove_global(key);
-        }
-        None => {}
+        None => vm.remove_global(key),
     }
 }
 

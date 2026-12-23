@@ -676,7 +676,10 @@ pub(crate) fn extract_top_level_decls(source: &str) -> Vec<String> {
                     if brace == 0
                         && paren == 0
                         && bracket == 0
-                        && matches!(word.as_str(), "var" | "function" | "class")
+                        && matches!(
+                            word.as_str(),
+                            "var" | "let" | "const" | "function" | "class"
+                        )
                     {
                         skip_ws_and_comments(bytes, &mut i);
                         if word == "function" && bytes.get(i) == Some(&b'*') {
