@@ -1,0 +1,51 @@
+module = "ai"
+
+[[operations]]
+id = "browser.ai.summarize"
+policy = "expose"
+reason = "Summarize page or tab content using the configured AI provider."
+
+[[operations]]
+id = "browser.ai.explain"
+policy = "expose"
+reason = "Explain selected text, code, or page elements."
+
+[[operations]]
+id = "browser.ai.translate"
+policy = "expose"
+reason = "Translate page or selected text into a target language."
+
+[[operations]]
+id = "browser.ai.compare_tabs"
+policy = "expose"
+reason = "Compare content across multiple open tabs."
+
+[[operations]]
+id = "browser.ai.extract_structured"
+policy = "expose"
+reason = "Extract structured data from page content."
+
+[[operations]]
+id = "browser.ai.configure_providers"
+policy = "restricted"
+reason = "Configuring AI providers changes external data routing and credentials."
+
+[[operations]]
+id = "browser.ai.activity_log_read"
+policy = "expose"
+reason = "Read the log of recent AI actions in the browser."
+
+[[operations]]
+id = "browser.ai.audit_trail_inspect"
+policy = "expose"
+reason = "Inspect the detailed audit trail of AI requests and decisions."
+
+[[operations]]
+id = "browser.ai.approval_queue_list"
+policy = "expose"
+reason = "List pending AI actions awaiting human approval."
+
+[[operations]]
+id = "browser.ai.approval_queue_decide"
+policy = "human_only"
+reason = "Approving or rejecting queued AI actions requires direct human authorization."

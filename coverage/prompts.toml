@@ -1,0 +1,71 @@
+module = "prompts"
+
+[[operations]]
+id = "browser.prompts.permission_prompt_list"
+policy = "expose"
+reason = "List pending live permission prompts across camera, microphone, geolocation, notifications, clipboard, USB, HID, serial, Bluetooth, MIDI, and autoplay."
+
+[[operations]]
+id = "browser.prompts.permission_prompt_inspect"
+policy = "expose"
+reason = "Inspect details of a pending permission prompt including origin, requested capabilities, and prompt text."
+
+[[operations]]
+id = "browser.prompts.permission_prompt_allow"
+policy = "restricted"
+reason = "Persistently granting origin permissions exposes camera, microphone, geolocation, notifications, clipboard, USB, HID, serial, Bluetooth, MIDI, or autoplay access."
+
+[[operations]]
+id = "browser.prompts.permission_prompt_allow_once"
+policy = "restricted"
+reason = "Granting one-time origin permission exposes sensitive hardware, sensor, or device capabilities for the current session."
+
+[[operations]]
+id = "browser.prompts.permission_prompt_deny"
+policy = "expose"
+reason = "Deny a pending permission prompt for an origin."
+
+[[operations]]
+id = "browser.prompts.permission_prompt_dismiss"
+policy = "expose"
+reason = "Dismiss a pending permission prompt without granting or permanently blocking the origin."
+
+[[operations]]
+id = "browser.prompts.notification_list"
+policy = "expose"
+reason = "List active web notification toasts with origin, title, body, and timestamp."
+
+[[operations]]
+id = "browser.prompts.notification_click"
+policy = "expose"
+reason = "Click a web notification toast to trigger its associated page action."
+
+[[operations]]
+id = "browser.prompts.notification_dismiss"
+policy = "expose"
+reason = "Dismiss an active web notification toast."
+
+[[operations]]
+id = "browser.prompts.notification_mute_origin"
+policy = "expose"
+reason = "Mute future web notifications from a specified origin."
+
+[[operations]]
+id = "browser.prompts.infobar_list"
+policy = "expose"
+reason = "List active browser infobars such as save-password, translate, crashed-tab, and dangerous-download banners."
+
+[[operations]]
+id = "browser.prompts.infobar_inspect"
+policy = "expose"
+reason = "Inspect details and available actions for an active browser infobar."
+
+[[operations]]
+id = "browser.prompts.infobar_accept"
+policy = "restricted"
+reason = "Accepting an infobar action can save credentials, alter page state, or confirm dangerous downloads."
+
+[[operations]]
+id = "browser.prompts.infobar_dismiss"
+policy = "expose"
+reason = "Dismiss an active browser infobar without accepting its action."

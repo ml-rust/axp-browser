@@ -49,3 +49,43 @@ reason = "Remove an entry from the downloads list."
 id = "browser.downloads.clear_completed"
 policy = "expose"
 reason = "Clear completed download entries from the list."
+
+[[operations]]
+id = "browser.downloads.file_picker_open"
+policy = "restricted"
+reason = "Opening a virtual or native file picker grants a page read access to chosen local files."
+
+[[operations]]
+id = "browser.downloads.directory_picker_open"
+policy = "restricted"
+reason = "Opening a directory picker exposes local folder contents and structure to a page."
+
+[[operations]]
+id = "browser.downloads.save_file_picker_open"
+policy = "restricted"
+reason = "Opening a save-file picker allows writing bytes to a chosen local filesystem path."
+
+[[operations]]
+id = "browser.downloads.drag_file_upload"
+policy = "restricted"
+reason = "Dragging local files onto a page uploads local file contents to a remote origin."
+
+[[operations]]
+id = "browser.downloads.keep_dangerous"
+policy = "restricted"
+reason = "Keeping a dangerous or unverified download overrides browser safety warnings for untrusted files."
+
+[[operations]]
+id = "browser.downloads.discard_dangerous"
+policy = "expose"
+reason = "Discard a dangerous or unverified download blocked by browser safety checks."
+
+[[operations]]
+id = "browser.downloads.open_downloaded_file"
+policy = "restricted"
+reason = "Opening a downloaded file invokes external handlers or executes untrusted local content."
+
+[[operations]]
+id = "browser.downloads.set_default_dir"
+policy = "restricted"
+reason = "Changing the default download directory redirects where remote files are written on disk."

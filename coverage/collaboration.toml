@@ -54,23 +54,3 @@ reason = "CAPTCHA challenges must be completed directly by a human operator."
 id = "browser.collaboration.handoff_native_dialog"
 policy = "human_only"
 reason = "OS-level native dialogs require direct human interaction."
-
-[[operations]]
-id = "browser.collaboration.ai_summarize"
-policy = "expose"
-reason = "Generate a concise summary of the current page or selection."
-
-[[operations]]
-id = "browser.collaboration.ai_explain"
-policy = "expose"
-reason = "Explain selected page content or UI elements."
-
-[[operations]]
-id = "browser.collaboration.ai_translate"
-policy = "expose"
-reason = "Translate visible page content or selected text."
-
-[[operations]]
-id = "browser.collaboration.ai_configure_provider"
-policy = "restricted"
-reason = "Configuring AI providers changes external data routing and API credentials."

@@ -99,3 +99,73 @@ reason = "Cancel or dismiss an active browser dialog."
 id = "browser.interaction.dialog_respond"
 policy = "expose"
 reason = "Provide response text and submit an active prompt dialog."
+
+[[operations]]
+id = "browser.interaction.key_down"
+policy = "expose"
+reason = "Send a key down event for a keyboard key."
+
+[[operations]]
+id = "browser.interaction.key_up"
+policy = "expose"
+reason = "Send a key up event for a keyboard key."
+
+[[operations]]
+id = "browser.interaction.key_chord"
+policy = "expose"
+reason = "Send a simultaneous keyboard chord with modifier keys."
+
+[[operations]]
+id = "browser.interaction.ime_start"
+policy = "expose"
+reason = "Begin an IME composition session on the focused element."
+
+[[operations]]
+id = "browser.interaction.ime_update"
+policy = "expose"
+reason = "Update the active IME composition preedit text and cursor."
+
+[[operations]]
+id = "browser.interaction.ime_commit"
+policy = "expose"
+reason = "Commit the active IME composition text to the focused element."
+
+[[operations]]
+id = "browser.interaction.pointer_down"
+policy = "expose"
+reason = "Press a pointer button at a target element or viewport coordinate."
+
+[[operations]]
+id = "browser.interaction.pointer_move"
+policy = "expose"
+reason = "Move the pointer to a target element or viewport coordinate."
+
+[[operations]]
+id = "browser.interaction.pointer_up"
+policy = "expose"
+reason = "Release a pointer button at a target element or viewport coordinate."
+
+[[operations]]
+id = "browser.interaction.wheel_scroll"
+policy = "expose"
+reason = "Dispatch a wheel scroll event with explicit axis and delta values."
+
+[[operations]]
+id = "browser.interaction.touch_tap"
+policy = "expose"
+reason = "Perform a single-finger touch tap on a target element or coordinate."
+
+[[operations]]
+id = "browser.interaction.touch_long_press"
+policy = "expose"
+reason = "Perform a sustained touch long press on a target element or coordinate."
+
+[[operations]]
+id = "browser.interaction.touch_swipe"
+policy = "expose"
+reason = "Perform a directional touch swipe gesture across the viewport."
+
+[[operations]]
+id = "browser.interaction.pinch_zoom"
+policy = "expose"
+reason = "Perform a two-finger pinch gesture to zoom in or out."

@@ -1,0 +1,106 @@
+module = "auth"
+
+[[operations]]
+id = "browser.auth.auth_prompt_inspect"
+policy = "expose"
+reason = "Inspect an active HTTP Basic or Digest authentication prompt."
+
+[[operations]]
+id = "browser.auth.auth_prompt_submit"
+policy = "restricted"
+reason = "Submitting HTTP auth credentials grants access to protected origins."
+
+[[operations]]
+id = "browser.auth.auth_prompt_cancel"
+policy = "expose"
+reason = "Cancel and dismiss an active HTTP authentication prompt."
+
+[[operations]]
+id = "browser.auth.oauth_popup_list"
+policy = "expose"
+reason = "List active SSO or OAuth authentication popup windows."
+
+[[operations]]
+id = "browser.auth.oauth_popup_inspect"
+policy = "expose"
+reason = "Inspect state and origin of an active SSO or OAuth popup."
+
+[[operations]]
+id = "browser.auth.oauth_popup_focus"
+policy = "expose"
+reason = "Focus an active SSO or OAuth popup window for interaction."
+
+[[operations]]
+id = "browser.auth.oauth_popup_cancel"
+policy = "expose"
+reason = "Close and abort an in-progress SSO or OAuth popup flow."
+
+[[operations]]
+id = "browser.auth.passkey_list"
+policy = "restricted"
+reason = "Listing stored passkeys exposes relying-party account associations."
+
+[[operations]]
+id = "browser.auth.passkey_create"
+policy = "restricted"
+reason = "Creating a passkey registers a new credential with an origin."
+
+[[operations]]
+id = "browser.auth.passkey_delete"
+policy = "restricted"
+reason = "Deleting a passkey may lock the user out of an account."
+
+[[operations]]
+id = "browser.auth.passkey_rename"
+policy = "expose"
+reason = "Rename a stored passkey label for identification."
+
+[[operations]]
+id = "browser.auth.passkey_export_private_key"
+policy = "human_only"
+reason = "Exporting raw passkey private key material breaks hardware-bound security."
+
+[[operations]]
+id = "browser.auth.client_cert_list"
+policy = "restricted"
+reason = "Listing client certificates exposes identity metadata."
+
+[[operations]]
+id = "browser.auth.client_cert_select"
+policy = "restricted"
+reason = "Selecting a client certificate authenticates the user to a TLS server."
+
+[[operations]]
+id = "browser.auth.client_cert_import"
+policy = "human_only"
+reason = "Importing a client certificate installs private identity keys into the browser."
+
+[[operations]]
+id = "browser.auth.client_cert_remove"
+policy = "human_only"
+reason = "Removing a client certificate can revoke access to corporate or government services."
+
+[[operations]]
+id = "browser.auth.container_create"
+policy = "expose"
+reason = "Create a new container tab context with an isolated cookie jar."
+
+[[operations]]
+id = "browser.auth.container_list"
+policy = "expose"
+reason = "List configured container tab contexts and their isolation metadata."
+
+[[operations]]
+id = "browser.auth.container_assign"
+policy = "expose"
+reason = "Assign a tab or URL rule to a container context."
+
+[[operations]]
+id = "browser.auth.container_delete"
+policy = "restricted"
+reason = "Deleting a container discards its isolated cookies and site sessions."
+
+[[operations]]
+id = "browser.auth.site_session_reset"
+policy = "restricted"
+reason = "Resetting a site session clears cookies, storage, and active auth state for that origin."

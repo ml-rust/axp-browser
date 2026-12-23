@@ -1,0 +1,61 @@
+module = "diagnostics"
+
+[[operations]]
+id = "browser.diagnostics.task_manager_list"
+policy = "expose"
+reason = "List browser processes with CPU and memory usage."
+
+[[operations]]
+id = "browser.diagnostics.task_manager_inspect_process"
+policy = "expose"
+reason = "Inspect detailed metrics for a browser process."
+
+[[operations]]
+id = "browser.diagnostics.task_manager_kill_process"
+policy = "restricted"
+reason = "Terminating a browser process drops tabs, extensions, or unsaved state."
+
+[[operations]]
+id = "browser.diagnostics.flags_list"
+policy = "expose"
+reason = "List experimental browser feature flags and their values."
+
+[[operations]]
+id = "browser.diagnostics.flags_set"
+policy = "restricted"
+reason = "Changing internal feature flags can destabilize or weaken the browser."
+
+[[operations]]
+id = "browser.diagnostics.crash_reports_list"
+policy = "expose"
+reason = "List recorded browser and renderer crash reports."
+
+[[operations]]
+id = "browser.diagnostics.crash_report_inspect"
+policy = "expose"
+reason = "Inspect metadata and stack details for a crash report."
+
+[[operations]]
+id = "browser.diagnostics.gpu_info_inspect"
+policy = "expose"
+reason = "Inspect GPU driver, backend, and feature status information."
+
+[[operations]]
+id = "browser.diagnostics.dns_cache_flush"
+policy = "expose"
+reason = "Flush the browser's in-memory DNS resolver cache."
+
+[[operations]]
+id = "browser.diagnostics.startup_behavior_read"
+policy = "expose"
+reason = "Read the configured browser startup behavior."
+
+[[operations]]
+id = "browser.diagnostics.startup_behavior_set"
+policy = "restricted"
+reason = "Changing startup behavior alters which pages load on browser launch."
+
+[[operations]]
+id = "browser.diagnostics.new_tab_page_configure"
+policy = "expose"
+reason = "Configure layout and content shown on the new tab page."

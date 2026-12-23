@@ -64,3 +64,93 @@ reason = "Read autocomplete and search suggestions shown in the address bar."
 id = "browser.navigation.address_bar.select_result"
 policy = "expose"
 reason = "Select an address bar suggestion to navigate or search."
+
+[[operations]]
+id = "browser.navigation.find_bar_open"
+policy = "expose"
+reason = "Open the interactive in-page find bar."
+
+[[operations]]
+id = "browser.navigation.find_bar_set_query"
+policy = "expose"
+reason = "Set the search query in the open find bar."
+
+[[operations]]
+id = "browser.navigation.find_bar_next"
+policy = "expose"
+reason = "Advance to the next match in the find bar."
+
+[[operations]]
+id = "browser.navigation.find_bar_prev"
+policy = "expose"
+reason = "Jump to the previous match in the find bar."
+
+[[operations]]
+id = "browser.navigation.find_bar_toggle_case"
+policy = "expose"
+reason = "Toggle case sensitivity in the find bar."
+
+[[operations]]
+id = "browser.navigation.find_bar_toggle_whole_word"
+policy = "expose"
+reason = "Toggle whole-word matching in the find bar."
+
+[[operations]]
+id = "browser.navigation.find_bar_match_count"
+policy = "expose"
+reason = "Read the active match index and total match count from the find bar."
+
+[[operations]]
+id = "browser.navigation.find_bar_close"
+policy = "expose"
+reason = "Close the interactive in-page find bar."
+
+[[operations]]
+id = "browser.navigation.history_dropdown_list"
+policy = "expose"
+reason = "List entries in the tab back or forward history dropdown."
+
+[[operations]]
+id = "browser.navigation.history_jump"
+policy = "expose"
+reason = "Jump directly to a specific entry in the tab session history."
+
+[[operations]]
+id = "browser.navigation.address_bar.keyword_search"
+policy = "expose"
+reason = "Execute a keyword-scoped search through the omnibox."
+
+[[operations]]
+id = "browser.navigation.search_engine_list"
+policy = "expose"
+reason = "List configured search engines and their keywords."
+
+[[operations]]
+id = "browser.navigation.search_engine_add"
+policy = "expose"
+reason = "Add a custom search engine entry."
+
+[[operations]]
+id = "browser.navigation.search_engine_edit"
+policy = "expose"
+reason = "Edit an existing custom search engine configuration."
+
+[[operations]]
+id = "browser.navigation.search_engine_remove"
+policy = "expose"
+reason = "Remove a custom search engine entry."
+
+[[operations]]
+id = "browser.navigation.search_engine_set_default"
+policy = "restricted"
+reason = "Changing the default search engine persistently redirects all omnibox search queries to a different provider."
+
+[[operations]]
+id = "browser.navigation.site_info_inspect"
+policy = "expose"
+reason = "Inspect the URL bar site-info popover for security and permission state."
+
+[[operations]]
+id = "browser.navigation.tls_cert_inspect"
+policy = "expose"
+reason = "Inspect the TLS certificate chain and details for the current origin."
