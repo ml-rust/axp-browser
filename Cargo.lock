@@ -528,9 +528,9 @@ dependencies = [
 
 [[package]]
 name = "axp-core"
-version = "0.11.0-beta.1"
+version = "0.11.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3048b5b27af2db58d14e289ab5f0aa61bbadbd090ae2fcf346375c5613954c4b"
+checksum = "1f18c982a91f8cef2d18c62e1a72d34c4b990f5551eab781baccfb5126a2ff8b"
 dependencies = [
  "axp-proto",
  "axp-sandbox",
@@ -539,6 +539,7 @@ dependencies = [
  "getrandom 0.2.17",
  "psl",
  "redb",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -549,9 +550,9 @@ dependencies = [
 
 [[package]]
 name = "axp-proto"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c3cec6b608a3c9558cefa8bb5ee06e871354b4906a432214cb21e48a3f717a0"
+checksum = "c7f0c79cc97d5603c7e0d693df11693773163933bb513dd304ce5b0ee2150343"
 dependencies = [
  "serde",
  "serde_json",
@@ -559,9 +560,9 @@ dependencies = [
 
 [[package]]
 name = "axp-sandbox"
-version = "0.11.0-beta.1"
+version = "0.11.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15ae6258bd09f440a74a72df47613a9f326b3a7e2b011e53ff6596c68da98db6"
+checksum = "8536df4723381c71f045f589cb260c2f19afdc125c03673ffcbbe42c7aff2b36"
 dependencies = [
  "axp-proto",
  "crc32fast",
@@ -579,9 +580,9 @@ dependencies = [
 
 [[package]]
 name = "axp-transport"
-version = "0.11.0-beta.1"
+version = "0.11.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb838b7066ca34a547ee54ddb9a17b3b34b53764619be14053755e024365e481"
+checksum = "2a0d7091018c6493460a280e36680be105bcb7271ef9bcbf59ffb0bce3f08af6"
 dependencies = [
  "async-stream",
  "axp-core",
@@ -4020,10 +4021,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-lite"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+
+[[package]]
+name = "regex-syntax"
+version = "0.8.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "regexr"

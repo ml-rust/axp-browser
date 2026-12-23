@@ -15,9 +15,9 @@ categories = ["web-programming", "development-tools", "api-bindings"]
 
 [workspace.dependencies]
 # AXP ecosystem (stable v1.0 contract, zero preview features in browser-proto)
-axp-core = { version = "0.11.0-beta.1", default-features = false }
-axp-proto = { version = "1.0.0-beta.1", default-features = false }
-axp-transport = { version = "0.11.0-beta.1", default-features = false }
+axp-core = { version = "0.11.0-beta.6", default-features = false }
+axp-proto = { version = "1.0.0-beta.6", default-features = false }
+axp-transport = { version = "0.11.0-beta.6", default-features = false }
 
 # ml-rust ecosystem (pinned git commits for upstream integration testing prior to crates.io release)
 containr = { git = "https://github.com/ml-rust/containr.git", rev = "2fd9b83", default-features = false, features = ["mp4", "mkv", "hls", "dash"] }

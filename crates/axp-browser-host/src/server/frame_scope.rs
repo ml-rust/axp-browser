@@ -335,6 +335,9 @@ mod tests {
         let (adapter, state, tab_id) = setup_child_frame_state().await?;
 
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -425,6 +428,9 @@ mod tests {
         state.subsystems().set_vault(Some(vault))?;
 
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -485,6 +491,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_adapter, state, tab_id) = setup_child_frame_state().await?;
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -527,6 +536,9 @@ mod tests {
     {
         let (_adapter, state, tab_id) = setup_child_frame_state().await?;
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -560,6 +572,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_adapter, state, tab_id) = setup_child_frame_state().await?;
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -743,6 +758,9 @@ mod tests {
             }
         }
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -950,6 +968,9 @@ mod tests {
             )?;
         }
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),

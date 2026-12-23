@@ -32,6 +32,9 @@ pub async fn dispatch_browser_capability<A: EngineAdapter + 'static>(
     params: &Value,
 ) -> Result<Value, HostError> {
     let ctx = InvocationContext {
+        session_id: axp_proto::SessionId("in-process".to_owned()),
+        job_id: axp_proto::JobId("in-process".to_owned()),
+        session_extensions: Arc::default(),
         workspace: None,
         cwd: None,
         effective_capabilities: CapabilitySet::default(),
