@@ -1,8 +1,121 @@
 //! Host tab reconciliation and overlay toggle helpers on [`ShellState`].
 
-use crate::model::{GlanceModal, ShellState, SidebarMode, SplitNode, TabItem};
+use std::collections::HashMap;
+
+use axp_browser_proto::{
+    BrokenSiteCategory, BrowserSettings, SettingsCategory, ShellControlCommand,
+};
+
+use crate::ai_drawer::AiDrawerState;
+use crate::chrome_permissions::PermissionQueue;
+use crate::context_menu::ContextMenuState;
+use crate::devtools::DevToolsState;
+use crate::internal_pages::SyncSettingsUiState;
+use crate::model::{
+    FindBarState, GlanceModal, OmniboxState, ProfileContainer, ProfileMeta, ShellState,
+    SidebarMode, SplitNode, TabItem, ThemeMode, Workspace,
+};
+use crate::palette::CommandPalette;
+use crate::tokens::{ProfileSwitcherState, derive_initials, derive_tint_rgb};
 
 impl ShellState {
+    /// Create a host-backed [`ShellState`] for the `"default"` profile with zero fabricated tabs.
+    #[must_use]
+    pub fn new_host_backed() -> Self {
+        Self::new_host_backed_for_profile("default")
+    }
+
+    /// Create a host-backed [`ShellState`] for `profile_id` with zero fabricated tabs.
+    ///
+    /// Tab creation and closure emit [`ShellControlCommand`] requests via
+    /// [`Self::drain_control_commands`] and await authoritative updates from
+    /// [`Self::reconcile_host_tabs`] / [`Self::apply_host_tab_sync`].
+    #[must_use]
+    pub fn new_host_backed_for_profile(profile_id: &str) -> Self {
+        let settings = BrowserSettings {
+            onboarding_completed: true,
+            ..BrowserSettings::default()
+        };
+        let accent_rgb = settings.accent_rgb;
+        let workspace = Workspace {
+            id: "main".to_owned(),
+            name: "Main".to_owned(),
+            tabs: Vec::new(),
+            active_tab_id: None,
+            split_layout: None,
+        };
+        let profile = ProfileContainer {
+            meta: ProfileMeta {
+                id: profile_id.to_owned(),
+                display_name: profile_id.to_owned(),
+                initials: derive_initials(profile_id),
+                accent_rgb,
+                tint_rgb: derive_tint_rgb(accent_rgb),
+                is_ephemeral: false,
+            },
+            workspaces: vec![workspace],
+            active_workspace_id: "main".to_owned(),
+        };
+        let mut state = Self {
+            profiles: vec![profile],
+            active_profile_id: profile_id.to_owned(),
+            sidebar_mode: SidebarMode::default(),
+            theme_mode: ThemeMode::default(),
+            omnibox: OmniboxState::default(),
+            find_bar: FindBarState::default(),
+            devtools: DevToolsState::default(),
+            command_palette: CommandPalette::default(),
+            glance: None,
+            profile_switcher: ProfileSwitcherState::default(),
+            settings,
+            data_dir: None,
+            active_settings_category: SettingsCategory::Appearance,
+            custom_rule_input: String::new(),
+            custom_rule_editor_focused: false,
+            scroll_offsets: HashMap::new(),
+            bookmarks: Vec::new(),
+            history: Vec::new(),
+            downloads: Vec::new(),
+            saved_logins: Vec::new(),
+            extensions: Vec::new(),
+            ai_drawer: AiDrawerState::new(),
+            sync_ui: SyncSettingsUiState::default(),
+            context_menu: ContextMenuState::default(),
+            permissions: PermissionQueue::new(),
+            autoplay_blocked: None,
+            stored_permissions: Vec::new(),
+            crash_reports: Vec::new(),
+            report_site_category: BrokenSiteCategory::Layout,
+            report_site_url: None,
+            update_ready: None,
+            host_backed: true,
+            pending_control_commands: Vec::new(),
+            next_tab_id: 0,
+        };
+        state.sync_from_settings();
+        state
+    }
+
+    /// Return `true` when this state defers tab ID allocation and lifecycle mutations to the host.
+    #[must_use]
+    pub const fn is_host_backed(&self) -> bool {
+        self.host_backed
+    }
+
+    /// Drain pending [`ShellControlCommand`] requests emitted in host-backed mode.
+    pub fn drain_control_commands(&mut self) -> Vec<ShellControlCommand> {
+        std::mem::take(&mut self.pending_control_commands)
+    }
+
+    /// Reconcile displayed tabs with authoritative host tabs without emitting echo commands.
+    pub fn reconcile_host_tabs(
+        &mut self,
+        tabs: &[(u64, String, String)],
+        active_tab_id: Option<u64>,
+    ) {
+        self.apply_host_tab_sync(tabs, active_tab_id);
+    }
+
     /// Reconcile displayed tabs with authoritative host tabs without emitting echo commands.
     pub fn apply_host_tab_sync(
         &mut self,
@@ -101,5 +214,43 @@ impl ShellState {
             SidebarMode::AutoHide => SidebarMode::TopTabStrip,
         };
         self.sidebar_mode
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_backed_state_never_mints_local_tab_ids() {
+        let mut state = ShellState::new_host_backed();
+        assert!(state.is_host_backed());
+        let ws = state.active_workspace().expect("main workspace");
+        assert!(ws.tabs.is_empty());
+        assert_eq!(ws.active_tab_id, None);
+        assert_eq!(ws.split_layout, None);
+
+        let pending_id = state.open_tab("Ignored", "https://example.com");
+        assert_eq!(pending_id, 0);
+        assert!(state.active_workspace().expect("ws").tabs.is_empty());
+        assert_eq!(
+            state.drain_control_commands(),
+            vec![ShellControlCommand::CreateTab {
+                url: Some("https://example.com".to_owned()),
+            }]
+        );
+
+        assert!(!state.close_tab(42));
+        assert_eq!(
+            state.drain_control_commands(),
+            vec![ShellControlCommand::CloseTab { tab_id: 42 }]
+        );
+
+        state.reconcile_host_tabs(
+            &[(42, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(42),
+        );
+        assert_eq!(state.active_tab().map(|t| t.tab_id), Some(42));
+        assert_eq!(state.omnibox.text, "https://example.com");
     }
 }

@@ -310,7 +310,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             }
         }
         if clear_history {
-            let daily = self.state.daily_store();
+            let daily = self.state.persistent_store();
             daily
                 .store()
                 .clear_history()

@@ -183,6 +183,9 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
                 &nav.url,
             )
             .await;
+        self.state
+            .refresh_devtools_snapshot(tab_id, nav.frame_id)
+            .await;
         self.record_history_visit(&nav.url, None);
         let result = NavCommandResult {
             tab_id,

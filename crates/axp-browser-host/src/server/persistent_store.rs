@@ -1,6 +1,6 @@
-//! Handle wrapping the daily-driver [`BrowserStore`] with monotonic revision and ID counters.
+//! Handle wrapping the persistent [`BrowserStore`] with monotonic revision and ID counters.
 
-#![allow(dead_code)] // QUARANTINED Phase B1: retained until Wave 2/4/5 wiring.
+#![allow(dead_code)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,13 +15,13 @@ const HOST_REV_KEY: &str = "__axp_host_rev";
 
 /// Shared handle providing revision tracking, monotonic IDs, and state snapshots
 /// over the daily-driver [`BrowserStore`].
-pub struct DailyStoreHandle {
+pub struct PersistentStoreHandle {
     store: Arc<BrowserStore>,
     revision: AtomicU64,
     id_seq: AtomicU64,
 }
 
-impl DailyStoreHandle {
+impl PersistentStoreHandle {
     /// Wrap an existing durable [`BrowserStore`], or open an in-memory fallback.
     pub fn new(durable: Option<Arc<BrowserStore>>) -> Result<Self, HostError> {
         let store = match durable {

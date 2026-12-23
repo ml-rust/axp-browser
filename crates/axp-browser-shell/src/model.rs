@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use axp_browser_proto::{
-    BrokenSiteCategory, BrowserSettings, CrashReport, ExtensionEntry, SettingsCategory, WELCOME_URL,
+    BrokenSiteCategory, BrowserSettings, CrashReport, ExtensionEntry, SettingsCategory,
+    ShellControlCommand, WELCOME_URL,
 };
 
 use crate::{
@@ -414,7 +415,9 @@ pub struct ShellState {
     pub report_site_url: Option<String>,
     /// Available update notification `(version, channel)` received from host.
     pub update_ready: Option<(String, String)>,
-    next_tab_id: u64,
+    pub(crate) host_backed: bool,
+    pub(crate) pending_control_commands: Vec<ShellControlCommand>,
+    pub(crate) next_tab_id: u64,
 }
 
 impl ShellState {
@@ -505,6 +508,8 @@ impl ShellState {
             report_site_category: BrokenSiteCategory::Layout,
             report_site_url: None,
             update_ready: None,
+            host_backed: false,
+            pending_control_commands: Vec::new(),
             next_tab_id: 2,
         };
         state.sync_from_settings();
@@ -608,7 +613,17 @@ impl ShellState {
     }
 
     /// Open a new tab in the active workspace and focus it.
+    ///
+    /// In host-backed mode, emits [`ShellControlCommand::CreateTab`] without minting a local tab
+    /// identifier and returns `0` until the host reconciles tabs via `apply_host_tab_sync`.
     pub fn open_tab(&mut self, title: &str, url: &str) -> u64 {
+        if self.host_backed {
+            self.pending_control_commands
+                .push(ShellControlCommand::CreateTab {
+                    url: (!url.is_empty()).then(|| url.to_owned()),
+                });
+            return 0;
+        }
         let tab_id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.saturating_add(1);
         let item = TabItem {
@@ -631,7 +646,15 @@ impl ShellState {
     }
 
     /// Close a tab by ID in the active workspace and update split layout / active tab.
+    ///
+    /// In host-backed mode, emits [`ShellControlCommand::CloseTab`] and returns `false` until the
+    /// host confirms removal via `apply_host_tab_sync`.
     pub fn close_tab(&mut self, tab_id: u64) -> bool {
+        if self.host_backed {
+            self.pending_control_commands
+                .push(ShellControlCommand::CloseTab { tab_id });
+            return false;
+        }
         let next_url = {
             let Some(ws) = self.active_workspace_mut() else {
                 return false;
@@ -666,6 +689,15 @@ impl ShellState {
 
     /// Split the active tab pane along `axis`, creating a new tab inside the new pane.
     pub fn split_active_tab(&mut self, axis: SplitAxis, url: &str) -> Result<u64, ShellError> {
+        if self.host_backed {
+            self.pending_control_commands
+                .push(ShellControlCommand::CreateTab {
+                    url: (!url.is_empty()).then(|| url.to_owned()),
+                });
+            return Err(ShellError::InvalidState(
+                "host-backed split awaits host tab creation".to_owned(),
+            ));
+        }
         let active_id = self
             .active_workspace()
             .and_then(|ws| ws.active_tab_id)

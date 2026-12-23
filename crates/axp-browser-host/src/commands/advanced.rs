@@ -80,10 +80,14 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
             .state
             .get_snapshot(tab_id)
             .ok_or(HostError::UnknownTab(tab_id))?;
-        self.state
+        let snapshot = self
+            .state
             .adapter()
             .query_devtools(snap.root_frame_id)
-            .await
+            .await?;
+        self.state
+            .record_devtools_snapshot(tab_id, snapshot.clone());
+        Ok(snapshot)
     }
 
     /// Return a real-time [`DiagnosticsSummary`] from authoritative host state.

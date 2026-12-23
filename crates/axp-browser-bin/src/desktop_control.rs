@@ -9,7 +9,7 @@ use axp_browser_proto::{DevToolsPerfMetrics, DevToolsSnapshot, ShellControlComma
 
 use crate::desktop::{DESKTOP_WINDOW_ID, active_tab_frame};
 use crate::desktop_downloads::{self, DesktopDownloads};
-use crate::desktop_permissions::{self, DesktopPermissions};
+use crate::desktop_permissions;
 use crate::desktop_transport::DesktopSidebandSession;
 
 /// Borrowed context for handling a single [`ShellControlCommand`] in the desktop host loop.
@@ -18,7 +18,6 @@ pub(crate) struct DesktopControlCtx<'a> {
     pub(crate) server: &'a mut DesktopSidebandSession,
     pub(crate) state: &'a BrowserServerState<SocketPairAdapter>,
     pub(crate) downloads: &'a DesktopDownloads,
-    pub(crate) permissions: &'a DesktopPermissions,
     pub(crate) apply_update_on_restart: &'a mut bool,
     pub(crate) size: (u32, u32),
     pub(crate) frame_seq: &'a mut u64,
@@ -104,10 +103,10 @@ pub(crate) async fn handle_viewer_input(
     let Some((tab_id, frame_id, url)) = active_tab_frame(state).await else {
         return Ok(());
     };
-    let outcome = match state.adapter().send_input(frame_id, wire_event).await {
+    let outcome = match state.commands().send_human_input(tab_id, wire_event).await {
         Ok(outcome) => outcome,
         Err(err) => {
-            eprintln!("axp-browser desktop: send_input failed: {err}");
+            eprintln!("axp-browser desktop: send_human_input failed: {err}");
             return Ok(());
         }
     };
@@ -136,8 +135,8 @@ pub(crate) async fn handle_desktop_control(
     if desktop_permissions::handle_permission_control(
         &command,
         ctx.profile_id,
-        &ctx.permissions.broker,
-        &ctx.permissions.coordinator,
+        ctx.state.permission_broker(),
+        ctx.state.prompt_coordinator(),
     ) {
         return Ok(());
     }
@@ -157,7 +156,7 @@ async fn handle_navigation_control(
             {
                 return Ok(None);
             }
-            ctx.permissions.coordinator.cancel_tab(tab_id, None);
+            ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
             let _ = navigate_and_push_frame(
                 ctx.server,
                 ctx.state,
@@ -170,7 +169,7 @@ async fn handle_navigation_control(
             Ok(None)
         }
         ShellControlCommand::Back { tab_id } => {
-            ctx.permissions.coordinator.cancel_tab(tab_id, None);
+            ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
             Ok(ctx
                 .state
                 .commands()
@@ -180,7 +179,7 @@ async fn handle_navigation_control(
                 .map(|n| (n.frame_id, n.url)))
         }
         ShellControlCommand::Forward { tab_id } => {
-            ctx.permissions.coordinator.cancel_tab(tab_id, None);
+            ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
             Ok(ctx
                 .state
                 .commands()
@@ -190,7 +189,7 @@ async fn handle_navigation_control(
                 .map(|n| (n.frame_id, n.url)))
         }
         ShellControlCommand::Reload { tab_id } => {
-            ctx.permissions.coordinator.cancel_tab(tab_id, None);
+            ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
             Ok(ctx
                 .state
                 .commands()
@@ -225,7 +224,7 @@ async fn handle_tab_lifecycle_control(
                 .map(|t| (t.frame_id, t.url))
         }
         ShellControlCommand::CloseTab { tab_id } => {
-            ctx.permissions.coordinator.cancel_tab(tab_id, None);
+            ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
             let closed = ctx
                 .state
                 .commands()

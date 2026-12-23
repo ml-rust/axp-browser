@@ -7,6 +7,7 @@ mod downloads;
 mod envelope;
 mod groups_workspaces;
 mod idempotency;
+mod interaction;
 mod navigation;
 mod permissions;
 mod presentation;

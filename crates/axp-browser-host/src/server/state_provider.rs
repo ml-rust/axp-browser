@@ -148,10 +148,30 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
                 "profile_id": snap.profile_id,
                 "sandbox": sandbox_report_json(self.state.sandbox_report()),
             }),
-            "console" | "network" => json!({
-                "tab_id": snap.tab_id,
-                "entries": [],
-            }),
+            "console" => {
+                let (entries, updated_at_revision) = match self.state.get_devtools_snapshot(tab_id)
+                {
+                    Some((dev, rev)) => (json!(dev.console), rev),
+                    None => (json!([]), snap.revision),
+                };
+                json!({
+                    "tab_id": snap.tab_id,
+                    "updated_at_revision": updated_at_revision,
+                    "entries": entries,
+                })
+            }
+            "network" => {
+                let (entries, updated_at_revision) = match self.state.get_devtools_snapshot(tab_id)
+                {
+                    Some((dev, rev)) => (json!(dev.network), rev),
+                    None => (json!([]), snap.revision),
+                };
+                json!({
+                    "tab_id": snap.tab_id,
+                    "updated_at_revision": updated_at_revision,
+                    "entries": entries,
+                })
+            }
             _ => return None,
         };
         Some(StateEntry::new(

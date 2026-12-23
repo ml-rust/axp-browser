@@ -1,24 +1,29 @@
 //! Behavioural fault-injection regression suite (§14.2) and
-//! `OPERATION_REGISTRY` ↔ `BROWSER_CAPABILITIES` 1:1 consistency check.
+//! `OPERATION_REGISTRY` ↔ `BROWSER_CAPABILITIES` ↔ `operation-ledger.json` 1:1 check.
 //!
 //! Each `fi*` test constructs a clean verifier (`verify_*`) asserting the
 //! real contract returns `Ok(())` while a deliberately defective double
 //! returns `Err(...)`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axp_browser_host::{
-    ActorContext, BROWSER_CAPABILITIES, BrowserServerOptions, BrowserServerState,
-    BrowserStateProvider, EngineAdapter, ExecOptions, InProcessTestAdapter, OPERATION_REGISTRY,
-    PresentationMode, build_browser_provider, dispatch_browser_capability,
+    ActRequest, ActionResult, ActorContext, BROWSER_CAPABILITIES, BrowserServerOptions,
+    BrowserServerState, BrowserStateProvider, CaptureResult, EngineAdapter, ExecOptions, HostError,
+    InProcessTestAdapter, InputResult, NavigatedState, OPERATION_REGISTRY, SettledState,
+    WatermarkState, build_browser_provider, dispatch_browser_capability,
 };
-use axp_browser_store::{BrowserStore, StoredBookmark};
+use axp_browser_ipc::{WireInputEvent, WireNodeRef, WireObservation, WireRect};
+use axp_browser_present::{
+    DamageRect, SensitiveReason, SensitiveRect, crop_rgba, decode_rgba_png, mask_rgba_for_agent,
+};
+use axp_browser_proto::{ControlOwner, DevToolsSnapshot};
 use axp_core::{Provider, StateProvider};
 use ring::digest::{SHA256, digest};
-use serde_json::json;
+use serde_json::{Value, json};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -83,27 +88,222 @@ fn quadrant_rgba(w: u32, h: u32, tl: [u8; 4], tr: [u8; 4], bl: [u8; 4], br: [u8;
     out
 }
 
-fn verify_tab_backed_by_engine(
-    tab_ids_in_metadata: &[u64],
-    live_engine_frames: &BTreeSet<u64>,
-    tab_to_frame: &BTreeMap<u64, u64>,
-) -> Result<(), &'static str> {
-    for tab_id in tab_ids_in_metadata {
-        let frame_id = tab_to_frame
-            .get(tab_id)
-            .ok_or("tab record has no engine frame binding")?;
-        if !live_engine_frames.contains(frame_id) {
-            return Err("tab record references a missing engine frame");
+#[derive(Debug, Clone, Copy)]
+enum FaultyCaptureMode {
+    PassThrough,
+    Minimal1x1,
+    ConstantColor,
+    MultiRegionWithSecret,
+}
+
+/// Configurable defective `EngineAdapter` wrapper over `InProcessTestAdapter`.
+struct FaultyEngineAdapter {
+    inner: InProcessTestAdapter,
+    drop_open_from_engine: bool,
+    freeze_nav_epoch: bool,
+    capture_mode: FaultyCaptureMode,
+    ghost_frame_seq: AtomicU64,
+}
+
+impl FaultyEngineAdapter {
+    fn new(
+        drop_open_from_engine: bool,
+        freeze_nav_epoch: bool,
+        capture_mode: FaultyCaptureMode,
+    ) -> Self {
+        Self {
+            inner: InProcessTestAdapter::new(),
+            drop_open_from_engine,
+            freeze_nav_epoch,
+            capture_mode,
+            ghost_frame_seq: AtomicU64::new(900_000),
         }
+    }
+}
+
+impl EngineAdapter for FaultyEngineAdapter {
+    async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
+        if self.drop_open_from_engine {
+            let frame_id = self.ghost_frame_seq.fetch_add(1, Ordering::Relaxed);
+            return Ok(NavigatedState {
+                tab_id,
+                frame_id,
+                origin_id: 1,
+                document_epoch: 1,
+                url: url.to_owned(),
+            });
+        }
+        self.inner.open_url(tab_id, url).await
+    }
+
+    async fn navigate(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        url: &str,
+    ) -> Result<NavigatedState, HostError> {
+        let prev_epoch = self
+            .inner
+            .watermark(frame_id)
+            .await
+            .ok()
+            .map(|w| w.document_epoch);
+        let mut nav = self.inner.navigate(tab_id, frame_id, url).await?;
+        if self.freeze_nav_epoch
+            && let Some(epoch) = prev_epoch
+        {
+            nav.document_epoch = epoch;
+        }
+        Ok(nav)
+    }
+
+    async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
+        self.inner.watermark(frame_id).await
+    }
+
+    async fn wait_settled(
+        &self,
+        frame_id: u64,
+        quiet_window_ms: u64,
+        max_wait_ms: u64,
+    ) -> Result<SettledState, HostError> {
+        self.inner
+            .wait_settled(frame_id, quiet_window_ms, max_wait_ms)
+            .await
+    }
+
+    async fn observe(
+        &self,
+        frame_id: u64,
+        since_cursor: Option<u64>,
+        max_nodes: u32,
+    ) -> Result<WireObservation, HostError> {
+        self.inner.observe(frame_id, since_cursor, max_nodes).await
+    }
+
+    async fn find(
+        &self,
+        frame_id: u64,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<WireNodeRef>, HostError> {
+        self.inner.find(frame_id, query, limit).await
+    }
+
+    async fn act(&self, request: ActRequest) -> Result<ActionResult, HostError> {
+        self.inner.act(request).await
+    }
+
+    async fn send_input(
+        &self,
+        frame_id: u64,
+        event: WireInputEvent,
+    ) -> Result<InputResult, HostError> {
+        self.inner.send_input(frame_id, event).await
+    }
+
+    async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
+        self.inner.push_control_generation(control_generation).await
+    }
+
+    async fn capture(
+        &self,
+        frame_id: u64,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<CaptureResult, HostError> {
+        match self.capture_mode {
+            FaultyCaptureMode::PassThrough => {
+                self.inner.capture(frame_id, max_width, max_height).await
+            }
+            FaultyCaptureMode::Minimal1x1 => Ok(CaptureResult {
+                width: 1,
+                height: 1,
+                rgba: vec![255, 255, 255, 255],
+                sensitive_rects: Vec::new(),
+            }),
+            FaultyCaptureMode::ConstantColor => Ok(CaptureResult {
+                width: 16,
+                height: 16,
+                rgba: solid_rgba(16, 16, [42, 42, 42, 255]),
+                sensitive_rects: Vec::new(),
+            }),
+            FaultyCaptureMode::MultiRegionWithSecret => {
+                let mut rgba = quadrant_rgba(
+                    16,
+                    16,
+                    [220, 40, 40, 255],
+                    [40, 200, 40, 255],
+                    [40, 40, 220, 255],
+                    [230, 200, 40, 255],
+                );
+                let secret = [255, 0, 128, 255];
+                for y in 2..6 {
+                    for x in 2..8 {
+                        let idx = (y * 16 + x) * 4;
+                        rgba[idx..idx + 4].copy_from_slice(&secret);
+                    }
+                }
+                Ok(CaptureResult {
+                    width: 16,
+                    height: 16,
+                    rgba,
+                    sensitive_rects: vec![WireRect {
+                        x: 2,
+                        y: 2,
+                        width: 6,
+                        height: 4,
+                    }],
+                })
+            }
+        }
+    }
+
+    async fn query_devtools(&self, frame_id: u64) -> Result<DevToolsSnapshot, HostError> {
+        self.inner.query_devtools(frame_id).await
+    }
+
+    async fn close(&self, tab_id: u64) -> Result<(), HostError> {
+        self.inner.close(tab_id).await
+    }
+}
+
+async fn verify_state_coherence<A: EngineAdapter + 'static>(
+    provider: &BrowserStateProvider<A>,
+    adapter: &A,
+    tab_id: u64,
+    expected_frame_id: u64,
+    expected_url: &str,
+) -> Result<(), &'static str> {
+    let entry = provider
+        .read("state://browser/tabs")
+        .ok_or("state://browser/tabs missing from BrowserStateProvider")?;
+    let tabs = entry.value["tabs"]
+        .as_array()
+        .ok_or("state://browser/tabs payload missing tabs array")?;
+    let row = tabs
+        .iter()
+        .find(|row| row["tab_id"].as_u64() == Some(tab_id))
+        .ok_or("tab missing from BrowserStateProvider snapshot")?;
+    if row["url"].as_str() != Some(expected_url) {
+        return Err("BrowserStateProvider returned stale tab URL");
+    }
+    let wm = adapter
+        .watermark(expected_frame_id)
+        .await
+        .map_err(|_| "tab record references a frame missing from EngineAdapter")?;
+    if wm.frame_id != expected_frame_id {
+        return Err("EngineAdapter watermark frame_id mismatch");
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn fi01_catches_metadata_only_tab_creation() -> TestResult {
-    let adapter = Arc::new(InProcessTestAdapter::new());
-    let state = make_state_with_adapter(Arc::clone(&adapter))?;
-    let created = state
+    let real_adapter = Arc::new(InProcessTestAdapter::new());
+    let real_state = make_state_with_adapter(Arc::clone(&real_adapter))?;
+    let real_provider = BrowserStateProvider::new(Arc::clone(&real_state));
+    let created = real_state
         .commands()
         .create_tab(
             &ActorContext::Human,
@@ -113,82 +313,218 @@ async fn fi01_catches_metadata_only_tab_creation() -> TestResult {
             &ExecOptions::default(),
         )
         .await?;
-    let wm = adapter.watermark(created.frame_id).await?;
-    let mut live_frames = BTreeSet::new();
-    live_frames.insert(wm.frame_id);
-    let mut mapping = BTreeMap::new();
-    mapping.insert(created.tab_id, created.frame_id);
-    assert!(verify_tab_backed_by_engine(&[created.tab_id], &live_frames, &mapping).is_ok());
+    assert!(
+        verify_state_coherence(
+            &real_provider,
+            real_adapter.as_ref(),
+            created.tab_id,
+            created.frame_id,
+            "https://example.com/fi01",
+        )
+        .await
+        .is_ok()
+    );
 
-    let fake_tab_id = 9999;
-    let err = verify_tab_backed_by_engine(&[created.tab_id, fake_tab_id], &live_frames, &mapping);
-    assert!(err.is_err(), "metadata-only tab must be caught");
+    // Shadow/disconnected handler mutates metadata without opening a live engine frame.
+    let faulty_adapter = Arc::new(FaultyEngineAdapter::new(
+        true,
+        false,
+        FaultyCaptureMode::PassThrough,
+    ));
+    let faulty_state = make_state_with_adapter(Arc::clone(&faulty_adapter))?;
+    let faulty_provider = BrowserStateProvider::new(Arc::clone(&faulty_state));
+    let ghost = faulty_state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            1,
+            None,
+            "https://example.com/ghost",
+            &ExecOptions::default(),
+        )
+        .await?;
+    assert!(
+        verify_state_coherence(
+            &faulty_provider,
+            faulty_adapter.as_ref(),
+            ghost.tab_id,
+            ghost.frame_id,
+            "https://example.com/ghost",
+        )
+        .await
+        .is_err(),
+        "disconnected adapter failing to back tab in engine must fail coherence"
+    );
+
+    // Unmutated BrowserStateProvider snapshot (shadow tab id never committed) must also fail.
+    assert!(
+        verify_state_coherence(
+            &real_provider,
+            real_adapter.as_ref(),
+            created.tab_id + 9_999,
+            created.frame_id,
+            "https://example.com/fi01",
+        )
+        .await
+        .is_err(),
+        "shadow tab missing from BrowserStateProvider must fail coherence"
+    );
     Ok(())
 }
 
-fn verify_nav_updates_document(
+struct NavRevisionCheck<'a> {
     prev_epoch: u64,
     next_epoch: u64,
-    prev_url: &str,
-    next_url: &str,
-    expected_marker: &str,
-    observed_text: &str,
-) -> Result<(), &'static str> {
-    if prev_url == next_url {
+    prev_url: &'a str,
+    next_url: &'a str,
+    rev_before: u64,
+    rev_after_open: u64,
+    rev_after_nav: u64,
+    rev_after_close: u64,
+    uri_rev_before: u64,
+    uri_rev_after_open: u64,
+    uri_rev_after_nav: u64,
+    uri_rev_after_close: u64,
+}
+
+struct NavRevisionSample {
+    prev_epoch: u64,
+    next_epoch: u64,
+    prev_url: String,
+    next_url: String,
+    rev_before: u64,
+    rev_after_open: u64,
+    rev_after_nav: u64,
+    rev_after_close: u64,
+    uri_rev_before: u64,
+    uri_rev_after_open: u64,
+    uri_rev_after_nav: u64,
+    uri_rev_after_close: u64,
+    closed_revision: u64,
+}
+
+impl NavRevisionSample {
+    fn as_check(&self) -> NavRevisionCheck<'_> {
+        NavRevisionCheck {
+            prev_epoch: self.prev_epoch,
+            next_epoch: self.next_epoch,
+            prev_url: &self.prev_url,
+            next_url: &self.next_url,
+            rev_before: self.rev_before,
+            rev_after_open: self.rev_after_open,
+            rev_after_nav: self.rev_after_nav,
+            rev_after_close: self.rev_after_close,
+            uri_rev_before: self.uri_rev_before,
+            uri_rev_after_open: self.uri_rev_after_open,
+            uri_rev_after_nav: self.uri_rev_after_nav,
+            uri_rev_after_close: self.uri_rev_after_close,
+        }
+    }
+}
+
+fn verify_nav_and_revision_monotonic(check: &NavRevisionCheck<'_>) -> Result<(), &'static str> {
+    if check.prev_url == check.next_url {
         return Err("navigation did not change URL");
     }
-    if next_epoch <= prev_epoch {
+    if check.next_epoch <= check.prev_epoch {
         return Err("navigation did not advance document epoch");
     }
-    if !observed_text.contains(expected_marker) {
-        return Err("observed DOM lacks post-navigation marker");
+    if !(check.rev_before < check.rev_after_open
+        && check.rev_after_open < check.rev_after_nav
+        && check.rev_after_nav < check.rev_after_close)
+    {
+        return Err("BrowserServerState::revision did not strictly increase across open/nav/close");
+    }
+    if !(check.uri_rev_before < check.uri_rev_after_open
+        && check.uri_rev_after_open < check.uri_rev_after_nav
+        && check.uri_rev_after_nav < check.uri_rev_after_close)
+    {
+        return Err("per-URI revision did not strictly increase across open/nav/close");
     }
     Ok(())
 }
 
-#[tokio::test]
-async fn fi02_catches_nav_without_document_change() -> TestResult {
-    let adapter = Arc::new(InProcessTestAdapter::new());
-    let state = make_state_with_adapter(Arc::clone(&adapter))?;
+async fn run_nav_revision_cycle<A: EngineAdapter>(
+    state: &BrowserServerState<A>,
+    tabs_uri: &str,
+) -> TestResult<NavRevisionSample> {
+    let actor = ActorContext::Agent { session_id: 2 };
+    let rev_before = state.revision();
+    let uri_rev_before = state.uri_revision(tabs_uri);
     let tab = state
         .commands()
         .create_tab(
-            &ActorContext::Agent { session_id: 2 },
+            &actor,
             1,
             None,
             "https://example.com/start",
             &ExecOptions::default(),
         )
         .await?;
+    let rev_after_open = state.revision();
+    let uri_rev_after_open = state.uri_revision(tabs_uri);
     let nav = state
         .commands()
         .navigate(
-            &ActorContext::Agent { session_id: 2 },
+            &actor,
             tab.tab_id,
             "https://example.com/next-nonce-42",
             &ExecOptions::default(),
         )
         .await?;
+    let rev_after_nav = state.revision();
+    let uri_rev_after_nav = state.uri_revision(tabs_uri);
+    let closed = state
+        .commands()
+        .close_tab(&actor, tab.tab_id, &ExecOptions::default())
+        .await?;
+    let rev_after_close = state.revision();
+    let uri_rev_after_close = state.uri_revision(tabs_uri);
+    Ok(NavRevisionSample {
+        prev_epoch: tab.document_epoch,
+        next_epoch: nav.document_epoch,
+        prev_url: tab.url,
+        next_url: nav.url,
+        rev_before,
+        rev_after_open,
+        rev_after_nav,
+        rev_after_close,
+        uri_rev_before,
+        uri_rev_after_open,
+        uri_rev_after_nav,
+        uri_rev_after_close,
+        closed_revision: closed.revision,
+    })
+}
+
+#[tokio::test]
+async fn fi02_catches_nav_without_document_change() -> TestResult {
+    const TABS_URI: &str = "state://browser/tabs";
+    let real_state = make_state()?;
+    let real_sample = run_nav_revision_cycle(&real_state, TABS_URI).await?;
+    assert_eq!(real_sample.closed_revision, real_sample.rev_after_close);
+    assert!(verify_nav_and_revision_monotonic(&real_sample.as_check()).is_ok());
+
+    // Defective adapter freezes document_epoch across navigation.
+    let faulty_adapter = Arc::new(FaultyEngineAdapter::new(
+        false,
+        true,
+        FaultyCaptureMode::PassThrough,
+    ));
+    let faulty_state = make_state_with_adapter(faulty_adapter)?;
+    let faulty_sample = run_nav_revision_cycle(&faulty_state, TABS_URI).await?;
     assert!(
-        verify_nav_updates_document(
-            tab.document_epoch,
-            nav.document_epoch,
-            &tab.url,
-            &nav.url,
-            "nonce-42",
-            "page content nonce-42",
-        )
-        .is_ok()
+        verify_nav_and_revision_monotonic(&faulty_sample.as_check()).is_err(),
+        "frozen document_epoch across navigate must fail monotonicity check"
     );
-    let err = verify_nav_updates_document(
-        tab.document_epoch,
-        tab.document_epoch,
-        &tab.url,
-        "https://example.com/next-nonce-42",
-        "nonce-42",
-        "stale start page",
+
+    // Dropped revision increment after close must also fail monotonicity check.
+    let mut dropped_close = real_sample.as_check();
+    dropped_close.rev_after_close = dropped_close.rev_after_nav;
+    assert!(
+        verify_nav_and_revision_monotonic(&dropped_close).is_err(),
+        "dropped revision increment after close must be caught"
     );
-    assert!(err.is_err(), "stale DOM after nav must be caught");
     Ok(())
 }
 
@@ -240,100 +576,224 @@ async fn fi03_catches_close_retaining_live_tab() -> TestResult {
     Ok(())
 }
 
-fn verify_cross_surface_tab_parity(
-    gui_tabs: &BTreeSet<u64>,
-    axp_tabs: &BTreeSet<u64>,
-) -> Result<(), &'static str> {
-    if gui_tabs != axp_tabs {
-        return Err("GUI and AXP tab registries diverged");
+fn verify_capture_png_non_synthetic(png_bytes: &[u8]) -> Result<(), &'static str> {
+    let (width, height, rgba) =
+        decode_rgba_png(png_bytes).map_err(|_| "capture artifact is not a valid PNG")?;
+    if width <= 1 || height <= 1 {
+        return Err("synthetic 1x1 minimal PNG capture rejected");
+    }
+    let chunks = rgba.as_chunks::<4>().0;
+    let first = chunks.first().copied().ok_or("empty decoded RGBA buffer")?;
+    let distinct_pixels = chunks.iter().filter(|px| **px != first).count();
+    if distinct_pixels == 0 {
+        return Err("constant single-color synthetic PNG capture rejected");
     }
     Ok(())
 }
 
+async fn capture_png_artifact_bytes<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+    tab_id: u64,
+) -> TestResult<Vec<u8>> {
+    let cap = dispatch_browser_capability(
+        state,
+        "browser.capture",
+        &json!({ "tab_id": tab_id, "format": "png" }),
+    )
+    .await?;
+    let artifact_id = cap["artifact"]["artifact_id"]
+        .as_str()
+        .ok_or("capture missing artifact.artifact_id")?;
+    let stored = state
+        .artifact_store()
+        .get(artifact_id)
+        .ok_or("capture artifact missing from ArtifactStore")?;
+    Ok(stored.data.to_vec())
+}
+
 #[tokio::test]
-async fn fi04_catches_separate_gui_and_axp_tab_registries() -> TestResult {
-    let state = make_state()?;
-    let provider = BrowserStateProvider::new(Arc::clone(&state));
-    let human_tab = state
-        .commands()
-        .create_tab(
-            &ActorContext::Human,
-            1,
-            None,
-            "https://example.com/human",
-            &ExecOptions::default(),
-        )
-        .await?;
-    let agent_tab = state
+async fn fi04_catches_synthetic_minimal_or_constant_png_capture() -> TestResult {
+    // Real multi-region capture through BrowserCommandService + browser.capture passes.
+    let multi_state = make_state_with_adapter(Arc::new(FaultyEngineAdapter::new(
+        false,
+        false,
+        FaultyCaptureMode::MultiRegionWithSecret,
+    )))?;
+    let multi_tab = multi_state
         .commands()
         .create_tab(
             &ActorContext::Agent { session_id: 4 },
             1,
             None,
-            "https://example.com/agent",
+            "https://example.com/multi",
             &ExecOptions::default(),
         )
         .await?;
-    let gui_tabs: BTreeSet<u64> = state
-        .commands()
-        .list_tabs(None)
-        .await
-        .into_iter()
-        .map(|t| t.tab_id)
-        .collect();
-    let entry = provider
-        .read("state://browser/tabs")
-        .ok_or("missing state://browser/tabs")?;
-    let axp_tabs: BTreeSet<u64> = entry.value["tabs"]
-        .as_array()
-        .ok_or("tabs array missing")?
-        .iter()
-        .filter_map(|t| t["tab_id"].as_u64())
-        .collect();
-    assert!(axp_tabs.contains(&human_tab.tab_id) && axp_tabs.contains(&agent_tab.tab_id));
-    assert!(verify_cross_surface_tab_parity(&gui_tabs, &axp_tabs).is_ok());
+    let real_png = capture_png_artifact_bytes(&multi_state, multi_tab.tab_id).await?;
+    assert!(verify_capture_png_non_synthetic(&real_png).is_ok());
 
-    let mut divergent = axp_tabs.clone();
-    divergent.insert(77_777);
-    assert!(verify_cross_surface_tab_parity(&gui_tabs, &divergent).is_err());
+    // Defective adapter returning 1x1 minimal PNG is rejected.
+    let min_state = make_state_with_adapter(Arc::new(FaultyEngineAdapter::new(
+        false,
+        false,
+        FaultyCaptureMode::Minimal1x1,
+    )))?;
+    let min_tab = min_state
+        .commands()
+        .create_tab(
+            &ActorContext::Agent { session_id: 4 },
+            1,
+            None,
+            "https://example.com/min",
+            &ExecOptions::default(),
+        )
+        .await?;
+    let min_png = capture_png_artifact_bytes(&min_state, min_tab.tab_id).await?;
+    assert!(
+        verify_capture_png_non_synthetic(&min_png).is_err(),
+        "1x1 minimal synthetic PNG must be rejected"
+    );
+
+    // Defective adapter returning constant single-color 16x16 PNG is rejected.
+    let const_state = make_state_with_adapter(Arc::new(FaultyEngineAdapter::new(
+        false,
+        false,
+        FaultyCaptureMode::ConstantColor,
+    )))?;
+    let const_tab = const_state
+        .commands()
+        .create_tab(
+            &ActorContext::Agent { session_id: 4 },
+            1,
+            None,
+            "https://example.com/const",
+            &ExecOptions::default(),
+        )
+        .await?;
+    let const_png = capture_png_artifact_bytes(&const_state, const_tab.tab_id).await?;
+    assert!(
+        verify_capture_png_non_synthetic(&const_png).is_err(),
+        "constant single-color synthetic PNG must be rejected"
+    );
     Ok(())
 }
 
-fn verify_viewport_bounds_updated(
-    initial: (u32, u32),
-    resized: (u32, u32),
-    reported_after_resize: (u32, u32),
+fn verify_sensitive_region_redacted(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    sensitive: &[SensitiveRect],
+    secret_pixel: [u8; 4],
 ) -> Result<(), &'static str> {
-    if initial == resized {
-        return Err("resize test requires distinct viewports");
-    }
-    if reported_after_resize != resized {
-        return Err("reported UI bounds did not reflect resize");
+    const REDACT_FILL: [u8; 4] = [0x18, 0x18, 0x18, 0xFF];
+    for entry in sensitive {
+        for y in entry.rect.y..entry.rect.y.saturating_add(entry.rect.height).min(height) {
+            for x in entry.rect.x..entry.rect.x.saturating_add(entry.rect.width).min(width) {
+                let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                let px = rgba.get(idx..idx + 4).ok_or("pixel out of bounds")?;
+                if px == secret_pixel {
+                    return Err("raw secret pixel leaked without redaction");
+                }
+                if px != REDACT_FILL {
+                    return Err("sensitive region does not contain redaction fill");
+                }
+            }
+        }
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn fi05_catches_fake_fixed_ui_bounds_after_resize() -> TestResult {
-    let state = make_state()?;
-    let a = state
-        .commands()
-        .attach_presentation(1, PresentationMode::OffscreenAttached, 1280, 800, "tok-1")
-        .await?;
-    let b = state
-        .commands()
-        .attach_presentation(1, PresentationMode::OffscreenAttached, 800, 600, "tok-2")
-        .await?;
+async fn fi05_catches_unredacted_sensitive_region_leak() -> TestResult {
+    let secret_pixel = [255, 0, 128, 255];
+    let bg_pixel = [240, 240, 240, 255];
+    let mut raw = solid_rgba(16, 16, bg_pixel);
+    for y in 2..6 {
+        for x in 2..8 {
+            let idx = (y * 16 + x) * 4;
+            raw[idx..idx + 4].copy_from_slice(&secret_pixel);
+        }
+    }
+    let sensitive = [SensitiveRect {
+        rect: DamageRect {
+            x: 2,
+            y: 2,
+            width: 6,
+            height: 4,
+        },
+        reason: SensitiveReason::PasswordInput,
+    }];
+
+    // Skipping mask_rgba_for_agent leaks the raw secret color into cropped output.
+    let (_, _, unredacted_crop) = crop_rgba(
+        16,
+        16,
+        &raw,
+        DamageRect {
+            x: 2,
+            y: 2,
+            width: 6,
+            height: 4,
+        },
+    )?;
+    let crop_rect = [SensitiveRect {
+        rect: DamageRect {
+            x: 0,
+            y: 0,
+            width: 6,
+            height: 4,
+        },
+        reason: SensitiveReason::PasswordInput,
+    }];
     assert!(
-        verify_viewport_bounds_updated(
-            (a.viewport_width, a.viewport_height),
-            (800, 600),
-            (b.viewport_width, b.viewport_height),
-        )
-        .is_ok()
+        verify_sensitive_region_redacted(6, 4, &unredacted_crop, &crop_rect, secret_pixel).is_err(),
+        "skipping mask_rgba_for_agent must leak raw secret pixel color"
     );
-    let err = verify_viewport_bounds_updated((1280, 800), (800, 600), (1280, 800));
-    assert!(err.is_err(), "fake fixed 1280x800 bounds must be caught");
+
+    // Calling mask_rgba_for_agent BEFORE crop replaces every masked pixel with redaction fill.
+    let mut redacted = raw.clone();
+    let masked_count = mask_rgba_for_agent(16, 16, &mut redacted, &sensitive)?;
+    assert_eq!(masked_count, 1);
+    assert!(verify_sensitive_region_redacted(16, 16, &redacted, &sensitive, secret_pixel).is_ok());
+    let (_, _, redacted_crop) = crop_rgba(
+        16,
+        16,
+        &redacted,
+        DamageRect {
+            x: 2,
+            y: 2,
+            width: 6,
+            height: 4,
+        },
+    )?;
+    assert!(
+        verify_sensitive_region_redacted(6, 4, &redacted_crop, &crop_rect, secret_pixel).is_ok()
+    );
+    assert_eq!(
+        &redacted[0..4],
+        &bg_pixel,
+        "unmasked pixels must stay intact"
+    );
+
+    // End-to-end check through browser.capture redacts sensitive_rects before PNG encode.
+    let state = make_state_with_adapter(Arc::new(FaultyEngineAdapter::new(
+        false,
+        false,
+        FaultyCaptureMode::MultiRegionWithSecret,
+    )))?;
+    let tab = state
+        .commands()
+        .create_tab(
+            &ActorContext::Agent { session_id: 5 },
+            1,
+            None,
+            "https://example.com/secret-form",
+            &ExecOptions::default(),
+        )
+        .await?;
+    let png = capture_png_artifact_bytes(&state, tab.tab_id).await?;
+    let (w, h, decoded) = decode_rgba_png(&png)?;
+    assert!(verify_sensitive_region_redacted(w, h, &decoded, &sensitive, secret_pixel).is_ok());
     Ok(())
 }
 
@@ -669,91 +1129,191 @@ async fn fi14_catches_duplicate_mutation_on_idempotency_key() -> TestResult {
     Ok(())
 }
 
-fn verify_bookmark_persisted_across_reopen(
-    expected_id: &str,
-    found_ids: &[String],
+fn verify_human_preemption_blocks_agent<T>(
+    owner: ControlOwner,
+    agent_result: &Result<T, HostError>,
 ) -> Result<(), &'static str> {
-    if !found_ids.iter().any(|id| id == expected_id) {
-        return Err("committed bookmark lost across store reopen");
-    }
-    Ok(())
-}
-
-#[test]
-fn fi15_catches_lost_persistence_across_reopen() -> TestResult {
-    let dir = unique_temp_dir("reopen");
-    std::fs::create_dir_all(&dir)?;
-    let db_path = dir.join("browser.redb");
-    {
-        let store = BrowserStore::open(&db_path)?;
-        store.save_bookmark(&StoredBookmark {
-            id: "bm-fi15".to_owned(),
-            title: "Durability".to_owned(),
-            url: "https://example.com/durable".to_owned(),
-            folder_id: None,
-            order: 0,
-            created_at_millis: 1,
-        })?;
-    }
-    let reopened = BrowserStore::open(&db_path)?;
-    let ids: Vec<String> = reopened
-        .list_bookmarks()?
-        .into_iter()
-        .map(|b| b.id)
-        .collect();
-    assert!(verify_bookmark_persisted_across_reopen("bm-fi15", &ids).is_ok());
-    assert!(verify_bookmark_persisted_across_reopen("bm-fi15", &[]).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(())
-}
-
-fn verify_offscreen_attached_and_synced(
-    mode: PresentationMode,
-    expected_tab_id: u64,
-    attached_tab_id: Option<u64>,
-) -> Result<(), &'static str> {
-    if mode != PresentationMode::OffscreenAttached {
-        return Err("offscreen presentation is disconnected");
-    }
-    if attached_tab_id != Some(expected_tab_id) {
-        return Err("offscreen presentation is out of sync with active tab");
+    if owner == ControlOwner::Human {
+        return match agent_result {
+            Err(HostError::HumanControlActive { .. }) => Ok(()),
+            Err(_) => Err("agent mutation rejected for wrong error instead of HumanControlActive"),
+            Ok(_) => Err("agent mutation succeeded while human holds priority"),
+        };
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn fi16_catches_disconnected_offscreen_presentation() -> TestResult {
+async fn fi15_catches_agent_mutation_during_human_preemption() -> TestResult {
     let state = make_state()?;
     let tab = state
         .commands()
         .create_tab(
-            &ActorContext::Human,
+            &ActorContext::Agent { session_id: 15 },
             1,
             None,
-            "https://example.com/offscreen",
+            "https://example.com/arbiter-start",
             &ExecOptions::default(),
         )
         .await?;
-    let attached = state
+    let before_snap = state
+        .get_snapshot(tab.tab_id)
+        .ok_or("missing tab snapshot before human input")?;
+    assert_eq!(before_snap.control_owner, ControlOwner::Agent);
+
+    // Human preempts the tab through real send_human_input -> ControlArbiter::request_human_control.
+    let _ = state
         .commands()
-        .attach_presentation(1, PresentationMode::OffscreenAttached, 1280, 720, "off-1")
+        .send_human_input(
+            tab.tab_id,
+            WireInputEvent::PointerDown {
+                x: 10,
+                y: 10,
+                button: 0,
+            },
+        )
         .await?;
-    assert!(
-        verify_offscreen_attached_and_synced(
-            state.commands().presentation_mode(),
+    let after_snap = state
+        .get_snapshot(tab.tab_id)
+        .ok_or("missing tab snapshot after human input")?;
+    assert_eq!(after_snap.control_owner, ControlOwner::Human);
+    assert!(after_snap.control_generation > before_snap.control_generation);
+
+    // Agent mutation without human yield must be rejected with HumanControlActive.
+    let agent_res = state
+        .commands()
+        .navigate(
+            &ActorContext::Agent { session_id: 15 },
             tab.tab_id,
-            attached.active_tab_id,
+            "https://example.com/agent-blocked",
+            &ExecOptions::default(),
         )
-        .is_ok()
+        .await;
+    assert!(verify_human_preemption_blocks_agent(after_snap.control_owner, &agent_res).is_ok());
+
+    // Human actor mutation succeeds while holding priority.
+    let human_res = state
+        .commands()
+        .navigate(
+            &ActorContext::Human,
+            tab.tab_id,
+            "https://example.com/human-allowed",
+            &ExecOptions::default(),
+        )
+        .await;
+    assert!(
+        human_res.is_ok(),
+        "human mutation must succeed during human control"
     );
-    let _ = state.commands().detach_presentation(1).await?;
+
+    // Simulate a bypassed arbiter check returning Ok while Human holds control.
     assert!(
-        verify_offscreen_attached_and_synced(
-            state.commands().presentation_mode(),
+        verify_human_preemption_blocks_agent(after_snap.control_owner, &human_res).is_err(),
+        "bypassed arbiter check allowing mutation under Human control must fail invariant"
+    );
+
+    // Releasing human control restores agent mutation eligibility.
+    let _ = state
+        .mutate_tab(tab.tab_id, |t| t.arbiter.release_human_control(false))
+        .await?;
+    let released_res = state
+        .commands()
+        .navigate(
+            &ActorContext::Agent { session_id: 15 },
             tab.tab_id,
-            attached.active_tab_id,
+            "https://example.com/agent-resumed",
+            &ExecOptions::default(),
         )
-        .is_err()
+        .await;
+    assert!(
+        released_res.is_ok(),
+        "agent must resume once human yields control"
+    );
+    Ok(())
+}
+
+fn verify_revision_conflict_rejected<T>(result: &Result<T, HostError>) -> Result<(), &'static str> {
+    match result {
+        Err(HostError::RevisionConflict { expected, actual }) if expected != actual => Ok(()),
+        Err(_) => Err("expected HostError::RevisionConflict"),
+        Ok(_) => Err("stale expected_revision write was accepted"),
+    }
+}
+
+#[tokio::test]
+async fn fi16_catches_stale_revision_conflict_and_duplicate_idempotency() -> TestResult {
+    let state = make_state()?;
+    let initial = state.commands().get_settings()?;
+    let initial_rev = initial.revision;
+
+    let first_opts = ExecOptions {
+        dry_run: false,
+        expected_revision: Some(initial_rev),
+        idempotency_key: Some("idem-fi16-zoom".to_owned()),
+    };
+    let first = state.commands().set_setting(
+        &ActorContext::Human,
+        "default_zoom",
+        json!(120),
+        &first_opts,
+    )?;
+    assert_eq!(first.value, json!(120));
+    let after_first = state.commands().get_settings()?;
+    assert_eq!(after_first.settings.default_zoom_percent, 120);
+    assert!(after_first.revision > initial_rev);
+
+    // Replaying the same idempotency_key at the current revision returns the exact prior outcome without bumping revision.
+    let replay_opts = ExecOptions {
+        dry_run: false,
+        expected_revision: Some(after_first.revision),
+        idempotency_key: Some("idem-fi16-zoom".to_owned()),
+    };
+    let replay = state.commands().set_setting(
+        &ActorContext::Human,
+        "default_zoom",
+        json!(120),
+        &replay_opts,
+    )?;
+    assert_eq!(replay, first);
+    assert_eq!(
+        state.commands().get_settings()?.revision,
+        after_first.revision
+    );
+
+    // Reusing the same idempotency_key with a different payload is rejected.
+    let mismatch = state.commands().set_setting(
+        &ActorContext::Human,
+        "default_zoom",
+        json!(140),
+        &replay_opts,
+    );
+    assert!(
+        mismatch.is_err(),
+        "idempotency key payload mismatch must fail"
+    );
+
+    // Stale expected_revision is rejected with HostError::RevisionConflict and leaves live state unchanged.
+    let stale_opts = ExecOptions {
+        dry_run: false,
+        expected_revision: Some(initial_rev),
+        idempotency_key: Some("idem-fi16-stale".to_owned()),
+    };
+    let stale_res = state.commands().set_setting(
+        &ActorContext::Human,
+        "default_zoom",
+        json!(140),
+        &stale_opts,
+    );
+    assert!(verify_revision_conflict_rejected(&stale_res).is_ok());
+    assert!(verify_revision_conflict_rejected(&Ok::<(), HostError>(())).is_err());
+    assert_eq!(
+        state
+            .commands()
+            .get_settings()?
+            .settings
+            .default_zoom_percent,
+        120,
+        "rejected stale write must not mutate settings"
     );
     Ok(())
 }
@@ -766,6 +1326,48 @@ fn registry_matches_browser_capabilities_1_to_1() -> TestResult {
     assert_eq!(
         reg_names, cap_names,
         "OPERATION_REGISTRY and BROWSER_CAPABILITIES must match 1:1"
+    );
+
+    let ledger_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.agents/plan/axp-native-repair/operation-ledger.json");
+    let ledger_text = std::fs::read_to_string(&ledger_path)?;
+    let ledger: Value = serde_json::from_str(&ledger_text)?;
+    let operations = ledger["operations"]
+        .as_array()
+        .ok_or("operation-ledger.json missing operations array")?;
+    let mut ledger_wired: BTreeSet<String> = BTreeSet::new();
+    for op in operations {
+        if op["axp_wired"].as_bool() == Some(true) {
+            assert_eq!(
+                op["status"].as_str(),
+                Some("axp_wired"),
+                "ledger op {} has axp_wired=true but status != axp_wired",
+                op["operation_id"]
+            );
+            let op_id = op["operation_id"]
+                .as_str()
+                .ok_or("axp_wired ledger operation missing string operation_id")?;
+            assert!(
+                ledger_wired.insert(op_id.to_owned()),
+                "duplicate axp_wired operation_id in ledger: {op_id}"
+            );
+            let entry_points = op["axp_entry_points"]
+                .as_array()
+                .ok_or("axp_wired ledger operation missing axp_entry_points array")?;
+            assert!(
+                entry_points.iter().any(|ep| ep.as_str() == Some(op_id)),
+                "axp_wired ledger operation {op_id} missing matching axp_entry_points entry"
+            );
+        }
+    }
+    let ledger_wired_refs: BTreeSet<&str> = ledger_wired.iter().map(String::as_str).collect();
+    assert_eq!(
+        ledger_wired_refs, reg_names,
+        "operation-ledger.json axp_wired operations and OPERATION_REGISTRY must match 1:1"
+    );
+    assert_eq!(
+        ledger_wired_refs, cap_names,
+        "operation-ledger.json axp_wired operations and BROWSER_CAPABILITIES must match 1:1"
     );
 
     let state = make_state()?;

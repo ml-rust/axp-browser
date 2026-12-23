@@ -1,54 +1,33 @@
-//! Site permission broker and prompt coordinator wiring for the live desktop host.
+//! Site permission control dispatch wired directly to the host broker and prompt coordinator.
 
-use std::path::Path;
+use std::sync::Mutex;
 
 use axp_browser_host::{PermissionPromptCoordinator, SitePermissionBroker};
 use axp_browser_proto::ShellControlCommand;
 
-/// Active site permission broker and pending prompt coordinator for a desktop session.
-pub(crate) struct DesktopPermissions {
-    /// Persistent (or in-memory) human-plane permission broker.
-    pub broker: SitePermissionBroker,
-    /// Coordinator tracking pending permission prompts and user responses.
-    pub coordinator: PermissionPromptCoordinator,
-}
-
-/// Construct a [`DesktopPermissions`] instance backed by `<profile_dir>/permissions.redb`
-/// (falling back to in-memory on `None` or error).
-pub(crate) fn create_desktop_permissions(
-    profile_dir: Option<&Path>,
-) -> Result<DesktopPermissions, String> {
-    let broker = match profile_dir {
-        Some(dir) => match SitePermissionBroker::open(&dir.join("permissions.redb")) {
-            Ok(broker) => broker,
-            Err(err) => {
-                eprintln!(
-                    "axp-browser desktop: persistent permission store failed ({err}); falling back to in-memory"
-                );
-                SitePermissionBroker::in_memory()
-                    .map_err(|mem_err| format!("permission broker init failed: {mem_err}"))?
-            }
-        },
-        None => SitePermissionBroker::in_memory()
-            .map_err(|err| format!("permission broker init failed: {err}"))?,
-    };
-    let coordinator = PermissionPromptCoordinator::new();
-    Ok(DesktopPermissions {
-        broker,
-        coordinator,
-    })
-}
-
-/// Dispatch site permission [`ShellControlCommand`] variants to `broker` and `coordinator`.
+/// Dispatch site permission [`ShellControlCommand`] variants to the host `broker` and `coordinator`.
 ///
 /// Returns `true` when `cmd` was a permission control command (whether it succeeded or logged an
 /// error), or `false` if the caller should handle `cmd` otherwise.
 pub fn handle_permission_control(
     cmd: &ShellControlCommand,
     profile_id: &str,
-    broker: &SitePermissionBroker,
+    broker: &Mutex<SitePermissionBroker>,
     coordinator: &PermissionPromptCoordinator,
 ) -> bool {
+    if !matches!(
+        cmd,
+        ShellControlCommand::ApprovePermission { .. }
+            | ShellControlCommand::SetSitePermission { .. }
+            | ShellControlCommand::RevokePermission { .. }
+            | ShellControlCommand::ClearPermissions
+    ) {
+        return false;
+    }
+    let Ok(broker_guard) = broker.lock() else {
+        eprintln!("axp-browser desktop: permission broker mutex poisoned");
+        return true;
+    };
     let res = match cmd {
         ShellControlCommand::ApprovePermission {
             request_id,
@@ -56,7 +35,7 @@ pub fn handle_permission_control(
             persist,
             ..
         } => coordinator
-            .respond(request_id, *allow, *persist, broker)
+            .respond(request_id, *allow, *persist, &broker_guard)
             .map(|_| ()),
         ShellControlCommand::SetSitePermission {
             top_site,
@@ -64,15 +43,15 @@ pub fn handle_permission_control(
             kind,
             decision,
             ..
-        } => broker.set(profile_id, top_site, origin, *kind, *decision),
+        } => broker_guard.set(profile_id, top_site, origin, *kind, *decision),
         ShellControlCommand::RevokePermission {
             top_site,
             origin,
             kind,
-        } => broker
+        } => broker_guard
             .remove(profile_id, top_site, origin, *kind)
             .map(|_| ()),
-        ShellControlCommand::ClearPermissions => broker.clear_profile(profile_id).map(|_| ()),
+        ShellControlCommand::ClearPermissions => broker_guard.clear_profile(profile_id).map(|_| ()),
         _ => return false,
     };
     if let Err(err) = res {

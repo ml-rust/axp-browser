@@ -170,7 +170,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             .lock()
             .map_err(|_| HostError::Server("settings mutex poisoned".to_owned()))?
             .clone();
-        let store = self.state.daily_store().store();
+        let store = self.state.persistent_store().store();
         let javascript_enabled = read_bool_extension(store, KEY_JAVASCRIPT_ENABLED, true);
         let do_not_track = read_bool_extension(store, KEY_DO_NOT_TRACK, false);
         Ok(SettingsSnapshot {
@@ -219,16 +219,16 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             key: key.to_owned(),
             value: value.clone(),
             category: setting_category(key).to_owned(),
-            updated_at_millis: self.state.daily_store().now_millis(),
+            updated_at_millis: self.state.persistent_store().now_millis(),
         };
         self.state
-            .daily_store()
+            .persistent_store()
             .store()
             .set_setting(&stored)
             .map_err(|err| HostError::Storage(err.to_string()))?;
         *live = preview;
         let revision = self.state.next_rev();
-        self.state.daily_store().bump_revision();
+        self.state.persistent_store().bump_revision();
         self.state.notify_state_changed(SETTINGS_URI, revision);
         drop(live);
         if theme_dark_update.is_some() || home_url_update.is_some() {
@@ -280,13 +280,13 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             });
         }
         self.state
-            .daily_store()
+            .persistent_store()
             .store()
             .reset_settings()
             .map_err(|err| HostError::Storage(err.to_string()))?;
         *live = defaults.clone();
         let revision = self.state.next_rev();
-        self.state.daily_store().bump_revision();
+        self.state.persistent_store().bump_revision();
         self.state.notify_state_changed(SETTINGS_URI, revision);
         drop(live);
         let default_home = defaults.home_url.clone();

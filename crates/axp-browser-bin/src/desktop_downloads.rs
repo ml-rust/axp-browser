@@ -3,23 +3,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axp_browser_host::{
-    DownloadManager, DownloadManagerConfig, DownloadStore, RELEASE_PUBLIC_KEYS, UpdateClient,
-    UpdateClientConfig, resolve_default_download_dir,
-};
+use axp_browser_host::{DownloadManager, RELEASE_PUBLIC_KEYS, UpdateClient, UpdateClientConfig};
 use axp_browser_net::{IpFilterPolicy, NetworkClient, NetworkClientConfig, NetworkRequest};
 use axp_browser_proto::{BrowserSettings, HostEvent, ShellControlCommand};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
-/// Active download manager and its outbound host-event stream for a desktop session.
+/// Active host-backed download manager handle and outbound host-event stream for a desktop session.
 pub struct DesktopDownloads {
-    /// Host download manager handling lifecycle commands.
-    pub manager: DownloadManager,
-    /// Shared network client used for download transfers and HEAD interception probes.
+    /// Authoritative host download manager handling lifecycle commands.
+    pub manager: Arc<Mutex<DownloadManager>>,
+    /// Network client used for lightweight HEAD download-interception probes.
     pub client: Arc<NetworkClient>,
-    /// Outbound [`HostEvent`] sender cloned for background subsystems (e.g. updater).
+    /// Outbound [`HostEvent`] sender cloned for background subsystems (e.g. updater, crashes).
     pub event_tx: mpsc::Sender<HostEvent>,
-    /// Outbound [`HostEvent::DownloadUpdated`] stream forwarded to the viewer.
+    /// Outbound [`HostEvent`] stream forwarded to the viewer.
     pub event_rx: mpsc::Receiver<HostEvent>,
 }
 
@@ -41,33 +38,11 @@ pub(crate) fn load_desktop_profile_and_settings(
     }
 }
 
-/// Construct a [`DesktopDownloads`] instance using `settings` and a persistent
-/// `<profile_dir>/downloads.redb` store (falling back to in-memory on `None` or error).
-pub(crate) fn create_desktop_downloads(
-    profile_dir: Option<&Path>,
-    settings: &BrowserSettings,
+/// Construct a [`DesktopDownloads`] handle sharing the host's authoritative [`DownloadManager`].
+pub(crate) fn create_host_backed_downloads(
+    manager: Arc<Mutex<DownloadManager>>,
     allow_loopback: bool,
 ) -> Result<DesktopDownloads, String> {
-    let download_dir = resolve_default_download_dir(settings.download_dir.as_deref());
-    let config = DownloadManagerConfig {
-        download_dir,
-        max_concurrent: settings.clamped_max_concurrent_downloads(),
-        ..DownloadManagerConfig::default()
-    };
-    let store = match profile_dir {
-        Some(dir) => match DownloadStore::open(&dir.join("downloads.redb")) {
-            Ok(store) => store,
-            Err(err) => {
-                eprintln!(
-                    "axp-browser desktop: persistent download store failed ({err}); falling back to in-memory"
-                );
-                DownloadStore::in_memory()
-                    .map_err(|mem_err| format!("download store init failed: {mem_err}"))?
-            }
-        },
-        None => DownloadStore::in_memory()
-            .map_err(|err| format!("download store init failed: {err}"))?,
-    };
     let net_config = NetworkClientConfig {
         ip_policy: if allow_loopback {
             IpFilterPolicy::AllowLoopback
@@ -81,7 +56,6 @@ pub(crate) fn create_desktop_downloads(
             .map_err(|err| format!("download network client init failed: {err}"))?,
     );
     let (event_tx, event_rx) = mpsc::channel(64);
-    let manager = DownloadManager::new(config, store, Arc::clone(&client), event_tx.clone());
     Ok(DesktopDownloads {
         manager,
         client,
@@ -96,28 +70,41 @@ pub(crate) fn create_desktop_downloads(
 /// error), or `false` if the caller should handle `cmd` otherwise.
 pub(crate) async fn handle_download_control(
     cmd: &ShellControlCommand,
-    manager: &DownloadManager,
+    manager: &Arc<Mutex<DownloadManager>>,
 ) -> bool {
+    if !matches!(
+        cmd,
+        ShellControlCommand::PauseDownload { .. }
+            | ShellControlCommand::ResumeDownload { .. }
+            | ShellControlCommand::CancelDownload { .. }
+            | ShellControlCommand::RetryDownload { .. }
+            | ShellControlCommand::ClearDownloads
+            | ShellControlCommand::OpenDownloadFolder { .. }
+    ) {
+        return false;
+    }
+    if let ShellControlCommand::OpenDownloadFolder { id } = cmd {
+        open_download_folder(*id, manager).await;
+        return true;
+    }
+    let guard = manager.lock().await;
     let res = match cmd {
-        ShellControlCommand::PauseDownload { id } => manager.pause(*id).await,
-        ShellControlCommand::ResumeDownload { id } => manager.resume(*id).await,
-        ShellControlCommand::CancelDownload { id } => manager.cancel(*id).await,
-        ShellControlCommand::RetryDownload { id } => manager.retry(*id).await,
-        ShellControlCommand::ClearDownloads => manager.clear_finished().await,
-        ShellControlCommand::OpenDownloadFolder { id } => {
-            open_download_folder(*id, manager).await;
-            return true;
-        }
+        ShellControlCommand::PauseDownload { id } => guard.pause(*id).await,
+        ShellControlCommand::ResumeDownload { id } => guard.resume(*id).await,
+        ShellControlCommand::CancelDownload { id } => guard.cancel(*id).await,
+        ShellControlCommand::RetryDownload { id } => guard.retry(*id).await,
+        ShellControlCommand::ClearDownloads => guard.clear_finished().await,
         _ => return false,
     };
+    drop(guard);
     if let Err(err) = res {
         eprintln!("axp-browser desktop: download command {cmd:?} failed: {err}");
     }
     true
 }
 
-async fn open_download_folder(id: u64, manager: &DownloadManager) {
-    let items = manager.list().await;
+async fn open_download_folder(id: u64, manager: &Arc<Mutex<DownloadManager>>) {
+    let items = manager.lock().await.list().await;
     let Some(item) = items.into_iter().find(|d| d.id == id) else {
         return;
     };
@@ -206,7 +193,13 @@ pub async fn maybe_intercept_navigation_download(
     if !axp_browser_net::should_trigger_download(content_disposition, content_type) {
         return None;
     }
-    match downloads.manager.start_download(url, None).await {
+    let res = downloads
+        .manager
+        .lock()
+        .await
+        .start_download(url, None)
+        .await;
+    match res {
         Ok(id) => Some(id),
         Err(err) => {
             eprintln!("axp-browser desktop: navigation download start({url}) failed: {err}");
@@ -341,17 +334,41 @@ mod tests {
         spawn_head_server_status("200 OK", headers).await
     }
 
+    fn test_downloads(dir: &Path) -> DesktopDownloads {
+        let store = axp_browser_host::DownloadStore::in_memory().expect("store");
+        let client = Arc::new(
+            NetworkClient::new(NetworkClientConfig {
+                ip_policy: IpFilterPolicy::AllowLoopback,
+                ..NetworkClientConfig::default()
+            })
+            .expect("client"),
+        );
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let config = axp_browser_host::DownloadManagerConfig {
+            download_dir: dir.to_path_buf(),
+            ..axp_browser_host::DownloadManagerConfig::default()
+        };
+        let manager = Arc::new(Mutex::new(DownloadManager::new(
+            config,
+            store,
+            Arc::clone(&client),
+            event_tx.clone(),
+        )));
+        DesktopDownloads {
+            manager,
+            client,
+            event_tx,
+            event_rx,
+        }
+    }
+
     #[tokio::test]
     async fn head_intercepts_attachment_and_skips_html() {
         let dir =
             std::env::temp_dir().join(format!("axp-desktop-downloads-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        let settings = BrowserSettings {
-            download_dir: Some(dir.to_string_lossy().into_owned()),
-            ..BrowserSettings::default()
-        };
-        let dl = create_desktop_downloads(None, &settings, true).expect("downloads");
+        let dl = test_downloads(&dir);
 
         let html_url = spawn_head_server("Content-Type: text/html; charset=utf-8\r\n").await;
         assert_eq!(check_http_download_intercept(&dl, &html_url).await, None);
@@ -372,11 +389,7 @@ mod tests {
             std::env::temp_dir().join(format!("axp-desktop-dl-err-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        let settings = BrowserSettings {
-            download_dir: Some(dir.to_string_lossy().into_owned()),
-            ..BrowserSettings::default()
-        };
-        let dl = create_desktop_downloads(None, &settings, true).expect("downloads");
+        let dl = test_downloads(&dir);
 
         let not_found = spawn_head_server_status(
             "404 Not Found",

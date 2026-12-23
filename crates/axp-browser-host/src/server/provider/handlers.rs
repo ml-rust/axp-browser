@@ -11,7 +11,7 @@ use axp_browser_proto::{
 use axp_core::{Error as AxpError, InProcessOutput, InvocationContext};
 use serde_json::{Value, json};
 
-use crate::adapter::{ActRequest, EngineAdapter};
+use crate::adapter::{ActRequest, ActionResult, EngineAdapter};
 use crate::cache::{
     DEFAULT_SETTLE_MAX_WAIT_MS, DEFAULT_SETTLE_QUIET_WINDOW_MS, MAX_SETTLE_MAX_WAIT_MS,
     MAX_SETTLE_QUIET_WINDOW_MS, ObserveConsistency,
@@ -424,29 +424,42 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
 
     let outcome = state.adapter().act(request).await.map_err(map_host_err)?;
     guard.complete();
+    let outcome =
+        finalize_act_outcome(state, &tab, payload.frame_id, outcome, is_secret_fill).await;
+    let mut payload = json!({
+        "applied": outcome.applied,
+        "mutation_seq": outcome.mutation_seq,
+        "detail": outcome.detail,
+    });
+    crate::server::provider::action_parse::attach_dialogs_json(&mut payload, &outcome.dialogs);
+    InProcessOutput::json(&payload)
+}
+
+async fn finalize_act_outcome<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    target_frame_id: u64,
+    mut outcome: ActionResult,
+    is_secret_fill: bool,
+) -> ActionResult {
     if outcome.applied || outcome.mutation_seq != tab.mutation_seq {
-        invalidate_frame_cache(state, payload.frame_id);
+        invalidate_frame_cache(state, target_frame_id);
     }
     state
         .update_tab_watermark(tab.tab_id, tab.document_epoch, outcome.mutation_seq, None)
         .await;
-    let detail = if is_secret_fill {
+    state
+        .refresh_devtools_snapshot(tab.tab_id, target_frame_id)
+        .await;
+    if is_secret_fill {
         let redacted = if outcome.applied {
             REDACTED_SECRET_DETAIL
         } else {
             REDACTED_SECRET_FAILED_DETAIL
         };
-        Some(redacted.to_owned())
-    } else {
-        outcome.detail
-    };
-    let mut payload = json!({
-        "applied": outcome.applied,
-        "mutation_seq": outcome.mutation_seq,
-        "detail": detail,
-    });
-    crate::server::provider::action_parse::attach_dialogs_json(&mut payload, &outcome.dialogs);
-    InProcessOutput::json(&payload)
+        outcome.detail = Some(redacted.to_owned());
+    }
+    outcome
 }
 
 async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
@@ -493,34 +506,20 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
     let target_frame_id = request.frame_id;
     let result = match state.adapter().act(request).await {
         Ok(outcome) => {
-            if outcome.applied || outcome.mutation_seq != tab.mutation_seq {
-                invalidate_frame_cache(state, target_frame_id);
-            }
-            state
-                .update_tab_watermark(tab.tab_id, tab.document_epoch, outcome.mutation_seq, None)
-                .await;
+            let outcome =
+                finalize_act_outcome(state, tab, target_frame_id, outcome, is_secret_fill).await;
             let status = if outcome.applied {
                 ActionStatus::Verified
             } else {
                 ActionStatus::Failed
             };
-            let detail = if is_secret_fill {
-                let redacted = if outcome.applied {
-                    REDACTED_SECRET_DETAIL
-                } else {
-                    REDACTED_SECRET_FAILED_DETAIL
-                };
-                Some(redacted.to_owned())
-            } else {
-                outcome.detail
-            };
-            let receipt = make_receipt(status, detail.clone());
+            let receipt = make_receipt(status, outcome.detail.clone());
             record_and_format_receipt(
                 &receipts,
                 tab.mutation_seq,
                 outcome.applied,
                 outcome.mutation_seq,
-                detail,
+                outcome.detail,
                 &outcome.dialogs,
                 receipt,
             )

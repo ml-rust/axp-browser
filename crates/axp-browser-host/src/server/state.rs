@@ -141,8 +141,8 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     next_window_id: AtomicU64,
     pub(super) closed_tabs: StdMutex<VecDeque<ClosedTabEntry>>,
     settings: StdMutex<BrowserSettings>,
-    downloads: Mutex<DownloadManager>,
-    permissions: StdMutex<SitePermissionBroker>,
+    pub(super) downloads: Arc<Mutex<DownloadManager>>,
+    pub(super) permissions: StdMutex<SitePermissionBroker>,
     pub(super) permission_prompts: Arc<PermissionPromptCoordinator>,
     pub(super) crash_store: Arc<CrashStore>,
     pub(crate) command_idempotency: StdMutex<CommandIdempotencyStore>,
@@ -151,7 +151,8 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     pub(super) domain_revs: crate::server::domain_revs::DomainRevTracker,
     pub(super) state_store: StdMutex<Option<HostStateStore>>,
     pub(super) durable_store: Option<Arc<BrowserStore>>,
-    daily_store: crate::server::daily_store::DailyStoreHandle,
+    persistent_store: crate::server::persistent_store::PersistentStoreHandle,
+    pub(super) devtools_snapshots: crate::server::devtools_cache::DevToolsSnapshotCache,
     ephemeral_undo: StdMutex<HashMap<String, UndoEntry>>,
     artifact_store: ArtifactStore,
     pub(super) approved_uploads: StdMutex<crate::server::approved_uploads::ApprovedUploadStore>,
@@ -224,9 +225,10 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         };
         let subsystems = Arc::new(HostSubsystems::new(&options.default_profile_id)?);
         subsystems.set_enforce_agent_grants(options.enforce_agent_grants);
-        let daily_store =
-            crate::server::daily_store::DailyStoreHandle::new(options.durable_store.clone())?;
-        let initial_rev = daily_store.revision();
+        let persistent_store = crate::server::persistent_store::PersistentStoreHandle::new(
+            options.durable_store.clone(),
+        )?;
+        let initial_rev = persistent_store.revision();
         let downloads = init_download_manager(download_dir, options.allow_loopback_downloads)?;
         let permissions = SitePermissionBroker::in_memory()?;
         let mut windows = HashMap::new();
@@ -256,9 +258,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             next_window_id: AtomicU64::new(DEFAULT_WINDOW_ID + 1),
             closed_tabs: StdMutex::new(VecDeque::new()),
             settings: StdMutex::new(crate::server::domain_revs::hydrate_settings(
-                daily_store.store(),
+                persistent_store.store(),
             )),
-            downloads: Mutex::new(downloads),
+            downloads: Arc::new(Mutex::new(downloads)),
             permissions: StdMutex::new(permissions),
             permission_prompts: Arc::new(PermissionPromptCoordinator::new()),
             crash_store: Arc::new(CrashStore::new(crashes_dir)),
@@ -268,7 +270,8 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             domain_revs: crate::server::domain_revs::DomainRevTracker::with_baseline(initial_rev),
             state_store: StdMutex::new(None),
             durable_store: options.durable_store,
-            daily_store,
+            persistent_store,
+            devtools_snapshots: crate::server::devtools_cache::DevToolsSnapshotCache::default(),
             ephemeral_undo: StdMutex::new(HashMap::new()),
             artifact_store,
             approved_uploads: StdMutex::new(
@@ -430,11 +433,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     pub fn durable_store(&self) -> Option<&Arc<BrowserStore>> {
         self.durable_store.as_ref()
     }
-    /// Borrow the daily-driver store handle.
-    #[allow(dead_code)] // QUARANTINED Phase B1: retained for Wave 2/4/5 reuse
+    /// Borrow the persistent store handle.
     #[must_use]
-    pub(crate) const fn daily_store(&self) -> &crate::server::daily_store::DailyStoreHandle {
-        &self.daily_store
+    pub(crate) const fn persistent_store(
+        &self,
+    ) -> &crate::server::persistent_store::PersistentStoreHandle {
+        &self.persistent_store
     }
 
     /// Record a single-use undo entry and return its generated `undo_token`.

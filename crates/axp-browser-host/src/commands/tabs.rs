@@ -201,6 +201,9 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             history.init_tab(nav.tab_id, nav.url.clone());
         }
         let revision = self.state.set_active_tab_for_window(window_id, nav.tab_id);
+        self.state
+            .refresh_devtools_snapshot(nav.tab_id, nav.frame_id)
+            .await;
         let result = TabCommandResult {
             tab_id: nav.tab_id,
             window_id,

@@ -38,6 +38,35 @@ pub fn resolve_attach_socket_path(session: &str, socket: Option<PathBuf>) -> Pat
         .join(format!("{session}.sock"))
 }
 
+#[cfg(feature = "desktop")]
+fn run_attach_gui(socket_path: PathBuf, token: String) -> ExitCode {
+    let config = axp_browser_shell::ShellLaunchConfig {
+        profile: "default".to_owned(),
+        initial_url: None,
+        width: 1280,
+        height: 720,
+        sideband_socket: Some(socket_path),
+        sideband_endpoint: None,
+        surface_token: Some(token),
+        control_socket: None,
+        control_endpoint: None,
+        control_token: None,
+    };
+    match axp_browser_shell::run_desktop_shell(config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("axp-browser attach --gui failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(feature = "desktop"))]
+fn run_attach_gui(_socket_path: PathBuf, _token: String) -> ExitCode {
+    eprintln!("axp-browser attach --gui requires building with --features desktop");
+    ExitCode::from(2)
+}
+
 /// Run the `axp-browser attach` CLI command.
 pub fn run_attach(
     session: String,
@@ -45,6 +74,7 @@ pub fn run_attach(
     token: String,
     max_frames: u32,
     dump_ppm: Option<PathBuf>,
+    gui: bool,
 ) -> ExitCode {
     if let Err(err) = validate_session_id(&session) {
         eprintln!("axp-browser attach: {err}");
@@ -54,7 +84,7 @@ pub fn run_attach(
         eprintln!("axp-browser attach: --token must not be empty");
         return ExitCode::from(2);
     }
-    if max_frames == 0 {
+    if !gui && max_frames == 0 {
         eprintln!("axp-browser attach: --max-frames must be >= 1");
         return ExitCode::from(2);
     }
@@ -71,6 +101,9 @@ pub fn run_attach(
             parent.display()
         );
         return ExitCode::from(2);
+    }
+    if gui {
+        return run_attach_gui(socket_path, token);
     }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

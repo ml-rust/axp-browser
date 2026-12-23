@@ -3,15 +3,20 @@
 
 use std::sync::Arc;
 
+use axp_browser_proto::DevToolsSnapshot;
 use axp_browser_store::StoredTabRecord;
 use axp_core::HostStateStore;
+use std::sync::Mutex as StdMutex;
+use tokio::sync::Mutex;
 
 use crate::adapter::EngineAdapter;
 use crate::commands::{ClosedTabEntry, MAX_CLOSED_TABS, PresentationMode};
 use crate::control::{InFlightGuard, InFlightOp};
 use crate::crash_store::CrashStore;
+use crate::downloads::DownloadManager;
 use crate::error::HostError;
 use crate::geolocation::PermissionPromptCoordinator;
+use crate::permissions::SitePermissionBroker;
 use crate::server::state::{BrowserServerState, TabRecord};
 use crate::server::tab_snapshot::TabSnapshot;
 
@@ -159,7 +164,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             url: removed_tab.url,
             pinned: removed_tab.pinned,
             muted: removed_tab.muted,
-            closed_at_millis: self.daily_store().now_millis(),
+            closed_at_millis: self.persistent_store().now_millis(),
         };
         if let Ok(mut closed) = self.closed_tabs.lock() {
             if closed.len() >= MAX_CLOSED_TABS {
@@ -191,6 +196,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         if let Ok(mut cache) = self.observation_cache.lock() {
             cache.invalidate_frame(removed_tab.root_frame_id);
         }
+        self.devtools_snapshots.remove(tab_id);
         self.detach_tab_site_isolation(tab_id, removed_tab.root_frame_id);
         let revision = self.next_rev();
         if let Some(store) = self.clone_state_store() {
@@ -209,7 +215,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     /// Emit a state-change SSE notification for `uri` on the attached `HostStateStore`.
     pub(crate) fn notify_state_changed(&self, uri: &str, revision: u64) {
         self.domain_revs.record(uri, revision);
-        self.daily_store().record_revision(revision);
+        self.persistent_store().record_revision(revision);
         if let Some(store) = self.clone_state_store() {
             store.notify_changed(uri.to_owned(), "application/json", revision);
         }
@@ -290,10 +296,55 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             .unwrap_or(PresentationMode::HeadlessVirtual)
     }
 
+    /// Clone the authoritative async-guarded [`DownloadManager`] handle.
+    #[must_use]
+    pub fn download_manager(&self) -> Arc<Mutex<DownloadManager>> {
+        Arc::clone(&self.downloads)
+    }
+
+    /// Borrow the authoritative [`SitePermissionBroker`].
+    #[must_use]
+    pub fn permission_broker(&self) -> &StdMutex<SitePermissionBroker> {
+        &self.permissions
+    }
+
     /// Borrow the human-plane [`PermissionPromptCoordinator`].
     #[must_use]
     pub fn permission_prompts(&self) -> &Arc<PermissionPromptCoordinator> {
         &self.permission_prompts
+    }
+
+    /// Borrow the authoritative [`PermissionPromptCoordinator`].
+    #[must_use]
+    pub fn prompt_coordinator(&self) -> &Arc<PermissionPromptCoordinator> {
+        &self.permission_prompts
+    }
+
+    /// Store a [`DevToolsSnapshot`] for `tab_id` and notify `console`/`network` state URIs.
+    pub fn record_devtools_snapshot(&self, tab_id: u64, snapshot: DevToolsSnapshot) {
+        let revision = self.revision();
+        self.devtools_snapshots.record(tab_id, snapshot, revision);
+        for leaf in ["console", "network"] {
+            let uri = format!("{}{tab_id}/{leaf}", super::state_provider::TABS_URI_PREFIX);
+            self.notify_state_changed(&uri, revision);
+        }
+    }
+
+    /// Query the adapter for live DevTools telemetry on `frame_id` and cache it for `tab_id`.
+    ///
+    /// Ignores adapter errors so callers remain functional when an adapter does not support
+    /// DevTools snapshots.
+    pub async fn refresh_devtools_snapshot(&self, tab_id: u64, frame_id: u64) {
+        if let Ok(snapshot) = self.adapter().query_devtools(frame_id).await {
+            self.record_devtools_snapshot(tab_id, snapshot);
+        }
+    }
+
+    /// Return the cached [`DevToolsSnapshot`] and capture revision for `tab_id`, if present.
+    #[must_use]
+    pub fn get_devtools_snapshot(&self, tab_id: u64) -> Option<(DevToolsSnapshot, u64)> {
+        let entry = self.devtools_snapshots.get(tab_id)?;
+        Some((entry.snapshot, entry.updated_at_revision))
     }
 
     /// Borrow the bounded local [`CrashStore`].

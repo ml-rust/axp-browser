@@ -108,7 +108,15 @@ impl ShellApp {
     /// Construct a new [`ShellApp`] from `config`.
     #[must_use]
     pub fn new(config: ShellLaunchConfig) -> Self {
-        let state = ShellState::new(&config.profile, config.initial_url.as_deref());
+        let host_backed = config.sideband_socket.is_some()
+            || config.sideband_endpoint.is_some()
+            || config.control_socket.is_some()
+            || config.control_endpoint.is_some();
+        let state = if host_backed {
+            ShellState::new_host_backed_for_profile(&config.profile)
+        } else {
+            ShellState::new(&config.profile, config.initial_url.as_deref())
+        };
         let mut window_manager = WindowManager::new();
         window_manager.create_window(&config.profile, config.initial_url.as_deref());
         let interaction = UiInteractionState::settled_for(&state);
@@ -274,6 +282,9 @@ impl ShellApp {
     }
 
     fn flush_inputs_to_sideband(&mut self) {
+        for cmd in self.state.drain_control_commands() {
+            self.send_control_command(cmd);
+        }
         let Some(bridge) = self.sideband.as_ref() else {
             return;
         };

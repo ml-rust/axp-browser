@@ -19,7 +19,6 @@ use crate::desktop_control::{
     DesktopControlCtx, handle_desktop_control, handle_viewer_input, send_captured_frame,
 };
 use crate::desktop_downloads::{self, DesktopDownloads};
-use crate::desktop_permissions::{self, DesktopPermissions};
 use crate::desktop_transport::{
     BoundControlServer, BoundSidebandListener, DesktopLaunchEndpoints, DesktopSidebandSession,
     DesktopTransportConfig, bind_desktop_endpoints,
@@ -249,7 +248,6 @@ struct DesktopSessionInit {
     renderer_task: tokio::task::JoinHandle<()>,
     profile_dir: Option<PathBuf>,
     downloads: desktop_downloads::DesktopDownloads,
-    permissions: desktop_permissions::DesktopPermissions,
 }
 
 async fn init_desktop_session(
@@ -304,9 +302,8 @@ async fn init_desktop_session(
         return Err(err.to_string());
     }
     let (profile_dir, settings) = desktop_downloads::load_desktop_profile_and_settings(profile_id);
-    let downloads = match desktop_downloads::create_desktop_downloads(
-        profile_dir.as_deref(),
-        &settings,
+    let downloads = match desktop_downloads::create_host_backed_downloads(
+        state.download_manager(),
         allow_loopback,
     ) {
         Ok(dl) => dl,
@@ -321,20 +318,11 @@ async fn init_desktop_session(
         profile_dir.as_deref(),
         downloads.event_tx.clone(),
     );
-    let permissions = match desktop_permissions::create_desktop_permissions(profile_dir.as_deref())
-    {
-        Ok(p) => p,
-        Err(err) => {
-            shutdown_renderer(&mut renderer_task).await;
-            return Err(err);
-        }
-    };
     Ok(DesktopSessionInit {
         state,
         renderer_task,
         profile_dir,
         downloads,
-        permissions,
     })
 }
 
@@ -376,7 +364,6 @@ async fn host_session_loop(
         listener,
         ctrl_rx,
         init.downloads,
-        init.permissions,
         init.profile_dir.as_deref(),
         &profile_id,
         &surface_token,
@@ -462,7 +449,6 @@ async fn stream_frames_to_viewer(
     listener: BoundSidebandListener,
     mut ctrl_rx: tokio::sync::mpsc::Receiver<ShellControlCommand>,
     mut downloads: DesktopDownloads,
-    permissions: DesktopPermissions,
     profile_dir: Option<&std::path::Path>,
     profile_id: &str,
     surface_token: &str,
@@ -526,7 +512,6 @@ async fn stream_frames_to_viewer(
                         server: &mut server,
                         state,
                         downloads: &downloads,
-                        permissions: &permissions,
                         apply_update_on_restart: &mut apply_update_on_restart,
                         size: (width, height),
                         frame_seq: &mut frame_seq,

@@ -97,7 +97,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
     /// List all persisted tab groups ordered by `(order, id)`.
     pub fn list_tab_groups(&self) -> Result<Vec<StoredTabGroup>, HostError> {
         self.state
-            .daily_store()
+            .persistent_store()
             .store()
             .list_tab_groups()
             .map_err(|err| HostError::Storage(err.to_string()))
@@ -144,7 +144,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         if let Some(replayed) = self.lookup_idempotency::<StoredTabGroup>(opts, &digest)? {
             return Ok(replayed);
         }
-        let daily = self.state.daily_store();
+        let daily = self.state.persistent_store();
         if opts.dry_run {
             return Ok(StoredTabGroup {
                 id: "dry-run".to_owned(),
@@ -208,7 +208,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         if let Some(replayed) = self.lookup_idempotency::<StoredTabGroup>(opts, &digest)? {
             return Ok(replayed);
         }
-        let daily = self.state.daily_store();
+        let daily = self.state.persistent_store();
         let mut group = daily
             .store()
             .get_tab_group(&params.id)
@@ -277,7 +277,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
                 dry_run: true,
             });
         }
-        let daily = self.state.daily_store();
+        let daily = self.state.persistent_store();
         let removed = daily
             .store()
             .remove_tab_group(id)
@@ -304,7 +304,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
     /// List all persisted workspaces ordered by `id`.
     pub fn list_workspaces(&self) -> Result<Vec<StoredWorkspace>, HostError> {
         self.state
-            .daily_store()
+            .persistent_store()
             .store()
             .list_workspaces()
             .map_err(|err| HostError::Storage(err.to_string()))
@@ -340,7 +340,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         if let Some(replayed) = self.lookup_idempotency::<StoredWorkspace>(opts, &digest)? {
             return Ok(replayed);
         }
-        let daily = self.state.daily_store();
+        let daily = self.state.persistent_store();
         if opts.dry_run {
             return Ok(StoredWorkspace {
                 id: "dry-run".to_owned(),
@@ -387,7 +387,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         if let Some(replayed) = self.lookup_idempotency::<StoredWorkspace>(opts, &digest)? {
             return Ok(replayed);
         }
-        let daily = self.state.daily_store();
+        let daily = self.state.persistent_store();
         if opts.dry_run {
             let existing = daily
                 .store()
@@ -431,7 +431,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
                 dry_run: true,
             });
         }
-        let daily = self.state.daily_store();
+        let daily = self.state.persistent_store();
         let removed = daily
             .store()
             .remove_workspace(id)

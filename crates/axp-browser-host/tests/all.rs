@@ -8096,7 +8096,7 @@ async fn session_open_reports_durable_lifecycle_when_state_dir_set() -> TestResu
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 #[tokio::test]
 async fn b1b_wave1_daily_driver_44_ops_and_state_uris() -> TestResult {
     use axp_browser_host::{
@@ -8185,7 +8185,7 @@ async fn b1b_wave1_daily_driver_44_ops_and_state_uris() -> TestResult {
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 async fn test_b2a_downloads(
     state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
 ) -> TestResult {
@@ -8233,7 +8233,7 @@ async fn test_b2a_downloads(
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 async fn test_b2a_profiles(
     state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
 ) -> TestResult {
@@ -8262,7 +8262,7 @@ async fn test_b2a_profiles(
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 async fn test_b2a_windows(
     state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
 ) -> TestResult {
@@ -8330,7 +8330,7 @@ async fn test_b2a_windows(
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 #[tokio::test]
 async fn b2a_wave2_downloads_profiles_windows_44_ops() -> TestResult {
     use axp_browser_host::{BrowserServerOptions, BrowserServerState, BrowserStateProvider};
@@ -8365,7 +8365,7 @@ async fn b2a_wave2_downloads_profiles_windows_44_ops() -> TestResult {
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 async fn test_b2b_tabs(
     state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
 ) -> TestResult {
@@ -8416,7 +8416,7 @@ async fn test_b2b_tabs(
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 async fn test_b2b_navigation(
     state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
 ) -> TestResult {
@@ -8498,7 +8498,7 @@ async fn test_b2b_navigation(
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 #[tokio::test]
 async fn b2b_wave2_tabs_and_navigation_56_ops() -> TestResult {
     use axp_browser_host::{BrowserServerOptions, BrowserServerState, BrowserStateProvider};
@@ -8531,7 +8531,7 @@ async fn b2b_wave2_tabs_and_navigation_56_ops() -> TestResult {
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 #[tokio::test]
 async fn b3a_wave3_devtools_55_ops() -> TestResult {
     use axp_browser_host::{
@@ -8599,7 +8599,7 @@ async fn b3a_wave3_devtools_55_ops() -> TestResult {
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 #[tokio::test]
 async fn b3b_wave3_interaction_forms_understanding_clipboard_65_ops() -> TestResult {
     use axp_browser_host::{
@@ -8675,7 +8675,7 @@ async fn b3b_wave3_interaction_forms_understanding_clipboard_65_ops() -> TestRes
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 #[tokio::test]
 async fn b4a_wave4a_media_page_actions_frames_78_ops() -> TestResult {
     use axp_browser_host::{
@@ -8764,7 +8764,7 @@ async fn b4a_wave4a_media_page_actions_frames_78_ops() -> TestResult {
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 #[tokio::test]
 async fn b4b_wave4b_privacy_and_auth_40_ops() -> TestResult {
     use axp_browser_host::{
@@ -8852,7 +8852,7 @@ async fn b4b_wave4b_privacy_and_auth_40_ops() -> TestResult {
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 #[tokio::test]
 async fn b5a_wave5a_creds_prompts_diag_collab_ai_perms_63_ops() -> TestResult {
     use axp_browser_host::{
@@ -8969,7 +8969,7 @@ async fn b5a_wave5a_creds_prompts_diag_collab_ai_perms_63_ops() -> TestResult {
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 async fn test_b5b_capture_pdf_print(
     state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
 ) -> TestResult {
@@ -9048,7 +9048,7 @@ async fn test_b5b_capture_pdf_print(
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 async fn test_b5b_ext_lifecycle(
     state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
     sp: &axp_browser_host::BrowserStateProvider<InProcessTestAdapter>,
@@ -9088,7 +9088,7 @@ async fn test_b5b_ext_lifecycle(
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 async fn test_b5b_sync_media_social(
     state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
 ) -> TestResult {
@@ -9133,7 +9133,7 @@ async fn test_b5b_sync_media_social(
     Ok(())
 }
 
-#[cfg(any())] // QUARANTINED Phase B1: tests disconnected daily_store() CRUD
+#[cfg(any())] // QUARANTINED Phase B1: tests disconnected persistent_store() CRUD
 #[tokio::test]
 async fn b5b_wave5b_capture_pdf_ext_lifecycle_sync_print_49_ops() -> TestResult {
     use axp_browser_host::{BrowserServerOptions, BrowserServerState, BrowserStateProvider};

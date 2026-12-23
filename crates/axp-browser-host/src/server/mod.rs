@@ -1,10 +1,11 @@
 //! Native AXP v1.0 Unix-socket server, in-process `browser.*` provider, and state views.
 
 mod approved_uploads;
-mod daily_store;
+mod devtools_cache;
 mod domain_revs;
 mod frame_scope;
 mod options;
+mod persistent_store;
 pub(crate) mod provider;
 mod refs;
 #[cfg(target_os = "linux")]

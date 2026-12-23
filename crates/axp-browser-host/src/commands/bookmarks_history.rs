@@ -38,7 +38,7 @@ pub struct ClearHistoryResult {
 impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
     /// List stored bookmarks, optionally filtered by case-insensitive title/URL substring.
     pub fn list_bookmarks(&self, query: Option<&str>) -> Result<Vec<StoredBookmark>, HostError> {
-        let store = self.state.daily_store().store();
+        let store = self.state.persistent_store().store();
         let out = match query.map(str::trim).filter(|q| !q.is_empty()) {
             Some(q) => store.search_bookmarks(q),
             None => store.list_bookmarks(),
@@ -74,7 +74,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         if let Some(replayed) = self.lookup_idempotency::<StoredBookmark>(opts, &digest)? {
             return Ok(replayed);
         }
-        let daily = self.state.daily_store();
+        let daily = self.state.persistent_store();
         if opts.dry_run {
             return Ok(StoredBookmark {
                 id: "dry-run".to_owned(),
@@ -123,7 +123,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         if let Some(replayed) = self.lookup_idempotency::<BookmarkRemoveResult>(opts, &digest)? {
             return Ok(replayed);
         }
-        let daily = self.state.daily_store();
+        let daily = self.state.persistent_store();
         if opts.dry_run {
             let exists = daily
                 .store()
@@ -166,7 +166,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         query: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<StoredHistoryEntry>, HostError> {
-        let store = self.state.daily_store().store();
+        let store = self.state.persistent_store().store();
         let out = match query.map(str::trim).filter(|q| !q.is_empty()) {
             Some(q) => store.search_history(q, limit),
             None => store.list_history(limit),
@@ -192,7 +192,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
                 dry_run: true,
             });
         }
-        let daily = self.state.daily_store();
+        let daily = self.state.persistent_store();
         daily
             .store()
             .clear_history()
@@ -214,7 +214,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         if trimmed.is_empty() || trimmed == "about:blank" {
             return;
         }
-        let daily = self.state.daily_store();
+        let daily = self.state.persistent_store();
         let now_ms = daily.now_millis();
         let seq = self.state.revision();
         let entry_id = (now_ms << 16) | (seq & 0xffff);

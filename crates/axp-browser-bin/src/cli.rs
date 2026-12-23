@@ -233,6 +233,9 @@ pub enum Command {
         /// Optional output path to write the last received frame as binary `P6` PPM.
         #[arg(long)]
         dump_ppm: Option<PathBuf>,
+        /// Launch the graphical desktop shell viewer attached to the sideband socket.
+        #[arg(long)]
+        gui: bool,
     },
     /// Launch the optional cross-OS desktop shell window (requires `--features desktop`).
     Desktop {
@@ -492,7 +495,8 @@ fn dispatch_capture(command: Command) -> ExitCode {
             token,
             max_frames,
             dump_ppm,
-        } => crate::attach::run_attach(session, socket, token, max_frames, dump_ppm),
+            gui,
+        } => crate::attach::run_attach(session, socket, token, max_frames, dump_ppm, gui),
         Command::Desktop {
             profile,
             url,
@@ -1078,6 +1082,7 @@ mod tests {
                 token: "tok".to_owned(),
                 max_frames: 3,
                 dump_ppm: Some(PathBuf::from("/tmp/frame.ppm")),
+                gui: false,
             }
         );
         Ok(())
