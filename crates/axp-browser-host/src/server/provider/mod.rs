@@ -6,14 +6,23 @@ pub(crate) mod capture;
 mod challenge;
 pub(crate) mod control_transfer;
 mod cookies;
+#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod daily;
+#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod daily_wave2;
+#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod daily_wave2b;
+#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod daily_wave3a;
+#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod daily_wave3b;
+#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod daily_wave4a;
+#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod daily_wave4b;
+#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod daily_wave5a;
+#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod daily_wave5b;
 mod dispatch;
 mod fill_secret;
@@ -24,7 +33,9 @@ mod observe_cache;
 pub(crate) mod open_close;
 pub(crate) mod query;
 mod schemas;
+#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod ui;
+#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod ui_schemas;
 pub(crate) mod undo;
 

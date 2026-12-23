@@ -1,5 +1,7 @@
 //! Host-side window-independent UI state holder backed by `axp-browser-ui`.
 
+#![allow(dead_code)] // QUARANTINED Phase B1: retained until Wave 2/4/5 wiring.
+
 use axp_browser_ui::{
     ActorOrigin, CommandDispatcher, CommandOutcome, ControlNode, ControlRegistry, DevToolsTab,
     LayoutInput, ProfileRowInput, TabLayoutItem, UiCommand, UiError, UiState,

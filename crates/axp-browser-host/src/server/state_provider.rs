@@ -15,32 +15,6 @@ use crate::server::state::BrowserServerState;
 pub(super) const PRESENCE_URI: &str = "state://host/presence";
 pub(super) const TABS_LIST_URI: &str = "state://browser/tabs";
 const SESSION_URI: &str = "state://browser/session";
-pub(super) const UI_URI: &str = "state://browser/ui";
-pub(super) const BOOKMARKS_URI: &str = "state://browser/bookmarks";
-pub(super) const HISTORY_URI: &str = "state://browser/history";
-pub(super) const TAB_GROUPS_URI: &str = "state://browser/tab_groups";
-pub(super) const WORKSPACES_URI: &str = "state://browser/workspaces";
-pub(super) const SETTINGS_URI: &str = "state://browser/settings";
-pub(super) const DOWNLOADS_URI: &str = "state://browser/downloads";
-pub(super) const PROFILES_URI: &str = "state://browser/profiles";
-pub(super) const WINDOWS_URI: &str = "state://browser/windows";
-pub(super) const TABS_META_URI: &str = "state://browser/tabs_meta";
-pub(super) const SEARCH_ENGINES_URI: &str = "state://browser/search_engines";
-pub(super) const DEVTOOLS_URI: &str = "state://browser/devtools";
-pub(super) const CLIPBOARD_URI: &str = "state://browser/clipboard";
-pub(super) const DIALOGS_URI: &str = "state://browser/dialogs";
-pub(super) const MEDIA_URI: &str = "state://browser/media";
-pub(super) const READING_LIST_URI: &str = "state://browser/reading_list";
-pub(super) const FRAMES_URI: &str = "state://browser/frames";
-pub(super) const PRIVACY_URI: &str = "state://browser/privacy";
-pub(super) const AUTH_URI: &str = "state://browser/auth";
-pub(super) const PROMPTS_URI: &str = "state://browser/prompts";
-pub(super) const PERMISSIONS_URI: &str = "state://browser/permissions";
-pub(super) const DIAGNOSTICS_URI: &str = "state://browser/diagnostics";
-pub(super) const AI_URI: &str = "state://browser/ai";
-pub(super) const EXTENSIONS_URI: &str = "state://browser/extensions";
-pub(super) const SYNC_URI: &str = "state://browser/sync";
-pub(super) const LIFECYCLE_URI: &str = "state://browser/lifecycle";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -87,58 +61,14 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
 impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
     fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
         let snaps = self.state.list_snapshots();
-        let max_rev = snaps.iter().map(|s| s.revision).max().unwrap_or(0);
+        let host_rev = self.state.revision();
         let mut out = Vec::new();
         for uri in [PRESENCE_URI, TABS_LIST_URI, SESSION_URI] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
                     uri.to_owned(),
                     "application/json",
-                    max_rev,
-                ));
-            }
-        }
-        if prefix.is_none_or(|p| UI_URI.starts_with(p)) {
-            let ui_rev = self.state.with_ui_state(|ui| ui.revision()).unwrap_or(0);
-            out.push(StateSummary::new(
-                UI_URI.to_owned(),
-                "application/json",
-                ui_rev,
-            ));
-        }
-        let daily_rev = self.state.daily_store().revision();
-        for uri in [
-            BOOKMARKS_URI,
-            HISTORY_URI,
-            TAB_GROUPS_URI,
-            WORKSPACES_URI,
-            SETTINGS_URI,
-            DOWNLOADS_URI,
-            PROFILES_URI,
-            WINDOWS_URI,
-            TABS_META_URI,
-            SEARCH_ENGINES_URI,
-            DEVTOOLS_URI,
-            CLIPBOARD_URI,
-            DIALOGS_URI,
-            MEDIA_URI,
-            READING_LIST_URI,
-            FRAMES_URI,
-            PRIVACY_URI,
-            AUTH_URI,
-            PROMPTS_URI,
-            PERMISSIONS_URI,
-            DIAGNOSTICS_URI,
-            AI_URI,
-            EXTENSIONS_URI,
-            SYNC_URI,
-            LIFECYCLE_URI,
-        ] {
-            if prefix.is_none_or(|p| uri.starts_with(p)) {
-                out.push(StateSummary::new(
-                    uri.to_owned(),
-                    "application/json",
-                    daily_rev,
+                    host_rev,
                 ));
             }
         }
@@ -201,63 +131,9 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
 }
 
 impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
-    fn read_daily_uri(&self, uri: &str) -> Option<StateEntry> {
-        let ds = self.state.daily_store();
-        let value = match uri {
-            BOOKMARKS_URI => ds.snapshot_bookmarks(),
-            HISTORY_URI => ds.snapshot_history(),
-            TAB_GROUPS_URI => ds.snapshot_tab_groups(),
-            WORKSPACES_URI => ds.snapshot_workspaces(),
-            SETTINGS_URI => ds.snapshot_settings(),
-            _ => return self.read_wave2_uri(uri),
-        };
-        Some(StateEntry::new(
-            uri.to_owned(),
-            "application/json",
-            ds.revision(),
-            value,
-        ))
-    }
-
-    fn read_wave2_uri(&self, uri: &str) -> Option<StateEntry> {
-        let ds = self.state.daily_store();
-        let value = match uri {
-            DOWNLOADS_URI => ds.snapshot_downloads(),
-            PROFILES_URI => ds.snapshot_profiles(),
-            WINDOWS_URI => ds.snapshot_windows(),
-            TABS_META_URI => ds.snapshot_tabs_meta(),
-            SEARCH_ENGINES_URI => ds.snapshot_search_engines(),
-            DEVTOOLS_URI => ds.snapshot_devtools(),
-            CLIPBOARD_URI => ds.snapshot_clipboard(),
-            DIALOGS_URI => ds.snapshot_dialogs(),
-            MEDIA_URI => ds.snapshot_media(),
-            READING_LIST_URI => ds.snapshot_reading_list(),
-            FRAMES_URI => ds.snapshot_frames(),
-            PRIVACY_URI => ds.snapshot_privacy(),
-            AUTH_URI => ds.snapshot_auth(),
-            PROMPTS_URI => ds.snapshot_prompts(),
-            PERMISSIONS_URI => ds.snapshot_permissions(),
-            DIAGNOSTICS_URI => ds.snapshot_diagnostics(),
-            AI_URI => ds.snapshot_ai(),
-            EXTENSIONS_URI => ds.snapshot_extensions(),
-            SYNC_URI => ds.snapshot_sync(),
-            LIFECYCLE_URI => ds.snapshot_lifecycle(),
-            _ => return None,
-        };
-        Some(StateEntry::new(
-            uri.to_owned(),
-            "application/json",
-            ds.revision(),
-            value,
-        ))
-    }
-
     fn read_host_uri(&self, uri: &str) -> Option<StateEntry> {
-        if let Some(entry) = self.read_daily_uri(uri) {
-            return Some(entry);
-        }
         let snaps = self.state.list_snapshots();
-        let max_rev = snaps.iter().map(|s| s.revision).max().unwrap_or(0);
+        let host_rev = self.state.revision();
         let value = match uri {
             PRESENCE_URI => {
                 let control_generation = snaps
@@ -305,24 +181,12 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 "tab_count": snaps.len(),
                 "durable": self.state.is_durable(),
             }),
-            UI_URI => {
-                let (ui_rev, value) = self
-                    .state
-                    .with_ui_state(|ui| (ui.revision(), ui.snapshot()))
-                    .ok()?;
-                return Some(StateEntry::new(
-                    uri.to_owned(),
-                    "application/json",
-                    ui_rev,
-                    value,
-                ));
-            }
             _ => return None,
         };
         Some(StateEntry::new(
             uri.to_owned(),
             "application/json",
-            max_rev,
+            host_rev,
             value,
         ))
     }

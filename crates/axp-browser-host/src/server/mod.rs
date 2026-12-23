@@ -10,6 +10,7 @@ mod refs;
 mod sideband_loop;
 mod state;
 mod state_provider;
+mod state_tabs;
 mod subsystem_hooks;
 mod subsystems;
 mod tab_history;

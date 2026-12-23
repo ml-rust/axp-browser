@@ -1,0 +1,230 @@
+//! Tab record, snapshot, dispatch-tracking, and state-notification helpers for
+//! [`BrowserServerState`].
+
+use std::sync::Arc;
+
+use axp_browser_store::StoredTabRecord;
+use axp_core::HostStateStore;
+
+use crate::adapter::EngineAdapter;
+use crate::control::{InFlightGuard, InFlightOp};
+use crate::error::HostError;
+use crate::server::state::{BrowserServerState, TabRecord};
+use crate::server::tab_snapshot::TabSnapshot;
+
+impl<A: EngineAdapter + 'static> BrowserServerState<A> {
+    /// Insert or update a tab record and emit `summary` and `rev` notifications.
+    pub async fn upsert_tab(&self, record: TabRecord) {
+        let tab_id = record.tab_id;
+        let stored = StoredTabRecord {
+            tab_id,
+            url: record.url.clone(),
+            profile_id: record.profile_id.clone(),
+            mutation_seq: record.mutation_seq,
+        };
+        let revision = self.next_rev();
+        let snapshot = TabSnapshot::from_record(&record, revision);
+        {
+            let mut tabs = self.tabs.lock().await;
+            tabs.insert(tab_id, record);
+        }
+        if let Some(store) = &self.durable_store {
+            let _ = store.save_tab(&stored);
+        }
+        if let Ok(mut snaps) = self.snapshots.lock() {
+            snaps.insert(tab_id, snapshot);
+        }
+        self.notify_tab_changed(tab_id, revision);
+    }
+
+    /// Mutate an existing tab record under the tab lock, refresh its snapshot, and emit events.
+    pub async fn mutate_tab<F, R>(&self, tab_id: u64, f: F) -> Result<R, HostError>
+    where
+        F: FnOnce(&mut TabRecord) -> R,
+    {
+        let revision = self.next_rev();
+        let (result, snapshot) = {
+            let mut tabs = self.tabs.lock().await;
+            let tab = tabs.get_mut(&tab_id).ok_or(HostError::UnknownTab(tab_id))?;
+            let result = f(tab);
+            let snapshot = TabSnapshot::from_record(tab, revision);
+            (result, snapshot)
+        };
+        if let Ok(mut snaps) = self.snapshots.lock() {
+            snaps.insert(tab_id, snapshot);
+        }
+        self.notify_tab_changed(tab_id, revision);
+        Ok(result)
+    }
+
+    /// Return a cloned `TabRecord` for `tab_id`.
+    pub async fn get_tab(&self, tab_id: u64) -> Result<TabRecord, HostError> {
+        self.tabs
+            .lock()
+            .await
+            .get(&tab_id)
+            .cloned()
+            .ok_or(HostError::UnknownTab(tab_id))
+    }
+
+    /// Check agent dispatch under the `tabs` lock and register `op` in `in_flight` before any IPC
+    /// `.await`.
+    pub async fn try_begin_agent_dispatch(
+        &self,
+        tab_id: u64,
+        expected_gen: Option<u64>,
+        mut op: InFlightOp,
+    ) -> Result<(TabRecord, u64, InFlightGuard), HostError> {
+        let tabs = self.tabs.lock().await;
+        let tab = tabs.get(&tab_id).ok_or(HostError::UnknownTab(tab_id))?;
+        tab.arbiter.check_agent_dispatch(expected_gen)?;
+        let control_gen = tab.arbiter.control_generation();
+        op.control_generation = control_gen;
+        op.document_epoch = tab.document_epoch;
+        let dispatch_id = tab
+            .in_flight
+            .lock()
+            .map_err(|_| HostError::Server("in_flight lock poisoned".to_owned()))?
+            .register(op);
+        let guard = InFlightGuard::new(Arc::clone(&tab.in_flight), dispatch_id);
+        Ok((tab.clone(), control_gen, guard))
+    }
+
+    /// Update the watermark fields (`mutation_seq`, `cursor`) of an existing tab.
+    pub async fn update_tab_watermark(
+        &self,
+        tab_id: u64,
+        document_epoch: u64,
+        mutation_seq: u64,
+        cursor: Option<u64>,
+    ) {
+        let revision = self.next_rev();
+        let snapshot = {
+            let mut tabs = self.tabs.lock().await;
+            let Some(tab) = tabs.get_mut(&tab_id) else {
+                return;
+            };
+            tab.document_epoch = document_epoch;
+            tab.mutation_seq = tab.mutation_seq.max(mutation_seq);
+            if let Some(new_cursor) = cursor {
+                tab.cursor = new_cursor;
+            }
+            TabSnapshot::from_record(tab, revision)
+        };
+        if let Ok(mut snaps) = self.snapshots.lock() {
+            snaps.insert(tab_id, snapshot);
+        }
+        self.notify_tab_changed(tab_id, revision);
+    }
+
+    /// Remove a tab record and emit removal events on the attached `HostStateStore`.
+    pub async fn remove_tab(&self, tab_id: u64) -> bool {
+        let removed_root_frame = self
+            .tabs
+            .lock()
+            .await
+            .remove(&tab_id)
+            .map(|tab| tab.root_frame_id);
+        if let Ok(mut snaps) = self.snapshots.lock() {
+            snaps.remove(&tab_id);
+        }
+        if let Ok(mut history) = self.tab_history.lock() {
+            history.remove_tab(tab_id);
+        }
+        if let Some(store) = &self.durable_store {
+            let _ = store.remove_tab(tab_id);
+        }
+        if let Some(root_frame_id) = removed_root_frame {
+            if let Ok(mut activation) = self.activation.lock() {
+                activation.remove_frame(root_frame_id);
+            }
+            if let Ok(mut cache) = self.observation_cache.lock() {
+                cache.invalidate_frame(root_frame_id);
+            }
+            self.detach_tab_site_isolation(tab_id, root_frame_id);
+            let revision = self.next_rev();
+            if let Some(store) = self.clone_state_store() {
+                for leaf in super::state_provider::TAB_LEAVES {
+                    store.notify_removed(
+                        format!("{}{tab_id}/{leaf}", super::state_provider::TABS_URI_PREFIX),
+                        revision,
+                    );
+                }
+                store.notify_changed(
+                    super::state_provider::TABS_LIST_URI.to_owned(),
+                    "application/json",
+                    revision,
+                );
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return a sorted list of snapshots for all currently open tabs.
+    #[must_use]
+    pub fn list_snapshots(&self) -> Vec<TabSnapshot> {
+        let Ok(snaps) = self.snapshots.lock() else {
+            return Vec::new();
+        };
+        let mut items: Vec<TabSnapshot> = snaps.values().cloned().collect();
+        items.sort_by_key(|snap| snap.tab_id);
+        items
+    }
+
+    /// Return a snapshot for a single tab, if present.
+    #[must_use]
+    pub fn get_snapshot(&self, tab_id: u64) -> Option<TabSnapshot> {
+        self.snapshots.lock().ok()?.get(&tab_id).cloned()
+    }
+
+    /// Update a tab's committed navigation state, bumping `viewport_rev` and publishing a snapshot.
+    pub async fn update_tab_navigation(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        origin_id: u64,
+        document_epoch: u64,
+        url: &str,
+    ) -> u64 {
+        let revision = self.next_rev();
+        let (viewport_rev, snapshot) = {
+            let mut tabs = self.tabs.lock().await;
+            let Some(tab) = tabs.get_mut(&tab_id) else {
+                return 0;
+            };
+            tab.root_frame_id = frame_id;
+            tab.origin_id = origin_id;
+            tab.document_epoch = document_epoch;
+            tab.url = url.to_owned();
+            tab.cursor = 0;
+            tab.viewport_rev = tab.viewport_rev.saturating_add(1);
+            (tab.viewport_rev, TabSnapshot::from_record(tab, revision))
+        };
+        if let Ok(mut snaps) = self.snapshots.lock() {
+            snaps.insert(tab_id, snapshot);
+        }
+        self.notify_tab_changed(tab_id, revision);
+        viewport_rev
+    }
+
+    fn clone_state_store(&self) -> Option<HostStateStore> {
+        self.state_store.lock().ok()?.clone()
+    }
+
+    fn notify_tab_changed(&self, tab_id: u64, revision: u64) {
+        if let Some(store) = self.clone_state_store() {
+            for leaf in super::state_provider::TAB_LEAVES {
+                let uri = format!("{}{tab_id}/{leaf}", super::state_provider::TABS_URI_PREFIX);
+                store.notify_changed(uri, "application/json", revision);
+            }
+            for uri in [
+                super::state_provider::TABS_LIST_URI,
+                super::state_provider::PRESENCE_URI,
+            ] {
+                store.notify_changed(uri.to_owned(), "application/json", revision);
+            }
+        }
+    }
+}

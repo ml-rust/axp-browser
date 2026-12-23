@@ -1,5 +1,7 @@
 //! Handle wrapping the daily-driver [`BrowserStore`] with monotonic revision and ID counters.
 
+#![allow(dead_code)] // QUARANTINED Phase B1: retained until Wave 2/4/5 wiring.
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
