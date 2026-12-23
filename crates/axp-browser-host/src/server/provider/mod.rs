@@ -7,6 +7,7 @@ mod challenge;
 pub(crate) mod control_transfer;
 mod cookies;
 mod daily;
+mod daily_wave2;
 mod dispatch;
 mod fill_secret;
 pub(crate) mod handlers;

@@ -8171,3 +8171,179 @@ async fn b1b_wave1_daily_driver_44_ops_and_state_uris() -> TestResult {
 
     Ok(())
 }
+
+async fn test_b2a_downloads(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let dry = dispatch_browser_capability(
+        state,
+        "browser.downloads.start",
+        &json!({ "url": "https://example.com/a.bin", "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(dry["dry_run"], true);
+
+    let started = dispatch_browser_capability(
+        state,
+        "browser.downloads.start",
+        &json!({ "url": "https://example.com/a.bin", "filename": "a.bin" }),
+    )
+    .await?;
+    let id = started["download"]["id"].clone();
+    let list = dispatch_browser_capability(state, "browser.downloads.list", &json!({})).await?;
+    assert!(list.is_object());
+
+    let _ =
+        dispatch_browser_capability(state, "browser.downloads.pause", &json!({ "id": id })).await?;
+    let _ = dispatch_browser_capability(state, "browser.downloads.resume", &json!({ "id": id }))
+        .await?;
+    let _ = dispatch_browser_capability(state, "browser.downloads.inspect", &json!({ "id": id }))
+        .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.downloads.keep_dangerous",
+        &json!({ "id": id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.downloads.set_default_dir",
+        &json!({ "dir": "/tmp/axp-downloads" }),
+    )
+    .await?;
+    let _ =
+        dispatch_browser_capability(state, "browser.downloads.clear_completed", &json!({})).await?;
+    Ok(())
+}
+
+async fn test_b2a_profiles(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let created =
+        dispatch_browser_capability(state, "browser.profiles.create", &json!({ "name": "Work" }))
+            .await?;
+    let id = created["profile"]["id"].clone();
+    let list = dispatch_browser_capability(state, "browser.profiles.list", &json!({})).await?;
+    assert!(list.is_object());
+
+    let _ =
+        dispatch_browser_capability(state, "browser.profiles.switch", &json!({ "id": id })).await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.profiles.configure",
+        &json!({ "id": id, "name": "Work2" }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(state, "browser.profiles.isolate", &json!({ "id": id }))
+        .await?;
+    let _ =
+        dispatch_browser_capability(state, "browser.profiles.delete", &json!({ "id": id })).await?;
+    Ok(())
+}
+
+async fn test_b2a_windows(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let win = dispatch_browser_capability(state, "browser.windows.create", &json!({})).await?;
+    let id = win["window"]["id"].clone();
+    let incog =
+        dispatch_browser_capability(state, "browser.windows.create_incognito", &json!({})).await?;
+    assert!(incog["window"]["id"].is_string());
+    let list = dispatch_browser_capability(state, "browser.windows.list", &json!({})).await?;
+    assert!(list.is_object());
+
+    let _ =
+        dispatch_browser_capability(state, "browser.windows.focus", &json!({ "id": id })).await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.resize",
+        &json!({ "id": id, "width": 1280, "height": 800 }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.move",
+        &json!({ "id": id, "x": 100, "y": 100 }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.split_view",
+        &json!({ "id": id, "tab_ids": [1, 2] }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.split_view_swap",
+        &json!({ "id": id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.split_view_close",
+        &json!({ "id": id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(state, "browser.windows.fullscreen", &json!({ "id": id }))
+        .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.exit_fullscreen",
+        &json!({ "id": id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.always_on_top_toggle",
+        &json!({ "id": id }),
+    )
+    .await?;
+    let _ =
+        dispatch_browser_capability(state, "browser.windows.close", &json!({ "id": id })).await?;
+    let _ =
+        dispatch_browser_capability(state, "browser.windows.restore_closed", &json!({})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn b2a_wave2_downloads_profiles_windows_44_ops() -> TestResult {
+    use axp_browser_host::{BrowserServerOptions, BrowserServerState, BrowserStateProvider};
+    use axp_core::StateProvider;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let state_provider = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+
+    let uris = state_provider.list(None);
+    for expected in [
+        "state://browser/downloads",
+        "state://browser/profiles",
+        "state://browser/windows",
+    ] {
+        assert!(
+            uris.iter().any(|u| u.uri == expected),
+            "missing state URI {expected}"
+        );
+        assert!(
+            state_provider.read(expected).is_some(),
+            "state URI {expected} not readable"
+        );
+    }
+
+    test_b2a_downloads(&state).await?;
+    test_b2a_profiles(&state).await?;
+    test_b2a_windows(&state).await?;
+    Ok(())
+}

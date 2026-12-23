@@ -9,7 +9,10 @@ use crate::daily_tables::{
     TAB_GROUPS_TABLE, WORKSPACES_TABLE,
 };
 use crate::error::StoreError;
-use crate::tables::{SESSIONS_TABLE, StoredTabRecord, TABS_TABLE, UNDO_TABLE, UndoEntry};
+use crate::tables::{
+    CLOSED_WINDOWS_TABLE, DOWNLOADS_TABLE, PROFILES_TABLE, SESSIONS_TABLE, StoredTabRecord,
+    TABS_TABLE, UNDO_TABLE, UndoEntry, WINDOWS_TABLE,
+};
 
 /// Durable `redb`-backed store for sessions, tabs, and single-use undo entries.
 #[derive(Debug)]
@@ -52,6 +55,10 @@ impl BrowserStore {
         let _ = write_txn.open_table(TAB_GROUPS_TABLE)?;
         let _ = write_txn.open_table(WORKSPACES_TABLE)?;
         let _ = write_txn.open_table(SETTINGS_TABLE)?;
+        let _ = write_txn.open_table(DOWNLOADS_TABLE)?;
+        let _ = write_txn.open_table(PROFILES_TABLE)?;
+        let _ = write_txn.open_table(WINDOWS_TABLE)?;
+        let _ = write_txn.open_table(CLOSED_WINDOWS_TABLE)?;
         write_txn.commit()?;
         Ok(())
     }

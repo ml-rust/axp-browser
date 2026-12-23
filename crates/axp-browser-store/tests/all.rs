@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_browser_store::{
-    BrowserStore, StoreError, StoredBookmark, StoredBookmarkFolder, StoredHistoryEntry,
-    StoredSetting, StoredTabGroup, StoredWorkspace,
+    BrowserStore, DownloadRecord, ProfileRecord, StoreError, StoredBookmark, StoredBookmarkFolder,
+    StoredHistoryEntry, StoredSetting, StoredTabGroup, StoredWorkspace, WindowRecord,
 };
 use serde_json::json;
 
@@ -165,6 +165,97 @@ fn reopen_persists_settings_and_reset_clears() -> Result<(), StoreError> {
         assert_eq!(store.search_settings("accessibility")?, vec![zoom]);
         store.reset_settings()?;
         assert!(store.list_settings()?.is_empty());
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn reopen_persists_downloads_profiles_and_windows() -> Result<(), StoreError> {
+    let path = temp_db_path("wave2a");
+    let dl_active = DownloadRecord {
+        id: "dl-1".to_owned(),
+        url: "https://example.com/a.bin".to_owned(),
+        filename: "a.bin".to_owned(),
+        save_path: "/tmp/a.bin".to_owned(),
+        mime_type: "application/octet-stream".to_owned(),
+        status: "in_progress".to_owned(),
+        bytes_received: 512,
+        total_bytes: Some(1024),
+        sha256: None,
+        referrer: Some("https://example.com/".to_owned()),
+        dangerous: false,
+        dangerous_decision: None,
+        created_at_ms: 10,
+        updated_at_ms: 11,
+    };
+    let dl_done = DownloadRecord {
+        id: "dl-2".to_owned(),
+        status: "completed".to_owned(),
+        bytes_received: 1024,
+        sha256: Some("abc".to_owned()),
+        created_at_ms: 20,
+        updated_at_ms: 21,
+        ..dl_active.clone()
+    };
+    let profile = ProfileRecord {
+        id: "prof-1".to_owned(),
+        name: "Work".to_owned(),
+        isolated: true,
+        active: true,
+        settings_json: "{}".to_owned(),
+        created_at_ms: 30,
+    };
+    let win = WindowRecord {
+        id: "win-1".to_owned(),
+        profile_id: "prof-1".to_owned(),
+        incognito: false,
+        focused: true,
+        x: 10,
+        y: 20,
+        width: 1280,
+        height: 800,
+        state: "normal".to_owned(),
+        always_on_top: false,
+        pointer_locked: false,
+        split_ratio_pct: Some(50),
+        split_tab_ids: vec![1, 2],
+        tile_layout: None,
+        tab_ids: vec![1, 2],
+        created_at_ms: 40,
+    };
+    let closed_win = WindowRecord {
+        id: "win-closed".to_owned(),
+        created_at_ms: 50,
+        ..win.clone()
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.put_download(&dl_active)?;
+        store.put_download(&dl_done)?;
+        store.put_profile(&profile)?;
+        store.put_window(&win)?;
+        store.put_closed_window(&closed_win)?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_download("dl-1")?, Some(dl_active.clone()));
+        assert_eq!(store.list_downloads()?.len(), 2);
+        assert_eq!(store.clear_completed_downloads()?, 1);
+        assert_eq!(store.list_downloads()?, vec![dl_active]);
+        assert!(store.delete_download("dl-1")?.is_some());
+
+        assert_eq!(store.get_profile("prof-1")?, Some(profile.clone()));
+        assert_eq!(store.list_profiles()?, vec![profile]);
+        assert!(store.delete_profile("prof-1")?.is_some());
+
+        assert_eq!(store.get_window("win-1")?, Some(win.clone()));
+        assert_eq!(store.list_windows()?, vec![win]);
+        assert!(store.delete_window("win-1")?.is_some());
+
+        assert_eq!(store.list_closed_windows()?, vec![closed_win.clone()]);
+        assert_eq!(store.take_latest_closed_window()?, Some(closed_win));
+        assert!(store.list_closed_windows()?.is_empty());
     }
     let _ = std::fs::remove_file(&path);
     Ok(())

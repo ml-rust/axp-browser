@@ -21,6 +21,9 @@ pub(super) const HISTORY_URI: &str = "state://browser/history";
 pub(super) const TAB_GROUPS_URI: &str = "state://browser/tab_groups";
 pub(super) const WORKSPACES_URI: &str = "state://browser/workspaces";
 pub(super) const SETTINGS_URI: &str = "state://browser/settings";
+pub(super) const DOWNLOADS_URI: &str = "state://browser/downloads";
+pub(super) const PROFILES_URI: &str = "state://browser/profiles";
+pub(super) const WINDOWS_URI: &str = "state://browser/windows";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -93,6 +96,9 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
             TAB_GROUPS_URI,
             WORKSPACES_URI,
             SETTINGS_URI,
+            DOWNLOADS_URI,
+            PROFILES_URI,
+            WINDOWS_URI,
         ] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
@@ -169,6 +175,22 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
             TAB_GROUPS_URI => ds.snapshot_tab_groups(),
             WORKSPACES_URI => ds.snapshot_workspaces(),
             SETTINGS_URI => ds.snapshot_settings(),
+            _ => return self.read_wave2_uri(uri),
+        };
+        Some(StateEntry::new(
+            uri.to_owned(),
+            "application/json",
+            ds.revision(),
+            value,
+        ))
+    }
+
+    fn read_wave2_uri(&self, uri: &str) -> Option<StateEntry> {
+        let ds = self.state.daily_store();
+        let value = match uri {
+            DOWNLOADS_URI => ds.snapshot_downloads(),
+            PROFILES_URI => ds.snapshot_profiles(),
+            WINDOWS_URI => ds.snapshot_windows(),
             _ => return None,
         };
         Some(StateEntry::new(

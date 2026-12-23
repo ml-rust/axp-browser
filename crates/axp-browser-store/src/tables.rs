@@ -12,6 +12,19 @@ pub const TABS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("tabs");
 /// Undo entries table (`undo_token -> JSON`).
 pub const UNDO_TABLE: TableDefinition<&str, &str> = TableDefinition::new("undo");
 
+/// Download records table (`download_id -> JSON`).
+pub const DOWNLOADS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("downloads");
+
+/// Profile records table (`profile_id -> JSON`).
+pub const PROFILES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("profiles");
+
+/// Open window records table (`window_id -> JSON`).
+pub const WINDOWS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("windows");
+
+/// Recently closed window records table (`window_id -> JSON`).
+pub const CLOSED_WINDOWS_TABLE: TableDefinition<&str, &str> =
+    TableDefinition::new("closed_windows");
+
 /// Durable representation of an open browser tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTabRecord {

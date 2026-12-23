@@ -98,7 +98,8 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
     let builder = register_cookies(builder, Arc::clone(&state));
     let builder = register_undo(builder, Arc::clone(&state));
     let builder = register_ui_capabilities(builder, Arc::clone(&state));
-    let builder = super::daily::register_daily_wave1_capabilities(builder, state);
+    let builder = super::daily::register_daily_wave1_capabilities(builder, Arc::clone(&state));
+    let builder = super::daily_wave2::register_daily_wave2a_capabilities(builder, state);
     builder
         .build()
         .map_err(|err| HostError::Server(err.to_string()))

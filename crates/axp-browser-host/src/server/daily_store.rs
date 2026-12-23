@@ -116,4 +116,36 @@ impl DailyStoreHandle {
             "settings": settings,
         })
     }
+
+    /// Serialize stored downloads for `state://browser/downloads`.
+    #[must_use]
+    pub(crate) fn snapshot_downloads(&self) -> Value {
+        let downloads = self.store.list_downloads().unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "downloads": downloads,
+        })
+    }
+
+    /// Serialize stored profiles for `state://browser/profiles`.
+    #[must_use]
+    pub(crate) fn snapshot_profiles(&self) -> Value {
+        let profiles = self.store.list_profiles().unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "profiles": profiles,
+        })
+    }
+
+    /// Serialize stored windows and closed windows for `state://browser/windows`.
+    #[must_use]
+    pub(crate) fn snapshot_windows(&self) -> Value {
+        let windows = self.store.list_windows().unwrap_or_default();
+        let closed_windows = self.store.list_closed_windows().unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "windows": windows,
+            "closed_windows": closed_windows,
+        })
+    }
 }
