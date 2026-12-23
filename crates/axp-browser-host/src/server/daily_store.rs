@@ -215,4 +215,34 @@ impl DailyStoreHandle {
             "states": states,
         })
     }
+
+    /// Serialize stored media states for `state://browser/media`.
+    #[must_use]
+    pub(crate) fn snapshot_media(&self) -> Value {
+        let states = self.store.list_media_states().unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "states": states,
+        })
+    }
+
+    /// Serialize stored reading list items for `state://browser/reading_list`.
+    #[must_use]
+    pub(crate) fn snapshot_reading_list(&self) -> Value {
+        let items = self.store.list_reading_list().unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "items": items,
+        })
+    }
+
+    /// Serialize stored frames states for `state://browser/frames`.
+    #[must_use]
+    pub(crate) fn snapshot_frames(&self) -> Value {
+        let states = self.store.list_frames_states().unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "states": states,
+        })
+    }
 }

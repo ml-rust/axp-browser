@@ -29,6 +29,9 @@ pub(super) const SEARCH_ENGINES_URI: &str = "state://browser/search_engines";
 pub(super) const DEVTOOLS_URI: &str = "state://browser/devtools";
 pub(super) const CLIPBOARD_URI: &str = "state://browser/clipboard";
 pub(super) const DIALOGS_URI: &str = "state://browser/dialogs";
+pub(super) const MEDIA_URI: &str = "state://browser/media";
+pub(super) const READING_LIST_URI: &str = "state://browser/reading_list";
+pub(super) const FRAMES_URI: &str = "state://browser/frames";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -109,6 +112,9 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
             DEVTOOLS_URI,
             CLIPBOARD_URI,
             DIALOGS_URI,
+            MEDIA_URI,
+            READING_LIST_URI,
+            FRAMES_URI,
         ] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
@@ -206,6 +212,9 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
             DEVTOOLS_URI => ds.snapshot_devtools(),
             CLIPBOARD_URI => ds.snapshot_clipboard(),
             DIALOGS_URI => ds.snapshot_dialogs(),
+            MEDIA_URI => ds.snapshot_media(),
+            READING_LIST_URI => ds.snapshot_reading_list(),
+            FRAMES_URI => ds.snapshot_frames(),
             _ => return None,
         };
         Some(StateEntry::new(

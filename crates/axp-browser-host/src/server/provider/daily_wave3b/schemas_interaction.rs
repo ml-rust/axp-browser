@@ -128,7 +128,8 @@ pub(super) fn register_interaction_schemas<A: EngineAdapter + 'static>(
     let b = reg_dialogs(b, &state);
     let b = reg_keys(b, &state);
     let b = reg_ime(b, &state);
-    reg_pointer_touch(b, &state)
+    let b = reg_pointer_events(b, &state);
+    reg_touch_events(b, &state)
 }
 
 fn reg_mouse_a<A: EngineAdapter + 'static>(
@@ -590,76 +591,182 @@ fn reg_ime<A: EngineAdapter + 'static>(
     )
 }
 
-fn reg_pointer_touch<A: EngineAdapter + 'static>(
+fn reg_pointer_events<A: EngineAdapter + 'static>(
     b: InProcessProviderBuilder,
     s: &Arc<BrowserServerState<A>>,
 ) -> InProcessProviderBuilder {
-    let ops = [
-        (
-            BROWSER_INTERACTION_POINTER_DOWN,
-            "Press a pointer button at a target element or viewport coordinate.",
-            "browser.interaction.pointer_down(tab_id: integer, dry_run?: boolean): object",
-            "pointer_down",
-        ),
-        (
-            BROWSER_INTERACTION_POINTER_MOVE,
-            "Move the pointer to a target element or viewport coordinate.",
-            "browser.interaction.pointer_move(tab_id: integer, dry_run?: boolean): object",
-            "pointer_move",
-        ),
-        (
-            BROWSER_INTERACTION_POINTER_UP,
-            "Release a pointer button at a target element or viewport coordinate.",
-            "browser.interaction.pointer_up(tab_id: integer, dry_run?: boolean): object",
-            "pointer_up",
-        ),
-        (
-            BROWSER_INTERACTION_WHEEL_SCROLL,
-            "Dispatch a wheel scroll event with explicit axis and delta values.",
-            "browser.interaction.wheel_scroll(tab_id: integer, dry_run?: boolean): object",
-            "wheel_scroll",
-        ),
-        (
-            BROWSER_INTERACTION_TOUCH_TAP,
-            "Perform a single-finger touch tap on a target element or coordinate.",
-            "browser.interaction.touch_tap(tab_id: integer, dry_run?: boolean): object",
-            "touch_tap",
-        ),
-        (
-            BROWSER_INTERACTION_TOUCH_LONG_PRESS,
-            "Perform a sustained touch long press on a target element or coordinate.",
-            "browser.interaction.touch_long_press(tab_id: integer, dry_run?: boolean): object",
-            "touch_long_press",
-        ),
-        (
-            BROWSER_INTERACTION_TOUCH_SWIPE,
-            "Perform a directional touch swipe gesture across the viewport.",
-            "browser.interaction.touch_swipe(tab_id: integer, dry_run?: boolean): object",
-            "touch_swipe",
-        ),
-        (
-            BROWSER_INTERACTION_PINCH_ZOOM,
-            "Perform a two-finger pinch gesture to zoom in or out.",
-            "browser.interaction.pinch_zoom(tab_id: integer, dry_run?: boolean): object",
-            "pinch_zoom",
-        ),
-    ];
-    let mut b = b;
-    for (name, desc, sig, action) in ops {
-        b = reg(
-            b,
-            s,
-            CapSpec {
-                name,
-                desc,
-                sig,
-                schema: tab_dry_schema(),
-                ann: mutating(),
-            },
-            move |s, p| {
-                Box::pin(async move { to_out(inp::handle_input_event(&s, &p, name, action)) })
-            },
-        );
-    }
-    b
+    let b = reg(
+        b,
+        s,
+        CapSpec {
+            name: BROWSER_INTERACTION_POINTER_DOWN,
+            desc: "Press a pointer button at a target element or viewport coordinate.",
+            sig: "browser.interaction.pointer_down(tab_id: integer, dry_run?: boolean): object",
+            schema: tab_dry_schema(),
+            ann: mutating(),
+        },
+        |s, p| {
+            Box::pin(async move {
+                to_out(inp::handle_input_event(
+                    &s,
+                    &p,
+                    BROWSER_INTERACTION_POINTER_DOWN,
+                    "pointer_down",
+                ))
+            })
+        },
+    );
+    let b = reg(
+        b,
+        s,
+        CapSpec {
+            name: BROWSER_INTERACTION_POINTER_MOVE,
+            desc: "Move the pointer to a target element or viewport coordinate.",
+            sig: "browser.interaction.pointer_move(tab_id: integer, dry_run?: boolean): object",
+            schema: tab_dry_schema(),
+            ann: mutating(),
+        },
+        |s, p| {
+            Box::pin(async move {
+                to_out(inp::handle_input_event(
+                    &s,
+                    &p,
+                    BROWSER_INTERACTION_POINTER_MOVE,
+                    "pointer_move",
+                ))
+            })
+        },
+    );
+    let b = reg(
+        b,
+        s,
+        CapSpec {
+            name: BROWSER_INTERACTION_POINTER_UP,
+            desc: "Release a pointer button at a target element or viewport coordinate.",
+            sig: "browser.interaction.pointer_up(tab_id: integer, dry_run?: boolean): object",
+            schema: tab_dry_schema(),
+            ann: mutating(),
+        },
+        |s, p| {
+            Box::pin(async move {
+                to_out(inp::handle_input_event(
+                    &s,
+                    &p,
+                    BROWSER_INTERACTION_POINTER_UP,
+                    "pointer_up",
+                ))
+            })
+        },
+    );
+    reg(
+        b,
+        s,
+        CapSpec {
+            name: BROWSER_INTERACTION_WHEEL_SCROLL,
+            desc: "Dispatch a wheel scroll event with explicit axis and delta values.",
+            sig: "browser.interaction.wheel_scroll(tab_id: integer, dry_run?: boolean): object",
+            schema: tab_dry_schema(),
+            ann: mutating(),
+        },
+        |s, p| {
+            Box::pin(async move {
+                to_out(inp::handle_input_event(
+                    &s,
+                    &p,
+                    BROWSER_INTERACTION_WHEEL_SCROLL,
+                    "wheel_scroll",
+                ))
+            })
+        },
+    )
+}
+
+fn reg_touch_events<A: EngineAdapter + 'static>(
+    b: InProcessProviderBuilder,
+    s: &Arc<BrowserServerState<A>>,
+) -> InProcessProviderBuilder {
+    let b = reg(
+        b,
+        s,
+        CapSpec {
+            name: BROWSER_INTERACTION_TOUCH_TAP,
+            desc: "Perform a single-finger touch tap on a target element or coordinate.",
+            sig: "browser.interaction.touch_tap(tab_id: integer, dry_run?: boolean): object",
+            schema: tab_dry_schema(),
+            ann: mutating(),
+        },
+        |s, p| {
+            Box::pin(async move {
+                to_out(inp::handle_input_event(
+                    &s,
+                    &p,
+                    BROWSER_INTERACTION_TOUCH_TAP,
+                    "touch_tap",
+                ))
+            })
+        },
+    );
+    let b = reg(
+        b,
+        s,
+        CapSpec {
+            name: BROWSER_INTERACTION_TOUCH_LONG_PRESS,
+            desc: "Perform a sustained touch long press on a target element or coordinate.",
+            sig: "browser.interaction.touch_long_press(tab_id: integer, dry_run?: boolean): object",
+            schema: tab_dry_schema(),
+            ann: mutating(),
+        },
+        |s, p| {
+            Box::pin(async move {
+                to_out(inp::handle_input_event(
+                    &s,
+                    &p,
+                    BROWSER_INTERACTION_TOUCH_LONG_PRESS,
+                    "touch_long_press",
+                ))
+            })
+        },
+    );
+    let b = reg(
+        b,
+        s,
+        CapSpec {
+            name: BROWSER_INTERACTION_TOUCH_SWIPE,
+            desc: "Perform a directional touch swipe gesture across the viewport.",
+            sig: "browser.interaction.touch_swipe(tab_id: integer, dry_run?: boolean): object",
+            schema: tab_dry_schema(),
+            ann: mutating(),
+        },
+        |s, p| {
+            Box::pin(async move {
+                to_out(inp::handle_input_event(
+                    &s,
+                    &p,
+                    BROWSER_INTERACTION_TOUCH_SWIPE,
+                    "touch_swipe",
+                ))
+            })
+        },
+    );
+    reg(
+        b,
+        s,
+        CapSpec {
+            name: BROWSER_INTERACTION_PINCH_ZOOM,
+            desc: "Perform a two-finger pinch gesture to zoom in or out.",
+            sig: "browser.interaction.pinch_zoom(tab_id: integer, dry_run?: boolean): object",
+            schema: tab_dry_schema(),
+            ann: mutating(),
+        },
+        |s, p| {
+            Box::pin(async move {
+                to_out(inp::handle_input_event(
+                    &s,
+                    &p,
+                    BROWSER_INTERACTION_PINCH_ZOOM,
+                    "pinch_zoom",
+                ))
+            })
+        },
+    )
 }

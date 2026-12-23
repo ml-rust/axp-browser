@@ -8652,3 +8652,91 @@ async fn b3b_wave3_interaction_forms_understanding_clipboard_65_ops() -> TestRes
     call("browser.clipboard.read_formats", json!({})).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn b4a_wave4a_media_page_actions_frames_78_ops() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_browser_proto::DAILY_WAVE4A_CAPABILITIES;
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    assert_eq!(DAILY_WAVE4A_CAPABILITIES.len(), 78);
+
+    let sp = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = sp.list(None);
+    for uri in [
+        "state://browser/media",
+        "state://browser/reading_list",
+        "state://browser/frames",
+    ] {
+        assert!(uris.iter().any(|u| u.uri == uri), "missing URI `{uri}`");
+        assert!(sp.read(uri).is_some(), "unreadable URI `{uri}`");
+    }
+
+    let t = "1";
+    let call = |op, p| {
+        let state = &state;
+        async move { dispatch_browser_capability(state, op, &p).await }
+    };
+
+    let dry = call(
+        "browser.media.play",
+        json!({ "tab_id": t, "dry_run": true }),
+    )
+    .await?;
+    assert!(dry["dry_run"].as_bool().unwrap_or(false));
+    call("browser.media.play", json!({ "tab_id": t })).await?;
+    call(
+        "browser.media.set_volume",
+        json!({ "tab_id": t, "volume": 0.5 }),
+    )
+    .await?;
+    call("browser.media.pip_enter", json!({ "tab_id": t })).await?;
+
+    let added = call(
+        "browser.page_actions.reading_list_add",
+        json!({ "url": "https://example.com/article", "title": "Article" }),
+    )
+    .await?;
+    let item_id = added["id"]
+        .as_str()
+        .or_else(|| added["item"]["id"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    call("browser.page_actions.reading_list_list", json!({})).await?;
+    call(
+        "browser.page_actions.reading_list_mark_read",
+        json!({ "id": item_id }),
+    )
+    .await?;
+    call(
+        "browser.page_actions.reading_list_remove",
+        json!({ "id": item_id }),
+    )
+    .await?;
+    call(
+        "browser.page_actions.translate_page",
+        json!({ "tab_id": t, "target_lang": "en" }),
+    )
+    .await?;
+
+    call("browser.frames.iframe_list", json!({ "tab_id": t })).await?;
+    call(
+        "browser.frames.popup_allow_origin",
+        json!({ "tab_id": t, "origin": "https://example.com" }),
+    )
+    .await?;
+    call(
+        "browser.frames.service_worker_bypass_for_network",
+        json!({ "tab_id": t, "enabled": true }),
+    )
+    .await?;
+    Ok(())
+}

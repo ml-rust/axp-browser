@@ -10,6 +10,7 @@ mod daily_settings;
 mod daily_tables;
 mod daily_tabs_nav;
 mod daily_tabs_ws;
+mod daily_wave4a;
 mod error;
 mod store;
 mod tables;
@@ -24,11 +25,13 @@ pub use daily_tables::{
     StoredWorkspace, TAB_GROUPS_TABLE, WORKSPACES_TABLE,
 };
 pub use daily_tabs_nav::{ClosedTabRecord, FindBarStateRecord, SearchEngineRecord, TabMetaRecord};
+pub use daily_wave4a::{FramesStateRecord, MediaStateRecord, ReadingListRecord};
 pub use error::StoreError;
 pub use store::BrowserStore;
 pub use tables::{
     CLIPBOARD_TABLE, CLOSED_TABS_TABLE, CLOSED_WINDOWS_TABLE, DEVTOOLS_BREAKPOINTS_TABLE,
     DEVTOOLS_NET_RULES_TABLE, DEVTOOLS_SESSIONS_TABLE, DIALOGS_TABLE, DOWNLOADS_TABLE,
-    FIND_BAR_TABLE, INTERACTION_STATE_TABLE, PROFILES_TABLE, SEARCH_ENGINES_TABLE, SESSIONS_TABLE,
-    StoredTabRecord, TAB_META_TABLE, TABS_TABLE, UNDO_TABLE, UndoEntry, WINDOWS_TABLE,
+    FIND_BAR_TABLE, FRAMES_STATE_TABLE, INTERACTION_STATE_TABLE, MEDIA_STATE_TABLE, PROFILES_TABLE,
+    READING_LIST_TABLE, SEARCH_ENGINES_TABLE, SESSIONS_TABLE, StoredTabRecord, TAB_META_TABLE,
+    TABS_TABLE, UNDO_TABLE, UndoEntry, WINDOWS_TABLE,
 };

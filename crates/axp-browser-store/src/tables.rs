@@ -60,6 +60,15 @@ pub const DIALOGS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("dia
 pub const INTERACTION_STATE_TABLE: TableDefinition<&str, &str> =
     TableDefinition::new("interaction_state");
 
+/// Per-tab media state records table (`tab_id -> JSON bytes`).
+pub const MEDIA_STATE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("media_state");
+
+/// Reading list item records table (`id -> JSON bytes`).
+pub const READING_LIST_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("reading_list");
+
+/// Per-tab frames state records table (`tab_id -> JSON bytes`).
+pub const FRAMES_STATE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("frames_state");
+
 /// Durable representation of an open browser tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTabRecord {

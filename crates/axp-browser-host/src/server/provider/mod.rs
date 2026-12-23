@@ -11,6 +11,7 @@ mod daily_wave2;
 mod daily_wave2b;
 mod daily_wave3a;
 mod daily_wave3b;
+mod daily_wave4a;
 mod dispatch;
 mod fill_secret;
 pub(crate) mod handlers;

@@ -6,9 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axp_browser_store::{
     BrowserStore, ClipboardRecord, ClosedTabRecord, DevToolsBreakpointRecord,
     DevToolsNetRuleRecord, DevToolsSessionRecord, DialogRecord, DownloadRecord, FindBarStateRecord,
-    InteractionStateRecord, ProfileRecord, SearchEngineRecord, StoreError, StoredBookmark,
-    StoredBookmarkFolder, StoredHistoryEntry, StoredSetting, StoredTabGroup, StoredWorkspace,
-    TabMetaRecord, WindowRecord,
+    FramesStateRecord, InteractionStateRecord, MediaStateRecord, ProfileRecord, ReadingListRecord,
+    SearchEngineRecord, StoreError, StoredBookmark, StoredBookmarkFolder, StoredHistoryEntry,
+    StoredSetting, StoredTabGroup, StoredWorkspace, TabMetaRecord, WindowRecord,
 };
 use serde_json::json;
 
@@ -463,6 +463,69 @@ fn reopen_persists_clipboard_dialogs_and_interaction_state() -> Result<(), Store
         assert_eq!(store.get_interaction_state(11)?, Some(state.clone()));
         assert_eq!(store.get_interaction_state(99)?, None);
         assert_eq!(store.list_interaction_states()?, vec![state]);
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn reopen_persists_wave4a_media_reading_list_and_frames() -> Result<(), StoreError> {
+    let path = temp_db_path("wave4a");
+    let media = MediaStateRecord {
+        tab_id: "tab-42".into(),
+        muted: true,
+        volume: 0.5,
+        playback_rate: 1.25,
+        captions_enabled: true,
+        caption_track: Some("en".into()),
+        pip_active: true,
+        fullscreen: false,
+        audio_output_device: Some("speakers-1".into()),
+        camera_device: None,
+        microphone_device: None,
+        cast_target: Some("tv-living".into()),
+        display_sharing: false,
+        updated_at_ms: 1_700_000_000_001,
+    };
+    let item = ReadingListRecord {
+        id: "rl-1".into(),
+        url: "https://example.com/article".into(),
+        title: "Example Article".into(),
+        read: false,
+        added_at_ms: 1_700_000_000_002,
+        updated_at_ms: 1_700_000_000_002,
+    };
+    let frames = FramesStateRecord {
+        tab_id: "tab-42".into(),
+        active_iframe_id: Some("iframe-1".into()),
+        active_shadow_root_id: Some("shadow-1".into()),
+        allowed_popup_origins: vec!["https://allowed.example".into()],
+        blocked_popup_origins: vec!["https://blocked.example".into()],
+        bypass_service_worker: true,
+        updated_at_ms: 1_700_000_000_003,
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.put_media_state(&media)?;
+        store.put_reading_list_item(&item)?;
+        store.put_frames_state(&frames)?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_media_state("tab-42")?, Some(media.clone()));
+        assert_eq!(store.get_media_state("missing")?, None);
+        assert_eq!(store.list_media_states()?, vec![media]);
+
+        assert_eq!(store.get_reading_list_item("rl-1")?, Some(item.clone()));
+        assert_eq!(store.get_reading_list_item("missing")?, None);
+        assert_eq!(store.list_reading_list()?, vec![item]);
+        assert!(store.delete_reading_list_item("rl-1")?);
+        assert!(!store.delete_reading_list_item("rl-1")?);
+        assert_eq!(store.get_reading_list_item("rl-1")?, None);
+
+        assert_eq!(store.get_frames_state("tab-42")?, Some(frames.clone()));
+        assert_eq!(store.get_frames_state("missing")?, None);
+        assert_eq!(store.list_frames_states()?, vec![frames]);
     }
     let _ = std::fs::remove_file(&path);
     Ok(())

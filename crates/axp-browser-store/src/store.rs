@@ -12,8 +12,9 @@ use crate::error::StoreError;
 use crate::tables::{
     CLIPBOARD_TABLE, CLOSED_TABS_TABLE, CLOSED_WINDOWS_TABLE, DEVTOOLS_BREAKPOINTS_TABLE,
     DEVTOOLS_NET_RULES_TABLE, DEVTOOLS_SESSIONS_TABLE, DIALOGS_TABLE, DOWNLOADS_TABLE,
-    FIND_BAR_TABLE, INTERACTION_STATE_TABLE, PROFILES_TABLE, SEARCH_ENGINES_TABLE, SESSIONS_TABLE,
-    StoredTabRecord, TAB_META_TABLE, TABS_TABLE, UNDO_TABLE, UndoEntry, WINDOWS_TABLE,
+    FIND_BAR_TABLE, FRAMES_STATE_TABLE, INTERACTION_STATE_TABLE, MEDIA_STATE_TABLE, PROFILES_TABLE,
+    READING_LIST_TABLE, SEARCH_ENGINES_TABLE, SESSIONS_TABLE, StoredTabRecord, TAB_META_TABLE,
+    TABS_TABLE, UNDO_TABLE, UndoEntry, WINDOWS_TABLE,
 };
 
 /// Durable `redb`-backed store for sessions, tabs, and single-use undo entries.
@@ -71,6 +72,9 @@ impl BrowserStore {
         let _ = write_txn.open_table(CLIPBOARD_TABLE)?;
         let _ = write_txn.open_table(DIALOGS_TABLE)?;
         let _ = write_txn.open_table(INTERACTION_STATE_TABLE)?;
+        let _ = write_txn.open_table(MEDIA_STATE_TABLE)?;
+        let _ = write_txn.open_table(READING_LIST_TABLE)?;
+        let _ = write_txn.open_table(FRAMES_STATE_TABLE)?;
         write_txn.commit()?;
         Ok(())
     }
