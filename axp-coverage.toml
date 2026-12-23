@@ -1,0 +1,103 @@
+[coverage]
+mode = "auto"
+fail_on_policy_violation = true
+
+# Internal CLI entrypoints
+[[operations]]
+match = "cli.serve"
+policy = "internal"
+reason = "Starts the browser host daemon process"
+
+[[operations]]
+match = "cli.bench_core"
+policy = "internal"
+reason = "Internal core benchmark harness"
+
+[[operations]]
+match = "cli.bench_url"
+policy = "internal"
+reason = "Internal URL benchmark harness"
+
+[[operations]]
+match = "cli.renderer_child"
+policy = "internal"
+reason = "Internal renderer subprocess entrypoint"
+
+[[operations]]
+match = "cli.version"
+policy = "internal"
+reason = "Prints build version metadata"
+
+[[operations]]
+match = "cli.desktop"
+policy = "internal"
+reason = "Launches interactive desktop window process"
+
+[[operations]]
+match = "cli.viewer"
+policy = "internal"
+reason = "Launches interactive viewer window process"
+
+# Restricted CLI entrypoints
+[[operations]]
+match = "cli.ext"
+policy = "restricted"
+reason = "Extension management requires explicit human approval"
+
+# Exposed CLI entrypoints
+[[operations]]
+match = "cli.ai"
+policy = "expose"
+
+[[operations]]
+match = "cli.attach"
+policy = "expose"
+
+[[operations]]
+match = "cli.audio"
+policy = "expose"
+
+[[operations]]
+match = "cli.extract"
+policy = "expose"
+
+[[operations]]
+match = "cli.pdf"
+policy = "expose"
+
+[[operations]]
+match = "cli.record"
+policy = "expose"
+
+[[operations]]
+match = "cli.screenshot"
+policy = "expose"
+
+[[operations]]
+match = "cli.stream"
+policy = "expose"
+
+[[operations]]
+match = "cli.sync"
+policy = "expose"
+
+# Authority boundary rules
+[[operations]]
+match = "vault.export_raw_credentials"
+policy = "human_only"
+reason = "Raw credential export requires direct human action"
+
+[[operations]]
+match = "browser.ext.install"
+policy = "restricted"
+reason = "Requires explicit human approval"
+
+[[operations]]
+match = "browser.history.clear"
+policy = "restricted"
+reason = "Requires explicit human approval"
+
+[[operations]]
+match = "browser.cookies.write"
+policy = "restricted"
+reason = "Requires explicit human approval"
