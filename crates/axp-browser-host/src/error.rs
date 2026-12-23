@@ -105,4 +105,22 @@ pub enum HostError {
         /// Name of the missing or uninstalled capability.
         capability: String,
     },
+
+    /// Caller supplied an `expected_revision` that does not match the current state revision.
+    #[error("revision conflict: expected {expected}, actual {actual}")]
+    RevisionConflict {
+        /// Revision expected by the caller.
+        expected: u64,
+        /// Current authoritative host state revision.
+        actual: u64,
+    },
+
+    /// Caller attempted to invoke a control that is currently disabled.
+    #[error("control `{control}` is disabled: {reason}")]
+    ControlDisabled {
+        /// Name of the disabled control or command.
+        control: String,
+        /// Human-readable reason the control cannot execute.
+        reason: String,
+    },
 }

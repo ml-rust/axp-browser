@@ -38,14 +38,14 @@ impl TabHistory {
 
 /// Host-owned store mapping open tab IDs to bounded session history stacks.
 #[derive(Debug, Default)]
-pub(super) struct TabHistoryStore {
+pub(crate) struct TabHistoryStore {
     stacks: HashMap<u64, TabHistory>,
     active_tab_id: Option<u64>,
 }
 
 impl TabHistoryStore {
     /// Initialize a newly opened tab's history at `url` and mark it active.
-    pub(super) fn init_tab(&mut self, tab_id: u64, url: String) {
+    pub(crate) fn init_tab(&mut self, tab_id: u64, url: String) {
         self.stacks.insert(
             tab_id,
             TabHistory {
@@ -57,7 +57,7 @@ impl TabHistoryStore {
     }
 
     /// Push a new navigation URL, truncating any forward tail and capping length.
-    pub(super) fn push(&mut self, tab_id: u64, url: String) -> HistoryState {
+    pub(crate) fn push(&mut self, tab_id: u64, url: String) -> HistoryState {
         let Some(stack) = self.stacks.get_mut(&tab_id) else {
             self.stacks.insert(
                 tab_id,
@@ -83,7 +83,7 @@ impl TabHistoryStore {
     }
 
     /// Peek the previous history entry without mutating the active cursor.
-    pub(super) fn peek_back(&self, tab_id: u64) -> Option<(usize, String)> {
+    pub(crate) fn peek_back(&self, tab_id: u64) -> Option<(usize, String)> {
         let stack = self.stacks.get(&tab_id)?;
         if stack.index == 0 {
             return None;
@@ -97,7 +97,7 @@ impl TabHistoryStore {
     }
 
     /// Peek the next history entry without mutating the active cursor.
-    pub(super) fn peek_forward(&self, tab_id: u64) -> Option<(usize, String)> {
+    pub(crate) fn peek_forward(&self, tab_id: u64) -> Option<(usize, String)> {
         let stack = self.stacks.get(&tab_id)?;
         let target_idx = stack.index.checked_add(1)?;
         stack
@@ -108,7 +108,7 @@ impl TabHistoryStore {
     }
 
     /// Commit a completed `back` or `forward` navigation index and return the updated state.
-    pub(super) fn commit_index(&mut self, tab_id: u64, new_index: usize) -> HistoryState {
+    pub(crate) fn commit_index(&mut self, tab_id: u64, new_index: usize) -> HistoryState {
         let Some(stack) = self.stacks.get_mut(&tab_id) else {
             return HistoryState::default();
         };
@@ -119,30 +119,30 @@ impl TabHistoryStore {
     }
 
     /// Return the URL at the tab's current history index, if tracked.
-    pub(super) fn current(&self, tab_id: u64) -> Option<String> {
+    pub(crate) fn current(&self, tab_id: u64) -> Option<String> {
         let stack = self.stacks.get(&tab_id)?;
         stack.entries.get(stack.index).cloned()
     }
 
     /// Return the current [`HistoryState`] for `tab_id`.
-    pub(super) fn state(&self, tab_id: u64) -> HistoryState {
+    pub(crate) fn state(&self, tab_id: u64) -> HistoryState {
         self.stacks
             .get(&tab_id)
             .map_or_else(HistoryState::default, TabHistory::state)
     }
 
     /// Return the currently active tab ID, if any tab is open.
-    pub(super) const fn active_tab_id(&self) -> Option<u64> {
+    pub(crate) const fn active_tab_id(&self) -> Option<u64> {
         self.active_tab_id
     }
 
     /// Set the active tab ID.
-    pub(super) const fn set_active_tab(&mut self, tab_id: u64) {
+    pub(crate) const fn set_active_tab(&mut self, tab_id: u64) {
         self.active_tab_id = Some(tab_id);
     }
 
     /// Drop a closed tab's history and reassign `active_tab_id` if needed.
-    pub(super) fn remove_tab(&mut self, tab_id: u64) {
+    pub(crate) fn remove_tab(&mut self, tab_id: u64) {
         self.stacks.remove(&tab_id);
         if self.active_tab_id == Some(tab_id) {
             self.active_tab_id = self.stacks.keys().copied().min();

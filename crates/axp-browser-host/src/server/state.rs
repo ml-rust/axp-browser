@@ -18,6 +18,7 @@ use zeroize::Zeroize;
 use crate::activation::UserActivationState;
 use crate::adapter::EngineAdapter;
 use crate::cache::ObservationCache;
+use crate::commands::{BrowserCommandService, CommandIdempotencyStore};
 use crate::control::{ControlArbiter, TabInFlightTracker};
 use crate::error::HostError;
 use crate::frame_tree::{FrameEntry, FrameTree, RectF32};
@@ -37,6 +38,8 @@ use crate::server::tab_snapshot::TabSnapshot;
 pub struct TabRecord {
     /// Host-assigned tab identifier.
     pub tab_id: u64,
+    /// Owning window identifier (defaults to `1` for headless/single-window sessions).
+    pub window_id: u64,
     /// Immutable profile identifier owning this tab.
     pub profile_id: String,
     /// Root frame identifier reported by the engine adapter.
@@ -86,8 +89,10 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     subsystems: Arc<HostSubsystems>,
     session_key: SessionKey,
     session_id: u64,
-    pub(super) tabs: Mutex<HashMap<u64, TabRecord>>,
+    pub(crate) tabs: Mutex<HashMap<u64, TabRecord>>,
     pub(super) snapshots: StdMutex<HashMap<u64, TabSnapshot>>,
+    pub(crate) active_tab_by_window: StdMutex<HashMap<u64, u64>>,
+    pub(crate) command_idempotency: StdMutex<CommandIdempotencyStore>,
     next_tab_id: AtomicU64,
     rev: AtomicU64,
     pub(super) state_store: StdMutex<Option<HostStateStore>>,
@@ -96,7 +101,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     ephemeral_undo: StdMutex<HashMap<String, UndoEntry>>,
     artifact_store: ArtifactStore,
     pub(super) approved_uploads: StdMutex<crate::server::approved_uploads::ApprovedUploadStore>,
-    pub(super) tab_history: StdMutex<crate::server::tab_history::TabHistoryStore>,
+    pub(crate) tab_history: StdMutex<crate::server::tab_history::TabHistoryStore>,
     ui_state: StdMutex<crate::server::ui_state::HostUiState>,
 }
 
@@ -178,6 +183,8 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             session_id: 1,
             tabs: Mutex::new(HashMap::new()),
             snapshots: StdMutex::new(HashMap::new()),
+            active_tab_by_window: StdMutex::new(HashMap::new()),
+            command_idempotency: StdMutex::new(CommandIdempotencyStore::default()),
             next_tab_id: AtomicU64::new(1),
             rev: AtomicU64::new(1),
             state_store: StdMutex::new(None),
@@ -193,8 +200,30 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         })
     }
 
+    /// Borrow the authoritative command service facade over this server state.
+    #[must_use]
+    pub fn commands(&self) -> BrowserCommandService<'_, A> {
+        BrowserCommandService::new(self)
+    }
+
+    /// Return the authoritative active tab identifier for `window_id`, if any.
+    #[must_use]
+    pub fn active_tab_id(&self, window_id: u64) -> Option<u64> {
+        self.active_tab_by_window
+            .lock()
+            .ok()?
+            .get(&window_id)
+            .copied()
+    }
+
+    /// Update the measured logical viewport dimensions and window attachment state.
+    pub fn set_measured_viewport(&self, width: u32, height: u32, attached: bool) {
+        if let Ok(mut guard) = self.ui_state.lock() {
+            guard.set_measured_viewport(width, height, attached);
+        }
+    }
+
     /// Execute `f` with exclusive access to the host's window-independent UI state.
-    #[allow(dead_code)] // QUARANTINED Phase B1: retained for Wave 2 reuse
     pub(crate) fn with_ui_state<T>(
         &self,
         f: impl FnOnce(&mut crate::server::ui_state::HostUiState) -> T,

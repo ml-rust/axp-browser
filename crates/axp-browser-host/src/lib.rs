@@ -8,6 +8,7 @@ mod batch;
 mod cache;
 #[cfg(any(feature = "ext", feature = "ai", feature = "sync"))]
 mod cli_bridge;
+mod commands;
 mod compat_sidecar;
 mod control;
 mod cosmetic;
@@ -77,6 +78,11 @@ pub use cli_bridge::{
 pub use cli_bridge::{
     SyncBackendChoice, SyncRunReport, SyncStatusReport, sync_init, sync_pull, sync_push,
     sync_status,
+};
+pub use commands::{
+    ActorContext, BrowserCommandService, COMMAND_IDEMPOTENCY_CAPACITY, CloseTabResult,
+    CommandIdempotencyStore, ExecOptions, NavCommandResult, OPERATION_REGISTRY, OperationSpec,
+    TabCommandResult, find_operation_spec,
 };
 pub use compat_sidecar::{CompatSidecarAdapter, CompatSidecarConfig};
 pub use control::{

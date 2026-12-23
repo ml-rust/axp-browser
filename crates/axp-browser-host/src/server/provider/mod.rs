@@ -29,13 +29,11 @@ mod fill_secret;
 pub(crate) mod handlers;
 pub(crate) mod mutation_safety;
 pub(crate) mod nav_tabs;
-mod observe_cache;
+pub(crate) mod observe_cache;
 pub(crate) mod open_close;
 pub(crate) mod query;
 mod schemas;
-#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod ui;
-#[cfg(any())] // QUARANTINED Phase B1: disconnected from authoritative browser state
 mod ui_schemas;
 pub(crate) mod undo;
 

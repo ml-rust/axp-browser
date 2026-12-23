@@ -11,6 +11,7 @@ use axp_browser_ipc::{
 use axp_browser_present::PresentationMode;
 use axp_browser_proto::ControlOwner;
 
+mod command_layer;
 mod containment;
 
 #[test]

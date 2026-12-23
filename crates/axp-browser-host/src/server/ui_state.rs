@@ -1,7 +1,6 @@
 //! Host-side window-independent UI state holder backed by `axp-browser-ui`.
 
-#![allow(dead_code)] // QUARANTINED Phase B1: retained until Wave 2/4/5 wiring.
-
+use axp_browser_proto::ControlOwner;
 use axp_browser_ui::{
     ActorOrigin, CommandDispatcher, CommandOutcome, ControlNode, ControlRegistry, DevToolsTab,
     LayoutInput, ProfileRowInput, TabLayoutItem, UiCommand, UiError, UiState,
@@ -9,6 +8,8 @@ use axp_browser_ui::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::server::tab_snapshot::TabSnapshot;
 
 /// Default headless viewport width in logical pixels.
 pub const DEFAULT_UI_WIDTH: u32 = 1280;
@@ -32,12 +33,13 @@ pub struct MenuEntry {
     pub enabled: bool,
 }
 
-/// Host wrapper around [`UiState`] plus logical viewport dimensions.
+/// Host wrapper around [`UiState`] plus logical viewport dimensions and attachment state.
 #[derive(Debug, Clone)]
 pub struct HostUiState {
     ui: UiState,
     viewport_width: u32,
     viewport_height: u32,
+    attached: bool,
 }
 
 impl Default for HostUiState {
@@ -54,7 +56,27 @@ impl HostUiState {
             ui: UiState::default(),
             viewport_width,
             viewport_height,
+            attached: false,
         }
+    }
+
+    /// Update the measured logical viewport dimensions and window attachment flag.
+    pub const fn set_measured_viewport(&mut self, width: u32, height: u32, attached: bool) {
+        self.viewport_width = width;
+        self.viewport_height = height;
+        self.attached = attached;
+    }
+
+    /// Return `true` when a native viewer surface is currently attached.
+    #[must_use]
+    pub const fn is_attached(&self) -> bool {
+        self.attached
+    }
+
+    /// Return the current measured logical viewport `(width, height)`.
+    #[must_use]
+    pub const fn viewport(&self) -> (u32, u32) {
+        (self.viewport_width, self.viewport_height)
     }
 
     /// Current monotonic UI state revision.
@@ -63,32 +85,38 @@ impl HostUiState {
         self.ui.revision
     }
 
-    /// Build a [`LayoutInput`] snapshot from the current [`UiState`].
+    /// Build a [`LayoutInput`] from live [`TabSnapshot`] records and the authoritative active tab.
     #[must_use]
-    pub fn layout_input(&self) -> LayoutInput {
-        let tabs = self
-            .ui
-            .tabs
+    pub fn layout_input_with_tabs(
+        &self,
+        live_tabs: &[TabSnapshot],
+        active_tab_id: Option<u64>,
+    ) -> LayoutInput {
+        let tabs: Vec<TabLayoutItem> = live_tabs
             .iter()
-            .map(|&tab_id| TabLayoutItem {
-                tab_id,
-                title: format!("Tab {tab_id}"),
-                url: if self.ui.active_tab_id == Some(tab_id) && !self.ui.omnibox_text.is_empty() {
-                    self.ui.omnibox_text.clone()
-                } else {
-                    self.ui.home_url.clone()
-                },
-                active: self.ui.active_tab_id == Some(tab_id),
-                agent_active: self.ui.agent_active && self.ui.active_tab_id == Some(tab_id),
+            .map(|snap| TabLayoutItem {
+                tab_id: snap.tab_id,
+                title: snap.url.clone(),
+                url: snap.url.clone(),
+                active: active_tab_id == Some(snap.tab_id),
+                agent_active: snap.control_owner == ControlOwner::Agent,
             })
             .collect();
+        let active_url = active_tab_id
+            .and_then(|id| live_tabs.iter().find(|s| s.tab_id == id))
+            .map(|s| s.url.clone());
+        let omnibox_text = if self.ui.omnibox_focused && !self.ui.omnibox_text.is_empty() {
+            self.ui.omnibox_text.clone()
+        } else {
+            active_url.unwrap_or_else(|| self.ui.omnibox_text.clone())
+        };
         LayoutInput {
             window_id: 1,
             sidebar_mode: self.ui.sidebar_mode,
             tabs,
             split_panes: None,
             show_home_button: true,
-            omnibox_text: self.ui.omnibox_text.clone(),
+            omnibox_text,
             omnibox_focused: self.ui.omnibox_focused,
             active_profile_name: self.ui.active_profile_id.clone(),
             profile_switcher_open: self.ui.profile_switcher_open,
@@ -104,26 +132,84 @@ impl HostUiState {
         }
     }
 
-    /// Build the current [`ControlRegistry`] covering all visible chrome controls.
+    /// Build the current [`ControlRegistry`] covering all visible chrome controls for `live_tabs`.
     #[must_use]
-    pub fn controls(&self) -> ControlRegistry {
-        let input = self.layout_input();
+    pub fn controls_with_tabs(
+        &self,
+        live_tabs: &[TabSnapshot],
+        active_tab_id: Option<u64>,
+    ) -> ControlRegistry {
+        let input = self.layout_input_with_tabs(live_tabs, active_tab_id);
         let layout = compute_chrome_layout(&input, self.viewport_width, self.viewport_height);
         build_chrome_control_tree(&layout, &input)
     }
 
-    /// Serialize the full `state://browser/ui` snapshot JSON payload.
+    /// Serialize the full `state://browser/ui` snapshot JSON payload from live tab state.
     #[must_use]
-    pub fn snapshot(&self) -> Value {
-        let input = self.layout_input();
-        let layout = compute_chrome_layout(&input, self.viewport_width, self.viewport_height);
+    pub fn snapshot_with_tabs(
+        &self,
+        live_tabs: &[TabSnapshot],
+        active_tab_id: Option<u64>,
+        can_go_back: bool,
+        can_go_forward: bool,
+    ) -> Value {
+        let input = self.layout_input_with_tabs(live_tabs, active_tab_id);
+        let (w, h) = self.viewport();
+        let layout = compute_chrome_layout(&input, w, h);
         let controls = build_chrome_control_tree(&layout, &input);
         json!({
             "revision": self.ui.revision,
+            "attached": self.is_attached(),
+            "viewport": {
+                "width": w,
+                "height": h,
+            },
+            "active_tab_id": active_tab_id,
+            "can_go_back": can_go_back,
+            "can_go_forward": can_go_forward,
             "state": &self.ui,
             "layout": layout,
             "controls": controls,
         })
+    }
+
+    /// Resolve a [`ControlNode`] back to a concrete [`UiCommand`] using live tab identifiers.
+    #[must_use]
+    pub fn command_for_control_with_tabs(
+        &self,
+        node: &ControlNode,
+        value: Option<&str>,
+        live_tabs: &[TabSnapshot],
+        active_tab_id: Option<u64>,
+    ) -> Option<UiCommand> {
+        let cmd = node.command.as_deref()?;
+        match cmd {
+            "tabs.activate" => {
+                let tab_id = live_tabs
+                    .iter()
+                    .map(|s| s.tab_id)
+                    .find(|id| opaque_control_id(node.window_id, &format!("tab:{id}")) == node.id)
+                    .or(active_tab_id)?;
+                Some(UiCommand::TabsActivate { tab_id })
+            }
+            "pane.focus" => {
+                let tab_id = live_tabs
+                    .iter()
+                    .map(|s| s.tab_id)
+                    .find(|id| {
+                        opaque_control_id(node.window_id, &format!("content_pane:{id}")) == node.id
+                    })
+                    .or(active_tab_id)?;
+                Some(UiCommand::PaneFocus { tab_id })
+            }
+            _ => self.command_for_control(node, value),
+        }
+    }
+
+    /// Return the configured home URL for navigation commands.
+    #[must_use]
+    pub fn home_url(&self) -> &str {
+        &self.ui.home_url
     }
 
     /// Dispatch a [`UiCommand`] through [`CommandDispatcher`] for `actor`.

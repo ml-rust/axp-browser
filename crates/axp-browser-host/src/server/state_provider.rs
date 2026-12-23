@@ -14,6 +14,7 @@ use crate::server::state::BrowserServerState;
 
 pub(super) const PRESENCE_URI: &str = "state://host/presence";
 pub(super) const TABS_LIST_URI: &str = "state://browser/tabs";
+pub(super) const UI_URI: &str = "state://browser/ui";
 const SESSION_URI: &str = "state://browser/session";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
@@ -63,7 +64,7 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
         let snaps = self.state.list_snapshots();
         let host_rev = self.state.revision();
         let mut out = Vec::new();
-        for uri in [PRESENCE_URI, TABS_LIST_URI, SESSION_URI] {
+        for uri in [PRESENCE_URI, TABS_LIST_URI, UI_URI, SESSION_URI] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
                     uri.to_owned(),
@@ -158,7 +159,10 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 })
             }
             TABS_LIST_URI => {
-                let active_tab_id = snaps.first().map(|s| s.tab_id);
+                let active_tab_id = self
+                    .state
+                    .active_tab_id(1)
+                    .or_else(|| snaps.first().map(|s| s.tab_id));
                 let tabs: Vec<Value> = snaps
                     .iter()
                     .map(|s| {
@@ -175,6 +179,25 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                     "active_tab_id": active_tab_id,
                     "tabs": tabs,
                 })
+            }
+            UI_URI => {
+                let active_tab_id = self
+                    .state
+                    .active_tab_id(1)
+                    .or_else(|| snaps.first().map(|s| s.tab_id));
+                let history = active_tab_id
+                    .and_then(|id| self.state.tab_history.lock().ok().map(|h| h.state(id)))
+                    .unwrap_or_default();
+                self.state
+                    .with_ui_state(|ui| {
+                        ui.snapshot_with_tabs(
+                            &snaps,
+                            active_tab_id,
+                            history.can_go_back,
+                            history.can_go_forward,
+                        )
+                    })
+                    .unwrap_or_else(|_| json!({ "error": "ui state unavailable" }))
             }
             SESSION_URI => json!({
                 "mode": "headless",
@@ -208,6 +231,7 @@ mod tests {
         state
             .upsert_tab(TabRecord {
                 tab_id,
+                window_id: 1,
                 profile_id: "default".to_owned(),
                 root_frame_id: 1,
                 origin_id: 1,
@@ -337,6 +361,7 @@ mod tests {
         state
             .upsert_tab(TabRecord {
                 tab_id: 2,
+                window_id: 1,
                 profile_id: "default".to_owned(),
                 root_frame_id: 1,
                 origin_id: 1,

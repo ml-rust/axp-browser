@@ -12,7 +12,7 @@ use serde_json::json;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const EXPECTED_REAL_CAPABILITIES: [&str; 15] = [
+const EXPECTED_REAL_CAPABILITIES: [&str; 20] = [
     "browser.open",
     "browser.observe",
     "browser.find",
@@ -28,17 +28,21 @@ const EXPECTED_REAL_CAPABILITIES: [&str; 15] = [
     "browser.tabs",
     "browser.cookies",
     "browser.undo",
+    "browser.ui.chrome_controls_list",
+    "browser.ui.chrome_control_invoke",
+    "browser.ui.shortcut_invoke",
+    "browser.ui.menu_list",
+    "browser.ui.menu_invoke",
 ];
 
-const QUARANTINED_CAPABILITIES: [&str; 5] = [
+const QUARANTINED_CAPABILITIES: [&str; 4] = [
     "browser.tabs.create",
     "browser.downloads.start",
     "browser.capture.screenshot_viewport",
     "browser.devtools.debugger_pause",
-    "browser.ui.chrome_control_invoke",
 ];
 
-const QUARANTINED_STATE_URIS: [&str; 26] = [
+const QUARANTINED_STATE_URIS: [&str; 25] = [
     "state://browser/bookmarks",
     "state://browser/history",
     "state://browser/tab_groups",
@@ -64,11 +68,10 @@ const QUARANTINED_STATE_URIS: [&str; 26] = [
     "state://browser/extensions",
     "state://browser/sync",
     "state://browser/lifecycle",
-    "state://browser/ui",
 ];
 
 #[test]
-fn provider_exposes_only_15_real_capabilities() -> TestResult {
+fn provider_exposes_only_20_real_capabilities() -> TestResult {
     let state = Arc::new(BrowserServerState::with_options(
         Arc::new(InProcessTestAdapter::new()),
         BrowserServerOptions::insecure_for_tests(),

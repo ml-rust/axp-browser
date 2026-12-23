@@ -171,7 +171,7 @@ pub(super) fn cache_if_patch<A: EngineAdapter + 'static>(
     }
 }
 
-pub(super) fn invalidate_tab_cache<A: EngineAdapter + 'static>(
+pub(crate) fn invalidate_tab_cache<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab_id: u64,
 ) {

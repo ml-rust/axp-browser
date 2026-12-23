@@ -16,6 +16,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     /// Insert or update a tab record and emit `summary` and `rev` notifications.
     pub async fn upsert_tab(&self, record: TabRecord) {
         let tab_id = record.tab_id;
+        let window_id = record.window_id;
         let stored = StoredTabRecord {
             tab_id,
             url: record.url.clone(),
@@ -28,6 +29,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             let mut tabs = self.tabs.lock().await;
             tabs.insert(tab_id, record);
         }
+        if let Ok(mut active) = self.active_tab_by_window.lock() {
+            active.entry(window_id).or_insert(tab_id);
+        }
         if let Some(store) = &self.durable_store {
             let _ = store.save_tab(&stored);
         }
@@ -35,6 +39,23 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             snaps.insert(tab_id, snapshot);
         }
         self.notify_tab_changed(tab_id, revision);
+    }
+
+    /// Record `tab_id` as the active tab for `window_id`, bump revision, and notify listeners.
+    pub(crate) fn set_active_tab_for_window(&self, window_id: u64, tab_id: u64) -> u64 {
+        if let Ok(mut active) = self.active_tab_by_window.lock() {
+            active.insert(window_id, tab_id);
+        }
+        let revision = self.next_rev();
+        self.notify_tab_changed(tab_id, revision);
+        if let Some(store) = self.clone_state_store() {
+            store.notify_changed(
+                super::state_provider::UI_URI.to_owned(),
+                "application/json",
+                revision,
+            );
+        }
+        revision
     }
 
     /// Mutate an existing tab record under the tab lock, refresh its snapshot, and emit events.
@@ -119,12 +140,31 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
 
     /// Remove a tab record and emit removal events on the attached `HostStateStore`.
     pub async fn remove_tab(&self, tab_id: u64) -> bool {
-        let removed_root_frame = self
-            .tabs
-            .lock()
-            .await
-            .remove(&tab_id)
-            .map(|tab| tab.root_frame_id);
+        let (removed, next_in_window) = {
+            let mut tabs = self.tabs.lock().await;
+            let removed = tabs
+                .remove(&tab_id)
+                .map(|tab| (tab.root_frame_id, tab.window_id));
+            let next_in_window = removed.and_then(|(_, window_id)| {
+                tabs.values()
+                    .filter(|tab| tab.window_id == window_id)
+                    .map(|tab| tab.tab_id)
+                    .min()
+                    .map(|next| (window_id, next))
+                    .or(None)
+            });
+            (removed, next_in_window)
+        };
+        if let Some((_, window_id)) = removed
+            && let Ok(mut active) = self.active_tab_by_window.lock()
+            && active.get(&window_id).copied() == Some(tab_id)
+        {
+            if let Some((_, next_tab_id)) = next_in_window {
+                active.insert(window_id, next_tab_id);
+            } else {
+                active.remove(&window_id);
+            }
+        }
         if let Ok(mut snaps) = self.snapshots.lock() {
             snaps.remove(&tab_id);
         }
@@ -134,7 +174,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         if let Some(store) = &self.durable_store {
             let _ = store.remove_tab(tab_id);
         }
-        if let Some(root_frame_id) = removed_root_frame {
+        if let Some((root_frame_id, _)) = removed {
             if let Ok(mut activation) = self.activation.lock() {
                 activation.remove_frame(root_frame_id);
             }
@@ -152,6 +192,11 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
                 }
                 store.notify_changed(
                     super::state_provider::TABS_LIST_URI.to_owned(),
+                    "application/json",
+                    revision,
+                );
+                store.notify_changed(
+                    super::state_provider::UI_URI.to_owned(),
                     "application/json",
                     revision,
                 );
