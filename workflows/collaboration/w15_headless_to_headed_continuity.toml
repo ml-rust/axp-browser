@@ -1,0 +1,18 @@
+id = "W15"
+title = "Transition a live session from headless to headed mode without losing state"
+category = "collaboration"
+modes = ["headed", "collaborative"]
+critical = true
+required_operations = [
+  "browser.navigation.open",
+  "browser.tabs.list",
+  "browser.lifecycle.mode_attach_headed",
+  "browser.lifecycle.mode_detach_headless",
+  "browser.collaboration.control_status",
+  "browser.understanding.observe",
+]
+expected_outcomes = [
+  "Open tabs, cookies, scroll position, and page state survive the headless-to-headed transition",
+  "The headed window attaches to the live session without restarting the browser",
+  "Detaching back to headless preserves ongoing session continuity and control status",
+]

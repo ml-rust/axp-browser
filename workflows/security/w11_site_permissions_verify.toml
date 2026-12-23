@@ -1,0 +1,18 @@
+id = "W11"
+title = "Inspect, modify, and verify site permissions without self-elevating"
+category = "security"
+modes = ["headless", "headed", "collaborative"]
+critical = true
+required_operations = [
+  "browser.navigation.open",
+  "browser.permissions.list",
+  "browser.permissions.inspect",
+  "browser.permissions.grant",
+  "browser.permissions.revoke",
+  "browser.permissions.reset",
+]
+expected_outcomes = [
+  "Existing permissions for the target origin are listed and inspected accurately",
+  "Permission grants, revocations, and resets take effect immediately for that origin",
+  "No elevated permission is self-approved without explicit user authorization",
+]

@@ -1,0 +1,18 @@
+id = "W09"
+title = "Use DevTools to inspect network requests and diagnose console errors"
+category = "development"
+modes = ["headless", "headed", "collaborative"]
+critical = true
+required_operations = [
+  "browser.navigation.open",
+  "browser.devtools.open",
+  "browser.devtools.console_read",
+  "browser.devtools.network_list",
+  "browser.devtools.network_inspect",
+  "browser.navigation.reload_bypass_cache",
+]
+expected_outcomes = [
+  "DevTools attaches cleanly to the target tab without disrupting page execution",
+  "Console errors and failed network requests are captured with status codes and headers",
+  "Bypassing cache and reloading reproduces and isolates the root network or script failure",
+]

@@ -1,0 +1,66 @@
+module = "navigation"
+
+[[operations]]
+id = "browser.navigation.open"
+policy = "expose"
+reason = "Open a URL in the active or newly targeted tab."
+
+[[operations]]
+id = "browser.navigation.navigate"
+policy = "expose"
+reason = "Navigate the current tab to a specified URL."
+
+[[operations]]
+id = "browser.navigation.back"
+policy = "expose"
+reason = "Navigate back one entry in the tab session history."
+
+[[operations]]
+id = "browser.navigation.forward"
+policy = "expose"
+reason = "Navigate forward one entry in the tab session history."
+
+[[operations]]
+id = "browser.navigation.reload"
+policy = "expose"
+reason = "Reload the current document using standard cache semantics."
+
+[[operations]]
+id = "browser.navigation.reload_bypass_cache"
+policy = "expose"
+reason = "Reload the current document while bypassing cached resources."
+
+[[operations]]
+id = "browser.navigation.stop"
+policy = "expose"
+reason = "Stop an in-progress page load in the current tab."
+
+[[operations]]
+id = "browser.navigation.get_url"
+policy = "expose"
+reason = "Read the current URL of the active or specified tab."
+
+[[operations]]
+id = "browser.navigation.address_bar.focus"
+policy = "expose"
+reason = "Focus the browser address bar for URL or query entry."
+
+[[operations]]
+id = "browser.navigation.address_bar.edit"
+policy = "expose"
+reason = "Edit the text currently entered in the address bar."
+
+[[operations]]
+id = "browser.navigation.address_bar.search"
+policy = "expose"
+reason = "Submit a search query through the address bar."
+
+[[operations]]
+id = "browser.navigation.address_bar.suggestions"
+policy = "expose"
+reason = "Read autocomplete and search suggestions shown in the address bar."
+
+[[operations]]
+id = "browser.navigation.address_bar.select_result"
+policy = "expose"
+reason = "Select an address bar suggestion to navigate or search."

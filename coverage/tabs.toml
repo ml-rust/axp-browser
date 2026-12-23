@@ -1,0 +1,81 @@
+module = "tabs"
+
+[[operations]]
+id = "browser.tabs.create"
+policy = "expose"
+reason = "Open a new tab in the active or specified window."
+
+[[operations]]
+id = "browser.tabs.close"
+policy = "expose"
+reason = "Close a specific tab."
+
+[[operations]]
+id = "browser.tabs.close_others"
+policy = "expose"
+reason = "Close all other tabs in the same window except the target tab."
+
+[[operations]]
+id = "browser.tabs.close_to_right"
+policy = "expose"
+reason = "Close all tabs positioned to the right of the target tab."
+
+[[operations]]
+id = "browser.tabs.activate"
+policy = "expose"
+reason = "Switch focus to a specified tab."
+
+[[operations]]
+id = "browser.tabs.list"
+policy = "expose"
+reason = "List open tabs with their identifiers, titles, and URLs."
+
+[[operations]]
+id = "browser.tabs.duplicate"
+policy = "expose"
+reason = "Duplicate an existing tab and its current URL."
+
+[[operations]]
+id = "browser.tabs.pin"
+policy = "expose"
+reason = "Pin a tab to the pinned section of the tab strip."
+
+[[operations]]
+id = "browser.tabs.unpin"
+policy = "expose"
+reason = "Unpin a previously pinned tab."
+
+[[operations]]
+id = "browser.tabs.mute"
+policy = "expose"
+reason = "Mute audio playback originating from a tab."
+
+[[operations]]
+id = "browser.tabs.unmute"
+policy = "expose"
+reason = "Restore audio playback for a muted tab."
+
+[[operations]]
+id = "browser.tabs.move"
+policy = "expose"
+reason = "Move a tab to another window or position."
+
+[[operations]]
+id = "browser.tabs.reorder"
+policy = "expose"
+reason = "Change a tab's index within its current tab strip."
+
+[[operations]]
+id = "browser.tabs.restore"
+policy = "expose"
+reason = "Reopen a recently closed tab."
+
+[[operations]]
+id = "browser.tabs.discard"
+policy = "expose"
+reason = "Discard a background tab's memory state while keeping it in the strip."
+
+[[operations]]
+id = "browser.tabs.find_in_tab"
+policy = "expose"
+reason = "Search for matching text within a tab's loaded page."

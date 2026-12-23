@@ -1,13 +1,11 @@
 [coverage]
-mode = "auto"
+mode = "hybrid"
+expected_inventory = "coverage"
+exclude_paths = ["target/**", "**/tests/**"]
 fail_on_policy_violation = true
+fail_on_regression = true
 
 # Internal CLI entrypoints
-[[operations]]
-match = "cli.serve"
-policy = "internal"
-reason = "Starts the browser host daemon process"
-
 [[operations]]
 match = "cli.bench_core"
 policy = "internal"
@@ -27,16 +25,6 @@ reason = "Internal renderer subprocess entrypoint"
 match = "cli.version"
 policy = "internal"
 reason = "Prints build version metadata"
-
-[[operations]]
-match = "cli.desktop"
-policy = "internal"
-reason = "Launches interactive desktop window process"
-
-[[operations]]
-match = "cli.viewer"
-policy = "internal"
-reason = "Launches interactive viewer window process"
 
 # Restricted CLI entrypoints
 [[operations]]
@@ -58,6 +46,10 @@ match = "cli.audio"
 policy = "expose"
 
 [[operations]]
+match = "cli.desktop"
+policy = "expose"
+
+[[operations]]
 match = "cli.extract"
 policy = "expose"
 
@@ -74,6 +66,10 @@ match = "cli.screenshot"
 policy = "expose"
 
 [[operations]]
+match = "cli.serve"
+policy = "expose"
+
+[[operations]]
 match = "cli.stream"
 policy = "expose"
 
@@ -81,23 +77,73 @@ policy = "expose"
 match = "cli.sync"
 policy = "expose"
 
-# Authority boundary rules
 [[operations]]
-match = "vault.export_raw_credentials"
+match = "cli.viewer"
+policy = "expose"
+
+# Human-only authority boundaries
+[[operations]]
+match = "browser.credentials.export_raw_credentials"
 policy = "human_only"
 reason = "Raw credential export requires direct human action"
 
 [[operations]]
-match = "browser.ext.install"
+match = "browser.permissions.self_approve_elevated"
+policy = "human_only"
+reason = "Elevated permissions cannot be self-approved and require direct human action"
+
+[[operations]]
+match = "browser.collaboration.handoff_webauthn"
+policy = "human_only"
+reason = "WebAuthn prompts require direct human interaction"
+
+[[operations]]
+match = "browser.collaboration.handoff_captcha"
+policy = "human_only"
+reason = "CAPTCHA challenges require direct human interaction"
+
+[[operations]]
+match = "browser.collaboration.handoff_native_dialog"
+policy = "human_only"
+reason = "Native system dialogs require direct human interaction"
+
+# Restricted authority boundaries
+[[operations]]
+match = "browser.extensions.install"
 policy = "restricted"
-reason = "Requires explicit human approval"
+reason = "Extension installation requires explicit human approval"
 
 [[operations]]
 match = "browser.history.clear"
 policy = "restricted"
-reason = "Requires explicit human approval"
+reason = "Clearing browsing history requires explicit human approval"
 
 [[operations]]
-match = "browser.cookies.write"
+match = "browser.privacy.cookies_write"
 policy = "restricted"
-reason = "Requires explicit human approval"
+reason = "Modifying cookies requires explicit human approval"
+
+[[operations]]
+match = "browser.clipboard.read"
+policy = "restricted"
+reason = "Reading clipboard contents requires explicit human approval"
+
+[[operations]]
+match = "browser.forms.upload"
+policy = "restricted"
+reason = "Uploading local files requires explicit human approval"
+
+[[operations]]
+match = "browser.profiles.switch"
+policy = "restricted"
+reason = "Switching browser profiles requires explicit human approval"
+
+[[operations]]
+match = "browser.profiles.delete"
+policy = "restricted"
+reason = "Deleting a browser profile requires explicit human approval"
+
+[[operations]]
+match = "browser.devtools.storage_clear"
+policy = "restricted"
+reason = "Clearing site storage requires explicit human approval"

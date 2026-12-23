@@ -1,0 +1,91 @@
+module = "devtools"
+
+[[operations]]
+id = "browser.devtools.open"
+policy = "expose"
+reason = "Open developer tools for the target tab."
+
+[[operations]]
+id = "browser.devtools.close"
+policy = "expose"
+reason = "Close developer tools for the target tab."
+
+[[operations]]
+id = "browser.devtools.console_read"
+policy = "expose"
+reason = "Read log, warning, and error messages from the developer console."
+
+[[operations]]
+id = "browser.devtools.console_clear"
+policy = "expose"
+reason = "Clear messages from the developer console buffer."
+
+[[operations]]
+id = "browser.devtools.console_eval"
+policy = "restricted"
+reason = "Evaluating arbitrary JavaScript runs code with full page origin privileges."
+
+[[operations]]
+id = "browser.devtools.network_list"
+policy = "expose"
+reason = "List captured network requests and responses."
+
+[[operations]]
+id = "browser.devtools.network_inspect"
+policy = "expose"
+reason = "Inspect headers, timing, and body of a captured network request."
+
+[[operations]]
+id = "browser.devtools.network_clear"
+policy = "expose"
+reason = "Clear the captured network request log."
+
+[[operations]]
+id = "browser.devtools.network_throttle"
+policy = "expose"
+reason = "Apply simulated network bandwidth and latency throttling."
+
+[[operations]]
+id = "browser.devtools.dom_inspect"
+policy = "expose"
+reason = "Inspect live DOM nodes and their attributes."
+
+[[operations]]
+id = "browser.devtools.dom_edit"
+policy = "expose"
+reason = "Edit DOM node attributes or structure for debugging."
+
+[[operations]]
+id = "browser.devtools.css_inspect"
+policy = "expose"
+reason = "Inspect computed and matched CSS rules for an element."
+
+[[operations]]
+id = "browser.devtools.css_edit"
+policy = "expose"
+reason = "Modify CSS declarations live for debugging."
+
+[[operations]]
+id = "browser.devtools.storage_inspect"
+policy = "expose"
+reason = "Inspect localStorage, sessionStorage, and IndexedDB entries."
+
+[[operations]]
+id = "browser.devtools.storage_clear"
+policy = "restricted"
+reason = "Clearing origin storage permanently deletes application state."
+
+[[operations]]
+id = "browser.devtools.performance_start"
+policy = "expose"
+reason = "Start recording a performance trace."
+
+[[operations]]
+id = "browser.devtools.performance_stop"
+policy = "expose"
+reason = "Stop recording an active performance trace."
+
+[[operations]]
+id = "browser.devtools.performance_export"
+policy = "expose"
+reason = "Export a recorded performance trace to a file."

@@ -1,0 +1,31 @@
+module = "profiles"
+
+[[operations]]
+id = "browser.profiles.list"
+policy = "expose"
+reason = "List available browser profiles."
+
+[[operations]]
+id = "browser.profiles.create"
+policy = "expose"
+reason = "Create a new isolated browser profile."
+
+[[operations]]
+id = "browser.profiles.switch"
+policy = "restricted"
+reason = "Switching profiles changes active cookies, credentials, and session identity."
+
+[[operations]]
+id = "browser.profiles.configure"
+policy = "restricted"
+reason = "Profile configuration can alter security, privacy, and sync defaults."
+
+[[operations]]
+id = "browser.profiles.isolate"
+policy = "expose"
+reason = "Run a window or context with isolated profile storage."
+
+[[operations]]
+id = "browser.profiles.delete"
+policy = "restricted"
+reason = "Deleting a profile permanently removes user data, history, and credentials."

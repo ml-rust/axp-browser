@@ -1,0 +1,31 @@
+module = "history"
+
+[[operations]]
+id = "browser.history.search"
+policy = "expose"
+reason = "Search browsing history entries by text or date range."
+
+[[operations]]
+id = "browser.history.list"
+policy = "expose"
+reason = "List recent browsing history entries."
+
+[[operations]]
+id = "browser.history.revisit"
+policy = "expose"
+reason = "Open a URL from browsing history in a tab."
+
+[[operations]]
+id = "browser.history.restore"
+policy = "expose"
+reason = "Restore a recently closed session or history entry."
+
+[[operations]]
+id = "browser.history.delete_entry"
+policy = "restricted"
+reason = "Deleting history entries permanently alters user audit records."
+
+[[operations]]
+id = "browser.history.clear"
+policy = "restricted"
+reason = "Clearing browsing history is destructive and irreversible."

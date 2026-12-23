@@ -1,0 +1,51 @@
+module = "browser_ui"
+
+[[operations]]
+id = "browser.ui.chrome_controls_list"
+policy = "expose"
+reason = "List interactive browser chrome controls."
+
+[[operations]]
+id = "browser.ui.chrome_control_invoke"
+policy = "expose"
+reason = "Invoke an interactive browser chrome control."
+
+[[operations]]
+id = "browser.ui.shortcut_invoke"
+policy = "expose"
+reason = "Invoke a browser keyboard shortcut."
+
+[[operations]]
+id = "browser.ui.menu_list"
+policy = "expose"
+reason = "List available browser menu entries."
+
+[[operations]]
+id = "browser.ui.menu_invoke"
+policy = "expose"
+reason = "Invoke a browser menu entry."
+
+[[operations]]
+id = "browser.media.audio_capture_start"
+policy = "expose"
+reason = "Start capturing audio output from the active browser context."
+
+[[operations]]
+id = "browser.media.audio_capture_stop"
+policy = "expose"
+reason = "Stop an active browser audio capture session."
+
+[[operations]]
+id = "browser.media.stream_start"
+policy = "expose"
+reason = "Start streaming browser viewport or media output."
+
+[[operations]]
+id = "browser.media.stream_stop"
+policy = "expose"
+reason = "Stop an active browser streaming session."
+
+[[operations]]
+id = "browser.social.submit"
+policy = "restricted"
+reason = "Submitting social posts or messages requires explicit human approval."

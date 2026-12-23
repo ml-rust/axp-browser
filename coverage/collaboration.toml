@@ -1,0 +1,76 @@
+module = "collaboration"
+
+[[operations]]
+id = "browser.collaboration.session_restore"
+policy = "expose"
+reason = "Restore the previous browser session state."
+
+[[operations]]
+id = "browser.collaboration.crash_recover"
+policy = "expose"
+reason = "Recover open tabs and state after an unexpected crash."
+
+[[operations]]
+id = "browser.collaboration.control_status"
+policy = "expose"
+reason = "Read who currently holds interactive control of the session."
+
+[[operations]]
+id = "browser.collaboration.control_pause"
+policy = "expose"
+reason = "Pause automated control of the active browser session."
+
+[[operations]]
+id = "browser.collaboration.control_handover"
+policy = "expose"
+reason = "Hand interactive browser control to a human operator."
+
+[[operations]]
+id = "browser.collaboration.control_observe"
+policy = "expose"
+reason = "Observe browser activity without taking active input control."
+
+[[operations]]
+id = "browser.collaboration.control_resume"
+policy = "expose"
+reason = "Resume automated control after a pause or handover."
+
+[[operations]]
+id = "browser.collaboration.control_revoke"
+policy = "expose"
+reason = "Revoke automated control from the active agent."
+
+[[operations]]
+id = "browser.collaboration.handoff_webauthn"
+policy = "human_only"
+reason = "WebAuthn passkey and hardware key prompts require direct human presence."
+
+[[operations]]
+id = "browser.collaboration.handoff_captcha"
+policy = "human_only"
+reason = "CAPTCHA challenges must be completed directly by a human operator."
+
+[[operations]]
+id = "browser.collaboration.handoff_native_dialog"
+policy = "human_only"
+reason = "OS-level native dialogs require direct human interaction."
+
+[[operations]]
+id = "browser.collaboration.ai_summarize"
+policy = "expose"
+reason = "Generate a concise summary of the current page or selection."
+
+[[operations]]
+id = "browser.collaboration.ai_explain"
+policy = "expose"
+reason = "Explain selected page content or UI elements."
+
+[[operations]]
+id = "browser.collaboration.ai_translate"
+policy = "expose"
+reason = "Translate visible page content or selected text."
+
+[[operations]]
+id = "browser.collaboration.ai_configure_provider"
+policy = "restricted"
+reason = "Configuring AI providers changes external data routing and API credentials."

@@ -1,0 +1,20 @@
+id = "W16"
+title = "Detect concurrent human form edits, yield control, and reconcile safely"
+category = "collaboration"
+modes = ["headed", "collaborative"]
+critical = true
+human_handoff = true
+required_operations = [
+  "browser.forms.inspect",
+  "browser.forms.fill",
+  "browser.collaboration.control_status",
+  "browser.collaboration.control_observe",
+  "browser.collaboration.control_pause",
+  "browser.collaboration.control_resume",
+  "browser.understanding.observe",
+]
+expected_outcomes = [
+  "Concurrent human input inside an active form is detected instead of overwritten",
+  "Automation pauses and yields control until the human finishes editing",
+  "On resume, form state is re-read and reconciled without clobbering human changes",
+]

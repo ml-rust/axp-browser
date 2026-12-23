@@ -1,0 +1,20 @@
+id = "W18"
+title = "Navigate legacy nested frames, handle dialogs, and manage popup windows"
+category = "development"
+modes = ["headless", "headed", "collaborative"]
+critical = false
+required_operations = [
+  "browser.navigation.open",
+  "browser.understanding.extract_dom",
+  "browser.interaction.click",
+  "browser.interaction.dialog_inspect",
+  "browser.interaction.dialog_accept",
+  "browser.windows.list",
+  "browser.windows.focus",
+  "browser.windows.close",
+]
+expected_outcomes = [
+  "Controls inside nested frames are discovered and interacted with reliably",
+  "JavaScript confirmation or alert dialogs are inspected and resolved without hanging",
+  "Popup windows are tracked, focused to complete their flow, and closed cleanly",
+]

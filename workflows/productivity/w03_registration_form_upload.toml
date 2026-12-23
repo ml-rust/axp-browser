@@ -1,0 +1,22 @@
+id = "W03"
+title = "Complete a multi-field registration form with validation and file upload"
+category = "productivity"
+modes = ["headless", "headed", "collaborative"]
+critical = true
+required_operations = [
+  "browser.navigation.open",
+  "browser.forms.list",
+  "browser.forms.inspect",
+  "browser.forms.fill",
+  "browser.forms.select_option",
+  "browser.forms.check",
+  "browser.forms.upload",
+  "browser.forms.validate",
+  "browser.forms.submit",
+  "browser.understanding.observe",
+]
+expected_outcomes = [
+  "All required registration fields, selections, checkboxes, and file uploads are populated accurately",
+  "Client-side validation passes before submitting the form",
+  "Submission succeeds once and the confirmation state is observed on the page",
+]

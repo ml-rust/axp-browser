@@ -1,0 +1,20 @@
+id = "W12"
+title = "Play a video, enable captions, adjust playback rate, and seek"
+category = "everyday"
+modes = ["headless", "headed", "collaborative"]
+critical = false
+required_operations = [
+  "browser.navigation.open",
+  "browser.media.list",
+  "browser.media.play",
+  "browser.media.toggle_captions",
+  "browser.media.select_caption_track",
+  "browser.media.set_playback_rate",
+  "browser.media.seek",
+  "browser.media.pause",
+]
+expected_outcomes = [
+  "The target video element is discovered on the page",
+  "Playback starts, captions are enabled with the desired track, and playback rate is updated",
+  "Seeking moves playback to the requested timestamp and pausing leaves the media state accurate",
+]

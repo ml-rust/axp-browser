@@ -1,0 +1,18 @@
+id = "W19"
+title = "Fall back to visual capture and pointer interaction on canvas-rendered UI"
+category = "development"
+modes = ["headless", "headed", "collaborative"]
+critical = false
+required_operations = [
+  "browser.navigation.open",
+  "browser.understanding.accessibility_tree",
+  "browser.capture.screenshot_viewport",
+  "browser.interaction.click",
+  "browser.interaction.drag_drop",
+  "browser.interaction.type_text",
+]
+expected_outcomes = [
+  "Sparse semantic structure triggers a visual screenshot fallback for canvas content",
+  "Pointer interactions such as click and drag operate on the intended visual targets",
+  "A follow-up capture confirms the canvas state changed as expected",
+]

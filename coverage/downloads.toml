@@ -1,0 +1,51 @@
+module = "downloads"
+
+[[operations]]
+id = "browser.downloads.list"
+policy = "expose"
+reason = "List active, paused, completed, and failed downloads."
+
+[[operations]]
+id = "browser.downloads.start"
+policy = "restricted"
+reason = "Starting a download writes untrusted remote bytes to local disk."
+
+[[operations]]
+id = "browser.downloads.pause"
+policy = "expose"
+reason = "Pause an in-progress download."
+
+[[operations]]
+id = "browser.downloads.resume"
+policy = "expose"
+reason = "Resume a paused download."
+
+[[operations]]
+id = "browser.downloads.cancel"
+policy = "expose"
+reason = "Cancel an active or paused download."
+
+[[operations]]
+id = "browser.downloads.retry"
+policy = "expose"
+reason = "Retry a failed or interrupted download."
+
+[[operations]]
+id = "browser.downloads.locate"
+policy = "expose"
+reason = "Reveal a downloaded file's location on disk."
+
+[[operations]]
+id = "browser.downloads.inspect"
+policy = "expose"
+reason = "Inspect metadata such as URL, size, MIME type, and status for a download."
+
+[[operations]]
+id = "browser.downloads.remove_entry"
+policy = "expose"
+reason = "Remove an entry from the downloads list."
+
+[[operations]]
+id = "browser.downloads.clear_completed"
+policy = "expose"
+reason = "Clear completed download entries from the list."

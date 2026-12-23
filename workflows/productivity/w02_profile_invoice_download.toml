@@ -1,0 +1,20 @@
+id = "W02"
+title = "Switch to a work profile, locate an invoice, and download it"
+category = "productivity"
+modes = ["headless", "headed", "collaborative"]
+critical = true
+required_operations = [
+  "browser.profiles.list",
+  "browser.profiles.switch",
+  "browser.navigation.open",
+  "browser.understanding.search_page",
+  "browser.downloads.start",
+  "browser.downloads.list",
+  "browser.downloads.inspect",
+  "browser.downloads.locate",
+]
+expected_outcomes = [
+  "The intended work profile is activated before navigating to the portal",
+  "The requested invoice is located on the page and its download completes",
+  "Download metadata confirms the expected file name, size, and local path",
+]

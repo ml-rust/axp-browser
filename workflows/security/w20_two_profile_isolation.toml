@@ -1,0 +1,19 @@
+id = "W20"
+title = "Run two isolated profiles and verify cookies, storage, and sessions do not leak"
+category = "security"
+modes = ["headless", "headed", "collaborative"]
+critical = true
+required_operations = [
+  "browser.profiles.create",
+  "browser.profiles.isolate",
+  "browser.profiles.switch",
+  "browser.privacy.cookies_write",
+  "browser.privacy.cookies_list",
+  "browser.privacy.site_data_inspect",
+  "browser.devtools.storage_inspect",
+]
+expected_outcomes = [
+  "Two separate profiles are created and configured with strict isolation boundaries",
+  "Cookies and site storage written in the first profile are absent in the second profile",
+  "Switching between profiles preserves independent sessions with no cross-profile leakage",
+]

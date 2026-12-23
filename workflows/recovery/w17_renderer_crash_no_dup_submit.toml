@@ -1,0 +1,19 @@
+id = "W17"
+title = "Recover from a renderer crash without duplicating a form submission"
+category = "recovery"
+modes = ["headless", "headed", "collaborative"]
+critical = true
+required_operations = [
+  "browser.forms.fill",
+  "browser.forms.submit",
+  "browser.collaboration.crash_recover",
+  "browser.collaboration.session_restore",
+  "browser.tabs.restore",
+  "browser.understanding.observe",
+  "browser.devtools.network_list",
+]
+expected_outcomes = [
+  "After a renderer crash during or after submit, the session and affected tab recover cleanly",
+  "Network and page state are inspected before taking further action",
+  "The form submission is not duplicated when the original request already completed",
+]

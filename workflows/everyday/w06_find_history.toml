@@ -1,0 +1,17 @@
+id = "W06"
+title = "Search browsing history and revisit a past page"
+category = "everyday"
+modes = ["headless", "headed", "collaborative"]
+critical = false
+required_operations = [
+  "browser.history.search",
+  "browser.history.list",
+  "browser.history.revisit",
+  "browser.navigation.get_url",
+  "browser.understanding.read_text",
+]
+expected_outcomes = [
+  "History search returns matching entries for the target query",
+  "The selected historical entry is revisited in a browser tab",
+  "The loaded page URL and content match the chosen history record",
+]

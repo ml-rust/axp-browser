@@ -1,0 +1,16 @@
+id = "W07"
+title = "Extract a structured data table for CSV export"
+category = "productivity"
+modes = ["headless", "headed", "collaborative"]
+critical = false
+required_operations = [
+  "browser.navigation.open",
+  "browser.understanding.extract_tables",
+  "browser.understanding.read_text",
+  "browser.downloads.list",
+]
+expected_outcomes = [
+  "The target HTML table is identified with headers and row order preserved",
+  "Cell values are extracted cleanly without truncation or merged-column corruption",
+  "Extracted rows are suitable for direct CSV serialization",
+]

@@ -1,0 +1,21 @@
+id = "W01"
+title = "Open five articles, compare them and bookmark the best three"
+category = "everyday"
+modes = ["headless", "headed", "collaborative"]
+critical = true
+required_operations = [
+  "browser.navigation.open",
+  "browser.tabs.create",
+  "browser.tabs.list",
+  "browser.tabs.activate",
+  "browser.understanding.read_text",
+  "browser.understanding.compare_pages",
+  "browser.bookmarks.folder_create",
+  "browser.bookmarks.add",
+  "browser.bookmarks.list",
+]
+expected_outcomes = [
+  "Five target articles are opened in distinct tabs and their content is extracted",
+  "The five articles are compared on consistent criteria",
+  "A bookmark folder is created and the top three articles are saved with accurate titles and URLs",
+]

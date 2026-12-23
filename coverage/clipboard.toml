@@ -1,0 +1,26 @@
+module = "clipboard"
+
+[[operations]]
+id = "browser.clipboard.copy"
+policy = "expose"
+reason = "Copy the current selection or specified content to the clipboard."
+
+[[operations]]
+id = "browser.clipboard.cut"
+policy = "expose"
+reason = "Cut the current editable selection to the clipboard."
+
+[[operations]]
+id = "browser.clipboard.paste"
+policy = "restricted"
+reason = "Pasting injects external clipboard data into active web content."
+
+[[operations]]
+id = "browser.clipboard.read"
+policy = "restricted"
+reason = "Reading the system clipboard may expose sensitive user secrets."
+
+[[operations]]
+id = "browser.clipboard.inspect_selection"
+policy = "expose"
+reason = "Inspect the currently selected text or range in the page."

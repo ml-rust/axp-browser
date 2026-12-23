@@ -1,0 +1,61 @@
+module = "media"
+
+[[operations]]
+id = "browser.media.list"
+policy = "expose"
+reason = "List active audio and video media elements across tabs."
+
+[[operations]]
+id = "browser.media.play"
+policy = "expose"
+reason = "Start or resume media playback."
+
+[[operations]]
+id = "browser.media.pause"
+policy = "expose"
+reason = "Pause media playback."
+
+[[operations]]
+id = "browser.media.seek"
+policy = "expose"
+reason = "Seek media playback to a specified timestamp."
+
+[[operations]]
+id = "browser.media.set_volume"
+policy = "expose"
+reason = "Adjust the volume level of a media element."
+
+[[operations]]
+id = "browser.media.mute"
+policy = "expose"
+reason = "Mute a media element."
+
+[[operations]]
+id = "browser.media.unmute"
+policy = "expose"
+reason = "Unmute a media element."
+
+[[operations]]
+id = "browser.media.set_playback_rate"
+policy = "expose"
+reason = "Set the playback speed multiplier for a media element."
+
+[[operations]]
+id = "browser.media.toggle_captions"
+policy = "expose"
+reason = "Toggle closed captions or subtitles on or off."
+
+[[operations]]
+id = "browser.media.select_caption_track"
+policy = "expose"
+reason = "Select a specific caption or subtitle language track."
+
+[[operations]]
+id = "browser.media.toggle_pip"
+policy = "expose"
+reason = "Toggle picture-in-picture mode for a video element."
+
+[[operations]]
+id = "browser.media.fullscreen"
+policy = "expose"
+reason = "Toggle fullscreen playback for a video element."

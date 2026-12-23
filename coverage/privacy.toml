@@ -1,0 +1,46 @@
+module = "privacy"
+
+[[operations]]
+id = "browser.privacy.cookies_list"
+policy = "expose"
+reason = "List cookies for inspection scoped to an origin or profile."
+
+[[operations]]
+id = "browser.privacy.cookies_write"
+policy = "restricted"
+reason = "Writing cookies can forge or overwrite authenticated sessions."
+
+[[operations]]
+id = "browser.privacy.cookies_delete"
+policy = "restricted"
+reason = "Deleting cookies terminates active authenticated sessions."
+
+[[operations]]
+id = "browser.privacy.cookies_clear"
+policy = "restricted"
+reason = "Clearing all cookies is destructive across authenticated origins."
+
+[[operations]]
+id = "browser.privacy.clear_browsing_data"
+policy = "restricted"
+reason = "Clearing browsing data permanently removes history, cache, and site state."
+
+[[operations]]
+id = "browser.privacy.tracking_protection_read"
+policy = "expose"
+reason = "Read the current tracking protection mode and status."
+
+[[operations]]
+id = "browser.privacy.tracking_protection_set"
+policy = "restricted"
+reason = "Changing tracking protection alters browser privacy and security posture."
+
+[[operations]]
+id = "browser.privacy.site_data_inspect"
+policy = "expose"
+reason = "Inspect storage usage and site data entries per origin."
+
+[[operations]]
+id = "browser.privacy.site_data_clear"
+policy = "restricted"
+reason = "Clearing site data permanently removes origin storage and sessions."

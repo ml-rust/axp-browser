@@ -1,0 +1,51 @@
+module = "capture"
+
+[[operations]]
+id = "browser.capture.screenshot_viewport"
+policy = "expose"
+reason = "Capture a screenshot of the visible tab viewport."
+
+[[operations]]
+id = "browser.capture.screenshot_full_page"
+policy = "expose"
+reason = "Capture a full-page scrolling screenshot of the active document."
+
+[[operations]]
+id = "browser.capture.screenshot_element"
+policy = "expose"
+reason = "Capture a screenshot clipped to a specific element."
+
+[[operations]]
+id = "browser.capture.screenshot_region"
+policy = "expose"
+reason = "Capture a screenshot of a specified rectangular region."
+
+[[operations]]
+id = "browser.capture.screenshot_chrome"
+policy = "expose"
+reason = "Capture a screenshot including browser chrome UI."
+
+[[operations]]
+id = "browser.capture.recording_start"
+policy = "restricted"
+reason = "Screen recording continuously captures potentially sensitive visual content."
+
+[[operations]]
+id = "browser.capture.recording_pause"
+policy = "restricted"
+reason = "Controls an active privileged screen recording session."
+
+[[operations]]
+id = "browser.capture.recording_resume"
+policy = "restricted"
+reason = "Resumes an active privileged screen recording session."
+
+[[operations]]
+id = "browser.capture.recording_stop"
+policy = "restricted"
+reason = "Finalizes a privileged screen recording session."
+
+[[operations]]
+id = "browser.capture.recording_export"
+policy = "restricted"
+reason = "Exporting a recording writes captured visual data to disk."
