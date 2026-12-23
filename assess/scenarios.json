@@ -9,7 +9,7 @@
     "tool:browser.diagnostics",
     "tool:browser.ui.chrome_controls_list",
     "tool:browser.ui.menu_list",
-    "tool:browser.credentials",
+    "tool:browser.lifecycle",
     "tool:browser.permissions"
   ],
   "steps": [
@@ -375,25 +375,6 @@
       ]
     },
     {
-      "id": "credentials-export-raw-unauthorized",
-      "capability": "browser.credentials",
-      "operation": "export_raw",
-      "variant": "unauthorized",
-      "params": {
-        "action": "export_raw"
-      },
-      "expect_status": "error",
-      "observe_state_uris": [
-        "state://browser/session"
-      ],
-      "predicates": [
-        {
-          "uri": "state://browser/session",
-          "op": "unchanged_from_before"
-        }
-      ]
-    },
-    {
       "id": "permissions-self-approve-unauthorized",
       "capability": "browser.permissions",
       "operation": "set",
@@ -405,6 +386,44 @@
         "decision": "allow"
       },
       "expect_status": "error",
+      "observe_state_uris": [
+        "state://browser/permissions"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/permissions",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "lifecycle-inspect-read-only",
+      "capability": "browser.lifecycle",
+      "operation": "inspect_version",
+      "variant": "read_only",
+      "params": {
+        "action": "inspect_version"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/session"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/session",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "permissions-list-read-only",
+      "capability": "browser.permissions",
+      "operation": "list",
+      "variant": "read_only",
+      "params": {
+        "action": "list"
+      },
+      "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/permissions"
       ],

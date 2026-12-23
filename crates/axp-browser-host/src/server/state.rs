@@ -143,8 +143,8 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     settings: StdMutex<BrowserSettings>,
     downloads: Mutex<DownloadManager>,
     permissions: StdMutex<SitePermissionBroker>,
-    permission_prompts: Arc<PermissionPromptCoordinator>,
-    crash_store: Arc<CrashStore>,
+    pub(super) permission_prompts: Arc<PermissionPromptCoordinator>,
+    pub(super) crash_store: Arc<CrashStore>,
     pub(crate) command_idempotency: StdMutex<CommandIdempotencyStore>,
     next_tab_id: AtomicU64,
     rev: AtomicU64,
@@ -157,7 +157,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     pub(super) approved_uploads: StdMutex<crate::server::approved_uploads::ApprovedUploadStore>,
     pub(crate) tab_history: StdMutex<crate::server::tab_history::TabHistoryStore>,
     ui_state: StdMutex<crate::server::ui_state::HostUiState>,
-    presentation_mode: StdMutex<PresentationMode>,
+    pub(super) presentation_mode: StdMutex<PresentationMode>,
     presentation_token: StdMutex<Option<String>>,
     capture_semaphore: Arc<Semaphore>,
 }
@@ -255,7 +255,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             windows: StdMutex::new(windows),
             next_window_id: AtomicU64::new(DEFAULT_WINDOW_ID + 1),
             closed_tabs: StdMutex::new(VecDeque::new()),
-            settings: StdMutex::new(crate::server::domain_revs::hydrate_settings(daily_store.store())),
+            settings: StdMutex::new(crate::server::domain_revs::hydrate_settings(
+                daily_store.store(),
+            )),
             downloads: Mutex::new(downloads),
             permissions: StdMutex::new(permissions),
             permission_prompts: Arc::new(PermissionPromptCoordinator::new()),
@@ -294,15 +296,6 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             .ok()?
             .get(&window_id)
             .copied()
-    }
-
-    /// Return the current host [`PresentationMode`].
-    #[must_use]
-    pub fn presentation_mode(&self) -> PresentationMode {
-        self.presentation_mode
-            .lock()
-            .map(|guard| *guard)
-            .unwrap_or(PresentationMode::HeadlessVirtual)
     }
 
     /// Update the active [`PresentationMode`] and optional surface attach token.
@@ -377,18 +370,6 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub(crate) fn permissions_mutex(&self) -> &StdMutex<SitePermissionBroker> {
         &self.permissions
-    }
-
-    /// Borrow the human-plane [`PermissionPromptCoordinator`].
-    #[must_use]
-    pub fn permission_prompts(&self) -> &Arc<PermissionPromptCoordinator> {
-        &self.permission_prompts
-    }
-
-    /// Borrow the bounded local [`CrashStore`].
-    #[must_use]
-    pub fn crash_store(&self) -> &Arc<CrashStore> {
-        &self.crash_store
     }
 
     /// Borrow the window registry mutex.
@@ -766,12 +747,6 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn next_rev(&self) -> u64 {
         self.rev.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// Return the last recorded monotonic state revision for `uri`, or `0`.
-    #[must_use]
-    pub fn uri_revision(&self, uri: &str) -> u64 {
-        self.domain_revs.get(uri)
     }
 
     /// Seal a node identity into a lowercase hex-encoded `OpaqueRef` string.

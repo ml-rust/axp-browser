@@ -40,9 +40,9 @@ pub use registry::{
 };
 pub use settings::{SettingUpdateResult, SettingsSnapshot};
 pub use tabs_ext::{ClosedTabEntry, MAX_CLOSED_TABS, TabFlagResult};
-pub(crate) use wave8::{RECOVERY_URI, SYNC_URI};
 pub use wave8::{
     AiStatusSummary, AiSummaryResult, ClearCrashesResult, PromptResolution, PromptResponseResult,
     ReceiptsInspection, SyncPullResult, SyncPushResult, SyncStatusSummary,
 };
+pub(crate) use wave8::{RECOVERY_URI, SYNC_URI};
 pub use windows::{CloseWindowResult, DEFAULT_WINDOW_ID, WindowRecord};

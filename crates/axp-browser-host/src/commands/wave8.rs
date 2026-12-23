@@ -182,7 +182,10 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
                 "permission prompt `request_id` must not be empty".to_owned(),
             ));
         }
-        let is_allow = matches!(action, PromptResolution::Allow | PromptResolution::AllowOnce);
+        let is_allow = matches!(
+            action,
+            PromptResolution::Allow | PromptResolution::AllowOnce
+        );
         if is_allow && !matches!(actor, ActorContext::Human) {
             return Err(HostError::Unauthorized(
                 "only a human actor may approve permission prompts".to_owned(),

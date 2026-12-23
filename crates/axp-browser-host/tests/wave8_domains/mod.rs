@@ -9,8 +9,8 @@ use axp_browser_host::{
     InProcessTestAdapter, PermissionRequestParams, PromptResolution, dispatch_browser_capability,
 };
 use axp_browser_proto::{
-    BROWSER_AI, BROWSER_PROMPTS, BROWSER_RECOVERY, BROWSER_SYNC, CrashKind, CrashReport,
-    HostEvent, PermissionDecision, PermissionKind,
+    BROWSER_AI, BROWSER_PROMPTS, BROWSER_RECOVERY, BROWSER_SYNC, CrashKind, CrashReport, HostEvent,
+    PermissionDecision, PermissionKind,
 };
 use axp_core::StateProvider;
 use serde_json::json;
@@ -137,11 +137,8 @@ async fn prompts_coordinate_real_pending_requests_and_block_agent_allow() -> Tes
     };
 
     let broker = axp_browser_host::SitePermissionBroker::in_memory()?;
-    let waiter = tokio::spawn(async move {
-        coord
-            .request_permission(req, &broker, Some(&tx))
-            .await
-    });
+    let waiter =
+        tokio::spawn(async move { coord.request_permission(req, &broker, Some(&tx)).await });
 
     let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await?

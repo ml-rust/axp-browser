@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use axp_browser_net::NetError;
 use axp_browser_proto::{
     BROWSER_ACT, BROWSER_AI, BROWSER_BATCH, BROWSER_BOOKMARKS, BROWSER_CAPTURE, BROWSER_CLOSE,
     BROWSER_CONTROL, BROWSER_COOKIES, BROWSER_CREDENTIALS, BROWSER_DEVTOOLS, BROWSER_DIAGNOSTICS,
@@ -11,12 +10,12 @@ use axp_browser_proto::{
     BROWSER_PRIVACY, BROWSER_PROFILES, BROWSER_PROMPTS, BROWSER_QUERY, BROWSER_RECOVERY,
     BROWSER_SETTINGS, BROWSER_SYNC, BROWSER_TAB_GROUPS, BROWSER_TABS, BROWSER_TRANSFER,
     BROWSER_UI_CHROME_CONTROL_INVOKE, BROWSER_UI_CHROME_CONTROLS_LIST, BROWSER_UI_MENU_INVOKE,
-    BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO, BROWSER_WAIT,
-    BROWSER_WINDOWS, BROWSER_WORKSPACES,
+    BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO, BROWSER_WAIT, BROWSER_WINDOWS,
+    BROWSER_WORKSPACES,
 };
-use axp_core::{Error as AxpError, InProcessProvider, InProcessProviderBuilder};
+use axp_core::{InProcessProvider, InProcessProviderBuilder};
 use axp_proto::CapabilityAnnotations;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::adapter::EngineAdapter;
 use crate::batch::MAX_BATCH_STEPS;
@@ -27,6 +26,10 @@ use crate::server::provider::capture::handle_capture;
 use crate::server::provider::control_transfer::{handle_control, handle_transfer};
 use crate::server::provider::cookies::handle_cookies;
 use crate::server::provider::handlers::{handle_act, handle_find, handle_observe, handle_wait};
+pub(crate) use crate::server::provider::mutation_safety::{
+    invalid_params, map_host_err, map_net_err, optional_str, optional_u32, optional_u64,
+    require_str, require_u64,
+};
 use crate::server::provider::nav_tabs::{handle_navigate, handle_tabs};
 use crate::server::provider::open_close::{handle_close, handle_open};
 use crate::server::provider::priority1_schemas::register_priority1_capabilities;
@@ -97,7 +100,10 @@ pub const BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_PRIVACY,
     BROWSER_CREDENTIALS,
     BROWSER_LIFECYCLE,
-    BROWSER_PROMPTS, BROWSER_SYNC, BROWSER_AI, BROWSER_RECOVERY,
+    BROWSER_PROMPTS,
+    BROWSER_SYNC,
+    BROWSER_AI,
+    BROWSER_RECOVERY,
 ];
 
 /// Build the in-process `"browser"` provider wired to `state`.
@@ -718,82 +724,4 @@ fn register_undo<A: EngineAdapter + 'static>(
             Box::pin(async move { handle_undo(&state, params).await })
         },
     )
-}
-
-pub(crate) fn require_str<'a>(params: &'a Value, field: &str) -> Result<&'a str, AxpError> {
-    params
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_params(format!("missing or non-string field `{field}`")))
-}
-
-pub(crate) fn optional_str<'a>(
-    params: &'a Value,
-    field: &str,
-) -> Result<Option<&'a str>, AxpError> {
-    match params.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(invalid_params(format!("field `{field}` must be a string"))),
-    }
-}
-
-pub(crate) fn require_u64(params: &Value, field: &str) -> Result<u64, AxpError> {
-    params
-        .get(field)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| invalid_params(format!("missing or non-integer field `{field}`")))
-}
-
-pub(crate) fn optional_u64(params: &Value, field: &str) -> Result<Option<u64>, AxpError> {
-    match params.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(val) => val.as_u64().map(Some).ok_or_else(|| {
-            invalid_params(format!("field `{field}` must be a non-negative integer"))
-        }),
-    }
-}
-
-pub(crate) fn optional_u32(params: &Value, field: &str) -> Result<Option<u32>, AxpError> {
-    match optional_u64(params, field)? {
-        None => Ok(None),
-        Some(raw) => u32::try_from(raw)
-            .map(Some)
-            .map_err(|_| invalid_params(format!("field `{field}` exceeds u32::MAX"))),
-    }
-}
-
-pub(crate) fn invalid_params(reason: impl Into<String>) -> AxpError {
-    AxpError::InvalidParams {
-        reason: reason.into(),
-    }
-}
-
-pub(crate) fn map_host_err(err: HostError) -> AxpError {
-    match err {
-        HostError::InvalidParams(reason) | HostError::Protocol(reason) => {
-            AxpError::InvalidParams { reason }
-        }
-        HostError::RevisionConflict { expected, actual } => AxpError::RevisionConflict {
-            expected: expected.to_string(),
-            current: Some(actual.to_string()),
-        },
-        HostError::ControlDisabled { reason, .. } => AxpError::InvalidParams { reason },
-        other => AxpError::ExecutionFailed {
-            reason: other.to_string(),
-        },
-    }
-}
-
-pub(crate) fn map_net_err(err: NetError) -> AxpError {
-    match err {
-        NetError::EmptyFilename
-        | NetError::PathTraversal { .. }
-        | NetError::SymlinkRejected { .. } => AxpError::InvalidParams {
-            reason: err.to_string(),
-        },
-        other => AxpError::ExecutionFailed {
-            reason: other.to_string(),
-        },
-    }
 }

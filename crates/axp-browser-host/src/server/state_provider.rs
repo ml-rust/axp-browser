@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_browser_proto::ControlOwner;
 use axp_browser_sandbox::{LandlockStatus, SandboxReport, sandbox_enforcement_tier};
@@ -38,12 +37,6 @@ const DIAGNOSTICS_URI: &str = "state://browser/diagnostics";
 const EXTENSIONS_URI: &str = "state://browser/extensions";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
-
-fn unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
 
 fn sandbox_report_json(report: Option<&SandboxReport>) -> Value {
     let Some(report) = report else {
@@ -192,7 +185,7 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 json!({
                     "actor": actor,
                     "busy": busy,
-                    "updated_at_millis": unix_millis(),
+                    "updated_at_millis": self.state.domain_revs.presence_updated_at_millis(),
                     "reason": Value::Null,
                     "control_generation": control_generation,
                 })

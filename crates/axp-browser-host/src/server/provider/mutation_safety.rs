@@ -1,9 +1,10 @@
 //! Shared mutation-safety parameter helpers (`dry_run`, `expected_revision`, `idempotency_key`).
 
+use axp_browser_net::NetError;
 use axp_core::Error as AxpError;
 use serde_json::Value;
 
-use crate::server::provider::schemas::{invalid_params, optional_str, optional_u64};
+use crate::error::HostError;
 
 /// Parse an optional boolean field, rejecting non-boolean non-null values.
 pub(crate) fn optional_bool(params: &Value, field: &str) -> Result<Option<bool>, AxpError> {
@@ -43,5 +44,83 @@ pub(crate) fn resolve_idempotency_key<'a>(
         (Some(p), _) => Ok(Some(p)),
         (None, Some(a)) => Ok(Some(a)),
         (None, None) => Ok(None),
+    }
+}
+
+pub(crate) fn require_str<'a>(params: &'a Value, field: &str) -> Result<&'a str, AxpError> {
+    params
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_params(format!("missing or non-string field `{field}`")))
+}
+
+pub(crate) fn optional_str<'a>(
+    params: &'a Value,
+    field: &str,
+) -> Result<Option<&'a str>, AxpError> {
+    match params.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(invalid_params(format!("field `{field}` must be a string"))),
+    }
+}
+
+pub(crate) fn require_u64(params: &Value, field: &str) -> Result<u64, AxpError> {
+    params
+        .get(field)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_params(format!("missing or non-integer field `{field}`")))
+}
+
+pub(crate) fn optional_u64(params: &Value, field: &str) -> Result<Option<u64>, AxpError> {
+    match params.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val.as_u64().map(Some).ok_or_else(|| {
+            invalid_params(format!("field `{field}` must be a non-negative integer"))
+        }),
+    }
+}
+
+pub(crate) fn optional_u32(params: &Value, field: &str) -> Result<Option<u32>, AxpError> {
+    match optional_u64(params, field)? {
+        None => Ok(None),
+        Some(raw) => u32::try_from(raw)
+            .map(Some)
+            .map_err(|_| invalid_params(format!("field `{field}` exceeds u32::MAX"))),
+    }
+}
+
+pub(crate) fn invalid_params(reason: impl Into<String>) -> AxpError {
+    AxpError::InvalidParams {
+        reason: reason.into(),
+    }
+}
+
+pub(crate) fn map_host_err(err: HostError) -> AxpError {
+    match err {
+        HostError::InvalidParams(reason) | HostError::Protocol(reason) => {
+            AxpError::InvalidParams { reason }
+        }
+        HostError::RevisionConflict { expected, actual } => AxpError::RevisionConflict {
+            expected: expected.to_string(),
+            current: Some(actual.to_string()),
+        },
+        HostError::ControlDisabled { reason, .. } => AxpError::InvalidParams { reason },
+        other => AxpError::ExecutionFailed {
+            reason: other.to_string(),
+        },
+    }
+}
+
+pub(crate) fn map_net_err(err: NetError) -> AxpError {
+    match err {
+        NetError::EmptyFilename
+        | NetError::PathTraversal { .. }
+        | NetError::SymlinkRejected { .. } => AxpError::InvalidParams {
+            reason: err.to_string(),
+        },
+        other => AxpError::ExecutionFailed {
+            reason: other.to_string(),
+        },
     }
 }

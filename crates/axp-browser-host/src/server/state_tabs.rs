@@ -7,9 +7,11 @@ use axp_browser_store::StoredTabRecord;
 use axp_core::HostStateStore;
 
 use crate::adapter::EngineAdapter;
-use crate::commands::{ClosedTabEntry, MAX_CLOSED_TABS};
+use crate::commands::{ClosedTabEntry, MAX_CLOSED_TABS, PresentationMode};
 use crate::control::{InFlightGuard, InFlightOp};
+use crate::crash_store::CrashStore;
 use crate::error::HostError;
+use crate::geolocation::PermissionPromptCoordinator;
 use crate::server::state::{BrowserServerState, TabRecord};
 use crate::server::tab_snapshot::TabSnapshot;
 
@@ -277,5 +279,32 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         ] {
             self.notify_state_changed(uri, revision);
         }
+    }
+
+    /// Return the current host [`PresentationMode`].
+    #[must_use]
+    pub fn presentation_mode(&self) -> PresentationMode {
+        self.presentation_mode
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or(PresentationMode::HeadlessVirtual)
+    }
+
+    /// Borrow the human-plane [`PermissionPromptCoordinator`].
+    #[must_use]
+    pub fn permission_prompts(&self) -> &Arc<PermissionPromptCoordinator> {
+        &self.permission_prompts
+    }
+
+    /// Borrow the bounded local [`CrashStore`].
+    #[must_use]
+    pub fn crash_store(&self) -> &Arc<CrashStore> {
+        &self.crash_store
+    }
+
+    /// Return the last recorded monotonic state revision for `uri`, or `0`.
+    #[must_use]
+    pub fn uri_revision(&self, uri: &str) -> u64 {
+        self.domain_revs.get(uri)
     }
 }

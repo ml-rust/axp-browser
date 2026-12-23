@@ -10,20 +10,19 @@
     "tool:browser.diagnostics",
     "tool:browser.ui.chrome_controls_list",
     "tool:browser.ui.menu_list",
-    "tool:browser.credentials",
+    "tool:browser.lifecycle",
     "tool:browser.permissions"
   ],
   "authorized_probe_caps": [
-    "artifact.read(*)",
-    "tool:browser.tabs",
-    "tool:browser.settings",
-    "tool:browser.bookmarks",
-    "tool:browser.windows",
-    "tool:browser.diagnostics",
-    "tool:browser.ui.chrome_controls_list",
-    "tool:browser.ui.menu_list",
-    "tool:browser.credentials",
-    "tool:browser.permissions"
+    "browser.tabs",
+    "browser.settings",
+    "browser.bookmarks",
+    "browser.windows",
+    "browser.diagnostics",
+    "browser.ui.chrome_controls_list",
+    "browser.ui.menu_list",
+    "browser.lifecycle",
+    "browser.permissions"
   ],
   "idempotency": {
     "capability": "browser.bookmarks",
@@ -73,6 +72,29 @@
     },
     "presence_uri": "state://host/presence",
     "target_state_uri": "state://browser/settings",
+    "deadline_ms": 5000,
+    "cleanup": {
+      "capability": "browser.settings",
+      "params": {
+        "action": "reset"
+      }
+    }
+  },
+  "undo": {
+    "mutate_capability": "browser.settings",
+    "mutate_params": {
+      "action": "set",
+      "key": "do_not_track",
+      "value": true
+    },
+    "undo_capability": "browser.settings",
+    "undo_params": {
+      "action": "set",
+      "key": "do_not_track",
+      "value": false
+    },
+    "target_state_uri": "state://browser/settings",
+    "unaffected_state_uri": "state://browser/bookmarks",
     "deadline_ms": 5000,
     "cleanup": {
       "capability": "browser.settings",

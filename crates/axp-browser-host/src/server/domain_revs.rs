@@ -2,12 +2,29 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const PRESENCE_URI: &str = "state://host/presence";
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 
 /// Tracks the highest monotonic revision recorded for each `state://` URI.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct DomainRevTracker {
     baseline: u64,
     revs: Mutex<BTreeMap<String, u64>>,
+    presence_updated_at_millis: AtomicU64,
+}
+
+impl Default for DomainRevTracker {
+    fn default() -> Self {
+        Self::with_baseline(0)
+    }
 }
 
 impl DomainRevTracker {
@@ -17,6 +34,7 @@ impl DomainRevTracker {
         Self {
             baseline,
             revs: Mutex::new(BTreeMap::new()),
+            presence_updated_at_millis: AtomicU64::new(now_millis()),
         }
     }
 
@@ -26,6 +44,16 @@ impl DomainRevTracker {
             let entry = guard.entry(uri.to_owned()).or_insert(self.baseline);
             *entry = (*entry).max(rev.max(self.baseline));
         }
+        if uri == PRESENCE_URI {
+            self.presence_updated_at_millis
+                .store(now_millis(), Ordering::Release);
+        }
+    }
+
+    /// Return the last recorded Unix epoch millisecond timestamp for `state://host/presence`.
+    #[must_use]
+    pub(crate) fn presence_updated_at_millis(&self) -> u64 {
+        self.presence_updated_at_millis.load(Ordering::Acquire)
     }
 
     /// Return the last recorded monotonic revision for `uri`, or `baseline` if never updated.
