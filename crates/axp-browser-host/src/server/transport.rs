@@ -108,6 +108,8 @@ pub fn build_browser_app_state_and_state_with_options<A: EngineAdapter + 'static
     };
 
     let (runtime, state) = build_browser_runtime_with_options(adapter, options)?;
+    let (default_sandbox_tier, allow_dev_none) =
+        resolve_policy_sandbox_tier(state.sandbox_report());
     let cap_names = if mcp_edge {
         MCP_DEFAULT_BROWSER_CAPABILITIES
     } else {
@@ -119,10 +121,10 @@ pub fn build_browser_app_state_and_state_with_options<A: EngineAdapter + 'static
         .collect();
     let mut policy = ServerPolicy::default()
         .with_min_protocol_version(axp_proto::PROTOCOL_VERSION)
-        .with_allow_dev_none(true)
+        .with_allow_dev_none(allow_dev_none)
         .with_allow_in_process_providers(true)
         .with_default_workspace_empty()
-        .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_default_sandbox_tier(default_sandbox_tier)
         .with_default_capabilities_wire(&default_caps)
         .map_err(|err| HostError::Server(err.to_string()))?
         .with_title("axp-browser")
@@ -162,4 +164,72 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     axp_transport::serve_unix_with_shutdown(socket_path, app_state, shutdown).await
+}
+
+fn resolve_policy_sandbox_tier(
+    report: Option<&axp_browser_sandbox::SandboxReport>,
+) -> (EnforcementTier, bool) {
+    let Some(report) = report else {
+        return (EnforcementTier::DevNone, true);
+    };
+    let (_granted_tier, enforced_by) = axp_browser_sandbox::sandbox_enforcement_tier(report);
+    if !report.degraded && enforced_by == "os" {
+        (EnforcementTier::KernelLsm, false)
+    } else {
+        (EnforcementTier::DevNone, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axp_browser_sandbox::{LandlockStatus, SandboxBackendKind, SandboxReport};
+
+    fn sample_report(landlock_status: Option<LandlockStatus>, degraded: bool) -> SandboxReport {
+        SandboxReport {
+            backend: SandboxBackendKind::Linux,
+            landlock_status,
+            degraded,
+            stages_applied: Vec::new(),
+            seccomp_instructions: 0,
+        }
+    }
+
+    #[test]
+    fn policy_tier_defaults_to_dev_none_without_report() {
+        assert_eq!(
+            resolve_policy_sandbox_tier(None),
+            (EnforcementTier::DevNone, true)
+        );
+    }
+
+    #[test]
+    fn policy_tier_uses_kernel_lsm_when_os_enforced() {
+        let full = sample_report(Some(LandlockStatus::FullyEnforced), false);
+        assert_eq!(
+            resolve_policy_sandbox_tier(Some(&full)),
+            (EnforcementTier::KernelLsm, false)
+        );
+
+        let partial = sample_report(Some(LandlockStatus::PartiallyEnforced), false);
+        assert_eq!(
+            resolve_policy_sandbox_tier(Some(&partial)),
+            (EnforcementTier::KernelLsm, false)
+        );
+    }
+
+    #[test]
+    fn policy_tier_falls_back_to_dev_none_when_degraded_or_unenforced() {
+        let degraded = sample_report(Some(LandlockStatus::Unsupported), true);
+        assert_eq!(
+            resolve_policy_sandbox_tier(Some(&degraded)),
+            (EnforcementTier::DevNone, true)
+        );
+
+        let unsupported = sample_report(Some(LandlockStatus::Unsupported), false);
+        assert_eq!(
+            resolve_policy_sandbox_tier(Some(&unsupported)),
+            (EnforcementTier::DevNone, true)
+        );
+    }
 }

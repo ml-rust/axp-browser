@@ -4073,7 +4073,6 @@ async fn open_v1_session(socket_path: &Path) -> TestResult<(String, String)> {
         "session.open",
         json!({
             "protocol_version": "1.0.0",
-            "sandbox_tier": "dev-none",
             "capabilities": caps,
         }),
     )
