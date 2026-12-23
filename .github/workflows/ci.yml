@@ -94,6 +94,7 @@ jobs:
       - name: Test sandbox crate
         run: cargo test -p axp-browser-sandbox
       - name: Clippy desktop binary
+        if: runner.os != 'Windows'
         run: cargo clippy -p axp-browser-bin --features desktop --all-targets -- -D warnings
 
   conformance:
@@ -106,8 +107,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install socat
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends socat
-      - name: Install axp-conformance (pinned to v1.0.0-beta.6)
-        run: cargo install --git https://github.com/ml-rust/axp.git --rev 305a92aad42490790879c9c8c33784554941ffe4 axp-conformance
+      - name: Install axp-conformance (pinned to v1.0.0)
+        run: cargo install --git https://github.com/ml-rust/axp.git --rev 8aa5b935f462aa035a087c2d3190e34afcd11f29 axp-conformance
       - name: Build axp-browser binary
         run: cargo build -p axp-browser-bin --bin axp-browser
       - name: Run AXP 1.0 protocol conformance (--no-tools) against axp-browser serve

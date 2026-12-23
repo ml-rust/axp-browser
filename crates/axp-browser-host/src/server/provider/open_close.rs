@@ -24,8 +24,11 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
     };
     let opts = ExecOptions {
         dry_run,
-        expected_revision: None,
-        idempotency_key: None,
+        expected_revision: params.get("expected_revision").and_then(Value::as_u64),
+        idempotency_key: params
+            .get("idempotency_key")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
     };
     let outcome = state
         .commands()
@@ -80,8 +83,11 @@ pub(crate) async fn handle_close<A: EngineAdapter + 'static>(
     };
     let opts = ExecOptions {
         dry_run: false,
-        expected_revision: None,
-        idempotency_key: None,
+        expected_revision: params.get("expected_revision").and_then(Value::as_u64),
+        idempotency_key: params
+            .get("idempotency_key")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
     };
     state
         .commands()

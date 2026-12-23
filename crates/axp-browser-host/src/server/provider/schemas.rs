@@ -5,12 +5,13 @@ use std::sync::Arc;
 use axp_browser_net::NetError;
 use axp_browser_proto::{
     BROWSER_ACT, BROWSER_BATCH, BROWSER_BOOKMARKS, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL,
-    BROWSER_COOKIES, BROWSER_DEVTOOLS, BROWSER_DIAGNOSTICS, BROWSER_DOWNLOADS, BROWSER_EXTENSIONS,
-    BROWSER_FIND, BROWSER_FRAMES, BROWSER_HISTORY, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN,
-    BROWSER_PERMISSIONS, BROWSER_PROFILES, BROWSER_QUERY, BROWSER_SETTINGS, BROWSER_TABS,
+    BROWSER_COOKIES, BROWSER_CREDENTIALS, BROWSER_DEVTOOLS, BROWSER_DIAGNOSTICS, BROWSER_DOWNLOADS,
+    BROWSER_EXTENSIONS, BROWSER_FIND, BROWSER_FRAMES, BROWSER_HISTORY, BROWSER_LIFECYCLE,
+    BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_PERMISSIONS, BROWSER_PRIVACY,
+    BROWSER_PROFILES, BROWSER_QUERY, BROWSER_SETTINGS, BROWSER_TAB_GROUPS, BROWSER_TABS,
     BROWSER_TRANSFER, BROWSER_UI_CHROME_CONTROL_INVOKE, BROWSER_UI_CHROME_CONTROLS_LIST,
     BROWSER_UI_MENU_INVOKE, BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO,
-    BROWSER_WAIT, BROWSER_WINDOWS,
+    BROWSER_WAIT, BROWSER_WINDOWS, BROWSER_WORKSPACES,
 };
 use axp_core::{Error as AxpError, InProcessProvider, InProcessProviderBuilder};
 use axp_proto::CapabilityAnnotations;
@@ -90,6 +91,11 @@ pub const BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_DEVTOOLS,
     BROWSER_DIAGNOSTICS,
     BROWSER_EXTENSIONS,
+    BROWSER_TAB_GROUPS,
+    BROWSER_WORKSPACES,
+    BROWSER_PRIVACY,
+    BROWSER_CREDENTIALS,
+    BROWSER_LIFECYCLE,
 ];
 
 /// Build the in-process `"browser"` provider wired to `state`.
@@ -114,7 +120,8 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
     let builder = register_undo(builder, Arc::clone(&state));
     let builder = register_ui_capabilities(builder, Arc::clone(&state));
     let builder = register_priority1_capabilities(builder, Arc::clone(&state));
-    let builder = register_advanced_capabilities(builder, state);
+    let builder = register_advanced_capabilities(builder, Arc::clone(&state));
+    let builder = super::wave7_domains::register_wave7_capabilities(builder, state);
     builder
         .build()
         .map_err(|err| HostError::Server(err.to_string()))
@@ -129,6 +136,8 @@ fn register_open<A: EngineAdapter + 'static>(
         "properties": {
             "url": { "type": "string" },
             "profile_id": { "type": "string" },
+            "expected_revision": { "type": "integer", "minimum": 0 },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["url"],
@@ -296,7 +305,7 @@ fn register_act<A: EngineAdapter + 'static>(
             "dy": { "type": "number" },
             "expected_control_generation": { "type": "integer", "minimum": 0 },
             "expected_revision": { "type": "integer", "minimum": 0 },
-            "idempotency_key": { "type": "string" },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" },
             "op_id": { "type": "string" },
             "op_seq": { "type": "integer", "minimum": 0 }
@@ -326,7 +335,7 @@ fn register_batch<A: EngineAdapter + 'static>(
         "type": "object",
         "properties": {
             "batch_op_id": { "type": "string" },
-            "idempotency_key": { "type": "string" },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "expected_revision": { "type": "integer", "minimum": 0 },
             "dry_run": { "type": "boolean" },
             "op_seq": { "type": "integer", "minimum": 0 },
@@ -429,6 +438,7 @@ fn register_close<A: EngineAdapter + 'static>(
         "properties": {
             "tab_id": { "type": "integer", "minimum": 1 },
             "expected_revision": { "type": "integer", "minimum": 0 },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["tab_id"],
@@ -459,7 +469,10 @@ fn register_control<A: EngineAdapter + 'static>(
             "action": {
                 "type": "string",
                 "enum": ["watch", "request_control", "pause", "resume", "detach"]
-            }
+            },
+            "expected_revision": { "type": "integer", "minimum": 0 },
+            "idempotency_key": { "type": "string", "minLength": 1 },
+            "dry_run": { "type": "boolean" }
         },
         "required": ["tab_id", "action"],
         "additionalProperties": false
@@ -496,6 +509,8 @@ fn register_transfer<A: EngineAdapter + 'static>(
             "rel_path": { "type": "string" },
             "profile_id": { "type": "string" },
             "tab_id": { "type": "integer", "minimum": 1 },
+            "expected_revision": { "type": "integer", "minimum": 0 },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
@@ -568,6 +583,7 @@ fn register_navigate<A: EngineAdapter + 'static>(
             "url": { "type": "string" },
             "history": { "type": "string", "enum": ["back", "forward", "reload"] },
             "expected_revision": { "type": "integer", "minimum": 0 },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["tab_id"],
@@ -612,7 +628,7 @@ fn register_tabs<A: EngineAdapter + 'static>(
             "url": { "type": "string" },
             "profile_id": { "type": "string" },
             "expected_revision": { "type": "integer", "minimum": 0 },
-            "idempotency_key": { "type": "string" },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
@@ -651,6 +667,8 @@ fn register_cookies<A: EngineAdapter + 'static>(
             "http_only": { "type": "boolean" },
             "same_site": { "type": "string", "enum": ["strict", "lax", "none"] },
             "max_age_secs": { "type": "integer" },
+            "expected_revision": { "type": "integer", "minimum": 0 },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
@@ -678,6 +696,8 @@ fn register_undo<A: EngineAdapter + 'static>(
         "type": "object",
         "properties": {
             "undo_token": { "type": "string" },
+            "expected_revision": { "type": "integer", "minimum": 0 },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["undo_token"],

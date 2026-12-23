@@ -1,13 +1,14 @@
-//! Single-definition operation registry for all 31 wired browser capabilities.
+//! Single-definition operation registry for all 36 wired browser capabilities.
 
 use axp_browser_proto::{
     BROWSER_ACT, BROWSER_BATCH, BROWSER_BOOKMARKS, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL,
-    BROWSER_COOKIES, BROWSER_DEVTOOLS, BROWSER_DIAGNOSTICS, BROWSER_DOWNLOADS, BROWSER_EXTENSIONS,
-    BROWSER_FIND, BROWSER_FRAMES, BROWSER_HISTORY, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN,
-    BROWSER_PERMISSIONS, BROWSER_PROFILES, BROWSER_QUERY, BROWSER_SETTINGS, BROWSER_TABS,
+    BROWSER_COOKIES, BROWSER_CREDENTIALS, BROWSER_DEVTOOLS, BROWSER_DIAGNOSTICS, BROWSER_DOWNLOADS,
+    BROWSER_EXTENSIONS, BROWSER_FIND, BROWSER_FRAMES, BROWSER_HISTORY, BROWSER_LIFECYCLE,
+    BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_PERMISSIONS, BROWSER_PRIVACY,
+    BROWSER_PROFILES, BROWSER_QUERY, BROWSER_SETTINGS, BROWSER_TAB_GROUPS, BROWSER_TABS,
     BROWSER_TRANSFER, BROWSER_UI_CHROME_CONTROL_INVOKE, BROWSER_UI_CHROME_CONTROLS_LIST,
     BROWSER_UI_MENU_INVOKE, BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO,
-    BROWSER_WAIT, BROWSER_WINDOWS,
+    BROWSER_WAIT, BROWSER_WINDOWS, BROWSER_WORKSPACES,
 };
 
 /// Exposure tier controlling which callers may invoke a capability.
@@ -142,8 +143,13 @@ const DEVTOOLS_URIS: &[&str] = &[
 ];
 const DIAGNOSTICS_URIS: &[&str] = &["state://browser/diagnostics", "state://host/presence"];
 const EXTENSIONS_URI: &[&str] = &["state://browser/extensions"];
+const TAB_GROUPS_URI: &[&str] = &["state://browser/tab_groups"];
+const WORKSPACES_URI: &[&str] = &["state://browser/workspaces"];
+const PRIVACY_URIS: &[&str] = &["state://browser/cookies", "state://browser/history"];
+const CREDENTIALS_URIS: &[&str] = &["state://browser/session"];
+const LIFECYCLE_URIS: &[&str] = &["state://browser/diagnostics", "state://host/presence"];
 
-/// Complete registry of wired capabilities (15 core + 5 `browser.ui.*` + 7 Priority 1 + 4 advanced).
+/// Complete registry of wired capabilities (15 core + 5 `browser.ui.*` + 7 Priority 1 + 4 advanced + 5 wave 7).
 pub const OPERATION_REGISTRY: &[OperationSpec] = &[
     rw(
         BROWSER_OPEN,
@@ -384,6 +390,45 @@ pub const OPERATION_REGISTRY: &[OperationSpec] = &[
         A::Subsystems,
         EXTENSIONS_URI,
         "List loaded browser extensions and their manifest status.",
+    ),
+    rw(
+        BROWSER_TAB_GROUPS,
+        "wave7",
+        E::Expose,
+        A::Persistence,
+        TAB_GROUPS_URI,
+        "List, create, update, or delete persisted tab groups bound to live tabs.",
+    ),
+    rw(
+        BROWSER_WORKSPACES,
+        "wave7",
+        E::Expose,
+        A::Persistence,
+        WORKSPACES_URI,
+        "List, create, switch, or delete persisted workspaces bound to live tabs.",
+    ),
+    rw(
+        BROWSER_PRIVACY,
+        "wave7",
+        E::Restricted,
+        A::Network,
+        PRIVACY_URIS,
+        "Inspect cookie metadata, clear browsing data, or strip tracking URL params.",
+    ),
+    rw(
+        BROWSER_CREDENTIALS,
+        "wave7",
+        E::Restricted,
+        A::Subsystems,
+        CREDENTIALS_URIS,
+        "List credential metadata, save, or delete entries in the credential vault.",
+    ),
+    ro(
+        BROWSER_LIFECYCLE,
+        "wave7",
+        A::Subsystems,
+        LIFECYCLE_URIS,
+        "Inspect host version, process id, sandbox status, and live counts.",
     ),
 ];
 

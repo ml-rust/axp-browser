@@ -13,7 +13,9 @@ use axp_proto::{StateEntry, StateSummary};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
-use crate::commands::{DiagnosticsSummary, presentation_mode_label};
+use crate::commands::{
+    COOKIES_URI, DiagnosticsSummary, TAB_GROUPS_URI, WORKSPACES_URI, presentation_mode_label,
+};
 use crate::error::HostError;
 use crate::frame_tree::FrameEntry;
 use crate::server::frame_scope::{MAX_OBSERVE_FRAME_DEPTH, MAX_OBSERVE_FRAMES};
@@ -96,6 +98,9 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
             FRAMES_URI,
             DIAGNOSTICS_URI,
             EXTENSIONS_URI,
+            TAB_GROUPS_URI,
+            WORKSPACES_URI,
+            COOKIES_URI,
         ] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
@@ -321,6 +326,31 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 Some(json!({
                     "extensions": extensions,
                     "total_count": extensions.len(),
+                }))
+            }
+            TAB_GROUPS_URI => {
+                let tab_groups = self.state.commands().list_tab_groups().ok()?;
+                Some(json!({
+                    "tab_groups": tab_groups,
+                    "total_count": tab_groups.len(),
+                }))
+            }
+            WORKSPACES_URI => {
+                let workspaces = self.state.commands().list_workspaces().ok()?;
+                Some(json!({
+                    "workspaces": workspaces,
+                    "total_count": workspaces.len(),
+                }))
+            }
+            COOKIES_URI => {
+                let cookies = self
+                    .state
+                    .commands()
+                    .list_cookies_metadata(None, None)
+                    .ok()?;
+                Some(json!({
+                    "cookies": cookies,
+                    "total_count": cookies.len(),
                 }))
             }
             _ => None,

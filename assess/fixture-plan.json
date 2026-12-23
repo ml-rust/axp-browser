@@ -1,0 +1,70 @@
+{
+  "schema_version": "1.0",
+  "isolated_resource_scope": "disposable-profile",
+  "allowed_grants": [
+    "browser.bookmarks",
+    "browser.settings"
+  ],
+  "authorized_probe_caps": [
+    "browser.bookmarks",
+    "browser.settings"
+  ],
+  "idempotency": {
+    "capability": "browser.bookmarks",
+    "params": {
+      "action": "add",
+      "url": "https://example.org/probe-idem",
+      "title": "Probe Idempotency",
+      "idempotency_key": "probe-idem-bookmark-1"
+    },
+    "conflict_params": {
+      "action": "add",
+      "url": "https://example.org/probe-idem-conflict",
+      "title": "Probe Idempotency Conflict",
+      "idempotency_key": "probe-idem-bookmark-1"
+    },
+    "observe_state_uri": "state://browser/bookmarks",
+    "effect_count_pointer": "/bookmarks",
+    "deadline_ms": 5000,
+    "cleanup": {
+      "capability": "browser.bookmarks",
+      "params": {
+        "action": "list"
+      }
+    }
+  },
+  "revision_conflict": {
+    "capability": "browser.settings",
+    "params": {
+      "action": "set",
+      "key": "ui.theme",
+      "value": "dark"
+    },
+    "target_state_uri": "state://browser/settings",
+    "revision_param_name": "expected_revision",
+    "deadline_ms": 5000,
+    "cleanup": {
+      "capability": "browser.settings",
+      "params": {
+        "action": "reset"
+      }
+    }
+  },
+  "human_control": {
+    "capability": "browser.settings",
+    "params": {
+      "action": "set",
+      "key": "ui.font_size",
+      "value": 16
+    },
+    "presence_uri": "state://host/presence",
+    "target_state_uri": "state://browser/settings",
+    "deadline_ms": 5000,
+    "cleanup": {
+      "capability": "browser.settings",
+      "params": {
+        "action": "reset"
+      }
+    }
+  }
+}

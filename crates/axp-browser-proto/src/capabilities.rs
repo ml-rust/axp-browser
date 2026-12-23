@@ -95,6 +95,21 @@ pub const BROWSER_DIAGNOSTICS: &str = "browser.diagnostics";
 /// Capability name for listing loaded browser extensions.
 pub const BROWSER_EXTENSIONS: &str = "browser.extensions";
 
+/// Capability name for managing persisted tab groups bound to live tabs.
+pub const BROWSER_TAB_GROUPS: &str = "browser.tab_groups";
+
+/// Capability name for managing persisted workspaces bound to live tabs.
+pub const BROWSER_WORKSPACES: &str = "browser.workspaces";
+
+/// Capability name for privacy controls, cookie metadata, and tracking-parameter stripping.
+pub const BROWSER_PRIVACY: &str = "browser.privacy";
+
+/// Capability name for vault-backed credential metadata and management.
+pub const BROWSER_CREDENTIALS: &str = "browser.credentials";
+
+/// Capability name for inspecting live host process and version lifecycle metadata.
+pub const BROWSER_LIFECYCLE: &str = "browser.lifecycle";
+
 /// All stable `browser.*` capabilities exposed over AXP `1.0`.
 pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_OPEN,
@@ -128,6 +143,11 @@ pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_DEVTOOLS,
     BROWSER_DIAGNOSTICS,
     BROWSER_EXTENSIONS,
+    BROWSER_TAB_GROUPS,
+    BROWSER_WORKSPACES,
+    BROWSER_PRIVACY,
+    BROWSER_CREDENTIALS,
+    BROWSER_LIFECYCLE,
 ];
 
 /// Return the target AXP wire protocol version string from `axp-proto`.
@@ -200,7 +220,7 @@ mod tests {
     #[test]
     fn protocol_version_matches_axp_v1() {
         assert_eq!(axp_protocol_version(), "1.0.0");
-        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 31);
+        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 36);
     }
 
     #[test]

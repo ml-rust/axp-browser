@@ -48,7 +48,7 @@ fn register_windows<A: EngineAdapter + 'static>(
             "width": { "type": "integer", "minimum": 1, "maximum": 16384 },
             "height": { "type": "integer", "minimum": 1, "maximum": 16384 },
             "expected_revision": { "type": "integer", "minimum": 0 },
-            "idempotency_key": { "type": "string" },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
@@ -82,7 +82,7 @@ fn register_bookmarks<A: EngineAdapter + 'static>(
             "folder_id": { "type": "string" },
             "query": { "type": "string" },
             "expected_revision": { "type": "integer", "minimum": 0 },
-            "idempotency_key": { "type": "string" },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
@@ -113,7 +113,7 @@ fn register_history<A: EngineAdapter + 'static>(
             "query": { "type": "string" },
             "limit": { "type": "integer", "minimum": 1, "maximum": 10000 },
             "expected_revision": { "type": "integer", "minimum": 0 },
-            "idempotency_key": { "type": "string" },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
@@ -145,7 +145,7 @@ fn register_downloads<A: EngineAdapter + 'static>(
             "url": { "type": "string" },
             "filename": { "type": "string" },
             "expected_revision": { "type": "integer", "minimum": 0 },
-            "idempotency_key": { "type": "string" },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
@@ -177,7 +177,7 @@ fn register_permissions<A: EngineAdapter + 'static>(
             "permission": { "type": "string" },
             "decision": { "type": "string", "enum": ["allow", "deny", "prompt"] },
             "expected_revision": { "type": "integer", "minimum": 0 },
-            "idempotency_key": { "type": "string" },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
@@ -207,7 +207,7 @@ fn register_profiles<A: EngineAdapter + 'static>(
             "action": { "type": "string", "enum": ["list", "create"] },
             "profile_id": { "type": "string" },
             "expected_revision": { "type": "integer", "minimum": 0 },
-            "idempotency_key": { "type": "string" },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
@@ -238,7 +238,7 @@ fn register_settings<A: EngineAdapter + 'static>(
             "key": { "type": "string" },
             "value": { "type": ["string", "integer", "boolean", "null"] },
             "expected_revision": { "type": "integer", "minimum": 0 },
-            "idempotency_key": { "type": "string" },
+            "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }
         },
         "required": ["action"],

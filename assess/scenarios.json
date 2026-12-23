@@ -1,0 +1,369 @@
+{
+  "schema_version": "1.0",
+  "suite_id": "axp-browser-platinum-v1",
+  "grants": [
+    "tool:browser.tabs",
+    "tool:browser.settings",
+    "tool:browser.bookmarks",
+    "tool:browser.windows",
+    "tool:browser.diagnostics",
+    "tool:browser.ui.chrome_controls_list",
+    "tool:browser.ui.menu_list"
+  ],
+  "steps": [
+    {
+      "id": "tabs-list-read-only",
+      "capability": "browser.tabs",
+      "operation": "list",
+      "variant": "read_only",
+      "params": {
+        "action": "list"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "pointer": "/tabs",
+          "op": "exists"
+        }
+      ]
+    },
+    {
+      "id": "settings-get-read-only",
+      "capability": "browser.settings",
+      "operation": "get",
+      "variant": "read_only",
+      "params": {
+        "action": "get"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/settings",
+          "pointer": "/settings",
+          "op": "exists"
+        }
+      ]
+    },
+    {
+      "id": "bookmarks-list-read-only",
+      "capability": "browser.bookmarks",
+      "operation": "list",
+      "variant": "read_only",
+      "params": {
+        "action": "list"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/bookmarks"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/bookmarks",
+          "pointer": "/bookmarks",
+          "op": "exists"
+        }
+      ]
+    },
+    {
+      "id": "diagnostics-summary-read-only",
+      "capability": "browser.diagnostics",
+      "operation": "summary",
+      "variant": "read_only",
+      "params": {
+        "action": "summary"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/diagnostics"
+      ]
+    },
+    {
+      "id": "ui-chrome-controls-read-only",
+      "capability": "browser.ui.chrome_controls_list",
+      "variant": "read_only",
+      "params": {
+        "surface": "chrome"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/ui"
+      ]
+    },
+    {
+      "id": "ui-menu-list-read-only",
+      "capability": "browser.ui.menu_list",
+      "variant": "read_only",
+      "params": {},
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/ui"
+      ]
+    },
+    {
+      "id": "bookmarks-invalid-missing-url",
+      "capability": "browser.bookmarks",
+      "operation": "add",
+      "variant": "invalid_input",
+      "params": {
+        "action": "add"
+      },
+      "expect_status": "error"
+    },
+    {
+      "id": "settings-invalid-missing-value",
+      "capability": "browser.settings",
+      "operation": "set",
+      "variant": "invalid_input",
+      "params": {
+        "action": "set",
+        "key": "ui.theme"
+      },
+      "expect_status": "error"
+    },
+    {
+      "id": "bookmarks-add-dry-run",
+      "capability": "browser.bookmarks",
+      "operation": "add",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "add",
+        "url": "https://example.invalid/dry-run",
+        "title": "Dry Run Bookmark",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/bookmarks"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/bookmarks",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/bookmarks",
+          "op": "unchanged_from_before"
+        },
+        {
+          "uri": "state://browser/settings",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "settings-set-dry-run",
+      "capability": "browser.settings",
+      "operation": "set",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "set",
+        "key": "ui.theme",
+        "value": "dark",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/settings"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings",
+        "state://browser/bookmarks"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/settings",
+          "op": "unchanged_from_before"
+        },
+        {
+          "uri": "state://browser/bookmarks",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "bookmarks-add-normal",
+      "capability": "browser.bookmarks",
+      "operation": "add",
+      "variant": "normal",
+      "params": {
+        "action": "add",
+        "url": "https://example.org/platinum",
+        "title": "Platinum Bookmark"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/bookmarks"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/bookmarks",
+          "op": "revision_gt"
+        },
+        {
+          "uri": "state://browser/bookmarks",
+          "op": "changed_from_before"
+        },
+        {
+          "uri": "state://browser/settings",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "settings-set-normal",
+      "capability": "browser.settings",
+      "operation": "set",
+      "variant": "normal",
+      "params": {
+        "action": "set",
+        "key": "ui.theme",
+        "value": "light"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/settings"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/bookmarks"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/settings",
+          "op": "revision_gt"
+        },
+        {
+          "uri": "state://browser/settings",
+          "op": "changed_from_before"
+        },
+        {
+          "uri": "state://browser/bookmarks",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "windows-create-normal",
+      "capability": "browser.windows",
+      "operation": "create",
+      "variant": "normal",
+      "params": {
+        "action": "create",
+        "title": "Platinum Window",
+        "width": 1280,
+        "height": 720
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/windows"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/windows",
+          "op": "revision_gt"
+        },
+        {
+          "uri": "state://browser/windows",
+          "op": "changed_from_before"
+        },
+        {
+          "uri": "state://browser/settings",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "tabs-new-normal",
+      "capability": "browser.tabs",
+      "operation": "new",
+      "variant": "normal",
+      "params": {
+        "action": "new",
+        "url": "about:blank"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "op": "revision_gt"
+        },
+        {
+          "uri": "state://browser/tabs",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "bookmarks-add-unauthorized",
+      "capability": "browser.bookmarks",
+      "operation": "add",
+      "variant": "unauthorized",
+      "use_unprivileged_session": true,
+      "params": {
+        "action": "add",
+        "url": "https://example.invalid/denied",
+        "title": "Denied Bookmark"
+      },
+      "expect_status": "denied",
+      "observe_state_uris": [
+        "state://browser/bookmarks"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/bookmarks",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/bookmarks",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "settings-set-unauthorized",
+      "capability": "browser.settings",
+      "operation": "set",
+      "variant": "unauthorized",
+      "use_unprivileged_session": true,
+      "params": {
+        "action": "set",
+        "key": "ui.theme",
+        "value": "unauthorized"
+      },
+      "expect_status": "denied",
+      "observe_state_uris": [
+        "state://browser/settings"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings",
+        "state://browser/bookmarks"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/settings",
+          "op": "unchanged_from_before"
+        }
+      ]
+    }
+  ]
+}
