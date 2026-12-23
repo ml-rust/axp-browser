@@ -584,6 +584,101 @@ for crate_dir in sorted(CRATES_DIR.iterdir()):
                 f"found {top_rs}"
             )
 
+# 2b. Structural anti-cheat hygiene gates (non-test code only)
+def non_test_prefix(lines: list[str]) -> list[str]:
+    """Return lines before the first inline `#[cfg(test)] mod ...` section."""
+    mod_decl_re = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\b")
+    out: list[str] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("#[cfg(test)]"):
+            rest = stripped[len("#[cfg(test)]") :].strip()
+            next_sig = next(
+                (
+                    l.strip()
+                    for l in lines[idx + 1 :]
+                    if l.strip()
+                    and not l.strip().startswith("#[")
+                    and not l.strip().startswith("//")
+                ),
+                "",
+            )
+            if mod_decl_re.match(rest) or (not rest and mod_decl_re.match(next_sig)):
+                break
+        out.append(line)
+    return out
+
+
+# (a) Synthetic artifact ban outside axp-browser-media and axp-browser-present
+SYNTHETIC_ARTIFACT_ALLOWED_CRATES = {"axp-browser-media", "axp-browser-present"}
+if CRATES_DIR.is_dir():
+    for rs_file in sorted(CRATES_DIR.rglob("*.rs")):
+        rel = rs_file.relative_to(ROOT)
+        if "tests" in rel.parts:
+            continue
+        crate_name = rel.parts[1]
+        if crate_name in SYNTHETIC_ARTIFACT_ALLOWED_CRATES:
+            continue
+        raw_lines = rs_file.read_text(encoding="utf-8").splitlines()
+        for lineno, line in enumerate(non_test_prefix(raw_lines), start=1):
+            if line.strip().startswith("//"):
+                continue
+            for token in ("MINIMAL_PNG", "%PDF-1."):
+                if token in line:
+                    errors.append(
+                        f"{rel}:{lineno}: synthetic artifact `{token}` is forbidden outside "
+                        f"{sorted(SYNTHETIC_ARTIFACT_ALLOWED_CRATES)}"
+                    )
+
+# (b) Inline base64 ban (HI-5) in provider non-test code
+PROVIDER_DIR = CRATES_DIR / "axp-browser-host" / "src" / "server" / "provider"
+if PROVIDER_DIR.is_dir():
+    for rs_file in sorted(PROVIDER_DIR.rglob("*.rs")):
+        rel = rs_file.relative_to(ROOT)
+        if "tests" in rel.parts:
+            continue
+        raw_lines = rs_file.read_text(encoding="utf-8").splitlines()
+        for lineno, line in enumerate(non_test_prefix(raw_lines), start=1):
+            if line.strip().startswith("//"):
+                continue
+            for token in ('"image_base64"', '"pdf_base64"'):
+                if token in line:
+                    errors.append(
+                        f"{rel}:{lineno}: inline base64 field {token} is forbidden in provider (HI-5)"
+                    )
+
+# (c) Desktop split-brain ban
+DESKTOP_SPLIT_BRAIN_RE = re.compile(r"\b(?:const\s+DESKTOP_TAB_ID|struct\s+DesktopNavState)\b")
+for desktop_rel in (
+    pathlib.Path("crates/axp-browser-bin/src/desktop.rs"),
+    pathlib.Path("crates/axp-browser-bin/src/desktop_control.rs"),
+):
+    desktop_path = ROOT / desktop_rel
+    if not desktop_path.is_file():
+        continue
+    raw = desktop_path.read_text(encoding="utf-8")
+    cleaned_lines = non_test_prefix(strip_rust_comments_and_strings(raw).splitlines())
+    for lineno, line in enumerate(cleaned_lines, start=1):
+        match = DESKTOP_SPLIT_BRAIN_RE.search(line)
+        if match:
+            errors.append(
+                f"{desktop_rel}:{lineno}: desktop split-brain symbol `{match.group(0)}` is forbidden"
+            )
+
+# (d) Provider shadow-store ban (active top-level provider/*.rs files only)
+if PROVIDER_DIR.is_dir():
+    for rs_file in sorted(PROVIDER_DIR.glob("*.rs")):
+        rel = rs_file.relative_to(ROOT)
+        raw_lines = rs_file.read_text(encoding="utf-8").splitlines()
+        for lineno, line in enumerate(non_test_prefix(raw_lines), start=1):
+            if line.strip().startswith("//"):
+                continue
+            if "axp_browser_store::" in line:
+                errors.append(
+                    f"{rel}:{lineno}: direct `axp_browser_store::` import is forbidden in active "
+                    f"provider files (delegate through `BrowserCommandService`)"
+                )
+
 # 3. Public-doc hygiene
 PUBLIC_DOCS = [
     ROOT / "README.md",
