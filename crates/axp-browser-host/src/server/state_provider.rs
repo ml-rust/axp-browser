@@ -278,8 +278,13 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
             }
             PROFILES_URI => Some(self.read_profiles_value(snaps)),
             SETTINGS_URI => {
-                let snapshot = self.state.commands().get_settings().ok()?;
-                serde_json::to_value(snapshot).ok()
+                let snap = self.state.commands().get_settings().ok()?;
+                Some(json!({
+                    "settings": snap.settings,
+                    "theme_dark": snap.theme_dark,
+                    "javascript_enabled": snap.javascript_enabled,
+                    "do_not_track": snap.do_not_track,
+                }))
             }
             other => self.read_advanced_uri(other, snaps),
         }
