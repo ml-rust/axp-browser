@@ -6,6 +6,7 @@ mod daily_history;
 mod daily_profiles_windows;
 mod daily_settings;
 mod daily_tables;
+mod daily_tabs_nav;
 mod daily_tabs_ws;
 mod error;
 mod store;
@@ -18,9 +19,11 @@ pub use daily_tables::{
     StoredBookmark, StoredBookmarkFolder, StoredHistoryEntry, StoredSetting, StoredTabGroup,
     StoredWorkspace, TAB_GROUPS_TABLE, WORKSPACES_TABLE,
 };
+pub use daily_tabs_nav::{ClosedTabRecord, FindBarStateRecord, SearchEngineRecord, TabMetaRecord};
 pub use error::StoreError;
 pub use store::BrowserStore;
 pub use tables::{
-    CLOSED_WINDOWS_TABLE, DOWNLOADS_TABLE, PROFILES_TABLE, SESSIONS_TABLE, StoredTabRecord,
-    TABS_TABLE, UNDO_TABLE, UndoEntry, WINDOWS_TABLE,
+    CLOSED_TABS_TABLE, CLOSED_WINDOWS_TABLE, DOWNLOADS_TABLE, FIND_BAR_TABLE, PROFILES_TABLE,
+    SEARCH_ENGINES_TABLE, SESSIONS_TABLE, StoredTabRecord, TAB_META_TABLE, TABS_TABLE, UNDO_TABLE,
+    UndoEntry, WINDOWS_TABLE,
 };

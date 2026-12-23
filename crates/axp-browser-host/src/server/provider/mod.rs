@@ -8,6 +8,7 @@ pub(crate) mod control_transfer;
 mod cookies;
 mod daily;
 mod daily_wave2;
+mod daily_wave2b;
 mod dispatch;
 mod fill_secret;
 pub(crate) mod handlers;

@@ -148,4 +148,26 @@ impl DailyStoreHandle {
             "closed_windows": closed_windows,
         })
     }
+
+    /// Serialize stored tab metadata and closed tabs for `state://browser/tabs_meta`.
+    #[must_use]
+    pub(crate) fn snapshot_tabs_meta(&self) -> Value {
+        let tabs_meta = self.store.list_tab_meta().unwrap_or_default();
+        let closed_tabs = self.store.list_closed_tabs().unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "tabs_meta": tabs_meta,
+            "closed_tabs": closed_tabs,
+        })
+    }
+
+    /// Serialize stored search engines for `state://browser/search_engines`.
+    #[must_use]
+    pub(crate) fn snapshot_search_engines(&self) -> Value {
+        let engines = self.store.list_search_engines().unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "engines": engines,
+        })
+    }
 }

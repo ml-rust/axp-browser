@@ -8347,3 +8347,166 @@ async fn b2a_wave2_downloads_profiles_windows_44_ops() -> TestResult {
     test_b2a_windows(&state).await?;
     Ok(())
 }
+
+async fn test_b2b_tabs(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let dry = dispatch_browser_capability(
+        state,
+        "browser.tabs.create",
+        &json!({ "url": "https://example.com", "dry_run": true }),
+    )
+    .await?;
+    assert!(dry.is_object());
+
+    let created = dispatch_browser_capability(
+        state,
+        "browser.tabs.create",
+        &json!({ "url": "https://example.com" }),
+    )
+    .await?;
+    let tab_id = created["tab"]["tab_id"].clone();
+    let list = dispatch_browser_capability(state, "browser.tabs.list", &json!({})).await?;
+    assert!(list["tabs"].is_array());
+
+    let _ = dispatch_browser_capability(state, "browser.tabs.pin", &json!({ "tab_id": tab_id }))
+        .await?;
+    let _ = dispatch_browser_capability(state, "browser.tabs.mute", &json!({ "tab_id": tab_id }))
+        .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.tabs.zoom_set",
+        &json!({ "tab_id": tab_id, "zoom_pct": 125 }),
+    )
+    .await?;
+    let zoom =
+        dispatch_browser_capability(state, "browser.tabs.zoom_get", &json!({ "tab_id": tab_id }))
+            .await?;
+    assert_eq!(zoom["zoom_pct"], 125);
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.tabs.zoom_reset",
+        &json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(state, "browser.tabs.close", &json!({ "tab_id": tab_id }))
+        .await?;
+    let _ = dispatch_browser_capability(state, "browser.tabs.restore", &json!({})).await?;
+    Ok(())
+}
+
+async fn test_b2b_navigation(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let added = dispatch_browser_capability(
+        state,
+        "browser.navigation.search_engine_add",
+        &json!({
+            "name": "Example",
+            "keyword": "ex",
+            "url_template": "https://example.com/?q={searchTerms}"
+        }),
+    )
+    .await?;
+    let engine_id = added["engine"]["id"].clone();
+    let list =
+        dispatch_browser_capability(state, "browser.navigation.search_engine_list", &json!({}))
+            .await?;
+    assert!(list["engines"].is_array());
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.search_engine_set_default",
+        &json!({ "id": engine_id }),
+    )
+    .await?;
+
+    let created = dispatch_browser_capability(
+        state,
+        "browser.tabs.create",
+        &json!({ "url": "https://example.com" }),
+    )
+    .await?;
+    let tab_id = created["tab"]["tab_id"].clone();
+
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.find_bar_open",
+        &json!({ "tab_id": tab_id, "query": "hello" }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.find_bar_set_query",
+        &json!({ "tab_id": tab_id, "query": "world" }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.find_bar_match_count",
+        &json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.find_bar_close",
+        &json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.address_bar.suggestions",
+        &json!({ "query": "ex" }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.site_info_inspect",
+        &json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.tls_cert_inspect",
+        &json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn b2b_wave2_tabs_and_navigation_56_ops() -> TestResult {
+    use axp_browser_host::{BrowserServerOptions, BrowserServerState, BrowserStateProvider};
+    use axp_core::StateProvider;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let state_provider = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+
+    let uris = state_provider.list(None);
+    for expected in [
+        "state://browser/tabs_meta",
+        "state://browser/search_engines",
+    ] {
+        assert!(
+            uris.iter().any(|u| u.uri == expected),
+            "missing state URI {expected}"
+        );
+        assert!(
+            state_provider.read(expected).is_some(),
+            "state URI {expected} not readable"
+        );
+    }
+
+    test_b2b_tabs(&state).await?;
+    test_b2b_navigation(&state).await?;
+    Ok(())
+}

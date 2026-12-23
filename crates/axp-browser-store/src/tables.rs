@@ -25,6 +25,19 @@ pub const WINDOWS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("win
 pub const CLOSED_WINDOWS_TABLE: TableDefinition<&str, &str> =
     TableDefinition::new("closed_windows");
 
+/// Open tab metadata table (`tab_id_str -> JSON`).
+pub const TAB_META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("tab_meta");
+
+/// Recently closed tab records table (`id -> JSON`).
+pub const CLOSED_TABS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("closed_tabs");
+
+/// Configured search engine records table (`engine_id -> JSON`).
+pub const SEARCH_ENGINES_TABLE: TableDefinition<&str, &str> =
+    TableDefinition::new("search_engines");
+
+/// Per-tab find-bar state table (`tab_id_str -> JSON`).
+pub const FIND_BAR_TABLE: TableDefinition<&str, &str> = TableDefinition::new("find_bar");
+
 /// Durable representation of an open browser tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTabRecord {

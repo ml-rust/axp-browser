@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_browser_store::{
-    BrowserStore, DownloadRecord, ProfileRecord, StoreError, StoredBookmark, StoredBookmarkFolder,
-    StoredHistoryEntry, StoredSetting, StoredTabGroup, StoredWorkspace, WindowRecord,
+    BrowserStore, ClosedTabRecord, DownloadRecord, FindBarStateRecord, ProfileRecord,
+    SearchEngineRecord, StoreError, StoredBookmark, StoredBookmarkFolder, StoredHistoryEntry,
+    StoredSetting, StoredTabGroup, StoredWorkspace, TabMetaRecord, WindowRecord,
 };
 use serde_json::json;
 
@@ -256,6 +257,90 @@ fn reopen_persists_downloads_profiles_and_windows() -> Result<(), StoreError> {
         assert_eq!(store.list_closed_windows()?, vec![closed_win.clone()]);
         assert_eq!(store.take_latest_closed_window()?, Some(closed_win));
         assert!(store.list_closed_windows()?.is_empty());
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn reopen_persists_tabs_meta_search_engines_and_find_bar() -> Result<(), StoreError> {
+    let path = temp_db_path("tabs_nav");
+    let meta = TabMetaRecord {
+        tab_id: 7,
+        window_id: "win-1".to_owned(),
+        url: "https://example.com".to_owned(),
+        title: "Example".to_owned(),
+        pinned: true,
+        muted: false,
+        audible: true,
+        discarded: false,
+        zoom_pct: 125,
+        order_index: 0,
+        active: true,
+        updated_at_ms: 1000,
+    };
+    let closed_old = ClosedTabRecord {
+        id: "ct-1".to_owned(),
+        tab_id: 3,
+        window_id: "win-1".to_owned(),
+        url: "https://old.example".to_owned(),
+        title: "Old".to_owned(),
+        closed_at_ms: 100,
+    };
+    let closed_new = ClosedTabRecord {
+        id: "ct-2".to_owned(),
+        tab_id: 4,
+        window_id: "win-1".to_owned(),
+        url: "https://new.example".to_owned(),
+        title: "New".to_owned(),
+        closed_at_ms: 200,
+    };
+    let engine = SearchEngineRecord {
+        id: "eng-1".to_owned(),
+        name: "DuckDuckGo".to_owned(),
+        keyword: "ddg".to_owned(),
+        url_template: "https://duckduckgo.com/?q=%s".to_owned(),
+        is_default: true,
+    };
+    let find_bar = FindBarStateRecord {
+        tab_id: 7,
+        open: true,
+        query: "example".to_owned(),
+        match_case: false,
+        whole_word: true,
+        match_count: 3,
+        active_index: 1,
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.put_tab_meta(&meta)?;
+        store.put_closed_tab(&closed_old)?;
+        store.put_closed_tab(&closed_new)?;
+        store.put_search_engine(&engine)?;
+        store.put_find_bar(&find_bar)?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_tab_meta(7)?, Some(meta.clone()));
+        assert_eq!(store.list_tab_meta()?, vec![meta]);
+        assert!(store.delete_tab_meta(7)?.is_some());
+        assert_eq!(store.get_tab_meta(7)?, None);
+
+        assert_eq!(
+            store.list_closed_tabs()?,
+            vec![closed_new.clone(), closed_old]
+        );
+        assert_eq!(store.take_latest_closed_tab()?, Some(closed_new));
+        assert_eq!(store.list_closed_tabs()?.len(), 1);
+
+        assert_eq!(store.get_search_engine("eng-1")?, Some(engine.clone()));
+        assert_eq!(store.list_search_engines()?, vec![engine]);
+        assert!(store.delete_search_engine("eng-1")?.is_some());
+        assert_eq!(store.get_search_engine("eng-1")?, None);
+
+        assert_eq!(store.get_find_bar(7)?, Some(find_bar.clone()));
+        assert!(store.delete_find_bar(7)?.is_some());
+        assert_eq!(store.get_find_bar(7)?, None);
     }
     let _ = std::fs::remove_file(&path);
     Ok(())
