@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
 use crate::commands::{
-    COOKIES_URI, DiagnosticsSummary, TAB_GROUPS_URI, WORKSPACES_URI, presentation_mode_label,
+    COOKIES_URI, DiagnosticsSummary, RECOVERY_URI, SYNC_URI, TAB_GROUPS_URI, WORKSPACES_URI,
+    presentation_mode_label,
 };
 use crate::error::HostError;
 use crate::frame_tree::FrameEntry;
@@ -101,6 +102,8 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
             TAB_GROUPS_URI,
             WORKSPACES_URI,
             COOKIES_URI,
+            SYNC_URI,
+            RECOVERY_URI,
         ] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
@@ -351,6 +354,19 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 Some(json!({
                     "cookies": cookies,
                     "total_count": cookies.len(),
+                }))
+            }
+            SYNC_URI => {
+                let status = self.state.commands().sync_status().ok()?;
+                serde_json::to_value(status).ok()
+            }
+            RECOVERY_URI => {
+                let crashes = self.state.commands().list_crashes().ok()?;
+                let receipts = self.state.commands().inspect_receipts().ok()?;
+                Some(json!({
+                    "crashes": crashes,
+                    "crash_count": crashes.len(),
+                    "receipts": receipts,
                 }))
             }
             _ => None,

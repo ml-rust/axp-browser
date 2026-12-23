@@ -762,7 +762,7 @@ async fn fi16_catches_disconnected_offscreen_presentation() -> TestResult {
 fn registry_matches_browser_capabilities_1_to_1() -> TestResult {
     let reg_names: BTreeSet<&str> = OPERATION_REGISTRY.iter().map(|s| s.name).collect();
     let cap_names: BTreeSet<&str> = BROWSER_CAPABILITIES.iter().copied().collect();
-    assert_eq!(cap_names.len(), 36, "expected 36 browser capabilities");
+    assert_eq!(cap_names.len(), 40, "expected 40 browser capabilities");
     assert_eq!(
         reg_names, cap_names,
         "OPERATION_REGISTRY and BROWSER_CAPABILITIES must match 1:1"
@@ -771,7 +771,7 @@ fn registry_matches_browser_capabilities_1_to_1() -> TestResult {
     let state = make_state()?;
     let provider = build_browser_provider(state)?;
     let entries = provider.index()?;
-    assert_eq!(entries.len(), 36);
+    assert_eq!(entries.len(), 40);
     for listing in entries {
         assert!(
             (10..=120).contains(&listing.desc.len()),

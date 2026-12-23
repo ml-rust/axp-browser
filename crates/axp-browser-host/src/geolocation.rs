@@ -122,6 +122,23 @@ pub struct PermissionRequestParams {
     pub is_agent_controlled: bool,
 }
 
+/// Public metadata snapshot of an in-flight human-plane permission prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPermissionSummary {
+    /// CSPRNG identifier of the pending permission request.
+    pub request_id: String,
+    /// Identifier of the requesting tab.
+    pub tab_id: u64,
+    /// Profile identifier owning the tab.
+    pub profile_id: String,
+    /// Top-level site owning the tab.
+    pub top_site: String,
+    /// Requesting frame origin.
+    pub origin: String,
+    /// Requested permission kind.
+    pub kind: PermissionKind,
+}
+
 struct PendingPermission {
     tab_id: u64,
     profile_id: String,
@@ -288,6 +305,54 @@ impl PermissionPromptCoordinator {
                 let _ = tx.try_send(HostEvent::PermissionCanceled { request_id, tab_id });
             }
         }
+    }
+
+    /// List metadata for all currently pending human-plane permission prompts.
+    pub fn list_pending(&self) -> Result<Vec<PendingPermissionSummary>, HostError> {
+        let guard = self
+            .pending
+            .lock()
+            .map_err(|_| HostError::Server("permission coordinator lock poisoned".to_owned()))?;
+        Ok(guard
+            .iter()
+            .map(|(request_id, entry)| PendingPermissionSummary {
+                request_id: request_id.clone(),
+                tab_id: entry.tab_id,
+                profile_id: entry.profile_id.clone(),
+                top_site: entry.top_site.clone(),
+                origin: entry.origin.clone(),
+                kind: entry.kind,
+            })
+            .collect())
+    }
+
+    /// Resolve an in-flight permission prompt once without persisting a broker decision.
+    ///
+    /// Returns `Ok(false)` when no matching in-flight request exists.
+    pub fn respond_once(&self, request_id: &str, allow: bool) -> Result<bool, HostError> {
+        let entry = {
+            let mut guard = self.pending.lock().map_err(|_| {
+                HostError::Server("permission coordinator lock poisoned".to_owned())
+            })?;
+            guard.remove(request_id)
+        };
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        let decision = if allow {
+            PermissionDecision::Allow
+        } else {
+            PermissionDecision::Deny
+        };
+        let _ = entry.sender.send(decision);
+        Ok(true)
+    }
+
+    /// Dismiss an in-flight permission prompt without persisting a broker decision.
+    ///
+    /// Returns `Ok(false)` when no matching in-flight request exists.
+    pub fn dismiss(&self, request_id: &str) -> Result<bool, HostError> {
+        self.respond_once(request_id, false)
     }
 
     fn remove_pending(&self, request_id: &str) {

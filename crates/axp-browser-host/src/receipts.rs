@@ -140,6 +140,21 @@ impl ReceiptLedger {
         self.cache.lock().map_or(0, |cache| cache.entries.len())
     }
 
+    /// Read all durable receipts sorted newest-first by `op_seq`, then `op_id`.
+    pub fn list_all(&self) -> Result<Vec<ActionReceipt>, HostError> {
+        let read_txn = self.db.begin_read().map_err(storage_err)?;
+        let receipts = read_txn.open_table(RECEIPTS_TABLE).map_err(storage_err)?;
+        let mut out = Vec::new();
+        for entry in receipts.iter().map_err(storage_err)? {
+            let (_key, val) = entry.map_err(storage_err)?;
+            let decoded: ActionReceipt =
+                serde_json::from_slice(val.value()).map_err(storage_err)?;
+            out.push(decoded);
+        }
+        out.sort_by(|a, b| b.op_seq.cmp(&a.op_seq).then_with(|| b.op_id.cmp(&a.op_id)));
+        Ok(out)
+    }
+
     /// Check `op_id` and atomically persist `Dispatched` before calling the renderer.
     pub fn begin_dispatch(&self, op_id: &str, op_seq: u64) -> Result<DispatchDecision, HostError> {
         if let Ok(cache) = self.cache.lock()

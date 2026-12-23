@@ -41,6 +41,7 @@ mod ui;
 mod ui_schemas;
 pub(crate) mod undo;
 mod wave7_domains;
+mod wave8_domains;
 
 pub use challenge::{detect_challenge_interstitial, detect_challenge_interstitial_multi};
 pub use dispatch::dispatch_browser_capability;

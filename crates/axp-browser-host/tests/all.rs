@@ -19,6 +19,7 @@ mod fault_injection;
 mod priority1_domains;
 mod w01_lifecycle;
 mod wave7_domains;
+mod wave8_domains;
 
 #[test]
 fn host_control_and_frame_tree_smoke() -> Result<(), HostError> {

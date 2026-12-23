@@ -25,9 +25,11 @@ use crate::commands::{
     PresentationMode, WindowRecord,
 };
 use crate::control::{ControlArbiter, TabInFlightTracker};
+use crate::crash_store::CrashStore;
 use crate::downloads::{DownloadManager, DownloadManagerConfig, DownloadStore};
 use crate::error::HostError;
 use crate::frame_tree::{FrameEntry, FrameTree, RectF32};
+use crate::geolocation::PermissionPromptCoordinator;
 use crate::oopif::OpenerRegistry;
 use crate::permissions::SitePermissionBroker;
 use crate::process_pool::{
@@ -141,6 +143,8 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     settings: StdMutex<BrowserSettings>,
     downloads: Mutex<DownloadManager>,
     permissions: StdMutex<SitePermissionBroker>,
+    permission_prompts: Arc<PermissionPromptCoordinator>,
+    crash_store: Arc<CrashStore>,
     pub(crate) command_idempotency: StdMutex<CommandIdempotencyStore>,
     next_tab_id: AtomicU64,
     rev: AtomicU64,
@@ -205,6 +209,11 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         let upload_root = transfer_dir.join("uploads");
         create_dir_0700(&upload_root)?;
         let download_dir = transfer_dir.join("downloads");
+        let crashes_dir = options
+            .state_dir
+            .as_deref()
+            .unwrap_or(transfer_dir.as_path())
+            .join("crashes");
         let transfer_broker = TransferBroker::new(transfer_dir, TransferLimits::default())
             .map_err(|err| HostError::Storage(err.to_string()))?;
         let artifact_store = match options.artifact_dir {
@@ -247,6 +256,8 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             settings: StdMutex::new(BrowserSettings::default()),
             downloads: Mutex::new(downloads),
             permissions: StdMutex::new(permissions),
+            permission_prompts: Arc::new(PermissionPromptCoordinator::new()),
+            crash_store: Arc::new(CrashStore::new(crashes_dir)),
             command_idempotency: StdMutex::new(CommandIdempotencyStore::default()),
             next_tab_id: AtomicU64::new(1),
             rev: AtomicU64::new(1),
@@ -363,6 +374,18 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub(crate) fn permissions_mutex(&self) -> &StdMutex<SitePermissionBroker> {
         &self.permissions
+    }
+
+    /// Borrow the human-plane [`PermissionPromptCoordinator`].
+    #[must_use]
+    pub fn permission_prompts(&self) -> &Arc<PermissionPromptCoordinator> {
+        &self.permission_prompts
+    }
+
+    /// Borrow the bounded local [`CrashStore`].
+    #[must_use]
+    pub fn crash_store(&self) -> &Arc<CrashStore> {
+        &self.crash_store
     }
 
     /// Borrow the window registry mutex.

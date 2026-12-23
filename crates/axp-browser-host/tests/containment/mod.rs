@@ -12,7 +12,7 @@ use serde_json::json;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const EXPECTED_REAL_CAPABILITIES: [&str; 36] = [
+const EXPECTED_REAL_CAPABILITIES: [&str; 40] = [
     "browser.open",
     "browser.observe",
     "browser.find",
@@ -44,6 +44,10 @@ const EXPECTED_REAL_CAPABILITIES: [&str; 36] = [
     "browser.privacy",
     "browser.credentials",
     "browser.lifecycle",
+    "browser.prompts",
+    "browser.sync",
+    "browser.ai",
+    "browser.recovery",
     "browser.ui.chrome_controls_list",
     "browser.ui.chrome_control_invoke",
     "browser.ui.shortcut_invoke",
@@ -58,7 +62,7 @@ const QUARANTINED_CAPABILITIES: [&str; 4] = [
     "browser.devtools.debugger_pause",
 ];
 
-const QUARANTINED_STATE_URIS: [&str; 13] = [
+const QUARANTINED_STATE_URIS: [&str; 12] = [
     "state://browser/tabs_meta",
     "state://browser/search_engines",
     "state://browser/devtools",
@@ -70,7 +74,6 @@ const QUARANTINED_STATE_URIS: [&str; 13] = [
     "state://browser/auth",
     "state://browser/prompts",
     "state://browser/ai",
-    "state://browser/sync",
     "state://browser/lifecycle",
 ];
 

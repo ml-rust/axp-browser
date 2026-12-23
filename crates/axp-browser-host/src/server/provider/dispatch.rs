@@ -39,6 +39,7 @@ use crate::server::provider::ui::{
 };
 use crate::server::provider::undo::handle_undo;
 use crate::server::provider::wave7_domains::dispatch_wave7_capability;
+use crate::server::provider::wave8_domains::dispatch_wave8_capability;
 use crate::server::state::BrowserServerState;
 
 const IN_PROCESS_BYTE_CAP: usize = 2 * 1024 * 1024;
@@ -106,7 +107,10 @@ async fn dispatch_extended_capability<A: EngineAdapter + 'static>(
     if let Some(res) = dispatch_advanced_capability(state, capability, params).await {
         return Some(res);
     }
-    dispatch_wave7_capability(state, capability, params).await
+    if let Some(res) = dispatch_wave7_capability(state, capability, params).await {
+        return Some(res);
+    }
+    dispatch_wave8_capability(state, capability, params).await
 }
 
 async fn dispatch_priority1_capability<A: EngineAdapter + 'static>(

@@ -1,14 +1,15 @@
-//! Single-definition operation registry for all 36 wired browser capabilities.
+//! Single-definition operation registry for all 40 wired browser capabilities.
 
 use axp_browser_proto::{
-    BROWSER_ACT, BROWSER_BATCH, BROWSER_BOOKMARKS, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL,
-    BROWSER_COOKIES, BROWSER_CREDENTIALS, BROWSER_DEVTOOLS, BROWSER_DIAGNOSTICS, BROWSER_DOWNLOADS,
-    BROWSER_EXTENSIONS, BROWSER_FIND, BROWSER_FRAMES, BROWSER_HISTORY, BROWSER_LIFECYCLE,
-    BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_PERMISSIONS, BROWSER_PRIVACY,
-    BROWSER_PROFILES, BROWSER_QUERY, BROWSER_SETTINGS, BROWSER_TAB_GROUPS, BROWSER_TABS,
-    BROWSER_TRANSFER, BROWSER_UI_CHROME_CONTROL_INVOKE, BROWSER_UI_CHROME_CONTROLS_LIST,
-    BROWSER_UI_MENU_INVOKE, BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO,
-    BROWSER_WAIT, BROWSER_WINDOWS, BROWSER_WORKSPACES,
+    BROWSER_ACT, BROWSER_AI, BROWSER_BATCH, BROWSER_BOOKMARKS, BROWSER_CAPTURE, BROWSER_CLOSE,
+    BROWSER_CONTROL, BROWSER_COOKIES, BROWSER_CREDENTIALS, BROWSER_DEVTOOLS, BROWSER_DIAGNOSTICS,
+    BROWSER_DOWNLOADS, BROWSER_EXTENSIONS, BROWSER_FIND, BROWSER_FRAMES, BROWSER_HISTORY,
+    BROWSER_LIFECYCLE, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_PERMISSIONS,
+    BROWSER_PRIVACY, BROWSER_PROFILES, BROWSER_PROMPTS, BROWSER_QUERY, BROWSER_RECOVERY,
+    BROWSER_SETTINGS, BROWSER_SYNC, BROWSER_TAB_GROUPS, BROWSER_TABS, BROWSER_TRANSFER,
+    BROWSER_UI_CHROME_CONTROL_INVOKE, BROWSER_UI_CHROME_CONTROLS_LIST, BROWSER_UI_MENU_INVOKE,
+    BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO, BROWSER_WAIT,
+    BROWSER_WINDOWS, BROWSER_WORKSPACES,
 };
 
 /// Exposure tier controlling which callers may invoke a capability.
@@ -148,8 +149,11 @@ const WORKSPACES_URI: &[&str] = &["state://browser/workspaces"];
 const PRIVACY_URIS: &[&str] = &["state://browser/cookies", "state://browser/history"];
 const CREDENTIALS_URIS: &[&str] = &["state://browser/session"];
 const LIFECYCLE_URIS: &[&str] = &["state://browser/diagnostics", "state://host/presence"];
+const SYNC_URI: &[&str] = &["state://browser/sync"];
+const RECOVERY_URI: &[&str] = &["state://browser/recovery"];
+const AI_URIS: &[&str] = &["state://browser/diagnostics"];
 
-/// Complete registry of wired capabilities (15 core + 5 `browser.ui.*` + 7 Priority 1 + 4 advanced + 5 wave 7).
+/// Complete registry of wired capabilities (15 core + 5 `browser.ui.*` + 7 Priority 1 + 4 advanced + 5 wave 7 + 4 wave 8).
 pub const OPERATION_REGISTRY: &[OperationSpec] = &[
     rw(
         BROWSER_OPEN,
@@ -430,6 +434,40 @@ pub const OPERATION_REGISTRY: &[OperationSpec] = &[
         LIFECYCLE_URIS,
         "Inspect host version, process id, sandbox status, and live counts.",
     ),
+    rw(
+        BROWSER_PROMPTS,
+        "wave8",
+        E::HumanOnly,
+        A::PermissionBroker,
+        PERMISSIONS_URI,
+        "List, allow, deny, or dismiss in-flight human permission prompts.",
+    ),
+    rw(
+        BROWSER_SYNC,
+        "wave8",
+        E::Restricted,
+        A::Subsystems,
+        SYNC_URI,
+        "Inspect status, push, or pull encrypted CRDT sync deltas.",
+    ),
+    ro(
+        BROWSER_AI,
+        "wave8",
+        A::Subsystems,
+        AI_URIS,
+        "Inspect AI router mode or summarize untrusted text under policy.",
+    ),
+    OperationSpec {
+        name: BROWSER_RECOVERY,
+        group: "wave8",
+        read_only: false,
+        idempotent: false,
+        destructive: true,
+        exposure: E::Restricted,
+        authority_kind: A::Subsystems,
+        observed_state_uris: RECOVERY_URI,
+        summary: "List or clear crash reports and inspect durable action receipts.",
+    },
 ];
 
 /// Look up an [`OperationSpec`] by its canonical capability name.

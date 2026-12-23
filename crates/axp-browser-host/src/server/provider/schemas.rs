@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use axp_browser_net::NetError;
 use axp_browser_proto::{
-    BROWSER_ACT, BROWSER_BATCH, BROWSER_BOOKMARKS, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL,
-    BROWSER_COOKIES, BROWSER_CREDENTIALS, BROWSER_DEVTOOLS, BROWSER_DIAGNOSTICS, BROWSER_DOWNLOADS,
-    BROWSER_EXTENSIONS, BROWSER_FIND, BROWSER_FRAMES, BROWSER_HISTORY, BROWSER_LIFECYCLE,
-    BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_PERMISSIONS, BROWSER_PRIVACY,
-    BROWSER_PROFILES, BROWSER_QUERY, BROWSER_SETTINGS, BROWSER_TAB_GROUPS, BROWSER_TABS,
-    BROWSER_TRANSFER, BROWSER_UI_CHROME_CONTROL_INVOKE, BROWSER_UI_CHROME_CONTROLS_LIST,
-    BROWSER_UI_MENU_INVOKE, BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO,
-    BROWSER_WAIT, BROWSER_WINDOWS, BROWSER_WORKSPACES,
+    BROWSER_ACT, BROWSER_AI, BROWSER_BATCH, BROWSER_BOOKMARKS, BROWSER_CAPTURE, BROWSER_CLOSE,
+    BROWSER_CONTROL, BROWSER_COOKIES, BROWSER_CREDENTIALS, BROWSER_DEVTOOLS, BROWSER_DIAGNOSTICS,
+    BROWSER_DOWNLOADS, BROWSER_EXTENSIONS, BROWSER_FIND, BROWSER_FRAMES, BROWSER_HISTORY,
+    BROWSER_LIFECYCLE, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_PERMISSIONS,
+    BROWSER_PRIVACY, BROWSER_PROFILES, BROWSER_PROMPTS, BROWSER_QUERY, BROWSER_RECOVERY,
+    BROWSER_SETTINGS, BROWSER_SYNC, BROWSER_TAB_GROUPS, BROWSER_TABS, BROWSER_TRANSFER,
+    BROWSER_UI_CHROME_CONTROL_INVOKE, BROWSER_UI_CHROME_CONTROLS_LIST, BROWSER_UI_MENU_INVOKE,
+    BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO, BROWSER_WAIT,
+    BROWSER_WINDOWS, BROWSER_WORKSPACES,
 };
 use axp_core::{Error as AxpError, InProcessProvider, InProcessProviderBuilder};
 use axp_proto::CapabilityAnnotations;
@@ -96,6 +97,7 @@ pub const BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_PRIVACY,
     BROWSER_CREDENTIALS,
     BROWSER_LIFECYCLE,
+    BROWSER_PROMPTS, BROWSER_SYNC, BROWSER_AI, BROWSER_RECOVERY,
 ];
 
 /// Build the in-process `"browser"` provider wired to `state`.
@@ -121,7 +123,8 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
     let builder = register_ui_capabilities(builder, Arc::clone(&state));
     let builder = register_priority1_capabilities(builder, Arc::clone(&state));
     let builder = register_advanced_capabilities(builder, Arc::clone(&state));
-    let builder = super::wave7_domains::register_wave7_capabilities(builder, state);
+    let builder = super::wave7_domains::register_wave7_capabilities(builder, Arc::clone(&state));
+    let builder = super::wave8_domains::register_wave8_capabilities(builder, state);
     builder
         .build()
         .map_err(|err| HostError::Server(err.to_string()))

@@ -80,13 +80,14 @@ pub use cli_bridge::{
     sync_status,
 };
 pub use commands::{
-    ActorContext, AttachPresentationResult, AuthorityKind, BookmarkRemoveResult,
-    BrowserCommandService, COMMAND_IDEMPOTENCY_CAPACITY, ClearHistoryResult, CloseTabResult,
-    CloseWindowResult, ClosedTabEntry, CommandIdempotencyStore, DetachPresentationResult,
-    DiagnosticsSummary, DownloadSummary, ExecOptions, ExposureClass, ExtensionSummary,
-    FrameSummary, NavCommandResult, OPERATION_REGISTRY, OperationSpec, PermissionSummary,
-    PresentationMode, ProfileSummary, SettingUpdateResult, SettingsSnapshot, TabCommandResult,
-    TabFlagResult, WindowRecord, find_operation_spec,
+    ActorContext, AiStatusSummary, AiSummaryResult, AttachPresentationResult, AuthorityKind,
+    BookmarkRemoveResult, BrowserCommandService, COMMAND_IDEMPOTENCY_CAPACITY, ClearCrashesResult,
+    ClearHistoryResult, CloseTabResult, CloseWindowResult, ClosedTabEntry, CommandIdempotencyStore,
+    DetachPresentationResult, DiagnosticsSummary, DownloadSummary, ExecOptions, ExposureClass,
+    ExtensionSummary, FrameSummary, NavCommandResult, OPERATION_REGISTRY, OperationSpec,
+    PermissionSummary, PresentationMode, ProfileSummary, PromptResolution, PromptResponseResult,
+    ReceiptsInspection, SettingUpdateResult, SettingsSnapshot, SyncPullResult, SyncPushResult,
+    SyncStatusSummary, TabCommandResult, TabFlagResult, WindowRecord, find_operation_spec,
 };
 pub use compat_sidecar::{CompatSidecarAdapter, CompatSidecarConfig};
 pub use control::{
@@ -106,8 +107,8 @@ pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
 pub use geolocation::{
     DEFAULT_PERMISSION_PROMPT_TIMEOUT, DisabledProvider, GeolocationError, GeolocationErrorCode,
-    GeolocationPosition, GeolocationProvider, MockGeolocationProvider, PermissionPromptCoordinator,
-    PermissionRequestParams,
+    GeolocationPosition, GeolocationProvider, MockGeolocationProvider, PendingPermissionSummary,
+    PermissionPromptCoordinator, PermissionRequestParams,
 };
 pub use har::{MAX_HAR_ENTRIES, export_har_1_2};
 pub use lifecycle::{DemotionOutcome, TabLifecycleController, WakeOutcome};

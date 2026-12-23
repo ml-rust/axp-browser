@@ -110,6 +110,18 @@ pub const BROWSER_CREDENTIALS: &str = "browser.credentials";
 /// Capability name for inspecting live host process and version lifecycle metadata.
 pub const BROWSER_LIFECYCLE: &str = "browser.lifecycle";
 
+/// Capability name for managing in-flight human-plane permission prompts.
+pub const BROWSER_PROMPTS: &str = "browser.prompts";
+
+/// Capability name for encrypted CRDT sync status, push, and pull operations.
+pub const BROWSER_SYNC: &str = "browser.sync";
+
+/// Capability name for policy-gated AI router status and summarization.
+pub const BROWSER_AI: &str = "browser.ai";
+
+/// Capability name for crash report and durable action receipt inspection.
+pub const BROWSER_RECOVERY: &str = "browser.recovery";
+
 /// All stable `browser.*` capabilities exposed over AXP `1.0`.
 pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_OPEN,
@@ -148,6 +160,10 @@ pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_PRIVACY,
     BROWSER_CREDENTIALS,
     BROWSER_LIFECYCLE,
+    BROWSER_PROMPTS,
+    BROWSER_SYNC,
+    BROWSER_AI,
+    BROWSER_RECOVERY,
 ];
 
 /// Return the target AXP wire protocol version string from `axp-proto`.
@@ -220,7 +236,7 @@ mod tests {
     #[test]
     fn protocol_version_matches_axp_v1() {
         assert_eq!(axp_protocol_version(), "1.0.0");
-        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 36);
+        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 40);
     }
 
     #[test]
