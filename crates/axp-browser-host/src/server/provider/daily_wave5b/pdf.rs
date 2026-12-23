@@ -69,36 +69,6 @@ fn save_doc<A: EngineAdapter + 'static>(
     Ok(())
 }
 
-fn build_pdf_bytes(doc: &PdfDocRecord) -> Vec<u8> {
-    let safe_title: String = doc
-        .title
-        .chars()
-        .filter(|c| c.is_ascii() && *c != '(' && *c != ')' && *c != '\\')
-        .take(80)
-        .collect();
-    let count = doc.page_count.max(1);
-    let header = "%PDF-1.4\n";
-    let obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
-    let obj2 = format!("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count {count} >>\nendobj\n");
-    let obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n";
-    let obj4 = format!("4 0 obj\n<< /Title ({safe_title}) >>\nendobj\n");
-    let o1 = header.len();
-    let o2 = o1 + obj1.len();
-    let o3 = o2 + obj2.len();
-    let o4 = o3 + obj3.len();
-    let xref_off = o4 + obj4.len();
-    format!(
-        "{header}{obj1}{obj2}{obj3}{obj4}xref\n0 5\n\
-         0000000000 65535 f \n\
-         {o1:010} 00000 n \n\
-         {o2:010} 00000 n \n\
-         {o3:010} 00000 n \n\
-         {o4:010} 00000 n \n\
-         trailer\n<< /Size 5 /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
-    )
-    .into_bytes()
-}
-
 /// Dispatch all 9 `browser.pdf.*` capabilities.
 pub(super) async fn dispatch_pdf<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
@@ -394,20 +364,8 @@ fn handle_export<A: EngineAdapter + 'static>(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("export-{id}.pdf"));
-    let pdf_bytes = build_pdf_bytes(&doc);
-    let meta = state
-        .artifact_store()
-        .put_with_filename("application/pdf", Some(filename), Bytes::from(pdf_bytes))
-        .map_err(store_err)?;
-    let artifact_uri = format!("artifact://{}", meta.id);
-    Ok(json!({
-        "doc": doc,
-        "artifact": {
-            "artifact_id": meta.id,
-            "media_type": meta.media_type,
-            "byte_len": meta.byte_len,
-            "filename": meta.filename,
-        },
-        "artifact_uri": artifact_uri,
-    }))
+    let _ = (doc, filename);
+    Err(AxpError::ExecutionFailed {
+        reason: "synthetic placeholder PDF export removed".to_owned(),
+    })
 }

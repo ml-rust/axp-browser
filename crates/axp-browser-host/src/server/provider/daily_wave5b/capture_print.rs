@@ -24,15 +24,6 @@ use crate::server::state::BrowserServerState;
 
 const PRINTING_CONFIG_KEY: &str = "printing.config";
 
-/// Valid 1x1 transparent PNG bytes used when storing synthetic screenshot artifacts.
-const MINIMAL_PNG: &[u8] = &[
-    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00,
-    0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-    0x42, 0x60, 0x82,
-];
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -76,34 +67,6 @@ fn resolve_tab_id<A: EngineAdapter + 'static>(
         .first()
         .map(|s| s.tab_id.to_string())
         .unwrap_or_else(|| "0".to_owned()))
-}
-
-fn build_minimal_pdf(title: &str) -> Vec<u8> {
-    let safe_title: String = title
-        .chars()
-        .filter(|c| c.is_ascii() && *c != '(' && *c != ')' && *c != '\\')
-        .take(80)
-        .collect();
-    let header = "%PDF-1.4\n";
-    let obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
-    let obj2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
-    let obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n";
-    let obj4 = format!("4 0 obj\n<< /Title ({safe_title}) >>\nendobj\n");
-    let o1 = header.len();
-    let o2 = o1 + obj1.len();
-    let o3 = o2 + obj2.len();
-    let o4 = o3 + obj3.len();
-    let xref_off = o4 + obj4.len();
-    format!(
-        "{header}{obj1}{obj2}{obj3}{obj4}xref\n0 5\n\
-         0000000000 65535 f \n\
-         {o1:010} 00000 n \n\
-         {o2:010} 00000 n \n\
-         {o3:010} 00000 n \n\
-         {o4:010} 00000 n \n\
-         trailer\n<< /Size 5 /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
-    )
-    .into_bytes()
 }
 
 fn artifact_json<A: EngineAdapter + 'static>(
@@ -244,22 +207,10 @@ fn handle_screenshot<A: EngineAdapter + 'static>(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("screenshot-{mode}-tab{tab_id}.png"));
-    let (artifact, artifact_uri) = artifact_json(
-        state,
-        "image/png",
-        filename,
-        Bytes::from_static(MINIMAL_PNG),
-    )?;
-    Ok(json!({
-        "mode": mode,
-        "tab_id": tab_id,
-        "format": format,
-        "artifact": artifact,
-        "artifact_uri": artifact_uri,
-        "selector": optional_str(params, "selector")?,
-        "target_ref": optional_str(params, "target_ref")?,
-        "region": params.get("region").cloned().unwrap_or(Value::Null),
-    }))
+    let _ = (mode, tab_id, format, filename);
+    Err(AxpError::ExecutionFailed {
+        reason: "synthetic placeholder PNG capture removed; use browser.capture".to_owned(),
+    })
 }
 
 fn handle_recording_start<A: EngineAdapter + 'static>(
@@ -436,15 +387,10 @@ fn handle_printing_save_pdf<A: EngineAdapter + 'static>(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("print-tab{tab_id}.pdf"));
-    let pdf_bytes = build_minimal_pdf(title);
-    let (artifact, artifact_uri) =
-        artifact_json(state, "application/pdf", filename, Bytes::from(pdf_bytes))?;
-    Ok(json!({
-        "tab_id": tab_id,
-        "config": config,
-        "artifact": artifact,
-        "artifact_uri": artifact_uri,
-    }))
+    let _ = (tab_id, config, title, filename);
+    Err(AxpError::ExecutionFailed {
+        reason: "synthetic placeholder PDF generation removed".to_owned(),
+    })
 }
 
 fn handle_printing_print<A: EngineAdapter + 'static>(
