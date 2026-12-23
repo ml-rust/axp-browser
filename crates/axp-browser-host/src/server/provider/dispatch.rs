@@ -84,6 +84,11 @@ pub async fn dispatch_browser_capability<A: EngineAdapter + 'static>(
             {
                 return res.map_err(|err| HostError::Server(err.to_string()));
             }
+            if let Some(res) =
+                super::daily_wave3a::dispatch_daily_wave3a(state, other, params).await
+            {
+                return res.map_err(|err| HostError::Server(err.to_string()));
+            }
             return Err(HostError::InvalidParams(format!(
                 "unsupported browser capability `{other}`"
             )));

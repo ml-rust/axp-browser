@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_browser_store::{
-    BrowserStore, ClosedTabRecord, DownloadRecord, FindBarStateRecord, ProfileRecord,
-    SearchEngineRecord, StoreError, StoredBookmark, StoredBookmarkFolder, StoredHistoryEntry,
-    StoredSetting, StoredTabGroup, StoredWorkspace, TabMetaRecord, WindowRecord,
+    BrowserStore, ClosedTabRecord, DevToolsBreakpointRecord, DevToolsNetRuleRecord,
+    DevToolsSessionRecord, DownloadRecord, FindBarStateRecord, ProfileRecord, SearchEngineRecord,
+    StoreError, StoredBookmark, StoredBookmarkFolder, StoredHistoryEntry, StoredSetting,
+    StoredTabGroup, StoredWorkspace, TabMetaRecord, WindowRecord,
 };
 use serde_json::json;
 
@@ -341,6 +342,69 @@ fn reopen_persists_tabs_meta_search_engines_and_find_bar() -> Result<(), StoreEr
         assert_eq!(store.get_find_bar(7)?, Some(find_bar.clone()));
         assert!(store.delete_find_bar(7)?.is_some());
         assert_eq!(store.get_find_bar(7)?, None);
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn reopen_persists_devtools_sessions_breakpoints_and_rules() -> Result<(), StoreError> {
+    let path = temp_db_path("devtools");
+    let session = DevToolsSessionRecord {
+        tab_id: 42,
+        open: true,
+        active_panel: "network".to_owned(),
+        debugger_enabled: true,
+        paused: false,
+        throttle_profile: Some("slow-3g".to_owned()),
+        intercept_enabled: true,
+        coverage_active: false,
+        perf_recording: false,
+        emulation: json!({"device": "mobile", "dpr": 2}),
+        console_entries: vec![json!({"level": "log", "text": "hello"})],
+        network_entries: vec![json!({"url": "https://example.com", "status": 200})],
+        updated_at_ms: 1_700_000_000_123,
+    };
+    let bp = DevToolsBreakpointRecord {
+        id: "bp-1".to_owned(),
+        tab_id: 42,
+        url: "https://example.com/app.js".to_owned(),
+        line: 12,
+        column: 4,
+        condition: Some("x > 0".to_owned()),
+        enabled: true,
+    };
+    let rule = DevToolsNetRuleRecord {
+        id: "rule-1".to_owned(),
+        tab_id: 42,
+        url_pattern: "https://example.com/api/*".to_owned(),
+        action: "mock".to_owned(),
+        status_code: 200,
+        body: r#"{"ok":true}"#.to_owned(),
+        headers: json!({"content-type": "application/json"}),
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.put_devtools_session(&session)?;
+        store.put_devtools_breakpoint(&bp)?;
+        store.put_devtools_net_rule(&rule)?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_devtools_session(42)?, Some(session.clone()));
+        assert_eq!(store.list_devtools_sessions()?, vec![session]);
+
+        assert_eq!(store.list_devtools_breakpoints(Some(42))?, vec![bp.clone()]);
+        assert_eq!(store.list_devtools_breakpoints(Some(99))?, vec![]);
+        assert_eq!(store.list_devtools_breakpoints(None)?, vec![bp.clone()]);
+        assert_eq!(store.delete_devtools_breakpoint("bp-1")?, Some(bp));
+        assert_eq!(store.list_devtools_breakpoints(None)?, vec![]);
+
+        assert_eq!(store.list_devtools_net_rules(Some(42))?, vec![rule.clone()]);
+        assert_eq!(store.list_devtools_net_rules(Some(99))?, vec![]);
+        assert_eq!(store.list_devtools_net_rules(None)?, vec![rule.clone()]);
+        assert_eq!(store.delete_devtools_net_rule("rule-1")?, Some(rule));
+        assert_eq!(store.list_devtools_net_rules(None)?, vec![]);
     }
     let _ = std::fs::remove_file(&path);
     Ok(())

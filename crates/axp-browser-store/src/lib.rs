@@ -1,6 +1,7 @@
 //! Durable `redb`-backed session, tab, and undo storage for `axp-browser`.
 
 mod daily_bookmarks;
+mod daily_devtools;
 mod daily_downloads;
 mod daily_history;
 mod daily_profiles_windows;
@@ -12,6 +13,7 @@ mod error;
 mod store;
 mod tables;
 
+pub use daily_devtools::{DevToolsBreakpointRecord, DevToolsNetRuleRecord, DevToolsSessionRecord};
 pub use daily_downloads::DownloadRecord;
 pub use daily_profiles_windows::{ProfileRecord, WindowRecord};
 pub use daily_tables::{
@@ -23,7 +25,8 @@ pub use daily_tabs_nav::{ClosedTabRecord, FindBarStateRecord, SearchEngineRecord
 pub use error::StoreError;
 pub use store::BrowserStore;
 pub use tables::{
-    CLOSED_TABS_TABLE, CLOSED_WINDOWS_TABLE, DOWNLOADS_TABLE, FIND_BAR_TABLE, PROFILES_TABLE,
-    SEARCH_ENGINES_TABLE, SESSIONS_TABLE, StoredTabRecord, TAB_META_TABLE, TABS_TABLE, UNDO_TABLE,
-    UndoEntry, WINDOWS_TABLE,
+    CLOSED_TABS_TABLE, CLOSED_WINDOWS_TABLE, DEVTOOLS_BREAKPOINTS_TABLE, DEVTOOLS_NET_RULES_TABLE,
+    DEVTOOLS_SESSIONS_TABLE, DOWNLOADS_TABLE, FIND_BAR_TABLE, PROFILES_TABLE, SEARCH_ENGINES_TABLE,
+    SESSIONS_TABLE, StoredTabRecord, TAB_META_TABLE, TABS_TABLE, UNDO_TABLE, UndoEntry,
+    WINDOWS_TABLE,
 };

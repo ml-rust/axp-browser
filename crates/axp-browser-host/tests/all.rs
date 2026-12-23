@@ -8510,3 +8510,70 @@ async fn b2b_wave2_tabs_and_navigation_56_ops() -> TestResult {
     test_b2b_navigation(&state).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn b3a_wave3_devtools_55_ops() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let state_provider = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = state_provider.list(None);
+    assert!(uris.iter().any(|u| u.uri == "state://browser/devtools"));
+    assert!(state_provider.read("state://browser/devtools").is_some());
+
+    let t = 1u64;
+    let call = |op, p| {
+        let state = &state;
+        async move { dispatch_browser_capability(state, op, &p).await }
+    };
+    call("browser.devtools.open", json!({ "tab_id": t })).await?;
+    call(
+        "browser.devtools.console_eval",
+        json!({ "tab_id": t, "expression": "1 + 1" }),
+    )
+    .await?;
+    call("browser.devtools.console_read", json!({ "tab_id": t })).await?;
+    let dry = call(
+        "browser.devtools.network_block_url",
+        json!({ "tab_id": t, "url_pattern": "*.ads.example", "dry_run": true }),
+    )
+    .await?;
+    assert!(dry["dry_run"].as_bool().unwrap_or(false));
+    call(
+        "browser.devtools.network_block_url",
+        json!({ "tab_id": t, "url_pattern": "*.ads.example" }),
+    )
+    .await?;
+    call(
+        "browser.devtools.network_export_har",
+        json!({ "tab_id": t }),
+    )
+    .await?;
+    call("browser.devtools.debugger_enable", json!({ "tab_id": t })).await?;
+    let bp = call(
+        "browser.devtools.debugger_breakpoint_set",
+        json!({ "tab_id": t, "url": "https://example.com/app.js", "line": 42 }),
+    )
+    .await?;
+    call(
+        "browser.devtools.debugger_breakpoint_remove",
+        json!({ "tab_id": t, "id": bp["breakpoint"]["id"] }),
+    )
+    .await?;
+    call(
+        "browser.devtools.emulate_device",
+        json!({ "tab_id": t, "device": "iPhone 15" }),
+    )
+    .await?;
+    call("browser.devtools.performance_start", json!({ "tab_id": t })).await?;
+    call("browser.devtools.performance_stop", json!({ "tab_id": t })).await?;
+    Ok(())
+}

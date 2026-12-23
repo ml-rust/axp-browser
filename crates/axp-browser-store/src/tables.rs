@@ -38,6 +38,18 @@ pub const SEARCH_ENGINES_TABLE: TableDefinition<&str, &str> =
 /// Per-tab find-bar state table (`tab_id_str -> JSON`).
 pub const FIND_BAR_TABLE: TableDefinition<&str, &str> = TableDefinition::new("find_bar");
 
+/// Per-tab devtools session state table (`tab_id_str -> JSON`).
+pub const DEVTOOLS_SESSIONS_TABLE: TableDefinition<&str, &str> =
+    TableDefinition::new("devtools_sessions");
+
+/// Debugger breakpoint records table (`breakpoint_id -> JSON`).
+pub const DEVTOOLS_BREAKPOINTS_TABLE: TableDefinition<&str, &str> =
+    TableDefinition::new("devtools_breakpoints");
+
+/// Network interception and mock rule records table (`rule_id -> JSON`).
+pub const DEVTOOLS_NET_RULES_TABLE: TableDefinition<&str, &str> =
+    TableDefinition::new("devtools_net_rules");
+
 /// Durable representation of an open browser tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTabRecord {

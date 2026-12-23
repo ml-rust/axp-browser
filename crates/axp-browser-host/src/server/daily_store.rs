@@ -170,4 +170,21 @@ impl DailyStoreHandle {
             "engines": engines,
         })
     }
+
+    /// Serialize stored devtools sessions, breakpoints, and network rules for `state://browser/devtools`.
+    #[must_use]
+    pub(crate) fn snapshot_devtools(&self) -> Value {
+        let sessions = self.store.list_devtools_sessions().unwrap_or_default();
+        let breakpoints = self
+            .store
+            .list_devtools_breakpoints(None)
+            .unwrap_or_default();
+        let net_rules = self.store.list_devtools_net_rules(None).unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "sessions": sessions,
+            "breakpoints": breakpoints,
+            "net_rules": net_rules,
+        })
+    }
 }

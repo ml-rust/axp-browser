@@ -26,6 +26,7 @@ pub(super) const PROFILES_URI: &str = "state://browser/profiles";
 pub(super) const WINDOWS_URI: &str = "state://browser/windows";
 pub(super) const TABS_META_URI: &str = "state://browser/tabs_meta";
 pub(super) const SEARCH_ENGINES_URI: &str = "state://browser/search_engines";
+pub(super) const DEVTOOLS_URI: &str = "state://browser/devtools";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -103,6 +104,7 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
             WINDOWS_URI,
             TABS_META_URI,
             SEARCH_ENGINES_URI,
+            DEVTOOLS_URI,
         ] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
@@ -197,6 +199,7 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
             WINDOWS_URI => ds.snapshot_windows(),
             TABS_META_URI => ds.snapshot_tabs_meta(),
             SEARCH_ENGINES_URI => ds.snapshot_search_engines(),
+            DEVTOOLS_URI => ds.snapshot_devtools(),
             _ => return None,
         };
         Some(StateEntry::new(
