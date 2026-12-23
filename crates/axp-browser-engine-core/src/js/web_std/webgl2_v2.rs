@@ -205,6 +205,7 @@ const GL2_METHODS: &[(&str, StatelessMethodFn)] = &[
     ("compressedTexSubImage2D", gl_noop),
     ("compressedTexImage3D", gl_noop),
     ("compressedTexSubImage3D", gl_noop),
+    ("makeXRCompatible", gl_make_xr_compatible),
 ];
 
 pub(super) fn attach_gl2_constants(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
@@ -256,6 +257,36 @@ fn gl_return_null(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult
 
 fn gl_create_opaque_id(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     wrap_id(vm, 1)
+}
+
+fn gl_make_xr_compatible(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    with_gl_mut(vm, this, |_| Ok(()))?;
+    crate::js::ecmar_rt::make_resolved_promise(vm, js_undef())
+}
+
+pub(super) fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
 }
 
 fn gl_get_attached_shaders(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

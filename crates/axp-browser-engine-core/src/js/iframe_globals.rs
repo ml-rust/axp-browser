@@ -302,6 +302,7 @@ pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
     invalidate_computed_style_cache(vm, doc_id);
     cancel_doc_timers(vm, doc_id);
     cancel_doc_raf_and_microtasks(vm, doc_id);
+    crate::js::web_xr::evict_doc_xr_sessions(vm, doc_id);
     cancel_doc_idle_callbacks(vm, doc_id);
     cancel_doc_fetches(vm, doc_id);
     remove_doc_listeners(vm, doc_id);

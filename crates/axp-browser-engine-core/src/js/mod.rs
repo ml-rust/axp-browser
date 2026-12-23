@@ -53,6 +53,7 @@ mod web_apis;
 mod web_modern;
 mod web_std;
 mod web_storage;
+mod web_xr;
 mod webaudio;
 mod webtransport;
 mod worker;

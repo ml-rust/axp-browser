@@ -23,7 +23,7 @@ use super::webgl2_ext::{
     ACTIVE_ATTRIBUTES, ACTIVE_UNIFORMS, DELETE_STATUS, VALIDATE_STATUS, attach_gl_constants,
     attach_gl_ext_methods,
 };
-use super::webgl2_v2::{attach_gl2_constants, attach_gl2_methods};
+use super::webgl2_v2::{attach_gl2_constants, attach_gl2_methods, f16_bits_to_f32};
 
 const MAX_WEBGL_SURFACES: usize = 16;
 const WEBGL_PROTO_CACHE_GLOBAL: &str = "__axp_webgl_proto_cache__";
@@ -124,6 +124,15 @@ const CORE_METHODS: &[(&str, StatelessMethodFn)] = &[
 pub(super) fn install_webgl2_store(vm: &mut Vm) {
     set_vm_data(vm, WebGl2Store::default());
     let _ = ensure_webgl_globals(vm);
+}
+
+/// Return `(width, height)` for a live WebGL/WebGL2 context JS object, if valid.
+pub(crate) fn webgl_context_dimensions(vm: &Vm, val: JsValue) -> Option<(u32, u32)> {
+    let h = get_this_data::<WebGl2CtxHandle>(vm, val)?;
+    let gl = get_vm_data::<WebGl2Store>(vm)?
+        .surfaces
+        .get(&(h.doc_id, h.slot, h.generation))?;
+    Some((gl.width(), gl.height()))
 }
 
 pub(super) fn has_webgl2_context(vm: &Vm, doc_id: Option<u32>, slot: u32, generation: u32) -> bool {
@@ -313,31 +322,6 @@ fn typed_array_byte_range(ta: JsTypedArray, count: usize) -> Option<(usize, usiz
     let byte_len = count.checked_mul(ta.kind.byte_width())?;
     let end = ta.byte_offset.checked_add(byte_len)?;
     Some((ta.byte_offset, end))
-}
-
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from((bits >> 15) & 1) << 31;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let mant = u32::from(bits & 0x03FF);
-    let f32_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e = -14i32;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (((e + 127) as u32) << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(f32_bits)
 }
 
 fn decode_typed_array_f32(kind: TypedArrayKind, slice: &[u8], out: &mut Vec<f32>) {

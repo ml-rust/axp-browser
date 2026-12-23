@@ -84,6 +84,7 @@ pub(crate) fn install_modern_web_apis(vm: &mut Vm, window: Handle, doc: Handle) 
     )?;
     install_navigator_storage(vm, window)?;
     install_navigator_geolocation(vm, window)?;
+    crate::js::web_xr::install_webxr_apis(vm, window)?;
     define_accessor(
         vm,
         window,

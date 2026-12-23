@@ -22,3 +22,4 @@ pub(crate) use canvas::{element_get_context, evict_doc_canvas_contexts, snapshot
 pub(crate) use collections::extract_headers_entries;
 pub(crate) use eme::is_media_keys_object;
 pub(crate) use helpers::{install_web_std_apis, is_callable};
+pub(crate) use webgl2::webgl_context_dimensions;

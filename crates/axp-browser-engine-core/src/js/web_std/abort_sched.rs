@@ -307,12 +307,13 @@ pub(crate) fn cancel_doc_raf_and_microtasks(vm: &mut Vm, doc_id: u32) {
     }
 }
 
-/// Return the number of currently queued `requestAnimationFrame` callbacks.
+/// Return the number of currently queued `requestAnimationFrame` and XR frame callbacks.
 #[must_use]
 pub(crate) fn pending_raf_count(vm: &Vm) -> u32 {
-    raf_store(vm)
+    let dom_raf = raf_store(vm)
         .and_then(|s| u32::try_from(s.entries.len()).ok())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    dom_raf.saturating_add(crate::js::web_xr::pending_xr_raf_count(vm))
 }
 
 fn invoke_raf_callback(vm: &mut Vm, entry: &RafEntry, ts: JsValue) -> Result<(), CoreEngineError> {
@@ -347,7 +348,7 @@ fn drain_raf_batch(
     res
 }
 
-/// Fire exactly one wave of queued `requestAnimationFrame` callbacks with `ts_ms`.
+/// Fire exactly one wave of queued `requestAnimationFrame` and XR frame callbacks with `ts_ms`.
 pub(crate) fn drain_one_raf_wave(
     vm: &mut Vm,
     ts_ms: f64,
@@ -358,15 +359,17 @@ pub(crate) fn drain_one_raf_wave(
     }
     let batch: Vec<RafEntry> = match raf_store_mut(vm) {
         Some(store) => std::mem::take(&mut store.entries),
-        None => return Ok(()),
+        None => Vec::new(),
     };
-    if batch.is_empty() {
-        return Ok(());
+    if !batch.is_empty() {
+        drain_raf_batch(vm, batch, js_num(ts_ms), watchdog)?;
     }
-    drain_raf_batch(vm, batch, js_num(ts_ms), watchdog)
+    crate::js::web_xr::drain_xr_raf_wave(vm, ts_ms, watchdog)?;
+    drain_microtasks(vm, watchdog)?;
+    drain_mutation_observers(vm, watchdog)
 }
 
-/// Drain `requestAnimationFrame` callbacks according to `mode` with monotonic timestamps.
+/// Drain `requestAnimationFrame` and XR frame callbacks according to `mode` with monotonic timestamps.
 pub(crate) fn drain_animation_frames_with_mode(
     vm: &mut Vm,
     mode: RafMode,
@@ -383,13 +386,21 @@ pub(crate) fn drain_animation_frames_with_mode(
         }
         let batch: Vec<RafEntry> = match raf_store_mut(vm) {
             Some(store) => std::mem::take(&mut store.entries),
-            None => return Ok(()),
+            None => Vec::new(),
         };
-        if batch.is_empty() {
+        let has_xr = crate::js::web_xr::pending_xr_raf_count(vm) > 0;
+        if batch.is_empty() && !has_xr {
             return Ok(());
         }
         let ts_ms = with_bridge(vm, |state| state.elapsed_ms()).unwrap_or(RAF_TICK_MS);
-        drain_raf_batch(vm, batch, js_num(ts_ms), watchdog)?;
+        if !batch.is_empty() {
+            drain_raf_batch(vm, batch, js_num(ts_ms), watchdog)?;
+        }
+        if has_xr {
+            crate::js::web_xr::drain_xr_raf_wave(vm, ts_ms, watchdog)?;
+            drain_microtasks(vm, watchdog)?;
+            drain_mutation_observers(vm, watchdog)?;
+        }
     }
     Ok(())
 }
