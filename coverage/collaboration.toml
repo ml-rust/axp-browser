@@ -1,56 +1,16 @@
 module = "collaboration"
+expose = [
+  "browser.collaboration.session_restore",
+  "browser.collaboration.crash_recover",
+  "browser.collaboration.control_status",
+  "browser.collaboration.control_pause",
+  "browser.collaboration.control_handover",
+  "browser.collaboration.control_observe",
+  "browser.collaboration.control_resume",
+  "browser.collaboration.control_revoke",
+]
 
-[[operations]]
-id = "browser.collaboration.session_restore"
-policy = "expose"
-reason = "Restore the previous browser session state."
-
-[[operations]]
-id = "browser.collaboration.crash_recover"
-policy = "expose"
-reason = "Recover open tabs and state after an unexpected crash."
-
-[[operations]]
-id = "browser.collaboration.control_status"
-policy = "expose"
-reason = "Read who currently holds interactive control of the session."
-
-[[operations]]
-id = "browser.collaboration.control_pause"
-policy = "expose"
-reason = "Pause automated control of the active browser session."
-
-[[operations]]
-id = "browser.collaboration.control_handover"
-policy = "expose"
-reason = "Hand interactive browser control to a human operator."
-
-[[operations]]
-id = "browser.collaboration.control_observe"
-policy = "expose"
-reason = "Observe browser activity without taking active input control."
-
-[[operations]]
-id = "browser.collaboration.control_resume"
-policy = "expose"
-reason = "Resume automated control after a pause or handover."
-
-[[operations]]
-id = "browser.collaboration.control_revoke"
-policy = "expose"
-reason = "Revoke automated control from the active agent."
-
-[[operations]]
-id = "browser.collaboration.handoff_webauthn"
-policy = "human_only"
-reason = "WebAuthn passkey and hardware key prompts require direct human presence."
-
-[[operations]]
-id = "browser.collaboration.handoff_captcha"
-policy = "human_only"
-reason = "CAPTCHA challenges must be completed directly by a human operator."
-
-[[operations]]
-id = "browser.collaboration.handoff_native_dialog"
-policy = "human_only"
-reason = "OS-level native dialogs require direct human interaction."
+[human_only]
+"browser.collaboration.handoff_webauthn" = "WebAuthn passkey and hardware key prompts require direct human presence."
+"browser.collaboration.handoff_captcha" = "CAPTCHA challenges must be completed directly by a human operator."
+"browser.collaboration.handoff_native_dialog" = "OS-level native dialogs require direct human interaction."

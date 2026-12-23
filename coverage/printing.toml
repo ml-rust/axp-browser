@@ -1,21 +1,9 @@
 module = "printing"
+expose = [
+  "browser.printing.preview",
+  "browser.printing.configure",
+  "browser.printing.save_pdf",
+]
 
-[[operations]]
-id = "browser.printing.preview"
-policy = "expose"
-reason = "Generate or open a print preview for the active page."
-
-[[operations]]
-id = "browser.printing.configure"
-policy = "expose"
-reason = "Configure print layout, page range, margins, and scaling options."
-
-[[operations]]
-id = "browser.printing.save_pdf"
-policy = "expose"
-reason = "Render the active page to a PDF file."
-
-[[operations]]
-id = "browser.printing.print"
-policy = "restricted"
-reason = "Sending a job to a physical printer produces irreversible external output."
+[restricted]
+"browser.printing.print" = "Sending a job to a physical printer produces irreversible external output."

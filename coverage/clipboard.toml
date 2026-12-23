@@ -1,56 +1,16 @@
 module = "clipboard"
+expose = [
+  "browser.clipboard.copy",
+  "browser.clipboard.cut",
+  "browser.clipboard.inspect_selection",
+  "browser.clipboard.copy_html",
+  "browser.clipboard.copy_image",
+]
 
-[[operations]]
-id = "browser.clipboard.copy"
-policy = "expose"
-reason = "Copy the current selection or specified content to the clipboard."
-
-[[operations]]
-id = "browser.clipboard.cut"
-policy = "expose"
-reason = "Cut the current editable selection to the clipboard."
-
-[[operations]]
-id = "browser.clipboard.paste"
-policy = "restricted"
-reason = "Pasting injects external clipboard data into active web content."
-
-[[operations]]
-id = "browser.clipboard.read"
-policy = "restricted"
-reason = "Reading the system clipboard may expose sensitive user secrets."
-
-[[operations]]
-id = "browser.clipboard.inspect_selection"
-policy = "expose"
-reason = "Inspect the currently selected text or range in the page."
-
-[[operations]]
-id = "browser.clipboard.copy_html"
-policy = "expose"
-reason = "Copy HTML markup content to the system clipboard."
-
-[[operations]]
-id = "browser.clipboard.copy_image"
-policy = "expose"
-reason = "Copy image data to the system clipboard."
-
-[[operations]]
-id = "browser.clipboard.paste_html"
-policy = "restricted"
-reason = "Pasting HTML injects rich external markup into active web content."
-
-[[operations]]
-id = "browser.clipboard.paste_image"
-policy = "restricted"
-reason = "Pasting an image injects external clipboard media into active web content."
-
-[[operations]]
-id = "browser.clipboard.paste_files"
-policy = "restricted"
-reason = "Pasting files exposes local filesystem objects to active web content."
-
-[[operations]]
-id = "browser.clipboard.read_formats"
-policy = "restricted"
-reason = "Listing clipboard MIME formats reveals metadata about user clipboard contents."
+[restricted]
+"browser.clipboard.paste" = "Pasting injects external clipboard data into active web content."
+"browser.clipboard.read" = "Reading the system clipboard may expose sensitive user secrets."
+"browser.clipboard.paste_html" = "Pasting HTML injects rich external markup into active web content."
+"browser.clipboard.paste_image" = "Pasting an image injects external clipboard media into active web content."
+"browser.clipboard.paste_files" = "Pasting files exposes local filesystem objects to active web content."
+"browser.clipboard.read_formats" = "Listing clipboard MIME formats reveals metadata about user clipboard contents."

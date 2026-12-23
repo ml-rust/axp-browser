@@ -1,41 +1,13 @@
 module = "workspaces"
+expose = [
+  "browser.workspaces.list",
+  "browser.workspaces.create",
+  "browser.workspaces.rename",
+  "browser.workspaces.switch",
+  "browser.workspaces.organize",
+  "browser.workspaces.save",
+  "browser.workspaces.restore",
+]
 
-[[operations]]
-id = "browser.workspaces.list"
-policy = "expose"
-reason = "List saved and active browser workspaces."
-
-[[operations]]
-id = "browser.workspaces.create"
-policy = "expose"
-reason = "Create a new workspace for organizing tabs and windows."
-
-[[operations]]
-id = "browser.workspaces.rename"
-policy = "expose"
-reason = "Rename an existing workspace."
-
-[[operations]]
-id = "browser.workspaces.switch"
-policy = "expose"
-reason = "Switch the active view to another workspace."
-
-[[operations]]
-id = "browser.workspaces.organize"
-policy = "expose"
-reason = "Rearrange tabs or groups inside a workspace."
-
-[[operations]]
-id = "browser.workspaces.save"
-policy = "expose"
-reason = "Persist the current workspace layout and open tabs."
-
-[[operations]]
-id = "browser.workspaces.restore"
-policy = "expose"
-reason = "Restore a previously saved workspace."
-
-[[operations]]
-id = "browser.workspaces.delete"
-policy = "restricted"
-reason = "Deleting a workspace removes its saved layout and tab set."
+[restricted]
+"browser.workspaces.delete" = "Deleting a workspace removes its saved layout and tab set."

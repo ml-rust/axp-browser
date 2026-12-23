@@ -1,91 +1,23 @@
 module = "downloads"
+expose = [
+  "browser.downloads.list",
+  "browser.downloads.pause",
+  "browser.downloads.resume",
+  "browser.downloads.cancel",
+  "browser.downloads.retry",
+  "browser.downloads.locate",
+  "browser.downloads.inspect",
+  "browser.downloads.remove_entry",
+  "browser.downloads.clear_completed",
+  "browser.downloads.discard_dangerous",
+]
 
-[[operations]]
-id = "browser.downloads.list"
-policy = "expose"
-reason = "List active, paused, completed, and failed downloads."
-
-[[operations]]
-id = "browser.downloads.start"
-policy = "restricted"
-reason = "Starting a download writes untrusted remote bytes to local disk."
-
-[[operations]]
-id = "browser.downloads.pause"
-policy = "expose"
-reason = "Pause an in-progress download."
-
-[[operations]]
-id = "browser.downloads.resume"
-policy = "expose"
-reason = "Resume a paused download."
-
-[[operations]]
-id = "browser.downloads.cancel"
-policy = "expose"
-reason = "Cancel an active or paused download."
-
-[[operations]]
-id = "browser.downloads.retry"
-policy = "expose"
-reason = "Retry a failed or interrupted download."
-
-[[operations]]
-id = "browser.downloads.locate"
-policy = "expose"
-reason = "Reveal a downloaded file's location on disk."
-
-[[operations]]
-id = "browser.downloads.inspect"
-policy = "expose"
-reason = "Inspect metadata such as URL, size, MIME type, and status for a download."
-
-[[operations]]
-id = "browser.downloads.remove_entry"
-policy = "expose"
-reason = "Remove an entry from the downloads list."
-
-[[operations]]
-id = "browser.downloads.clear_completed"
-policy = "expose"
-reason = "Clear completed download entries from the list."
-
-[[operations]]
-id = "browser.downloads.file_picker_open"
-policy = "restricted"
-reason = "Opening a virtual or native file picker grants a page read access to chosen local files."
-
-[[operations]]
-id = "browser.downloads.directory_picker_open"
-policy = "restricted"
-reason = "Opening a directory picker exposes local folder contents and structure to a page."
-
-[[operations]]
-id = "browser.downloads.save_file_picker_open"
-policy = "restricted"
-reason = "Opening a save-file picker allows writing bytes to a chosen local filesystem path."
-
-[[operations]]
-id = "browser.downloads.drag_file_upload"
-policy = "restricted"
-reason = "Dragging local files onto a page uploads local file contents to a remote origin."
-
-[[operations]]
-id = "browser.downloads.keep_dangerous"
-policy = "restricted"
-reason = "Keeping a dangerous or unverified download overrides browser safety warnings for untrusted files."
-
-[[operations]]
-id = "browser.downloads.discard_dangerous"
-policy = "expose"
-reason = "Discard a dangerous or unverified download blocked by browser safety checks."
-
-[[operations]]
-id = "browser.downloads.open_downloaded_file"
-policy = "restricted"
-reason = "Opening a downloaded file invokes external handlers or executes untrusted local content."
-
-[[operations]]
-id = "browser.downloads.set_default_dir"
-policy = "restricted"
-reason = "Changing the default download directory redirects where remote files are written on disk."
+[restricted]
+"browser.downloads.start" = "Starting a download writes untrusted remote bytes to local disk."
+"browser.downloads.file_picker_open" = "Opening a virtual or native file picker grants a page read access to chosen local files."
+"browser.downloads.directory_picker_open" = "Opening a directory picker exposes local folder contents and structure to a page."
+"browser.downloads.save_file_picker_open" = "Opening a save-file picker allows writing bytes to a chosen local filesystem path."
+"browser.downloads.drag_file_upload" = "Dragging local files onto a page uploads local file contents to a remote origin."
+"browser.downloads.keep_dangerous" = "Keeping a dangerous or unverified download overrides browser safety warnings for untrusted files."
+"browser.downloads.open_downloaded_file" = "Opening a downloaded file invokes external handlers or executes untrusted local content."
+"browser.downloads.set_default_dir" = "Changing the default download directory redirects where remote files are written on disk."

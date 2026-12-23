@@ -1,41 +1,13 @@
 module = "settings"
+expose = [
+  "browser.settings.read",
+  "browser.settings.search",
+  "browser.settings.accessibility_zoom",
+  "browser.settings.accessibility_reader_mode",
+  "browser.settings.accessibility_keyboard_nav",
+  "browser.settings.accessibility_appearance",
+]
 
-[[operations]]
-id = "browser.settings.read"
-policy = "expose"
-reason = "Read current browser configuration settings."
-
-[[operations]]
-id = "browser.settings.search"
-policy = "expose"
-reason = "Search browser settings by keyword or category."
-
-[[operations]]
-id = "browser.settings.modify"
-policy = "restricted"
-reason = "Modifying browser settings can alter security, privacy, and network behavior."
-
-[[operations]]
-id = "browser.settings.reset"
-policy = "restricted"
-reason = "Resetting browser settings reverts user customizations and policy choices."
-
-[[operations]]
-id = "browser.settings.accessibility_zoom"
-policy = "expose"
-reason = "Adjust default or per-site page zoom level."
-
-[[operations]]
-id = "browser.settings.accessibility_reader_mode"
-policy = "expose"
-reason = "Toggle simplified reader mode for improved readability."
-
-[[operations]]
-id = "browser.settings.accessibility_keyboard_nav"
-policy = "expose"
-reason = "Configure keyboard navigation and caret browsing accessibility options."
-
-[[operations]]
-id = "browser.settings.accessibility_appearance"
-policy = "expose"
-reason = "Adjust theme, contrast, font scaling, or reduced-motion appearance settings."
+[restricted]
+"browser.settings.modify" = "Modifying browser settings can alter security, privacy, and network behavior."
+"browser.settings.reset" = "Resetting browser settings reverts user customizations and policy choices."

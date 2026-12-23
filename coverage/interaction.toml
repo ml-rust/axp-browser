@@ -1,171 +1,37 @@
 module = "interaction"
-
-[[operations]]
-id = "browser.interaction.click"
-policy = "expose"
-reason = "Perform a primary pointer click on a target element."
-
-[[operations]]
-id = "browser.interaction.double_click"
-policy = "expose"
-reason = "Perform a double click on a target element."
-
-[[operations]]
-id = "browser.interaction.secondary_click"
-policy = "expose"
-reason = "Perform a secondary (right) click on a target element."
-
-[[operations]]
-id = "browser.interaction.hover"
-policy = "expose"
-reason = "Move the pointer over a target element to trigger hover state."
-
-[[operations]]
-id = "browser.interaction.focus"
-policy = "expose"
-reason = "Move keyboard focus to a target element."
-
-[[operations]]
-id = "browser.interaction.blur"
-policy = "expose"
-reason = "Remove keyboard focus from a target element."
-
-[[operations]]
-id = "browser.interaction.type_text"
-policy = "expose"
-reason = "Type text input into the focused or targeted element."
-
-[[operations]]
-id = "browser.interaction.press_key"
-policy = "expose"
-reason = "Send a keyboard key or shortcut combination."
-
-[[operations]]
-id = "browser.interaction.scroll"
-policy = "expose"
-reason = "Scroll the viewport or a scrollable container."
-
-[[operations]]
-id = "browser.interaction.scroll_into_view"
-policy = "expose"
-reason = "Scroll until a target element is visible in the viewport."
-
-[[operations]]
-id = "browser.interaction.drag_drop"
-policy = "expose"
-reason = "Drag from a source element or point and drop onto a target."
-
-[[operations]]
-id = "browser.interaction.select_text"
-policy = "expose"
-reason = "Select a range of text on the page."
-
-[[operations]]
-id = "browser.interaction.context_menu_open"
-policy = "expose"
-reason = "Open the context menu for a target element or point."
-
-[[operations]]
-id = "browser.interaction.context_menu_list"
-policy = "expose"
-reason = "List items available in the currently open context menu."
-
-[[operations]]
-id = "browser.interaction.context_menu_invoke"
-policy = "expose"
-reason = "Invoke an item from the currently open context menu."
-
-[[operations]]
-id = "browser.interaction.context_menu_dismiss"
-policy = "expose"
-reason = "Dismiss the currently open context menu."
-
-[[operations]]
-id = "browser.interaction.dialog_inspect"
-policy = "expose"
-reason = "Inspect an active browser dialog such as alert, confirm, or prompt."
-
-[[operations]]
-id = "browser.interaction.dialog_accept"
-policy = "expose"
-reason = "Accept an active browser dialog."
-
-[[operations]]
-id = "browser.interaction.dialog_cancel"
-policy = "expose"
-reason = "Cancel or dismiss an active browser dialog."
-
-[[operations]]
-id = "browser.interaction.dialog_respond"
-policy = "expose"
-reason = "Provide response text and submit an active prompt dialog."
-
-[[operations]]
-id = "browser.interaction.key_down"
-policy = "expose"
-reason = "Send a key down event for a keyboard key."
-
-[[operations]]
-id = "browser.interaction.key_up"
-policy = "expose"
-reason = "Send a key up event for a keyboard key."
-
-[[operations]]
-id = "browser.interaction.key_chord"
-policy = "expose"
-reason = "Send a simultaneous keyboard chord with modifier keys."
-
-[[operations]]
-id = "browser.interaction.ime_start"
-policy = "expose"
-reason = "Begin an IME composition session on the focused element."
-
-[[operations]]
-id = "browser.interaction.ime_update"
-policy = "expose"
-reason = "Update the active IME composition preedit text and cursor."
-
-[[operations]]
-id = "browser.interaction.ime_commit"
-policy = "expose"
-reason = "Commit the active IME composition text to the focused element."
-
-[[operations]]
-id = "browser.interaction.pointer_down"
-policy = "expose"
-reason = "Press a pointer button at a target element or viewport coordinate."
-
-[[operations]]
-id = "browser.interaction.pointer_move"
-policy = "expose"
-reason = "Move the pointer to a target element or viewport coordinate."
-
-[[operations]]
-id = "browser.interaction.pointer_up"
-policy = "expose"
-reason = "Release a pointer button at a target element or viewport coordinate."
-
-[[operations]]
-id = "browser.interaction.wheel_scroll"
-policy = "expose"
-reason = "Dispatch a wheel scroll event with explicit axis and delta values."
-
-[[operations]]
-id = "browser.interaction.touch_tap"
-policy = "expose"
-reason = "Perform a single-finger touch tap on a target element or coordinate."
-
-[[operations]]
-id = "browser.interaction.touch_long_press"
-policy = "expose"
-reason = "Perform a sustained touch long press on a target element or coordinate."
-
-[[operations]]
-id = "browser.interaction.touch_swipe"
-policy = "expose"
-reason = "Perform a directional touch swipe gesture across the viewport."
-
-[[operations]]
-id = "browser.interaction.pinch_zoom"
-policy = "expose"
-reason = "Perform a two-finger pinch gesture to zoom in or out."
+expose = [
+  "browser.interaction.click",
+  "browser.interaction.double_click",
+  "browser.interaction.secondary_click",
+  "browser.interaction.hover",
+  "browser.interaction.focus",
+  "browser.interaction.blur",
+  "browser.interaction.type_text",
+  "browser.interaction.press_key",
+  "browser.interaction.scroll",
+  "browser.interaction.scroll_into_view",
+  "browser.interaction.drag_drop",
+  "browser.interaction.select_text",
+  "browser.interaction.context_menu_open",
+  "browser.interaction.context_menu_list",
+  "browser.interaction.context_menu_invoke",
+  "browser.interaction.context_menu_dismiss",
+  "browser.interaction.dialog_inspect",
+  "browser.interaction.dialog_accept",
+  "browser.interaction.dialog_cancel",
+  "browser.interaction.dialog_respond",
+  "browser.interaction.key_down",
+  "browser.interaction.key_up",
+  "browser.interaction.key_chord",
+  "browser.interaction.ime_start",
+  "browser.interaction.ime_update",
+  "browser.interaction.ime_commit",
+  "browser.interaction.pointer_down",
+  "browser.interaction.pointer_move",
+  "browser.interaction.pointer_up",
+  "browser.interaction.wheel_scroll",
+  "browser.interaction.touch_tap",
+  "browser.interaction.touch_long_press",
+  "browser.interaction.touch_swipe",
+  "browser.interaction.pinch_zoom",
+]

@@ -1,0 +1,56 @@
+[app]
+org = "ml-rust"
+name = "axp-browser"
+version = "0.1.0"
+repository = "https://github.com/ml-rust/axp-browser"
+
+[conformance]
+tool = "browser.tabs"
+tool_params = { action = "list" }
+
+[coverage]
+mode = "hybrid"
+default_policy = "expose"
+expected_inventory = "coverage"
+exclude_paths = ["target/**", "**/tests/**"]
+fail_on_policy_violation = true
+fail_on_regression = true
+
+expose = [
+  "cli.ai",
+  "cli.attach",
+  "cli.audio",
+  "cli.desktop",
+  "cli.extract",
+  "cli.pdf",
+  "cli.record",
+  "cli.screenshot",
+  "cli.serve",
+  "cli.stream",
+  "cli.sync",
+  "cli.viewer",
+]
+
+[coverage.internal]
+"cli.bench_core" = "Internal core benchmark harness"
+"cli.bench_url" = "Internal URL benchmark harness"
+"cli.renderer_child" = "Internal renderer subprocess entrypoint"
+"cli.version" = "Prints build version metadata"
+
+[coverage.human_only]
+"browser.credentials.export_raw_credentials" = "Raw credential export requires direct human action"
+"browser.permissions.self_approve_elevated" = "Elevated permissions cannot be self-approved and require direct human action"
+"browser.collaboration.handoff_webauthn" = "WebAuthn prompts require direct human interaction"
+"browser.collaboration.handoff_captcha" = "CAPTCHA challenges require direct human interaction"
+"browser.collaboration.handoff_native_dialog" = "Native system dialogs require direct human interaction"
+
+[coverage.restricted]
+"cli.ext" = "Extension management requires explicit human approval"
+"browser.extensions.install" = "Extension installation requires explicit human approval"
+"browser.history.clear" = "Clearing browsing history requires explicit human approval"
+"browser.privacy.cookies_write" = "Modifying cookies requires explicit human approval"
+"browser.clipboard.read" = "Reading clipboard contents requires explicit human approval"
+"browser.forms.upload" = "Uploading local files requires explicit human approval"
+"browser.profiles.switch" = "Switching browser profiles requires explicit human approval"
+"browser.profiles.delete" = "Deleting a browser profile requires explicit human approval"
+"browser.devtools.storage_clear" = "Clearing site storage requires explicit human approval"

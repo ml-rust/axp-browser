@@ -1,51 +1,15 @@
 module = "bookmarks"
+expose = [
+  "browser.bookmarks.list",
+  "browser.bookmarks.search",
+  "browser.bookmarks.add",
+  "browser.bookmarks.edit",
+  "browser.bookmarks.move",
+  "browser.bookmarks.remove",
+  "browser.bookmarks.folder_create",
+  "browser.bookmarks.folder_remove",
+  "browser.bookmarks.export",
+]
 
-[[operations]]
-id = "browser.bookmarks.list"
-policy = "expose"
-reason = "List bookmarks and bookmark folders."
-
-[[operations]]
-id = "browser.bookmarks.search"
-policy = "expose"
-reason = "Search bookmarks by title or URL."
-
-[[operations]]
-id = "browser.bookmarks.add"
-policy = "expose"
-reason = "Add a new bookmark entry."
-
-[[operations]]
-id = "browser.bookmarks.edit"
-policy = "expose"
-reason = "Update an existing bookmark's title or URL."
-
-[[operations]]
-id = "browser.bookmarks.move"
-policy = "expose"
-reason = "Move a bookmark or folder to another parent folder."
-
-[[operations]]
-id = "browser.bookmarks.remove"
-policy = "expose"
-reason = "Remove a bookmark entry."
-
-[[operations]]
-id = "browser.bookmarks.folder_create"
-policy = "expose"
-reason = "Create a new bookmark folder."
-
-[[operations]]
-id = "browser.bookmarks.folder_remove"
-policy = "expose"
-reason = "Remove a bookmark folder."
-
-[[operations]]
-id = "browser.bookmarks.import"
-policy = "restricted"
-reason = "Importing bookmarks reads external files and performs bulk writes."
-
-[[operations]]
-id = "browser.bookmarks.export"
-policy = "expose"
-reason = "Export bookmarks to a portable format."
+[restricted]
+"browser.bookmarks.import" = "Importing bookmarks reads external files and performs bulk writes."

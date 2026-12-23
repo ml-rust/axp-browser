@@ -1,61 +1,15 @@
 module = "tab_groups"
-
-[[operations]]
-id = "browser.tab_groups.create"
-policy = "expose"
-reason = "Create a new tab group containing one or more tabs."
-
-[[operations]]
-id = "browser.tab_groups.rename"
-policy = "expose"
-reason = "Rename an existing tab group."
-
-[[operations]]
-id = "browser.tab_groups.set_color"
-policy = "expose"
-reason = "Set the visual color label of a tab group."
-
-[[operations]]
-id = "browser.tab_groups.collapse"
-policy = "expose"
-reason = "Collapse a tab group in the tab strip."
-
-[[operations]]
-id = "browser.tab_groups.expand"
-policy = "expose"
-reason = "Expand a collapsed tab group in the tab strip."
-
-[[operations]]
-id = "browser.tab_groups.add_tab"
-policy = "expose"
-reason = "Add an open tab into an existing tab group."
-
-[[operations]]
-id = "browser.tab_groups.remove_tab"
-policy = "expose"
-reason = "Remove a tab from its tab group without closing it."
-
-[[operations]]
-id = "browser.tab_groups.ungroup"
-policy = "expose"
-reason = "Dissolve a tab group while leaving its tabs open."
-
-[[operations]]
-id = "browser.tab_groups.move"
-policy = "expose"
-reason = "Move a tab group to another position or window."
-
-[[operations]]
-id = "browser.tab_groups.save"
-policy = "expose"
-reason = "Save a tab group for later restoration."
-
-[[operations]]
-id = "browser.tab_groups.restore"
-policy = "expose"
-reason = "Restore a previously saved tab group."
-
-[[operations]]
-id = "browser.tab_groups.close"
-policy = "expose"
-reason = "Close a tab group and its member tabs."
+expose = [
+  "browser.tab_groups.create",
+  "browser.tab_groups.rename",
+  "browser.tab_groups.set_color",
+  "browser.tab_groups.collapse",
+  "browser.tab_groups.expand",
+  "browser.tab_groups.add_tab",
+  "browser.tab_groups.remove_tab",
+  "browser.tab_groups.ungroup",
+  "browser.tab_groups.move",
+  "browser.tab_groups.save",
+  "browser.tab_groups.restore",
+  "browser.tab_groups.close",
+]

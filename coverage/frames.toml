@@ -1,126 +1,30 @@
 module = "frames"
+expose = [
+  "browser.frames.iframe_list",
+  "browser.frames.iframe_focus",
+  "browser.frames.iframe_inspect",
+  "browser.frames.shadow_dom_list",
+  "browser.frames.shadow_dom_focus",
+  "browser.frames.shadow_dom_inspect",
+  "browser.frames.popup_list_blocked",
+  "browser.frames.popup_block_origin",
+  "browser.frames.child_window_list",
+  "browser.frames.child_window_inspect",
+  "browser.frames.child_window_focus",
+  "browser.frames.child_window_close",
+  "browser.frames.service_worker_list",
+  "browser.frames.service_worker_inspect",
+  "browser.frames.service_worker_unregister",
+  "browser.frames.service_worker_update",
+  "browser.frames.service_worker_bypass_for_network",
+  "browser.frames.websocket_list",
+  "browser.frames.websocket_inspect_frames",
+  "browser.frames.sse_list",
+  "browser.frames.sse_inspect_events",
+]
 
-[[operations]]
-id = "browser.frames.iframe_list"
-policy = "expose"
-reason = "List all iframes attached to the current page."
-
-[[operations]]
-id = "browser.frames.iframe_focus"
-policy = "expose"
-reason = "Switch interaction context to a specific iframe."
-
-[[operations]]
-id = "browser.frames.iframe_inspect"
-policy = "expose"
-reason = "Inspect the URL, origin, sandbox flags, and DOM summary of an iframe."
-
-[[operations]]
-id = "browser.frames.iframe_evaluate"
-policy = "restricted"
-reason = "Evaluating scripts inside an iframe can access cross-context frame state."
-
-[[operations]]
-id = "browser.frames.shadow_dom_list"
-policy = "expose"
-reason = "List shadow roots present in the current document."
-
-[[operations]]
-id = "browser.frames.shadow_dom_focus"
-policy = "expose"
-reason = "Scope interaction and queries to a specific shadow root."
-
-[[operations]]
-id = "browser.frames.shadow_dom_inspect"
-policy = "expose"
-reason = "Inspect the mode, host element, and subtree of a shadow root."
-
-[[operations]]
-id = "browser.frames.shadow_dom_evaluate"
-policy = "restricted"
-reason = "Evaluating scripts within a shadow root can inspect or mutate encapsulated UI."
-
-[[operations]]
-id = "browser.frames.popup_list_blocked"
-policy = "expose"
-reason = "List popups blocked by the browser popup blocker for the current tab."
-
-[[operations]]
-id = "browser.frames.popup_allow_origin"
-policy = "restricted"
-reason = "Allowing popups for an origin weakens popup-blocking protections."
-
-[[operations]]
-id = "browser.frames.popup_block_origin"
-policy = "expose"
-reason = "Block popups from a specified origin."
-
-[[operations]]
-id = "browser.frames.popup_open_blocked"
-policy = "restricted"
-reason = "Bypassing the popup blocker to open blocked URLs risks unwanted navigation or phishing."
-
-[[operations]]
-id = "browser.frames.child_window_list"
-policy = "expose"
-reason = "List child windows opened via window.open from the current tab."
-
-[[operations]]
-id = "browser.frames.child_window_inspect"
-policy = "expose"
-reason = "Inspect the URL, opener relationship, and dimensions of a child window."
-
-[[operations]]
-id = "browser.frames.child_window_focus"
-policy = "expose"
-reason = "Focus a tracked child window."
-
-[[operations]]
-id = "browser.frames.child_window_close"
-policy = "expose"
-reason = "Close a tracked child window."
-
-[[operations]]
-id = "browser.frames.service_worker_list"
-policy = "expose"
-reason = "List registered Service Workers for the active origin or profile."
-
-[[operations]]
-id = "browser.frames.service_worker_inspect"
-policy = "expose"
-reason = "Inspect the scope, script URL, and lifecycle state of a Service Worker."
-
-[[operations]]
-id = "browser.frames.service_worker_unregister"
-policy = "expose"
-reason = "Unregister a Service Worker for its scope."
-
-[[operations]]
-id = "browser.frames.service_worker_update"
-policy = "expose"
-reason = "Trigger an update check for a registered Service Worker."
-
-[[operations]]
-id = "browser.frames.service_worker_bypass_for_network"
-policy = "expose"
-reason = "Toggle bypassing the Service Worker to fetch directly from the network."
-
-[[operations]]
-id = "browser.frames.websocket_list"
-policy = "expose"
-reason = "List active WebSocket connections for the current tab."
-
-[[operations]]
-id = "browser.frames.websocket_inspect_frames"
-policy = "expose"
-reason = "Inspect live sent and received frames on a WebSocket connection."
-
-[[operations]]
-id = "browser.frames.sse_list"
-policy = "expose"
-reason = "List active Server-Sent Events streams for the current tab."
-
-[[operations]]
-id = "browser.frames.sse_inspect_events"
-policy = "expose"
-reason = "Inspect live events received on a Server-Sent Events stream."
+[restricted]
+"browser.frames.iframe_evaluate" = "Evaluating scripts inside an iframe can access cross-context frame state."
+"browser.frames.shadow_dom_evaluate" = "Evaluating scripts within a shadow root can inspect or mutate encapsulated UI."
+"browser.frames.popup_allow_origin" = "Allowing popups for an origin weakens popup-blocking protections."
+"browser.frames.popup_open_blocked" = "Bypassing the popup blocker to open blocked URLs risks unwanted navigation or phishing."

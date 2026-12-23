@@ -1,136 +1,32 @@
 module = "media"
+expose = [
+  "browser.media.list",
+  "browser.media.play",
+  "browser.media.pause",
+  "browser.media.seek",
+  "browser.media.set_volume",
+  "browser.media.mute",
+  "browser.media.unmute",
+  "browser.media.set_playback_rate",
+  "browser.media.toggle_captions",
+  "browser.media.select_caption_track",
+  "browser.media.fullscreen",
+  "browser.media.pip_enter",
+  "browser.media.pip_exit",
+  "browser.media.pip_move",
+  "browser.media.devices_list",
+  "browser.media.select_audio_output",
+  "browser.media.display_media_list_sources",
+  "browser.media.display_media_stop",
+  "browser.media.cast_list_targets",
+  "browser.media.cast_stop",
+  "browser.media.global_hub_list",
+  "browser.media.global_hub_control",
+  "browser.media.drm_status",
+]
 
-[[operations]]
-id = "browser.media.list"
-policy = "expose"
-reason = "List active audio and video media elements across tabs."
-
-[[operations]]
-id = "browser.media.play"
-policy = "expose"
-reason = "Start or resume media playback."
-
-[[operations]]
-id = "browser.media.pause"
-policy = "expose"
-reason = "Pause media playback."
-
-[[operations]]
-id = "browser.media.seek"
-policy = "expose"
-reason = "Seek media playback to a specified timestamp."
-
-[[operations]]
-id = "browser.media.set_volume"
-policy = "expose"
-reason = "Adjust the volume level of a media element."
-
-[[operations]]
-id = "browser.media.mute"
-policy = "expose"
-reason = "Mute a media element."
-
-[[operations]]
-id = "browser.media.unmute"
-policy = "expose"
-reason = "Unmute a media element."
-
-[[operations]]
-id = "browser.media.set_playback_rate"
-policy = "expose"
-reason = "Set the playback speed multiplier for a media element."
-
-[[operations]]
-id = "browser.media.toggle_captions"
-policy = "expose"
-reason = "Toggle closed captions or subtitles on or off."
-
-[[operations]]
-id = "browser.media.select_caption_track"
-policy = "expose"
-reason = "Select a specific caption or subtitle language track."
-
-[[operations]]
-id = "browser.media.fullscreen"
-policy = "expose"
-reason = "Toggle fullscreen playback for a video element."
-
-[[operations]]
-id = "browser.media.pip_enter"
-policy = "expose"
-reason = "Enter picture-in-picture mode for a video element."
-
-[[operations]]
-id = "browser.media.pip_exit"
-policy = "expose"
-reason = "Exit picture-in-picture mode and return video playback to its tab."
-
-[[operations]]
-id = "browser.media.pip_move"
-policy = "expose"
-reason = "Move or reposition an active picture-in-picture window."
-
-[[operations]]
-id = "browser.media.devices_list"
-policy = "expose"
-reason = "List available camera, microphone, and audio output hardware devices."
-
-[[operations]]
-id = "browser.media.select_camera"
-policy = "restricted"
-reason = "Selecting a camera device exposes video capture hardware to the browser or origin."
-
-[[operations]]
-id = "browser.media.select_microphone"
-policy = "restricted"
-reason = "Selecting a microphone device exposes audio capture hardware to the browser or origin."
-
-[[operations]]
-id = "browser.media.select_audio_output"
-policy = "expose"
-reason = "Select the active speaker or audio output device for media playback."
-
-[[operations]]
-id = "browser.media.display_media_list_sources"
-policy = "expose"
-reason = "List available screen, window, and tab sources for display media sharing."
-
-[[operations]]
-id = "browser.media.display_media_share"
-policy = "restricted"
-reason = "Sharing a screen, window, or tab streams visual desktop contents to an origin."
-
-[[operations]]
-id = "browser.media.display_media_stop"
-policy = "expose"
-reason = "Stop an active screen, window, or tab sharing session."
-
-[[operations]]
-id = "browser.media.cast_list_targets"
-policy = "expose"
-reason = "List available Cast and AirPlay receiver targets on the local network."
-
-[[operations]]
-id = "browser.media.cast_start"
-policy = "restricted"
-reason = "Starting a Cast or AirPlay session streams media or tab contents to an external network device."
-
-[[operations]]
-id = "browser.media.cast_stop"
-policy = "expose"
-reason = "Stop an active Cast or AirPlay session."
-
-[[operations]]
-id = "browser.media.global_hub_list"
-policy = "expose"
-reason = "List active media sessions in the global media control hub."
-
-[[operations]]
-id = "browser.media.global_hub_control"
-policy = "expose"
-reason = "Control playback actions such as play, pause, next, or previous in the global media hub."
-
-[[operations]]
-id = "browser.media.drm_status"
-policy = "expose"
-reason = "Inspect DRM and Encrypted Media Extensions (EME) readiness and key system status."
+[restricted]
+"browser.media.select_camera" = "Selecting a camera device exposes video capture hardware to the browser or origin."
+"browser.media.select_microphone" = "Selecting a microphone device exposes audio capture hardware to the browser or origin."
+"browser.media.display_media_share" = "Sharing a screen, window, or tab streams visual desktop contents to an origin."
+"browser.media.cast_start" = "Starting a Cast or AirPlay session streams media or tab contents to an external network device."

@@ -1,31 +1,11 @@
 module = "sync"
+expose = [
+  "browser.sync.status",
+  "browser.sync.trigger_sync",
+  "browser.sync.pause",
+  "browser.sync.resume",
+]
 
-[[operations]]
-id = "browser.sync.status"
-policy = "expose"
-reason = "Read current account synchronization status and last sync timestamp."
-
-[[operations]]
-id = "browser.sync.configure"
-policy = "restricted"
-reason = "Configuring sync controls which user data categories leave the device."
-
-[[operations]]
-id = "browser.sync.trigger_sync"
-policy = "expose"
-reason = "Trigger an immediate synchronization cycle."
-
-[[operations]]
-id = "browser.sync.resolve_conflict"
-policy = "restricted"
-reason = "Resolving sync conflicts may overwrite local or remote user data."
-
-[[operations]]
-id = "browser.sync.pause"
-policy = "expose"
-reason = "Pause ongoing background synchronization."
-
-[[operations]]
-id = "browser.sync.resume"
-policy = "expose"
-reason = "Resume paused background synchronization."
+[restricted]
+"browser.sync.configure" = "Configuring sync controls which user data categories leave the device."
+"browser.sync.resolve_conflict" = "Resolving sync conflicts may overwrite local or remote user data."

@@ -1,46 +1,12 @@
 module = "pdf"
-
-[[operations]]
-id = "browser.pdf.open"
-policy = "expose"
-reason = "Open a PDF document in the built-in viewer."
-
-[[operations]]
-id = "browser.pdf.info"
-policy = "expose"
-reason = "Read PDF metadata such as title, page count, and outline."
-
-[[operations]]
-id = "browser.pdf.search"
-policy = "expose"
-reason = "Search text within an open PDF document."
-
-[[operations]]
-id = "browser.pdf.navigate_page"
-policy = "expose"
-reason = "Jump to a specific page in an open PDF document."
-
-[[operations]]
-id = "browser.pdf.zoom"
-policy = "expose"
-reason = "Adjust the zoom level of the PDF viewer."
-
-[[operations]]
-id = "browser.pdf.rotate"
-policy = "expose"
-reason = "Rotate the view orientation of the PDF document."
-
-[[operations]]
-id = "browser.pdf.annotate"
-policy = "expose"
-reason = "Add or edit annotations on a PDF page."
-
-[[operations]]
-id = "browser.pdf.fill_form"
-policy = "expose"
-reason = "Fill interactive form fields inside a PDF document."
-
-[[operations]]
-id = "browser.pdf.export"
-policy = "expose"
-reason = "Export or save the PDF document including edits."
+expose = [
+  "browser.pdf.open",
+  "browser.pdf.info",
+  "browser.pdf.search",
+  "browser.pdf.navigate_page",
+  "browser.pdf.zoom",
+  "browser.pdf.rotate",
+  "browser.pdf.annotate",
+  "browser.pdf.fill_form",
+  "browser.pdf.export",
+]

@@ -1,36 +1,12 @@
 module = "lifecycle"
+expose = [
+  "browser.lifecycle.inspect_version",
+  "browser.lifecycle.check_update",
+  "browser.lifecycle.mode_attach_headed",
+  "browser.lifecycle.mode_detach_headless",
+]
 
-[[operations]]
-id = "browser.lifecycle.inspect_version"
-policy = "expose"
-reason = "Read the browser version, build channel, and engine metadata."
-
-[[operations]]
-id = "browser.lifecycle.check_update"
-policy = "expose"
-reason = "Check whether a newer browser update is available."
-
-[[operations]]
-id = "browser.lifecycle.apply_update"
-policy = "restricted"
-reason = "Applying an update replaces browser binaries and interrupts active sessions."
-
-[[operations]]
-id = "browser.lifecycle.restart"
-policy = "restricted"
-reason = "Restarting the browser terminates running tabs and in-flight requests."
-
-[[operations]]
-id = "browser.lifecycle.quit"
-policy = "restricted"
-reason = "Quitting the browser exits the process and closes all windows."
-
-[[operations]]
-id = "browser.lifecycle.mode_attach_headed"
-policy = "expose"
-reason = "Attach a visible headed window to an active browser session."
-
-[[operations]]
-id = "browser.lifecycle.mode_detach_headless"
-policy = "expose"
-reason = "Detach the UI window and continue running the session headlessly."
+[restricted]
+"browser.lifecycle.apply_update" = "Applying an update replaces browser binaries and interrupts active sessions."
+"browser.lifecycle.restart" = "Restarting the browser terminates running tabs and in-flight requests."
+"browser.lifecycle.quit" = "Quitting the browser exits the process and closes all windows."
