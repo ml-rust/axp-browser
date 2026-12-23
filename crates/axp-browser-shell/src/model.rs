@@ -706,56 +706,6 @@ impl ShellState {
         }
         Ok(new_tab_id)
     }
-
-    /// Cycle the sidebar layout mode.
-    pub fn toggle_sidebar(&mut self) -> SidebarMode {
-        self.cycle_tab_layout()
-    }
-
-    /// Toggle visibility of the command palette.
-    pub fn toggle_command_palette(&mut self) -> bool {
-        self.command_palette.open = !self.command_palette.open;
-        if !self.command_palette.open {
-            self.command_palette.query.clear();
-        }
-        self.command_palette.open
-    }
-
-    /// Toggle visibility of the find bar.
-    pub fn toggle_find_bar(&mut self) -> bool {
-        self.find_bar.open = !self.find_bar.open;
-        self.find_bar.open
-    }
-
-    /// Toggle visibility of the developer tools drawer.
-    pub fn toggle_devtools(&mut self) -> bool {
-        self.devtools.open = !self.devtools.open;
-        self.devtools.open
-    }
-
-    /// Open the Glance preview modal with `url` and `title`.
-    pub fn open_glance(&mut self, url: &str, title: &str) {
-        self.glance = Some(GlanceModal {
-            url: url.to_owned(),
-            title: title.to_owned(),
-        });
-    }
-
-    /// Close the Glance preview modal if open.
-    pub fn close_glance(&mut self) {
-        self.glance = None;
-    }
-
-    /// Cycle between regular top tabs and sidebar tab layouts.
-    pub fn cycle_tab_layout(&mut self) -> SidebarMode {
-        self.sidebar_mode = match self.sidebar_mode {
-            SidebarMode::TopTabStrip => SidebarMode::VerticalExpanded,
-            SidebarMode::VerticalExpanded => SidebarMode::VerticalCompact,
-            SidebarMode::VerticalCompact => SidebarMode::AutoHide,
-            SidebarMode::AutoHide => SidebarMode::TopTabStrip,
-        };
-        self.sidebar_mode
-    }
 }
 
 #[cfg(test)]

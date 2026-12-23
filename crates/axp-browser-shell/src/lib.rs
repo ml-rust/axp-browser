@@ -29,6 +29,7 @@ mod interaction;
 mod internal_pages;
 mod model;
 mod model_profile_switcher;
+mod model_sync;
 mod omnibox;
 mod palette;
 mod rendr_bridge;
