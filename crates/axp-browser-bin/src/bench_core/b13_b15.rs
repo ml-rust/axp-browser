@@ -30,7 +30,7 @@ pub(super) async fn run_b13(
     portal: &str,
 ) -> Result<BenchSummary, String> {
     let state = Arc::new(
-        BrowserServerState::with_options(adapter, BrowserServerOptions::default())
+        BrowserServerState::with_options(adapter, BrowserServerOptions::insecure_for_tests())
             .map_err(|e| e.to_string())?,
     );
     let profile_id = state.default_profile_id().to_owned();
@@ -176,7 +176,7 @@ pub(super) async fn run_b15(
     portal: &str,
 ) -> Result<BenchSummary, String> {
     let state = Arc::new(
-        BrowserServerState::with_options(adapter, BrowserServerOptions::default())
+        BrowserServerState::with_options(adapter, BrowserServerOptions::insecure_for_tests())
             .map_err(|e| e.to_string())?,
     );
     let tab_id = open_tab(&state, &format!("{portal}/b15/normal-403")).await?;

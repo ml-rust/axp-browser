@@ -298,7 +298,10 @@ async fn spawn_test_unix_server() -> TestResult<TestUnixServer> {
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use axp_browser_host::{build_browser_app_state, serve_browser_unix_with_shutdown};
+    use axp_browser_host::{
+        BrowserServerOptions, build_browser_app_state_with_options,
+        serve_browser_unix_with_shutdown,
+    };
     use tokio::sync::oneshot;
 
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -310,7 +313,10 @@ async fn spawn_test_unix_server() -> TestResult<TestUnixServer> {
     let socket_path = dir.join("axp.sock");
 
     let adapter = Arc::new(InProcessTestAdapter::new());
-    let app_state = build_browser_app_state(Arc::clone(&adapter))?;
+    let app_state = build_browser_app_state_with_options(
+        Arc::clone(&adapter),
+        BrowserServerOptions::insecure_for_tests(),
+    )?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_path = socket_path.clone();
     let task = tokio::spawn(async move {
@@ -2449,7 +2455,8 @@ async fn handle_act_rejects_tab_without_site_isolation_binding() -> TestResult {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use axp_browser_host::{
-        BROWSER_CAPABILITIES, build_browser_runtime, serve_browser_unix_with_shutdown,
+        BROWSER_CAPABILITIES, BrowserServerOptions, build_browser_runtime_with_options,
+        serve_browser_unix_with_shutdown,
     };
     use axp_proto::EnforcementTier;
     use axp_transport::{AppState, ServerPolicy};
@@ -2465,7 +2472,10 @@ async fn handle_act_rejects_tab_without_site_isolation_binding() -> TestResult {
     let socket_path = dir.join("axp.sock");
 
     let adapter = Arc::new(InProcessTestAdapter::new());
-    let (runtime, state) = build_browser_runtime(Arc::clone(&adapter))?;
+    let (runtime, state) = build_browser_runtime_with_options(
+        Arc::clone(&adapter),
+        BrowserServerOptions::insecure_for_tests(),
+    )?;
     let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
         .iter()
         .map(|cap| axp_proto::Capability(format!("tool:{cap}")))
@@ -2871,7 +2881,10 @@ async fn spawn_counting_unix_server(prefix: &str) -> TestResult<CountingUnixServ
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use axp_browser_host::{build_browser_app_state, serve_browser_unix_with_shutdown};
+    use axp_browser_host::{
+        BrowserServerOptions, build_browser_app_state_with_options,
+        serve_browser_unix_with_shutdown,
+    };
     use tokio::sync::oneshot;
 
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -2882,7 +2895,10 @@ async fn spawn_counting_unix_server(prefix: &str) -> TestResult<CountingUnixServ
         .create(&dir)?;
     let socket_path = dir.join("axp.sock");
     let adapter = Arc::new(CountingAdapter::new());
-    let app_state = build_browser_app_state(Arc::clone(&adapter))?;
+    let app_state = build_browser_app_state_with_options(
+        Arc::clone(&adapter),
+        BrowserServerOptions::insecure_for_tests(),
+    )?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_path = socket_path.clone();
     let task = tokio::spawn(async move {
@@ -3552,7 +3568,7 @@ async fn browser_open_defaults_profile_id_and_binds_site_isolation() -> TestResu
 
     let options = BrowserServerOptions {
         default_profile_id: "primary".to_owned(),
-        ..BrowserServerOptions::default()
+        ..BrowserServerOptions::insecure_for_tests()
     };
     let (srv, state) = spawn_test_unix_server_with_options(options).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
@@ -3595,7 +3611,8 @@ async fn browser_open_isolates_distinct_profiles_on_same_origin() -> TestResult 
     use axp_browser_host::BrowserServerOptions;
     use serde_json::json;
 
-    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (srv, state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::insecure_for_tests()).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
 
     let work_open = run_cap_job(
@@ -4158,7 +4175,8 @@ async fn spawn_custom_test_server(
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use axp_browser_host::{
-        BROWSER_CAPABILITIES, build_browser_runtime, serve_browser_unix_with_shutdown,
+        BROWSER_CAPABILITIES, BrowserServerOptions, build_browser_runtime_with_options,
+        serve_browser_unix_with_shutdown,
     };
     use axp_proto::EnforcementTier;
     use axp_transport::{AppState, ServerPolicy};
@@ -4172,7 +4190,8 @@ async fn spawn_custom_test_server(
         .create(&dir)?;
     let socket_path = dir.join("axp.sock");
 
-    let (runtime, state) = build_browser_runtime(adapter)?;
+    let (runtime, state) =
+        build_browser_runtime_with_options(adapter, BrowserServerOptions::insecure_for_tests())?;
     let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
         .iter()
         .map(|cap| axp_proto::Capability(format!("tool:{cap}")))
@@ -5922,9 +5941,10 @@ impl CaptureTestServer {
 
         use serde_json::json;
 
-        let app_state = axp_browser_host::build_browser_app_state(std::sync::Arc::new(
-            RedactingCaptureAdapter,
-        ))?;
+        let app_state = axp_browser_host::build_browser_app_state_with_options(
+            std::sync::Arc::new(RedactingCaptureAdapter),
+            axp_browser_host::BrowserServerOptions::insecure_for_tests(),
+        )?;
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir = std::env::temp_dir().join(format!(
             "axp-host-unit2-{label}-{}-{nonce}",
@@ -6416,7 +6436,10 @@ async fn unit3_act_and_batch_support_new_ops_and_surface_dialogs() -> TestResult
         .mode(0o700)
         .create(&dir)?;
     let sock = dir.join("axp.sock");
-    let app_state = axp_browser_host::build_browser_app_state(std::sync::Arc::new(DialogAdapter))?;
+    let app_state = axp_browser_host::build_browser_app_state_with_options(
+        std::sync::Arc::new(DialogAdapter),
+        axp_browser_host::BrowserServerOptions::insecure_for_tests(),
+    )?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sp = sock.clone();
     let task = tokio::spawn(async move {
@@ -6518,7 +6541,7 @@ fn unit5_mcp_edge_requires_bootstrap_token_fail_closed() {
         BrowserServerOptions {
             mcp_edge: true,
             mcp_bootstrap_token: None,
-            ..BrowserServerOptions::default()
+            ..BrowserServerOptions::insecure_for_tests()
         },
     );
     assert!(missing.is_err(), "mcp_edge without token must fail closed");
@@ -6528,7 +6551,7 @@ fn unit5_mcp_edge_requires_bootstrap_token_fail_closed() {
         BrowserServerOptions {
             mcp_edge: true,
             mcp_bootstrap_token: Some("   ".to_owned()),
-            ..BrowserServerOptions::default()
+            ..BrowserServerOptions::insecure_for_tests()
         },
     );
     assert!(blank.is_err(), "mcp_edge with blank token must fail closed");
@@ -6538,7 +6561,7 @@ fn unit5_mcp_edge_requires_bootstrap_token_fail_closed() {
         BrowserServerOptions {
             mcp_edge: true,
             mcp_bootstrap_token: Some("test-bootstrap-token-xyz".to_owned()),
-            ..BrowserServerOptions::default()
+            ..BrowserServerOptions::insecure_for_tests()
         },
     );
     assert!(ok.is_ok(), "mcp_edge with valid token must succeed");
@@ -7032,11 +7055,8 @@ async fn cookies_rejects_missing_grant_and_invalid_scheme() -> TestResult {
     use axp_browser_host::BrowserServerOptions;
     use serde_json::json;
 
-    let (srv, _state) = spawn_test_unix_server_with_options(BrowserServerOptions {
-        enforce_agent_grants: true,
-        ..BrowserServerOptions::default()
-    })
-    .await?;
+    let (srv, _state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::production()).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
 
     let denied = run_cap_job(
@@ -7169,7 +7189,8 @@ async fn fill_secret_injects_value_and_redacts_response_and_receipt() -> TestRes
     use serde_json::json;
     use zeroize::Zeroizing;
 
-    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (srv, state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::insecure_for_tests()).await?;
     let vault = Arc::new(CredentialVault::in_memory(Zeroizing::new([0x42u8; 32]))?);
     let secret_pw = "super-secret-password-98765!";
     vault.put(
@@ -7280,7 +7301,8 @@ async fn fill_secret_fails_closed_on_locked_vault_and_missing_entry() -> TestRes
     use serde_json::json;
     use zeroize::Zeroizing;
 
-    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (srv, state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::insecure_for_tests()).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
     let ref_https =
         open_and_observe_first_ref(&srv.socket_path, &sid, &token, "https://login.test/signin")
@@ -7341,7 +7363,8 @@ async fn fill_secret_fails_closed_on_http_and_origin_mismatch() -> TestResult {
     use serde_json::json;
     use zeroize::Zeroizing;
 
-    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (srv, state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::insecure_for_tests()).await?;
     let vault = Arc::new(CredentialVault::in_memory(Zeroizing::new([0x55u8; 32]))?);
     vault.put(
         state.default_profile_id(),
@@ -7419,7 +7442,7 @@ async fn act_upload_file_consumes_approved_upload_fd_once_and_rejects_missing() 
 
     let (srv, _state) = spawn_test_unix_server_with_options(BrowserServerOptions {
         transfer_root: Some(root.clone()),
-        ..BrowserServerOptions::default()
+        ..BrowserServerOptions::insecure_for_tests()
     })
     .await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
@@ -7485,7 +7508,8 @@ async fn batch_invalidates_cache_supports_drag_and_redacts_fill_secret() -> Test
     use serde_json::json;
     use zeroize::Zeroizing;
 
-    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (srv, state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::insecure_for_tests()).await?;
     let vault = Arc::new(CredentialVault::in_memory(Zeroizing::new([0x77u8; 32]))?);
     let secret_pw = "batch-super-secret-42!";
     vault.put(

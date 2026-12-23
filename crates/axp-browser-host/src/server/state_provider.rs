@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_browser_proto::ControlOwner;
-use axp_browser_sandbox::{LandlockStatus, SandboxReport};
+use axp_browser_sandbox::{LandlockStatus, SandboxReport, sandbox_enforcement_tier};
 use axp_core::StateProvider;
 use axp_proto::{StateEntry, StateSummary};
 use serde_json::{Value, json};
@@ -33,10 +33,13 @@ fn sandbox_report_json(report: Option<&SandboxReport>) -> Value {
         LandlockStatus::PartiallyEnforced => "partially_enforced",
         LandlockStatus::Unsupported => "unsupported",
     });
+    let (granted_tier, enforced_by) = sandbox_enforcement_tier(report);
     json!({
         "backend": report.backend.as_str(),
         "landlock_status": landlock_status,
         "degraded": report.degraded,
+        "granted_tier": granted_tier,
+        "enforced_by": enforced_by,
         "stages_applied": report.stages_applied,
         "seccomp_instructions": report.seccomp_instructions,
     })
@@ -273,6 +276,8 @@ mod tests {
         assert_eq!(entry.value["sandbox"]["backend"], "linux");
         assert_eq!(entry.value["sandbox"]["landlock_status"], "unsupported");
         assert_eq!(entry.value["sandbox"]["degraded"], true);
+        assert_eq!(entry.value["sandbox"]["granted_tier"], "degraded");
+        assert_eq!(entry.value["sandbox"]["enforced_by"], "process");
         assert_eq!(
             entry.value["sandbox"]["stages_applied"],
             json!(["unshare_namespaces", "install_seccomp"])

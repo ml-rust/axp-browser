@@ -30,16 +30,7 @@ pub struct BrowserServerOptions {
 
 impl Default for BrowserServerOptions {
     fn default() -> Self {
-        Self {
-            receipts: None,
-            transfer_root: None,
-            default_profile_id: "default".to_owned(),
-            profile_registry: None,
-            sandbox_report: None,
-            enforce_agent_grants: false,
-            mcp_edge: false,
-            mcp_bootstrap_token: None,
-        }
+        Self::production()
     }
 }
 
@@ -48,8 +39,25 @@ impl BrowserServerOptions {
     #[must_use]
     pub fn production() -> Self {
         Self {
+            receipts: None,
+            transfer_root: None,
+            default_profile_id: "default".to_owned(),
+            profile_registry: None,
+            sandbox_report: None,
             enforce_agent_grants: true,
-            ..Self::default()
+            mcp_edge: false,
+            mcp_bootstrap_token: None,
+        }
+    }
+
+    /// Construct server options with agent grant enforcement disabled.
+    ///
+    /// Intended strictly for tests and local benchmarks that intentionally bypass grant checks.
+    #[must_use]
+    pub fn insecure_for_tests() -> Self {
+        Self {
+            enforce_agent_grants: false,
+            ..Self::production()
         }
     }
 }
@@ -69,5 +77,17 @@ impl std::fmt::Debug for BrowserServerOptions {
                 &self.mcp_bootstrap_token.is_some(),
             )
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BrowserServerOptions;
+
+    #[test]
+    fn default_and_production_enforce_agent_grants() {
+        assert!(BrowserServerOptions::default().enforce_agent_grants);
+        assert!(BrowserServerOptions::production().enforce_agent_grants);
+        assert!(!BrowserServerOptions::insecure_for_tests().enforce_agent_grants);
     }
 }

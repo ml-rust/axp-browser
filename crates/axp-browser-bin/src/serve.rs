@@ -178,14 +178,11 @@ fn open_profile_storage(
         return Ok((
             None,
             BrowserServerOptions {
-                receipts: None,
-                transfer_root: None,
                 default_profile_id: profile.to_owned(),
-                profile_registry: None,
-                sandbox_report: None,
                 enforce_agent_grants,
                 mcp_edge,
                 mcp_bootstrap_token,
+                ..BrowserServerOptions::production()
             },
         ));
     };
@@ -212,11 +209,10 @@ fn open_profile_storage(
         receipts: Some(Arc::new(ledger)),
         transfer_root: Some(layout.transfers_dir.clone()),
         default_profile_id: profile.to_owned(),
-        profile_registry: None,
-        sandbox_report: None,
         enforce_agent_grants,
         mcp_edge,
         mcp_bootstrap_token,
+        ..BrowserServerOptions::production()
     };
     Ok((Some(layout), options))
 }
@@ -396,6 +392,24 @@ async fn serve_in_process(
 }
 
 #[cfg(unix)]
+fn probe_multiprocess_sandbox(
+    sandbox: bool,
+    allow_degraded_sandbox: bool,
+) -> Option<axp_browser_sandbox::SandboxReport> {
+    sandbox.then(|| {
+        let probe_options = axp_browser_sandbox::SandboxApplyOptions::strict()
+            .with_allow_degraded(allow_degraded_sandbox);
+        let report = axp_browser_sandbox::probe_sandbox_report(&probe_options);
+        let (granted_tier, enforced_by) = axp_browser_sandbox::sandbox_enforcement_tier(&report);
+        eprintln!(
+            "axp-browser sandbox granted_tier={granted_tier} enforced_by={enforced_by} degraded={}",
+            report.degraded
+        );
+        report
+    })
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn serve_multiprocess(
     socket_path: PathBuf,
@@ -481,11 +495,7 @@ async fn serve_multiprocess(
         _ => Arc::new(ProfileRegistry::in_memory(&profile).map_err(|err| err.to_string())?),
     };
     server_options.profile_registry = Some(Arc::clone(&registry));
-    server_options.sandbox_report = sandbox.then(|| {
-        let probe_options = axp_browser_sandbox::SandboxApplyOptions::strict()
-            .with_allow_degraded(allow_degraded_sandbox);
-        axp_browser_sandbox::probe_sandbox_report(&probe_options)
-    });
+    server_options.sandbox_report = probe_multiprocess_sandbox(sandbox, allow_degraded_sandbox);
     let engine = Arc::new(MultiProcessEngine::with_profile_registry(config, registry));
     let (app_state, server_state) =
         build_browser_app_state_and_state_with_options(Arc::clone(&engine), server_options)
