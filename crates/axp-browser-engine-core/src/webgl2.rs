@@ -168,9 +168,7 @@ impl WebGl2Context {
                 to_u8(self.clear_color[2]),
                 to_u8(self.clear_color[3]),
             ];
-            for chunk in self.rgba.as_chunks_mut::<4>().0 {
-                chunk.copy_from_slice(&px);
-            }
+            self.rgba.as_chunks_mut::<4>().0.fill(px);
             self.dirty = true;
         }
     }

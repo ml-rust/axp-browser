@@ -238,6 +238,8 @@ pub(crate) struct XrRuntimeState {
     pub(crate) raf_queue: Vec<XrRafEntry>,
     pub(crate) next_session_id: u64,
     pub(crate) next_raf_handle: u64,
+    pub(crate) raf_trampoline: Option<JsValue>,
+    pub(crate) raf_deactivate_fn: Option<JsValue>,
 }
 
 impl Default for XrRuntimeState {
@@ -250,6 +252,8 @@ impl Default for XrRuntimeState {
             raf_queue: Vec::new(),
             next_session_id: 0,
             next_raf_handle: 0,
+            raf_trampoline: None,
+            raf_deactivate_fn: None,
         }
     }
 }
@@ -273,6 +277,12 @@ impl HostData for XrRuntimeState {
         }
         for entry in &self.raf_queue {
             visitor(entry.callback);
+        }
+        if let Some(t) = self.raf_trampoline {
+            visitor(t);
+        }
+        if let Some(d) = self.raf_deactivate_fn {
+            visitor(d);
         }
     }
 }

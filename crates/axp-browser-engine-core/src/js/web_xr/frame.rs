@@ -115,19 +115,12 @@ pub(crate) fn pending_xr_raf_count(vm: &Vm) -> u32 {
         .unwrap_or(0)
 }
 
-/// Drain one wave of queued `XRSession.requestAnimationFrame` callbacks at `ts_ms`.
-pub(crate) fn drain_xr_raf_wave(
-    vm: &mut Vm,
-    ts_ms: f64,
-    watchdog: Option<&WatchdogTimer>,
-) -> Result<(), CoreEngineError> {
-    let batch: Vec<XrRafEntry> = match xr_runtime_mut(vm) {
-        Some(state) if !state.raf_queue.is_empty() => std::mem::take(&mut state.raf_queue),
-        _ => return Ok(()),
-    };
-    let frame_proto = xr_runtime(vm)
-        .and_then(|s| s.protos.frame_proto)
-        .or_else(|| vm.object_proto());
+fn ensure_raf_trampoline(vm: &mut Vm) -> (Option<JsValue>, Option<JsValue>) {
+    if let Some(state) = xr_runtime(vm)
+        && let (Some(t), Some(d)) = (state.raf_trampoline, state.raf_deactivate_fn)
+    {
+        return (Some(t), Some(d));
+    }
     let trampoline = (|| -> EcmaResult<JsValue> {
         let fn_ctor = vm
             .get_global("Function")
@@ -150,6 +143,27 @@ pub(crate) fn drain_xr_raf_wave(
             Ok(js_undef())
         }))
         .ok();
+    if let Some(state) = xr_runtime_mut(vm) {
+        state.raf_trampoline = trampoline;
+        state.raf_deactivate_fn = deactivate_fn;
+    }
+    (trampoline, deactivate_fn)
+}
+
+/// Drain one wave of queued `XRSession.requestAnimationFrame` callbacks at `ts_ms`.
+pub(crate) fn drain_xr_raf_wave(
+    vm: &mut Vm,
+    ts_ms: f64,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    let batch: Vec<XrRafEntry> = match xr_runtime_mut(vm) {
+        Some(state) if !state.raf_queue.is_empty() => std::mem::take(&mut state.raf_queue),
+        _ => return Ok(()),
+    };
+    let frame_proto = xr_runtime(vm)
+        .and_then(|s| s.protos.frame_proto)
+        .or_else(|| vm.object_proto());
+    let (trampoline, deactivate_fn) = ensure_raf_trampoline(vm);
     let mark = save_gc_roots(vm);
     if let Some(t) = trampoline {
         push_gc_root(vm, t);
