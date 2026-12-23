@@ -8,6 +8,7 @@ mod error;
 mod input;
 mod layout;
 mod layout_types;
+mod reconcile;
 
 pub use accessibility::{build_accesskit_tree, node_id_from_opaque};
 pub use commands::{
@@ -26,4 +27,8 @@ pub use layout::{compute_chrome_layout, hit_test_chrome};
 pub use layout_types::{
     ChromeHitTarget, ChromeLayout, DevToolsTab, LayoutInput, PixelRect, ProfileRowInput,
     SidebarMode, TabLayoutItem,
+};
+pub use reconcile::{
+    DiscrepancyKind, InventoryDiscrepancy, InventoryReconciliationReport,
+    reconcile_chrome_inventories,
 };

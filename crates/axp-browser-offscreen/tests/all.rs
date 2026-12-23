@@ -246,3 +246,58 @@ fn capture_guard_enforces_concurrency_limit() {
     let _p3 = guard.try_acquire().expect("third permit after release");
     drop(p2);
 }
+
+#[test]
+fn four_mode_differential_daily_driver_sequence_passes() {
+    use axp_browser_offscreen::run_four_mode_differential;
+    use axp_browser_ui::UiCommand;
+
+    let commands = [
+        UiCommand::TabsCreate,
+        UiCommand::OmniboxFocus,
+        UiCommand::OmniboxSubmit {
+            text: "https://example.org".to_owned(),
+        },
+        UiCommand::UiThemeToggle,
+        UiCommand::UiSidebarToggleMode,
+        UiCommand::DevToolsFocus,
+        UiCommand::UiProfileSwitcherToggle,
+        UiCommand::ControlTakeoverHuman,
+    ];
+
+    let result = run_four_mode_differential(&commands, 1280, 800)
+        .expect("four-mode differential run should succeed");
+    assert!(
+        result.passed,
+        "unexpected mismatches: {:?}",
+        result.mismatches
+    );
+    assert!(result.mismatches.is_empty());
+    assert_eq!(result.snapshots.len(), 4);
+
+    let baseline_hash = &result.snapshots[0].frame_sha256;
+    assert_eq!(baseline_hash.len(), 64);
+    for snap in &result.snapshots[1..] {
+        assert_eq!(&snap.frame_sha256, baseline_hash);
+        assert_eq!(snap.final_state, result.snapshots[0].final_state);
+        assert_eq!(snap.controls, result.snapshots[0].controls);
+        assert_eq!(snap.layout, result.snapshots[0].layout);
+        assert_eq!(snap.a11y, result.snapshots[0].a11y);
+    }
+}
+
+#[test]
+fn four_mode_differential_empty_sequence_matches() {
+    use axp_browser_offscreen::run_four_mode_differential;
+
+    let result = run_four_mode_differential(&[], 1280, 800)
+        .expect("empty four-mode differential run should succeed");
+    assert!(result.passed);
+    assert!(result.mismatches.is_empty());
+    assert_eq!(result.snapshots.len(), 4);
+    let baseline_hash = &result.snapshots[0].frame_sha256;
+    assert_eq!(baseline_hash.len(), 64);
+    for snap in &result.snapshots[1..] {
+        assert_eq!(&snap.frame_sha256, baseline_hash);
+    }
+}

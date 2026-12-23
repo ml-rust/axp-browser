@@ -36,4 +36,7 @@ pub enum OffscreenError {
     /// Underlying CPU compositor or PNG encoding failure.
     #[error(transparent)]
     Compositor(#[from] CompositorError),
+    /// Window-independent UI command dispatch failure.
+    #[error(transparent)]
+    Ui(#[from] axp_browser_ui::UiError),
 }
