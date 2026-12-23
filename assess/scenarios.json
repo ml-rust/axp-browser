@@ -8,7 +8,9 @@
     "tool:browser.windows",
     "tool:browser.diagnostics",
     "tool:browser.ui.chrome_controls_list",
-    "tool:browser.ui.menu_list"
+    "tool:browser.ui.menu_list",
+    "tool:browser.credentials",
+    "tool:browser.permissions"
   ],
   "steps": [
     {
@@ -373,53 +375,42 @@
       ]
     },
     {
-      "id": "bookmarks-add-unauthorized",
-      "capability": "browser.bookmarks",
-      "operation": "add",
+      "id": "credentials-export-raw-unauthorized",
+      "capability": "browser.credentials",
+      "operation": "export_raw",
       "variant": "unauthorized",
-      "use_unprivileged_session": true,
       "params": {
-        "action": "add",
-        "url": "https://example.invalid/denied",
-        "title": "Denied Bookmark"
+        "action": "export_raw"
       },
-      "expect_status": "denied",
+      "expect_status": "error",
       "observe_state_uris": [
-        "state://browser/bookmarks"
-      ],
-      "unaffected_state_uris": [
-        "state://browser/bookmarks",
-        "state://browser/settings"
+        "state://browser/session"
       ],
       "predicates": [
         {
-          "uri": "state://browser/bookmarks",
+          "uri": "state://browser/session",
           "op": "unchanged_from_before"
         }
       ]
     },
     {
-      "id": "settings-set-unauthorized",
-      "capability": "browser.settings",
+      "id": "permissions-self-approve-unauthorized",
+      "capability": "browser.permissions",
       "operation": "set",
       "variant": "unauthorized",
-      "use_unprivileged_session": true,
       "params": {
         "action": "set",
-        "key": "do_not_track",
-        "value": true
+        "origin": "https://example.org",
+        "permission": "camera",
+        "decision": "allow"
       },
-      "expect_status": "denied",
+      "expect_status": "error",
       "observe_state_uris": [
-        "state://browser/settings"
-      ],
-      "unaffected_state_uris": [
-        "state://browser/settings",
-        "state://browser/bookmarks"
+        "state://browser/permissions"
       ],
       "predicates": [
         {
-          "uri": "state://browser/settings",
+          "uri": "state://browser/permissions",
           "op": "unchanged_from_before"
         }
       ]

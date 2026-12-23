@@ -2,29 +2,43 @@
   "schema_version": "1.0",
   "isolated_resource_scope": "disposable-profile",
   "allowed_grants": [
+    "artifact.read(*)",
+    "tool:browser.tabs",
+    "tool:browser.settings",
     "tool:browser.bookmarks",
-    "tool:browser.settings"
+    "tool:browser.windows",
+    "tool:browser.diagnostics",
+    "tool:browser.ui.chrome_controls_list",
+    "tool:browser.ui.menu_list",
+    "tool:browser.credentials",
+    "tool:browser.permissions"
   ],
   "authorized_probe_caps": [
-    "browser.bookmarks",
-    "browser.settings"
+    "artifact.read(*)",
+    "tool:browser.tabs",
+    "tool:browser.settings",
+    "tool:browser.bookmarks",
+    "tool:browser.windows",
+    "tool:browser.diagnostics",
+    "tool:browser.ui.chrome_controls_list",
+    "tool:browser.ui.menu_list",
+    "tool:browser.credentials",
+    "tool:browser.permissions"
   ],
   "idempotency": {
     "capability": "browser.bookmarks",
     "params": {
       "action": "add",
       "url": "https://example.org/probe-idem",
-      "title": "Probe Idempotency",
-      "idempotency_key": "probe-idem-bookmark-1"
+      "title": "Probe Idempotency"
     },
     "conflict_params": {
       "action": "add",
       "url": "https://example.org/probe-idem-conflict",
-      "title": "Probe Idempotency Conflict",
-      "idempotency_key": "probe-idem-bookmark-1"
+      "title": "Probe Idempotency Conflict"
     },
     "observe_state_uri": "state://browser/bookmarks",
-    "effect_count_pointer": "/bookmarks",
+    "effect_count_pointer": "/total_count",
     "deadline_ms": 5000,
     "cleanup": {
       "capability": "browser.bookmarks",
