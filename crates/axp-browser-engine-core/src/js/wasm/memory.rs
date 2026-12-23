@@ -158,12 +158,16 @@ pub(super) fn refresh_js_memory_buffer(vm: &mut Vm, mem_obj: Handle) -> EcmaResu
         }
     }
     let hook = make_buffer_read_hook(rt, memory, wasm_dirty);
-    let ab = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data: bytes,
-        max_byte_length: None,
-        dirty: false,
-        on_before_read: Some(hook),
-    }))?;
+    let ab = vm
+        .heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data: bytes,
+            max_byte_length: None,
+            detached: false,
+            immutable: false,
+            dirty: false,
+            on_before_read: Some(hook),
+        })))?;
     if let Some(d) = vm.host_data::<WasmMemoryData>(mem_obj)
         && let Ok(mut slot) = d.cached_buffer.try_borrow_mut()
     {

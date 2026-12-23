@@ -4,22 +4,25 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use axp_browser_net::{NetError, validate_transfer_id};
+use axp_browser_net::{NetError, TransferBroker, validate_transfer_id};
 use axp_browser_proto::{
     ActionReceipt, ActionStatus, BROWSER_CONTROL, BROWSER_TRANSFER, ControlOwner,
 };
 use axp_core::{Error as AxpError, InProcessOutput};
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 
 use crate::adapter::EngineAdapter;
 use crate::control::{TabInFlightTracker, TakeoverPhase};
 use crate::error::HostError;
 use crate::profile_registry::validate_profile_id_or_ephemeral;
 use crate::receipts::OutcomeWrite;
+use crate::server::provider::mutation_safety::optional_bool;
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, map_net_err, optional_str, optional_u64, require_str, require_u64,
 };
-use crate::server::state::{BrowserServerState, mint_surface_token};
+use crate::server::refs::mint_surface_token;
+use crate::server::state::BrowserServerState;
 
 pub(crate) async fn handle_control<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
@@ -354,6 +357,7 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     let action = require_str(params, "action")?;
+    let dry_run = optional_bool(params, "dry_run")?.unwrap_or(false);
     let profile_id = resolve_transfer_profile_id(state, params).await?;
     state
         .subsystems()
@@ -378,6 +382,15 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
                     )));
                 }
             };
+            if dry_run {
+                return InProcessOutput::json(&json!({
+                    "transfer_id": transfer_id,
+                    "filename": filename,
+                    "bytes": bytes.len(),
+                    "dry_run": true,
+                    "profile_id": profile_id,
+                }));
+            }
             let mut broker = broker_lock.lock().await;
             broker
                 .begin_download(transfer_id, filename)
@@ -396,20 +409,7 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
                 "profile_id": profile_id,
             }))
         }
-        "cancel" => {
-            let transfer_id = require_str(params, "transfer_id")?;
-            validate_transfer_id(transfer_id).map_err(map_net_err)?;
-            let mut broker = broker_lock.lock().await;
-            match broker.cancel_download(transfer_id) {
-                Ok(()) | Err(NetError::TransferNotFound { .. }) => {}
-                Err(err) => return Err(map_net_err(err)),
-            }
-            InProcessOutput::json(&json!({
-                "transfer_id": transfer_id,
-                "cancelled": true,
-                "profile_id": profile_id,
-            }))
-        }
+        "cancel" => handle_transfer_cancel(&broker_lock, params, &profile_id, dry_run).await,
         "check_upload" => {
             if params.get("base_dir").is_some_and(|v| !v.is_null()) {
                 return Err(invalid_params(
@@ -421,6 +421,15 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
             let (file, receipt) = broker
                 .open_approved_upload(&upload_root, Path::new(rel_path))
                 .map_err(map_net_err)?;
+            if dry_run {
+                return InProcessOutput::json(&json!({
+                    "action": "check_upload",
+                    "dry_run": true,
+                    "profile_id": profile_id,
+                    "approved": true,
+                    "stored": false,
+                }));
+            }
             state.store_approved_upload(&profile_id, &receipt.transfer_id, &receipt.filename, file);
             InProcessOutput::json(&json!({
                 "transfer_id": receipt.transfer_id,
@@ -434,6 +443,34 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
             "unsupported transfer action `{other}`; expected stage_and_commit, cancel, or check_upload"
         ))),
     }
+}
+
+async fn handle_transfer_cancel(
+    broker_lock: &Arc<Mutex<TransferBroker>>,
+    params: &Value,
+    profile_id: &str,
+    dry_run: bool,
+) -> Result<InProcessOutput, AxpError> {
+    let transfer_id = require_str(params, "transfer_id")?;
+    validate_transfer_id(transfer_id).map_err(map_net_err)?;
+    if dry_run {
+        return InProcessOutput::json(&json!({
+            "transfer_id": transfer_id,
+            "cancelled": false,
+            "dry_run": true,
+            "profile_id": profile_id,
+        }));
+    }
+    let mut broker = broker_lock.lock().await;
+    match broker.cancel_download(transfer_id) {
+        Ok(()) | Err(NetError::TransferNotFound { .. }) => {}
+        Err(err) => return Err(map_net_err(err)),
+    }
+    InProcessOutput::json(&json!({
+        "transfer_id": transfer_id,
+        "cancelled": true,
+        "profile_id": profile_id,
+    }))
 }
 
 async fn resolve_transfer_profile_id<A: EngineAdapter + 'static>(

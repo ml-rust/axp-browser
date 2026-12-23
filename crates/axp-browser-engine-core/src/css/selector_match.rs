@@ -247,14 +247,24 @@ fn attr_matches(slot: &NodeSlot, attr: &AttrSelector) -> bool {
                 return false;
             }
             if attr.case_insensitive {
-                actual
-                    .to_ascii_lowercase()
-                    .contains(&expected.to_ascii_lowercase())
+                contains_ascii_case_insensitive(actual, expected)
             } else {
                 actual.contains(expected.as_str())
             }
         }
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn is_same_or_ancestor(dom: &SlabDom, target_slot: Option<u32>, candidate: u32) -> bool {
@@ -293,12 +303,38 @@ fn pseudo_matches(
         PseudoClass::Has(rel_list) => rel_list.iter().any(|rel| {
             matches_has_relative(dom, slot.slot_index, rel, state, depth + 1, remaining_steps)
         }),
-        PseudoClass::FirstChild => sibling_element_index(dom, slot.slot_index) == Some((1, true)),
+        PseudoClass::Root => {
+            matches!(slot.kind, NodeKind::Element { .. })
+                && slot.parent != NO_NODE
+                && dom
+                    .get(slot.parent)
+                    .is_some_and(|p| matches!(p.kind, NodeKind::Document))
+        }
+        PseudoClass::FirstChild => {
+            has_parent_element_or_shadow_root(dom, slot)
+                && prev_element_sibling(dom, slot.slot_index).is_none()
+        }
         PseudoClass::LastChild => {
-            if sibling_element_index(dom, slot.slot_index).is_none() {
-                return false;
-            }
-            is_last_element_child(dom, slot.slot_index)
+            has_parent_element_or_shadow_root(dom, slot)
+                && next_element_sibling(dom, slot.slot_index).is_none()
+        }
+        PseudoClass::OnlyChild => {
+            has_parent_element_or_shadow_root(dom, slot)
+                && prev_element_sibling(dom, slot.slot_index).is_none()
+                && next_element_sibling(dom, slot.slot_index).is_none()
+        }
+        PseudoClass::FirstOfType => {
+            has_parent_element_or_shadow_root(dom, slot)
+                && prev_matching_type_sibling(dom, slot).is_none()
+        }
+        PseudoClass::LastOfType => {
+            has_parent_element_or_shadow_root(dom, slot)
+                && next_matching_type_sibling(dom, slot).is_none()
+        }
+        PseudoClass::OnlyOfType => {
+            has_parent_element_or_shadow_root(dom, slot)
+                && prev_matching_type_sibling(dom, slot).is_none()
+                && next_matching_type_sibling(dom, slot).is_none()
         }
         PseudoClass::Empty => slot.children.iter().all(|&child_idx| {
             let Some(child) = dom.get(child_idx) else {
@@ -310,17 +346,171 @@ fn pseudo_matches(
                 NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => false,
             }
         }),
-        PseudoClass::NthChild(a, b) => {
-            let Some((idx, _)) = sibling_element_index(dom, slot.slot_index) else {
-                return false;
-            };
-            matches_an_plus_b(idx, *a, *b)
+        PseudoClass::NthChild(a, b) => match_nth_pseudo(dom, slot, *a, *b, false, false),
+        PseudoClass::NthLastChild(a, b) => match_nth_pseudo(dom, slot, *a, *b, true, false),
+        PseudoClass::NthOfType(a, b) => match_nth_pseudo(dom, slot, *a, *b, false, true),
+        PseudoClass::NthLastOfType(a, b) => match_nth_pseudo(dom, slot, *a, *b, true, true),
+        PseudoClass::Lang(target) => matches_lang(dom, slot, target),
+        PseudoClass::Enabled => is_form_control(slot) && !is_disabled_form_control(dom, slot),
+        PseudoClass::Disabled => is_form_control(slot) && is_disabled_form_control(dom, slot),
+        PseudoClass::Indeterminate => {
+            slot.tag()
+                .is_some_and(|t| t.eq_ignore_ascii_case("progress"))
+                && slot.attr("value").is_none()
         }
         PseudoClass::Hover => is_same_or_ancestor(dom, state.hovered_slot, slot.slot_index),
         PseudoClass::Focus => state.focused_slot == Some(slot.slot_index),
         PseudoClass::Active => is_same_or_ancestor(dom, state.active_slot, slot.slot_index),
-        PseudoClass::Checked => slot.attr("checked").is_some(),
+        PseudoClass::Checked => is_checked_element(slot),
     }
+}
+
+fn has_parent_element_or_shadow_root(dom: &SlabDom, slot: &NodeSlot) -> bool {
+    if slot.parent == NO_NODE || !matches!(slot.kind, NodeKind::Element { .. }) {
+        return false;
+    }
+    dom.get(slot.parent)
+        .is_some_and(|p| matches!(p.kind, NodeKind::Element { .. } | NodeKind::ShadowRoot(_)))
+}
+
+fn match_nth_pseudo(
+    dom: &SlabDom,
+    slot: &NodeSlot,
+    a: i32,
+    b: i32,
+    from_end: bool,
+    of_type: bool,
+) -> bool {
+    if a <= 0 && b <= 0 {
+        return false;
+    }
+    let max_index = (a <= 0).then_some(b);
+    let Some(idx) = sibling_element_index(dom, slot, max_index, from_end, of_type) else {
+        return false;
+    };
+    matches_an_plus_b(idx, a, b)
+}
+
+fn prev_matching_type_sibling(dom: &SlabDom, slot: &NodeSlot) -> Option<u32> {
+    let tag = slot.tag()?;
+    let mut cur = slot.prev_sibling;
+    while cur != NO_NODE {
+        let s = dom.get(cur)?;
+        if s.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
+            return Some(cur);
+        }
+        cur = s.prev_sibling;
+    }
+    None
+}
+
+fn next_matching_type_sibling(dom: &SlabDom, slot: &NodeSlot) -> Option<u32> {
+    let tag = slot.tag()?;
+    let mut cur = slot.next_sibling;
+    while cur != NO_NODE {
+        let s = dom.get(cur)?;
+        if s.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
+            return Some(cur);
+        }
+        cur = s.next_sibling;
+    }
+    None
+}
+
+fn matches_lang(dom: &SlabDom, start: &NodeSlot, target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    let mut cur = Some(start.slot_index);
+    let mut steps = 0usize;
+    while let Some(idx) = cur
+        && steps < 256
+    {
+        let Some(node) = dom.get(idx) else {
+            break;
+        };
+        let lang_attr = node
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("xml:lang"))
+            .or_else(|| {
+                node.attrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("lang"))
+            })
+            .map(|(_, v)| v.as_str());
+        if let Some(actual) = lang_attr {
+            return actual.eq_ignore_ascii_case(target)
+                || (actual.len() > target.len()
+                    && actual.as_bytes().get(target.len()) == Some(&b'-')
+                    && actual
+                        .get(..target.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(target)));
+        }
+        cur = (node.parent != NO_NODE).then_some(node.parent);
+        steps += 1;
+    }
+    false
+}
+
+fn is_checked_element(slot: &NodeSlot) -> bool {
+    let Some(tag) = slot.tag() else {
+        return false;
+    };
+    if tag.eq_ignore_ascii_case("input") {
+        let is_checkable = slot
+            .attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"));
+        return is_checkable && slot.attr("checked").is_some();
+    }
+    if tag.eq_ignore_ascii_case("option") {
+        return slot.attr("selected").is_some();
+    }
+    false
+}
+
+fn is_form_control(slot: &NodeSlot) -> bool {
+    let Some(tag) = slot.tag() else {
+        return false;
+    };
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
+    )
+}
+
+fn is_disabled_form_control(dom: &SlabDom, slot: &NodeSlot) -> bool {
+    if slot.attr("disabled").is_some() {
+        return true;
+    }
+    let mut child_idx = slot.slot_index;
+    let mut cur = (slot.parent != NO_NODE).then_some(slot.parent);
+    let mut steps = 0usize;
+    while let Some(parent_idx) = cur
+        && steps < 256
+    {
+        let Some(parent) = dom.get(parent_idx) else {
+            break;
+        };
+        if parent
+            .tag()
+            .is_some_and(|t| t.eq_ignore_ascii_case("fieldset"))
+            && parent.attr("disabled").is_some()
+        {
+            let first_legend = parent.children.iter().copied().find(|&c| {
+                dom.get(c)
+                    .and_then(NodeSlot::tag)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("legend"))
+            });
+            if first_legend != Some(child_idx) {
+                return true;
+            }
+        }
+        child_idx = parent_idx;
+        cur = (parent.parent != NO_NODE).then_some(parent.parent);
+        steps += 1;
+    }
+    false
 }
 
 fn matches_has_relative(
@@ -425,46 +615,44 @@ fn next_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
     None
 }
 
-fn sibling_element_index(dom: &SlabDom, slot_idx: u32) -> Option<(i32, bool)> {
-    let slot = dom.get(slot_idx)?;
-    if slot.parent == NO_NODE {
+fn sibling_element_index(
+    dom: &SlabDom,
+    slot: &NodeSlot,
+    max_index: Option<i32>,
+    from_end: bool,
+    of_type: bool,
+) -> Option<i32> {
+    if !has_parent_element_or_shadow_root(dom, slot) {
         return None;
     }
-    let parent = dom.get(slot.parent)?;
-    let mut index = 0i32;
-    for &child_idx in &parent.children {
-        if dom
-            .get(child_idx)
-            .is_some_and(|s| matches!(s.kind, NodeKind::Element { .. }))
-        {
+    let want_tag = of_type.then(|| slot.tag()).flatten();
+    let mut index = 1i32;
+    let mut cur = if from_end {
+        slot.next_sibling
+    } else {
+        slot.prev_sibling
+    };
+    while cur != NO_NODE {
+        let s = dom.get(cur)?;
+        let matches = match want_tag {
+            Some(tag) => s.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)),
+            None => matches!(s.kind, NodeKind::Element { .. }),
+        };
+        if matches {
             index = index.saturating_add(1);
-            if child_idx == slot_idx {
-                return Some((index, index == 1));
+            if let Some(limit) = max_index
+                && index > limit
+            {
+                return None;
             }
         }
+        cur = if from_end {
+            s.next_sibling
+        } else {
+            s.prev_sibling
+        };
     }
-    None
-}
-
-fn is_last_element_child(dom: &SlabDom, slot_idx: u32) -> bool {
-    let Some(slot) = dom.get(slot_idx) else {
-        return false;
-    };
-    if slot.parent == NO_NODE {
-        return false;
-    }
-    let Some(parent) = dom.get(slot.parent) else {
-        return false;
-    };
-    for &child_idx in parent.children.iter().rev() {
-        if dom
-            .get(child_idx)
-            .is_some_and(|s| matches!(s.kind, NodeKind::Element { .. }))
-        {
-            return child_idx == slot_idx;
-        }
-    }
-    false
+    Some(index)
 }
 
 fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
@@ -476,4 +664,37 @@ fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
         return true;
     }
     (diff % a == 0) && ((diff > 0) == (a > 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::parse_html_chunked;
+
+    #[test]
+    fn checked_pseudo_matches_only_checkable_inputs_and_selected_options() {
+        let dom = parse_html_chunked(
+            r#"<!doctype html><html><body>
+                <input id="cb_on" type="checkbox" checked/>
+                <input id="cb_off" type="checkbox"/>
+                <input id="rd_on" type="RADIO" checked/>
+                <input id="txt" type="text" checked/>
+                <select><option id="op_on" selected>A</option><option id="op_off">B</option></select>
+            </body></html>"#,
+        );
+        let check = |id: &str| {
+            let slot = dom
+                .iter_slots()
+                .find(|s| s.attr("id") == Some(id))
+                .expect("element present")
+                .slot_index;
+            matches_selector_str(&dom, slot, ":checked").expect("parse :checked")
+        };
+        assert!(check("cb_on"));
+        assert!(!check("cb_off"));
+        assert!(check("rd_on"));
+        assert!(!check("txt"));
+        assert!(check("op_on"));
+        assert!(!check("op_off"));
+    }
 }

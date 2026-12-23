@@ -1,0 +1,20 @@
+id = "W13"
+title = "Draft a social post and hand over control for human review and approval"
+category = "collaboration"
+modes = ["headed", "collaborative"]
+critical = true
+human_handoff = true
+required_operations = [
+  "browser.navigation.open",
+  "browser.forms.fill",
+  "browser.capture.screenshot_viewport",
+  "browser.collaboration.control_status",
+  "browser.collaboration.control_pause",
+  "browser.collaboration.control_handover",
+  "browser.collaboration.control_resume",
+]
+expected_outcomes = [
+  "The post draft is populated in the composer without submitting automatically",
+  "Control pauses and hands over cleanly so a human can review, edit, or approve publishing",
+  "After human confirmation, control resumes with accurate status of whether the post was published",
+]

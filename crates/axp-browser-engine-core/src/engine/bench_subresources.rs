@@ -1,0 +1,578 @@
+//! Dynamic DOM subresource discovery and epoch caching for benchmark-mode ticks.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use std::sync::Arc;
+
+use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+
+use crate::dom::NodeKind;
+use crate::js::{
+    decode_data_url_script, parse_dynamic_module_imports, parse_static_module_imports,
+};
+
+use super::bench::{
+    MAX_MODULE_GRAPH_SCRIPTS, PendingScriptEntry, ScriptManifest, collect_inline_module_deps,
+};
+use super::frame_state::FrameState;
+use super::subresource_ingest::{has_document_hint, resolve_url_against_base, strip_url_fragment};
+
+pub(super) fn push_inline_data_script(
+    manifest: &mut ScriptManifest,
+    base_url: &str,
+    src: &str,
+    is_module: bool,
+    is_classic: bool,
+) {
+    let Some(decoded) = decode_data_url_script(src).filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    if is_module {
+        collect_inline_module_deps(manifest, base_url, &decoded);
+        manifest
+            .entries
+            .push(PendingScriptEntry::InlineModule(decoded));
+    } else if is_classic {
+        manifest
+            .entries
+            .push(PendingScriptEntry::InlineClassic(decoded));
+    }
+}
+
+pub(super) fn is_stylesheet_rel(rel: Option<&str>) -> bool {
+    rel.is_some_and(|v| {
+        v.split_ascii_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+    })
+}
+
+pub(super) fn is_modulepreload_rel(rel: Option<&str>) -> bool {
+    rel.is_some_and(|v| {
+        v.split_ascii_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("modulepreload"))
+    })
+}
+
+/// Queue resolved ES module URLs missed during runtime `import()` as `Script` fetch hints.
+pub(super) fn append_missing_module_hints(
+    frame: &mut FrameState,
+    urls: &[String],
+    max_hints: usize,
+) {
+    for raw_url in urls {
+        if frame.pending_tick_subresources.len() >= max_hints
+            || frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS
+        {
+            break;
+        }
+        let resolved = resolve_url_against_base(&frame.url, raw_url);
+        if frame.module_sources.contains_key(&resolved)
+            || !frame.seen_subresource_urls.insert(resolved.clone())
+        {
+            continue;
+        }
+        frame.module_script_urls.insert(resolved.clone());
+        frame
+            .pending_tick_subresources
+            .push(WireSubresourceHint::get(
+                WireSubresourceKind::Script,
+                resolved,
+            ));
+    }
+}
+
+fn should_skip_subresource_src(src: &str, is_iframe: bool) -> bool {
+    let is_data = src
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
+    let is_blob = src
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("blob:"));
+    is_data || (is_iframe && (is_blob || src.eq_ignore_ascii_case("about:blank")))
+}
+
+fn collect_nested_iframe_hints(frame: &mut FrameState, newly_found: &mut Vec<WireSubresourceHint>) {
+    let mut nested = Vec::new();
+    for child in frame.child_frames.values() {
+        for slot in child.dom.iter_slots() {
+            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe"))
+                || !child.dom.is_connected(slot.slot_index)
+            {
+                continue;
+            }
+            let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if should_skip_subresource_src(src, true) {
+                continue;
+            }
+            nested.push((src.to_owned(), resolve_url_against_base(&child.url, src)));
+        }
+    }
+    for (src, resolved) in nested {
+        let no_frag = strip_url_fragment(&resolved);
+        let key = format!("iframe-nested:{no_frag}");
+        let loaded = frame
+            .child_frames
+            .values()
+            .any(|c| c.loaded && strip_url_fragment(&c.url) == no_frag);
+        let pending = frame
+            .pending_iframes
+            .values()
+            .any(|p| strip_url_fragment(&p.resolved_url) == no_frag);
+        let queued = has_document_hint(
+            &frame.pending_tick_subresources,
+            &frame.url,
+            &src,
+            &resolved,
+        ) || has_document_hint(newly_found, &frame.url, &src, &resolved);
+        if !loaded && !pending && !queued && frame.seen_subresource_urls.insert(key) {
+            newly_found.push(WireSubresourceHint::get(
+                WireSubresourceKind::Document,
+                resolved,
+            ));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SubresourceScanEpoch {
+    frame_addr: usize,
+    document_epoch: u64,
+    root_epoch: u64,
+    child_count: usize,
+    child_digest: u64,
+}
+
+thread_local! {
+    static SUBRESOURCE_SCAN_EPOCHS: RefCell<HashMap<u64, SubresourceScanEpoch>> =
+        RefCell::new(HashMap::new());
+}
+
+fn current_scan_epoch(frame: &FrameState) -> SubresourceScanEpoch {
+    let mut child_digest = 0u64;
+    for (&slot, child) in &frame.child_frames {
+        let mut h = DefaultHasher::new();
+        (
+            slot,
+            child.generation,
+            child.dom.mutation_epoch(),
+            child.loaded,
+        )
+            .hash(&mut h);
+        child_digest = child_digest.wrapping_add(h.finish());
+    }
+    SubresourceScanEpoch {
+        frame_addr: std::ptr::from_ref(frame) as usize,
+        document_epoch: frame.document_epoch,
+        root_epoch: frame.dom.mutation_epoch(),
+        child_count: frame.child_frames.len(),
+        child_digest,
+    }
+}
+
+fn parse_iframe_seen_key(key: &str) -> Option<(u32, u32)> {
+    let rest = key.strip_prefix("iframe:")?;
+    let (slot_str, rest) = rest.split_once(':')?;
+    let (gen_str, _) = rest.split_once(':')?;
+    Some((slot_str.parse().ok()?, gen_str.parse().ok()?))
+}
+
+fn prune_stale_iframe_seen_urls(frame: &mut FrameState) {
+    let dom = &frame.dom;
+    let child_frames = &frame.child_frames;
+    let pending_iframes = &frame.pending_iframes;
+    frame.seen_subresource_urls.retain(|key| {
+        let Some((slot, generation)) = parse_iframe_seen_key(key) else {
+            return true;
+        };
+        child_frames
+            .get(&slot)
+            .is_some_and(|c| c.generation == generation)
+            || pending_iframes
+                .get(&slot)
+                .is_some_and(|p| p.generation == generation)
+            || dom.get_checked(slot, generation).is_some_and(|n| {
+                n.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")) && dom.is_connected(slot)
+            })
+    });
+}
+
+fn queue_dynamic_modulepreload_hint(
+    frame: &mut FrameState,
+    href: &str,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    if should_skip_subresource_src(href, false)
+        || frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS
+    {
+        return;
+    }
+    let resolved = resolve_url_against_base(&frame.url, href);
+    if !frame.module_sources.contains_key(&resolved)
+        && frame.seen_subresource_urls.insert(resolved.clone())
+    {
+        frame.module_script_urls.insert(resolved.clone());
+        newly_found.push(WireSubresourceHint::get(
+            WireSubresourceKind::Script,
+            resolved,
+        ));
+    }
+}
+
+/// Scan the live DOM tree (skipping inert `<template>` subtrees and `<script nomodule>`)
+/// for any newly added `<script src>`, `<link rel="modulepreload">`, or `<iframe src>` elements.
+pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hints: usize) {
+    let scan_epoch = current_scan_epoch(frame);
+    let unchanged = SUBRESOURCE_SCAN_EPOCHS.with(|c| {
+        c.borrow()
+            .get(&frame.frame_id)
+            .is_some_and(|p| *p == scan_epoch)
+    });
+    if unchanged {
+        return;
+    }
+    prune_stale_iframe_seen_urls(frame);
+    let mut newly_found = Vec::new();
+    let mut stack = vec![frame.dom.document_slot()];
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= 200_000 {
+            break;
+        }
+        let Some(slot) = frame.dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if slot
+            .tag()
+            .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+        {
+            continue;
+        }
+        if matches!(slot.kind, NodeKind::Element { .. } | NodeKind::Document) {
+            for &child in slot.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        let Some(tag) = slot.tag() else {
+            continue;
+        };
+        if tag.eq_ignore_ascii_case("link") && is_modulepreload_rel(slot.attr("rel")) {
+            if let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty()) {
+                let href_owned = href.to_owned();
+                queue_dynamic_modulepreload_hint(frame, &href_owned, &mut newly_found);
+            }
+            continue;
+        }
+        let is_script = tag.eq_ignore_ascii_case("script");
+        let is_iframe = tag.eq_ignore_ascii_case("iframe");
+        if (!is_script && !is_iframe) || (is_script && slot.attr("nomodule").is_some()) {
+            continue;
+        }
+        let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+            if is_script {
+                let slot_index = slot.slot_index;
+                let generation = slot.generation;
+                let raw_type = slot.attr("type").map(str::trim).unwrap_or("");
+                let is_importmap = raw_type.eq_ignore_ascii_case("importmap");
+                if is_importmap || raw_type.eq_ignore_ascii_case("module") {
+                    collect_inline_script_module_hints(
+                        frame,
+                        slot_index,
+                        generation,
+                        is_importmap,
+                        &mut newly_found,
+                    );
+                }
+            }
+            continue;
+        };
+        if should_skip_subresource_src(src, is_iframe) {
+            continue;
+        }
+        let (slot_index, generation, src_owned) =
+            (slot.slot_index, slot.generation, src.to_owned());
+        let resolved = resolve_url_against_base(&frame.url, &src_owned);
+        if is_iframe {
+            queue_dynamic_iframe_hint(
+                frame,
+                slot_index,
+                generation,
+                &src_owned,
+                &resolved,
+                &mut newly_found,
+            );
+        } else if frame.seen_subresource_urls.insert(resolved) {
+            newly_found.push(WireSubresourceHint::get(
+                WireSubresourceKind::Script,
+                src_owned,
+            ));
+        }
+    }
+    collect_nested_iframe_hints(frame, &mut newly_found);
+    commit_dynamic_subresource_hints(frame, newly_found, max_hints, scan_epoch);
+}
+
+fn commit_dynamic_subresource_hints(
+    frame: &mut FrameState,
+    newly_found: Vec<WireSubresourceHint>,
+    max_hints: usize,
+    scan_epoch: SubresourceScanEpoch,
+) {
+    let mut truncated = false;
+    for hint in newly_found {
+        if frame.pending_tick_subresources.len() >= max_hints {
+            truncated = true;
+            break;
+        }
+        frame.pending_tick_subresources.push(hint);
+    }
+    if !truncated {
+        SUBRESOURCE_SCAN_EPOCHS.with(|c| {
+            let mut map = c.borrow_mut();
+            if map.len() > 256 && !map.contains_key(&frame.frame_id) {
+                map.clear();
+            }
+            map.insert(frame.frame_id, scan_epoch);
+        });
+    }
+}
+
+fn queue_dynamic_iframe_hint(
+    frame: &mut FrameState,
+    slot_index: u32,
+    generation: u32,
+    src: &str,
+    resolved: &str,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    let no_frag = strip_url_fragment(resolved);
+    let key = format!("iframe:{slot_index}:{generation}:{no_frag}");
+    let loaded = frame.child_frames.get(&slot_index).is_some_and(|c| {
+        c.generation == generation && c.loaded && strip_url_fragment(&c.url) == no_frag
+    });
+    let pending = frame.pending_iframes.get(&slot_index).is_some_and(|p| {
+        p.generation == generation && strip_url_fragment(&p.resolved_url) == no_frag
+    });
+    let queued = has_document_hint(&frame.pending_tick_subresources, &frame.url, src, resolved)
+        || has_document_hint(newly_found, &frame.url, src, resolved);
+    if !loaded && !pending && !queued && frame.seen_subresource_urls.insert(key) {
+        newly_found.push(WireSubresourceHint::get(
+            WireSubresourceKind::Document,
+            src.to_owned(),
+        ));
+    }
+}
+
+fn collect_inline_script_module_hints(
+    frame: &mut FrameState,
+    slot_index: u32,
+    generation: u32,
+    is_importmap: bool,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    if is_importmap {
+        let key = format!("importmap:{slot_index}:{generation}");
+        if frame.seen_subresource_urls.insert(key) {
+            let text = frame.dom.text_content(slot_index);
+            if !text.trim().is_empty() {
+                let base = frame.url.clone();
+                let _ =
+                    Arc::make_mut(&mut frame.import_map).merge_json_with_base(&text, Some(&base));
+            }
+        }
+        return;
+    }
+    let text = frame.dom.text_content(slot_index);
+    if text.trim().is_empty() {
+        return;
+    }
+    let mut specs = parse_static_module_imports(&text);
+    for dyn_spec in parse_dynamic_module_imports(&text) {
+        if !specs.contains(&dyn_spec) {
+            specs.push(dyn_spec);
+        }
+    }
+    for spec in specs {
+        if frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
+            break;
+        }
+        let Some(resolved) = frame.import_map.resolve(&spec, Some(&frame.url)) else {
+            continue;
+        };
+        if !frame.module_sources.contains_key(&resolved)
+            && frame.seen_subresource_urls.insert(resolved.clone())
+        {
+            frame.module_script_urls.insert(resolved.clone());
+            newly_found.push(WireSubresourceHint::get(
+                WireSubresourceKind::Script,
+                resolved,
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axp_browser_ipc::{RendererToHost, WireSubresourceKind};
+
+    use crate::engine::CoreRenderer;
+    use crate::subresource::CompletedSubresource;
+
+    #[test]
+    fn modulepreload_emits_script_hint_and_loads_transitive_module_graph() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <link rel="modulepreload" href="/_astro/chunk.js">
+        </head><body><div id="out"></div></body></html>"#;
+        let reply = renderer
+            .open_url(
+                1,
+                "https://example.test/app/index.html",
+                Some(html),
+                Vec::new(),
+            )
+            .expect("open modulepreload page");
+        let (frame_id, subresources) = match reply {
+            RendererToHost::Navigated {
+                frame_id,
+                subresources,
+                ..
+            } => (frame_id, subresources),
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        assert!(
+            subresources.iter().any(|h| {
+                h.kind == WireSubresourceKind::Script
+                    && (h.raw_url == "/_astro/chunk.js"
+                        || h.raw_url == "https://example.test/_astro/chunk.js")
+            }),
+            "expected modulepreload Script hint, got {subresources:?}"
+        );
+
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/_astro/chunk.js".to_owned(),
+                ),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "content-type".to_owned(),
+                    "application/javascript".to_owned(),
+                ),
+            ],
+            body: b"import { helper } from './dep.js'; export const x = helper();".to_vec(),
+        });
+
+        let tick = renderer.tick_frame(frame_id, 0).expect("tick frame");
+        let pending = match tick {
+            RendererToHost::TickFrameResult {
+                pending_subresources,
+                ..
+            } => pending_subresources,
+            other => panic!("expected TickFrameResult, got {other:?}"),
+        };
+        assert!(
+            pending.iter().any(|h| {
+                h.kind == WireSubresourceKind::Script
+                    && h.raw_url == "https://example.test/_astro/dep.js"
+            }),
+            "expected transitive static import Script hint, got {pending:?}"
+        );
+        assert!(
+            renderer.last_script_error(frame_id).is_none(),
+            "modulepreload chunk must not be executed as classic script"
+        );
+    }
+
+    #[test]
+    fn runtime_dynamic_import_miss_emits_deduplicated_script_hint() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <astro-island component-url="/_astro/AccountMenu.js"></astro-island>
+            <script>
+                setTimeout(function() {
+                    var el = document.querySelector('astro-island');
+                    import(el.getAttribute('component-url')).catch(function() {});
+                }, 0);
+            </script>
+        </body></html>"#;
+        let reply = renderer
+            .open_url(1, "https://example.test/index.html", Some(html), Vec::new())
+            .expect("open dynamic import page");
+        let (frame_id, initial_subs) = match reply {
+            RendererToHost::Navigated {
+                frame_id,
+                subresources,
+                ..
+            } => (frame_id, subresources),
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        let tick = renderer.tick_frame(frame_id, 16).expect("tick frame");
+        let tick_subs = match tick {
+            RendererToHost::TickFrameResult {
+                pending_subresources,
+                ..
+            } => pending_subresources,
+            other => panic!("expected TickFrameResult, got {other:?}"),
+        };
+        let target = "https://example.test/_astro/AccountMenu.js";
+        let found_initial = initial_subs
+            .iter()
+            .any(|h| h.kind == WireSubresourceKind::Script && h.raw_url == target);
+        let found_tick = tick_subs
+            .iter()
+            .any(|h| h.kind == WireSubresourceKind::Script && h.raw_url == target);
+        assert!(
+            found_initial || found_tick,
+            "expected dynamic import Script hint for {target}, initial={initial_subs:?}, tick={tick_subs:?}"
+        );
+    }
+
+    #[test]
+    fn acid3_data_url_scripts_run_inline_without_http_hints_and_fire_onload() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <script src="data:text/javascript,d1%20%3D%20'one'%3B"></script>
+            <script src="data:text/javascript;base64,ZDIgPSAndHdvJzs%3D"></script>
+            <script src="data:text/javascript;base64,%5a%44%4d%67%50%53%41%6e%64%47%68%79%5a%57%55%6e%4f%77%3D%3D"></script>
+            <script src="data:text/javascript;base64,%20ZD%20Qg%0D%0APS%20An%20Zm91cic%0D%0A%207%20"></script>
+            <script src="data:text/javascript,d5%20%3D%20'five%5Cu0027s'%3B"></script>
+            <script>window.afterInline = [d1, d2, d3, d4, d5].join(',');</script>
+        </head><body onload="document.getElementById('out').textContent = window.afterInline + '|onload';">
+            <div id="out">pending</div>
+        </body></html>"#;
+        let reply = renderer
+            .open_url(1, "http://acid3.acidtests.org/", Some(html), Vec::new())
+            .expect("open acid3 data script page");
+        let (frame_id, subresources) = match reply {
+            RendererToHost::Navigated {
+                frame_id,
+                subresources,
+                ..
+            } => (frame_id, subresources),
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        assert!(
+            subresources
+                .iter()
+                .all(|h| h.kind != WireSubresourceKind::Script),
+            "data: scripts must not emit HTTP Script hints, got {subresources:?}"
+        );
+        let query = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query #out");
+        let text = match query {
+            RendererToHost::QuerySelectorTextResult { text, .. } => text,
+            other => panic!("expected QuerySelectorTextResult, got {other:?}"),
+        };
+        assert_eq!(text.as_deref(), Some("one,two,three,four,five's|onload"));
+    }
+}

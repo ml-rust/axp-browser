@@ -1,0 +1,19 @@
+id = "W08"
+title = "Open a PDF, search for key terms, navigate pages, and save or print"
+category = "productivity"
+modes = ["headless", "headed", "collaborative"]
+critical = false
+required_operations = [
+  "browser.pdf.open",
+  "browser.pdf.info",
+  "browser.pdf.search",
+  "browser.pdf.navigate_page",
+  "browser.pdf.export",
+  "browser.printing.preview",
+  "browser.printing.save_pdf",
+]
+expected_outcomes = [
+  "The PDF document opens and its page count and metadata are reported",
+  "Searching locates all matching occurrences of the target term and navigates to the relevant page",
+  "The document is exported or saved via print preview without content loss",
+]

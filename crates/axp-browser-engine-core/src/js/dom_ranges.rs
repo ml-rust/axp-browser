@@ -11,10 +11,10 @@ use crate::js::dom_constructors::{
     notify_custom_elements_connected, upgrade_custom_elements_in_subtree,
 };
 use crate::js::ecmar_rt::{
-    StatelessMethodFn, alloc_array, alloc_object, alloc_object_with_proto, arg, arg_bool, arg_f64,
+    StatelessMethodFn, alloc_array, alloc_object, alloc_object_with_proto, arg, arg_f64,
     define_readonly_prop, define_stateless_accessor, define_stateless_method, get_this_data,
     get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_undef, range_error,
-    set_vm_data, type_error,
+    set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::element::{
     ElementHandle, collect_subtree_handles, is_ancestor_or_too_deep, make_element_object,
@@ -22,8 +22,9 @@ use crate::js::element::{
 };
 pub(crate) use crate::js::focus_forms::document_create_tree_walker;
 use crate::js::focus_forms::{
-    range_clone_contents, range_delete_contents, range_extract_contents, range_insert_node,
-    range_to_string,
+    install_range_constants, range_clone_contents, range_clone_range, range_collapse,
+    range_compare_boundary_points, range_delete_contents, range_extract_contents,
+    range_insert_node, range_to_string,
 };
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 use crate::js::observer::record_child_list_mutation;
@@ -184,23 +185,25 @@ fn validate_child_insert(
     dom: &SlabDom,
     parent_slot: u32,
     child_slot: u32,
-) -> Result<(), &'static str> {
+) -> Result<(), (&'static str, &'static str)> {
     let Some(node) = dom.get(child_slot) else {
-        return Err("target child is stale or removed");
+        return Err(("NotFoundError", "target child is stale or removed"));
     };
-    if matches!(node.kind, NodeKind::ShadowRoot(_)) {
-        return Err("HierarchyRequestError: cannot insert a ShadowRoot as a child");
-    }
-    if parent_slot == child_slot {
-        return Err("HierarchyRequestError: cannot insert a node into itself");
-    }
-    if child_slot == dom.document_slot() {
-        return Err("HierarchyRequestError: cannot insert the document node");
-    }
-    if is_ancestor_or_too_deep(dom, child_slot, parent_slot) {
-        return Err("HierarchyRequestError: cyclic DOM insertion rejected");
-    }
-    Ok(())
+    let (h, err) = (
+        "HierarchyRequestError",
+        match &node.kind {
+            NodeKind::ShadowRoot(_) => "cannot insert a ShadowRoot as a child",
+            _ if parent_slot == child_slot => "cannot insert a node into itself",
+            _ if child_slot == dom.document_slot() => "cannot insert the document node",
+            _ if !node.children.is_empty()
+                && is_ancestor_or_too_deep(dom, child_slot, parent_slot) =>
+            {
+                "cyclic DOM insertion rejected"
+            }
+            _ => return Ok(()),
+        },
+    );
+    Err((h, err))
 }
 
 enum InsertHandles {
@@ -221,7 +224,7 @@ fn collect_insert_handles(
     dom: &SlabDom,
     parent_slot: u32,
     child: ElementHandle,
-) -> Result<InsertHandles, &'static str> {
+) -> Result<InsertHandles, (&'static str, &'static str)> {
     if !is_fragment_node(dom, child.slot) {
         validate_child_insert(dom, parent_slot, child.slot)?;
         return Ok(InsertHandles::Single(child));
@@ -285,7 +288,10 @@ pub(crate) fn element_append_child_impl(
             .get_checked(child.slot, child.generation)
             .is_none()
         {
-            return Err("appendChild target child is stale or removed");
+            return Err((
+                "NotFoundError",
+                "appendChild target child is stale or removed",
+            ));
         }
         let handles = collect_insert_handles(&state.dom, parent.slot, child)?;
         let slice = handles.as_slice();
@@ -297,7 +303,7 @@ pub(crate) fn element_append_child_impl(
         }
         Ok(handles)
     })?;
-    let moved = outcome.map_err(|msg| ecmar::EcmaError::Thrown(msg.to_owned()))?;
+    let moved = outcome.map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
     if !moved.as_slice().is_empty() {
         notify_custom_elements_connected(vm, parent.clone(), moved.as_slice())?;
         if crate::js::observer::has_active_child_list_observer(vm) {
@@ -327,15 +333,17 @@ pub(crate) fn element_insert_before_impl(
     let new_child = adopt_node_into_doc(vm, new_child_val, new_child, parent.doc_id)?;
     let outcome = with_doc_dom(vm, parent.doc_id, |state| {
         if let Some(before) = &ref_child {
-            if before.doc_id != parent.doc_id {
-                return Err("NotFoundError: refChild is not a child of this node");
-            }
-            let is_child = state
-                .dom
-                .get_checked(parent.slot, parent.generation)
-                .is_some_and(|p| p.children.contains(&before.slot));
+            let is_child = before.doc_id == parent.doc_id
+                && state
+                    .dom
+                    .get_checked(parent.slot, parent.generation)
+                    .is_some()
+                && state
+                    .dom
+                    .get(before.slot)
+                    .is_some_and(|n| n.parent == parent.slot);
             if !is_child {
-                return Err("NotFoundError: refChild is not a child of this node");
+                return Err(("NotFoundError", "refChild is not a child of this node"));
             }
         }
         if state
@@ -343,7 +351,10 @@ pub(crate) fn element_insert_before_impl(
             .get_checked(new_child.slot, new_child.generation)
             .is_none()
         {
-            return Err("insertBefore target child is stale or removed");
+            return Err((
+                "NotFoundError",
+                "insertBefore target child is stale or removed",
+            ));
         }
         let handles = collect_insert_handles(&state.dom, parent.slot, new_child)?;
         let slice = handles.as_slice();
@@ -363,7 +374,7 @@ pub(crate) fn element_insert_before_impl(
         }
         Ok((mutated, handles))
     })?;
-    let (mutated, moved) = outcome.map_err(|msg| ecmar::EcmaError::Thrown(msg.to_owned()))?;
+    let (mutated, moved) = outcome.map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
     if mutated {
         notify_custom_elements_connected(vm, parent.clone(), moved.as_slice())?;
         if crate::js::observer::has_active_child_list_observer(vm) {
@@ -475,35 +486,47 @@ pub(crate) fn parse_offset_arg(vm: &Vm, args: &[JsValue], idx: usize) -> usize {
     }
 }
 
-fn ancestor_chain(dom: &SlabDom, start: u32) -> Vec<u32> {
-    let mut chain = Vec::new();
+fn node_depth(dom: &SlabDom, start: u32) -> usize {
+    let mut depth = 0usize;
     let mut cur = start;
     for _ in 0..MAX_ANCESTOR_HOPS {
-        if cur == NO_NODE {
+        let Some(node) = dom.get(cur) else {
+            break;
+        };
+        if node.parent == NO_NODE {
             break;
         }
-        chain.push(cur);
-        cur = dom.get(cur).map_or(NO_NODE, |n| n.parent);
+        cur = node.parent;
+        depth = depth.saturating_add(1);
     }
-    chain
+    depth
 }
 
 pub(crate) fn common_ancestor(dom: &SlabDom, a: u32, b: u32) -> Option<ElementHandle> {
-    let chain_a = ancestor_chain(dom, a);
-    let mut cur = b;
+    let (mut cur_a, mut cur_b) = (a, b);
+    let (mut depth_a, mut depth_b) = (node_depth(dom, a), node_depth(dom, b));
+    while depth_a > depth_b {
+        cur_a = dom.get(cur_a)?.parent;
+        depth_a -= 1;
+    }
+    while depth_b > depth_a {
+        cur_b = dom.get(cur_b)?.parent;
+        depth_b -= 1;
+    }
     for _ in 0..MAX_ANCESTOR_HOPS {
-        if cur == NO_NODE {
-            break;
+        if cur_a == NO_NODE || cur_b == NO_NODE {
+            return None;
         }
-        if chain_a.contains(&cur) {
-            let slot = dom.get(cur)?;
+        if cur_a == cur_b {
+            let slot = dom.get(cur_a)?;
             return Some(ElementHandle {
-                slot: cur,
+                slot: cur_a,
                 generation: slot.generation,
                 doc_id: None,
             });
         }
-        cur = dom.get(cur).map_or(NO_NODE, |n| n.parent);
+        cur_a = dom.get(cur_a)?.parent;
+        cur_b = dom.get(cur_b)?.parent;
     }
     None
 }
@@ -542,6 +565,7 @@ fn ensure_range_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         ("deleteContents", range_delete_contents),
         ("insertNode", range_insert_node),
         ("cloneRange", range_clone_range),
+        ("compareBoundaryPoints", range_compare_boundary_points),
         ("getBoundingClientRect", range_get_client_rect),
         ("getClientRects", range_get_client_rects),
         ("toString", range_to_string),
@@ -549,6 +573,7 @@ fn ensure_range_proto(vm: &mut Vm) -> EcmaResult<Handle> {
     for &(name, method) in methods {
         define_stateless_method(vm, proto, name, method)?;
     }
+    install_range_constants(vm, proto)?;
     Ok(proto)
 }
 
@@ -587,24 +612,44 @@ fn range_get_collapsed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     Ok(js_bool(is_range_collapsed(&read_range(vm, this)?)))
 }
 
-fn range_get_start_container(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    match read_range(vm, this)?.start_container {
-        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-        None => Ok(js_null()),
+/// Convert an [`ElementHandle`] to JS, returning the live `document` object for document slots.
+pub(crate) fn node_handle_to_js(vm: &mut Vm, h: ElementHandle) -> EcmaResult<JsValue> {
+    let is_doc = with_doc_dom(vm, h.doc_id, |s| h.slot == s.dom.document_slot()).unwrap_or(false);
+    if is_doc {
+        if h.doc_id.is_none()
+            && let Some(doc) = vm.get_global("document")
+        {
+            return Ok(doc);
+        }
+        if let Some(doc_id) = h.doc_id {
+            let frame_gen = crate::js::dom_bridge::with_bridge(vm, |s| {
+                s.child_frames.get(&doc_id).map(|c| c.generation)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+            if let Ok(doc) = crate::js::iframe::get_or_create_child_document(vm, doc_id, frame_gen)
+            {
+                return Ok(JsValue::from_handle(doc));
+            }
+        }
     }
+    Ok(JsValue::from_handle(make_element_object(h, vm)?))
 }
 
+fn range_get_start_container(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    read_range(vm, this)?
+        .start_container
+        .map_or_else(|| Ok(js_null()), |h| node_handle_to_js(vm, h))
+}
 fn range_get_start_offset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     Ok(js_num(read_range(vm, this)?.start_offset as f64))
 }
-
 fn range_get_end_container(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    match read_range(vm, this)?.end_container {
-        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-        None => Ok(js_null()),
-    }
+    read_range(vm, this)?
+        .end_container
+        .map_or_else(|| Ok(js_null()), |h| node_handle_to_js(vm, h))
 }
-
 fn range_get_end_offset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     Ok(js_num(read_range(vm, this)?.end_offset as f64))
 }
@@ -615,7 +660,7 @@ fn range_get_common_ancestor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
         return Ok(js_null());
     };
     if start == end {
-        return Ok(JsValue::from_handle(make_element_object(start, vm)?));
+        return node_handle_to_js(vm, start);
     }
     let found = with_doc_dom(vm, start.doc_id, |state| {
         common_ancestor(&state.dom, start.slot, end.slot).map(|mut h| {
@@ -623,10 +668,7 @@ fn range_get_common_ancestor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
             h
         })
     })?;
-    match found {
-        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-        None => Ok(js_null()),
-    }
+    found.map_or_else(|| Ok(js_null()), |h| node_handle_to_js(vm, h))
 }
 
 fn range_set_start(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -704,33 +746,13 @@ fn range_select_node_contents(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
     Ok(js_undef())
 }
 
-fn range_collapse(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let to_start = arg_bool(vm, args, 0);
-    update_range(vm, this, |r| {
-        if to_start {
-            r.end_container = r.start_container.clone();
-            r.end_offset = r.start_offset;
-        } else {
-            r.start_container = r.end_container.clone();
-            r.start_offset = r.end_offset;
-        }
-    })?;
-    Ok(js_undef())
-}
-
-fn range_clone_range(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let inner = read_range(vm, this)?;
-    Ok(JsValue::from_handle(make_range_object(vm, inner)?))
-}
-
 fn range_get_client_rect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let collapsed = read_range(vm, this).is_ok_and(|r| is_range_collapsed(&r));
-    let rect = if collapsed {
-        build_dom_rect(vm, 0.0, 0.0, 0.0, 0.0)?
+    let (w, h) = if read_range(vm, this).is_ok_and(|r| is_range_collapsed(&r)) {
+        (0.0, 0.0)
     } else {
-        build_dom_rect(vm, 0.0, 0.0, 100.0, 16.0)?
+        (100.0, 16.0)
     };
-    Ok(JsValue::from_handle(rect))
+    Ok(JsValue::from_handle(build_dom_rect(vm, 0.0, 0.0, w, h)?))
 }
 
 fn range_get_client_rects(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -745,33 +767,21 @@ pub(crate) fn document_create_range(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
+    let doc_handle = with_doc_dom(vm, doc_id, |s| {
+        let slot = s.dom.document_slot();
+        let generation = s.dom.get(slot).map_or(0, |n| n.generation);
+        ElementHandle {
+            slot,
+            generation,
+            doc_id,
+        }
+    })?;
     let inner = RangeInner {
+        start_container: Some(doc_handle.clone()),
+        start_offset: 0,
+        end_container: Some(doc_handle),
+        end_offset: 0,
         doc_id,
-        ..RangeInner::default()
     };
     Ok(JsValue::from_handle(make_range_object(vm, inner)?))
-}
-
-/// Native `document.elementFromPoint(x, y)`.
-pub(crate) fn document_element_from_point(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let found = with_doc_dom(vm, doc_id, |state| {
-        state
-            .dom
-            .iter_slots()
-            .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
-            .map(|s| ElementHandle {
-                slot: s.slot_index,
-                generation: s.generation,
-                doc_id,
-            })
-    })?;
-    match found {
-        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-        None => Ok(js_null()),
-    }
 }

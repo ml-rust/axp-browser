@@ -13,10 +13,12 @@ mod client_http;
 mod client_pool;
 mod client_privacy;
 mod client_proxy;
+mod client_stream;
 mod client_tls;
 mod content_encoding;
 mod cookies;
 mod cors;
+mod download;
 mod error;
 mod filter;
 mod hsts;
@@ -45,6 +47,7 @@ pub use byte_range::{
 pub use client::{
     DEFAULT_USER_AGENT, NetworkClient, NetworkClientConfig, NetworkRequest, NetworkResponse,
 };
+pub use client_stream::StreamingResponse;
 pub use content_encoding::{
     ContentEncoding, DEFAULT_ACCEPT_ENCODING, decode_response_headers_and_body, decompress_body,
     parse_content_encoding,
@@ -55,6 +58,7 @@ pub use cookies::{
     MAX_COOKIES_PER_ORIGIN, SameSite, is_public_suffix, parse_clear_site_data,
 };
 pub use cors::{CorsDecision, CorsRequest, CorsResponseHeaders, evaluate_cors};
+pub use download::{extract_download_filename, should_trigger_download};
 pub use error::NetError;
 pub use filter::{
     CosmeticRuleIndex, FilterDecision, FilterEngine, FilterRequest, FilterResourceType,

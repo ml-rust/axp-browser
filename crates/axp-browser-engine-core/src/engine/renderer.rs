@@ -1,8 +1,12 @@
 //! `CoreRenderer` frame management, script evaluation, observation, and capture.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use axp_browser_ipc::{RendererToHost, WireCredentialsMode, WireObservation};
+use axp_browser_ipc::{
+    RendererToHost, WireCredentialsMode, WireGeolocationResult, WireObservation,
+};
+use axp_browser_proto::PermissionDecision;
 
 use crate::css::StyleMap;
 use crate::dom::SlabDom;
@@ -24,7 +28,10 @@ use super::frame_state::{
     discover_subresource_hints, merge_local_storage_seed, normalized_origin,
     primary_document_font_style, record_ime_cancel, seed_seen_subresources,
 };
-use super::navigation::{NavigationCommit, commit_navigation_frame, resolve_navigation_html};
+use super::navigation::{
+    NavigationCommit, append_module_url_hints, commit_navigation_frame,
+    filter_pending_script_order, resolve_navigation_html,
+};
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
 pub struct CoreRenderer {
@@ -38,10 +45,12 @@ pub struct CoreRenderer {
     #[cfg(target_os = "linux")]
     font_slab: Option<axp_browser_ipc::SharedFontSlab>,
     pub(super) image_cache: DecodedImageCache,
-    pub(super) fetch_cache: HashMap<(String, String, String, String), JsFetchResponse>,
+    pub(super) fetch_cache: Arc<HashMap<(String, String, String, String), JsFetchResponse>>,
     pub(super) local_storage_by_origin: HashMap<String, HashMap<String, String>>,
     pub(super) bench_mode: bool,
     pub(super) allow_jit: bool,
+    pub(super) autoplay_overrides: HashMap<String, PermissionDecision>,
+    pub(super) geolocation_responses: std::collections::VecDeque<(u64, WireGeolocationResult)>,
 }
 
 impl Default for CoreRenderer {
@@ -65,10 +74,12 @@ impl CoreRenderer {
             #[cfg(target_os = "linux")]
             font_slab: None,
             image_cache: DecodedImageCache::default(),
-            fetch_cache: HashMap::new(),
+            fetch_cache: Arc::new(HashMap::new()),
             local_storage_by_origin: HashMap::new(),
             bench_mode: false,
             allow_jit: true,
+            autoplay_overrides: HashMap::new(),
+            geolocation_responses: std::collections::VecDeque::new(),
         }
     }
 
@@ -95,7 +106,7 @@ impl CoreRenderer {
         let method = method.into().to_ascii_uppercase();
         let url = url.into();
         let body_bytes = body.into().into_bytes();
-        self.fetch_cache.insert(
+        Arc::make_mut(&mut self.fetch_cache).insert(
             (
                 method,
                 url.clone(),
@@ -195,6 +206,21 @@ impl CoreRenderer {
     #[must_use]
     pub fn active_frame_count(&self) -> usize {
         self.frames.len()
+    }
+
+    /// Return the autoplay permission override recorded for `origin`, if any.
+    #[must_use]
+    pub fn autoplay_override(&self, origin: &str) -> Option<PermissionDecision> {
+        self.autoplay_overrides.get(origin).copied()
+    }
+
+    /// Take a host geolocation response stored for `request_id`, if any.
+    pub fn take_geolocation_response(&mut self, request_id: u64) -> Option<WireGeolocationResult> {
+        let pos = self
+            .geolocation_responses
+            .iter()
+            .position(|(id, _)| *id == request_id)?;
+        self.geolocation_responses.remove(pos).map(|(_, res)| res)
     }
 
     /// Return a reference to the active `SlabDom` for `frame_id`.
@@ -307,6 +333,8 @@ impl CoreRenderer {
             dom: prep.built.dom,
             styles: prep.built.styles,
             layout: prep.built.layout,
+            styles_dirty: false,
+            layout_dirty: false,
             viewport: prep.built.viewport,
             ime_events: Vec::new(),
             ime_seq: 0,
@@ -323,11 +351,12 @@ impl CoreRenderer {
             script_us: prep.built.script_us,
             last_frame_bytes: 0,
             pending_fetch_urls: prep.pending_fetch_urls,
-            module_sources: HashMap::new(),
+            module_sources: Arc::new(HashMap::new()),
+            module_script_urls: prep.manifest.module_urls,
             pending_script_urls: prep.manifest.external_urls,
             pending_script_order: prep.pending_script_order,
             script_sources: HashMap::new(),
-            import_map: prep.manifest.import_map,
+            import_map: Arc::new(prep.manifest.import_map),
             lifecycle_dispatched: !prep.manifest.has_external,
             seen_subresource_urls: prep.seen_subresource_urls,
             pending_tick_subresources: Vec::new(),
@@ -410,7 +439,8 @@ impl CoreRenderer {
                 pending_fetch_urls: prep.pending_fetch_urls,
                 pending_script_urls: prep.manifest.external_urls,
                 pending_script_order: prep.pending_script_order,
-                import_map: prep.manifest.import_map,
+                module_script_urls: prep.manifest.module_urls,
+                import_map: Arc::new(prep.manifest.import_map),
                 lifecycle_dispatched: !prep.manifest.has_external,
                 seen_subresource_urls: prep.seen_subresource_urls,
                 initial_html: prep.initial_html,
@@ -449,7 +479,7 @@ impl CoreRenderer {
         let html = html.as_ref();
         self.subresources.clear();
         self.image_cache.evict_all();
-        self.fetch_cache.clear();
+        Arc::make_mut(&mut self.fetch_cache).clear();
         let limits = self.active_js_limits();
         let max_hints = self.max_subresource_hints();
         let local_storage = self
@@ -459,20 +489,30 @@ impl CoreRenderer {
         merge_local_storage_seed(local_storage, local_storage_seed);
         let before_local_storage = local_storage.clone();
         let parsed_dom = crate::dom::parse_html_chunked(html);
-        let manifest = collect_ordered_scripts(&parsed_dom, url);
+        let mut manifest = collect_ordered_scripts(&parsed_dom, url);
         let defer_scripts = self.bench_mode && manifest.has_external;
+        let skip_initial_modules = !defer_scripts && manifest.has_module_deps;
         let built = build_document_state(
             url,
             parsed_dom,
             epoch,
             limits,
             defer_scripts,
+            skip_initial_modules,
             local_storage,
             session_storage,
         );
-        let pending_script_order = filter_pending_script_order(manifest.entries, defer_scripts);
+        for missing_url in &built.missing_module_urls {
+            if manifest.module_urls.len() >= super::bench::MAX_MODULE_GRAPH_SCRIPTS {
+                break;
+            }
+            manifest.module_urls.insert(missing_url.clone());
+        }
+        let pending_script_order =
+            filter_pending_script_order(manifest.entries, defer_scripts, skip_initial_modules);
         let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
         let mut subresources = discover_subresource_hints(&built.dom, max_hints);
+        append_module_url_hints(&mut subresources, url, &manifest.module_urls, max_hints);
         append_pending_fetch_hints(&mut subresources, &built.pending_fetches, max_hints);
         let seen_subresource_urls = seed_seen_subresources(url, &subresources);
         let pending_fetch_urls = collect_pending_fetch_keys(&subresources);
@@ -481,6 +521,7 @@ impl CoreRenderer {
             built,
             manifest: PreparedScriptManifest {
                 external_urls: manifest.external_urls,
+                module_urls: manifest.module_urls,
                 import_map: manifest.import_map,
                 has_external: manifest.has_external,
             },
@@ -528,14 +569,14 @@ impl CoreRenderer {
     }
 
     pub(super) fn observe(
-        &self,
+        &mut self,
         frame_id: u64,
         since_cursor: Option<u64>,
         max_nodes: u32,
     ) -> Result<RendererToHost, CoreEngineError> {
         let frame = self
             .frames
-            .get(&frame_id)
+            .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         if since_cursor == Some(frame.cursor) {
             return Ok(RendererToHost::Observation(WireObservation::Unchanged {
@@ -544,6 +585,7 @@ impl CoreRenderer {
                 mutation_seq: frame.mutation_seq,
             }));
         }
+        frame.ensure_layout_fresh();
         let patch = crate::project::project_snapshot_with_layout_and_focus(
             &frame.dom,
             &frame.layout,
@@ -560,15 +602,16 @@ impl CoreRenderer {
     }
 
     pub(super) fn find(
-        &self,
+        &mut self,
         frame_id: u64,
         query: &str,
         limit: u32,
     ) -> Result<RendererToHost, CoreEngineError> {
         let frame = self
             .frames
-            .get(&frame_id)
+            .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        frame.ensure_layout_fresh();
         let matches = find_wire_refs_with_layout(
             &frame.dom,
             &frame.styles,
@@ -582,11 +625,14 @@ impl CoreRenderer {
     }
 
     pub(super) fn capture(
-        &self,
+        &mut self,
         frame_id: u64,
         max_width: u32,
         max_height: u32,
     ) -> Result<RendererToHost, CoreEngineError> {
+        if let Some(frame) = self.frames.get_mut(&frame_id) {
+            frame.ensure_layout_fresh();
+        }
         let frame = self
             .frames
             .get(&frame_id)
@@ -648,6 +694,7 @@ impl CoreRenderer {
 
 struct PreparedScriptManifest {
     external_urls: std::collections::HashSet<String>,
+    module_urls: std::collections::HashSet<String>,
     import_map: crate::js::ImportMap,
     has_external: bool,
 }
@@ -663,26 +710,6 @@ struct PreparedNavigation {
     initial_html: Option<String>,
     replay_local_storage: Option<HashMap<String, String>>,
     replay_session_storage: Option<HashMap<String, String>>,
-}
-
-fn filter_pending_script_order(
-    entries: Vec<super::bench::PendingScriptEntry>,
-    defer_scripts: bool,
-) -> Vec<super::bench::PendingScriptEntry> {
-    if defer_scripts {
-        return entries;
-    }
-    entries
-        .into_iter()
-        .filter(|e| {
-            matches!(
-                e,
-                super::bench::PendingScriptEntry::ExternalClassic { .. }
-                    | super::bench::PendingScriptEntry::ExternalDefer { .. }
-                    | super::bench::PendingScriptEntry::ExternalModule { .. }
-            )
-        })
-        .collect()
 }
 
 #[cfg(target_os = "linux")]

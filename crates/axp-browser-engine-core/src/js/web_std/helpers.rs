@@ -57,7 +57,7 @@ pub(super) fn register_fn(
     Ok(())
 }
 
-pub(super) fn is_callable(vm: &Vm, val: JsValue) -> bool {
+pub(crate) fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|h| {
         matches!(
             vm.heap.get(h),
@@ -85,9 +85,10 @@ pub(super) fn object_own_keys(vm: &Vm, obj: Handle) -> Vec<String> {
     match vm.heap.get(obj) {
         Some(HeapObject::Object(o)) => vm
             .shapes
-            .get(o.shape)
-            .map(|s| s.keys().to_vec())
-            .unwrap_or_default(),
+            .keys(o.shape)
+            .iter()
+            .map(|k| k.as_ref().to_owned())
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -97,12 +98,15 @@ pub(super) fn is_array(vm: &Vm, obj: Handle) -> bool {
 }
 
 pub(super) fn alloc_array_buffer(vm: &mut Vm, data: Vec<u8>) -> EcmaResult<Handle> {
-    vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data,
-        max_byte_length: None,
-        dirty: false,
-        on_before_read: None,
-    }))
+    vm.heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data,
+            max_byte_length: None,
+            detached: false,
+            immutable: false,
+            dirty: false,
+            on_before_read: None,
+        })))
 }
 
 pub(super) fn alloc_typed_array(
@@ -117,6 +121,7 @@ pub(super) fn alloc_typed_array(
         buffer,
         byte_offset: 0,
         length,
+        auto_length: false,
     }))
 }
 

@@ -2,56 +2,7 @@
 
 use axp_browser_proto::DevToolsSnapshot;
 
-/// Active tab inside the developer tools panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DevToolsTab {
-    /// DOM tree inspector.
-    #[default]
-    Dom,
-    /// Computed CSS inspector.
-    Css,
-    /// Network request log.
-    Network,
-    /// JavaScript console output.
-    Console,
-    /// Script and asset sources debugger.
-    Sources,
-    /// Performance timeline profiler.
-    Performance,
-    /// Storage and cache inspector.
-    Storage,
-    /// AXP semantic projection inspector.
-    AxpSemantic,
-}
-
-impl DevToolsTab {
-    /// Ordered tabs displayed inside the DevTools dock tab strip.
-    pub const ALL: [Self; 8] = [
-        Self::Dom,
-        Self::Css,
-        Self::Network,
-        Self::Console,
-        Self::Sources,
-        Self::Performance,
-        Self::Storage,
-        Self::AxpSemantic,
-    ];
-
-    /// Short uppercase label for rendering in the DevTools tab strip.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Dom => "DOM",
-            Self::Css => "CSS",
-            Self::Network => "NET",
-            Self::Console => "CON",
-            Self::Sources => "SRC",
-            Self::Performance => "PERF",
-            Self::Storage => "STOR",
-            Self::AxpSemantic => "AXP",
-        }
-    }
-}
+pub use axp_browser_ui::DevToolsTab;
 
 /// Developer tools drawer state holding the latest live [`DevToolsSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -19,6 +19,8 @@ use crate::video_frame::VideoPlaneFrame;
 
 /// Maximum retained byte-range assembly buffer per [`MediaRangePump`] (`16 MiB`).
 pub const MAX_RANGE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum retained decoded PCM audio bytes per [`MediaRangePump`] (`8 MiB`).
+pub const MAX_DECODED_AUDIO_BYTES: usize = 8 * 1024 * 1024;
 /// Default HTTP `206` byte-range fetch chunk size (`64 KiB`).
 pub const DEFAULT_RANGE_CHUNK_BYTES: u64 = 64 * 1024;
 /// Maximum number of disjoint byte intervals tracked in the range map.
@@ -85,6 +87,7 @@ pub struct MediaRangePump {
     mp4_inspection: Option<Mp4Inspection>,
     clearkey_cdm: Option<ClearKeyCdm>,
     decoded_audio: VecDeque<AudioChunk>,
+    decoded_audio_bytes: usize,
     wav_cursor_frame: u64,
     y4m_cursor_frame: usize,
     duration_us: Option<u64>,
@@ -127,6 +130,7 @@ impl MediaRangePump {
             mp4_inspection: None,
             clearkey_cdm: None,
             decoded_audio: VecDeque::new(),
+            decoded_audio_bytes: 0,
             wav_cursor_frame: 0,
             y4m_cursor_frame: 0,
             duration_us: None,
@@ -239,6 +243,7 @@ impl MediaRangePump {
             pipeline.seek_us(target_us);
         }
         self.decoded_audio.clear();
+        self.decoded_audio_bytes = 0;
         if self.container == RangeContainerKind::Wav {
             let frame = (u128::from(target_us) * u128::from(self.sample_rate)) / 1_000_000;
             self.wav_cursor_frame = u64::try_from(frame).unwrap_or(u64::MAX);
@@ -270,7 +275,11 @@ impl MediaRangePump {
 
     /// Pop the next decoded [`AudioChunk`] produced by WAV demuxing.
     pub fn pop_audio_chunk(&mut self) -> Option<AudioChunk> {
-        self.decoded_audio.pop_front()
+        let chunk = self.decoded_audio.pop_front()?;
+        self.decoded_audio_bytes = self
+            .decoded_audio_bytes
+            .saturating_sub(audio_chunk_bytes(&chunk));
+        Some(chunk)
     }
 
     /// Push interleaved `f32` PCM samples into the `voxr` ring buffer and advance the clock.
@@ -562,6 +571,10 @@ impl MediaRangePump {
         let mut count = 0usize;
         let max_frames = DEFAULT_WAV_PUMP_FRAMES.min(MAX_WAV_CHUNK_FRAMES);
         while let Ok(Some(chunk)) = demux.next_chunk(max_frames) {
+            let chunk_bytes = audio_chunk_bytes(&chunk);
+            if self.decoded_audio_bytes.saturating_add(chunk_bytes) > MAX_DECODED_AUDIO_BYTES {
+                break;
+            }
             let ch = usize::from(chunk.channels.max(1));
             let frames = u64::try_from(chunk.samples_f32.len() / ch).unwrap_or(0);
             self.wav_cursor_frame = self.wav_cursor_frame.saturating_add(frames);
@@ -574,6 +587,7 @@ impl MediaRangePump {
                 let _ = self.audio_producer.push_slice(&chunk.samples_f32);
                 self.audio_bridge.clock().advance(frames);
             }
+            self.decoded_audio_bytes = self.decoded_audio_bytes.saturating_add(chunk_bytes);
             self.decoded_audio.push_back(chunk);
             count = count.saturating_add(1);
         }
@@ -652,6 +666,13 @@ impl MediaRangePump {
             _ => capped,
         }
     }
+}
+
+fn audio_chunk_bytes(chunk: &AudioChunk) -> usize {
+    chunk
+        .samples_f32
+        .len()
+        .saturating_mul(std::mem::size_of::<f32>())
 }
 
 fn merge_byte_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {

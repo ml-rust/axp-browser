@@ -71,8 +71,8 @@ pub(super) fn install_url_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
 
 fn js_value_to_usv_string(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
     if let Some(h) = val.as_handle() {
-        if let Some(ecmar::heap::HeapObject::String(s)) = vm.heap.get(h) {
-            return Ok(s.clone());
+        if let Some(s) = vm.heap.get_string(h) {
+            return Ok(s.into_owned());
         }
         if h.kind() == ecmar::HeapKind::Object {
             if let Some(data) = vm.host_data::<UrlData>(h) {

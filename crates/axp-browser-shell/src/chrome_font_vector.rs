@@ -1,6 +1,7 @@
 //! Vector chrome text rasterizer backed by embedded `OrloSans-Regular.ttf`,
 //! `skrifa` glyph outlines, and `vello_cpu` (`u8_pipeline`).
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use skrifa::instance::{LocationRef, Size};
@@ -8,7 +9,6 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, MetadataProvider};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::BezPath;
-use vello_cpu::peniko::ImageAlphaType;
 use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 
 use crate::chrome_font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_5x7};
@@ -17,19 +17,22 @@ use crate::chrome_font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_5x7};
 static ORLO_SANS_REGULAR: &[u8] =
     include_bytes!("../../axp-browser-engine-core/assets/fonts/orlo/OrloSans-Regular.ttf");
 
-/// Cached validation flag confirming the embedded font bytes parse cleanly.
-static EMBEDDED_FONT_VALID: OnceLock<bool> = OnceLock::new();
+/// Cached parsed [`FontRef`] for `OrloSans-Regular.ttf`.
+static EMBEDDED_FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
+
+thread_local! {
+    static RASTER_SCRATCH: RefCell<Option<(RenderContext, Pixmap, Resources)>> =
+        const { RefCell::new(None) };
+}
 
 /// Maximum glyphs rasterized in a single chrome text label.
 const MAX_CHROME_GLYPHS: usize = 512;
 
-/// Return the validated embedded [`FontRef`] for `OrloSans-Regular.ttf`.
+/// Return the cached embedded [`FontRef`] for `OrloSans-Regular.ttf`.
 fn embedded_font() -> Option<FontRef<'static>> {
-    let valid = *EMBEDDED_FONT_VALID.get_or_init(|| FontRef::new(ORLO_SANS_REGULAR).is_ok());
-    if !valid {
-        return None;
-    }
-    FontRef::new(ORLO_SANS_REGULAR).ok()
+    EMBEDDED_FONT
+        .get_or_init(|| FontRef::new(ORLO_SANS_REGULAR).ok())
+        .clone()
 }
 
 /// Rasterize `text` with `OrloSans-Regular.ttf` into an RGBA8 buffer starting at `(start_x, start_y)`,
@@ -176,24 +179,67 @@ fn rasterize_path_into_rgba(
     color: [u8; 4],
     path: &BezPath,
 ) {
-    let mut ctx = RenderContext::new(w_u16, h_u16);
-    ctx.set_paint(AlphaColor::<Srgb>::from_rgba8(
-        color[0], color[1], color[2], color[3],
-    ));
-    ctx.fill_path(path);
-    ctx.flush();
+    RASTER_SCRATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let (ctx, target, resources) = match slot.as_mut() {
+            Some((ctx, target, resources)) => {
+                if ctx.width() != w_u16 || ctx.height() != h_u16 {
+                    ctx.reset_and_resize(w_u16, h_u16);
+                } else {
+                    ctx.reset();
+                }
+                if target.width() != w_u16 || target.height() != h_u16 {
+                    target.resize(w_u16, h_u16);
+                }
+                (ctx, target, resources)
+            }
+            None => {
+                let entry = (
+                    RenderContext::new(w_u16, h_u16),
+                    Pixmap::new(w_u16, h_u16),
+                    Resources::new(),
+                );
+                let (ctx, target, resources) = slot.insert(entry);
+                (ctx, target, resources)
+            }
+        };
+        ctx.set_paint(AlphaColor::<Srgb>::from_rgba8(
+            color[0], color[1], color[2], color[3],
+        ));
+        ctx.fill_path(path);
+        ctx.flush();
+        ctx.render_with(
+            &mut *target,
+            resources,
+            RasterizerSettings {
+                target_init: TargetInit::Clear(AlphaColor::TRANSPARENT),
+                ..Default::default()
+            },
+        );
+        blit_premul_strip(
+            buf,
+            canvas_w,
+            canvas_h,
+            start_x,
+            start_y,
+            w_u16,
+            h_u16,
+            target.data_as_u8_slice(),
+        );
+    });
+}
 
-    let mut target = Pixmap::new(w_u16, h_u16);
-    let mut resources = Resources::new();
-    ctx.render_with(
-        &mut target,
-        &mut resources,
-        RasterizerSettings {
-            target_init: TargetInit::Clear(AlphaColor::TRANSPARENT),
-            ..Default::default()
-        },
-    );
-    let src = target.take_rgba8(ImageAlphaType::Alpha);
+#[allow(clippy::too_many_arguments)]
+fn blit_premul_strip(
+    buf: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    start_x: u32,
+    start_y: u32,
+    w_u16: u16,
+    h_u16: u16,
+    src: &[u8],
+) {
     let sw = usize::from(w_u16);
     let sh = usize::from(h_u16);
     for row in 0..sh {
@@ -216,10 +262,23 @@ fn rasterize_path_into_rgba(
             if let (Some(sp), Some(dp)) = (src.get(si..si_end), buf.get_mut(di..di_end))
                 && sp[3] > 0
             {
-                blend_rgba_over(dp, [sp[0], sp[1], sp[2], sp[3]]);
+                blend_premul_rgba_over(dp, [sp[0], sp[1], sp[2], sp[3]]);
             }
         }
     }
+}
+
+fn blend_premul_rgba_over(dst: &mut [u8], src: [u8; 4]) {
+    let sa = u32::from(src[3]);
+    if sa == 255 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    let inv = 255 - sa;
+    dst[0] = (u32::from(src[0]) + (u32::from(dst[0]) * inv) / 255).min(255) as u8;
+    dst[1] = (u32::from(src[1]) + (u32::from(dst[1]) * inv) / 255).min(255) as u8;
+    dst[2] = (u32::from(src[2]) + (u32::from(dst[2]) * inv) / 255).min(255) as u8;
+    dst[3] = (sa + (u32::from(dst[3]) * inv) / 255).min(255) as u8;
 }
 
 fn blend_rgba_over(dst: &mut [u8], src: [u8; 4]) {

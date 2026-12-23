@@ -350,6 +350,7 @@ fn schedule_deliveries(
             id,
             delay_ms: 0,
             interval_ms: None,
+            nesting_level: 0,
             callback,
             doc_id: None,
         });

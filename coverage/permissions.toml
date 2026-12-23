@@ -1,0 +1,31 @@
+module = "permissions"
+
+[[operations]]
+id = "browser.permissions.list"
+policy = "expose"
+reason = "List site permissions configured across origins."
+
+[[operations]]
+id = "browser.permissions.inspect"
+policy = "expose"
+reason = "Inspect permission states for a specific origin."
+
+[[operations]]
+id = "browser.permissions.grant"
+policy = "restricted"
+reason = "Granting site permissions expands origin access to device or browser capabilities."
+
+[[operations]]
+id = "browser.permissions.revoke"
+policy = "restricted"
+reason = "Revoking site permissions alters origin capability grants."
+
+[[operations]]
+id = "browser.permissions.reset"
+policy = "restricted"
+reason = "Resetting site permissions modifies security prompts and grants."
+
+[[operations]]
+id = "browser.permissions.self_approve_elevated"
+policy = "human_only"
+reason = "Agents must never self-approve elevated browser permissions."

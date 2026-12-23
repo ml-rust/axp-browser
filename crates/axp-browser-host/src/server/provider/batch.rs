@@ -8,15 +8,22 @@ use crate::adapter::EngineAdapter;
 use crate::batch::{BatchStep, MAX_BATCH_STEPS, execute_bounded_batch_with_guard};
 use crate::control::InFlightOp;
 use crate::server::provider::fill_secret::resolve_batch_act_op;
+use crate::server::provider::mutation_safety::{
+    check_expected_revision, optional_bool, resolve_idempotency_key,
+};
 use crate::server::provider::observe_cache::invalidate_frame_cache;
 use crate::server::provider::schemas::{invalid_params, map_host_err, require_str, require_u64};
-use crate::server::state::{BrowserServerState, decode_hex_opaque_ref};
+use crate::server::refs::decode_hex_opaque_ref;
+use crate::server::state::BrowserServerState;
 
 pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
-    let batch_op_id = require_str(params, "batch_op_id")?;
+    let batch_op_id = resolve_idempotency_key(params, "batch_op_id")?.ok_or_else(|| {
+        invalid_params("missing or non-string field `batch_op_id` or `idempotency_key`")
+    })?;
+    let dry_run = optional_bool(params, "dry_run")?.unwrap_or(false);
     let base_op_seq = require_u64(params, "op_seq")?;
     let control_gen = require_u64(params, "control_gen")?;
     let steps_raw = params
@@ -39,7 +46,8 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
     let mut batch_profile_id: Option<String> = None;
 
     for raw_step in steps_raw {
-        let (step, tab_id, profile_id) = resolve_batch_step(state, raw_step, control_gen).await?;
+        let (step, tab_id, profile_id) =
+            resolve_batch_step(state, params, raw_step, control_gen).await?;
         if let Some(expected_profile) = batch_profile_id.as_deref() {
             if expected_profile != profile_id {
                 return Err(invalid_params(format!(
@@ -51,6 +59,18 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
         }
         step_tabs.push(tab_id);
         steps.push(step);
+    }
+
+    if dry_run {
+        return InProcessOutput::json(&json!({
+            "batch_op_id": batch_op_id,
+            "control_generation": control_gen,
+            "dry_run": true,
+            "validated_steps": steps.len(),
+            "steps": [],
+            "stopped_early": false,
+            "stop_reason": Value::Null,
+        }));
     }
 
     let profile_id = batch_profile_id.unwrap_or_else(|| state.default_profile_id().to_owned());
@@ -108,6 +128,7 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
 
 async fn resolve_batch_step<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
+    top_params: &Value,
     item: &Value,
     control_gen: u64,
 ) -> Result<(BatchStep, u64, String), AxpError> {
@@ -134,6 +155,8 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
         .subsystems()
         .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_BATCH)
         .map_err(map_host_err)?;
+    check_expected_revision(top_params, tab.mutation_seq)?;
+    check_expected_revision(item, tab.mutation_seq)?;
     state
         .validate_tab_frame_ref(
             &tab,
@@ -161,12 +184,4 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
         redact_detail,
     };
     Ok((step, tab_id, tab.profile_id))
-}
-
-fn optional_bool(item: &Value, field: &str) -> Result<Option<bool>, AxpError> {
-    match item.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(flag)) => Ok(Some(*flag)),
-        Some(_) => Err(invalid_params(format!("field `{field}` must be a boolean"))),
-    }
 }

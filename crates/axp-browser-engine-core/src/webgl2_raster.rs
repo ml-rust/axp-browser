@@ -42,20 +42,13 @@ pub(crate) fn rasterize_triangle(
     v2: Vertex,
 ) {
     let (vp_x, vp_y, vp_w, vp_h) = viewport;
-    if vp_w <= 0 || vp_h <= 0 {
+    if vp_w <= 0 || vp_h <= 0 || width == 0 || height == 0 {
         return;
     }
     let p0 = ndc_to_screen(v0.x, v0.y, vp_x, vp_y, vp_w, vp_h);
     let p1 = ndc_to_screen(v1.x, v1.y, vp_x, vp_y, vp_w, vp_h);
     let p2 = ndc_to_screen(v2.x, v2.y, vp_x, vp_y, vp_w, vp_h);
-
-    if !p0.0.is_finite()
-        || !p0.1.is_finite()
-        || !p1.0.is_finite()
-        || !p1.1.is_finite()
-        || !p2.0.is_finite()
-        || !p2.1.is_finite()
-    {
+    if !all_finite(p0, p1, p2) {
         return;
     }
 
@@ -67,44 +60,141 @@ pub(crate) fn rasterize_triangle(
     let max_x = p0.0.max(p1.0).max(p2.0).ceil().min(width as f32) as i32;
     let min_y = p0.1.min(p1.1).min(p2.1).floor().max(0.0) as i32;
     let max_y = p0.1.max(p1.1).max(p2.1).ceil().min(height as f32) as i32;
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
 
     let inv_area = 1.0 / area;
+    let dx = [
+        (p2.1 - p1.1) * inv_area,
+        (p0.1 - p2.1) * inv_area,
+        (p1.1 - p0.1) * inv_area,
+    ];
+    let dy = [
+        (p1.0 - p2.0) * inv_area,
+        (p2.0 - p0.0) * inv_area,
+        (p0.0 - p1.0) * inv_area,
+    ];
+    let start = (min_x as f32 + 0.5, min_y as f32 + 0.5);
+    let mut w_row = [
+        edge_fn(p1, p2, start) * inv_area,
+        edge_fn(p2, p0, start) * inv_area,
+        edge_fn(p0, p1, start) * inv_area,
+    ];
+    let flat_px = flat_opaque_pixel(v0, v1, v2);
+    let max_t = (max_x - min_x - 1) as f32;
+    let w_usize = width as usize;
+
     for y in min_y..max_y {
-        for x in min_x..max_x {
-            let p = (x as f32 + 0.5, y as f32 + 0.5);
-            let w0 = edge_fn(p1, p2, p) * inv_area;
-            let w1 = edge_fn(p2, p0, p) * inv_area;
-            let w2 = edge_fn(p0, p1, p) * inv_area;
-            if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
-                continue;
+        if let Some((t_lo, t_hi)) = scanline_span(w_row, dx, max_t) {
+            let x0 = (min_x + t_lo) as usize;
+            let x1 = (min_x + t_hi) as usize;
+            let row_base = (y as usize) * w_usize;
+            if let Some(px) = flat_px {
+                let start_byte = (row_base + x0) * 4;
+                let end_byte = (row_base + x1 + 1) * 4;
+                if let Some(slice) = rgba.get_mut(start_byte..end_byte) {
+                    slice.as_chunks_mut::<4>().0.fill(px);
+                }
+            } else {
+                shade_scanline_span(rgba, row_base, x0, x1, min_x, w_row, dx, v0, v1, v2);
             }
-            let r = clamp01(w0 * v0.r + w1 * v1.r + w2 * v2.r);
-            let g = clamp01(w0 * v0.g + w1 * v1.g + w2 * v2.g);
-            let b = clamp01(w0 * v0.b + w1 * v1.b + w2 * v2.b);
-            let a = clamp01(w0 * v0.a + w1 * v1.a + w2 * v2.a);
-            blend_pixel(rgba, width, height, x as u32, y as u32, [r, g, b, a]);
         }
+        w_row[0] += dy[0];
+        w_row[1] += dy[1];
+        w_row[2] += dy[2];
     }
 }
 
-fn blend_pixel(rgba: &mut [u8], width: u32, height: u32, x: u32, y: u32, color: [f32; 4]) {
-    let [r, g, b, a] = color;
-    if x >= width || y >= height {
-        return;
+#[inline]
+fn all_finite(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) -> bool {
+    p0.0.is_finite()
+        && p0.1.is_finite()
+        && p1.0.is_finite()
+        && p1.1.is_finite()
+        && p2.0.is_finite()
+        && p2.1.is_finite()
+}
+
+#[inline]
+fn flat_opaque_pixel(v0: Vertex, v1: Vertex, v2: Vertex) -> Option<[u8; 4]> {
+    if v0.a >= 1.0
+        && v1.a >= 1.0
+        && v2.a >= 1.0
+        && v0.r == v1.r
+        && v0.r == v2.r
+        && v0.g == v1.g
+        && v0.g == v2.g
+        && v0.b == v1.b
+        && v0.b == v2.b
+    {
+        Some([to_u8(v0.r), to_u8(v0.g), to_u8(v0.b), 255])
+    } else {
+        None
     }
-    let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
-    if idx + 4 > rgba.len() {
-        return;
+}
+
+#[inline]
+fn scanline_span(w: [f32; 3], dx: [f32; 3], max_t: f32) -> Option<(i32, i32)> {
+    const EPS: f32 = -1e-5;
+    let mut lo = 0.0f32;
+    let mut hi = max_t;
+    for i in 0..3 {
+        let d = dx[i];
+        if d > 0.0 {
+            lo = lo.max((EPS - w[i]) / d);
+        } else if d < 0.0 {
+            hi = hi.min((EPS - w[i]) / d);
+        } else if w[i] < EPS {
+            return None;
+        }
     }
-    let inv_a = 1.0 - a;
-    let dr = rgba[idx] as f32 / 255.0;
-    let dg = rgba[idx + 1] as f32 / 255.0;
-    let db = rgba[idx + 2] as f32 / 255.0;
-    let da = rgba[idx + 3] as f32 / 255.0;
-    rgba[idx] = to_u8(r * a + dr * inv_a);
-    rgba[idx + 1] = to_u8(g * a + dg * inv_a);
-    rgba[idx + 2] = to_u8(b * a + db * inv_a);
-    rgba[idx + 3] = to_u8(a + da * inv_a);
+    let t_lo = lo.ceil() as i32;
+    let t_hi = hi.floor() as i32;
+    (t_lo <= t_hi).then_some((t_lo, t_hi))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shade_scanline_span(
+    rgba: &mut [u8],
+    row_base: usize,
+    x0: usize,
+    x1: usize,
+    min_x: i32,
+    w_row: [f32; 3],
+    dx: [f32; 3],
+    v0: Vertex,
+    v1: Vertex,
+    v2: Vertex,
+) {
+    let t0 = (x0 as i32 - min_x) as f32;
+    let mut w0 = w_row[0] + t0 * dx[0];
+    let mut w1 = w_row[1] + t0 * dx[1];
+    let mut w2 = w_row[2] + t0 * dx[2];
+    for x in x0..=x1 {
+        let r = clamp01(w0 * v0.r + w1 * v1.r + w2 * v2.r);
+        let g = clamp01(w0 * v0.g + w1 * v1.g + w2 * v2.g);
+        let b = clamp01(w0 * v0.b + w1 * v1.b + w2 * v2.b);
+        let a = clamp01(w0 * v0.a + w1 * v1.a + w2 * v2.a);
+        let idx = (row_base + x) * 4;
+        if let Some(dst) = rgba.get_mut(idx..idx + 4) {
+            if a >= 1.0 {
+                dst[0] = to_u8(r);
+                dst[1] = to_u8(g);
+                dst[2] = to_u8(b);
+                dst[3] = 255;
+            } else {
+                let inv_a = 1.0 - a;
+                dst[0] = to_u8(r * a + (dst[0] as f32 / 255.0) * inv_a);
+                dst[1] = to_u8(g * a + (dst[1] as f32 / 255.0) * inv_a);
+                dst[2] = to_u8(b * a + (dst[2] as f32 / 255.0) * inv_a);
+                dst[3] = to_u8(a + (dst[3] as f32 / 255.0) * inv_a);
+            }
+        }
+        w0 += dx[0];
+        w1 += dx[1];
+        w2 += dx[2];
+    }
 }
 
 fn ndc_to_screen(x: f32, y: f32, vp_x: i32, vp_y: i32, vp_w: i32, vp_h: i32) -> (f32, f32) {

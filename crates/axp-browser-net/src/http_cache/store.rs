@@ -142,6 +142,7 @@ pub struct HttpCache {
     max_bytes: u64,
     total_bytes: u64,
     next_seq: u64,
+    recent_access_seqs: HashMap<String, u64>,
     temp_counter: u64,
 }
 
@@ -172,6 +173,7 @@ impl HttpCache {
             max_bytes,
             total_bytes,
             next_seq,
+            recent_access_seqs: HashMap::new(),
             temp_counter: 0,
         })
     }
@@ -188,6 +190,7 @@ impl HttpCache {
             max_bytes,
             total_bytes,
             next_seq,
+            recent_access_seqs: HashMap::new(),
             temp_counter: 0,
         })
     }
@@ -220,7 +223,7 @@ impl HttpCache {
         }
 
         let hash = key.hash_hex();
-        let Some(mut meta) = self.read_meta(&hash)? else {
+        let Some(meta) = self.read_meta(&hash)? else {
             return Ok(CacheLookup::Miss);
         };
         if !vary_matches(meta.vary.as_deref(), &meta.stored_req_headers, req_headers) {
@@ -232,10 +235,8 @@ impl HttpCache {
         };
 
         let seq = self.next_seq;
-        let next_seq = seq.saturating_add(1);
-        meta.last_access_seq = seq;
-        self.write_meta(&hash, &meta, self.total_bytes, next_seq)?;
-        self.next_seq = next_seq;
+        self.next_seq = seq.saturating_add(1);
+        self.recent_access_seqs.insert(hash, seq);
 
         let response = CachedResponse {
             status: meta.status,
@@ -320,6 +321,7 @@ impl HttpCache {
         }
         self.total_bytes = next_total;
         self.next_seq = next_seq;
+        self.recent_access_seqs.remove(&hash);
         self.evict_if_over_budget()?;
         Ok(true)
     }
@@ -372,6 +374,7 @@ impl HttpCache {
         meta.last_access_seq = seq;
         self.write_meta(&hash, &meta, self.total_bytes, next_seq)?;
         self.next_seq = next_seq;
+        self.recent_access_seqs.remove(&hash);
 
         Ok(Some(CachedResponse {
             status: meta.status,
@@ -404,6 +407,7 @@ impl HttpCache {
         write_txn.commit().map_err(map_commit_err)?;
         self.total_bytes = self.total_bytes.saturating_sub(freed);
         for (hash, _) in to_remove {
+            self.recent_access_seqs.remove(&hash);
             self.delete_body(&hash);
         }
         Ok(count)
@@ -460,6 +464,7 @@ impl HttpCache {
         }
         write_txn.commit().map_err(map_commit_err)?;
         self.total_bytes = next_total;
+        self.recent_access_seqs.remove(hash);
         self.delete_body(hash);
         Ok(())
     }
@@ -514,7 +519,14 @@ impl HttpCache {
         for item in table.iter().map_err(map_storage_err)? {
             let (k, v) = item.map_err(map_storage_err)?;
             if let Ok(meta) = serde_json::from_slice::<CacheEntryMeta>(v.value()) {
-                out.push((meta.last_access_seq, k.value().to_owned(), meta.body_len));
+                let effective_seq = self
+                    .recent_access_seqs
+                    .get(k.value())
+                    .copied()
+                    .map_or(meta.last_access_seq, |recent| {
+                        recent.max(meta.last_access_seq)
+                    });
+                out.push((effective_seq, k.value().to_owned(), meta.body_len));
             }
         }
         Ok(out)

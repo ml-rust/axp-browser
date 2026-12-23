@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
@@ -19,7 +20,7 @@ use crate::error::CoreEngineError;
 use crate::js::backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode};
 use crate::js::dom_bridge::FetchCacheKey;
 use crate::js::iframe::ChildFrameDoc;
-use crate::js::modules::ModuleFetchResponse;
+use crate::js::modules::{ImportMap, ModuleFetchResponse};
 use crate::js::realm::FrameJsRealm;
 use crate::js::realm_ops::TickOutcome;
 
@@ -48,8 +49,9 @@ pub(super) enum RealmCommand {
         limits: JsLimits,
         base_url: Option<String>,
         max_timer_delay_ms: Option<u64>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        skip_modules: bool,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
@@ -58,8 +60,9 @@ pub(super) enum RealmCommand {
         script: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
@@ -69,8 +72,9 @@ pub(super) enum RealmCommand {
         source: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
@@ -78,8 +82,8 @@ pub(super) enum RealmCommand {
         state: TurnState,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
@@ -91,8 +95,9 @@ pub(super) enum RealmCommand {
         module_entries: Vec<(String, String)>,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
@@ -101,8 +106,8 @@ pub(super) enum RealmCommand {
         advance_ms: u64,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
@@ -111,8 +116,8 @@ pub(super) enum RealmCommand {
         selector: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
@@ -126,9 +131,20 @@ pub(super) enum RealmCommand {
         key: Option<String>,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
+    },
+    RecordUserActivation {
+        now_ms: u64,
+    },
+    SetAutoplayOverride {
+        origin: String,
+        decision: axp_browser_proto::PermissionDecision,
+    },
+    ResolveGeolocation {
+        request_id: u64,
+        result: axp_browser_ipc::WireGeolocationResult,
     },
     ResetEpoch {
         new_epoch: u64,
@@ -151,7 +167,10 @@ impl RealmCommand {
             | Self::TickFrame { state, .. }
             | Self::ClickSelector { state, .. }
             | Self::DispatchDomEvent { state, .. } => Some(state),
-            Self::ResetEpoch { .. } => None,
+            Self::RecordUserActivation { .. }
+            | Self::SetAutoplayOverride { .. }
+            | Self::ResolveGeolocation { .. }
+            | Self::ResetEpoch { .. } => None,
         }
     }
 }
@@ -330,8 +349,9 @@ impl JsRealmActor {
         limits: JsLimits,
         base_url: Option<String>,
         max_timer_delay_ms: Option<u64>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        skip_modules: bool,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
@@ -340,6 +360,7 @@ impl JsRealmActor {
             limits,
             base_url,
             max_timer_delay_ms,
+            skip_modules,
             fetch_cache,
             module_sources,
             raf_mode,
@@ -356,8 +377,9 @@ impl JsRealmActor {
         script: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, Result<JsRunOutcome, CoreEngineError>) {
@@ -368,6 +390,7 @@ impl JsRealmActor {
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         });
@@ -386,8 +409,9 @@ impl JsRealmActor {
         script: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, JsRunOutcome, Result<String, CoreEngineError>) {
@@ -398,6 +422,7 @@ impl JsRealmActor {
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         });
@@ -421,7 +446,7 @@ impl JsRealmActor {
         key: Option<String>,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, Result<JsRunOutcome, CoreEngineError>) {
@@ -458,8 +483,9 @@ impl JsRealmActor {
         source: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
@@ -471,6 +497,7 @@ impl JsRealmActor {
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         });
@@ -484,8 +511,8 @@ impl JsRealmActor {
         state: TurnState,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
@@ -513,8 +540,9 @@ impl JsRealmActor {
         module_entries: Vec<(String, String)>,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
@@ -528,6 +556,7 @@ impl JsRealmActor {
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         });
@@ -542,8 +571,8 @@ impl JsRealmActor {
         advance_ms: u64,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, TickOutcome, Option<CoreEngineError>) {
@@ -576,8 +605,8 @@ impl JsRealmActor {
         selector: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        module_sources: HashMap<String, ModuleFetchResponse>,
+        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, JsRunOutcome, bool, Option<CoreEngineError>) {
@@ -592,6 +621,38 @@ impl JsRealmActor {
             farbling_seed,
         });
         (reply.state, reply.outcome, reply.clicked, reply.error)
+    }
+
+    /// Record a transient user activation timestamp in the realm's autoplay state.
+    pub(crate) fn record_user_activation(&mut self, now_ms: u64) {
+        if !self.use_thread_local && self.tx.is_none() {
+            return;
+        }
+        let _ = self.send_or_run(RealmCommand::RecordUserActivation { now_ms });
+    }
+
+    /// Set or replace the autoplay permission override for `origin` in the realm.
+    pub(crate) fn set_autoplay_override(
+        &mut self,
+        origin: String,
+        decision: axp_browser_proto::PermissionDecision,
+    ) {
+        if !self.use_thread_local && self.tx.is_none() {
+            return;
+        }
+        let _ = self.send_or_run(RealmCommand::SetAutoplayOverride { origin, decision });
+    }
+
+    /// Resolve a pending geolocation callback in the realm with a host IPC result.
+    pub(crate) fn resolve_geolocation(
+        &mut self,
+        request_id: u64,
+        result: axp_browser_ipc::WireGeolocationResult,
+    ) {
+        if !self.use_thread_local && self.tx.is_none() {
+            return;
+        }
+        let _ = self.send_or_run(RealmCommand::ResolveGeolocation { request_id, result });
     }
 
     /// Reset the realm context for `new_epoch`, clearing all globals and listeners.

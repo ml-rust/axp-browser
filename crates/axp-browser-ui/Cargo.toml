@@ -1,0 +1,20 @@
+[package]
+name = "axp-browser-ui"
+description = "Window-independent UI layout, control tree, commands, input events, and AccessKit projection for axp-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+accesskit = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

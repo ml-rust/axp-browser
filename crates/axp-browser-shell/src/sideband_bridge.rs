@@ -1,18 +1,19 @@
 //! Background Tokio bridge connecting the `winit` desktop shell to a host presentation sideband.
 
 use std::net::SocketAddr;
-#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use axp_browser_present::{
-    DamageRect, TcpSidebandClient, TcpSidebandReader, TcpSidebandWriter, ViewerInputEvent,
-    validate_canvas_budget,
+    DamageRect, TcpSidebandClient, TcpSidebandPacket, TcpSidebandReader, TcpSidebandWriter,
+    ViewerInputEvent, validate_canvas_budget,
 };
 #[cfg(target_os = "linux")]
-use axp_browser_present::{SealedMemfdMap, SidebandClient, SidebandReader, SidebandWriter};
-use axp_browser_proto::DevToolsSnapshot;
+use axp_browser_present::{
+    SealedMemfdMap, SidebandClient, SidebandReader, SidebandReceivedPacket, SidebandWriter,
+};
+use axp_browser_proto::{DevToolsSnapshot, HostEvent};
 #[cfg(target_os = "linux")]
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
@@ -54,6 +55,15 @@ pub enum ShellUserEvent {
         rgba: Vec<u8>,
         /// Optional live DevTools snapshot associated with this frame.
         devtools: Option<Box<DevToolsSnapshot>>,
+    },
+    /// A structured host event received over the sideband without a frame payload.
+    HostEvent(HostEvent),
+    /// Result of an asynchronous native file dialog request.
+    FileDialogResult {
+        /// Identifier matching the originating file dialog request.
+        request_id: u64,
+        /// Selected file path, or `None` if canceled.
+        path: Option<PathBuf>,
     },
     /// The sideband connection closed or encountered an unrecoverable error.
     Disconnected(String),
@@ -174,45 +184,57 @@ impl ConnectedWriter {
     }
 }
 
+enum ReceivedPacket {
+    Frame {
+        frame_id: u64,
+        event: ShellUserEvent,
+    },
+    Event(HostEvent),
+}
+
 impl ConnectedReader {
-    async fn recv_frame(&mut self) -> Result<(u64, ShellUserEvent), String> {
+    async fn recv_packet(&mut self) -> Result<ReceivedPacket, String> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Unix(reader) => {
-                let (meta, fd) = reader.recv_frame().await.map_err(|e| e.to_string())?;
-                let expected = validate_canvas_budget(meta.width, meta.height)
-                    .map_err(|err| format!("invalid frame dimensions: {err}"))?;
-                let expected_len = usize::try_from(expected)
-                    .map_err(|_| "frame byte length overflow".to_owned())?;
-                let mapped = SealedMemfdMap::from_fd(fd, expected_len)
-                    .map_err(|err| format!("memfd map failed: {err}"))?;
-                let rgba = mapped.as_slice().to_vec();
-                Ok((
-                    meta.frame_id,
-                    ShellUserEvent::Frame {
-                        width: meta.width,
-                        height: meta.height,
-                        damage: meta.damage,
-                        rgba,
-                        devtools: meta.devtools.map(Box::new),
-                    },
-                ))
-            }
-            Self::Tcp(reader) => {
-                let (meta, rgba) = reader.recv_frame().await.map_err(|e| e.to_string())?;
-                let _ = validate_canvas_budget(meta.width, meta.height)
-                    .map_err(|err| format!("invalid frame dimensions: {err}"))?;
-                Ok((
-                    meta.frame_id,
-                    ShellUserEvent::Frame {
-                        width: meta.width,
-                        height: meta.height,
-                        damage: meta.damage,
-                        rgba,
-                        devtools: meta.devtools.map(Box::new),
-                    },
-                ))
-            }
+            Self::Unix(reader) => match reader.recv_packet().await.map_err(|e| e.to_string())? {
+                SidebandReceivedPacket::Frame(meta, fd) => {
+                    let expected = validate_canvas_budget(meta.width, meta.height)
+                        .map_err(|err| format!("invalid frame dimensions: {err}"))?;
+                    let expected_len = usize::try_from(expected)
+                        .map_err(|_| "frame byte length overflow".to_owned())?;
+                    let mapped = SealedMemfdMap::from_fd(fd, expected_len)
+                        .map_err(|err| format!("memfd map failed: {err}"))?;
+                    let rgba = mapped.as_slice().to_vec();
+                    Ok(ReceivedPacket::Frame {
+                        frame_id: meta.frame_id,
+                        event: ShellUserEvent::Frame {
+                            width: meta.width,
+                            height: meta.height,
+                            damage: meta.damage,
+                            rgba,
+                            devtools: meta.devtools.map(Box::new),
+                        },
+                    })
+                }
+                SidebandReceivedPacket::Event(event) => Ok(ReceivedPacket::Event(event)),
+            },
+            Self::Tcp(reader) => match reader.recv_packet().await.map_err(|e| e.to_string())? {
+                TcpSidebandPacket::Frame(meta, rgba) => {
+                    let _ = validate_canvas_budget(meta.width, meta.height)
+                        .map_err(|err| format!("invalid frame dimensions: {err}"))?;
+                    Ok(ReceivedPacket::Frame {
+                        frame_id: meta.frame_id,
+                        event: ShellUserEvent::Frame {
+                            width: meta.width,
+                            height: meta.height,
+                            damage: meta.damage,
+                            rgba,
+                            devtools: meta.devtools.map(Box::new),
+                        },
+                    })
+                }
+                TcpSidebandPacket::Event(event) => Ok(ReceivedPacket::Event(event)),
+            },
         }
     }
 }
@@ -309,13 +331,13 @@ async fn bridge_loop(
             if *reader_shutdown.borrow() {
                 return Ok(());
             }
-            let frame_res = tokio::select! {
+            let packet_res = tokio::select! {
                 biased;
                 _ = reader_shutdown.changed() => return Ok(()),
-                res = reader.recv_frame() => res,
+                res = reader.recv_packet() => res,
             };
-            match frame_res {
-                Ok((frame_id, event)) => {
+            match packet_res {
+                Ok(ReceivedPacket::Frame { frame_id, event }) => {
                     if proxy.send_event(event).is_err() {
                         let _ = reader_shutdown_tx.send(true);
                         return Ok(());
@@ -325,12 +347,18 @@ async fn bridge_loop(
                         return Ok(());
                     }
                 }
+                Ok(ReceivedPacket::Event(ev)) => {
+                    if proxy.send_event(ShellUserEvent::HostEvent(ev)).is_err() {
+                        let _ = reader_shutdown_tx.send(true);
+                        return Ok(());
+                    }
+                }
                 Err(err) => {
                     if *reader_shutdown.borrow() {
                         return Ok(());
                     }
                     let _ = reader_shutdown_tx.send(true);
-                    return Err(format!("sideband recv_frame failed: {err}"));
+                    return Err(format!("sideband recv_packet failed: {err}"));
                 }
             }
         }

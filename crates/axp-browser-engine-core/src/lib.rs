@@ -4,6 +4,7 @@ mod canvas2d;
 mod css;
 mod dom;
 mod dom_offsets;
+mod dom_ops;
 mod engine;
 mod error;
 mod font_face;
@@ -34,14 +35,14 @@ pub use canvas2d::{
     MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES,
 };
 pub use css::{
-    AlignItems, BoxEdges, Color, ColorScheme, ComputedStyle, ContainerQuery, ContainerSize,
-    Display, FlexDirection, FlexWrap, GridLine, GridPlacement, GridTrack, GridTracks,
-    ImageSetCandidate, ImportRule, JustifyContent, Length, MAX_GRID_TRACKS, MediaEnv, Position,
-    PropertyRegistry, PropertySyntax, RegisteredProperty, SafeAreaInsets, ScopeRule, StyleMap,
-    Visibility, compute_styles, compute_styles_with_cosmetic, compute_styles_with_media,
-    eval_container_query, eval_supports_query, parse_container_prelude, parse_image_set,
-    parse_import_rule, parse_scope_prelude, resolve_env_references, resolve_image_set,
-    validate_syntax_value,
+    AlignItems, BoxEdges, Color, ColorScheme, CompiledStylesheet, ComputedStyle, ContainerQuery,
+    ContainerSize, Cursor, Display, FlexDirection, FlexWrap, Float, GridLine, GridPlacement,
+    GridTrack, GridTracks, ImageSetCandidate, ImportRule, JustifyContent, Length, MAX_GRID_TRACKS,
+    MediaEnv, Position, PropertyRegistry, PropertySyntax, RegisteredProperty, SafeAreaInsets,
+    ScopeRule, StyleMap, TextTransform, Visibility, WhiteSpace, compute_single_element_style,
+    compute_styles, compute_styles_with_cosmetic, compute_styles_with_media, eval_container_query,
+    eval_supports_query, parse_container_prelude, parse_image_set, parse_import_rule,
+    parse_scope_prelude, resolve_env_references, resolve_image_set, validate_syntax_value,
 };
 pub use dom::{
     HTML_CHUNK_BYTES, NO_NODE, NodeKind, NodeSlot, ShadowMode, ShadowRootMeta, SlabDom,
@@ -65,11 +66,13 @@ pub use images::{
     decode_image_rgba, probe_image_dimensions,
 };
 pub use js::{
-    EcmarDomOutcome, EcmarEvalReport, FarblingSeed, FrameJsRealm, ImportMap, IsolatedWorldOutcome,
-    JsEngineKind, JsLimits, JsPendingFetch, JsRunOutcome, MAX_DOM_MUTATIONS, MAX_MODULES,
-    MAX_TEXT_BYTES, MapModuleFetcher, ModuleFetchResponse, ModuleFetcher, RafMode, WatchdogTimer,
-    eval_with_ecmar, execute_document_scripts, execute_document_scripts_with_modules,
-    execute_dom_script_with_ecmar, execute_isolated_content_scripts, same_origin_or_cors,
+    AutoplayDecision, AutoplayState, EcmarDomOutcome, EcmarEvalReport, FarblingSeed, FrameJsRealm,
+    ImportMap, IsolatedWorldOutcome, JsEngineKind, JsLimits, JsPendingFetch, JsRunOutcome,
+    MAX_BLOCKED_NOTICES, MAX_DOM_MUTATIONS, MAX_GEOLOCATION_WATCHES, MAX_MODULES, MAX_TEXT_BYTES,
+    MapModuleFetcher, ModuleFetchResponse, ModuleFetcher, RafMode, USER_ACTIVATION_WINDOW_MS,
+    WatchdogTimer, eval_with_ecmar, evaluate_autoplay, execute_document_scripts,
+    execute_document_scripts_with_modules, execute_dom_script_with_ecmar,
+    execute_isolated_content_scripts, has_transient_user_activation, same_origin_or_cors,
 };
 pub use layout::{
     BoxPaintEffects, ClientMetrics, HitLayer, HitTestOutcome, LayoutBox, LayoutTree, OffsetMetrics,

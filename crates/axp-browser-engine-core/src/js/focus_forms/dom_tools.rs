@@ -6,9 +6,11 @@ use std::cell::RefCell;
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use super::forms::attach_range_rect_methods;
-use crate::dom::{NO_NODE, NodeKind, SlabDom};
+use super::node_iterator::{document_create_node_iterator, xml_serializer_ctor};
+use crate::dom::{NO_NODE, NodeKind};
 use crate::js::dom_ranges::{
-    RangeInner, clamp_node_offset, document_create_range, make_range_object, parse_offset_arg,
+    RangeInner, clamp_node_offset, document_create_range, make_range_object, node_handle_to_js,
+    parse_offset_arg,
 };
 use crate::js::ecmar_rt::{
     alloc_object, arg, define_accessor, define_method, define_readonly_prop, dom_exception,
@@ -20,17 +22,18 @@ use crate::js::element::{
 };
 use crate::js::iframe::{DocumentHandle, with_doc_dom};
 
-const MAX_WALKER_STEPS: usize = 65_536;
-const MAX_SERIALIZE_DEPTH: usize = 128;
-const MAX_SERIALIZE_NODES: usize = 16_384;
-const MAX_ANCESTOR_HOPS: usize = 512;
+pub(super) const MAX_WALKER_STEPS: usize = 65_536;
+pub(super) const MAX_ANCESTOR_HOPS: usize = 512;
 const SELECTION_ROOT_GLOBAL: &str = "__axp_selection_root";
 
-const SHOW_ALL: u32 = 0xFFFF_FFFF;
+pub(super) const SHOW_ALL: u32 = 0xFFFF_FFFF;
 const SHOW_ELEMENT: u32 = 0x1;
 const SHOW_TEXT: u32 = 0x4;
 const SHOW_COMMENT: u32 = 0x80;
-const FILTER_ACCEPT: u8 = 1;
+const SHOW_DOCUMENT: u32 = 0x100;
+const SHOW_DOCUMENT_TYPE: u32 = 0x200;
+const SHOW_DOCUMENT_FRAGMENT: u32 = 0x400;
+pub(super) const FILTER_ACCEPT: u8 = 1;
 const FILTER_REJECT: u8 = 2;
 const FILTER_SKIP: u8 = 3;
 
@@ -57,11 +60,12 @@ impl HostData for TreeWalkerState {
 
 fn node_show_mask(kind: &NodeKind) -> u32 {
     match kind {
+        NodeKind::Element { tag } if tag == "#fragment" => SHOW_DOCUMENT_FRAGMENT,
         NodeKind::Element { .. } => SHOW_ELEMENT,
         NodeKind::Text(_) => SHOW_TEXT,
         NodeKind::Comment(_) => SHOW_COMMENT,
-        NodeKind::Document => 0x100,
-        NodeKind::ShadowRoot(_) => 0x200,
+        NodeKind::Document => SHOW_DOCUMENT,
+        NodeKind::ShadowRoot(_) => SHOW_DOCUMENT_FRAGMENT,
     }
 }
 
@@ -74,7 +78,7 @@ fn is_callable(val: JsValue) -> bool {
     })
 }
 
-fn walker_accepts(
+pub(super) fn walker_accepts(
     vm: &mut Vm,
     what_to_show: u32,
     filter: JsValue,
@@ -95,15 +99,16 @@ fn walker_accepts(
     let Some(fh) = filter.as_handle() else {
         return Ok(FILTER_ACCEPT);
     };
-    let node_val = JsValue::from_handle(make_element_object(candidate.clone(), vm)?);
+    let node_val = node_handle_to_js(vm, candidate.clone())?;
     let res = if is_callable(filter) {
         vm.call_value(filter, js_undef(), &[node_val])?
-    } else if let Ok(accept_fn) = get_prop(vm, fh, "acceptNode")
-        && is_callable(accept_fn)
-    {
-        vm.call_value(accept_fn, filter, &[node_val])?
     } else {
-        return Ok(FILTER_ACCEPT);
+        let accept_fn = get_prop(vm, fh, "acceptNode")?;
+        if is_callable(accept_fn) {
+            vm.call_value(accept_fn, filter, &[node_val])?
+        } else {
+            return Ok(FILTER_ACCEPT);
+        }
     };
     Ok(match vm.to_number(res) as i32 {
         1 => FILTER_ACCEPT,
@@ -141,7 +146,7 @@ fn walker_get_current(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
     }
 }
 
-fn read_node_or_doc_handle(vm: &Vm, val: JsValue) -> Option<ElementHandle> {
+pub(super) fn read_node_or_doc_handle(vm: &Vm, val: JsValue) -> Option<ElementHandle> {
     if let Some(h) = read_handle_from_value(vm, val) {
         return Some(h);
     }
@@ -248,6 +253,45 @@ fn walker_next_node(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
     Ok(js_null())
 }
 
+fn node_edge_child(
+    vm: &Vm,
+    node: &ElementHandle,
+    first: bool,
+) -> EcmaResult<Option<ElementHandle>> {
+    with_doc_dom(vm, node.doc_id, |state| {
+        let children = &state.dom.get(node.slot)?.children;
+        let c = if first {
+            children.first().copied()?
+        } else {
+            children.last().copied()?
+        };
+        let g = state.dom.get(c)?.generation;
+        Some(ElementHandle {
+            slot: c,
+            generation: g,
+            doc_id: node.doc_id,
+        })
+    })
+}
+
+fn node_prev_sibling(vm: &Vm, node: &ElementHandle) -> EcmaResult<Option<ElementHandle>> {
+    with_doc_dom(vm, node.doc_id, |state| {
+        let parent = state.dom.get(node.slot)?.parent;
+        if parent == NO_NODE {
+            return None;
+        }
+        let pslot = state.dom.get(parent)?;
+        let pos = pslot.children.iter().position(|&c| c == node.slot)?;
+        let prev = *pslot.children.get(pos.checked_sub(1)?)?;
+        let g = state.dom.get(prev)?.generation;
+        Some(ElementHandle {
+            slot: prev,
+            generation: g,
+            doc_id: node.doc_id,
+        })
+    })
+}
+
 fn walker_prev_node(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (Some(root), Some(mut node), what_to_show, filter) = read_walker_meta(vm, this)? else {
         return Ok(js_null());
@@ -256,44 +300,46 @@ fn walker_prev_node(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         if node == root {
             return Ok(js_null());
         }
-        let next = with_doc_dom(vm, node.doc_id, |state| {
-            let parent = state.dom.get(node.slot)?.parent;
-            if parent == NO_NODE {
+        let mut sibling = node_prev_sibling(vm, &node)?;
+        while let Some(sib) = sibling {
+            node = sib;
+            let mut result = walker_accepts(vm, what_to_show, filter, &node)?;
+            while result != FILTER_REJECT
+                && let Some(last) = node_edge_child(vm, &node, false)?
+            {
+                node = last;
+                result = walker_accepts(vm, what_to_show, filter, &node)?;
+            }
+            if result == FILTER_ACCEPT {
+                set_walker_current(vm, this, node.clone())?;
+                return node_handle_to_js(vm, node);
+            }
+            sibling = node_prev_sibling(vm, &node)?;
+        }
+        if node == root {
+            return Ok(js_null());
+        }
+        let parent = with_doc_dom(vm, node.doc_id, |state| {
+            let p = state.dom.get(node.slot)?.parent;
+            if p == NO_NODE {
                 return None;
             }
-            let pslot = state.dom.get(parent)?;
-            let pos = pslot.children.iter().position(|&c| c == node.slot)?;
-            if pos == 0 {
-                return Some(ElementHandle {
-                    slot: parent,
-                    generation: pslot.generation,
-                    doc_id: node.doc_id,
-                });
-            }
-            let mut cur = pslot.children[pos - 1];
-            for _ in 0..MAX_ANCESTOR_HOPS {
-                match state.dom.get(cur)?.children.last().copied() {
-                    Some(c) => cur = c,
-                    None => break,
-                }
-            }
-            let g = state.dom.get(cur)?.generation;
             Some(ElementHandle {
-                slot: cur,
-                generation: g,
+                slot: p,
+                generation: state.dom.get(p)?.generation,
                 doc_id: node.doc_id,
             })
         })?;
-        let Some(cand) = next else {
+        let Some(p) = parent else {
             return Ok(js_null());
         };
-        node = cand;
+        node = p;
         if node == root {
             return Ok(js_null());
         }
         if walker_accepts(vm, what_to_show, filter, &node)? == FILTER_ACCEPT {
             set_walker_current(vm, this, node.clone())?;
-            return Ok(JsValue::from_handle(make_element_object(node, vm)?));
+            return node_handle_to_js(vm, node);
         }
     }
     Ok(js_null())
@@ -473,8 +519,8 @@ pub(crate) fn document_create_tree_walker(
 }
 
 #[derive(Default)]
-struct SelectionState {
-    ranges: Vec<JsValue>,
+pub(super) struct SelectionState {
+    pub(super) ranges: Vec<JsValue>,
 }
 
 impl HostData for SelectionState {
@@ -494,7 +540,7 @@ impl HostData for SelectionState {
 }
 
 #[derive(Clone, Copy)]
-struct SelectionRoot(Handle);
+pub(super) struct SelectionRoot(pub(super) Handle);
 
 fn ensure_selection_root(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = get_vm_data::<SelectionRoot>(vm) {
@@ -648,93 +694,6 @@ pub(crate) fn get_selection(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> E
     Ok(JsValue::from_handle(obj))
 }
 
-fn escape_xml(input: &str, attr: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' if attr => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn serialize_node(dom: &SlabDom, slot: u32, out: &mut String, depth: usize, visited: &mut usize) {
-    if depth > MAX_SERIALIZE_DEPTH || *visited >= MAX_SERIALIZE_NODES {
-        return;
-    }
-    let Some(node) = dom.get(slot) else {
-        return;
-    };
-    *visited = visited.saturating_add(1);
-    match &node.kind {
-        NodeKind::Text(t) => out.push_str(&escape_xml(t, false)),
-        NodeKind::Comment(c) => {
-            out.push_str("<!--");
-            out.push_str(c);
-            out.push_str("-->");
-        }
-        NodeKind::Document | NodeKind::ShadowRoot(_) => {
-            for &child in &node.children {
-                serialize_node(dom, child, out, depth.saturating_add(1), visited);
-            }
-        }
-        NodeKind::Element { tag } if tag == "#fragment" => {
-            for &child in &node.children {
-                serialize_node(dom, child, out, depth.saturating_add(1), visited);
-            }
-        }
-        NodeKind::Element { tag } => {
-            out.push('<');
-            out.push_str(tag);
-            for (k, v) in &node.attrs {
-                out.push(' ');
-                out.push_str(k);
-                out.push_str("=\"");
-                out.push_str(&escape_xml(v, true));
-                out.push('"');
-            }
-            if node.children.is_empty() {
-                out.push_str("/>");
-            } else {
-                out.push('>');
-                for &child in &node.children {
-                    serialize_node(dom, child, out, depth.saturating_add(1), visited);
-                }
-                out.push_str("</");
-                out.push_str(tag);
-                out.push('>');
-            }
-        }
-    }
-}
-
-fn xml_serialize_to_string(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = read_handle_from_value(vm, arg(args, 0))
-        .ok_or_else(|| type_error("serializeToString requires a DOM node"))?;
-    let serialized = with_doc_dom(vm, handle.doc_id, |state| {
-        let mut out = String::new();
-        let mut visited = 0usize;
-        serialize_node(&state.dom, handle.slot, &mut out, 0, &mut visited);
-        out
-    })?;
-    js_str(vm, &serialized)
-}
-
-fn xml_serializer_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let obj = alloc_object(vm)?;
-    define_method(
-        vm,
-        obj,
-        "serializeToString",
-        Box::new(xml_serialize_to_string),
-    )?;
-    Ok(JsValue::from_handle(obj))
-}
-
 fn range_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let obj = make_range_object(vm, RangeInner::default())?;
     attach_range_rect_methods(vm, obj)?;
@@ -754,7 +713,11 @@ pub(crate) fn install_dom_ranges_globals(
         ),
         ("XMLSerializer", xml_serializer_ctor),
     ] {
-        let (c, _) = vm.create_constructor(Box::new(ctor_fn))?;
+        let (c, proto) = vm.create_constructor(Box::new(ctor_fn))?;
+        if name == "Range" {
+            super::range_ops::install_range_constants(vm, c)?;
+            super::range_ops::install_range_constants(vm, proto)?;
+        }
         let val = JsValue::from_handle(c);
         set_prop(vm, window, name, val)?;
         vm.set_global(name, val);
@@ -765,6 +728,9 @@ pub(crate) fn install_dom_ranges_globals(
         ("SHOW_ELEMENT", f64::from(SHOW_ELEMENT)),
         ("SHOW_TEXT", f64::from(SHOW_TEXT)),
         ("SHOW_COMMENT", f64::from(SHOW_COMMENT)),
+        ("SHOW_DOCUMENT", f64::from(SHOW_DOCUMENT)),
+        ("SHOW_DOCUMENT_TYPE", f64::from(SHOW_DOCUMENT_TYPE)),
+        ("SHOW_DOCUMENT_FRAGMENT", f64::from(SHOW_DOCUMENT_FRAGMENT)),
         ("FILTER_ACCEPT", f64::from(FILTER_ACCEPT)),
         ("FILTER_REJECT", f64::from(FILTER_REJECT)),
         ("FILTER_SKIP", f64::from(FILTER_SKIP)),
@@ -786,6 +752,12 @@ pub(crate) fn install_dom_ranges_globals(
         doc,
         "createTreeWalker",
         Box::new(document_create_tree_walker),
+    )?;
+    define_method(
+        vm,
+        doc,
+        "createNodeIterator",
+        Box::new(document_create_node_iterator),
     )?;
     Ok(())
 }

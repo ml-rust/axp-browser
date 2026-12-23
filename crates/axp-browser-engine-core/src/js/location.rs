@@ -1,15 +1,18 @@
 //! Full `window.location` object backed by `url::Url` parsing over frame URL state.
 
-use ecmar::{EcmaResult, Handle, JsValue, Vm};
+use std::any::Any;
+
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use url::Url;
 
 use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
-    get_vm_data_mut, js_str, js_undef, set_prop, set_vm_data,
+    get_vm_data, js_str, js_undef, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, make_element_object};
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{child_window_store, read_doc_id, with_doc_dom};
 
 /// Register `location` on `window` and global scope.
@@ -212,7 +215,8 @@ pub(crate) fn document_get_location(
 
 /// Register the global `DOMParser` constructor on `window` and global scope.
 pub(crate) fn install_dom_parser_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
-    let ctor = vm.alloc_host_method(Box::new(dom_parser_ctor))?;
+    let (ctor_h, _proto) = vm.create_constructor(Box::new(dom_parser_ctor))?;
+    let ctor = JsValue::from_handle(ctor_h);
     set_prop(vm, window_obj, "DOMParser", ctor)?;
     vm.set_global("DOMParser", ctor);
     Ok(())
@@ -296,14 +300,46 @@ fn dom_parser_parse_from_string(
     Ok(JsValue::from_handle(doc_obj))
 }
 
+const POST_MESSAGE_QUEUE_GLOBAL: &str = "__axp_post_message_queue";
+
 #[derive(Default)]
 struct PostMessageQueue {
     entries: Vec<(JsValue, String)>,
 }
 
+impl HostData for PostMessageQueue {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for &(data, _) in &self.entries {
+            visitor(data);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PostMessageQueueRoot(Handle);
+
+fn ensure_post_message_queue(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<PostMessageQueueRoot>(vm).copied() {
+        return Ok(root.0);
+    }
+    let holder = vm.heap.alloc_object(None)?;
+    vm.set_host_data(holder, Box::new(PostMessageQueue::default()))?;
+    vm.set_global(POST_MESSAGE_QUEUE_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, PostMessageQueueRoot(holder));
+    Ok(holder)
+}
+
 /// Install the realm-scoped `window.postMessage` queue.
 pub(crate) fn install_post_message_queue(vm: &mut Vm) {
-    set_vm_data(vm, PostMessageQueue::default());
+    let _ = ensure_post_message_queue(vm);
 }
 
 fn deliver_next_post_message(
@@ -311,26 +347,37 @@ fn deliver_next_post_message(
     _this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let next = {
-        let Some(store) = get_vm_data_mut::<PostMessageQueue>(vm) else {
-            return Ok(js_undef());
-        };
-        if store.entries.is_empty() {
-            return Ok(js_undef());
-        }
-        store.entries.remove(0)
+    let next = get_vm_data::<PostMessageQueueRoot>(vm)
+        .copied()
+        .and_then(|root| vm.host_data_mut::<PostMessageQueue>(root.0))
+        .and_then(|store| {
+            if store.entries.is_empty() {
+                None
+            } else {
+                Some(store.entries.remove(0))
+            }
+        });
+    let Some((data, origin)) = next else {
+        return Ok(js_undef());
     };
-    let (data, origin) = next;
-    let source = vm.get_global("window").unwrap_or_else(JsValue::undefined);
-    let ev = alloc_object(vm)?;
-    let ev_type = js_str(vm, "message")?;
-    let origin_val = js_str(vm, &origin)?;
-    define_readonly_prop(vm, ev, "type", ev_type)?;
-    define_readonly_prop(vm, ev, "data", data)?;
-    define_readonly_prop(vm, ev, "origin", origin_val)?;
-    define_readonly_prop(vm, ev, "source", source)?;
-    dispatch_window_event_obj(vm, "message", JsValue::from_handle(ev))?;
-    Ok(js_undef())
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, data);
+    let res = (|| -> EcmaResult<JsValue> {
+        let source = vm.get_global("window").unwrap_or_else(JsValue::undefined);
+        let ev = alloc_object(vm)?;
+        let ev_val = JsValue::from_handle(ev);
+        push_gc_root(vm, ev_val);
+        let ev_type = js_str(vm, "message")?;
+        let origin_val = js_str(vm, &origin)?;
+        define_readonly_prop(vm, ev, "type", ev_type)?;
+        define_readonly_prop(vm, ev, "data", data)?;
+        define_readonly_prop(vm, ev, "origin", origin_val)?;
+        define_readonly_prop(vm, ev, "source", source)?;
+        dispatch_window_event_obj(vm, "message", ev_val)?;
+        Ok(js_undef())
+    })();
+    restore_gc_roots(vm, mark);
+    res
 }
 
 /// Native `window.postMessage(data, targetOrigin)` scheduling async message delivery.
@@ -343,7 +390,8 @@ pub(crate) fn window_post_message(
     let current = current_url_string(vm)?;
     let origin = Url::parse(&current)
         .map_or_else(|_| "null".to_owned(), |u| u.origin().ascii_serialization());
-    if let Some(store) = get_vm_data_mut::<PostMessageQueue>(vm) {
+    let root = ensure_post_message_queue(vm)?;
+    if let Some(store) = vm.host_data_mut::<PostMessageQueue>(root) {
         store.entries.push((data, origin));
     }
     let cb = vm.alloc_host_method(Box::new(deliver_next_post_message))?;

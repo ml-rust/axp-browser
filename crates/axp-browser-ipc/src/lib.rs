@@ -11,6 +11,7 @@ mod inherit;
 mod input_wire;
 mod limits;
 mod messages;
+mod messages_permissions;
 mod patch_limits;
 #[cfg(unix)]
 mod poll;
@@ -47,16 +48,20 @@ pub use limits::{
     MAX_FDS_PER_MSG, MAX_FRAME_BYTES, MAX_NODES_PER_PATCH, MAX_TREE_DEPTH,
 };
 pub use messages::{
-    ArchivedHostToRenderer, ArchivedRendererToHost, ArchivedWireActionOp,
-    ArchivedWireCredentialsMode, ArchivedWireDialogEvent, ArchivedWireDialogKind,
-    ArchivedWireGeometryScrollDelta, ArchivedWireNodeEntry, ArchivedWireNodeRef,
-    ArchivedWireObservation, ArchivedWireProjectionPatch, ArchivedWireRect, ArchivedWireRequest,
-    ArchivedWireResponse, ArchivedWireSubresourceHint, ArchivedWireSubresourceKind, HostToRenderer,
+    ArchivedHostToRenderer, ArchivedRendererToHost, ArchivedWireActionOp, ArchivedWireDialogEvent,
+    ArchivedWireDialogKind, ArchivedWireGeometryScrollDelta, ArchivedWireNodeEntry,
+    ArchivedWireNodeRef, ArchivedWireObservation, ArchivedWireProjectionPatch, ArchivedWireRect,
+    ArchivedWireRequest, ArchivedWireResponse, ArchivedWireSubresourceHint, HostToRenderer,
     MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_CHUNK_BYTES, MAX_SUBRESOURCE_CREDITS,
     MAX_SUBRESOURCE_HINTS, MAX_UPLOAD_FILE_BYTES, NO_PARENT_SLOT, RendererToHost, WireActionOp,
-    WireCredentialsMode, WireDialogEvent, WireDialogKind, WireGeometryScrollDelta, WireNodeEntry,
-    WireNodeRef, WireObservation, WireProjectionPatch, WireRect, WireRequest, WireResponse,
-    WireSubresourceHint, WireSubresourceKind, fnv1a_64_hex,
+    WireDialogEvent, WireDialogKind, WireGeometryScrollDelta, WireNodeEntry, WireNodeRef,
+    WireObservation, WireProjectionPatch, WireRect, WireRequest, WireResponse, WireSubresourceHint,
+    fnv1a_64_hex,
+};
+pub use messages_permissions::{
+    ArchivedWireCredentialsMode, ArchivedWireGeolocationResult, ArchivedWirePermissionDecision,
+    ArchivedWirePermissionKind, ArchivedWireSubresourceKind, WireCredentialsMode,
+    WireGeolocationResult, WirePermissionDecision, WirePermissionKind, WireSubresourceKind,
 };
 pub use patch_limits::check_patch_limits;
 #[cfg(unix)]

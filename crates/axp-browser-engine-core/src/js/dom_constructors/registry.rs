@@ -26,7 +26,7 @@ const MAX_CE_TREE_NODES: usize = 16_384;
 const CE_ROOTS_GLOBAL: &str = "__axp_custom_element_roots";
 
 /// Native constructor for `HTMLElement`, supporting both element upgrades and direct subclass `new`.
-pub(super) fn html_element_ctor(
+pub(crate) fn html_element_ctor(
     vm: &mut Vm,
     this: JsValue,
     _args: &[JsValue],
@@ -196,10 +196,33 @@ struct CustomElementRegistry {
 /// Clear custom element definitions, pending promises, and upgrade marks for `doc_id`.
 pub(crate) fn clear_doc_custom_elements(vm: &mut Vm, doc_id: u32) {
     let target = Some(doc_id);
-    if let Some(reg) = get_vm_data_mut::<CustomElementRegistry>(vm) {
+    let sync = if let Some(reg) = get_vm_data_mut::<CustomElementRegistry>(vm) {
+        let before = reg.definitions.len() + reg.pending.len();
         reg.definitions.retain(|(d, _), _| *d != target);
         reg.pending.retain(|(d, _), _| *d != target);
         reg.upgraded.retain(|(d, _, _)| *d != target);
+        if reg.definitions.len() + reg.pending.len() == before {
+            None
+        } else {
+            reg.gc_root.map(|root| {
+                let mut vals = Vec::with_capacity(reg.definitions.len() + reg.pending.len() * 2);
+                vals.extend(reg.definitions.values().copied());
+                for list in reg.pending.values() {
+                    for &(promise, resolve) in list {
+                        vals.push(JsValue::from_handle(promise));
+                        vals.push(resolve);
+                    }
+                }
+                (root, vals)
+            })
+        }
+    } else {
+        None
+    };
+    if let Some((root, vals)) = sync
+        && let Some(roots) = vm.host_data_mut::<CustomElementGcRoots>(root)
+    {
+        roots.values = vals;
     }
 }
 
@@ -289,6 +312,22 @@ fn invoke_connected_callback(vm: &mut Vm, el_obj: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
+fn construct_custom_element(vm: &mut Vm, ctor: JsValue, el_obj: Handle) -> EcmaResult<JsValue> {
+    if let Some(reflect_val) = vm.get_global("Reflect")
+        && let Some(reflect_h) = reflect_val.as_handle()
+        && let Ok(construct_fn) = get_prop(vm, reflect_h, "construct")
+        && is_callable(construct_fn)
+    {
+        let empty = alloc_array(vm, Vec::new())?;
+        return vm.call_value(
+            construct_fn,
+            reflect_val,
+            &[ctor, JsValue::from_handle(empty)],
+        );
+    }
+    vm.call_value(ctor, JsValue::from_handle(el_obj), &[])
+}
+
 fn upgrade_element_handle(
     vm: &mut Vm,
     handle: ElementHandle,
@@ -308,7 +347,7 @@ fn upgrade_element_handle(
         reg.upgraded.insert(key);
         reg.upgrade_stack.push(el_obj);
     }
-    let call_res = vm.call_value(ctor, JsValue::from_handle(el_obj), &[]);
+    let call_res = construct_custom_element(vm, ctor, el_obj);
     if let Some(reg) = get_vm_data_mut::<CustomElementRegistry>(vm)
         && let Some(pos) = reg.upgrade_stack.iter().rposition(|&h| h == el_obj)
     {

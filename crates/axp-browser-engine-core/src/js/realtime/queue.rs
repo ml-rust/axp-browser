@@ -238,22 +238,20 @@ pub(crate) fn deliver_realtime_events(vm: &mut Vm, events: Vec<RealtimeEvent>) -
 /// Register `EventSource` and `WebSocket` constructors on `window_obj` and globals.
 pub(crate) fn install_realtime_apis(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
     let _ = ensure_realtime_queue(vm)?;
-    let es_ctor = vm.alloc_host_method(Box::new(event_source_ctor))?;
-    if let Some(h) = es_ctor.as_handle() {
-        set_prop(vm, h, "CONNECTING", js_num(ES_CONNECTING as f64))?;
-        set_prop(vm, h, "OPEN", js_num(ES_OPEN as f64))?;
-        set_prop(vm, h, "CLOSED", js_num(ES_CLOSED as f64))?;
-    }
+    let (es_h, _es_proto) = vm.create_constructor(Box::new(event_source_ctor))?;
+    let es_ctor = JsValue::from_handle(es_h);
+    set_prop(vm, es_h, "CONNECTING", js_num(ES_CONNECTING as f64))?;
+    set_prop(vm, es_h, "OPEN", js_num(ES_OPEN as f64))?;
+    set_prop(vm, es_h, "CLOSED", js_num(ES_CLOSED as f64))?;
     set_prop(vm, window_obj, "EventSource", es_ctor)?;
     vm.set_global("EventSource", es_ctor);
 
-    let ws_ctor = vm.alloc_host_method(Box::new(web_socket_ctor))?;
-    if let Some(h) = ws_ctor.as_handle() {
-        set_prop(vm, h, "CONNECTING", js_num(WS_CONNECTING as f64))?;
-        set_prop(vm, h, "OPEN", js_num(WS_OPEN as f64))?;
-        set_prop(vm, h, "CLOSING", js_num(WS_CLOSING as f64))?;
-        set_prop(vm, h, "CLOSED", js_num(WS_CLOSED as f64))?;
-    }
+    let (ws_h, _ws_proto) = vm.create_constructor(Box::new(web_socket_ctor))?;
+    let ws_ctor = JsValue::from_handle(ws_h);
+    set_prop(vm, ws_h, "CONNECTING", js_num(WS_CONNECTING as f64))?;
+    set_prop(vm, ws_h, "OPEN", js_num(WS_OPEN as f64))?;
+    set_prop(vm, ws_h, "CLOSING", js_num(WS_CLOSING as f64))?;
+    set_prop(vm, ws_h, "CLOSED", js_num(WS_CLOSED as f64))?;
     set_prop(vm, window_obj, "WebSocket", ws_ctor)?;
     vm.set_global("WebSocket", ws_ctor);
     Ok(())

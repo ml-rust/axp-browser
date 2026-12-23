@@ -1,0 +1,41 @@
+module = "extensions"
+
+[[operations]]
+id = "browser.extensions.list"
+policy = "expose"
+reason = "List installed browser extensions and their enabled state."
+
+[[operations]]
+id = "browser.extensions.inspect"
+policy = "expose"
+reason = "Inspect extension metadata, version, and declared permissions."
+
+[[operations]]
+id = "browser.extensions.discover"
+policy = "expose"
+reason = "Search or browse available extensions in a catalog."
+
+[[operations]]
+id = "browser.extensions.install"
+policy = "restricted"
+reason = "Installing extensions executes third-party privileged code in the browser."
+
+[[operations]]
+id = "browser.extensions.configure"
+policy = "restricted"
+reason = "Modifying extension settings can alter privileged browser behavior."
+
+[[operations]]
+id = "browser.extensions.enable"
+policy = "restricted"
+reason = "Enabling an extension activates privileged code with broad site access."
+
+[[operations]]
+id = "browser.extensions.disable"
+policy = "restricted"
+reason = "Disabling an extension removes active security or user-installed functionality."
+
+[[operations]]
+id = "browser.extensions.remove"
+policy = "restricted"
+reason = "Removing an extension permanently deletes it and its local storage."

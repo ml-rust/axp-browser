@@ -1,5 +1,7 @@
 //! CSS rule, selector, declaration, and value parsing backed by `cssparser`.
 
+use std::borrow::Cow;
+
 use cssparser::{ParseError, Parser, Token};
 
 use crate::font_face::FontFaceRegistry;
@@ -14,8 +16,8 @@ use super::nesting::{resolve_nested_selector, split_style_block};
 use super::property_registry::PropertyRegistry;
 use super::selector::parse_selector_list;
 use super::types::{
-    BoxEdges, Color, ComputedStyle, Declaration, Display, InheritedFlags, Length, Position,
-    StyleRule, Visibility,
+    BoxEdges, Color, ComputedStyle, Cursor, Declaration, Display, Float, InheritedFlags, Length,
+    Position, StyleRule, TextTransform, Visibility, WhiteSpace,
 };
 use super::values::{
     parse_border_radii, parse_box_shadow, parse_linear_gradient, parse_math_length, parse_transform,
@@ -319,16 +321,21 @@ pub(super) fn apply_declaration(
     property: &str,
     value: &str,
 ) {
-    let env_resolved = if value.contains("env(") || value.contains("ENV(") {
-        resolve_env_references(value, SafeAreaInsets::default())
+    let env_resolved: Cow<'_, str> = if value.contains("env(") || value.contains("ENV(") {
+        Cow::Owned(resolve_env_references(value, SafeAreaInsets::default()))
     } else {
-        value.to_owned()
+        Cow::Borrowed(value)
     };
-    let v = env_resolved.trim().to_ascii_lowercase();
+    let trimmed = env_resolved.trim();
+    let v: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    };
     match property {
         "display" => style.display = parse_display(&v, style.display),
         "visibility" => {
-            style.visibility = match v.as_str() {
+            style.visibility = match v.as_ref() {
                 "hidden" | "collapse" => Visibility::Hidden,
                 _ => Visibility::Visible,
             };
@@ -393,9 +400,8 @@ pub(super) fn apply_declaration(
                 flags.font_size_set = true;
             }
         }
-        "-webkit-text-security" => {
-            style.webkit_text_security = v != "none";
-            flags.text_security_set = true;
+        "white-space" | "float" | "text-transform" | "cursor" | "-webkit-text-security" => {
+            apply_text_presentation_decl(style, flags, property, &v);
         }
         "isolation" => style.isolation_isolate = v == "isolate",
         "transform" => {
@@ -409,6 +415,44 @@ pub(super) fn apply_declaration(
                 v.contains("paint") || v.contains("strict") || v.contains("content");
         }
         _ => apply_flex_grid_declaration(style, property, &v),
+    }
+}
+
+fn apply_text_presentation_decl(
+    style: &mut ComputedStyle,
+    flags: &mut InheritedFlags,
+    property: &str,
+    v: &str,
+) {
+    match property {
+        "white-space" => {
+            if let Some(ws) = WhiteSpace::parse(v) {
+                style.white_space = ws;
+                flags.white_space_set = true;
+            }
+        }
+        "float" => {
+            if let Some(fl) = Float::parse(v) {
+                style.float = fl;
+            }
+        }
+        "text-transform" => {
+            if let Some(tt) = TextTransform::parse(v) {
+                style.text_transform = tt;
+                flags.text_transform_set = true;
+            }
+        }
+        "cursor" => {
+            if let Some(cur) = parse_cursor(v) {
+                style.cursor = cur;
+                flags.cursor_set = true;
+            }
+        }
+        "-webkit-text-security" => {
+            style.webkit_text_security = v != "none";
+            flags.text_security_set = true;
+        }
+        _ => {}
     }
 }
 
@@ -485,6 +529,49 @@ fn parse_position(value: &str, fallback: Position) -> Position {
         "fixed" => Position::Fixed,
         "sticky" => Position::Sticky,
         _ => fallback,
+    }
+}
+
+fn parse_cursor(value: &str) -> Option<Cursor> {
+    let keyword = value.split(',').next_back()?.trim();
+    match keyword {
+        "auto" => Some(Cursor::Auto),
+        "default" => Some(Cursor::Default),
+        "none" => Some(Cursor::None),
+        "context-menu" => Some(Cursor::ContextMenu),
+        "help" => Some(Cursor::Help),
+        "pointer" => Some(Cursor::Pointer),
+        "progress" => Some(Cursor::Progress),
+        "wait" => Some(Cursor::Wait),
+        "cell" => Some(Cursor::Cell),
+        "crosshair" => Some(Cursor::Crosshair),
+        "text" => Some(Cursor::Text),
+        "vertical-text" => Some(Cursor::VerticalText),
+        "alias" => Some(Cursor::Alias),
+        "copy" => Some(Cursor::Copy),
+        "move" => Some(Cursor::Move),
+        "no-drop" => Some(Cursor::NoDrop),
+        "not-allowed" => Some(Cursor::NotAllowed),
+        "grab" => Some(Cursor::Grab),
+        "grabbing" => Some(Cursor::Grabbing),
+        "all-scroll" => Some(Cursor::AllScroll),
+        "col-resize" => Some(Cursor::ColResize),
+        "row-resize" => Some(Cursor::RowResize),
+        "n-resize" => Some(Cursor::NResize),
+        "e-resize" => Some(Cursor::EResize),
+        "s-resize" => Some(Cursor::SResize),
+        "w-resize" => Some(Cursor::WResize),
+        "ne-resize" => Some(Cursor::NeResize),
+        "nw-resize" => Some(Cursor::NwResize),
+        "se-resize" => Some(Cursor::SeResize),
+        "sw-resize" => Some(Cursor::SwResize),
+        "ew-resize" => Some(Cursor::EwResize),
+        "ns-resize" => Some(Cursor::NsResize),
+        "nesw-resize" => Some(Cursor::NeswResize),
+        "nwse-resize" => Some(Cursor::NwseResize),
+        "zoom-in" => Some(Cursor::ZoomIn),
+        "zoom-out" => Some(Cursor::ZoomOut),
+        _ => None,
     }
 }
 

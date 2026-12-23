@@ -68,9 +68,12 @@ pub enum Command {
         /// Profile identifier for storage and site isolation.
         #[arg(long, default_value = "default")]
         profile: String,
-        /// Enforce fail-closed agent capability grants (use `--enforce-agent-grants=false` for local dev).
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        /// Enforce fail-closed agent capability grants (always enabled unless `--unsafe-disable-grants`; kept for compatibility).
+        #[arg(long)]
         enforce_agent_grants: bool,
+        /// Disable fail-closed agent capability grant enforcement (UNSAFE; local dev only).
+        #[arg(long)]
+        unsafe_disable_grants: bool,
         /// Enable the AXP-maintained MCP compatibility edge (requires `--mcp-bootstrap-token` or `AXP_BROWSER_MCP_TOKEN`).
         #[arg(long)]
         mcp: bool,
@@ -415,7 +418,8 @@ fn dispatch_command(command: Command) -> ExitCode {
             browser_headers,
             data_dir,
             profile,
-            enforce_agent_grants,
+            enforce_agent_grants: _,
+            unsafe_disable_grants,
             mcp,
             mcp_bootstrap_token,
         } => crate::serve::run_serve_with_sideband(
@@ -430,7 +434,7 @@ fn dispatch_command(command: Command) -> ExitCode {
             browser_headers,
             data_dir,
             profile,
-            enforce_agent_grants,
+            !unsafe_disable_grants,
             mcp,
             mcp_bootstrap_token,
         ),
@@ -710,7 +714,8 @@ mod tests {
                 browser_headers: false,
                 data_dir: None,
                 profile: "default".to_owned(),
-                enforce_agent_grants: true,
+                enforce_agent_grants: false,
+                unsafe_disable_grants: false,
                 mcp: false,
                 mcp_bootstrap_token: None,
             }
@@ -728,7 +733,7 @@ mod tests {
             "/tmp/axp-data",
             "--profile",
             "work",
-            "--enforce-agent-grants=false",
+            "--enforce-agent-grants",
         ])?;
         assert_eq!(
             serve_mp.command,
@@ -744,7 +749,8 @@ mod tests {
                 browser_headers: false,
                 data_dir: Some(PathBuf::from("/tmp/axp-data")),
                 profile: "work".to_owned(),
-                enforce_agent_grants: false,
+                enforce_agent_grants: true,
+                unsafe_disable_grants: false,
                 mcp: false,
                 mcp_bootstrap_token: None,
             }
@@ -764,6 +770,11 @@ mod tests {
                 fixture: "B01".to_owned(),
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_serve_proxy_subcommand() -> Result<(), clap::Error> {
         let serve_proxy = Cli::try_parse_from([
             "axp-browser",
             "serve",
@@ -785,7 +796,8 @@ mod tests {
                 browser_headers: true,
                 data_dir: None,
                 profile: "default".to_owned(),
-                enforce_agent_grants: true,
+                enforce_agent_grants: false,
+                unsafe_disable_grants: false,
                 mcp: false,
                 mcp_bootstrap_token: None,
             }

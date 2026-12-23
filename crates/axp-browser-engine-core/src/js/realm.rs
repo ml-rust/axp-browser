@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ecmar::{Realm, Vm};
 
@@ -20,12 +21,12 @@ use crate::js::ecmar_rt::make_vm_config;
 use crate::js::element::ElementHandle;
 use crate::js::events::dispatch_event_with_key;
 use crate::js::iframe::ChildFrameDoc;
-use crate::js::modules::{ImportMapModuleLoader, ModuleFetchResponse};
+use crate::js::modules::{ImportMap, ImportMapModuleLoader, ModuleFetchResponse, ScriptItem};
 use crate::js::observer::drain_mutation_observers;
 use crate::js::runtime::{
     collect_script_items, drain_all_microtasks_watched, execute_script_items,
 };
-use crate::js::web_apis::{dispatch_document_load_event, drain_timers};
+use crate::js::web_apis::{dispatch_document_load_event, drain_timers, has_body_onload_attr};
 use crate::js::web_std::{drain_animation_frames_with_mode, snapshot_canvas_frames};
 
 /// Lazy persistent JavaScript realm bound to a single frame `document_epoch`.
@@ -38,7 +39,8 @@ pub struct FrameJsRealm {
     pub(super) realm: Option<Realm>,
     pub(super) bridge_state: Option<Rc<RefCell<DomBridgeState>>>,
     pub(super) module_loader: Option<Rc<ImportMapModuleLoader>>,
-    pub(super) module_sources: HashMap<String, ModuleFetchResponse>,
+    pub(super) module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+    pub(super) import_map: Arc<ImportMap>,
     pub(super) pending_child_frames: Option<HashMap<u32, ChildFrameDoc>>,
     raf_mode: RafMode,
     /// Deterministic `(profile_id, eTLD+1)` noise seed ready for canvas/audio/font farbling consumers.
@@ -65,7 +67,8 @@ impl FrameJsRealm {
             realm: None,
             bridge_state: None,
             module_loader: None,
-            module_sources: HashMap::new(),
+            module_sources: Arc::new(HashMap::new()),
+            import_map: Arc::new(ImportMap::new()),
             pending_child_frames: None,
             raf_mode: RafMode::default(),
             farbling_seed: None,
@@ -73,8 +76,13 @@ impl FrameJsRealm {
     }
 
     /// Replace the pre-fetched external ES module sources available to this realm.
-    pub fn set_module_sources(&mut self, sources: HashMap<String, ModuleFetchResponse>) {
+    pub fn set_module_sources(&mut self, sources: Arc<HashMap<String, ModuleFetchResponse>>) {
         self.module_sources = sources;
+    }
+
+    /// Replace the document [`ImportMap`] available to this realm's module loader.
+    pub fn set_import_map(&mut self, import_map: Arc<ImportMap>) {
+        self.import_map = import_map;
     }
 
     /// Return whether an [`ecmar::Realm`] has been allocated for this epoch.
@@ -116,7 +124,8 @@ impl FrameJsRealm {
         self.realm = None;
         self.bridge_state = None;
         self.module_loader = None;
-        self.module_sources.clear();
+        self.module_sources = Arc::new(HashMap::new());
+        self.import_map = Arc::new(ImportMap::new());
         self.pending_child_frames = None;
         self.document_epoch = new_epoch;
     }
@@ -137,6 +146,7 @@ impl FrameJsRealm {
             limits,
             base_url,
             max_timer_delay_ms,
+            false,
             storage,
             fetch_cache,
         );
@@ -154,11 +164,20 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         max_timer_delay_ms: Option<u64>,
+        skip_modules: bool,
         mut storage: Option<StoragePair<'_>>,
         fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
     ) -> (JsRunOutcome, Option<CoreEngineError>) {
-        let items = collect_script_items(dom);
-        if items.is_empty() {
+        let mut items = collect_script_items(dom);
+        if skip_modules {
+            items.retain(|item| {
+                !matches!(
+                    item,
+                    ScriptItem::Module(_) | ScriptItem::ExternalModule { .. }
+                )
+            });
+        }
+        if items.is_empty() && !has_body_onload_attr(dom) {
             return (JsRunOutcome::default(), None);
         }
         let watchdog = WatchdogTimer::new(limits);
@@ -424,7 +443,10 @@ impl FrameJsRealm {
         }
         let shared = Rc::new(RefCell::new(bridge));
         let loader = ImportMapModuleLoader::new(base_url.map(str::to_owned));
-        for (url, resp) in &self.module_sources {
+        if !self.import_map.is_empty() {
+            loader.merge_import_map(&self.import_map);
+        }
+        for (url, resp) in self.module_sources.iter() {
             loader.register_source_with_cors(
                 url.clone(),
                 resp.source.clone(),
@@ -494,6 +516,9 @@ impl FrameJsRealm {
 
         if let Some(loader) = self.module_loader.as_ref() {
             loader.register_sources_from_map(&self.module_sources);
+            if !self.import_map.is_empty() {
+                loader.merge_import_map(&self.import_map);
+            }
         }
         if let Some(realm) = self.realm.as_mut() {
             configure_realm_limits(realm.vm_mut(), limits);
@@ -552,6 +577,11 @@ impl FrameJsRealm {
             .as_mut()
             .map(|r| crate::js::focus_forms::drain_vm_dialogs(r.vm_mut()))
             .unwrap_or_default();
+        let missing_module_urls = self
+            .module_loader
+            .as_ref()
+            .map(|loader| loader.take_missing_module_urls())
+            .unwrap_or_default();
         let Some(shared) = self.bridge_state.as_ref() else {
             return Err(CoreEngineError::Script(
                 "JS realm bridge state missing after turn".to_owned(),
@@ -576,6 +606,7 @@ impl FrameJsRealm {
             history_entries: std::mem::take(&mut guard.history_entries),
             submitted_forms: std::mem::take(&mut guard.submitted_forms),
             pending_fetches: std::mem::take(&mut guard.pending_fetches),
+            missing_module_urls,
             default_prevented,
             canvas_frames,
             dialogs,
@@ -639,7 +670,7 @@ fn run_turn_with_watchdog(
 ) -> Result<String, CoreEngineError> {
     watchdog.check()?;
     let value = vm
-        .eval_source(script)
+        .eval_source(script.strip_prefix('\u{FEFF}').unwrap_or(script))
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
     let rendered = vm.format_value(value);
     drain_queues(state, vm, raf_mode, None, watchdog)?;

@@ -168,9 +168,7 @@ impl WebGl2Context {
                 to_u8(self.clear_color[2]),
                 to_u8(self.clear_color[3]),
             ];
-            for chunk in self.rgba.as_chunks_mut::<4>().0 {
-                chunk.copy_from_slice(&px);
-            }
+            self.rgba.as_chunks_mut::<4>().0.fill(px);
             self.dirty = true;
         }
     }
@@ -211,6 +209,12 @@ impl WebGl2Context {
     pub fn disable(&mut self, cap: u32) {
         self.enabled_caps.remove(&cap);
         self.record(WebGl2Command::Disable { cap });
+    }
+
+    /// Return whether a WebGL2 pipeline capability is enabled.
+    #[must_use]
+    pub fn is_enabled(&self, cap: u32) -> bool {
+        self.enabled_caps.contains(&cap)
     }
 
     /// Set the active source and destination blend factors.
@@ -757,19 +761,15 @@ impl WebGl2Context {
         height: i32,
     ) -> Result<Vec<u8>, CoreEngineError> {
         if width < 0 || height < 0 {
-            return Err(CoreEngineError::Paint(
-                "WebGL2 readPixels dimensions must be non-negative".to_owned(),
-            ));
+            return Err(CoreEngineError::Paint("negative readPixels size".into()));
         }
-        let uw = width as u32;
-        let uh = height as u32;
-        let byte_len = (uw as usize)
-            .checked_mul(uh as usize)
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| CoreEngineError::Paint("WebGL2 readPixels overflow".to_owned()))?;
+            .ok_or_else(|| CoreEngineError::Paint("WebGL2 readPixels overflow".into()))?;
         if byte_len > MAX_WEBGL_BYTES {
             return Err(CoreEngineError::Paint(format!(
-                "WebGL2 readPixels {byte_len} bytes exceeds MAX_WEBGL_BYTES ({MAX_WEBGL_BYTES})"
+                "WebGL2 readPixels {byte_len} bytes exceeds {MAX_WEBGL_BYTES}"
             )));
         }
         let mut out = vec![0u8; byte_len];

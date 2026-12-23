@@ -1,0 +1,131 @@
+module = "page_actions"
+
+[[operations]]
+id = "browser.page_actions.view_source"
+policy = "expose"
+reason = "Open the raw HTML source view of the current page."
+
+[[operations]]
+id = "browser.page_actions.save_page_html"
+policy = "expose"
+reason = "Save the current page as an HTML file."
+
+[[operations]]
+id = "browser.page_actions.save_page_mhtml"
+policy = "expose"
+reason = "Save the current page as an MHTML archive."
+
+[[operations]]
+id = "browser.page_actions.save_page_single_file"
+policy = "expose"
+reason = "Save the current page and embedded assets as a single file."
+
+[[operations]]
+id = "browser.page_actions.reading_list_add"
+policy = "expose"
+reason = "Add the current page or a specified URL to the reading list."
+
+[[operations]]
+id = "browser.page_actions.reading_list_list"
+policy = "expose"
+reason = "List entries currently saved in the reading list."
+
+[[operations]]
+id = "browser.page_actions.reading_list_mark_read"
+policy = "expose"
+reason = "Mark a reading list entry as read or unread."
+
+[[operations]]
+id = "browser.page_actions.reading_list_remove"
+policy = "expose"
+reason = "Remove an entry from the reading list."
+
+[[operations]]
+id = "browser.page_actions.translate_detect"
+policy = "expose"
+reason = "Detect the primary language of the current page."
+
+[[operations]]
+id = "browser.page_actions.translate_page"
+policy = "expose"
+reason = "Translate the current page into a target language."
+
+[[operations]]
+id = "browser.page_actions.translate_revert"
+policy = "expose"
+reason = "Revert a translated page back to its original language."
+
+[[operations]]
+id = "browser.page_actions.translate_always_site"
+policy = "expose"
+reason = "Configure the browser to always translate the current site."
+
+[[operations]]
+id = "browser.page_actions.translate_never_site"
+policy = "expose"
+reason = "Configure the browser to never translate the current site."
+
+[[operations]]
+id = "browser.page_actions.copy_link_to_highlight"
+policy = "expose"
+reason = "Copy a URL containing a text-fragment highlight (#:~:text=) for the selection."
+
+[[operations]]
+id = "browser.page_actions.share_page"
+policy = "expose"
+reason = "Invoke the browser share sheet for the current page."
+
+[[operations]]
+id = "browser.page_actions.generate_qr_code"
+policy = "expose"
+reason = "Generate a QR code for the current page URL."
+
+[[operations]]
+id = "browser.page_actions.send_tab_to_device"
+policy = "expose"
+reason = "Send the current tab URL to another signed-in device."
+
+[[operations]]
+id = "browser.page_actions.open_link_new_tab"
+policy = "expose"
+reason = "Open a target link in a new browser tab."
+
+[[operations]]
+id = "browser.page_actions.open_link_new_window"
+policy = "expose"
+reason = "Open a target link in a new browser window."
+
+[[operations]]
+id = "browser.page_actions.open_link_incognito"
+policy = "expose"
+reason = "Open a target link in a new incognito window."
+
+[[operations]]
+id = "browser.page_actions.open_image_new_tab"
+policy = "expose"
+reason = "Open a target image resource in a new browser tab."
+
+[[operations]]
+id = "browser.page_actions.open_video_new_tab"
+policy = "expose"
+reason = "Open a target video resource in a new browser tab."
+
+[[operations]]
+id = "browser.page_actions.save_image_as"
+policy = "expose"
+reason = "Download and save a target image to disk."
+
+[[operations]]
+id = "browser.page_actions.save_audio_as"
+policy = "expose"
+reason = "Download and save a target audio resource to disk."
+
+[[operations]]
+id = "browser.page_actions.save_video_as"
+policy = "expose"
+reason = "Download and save a target video resource to disk."
+
+[[operations]]
+id = "browser.page_actions.copy_image_url"
+policy = "expose"
+reason = "Copy a target image's source URL to the clipboard."

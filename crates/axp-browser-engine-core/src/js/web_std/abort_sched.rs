@@ -12,6 +12,7 @@ use crate::js::ecmar_rt::{
     get_this_data, get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str,
     js_undef, range_error, set_prop, set_vm_data, type_error,
 };
+use crate::js::gc_roots::{push_gc_root, push_gc_roots, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_lifecycle::with_child_frame_globals;
 use crate::js::observer::drain_mutation_observers;
 
@@ -41,6 +42,7 @@ struct RafStoreRoot(Handle);
 #[derive(Clone)]
 struct AbortSignalEntry {
     id: u64,
+    doc_id: Option<u32>,
     aborted: bool,
     reason: JsValue,
     onabort: Option<JsValue>,
@@ -271,10 +273,13 @@ pub(crate) fn drain_microtasks(
             Some(store) if !store.entries.is_empty() => store.entries.remove(0),
             _ => return Ok(()),
         };
-        let _ = with_child_frame_globals(vm, next.doc_id, |vm| {
+        let mark = save_gc_roots(vm);
+        push_gc_root(vm, next.callback);
+        let call_res = with_child_frame_globals(vm, next.doc_id, |vm| {
             vm.call_value(next.callback, js_undef(), &[])
-        })
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+        });
+        restore_gc_roots(vm, mark);
+        let _ = call_res.map_err(|e| CoreEngineError::Script(e.to_string()))?;
     }
     Ok(())
 }
@@ -289,7 +294,7 @@ pub(crate) fn drain_animation_frames(
     drain_animation_frames_with_mode(vm, raf_mode, watchdog)
 }
 
-/// Cancel every queued `requestAnimationFrame` and `queueMicrotask` callback for `doc_id`.
+/// Cancel every queued `requestAnimationFrame`, `queueMicrotask`, and `AbortSignal` entry for `doc_id`.
 pub(crate) fn cancel_doc_raf_and_microtasks(vm: &mut Vm, doc_id: u32) {
     if let Some(store) = raf_store_mut(vm) {
         store.entries.retain(|e| e.doc_id != Some(doc_id));
@@ -297,14 +302,18 @@ pub(crate) fn cancel_doc_raf_and_microtasks(vm: &mut Vm, doc_id: u32) {
     if let Some(store) = microtask_store_mut(vm) {
         store.entries.retain(|e| e.doc_id != Some(doc_id));
     }
+    if let Some(store) = abort_signal_store_mut(vm) {
+        store.entries.retain(|e| e.doc_id != Some(doc_id));
+    }
 }
 
-/// Return the number of currently queued `requestAnimationFrame` callbacks.
+/// Return the number of currently queued `requestAnimationFrame` and XR frame callbacks.
 #[must_use]
 pub(crate) fn pending_raf_count(vm: &Vm) -> u32 {
-    raf_store(vm)
+    let dom_raf = raf_store(vm)
         .and_then(|s| u32::try_from(s.entries.len()).ok())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    dom_raf.saturating_add(crate::js::web_xr::pending_xr_raf_count(vm))
 }
 
 fn invoke_raf_callback(vm: &mut Vm, entry: &RafEntry, ts: JsValue) -> Result<(), CoreEngineError> {
@@ -315,7 +324,31 @@ fn invoke_raf_callback(vm: &mut Vm, entry: &RafEntry, ts: JsValue) -> Result<(),
     Ok(())
 }
 
-/// Fire exactly one wave of queued `requestAnimationFrame` callbacks with `ts_ms`.
+fn drain_raf_batch(
+    vm: &mut Vm,
+    batch: Vec<RafEntry>,
+    ts: JsValue,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    let mark = save_gc_roots(vm);
+    for entry in &batch {
+        push_gc_root(vm, entry.callback);
+    }
+    let res = (|| -> Result<(), CoreEngineError> {
+        for entry in batch {
+            if let Some(wd) = watchdog {
+                wd.check()?;
+            }
+            invoke_raf_callback(vm, &entry, ts)?;
+            drain_microtasks(vm, watchdog)?;
+        }
+        drain_mutation_observers(vm, watchdog)
+    })();
+    restore_gc_roots(vm, mark);
+    res
+}
+
+/// Fire exactly one wave of queued `requestAnimationFrame` and XR frame callbacks with `ts_ms`.
 pub(crate) fn drain_one_raf_wave(
     vm: &mut Vm,
     ts_ms: f64,
@@ -326,24 +359,17 @@ pub(crate) fn drain_one_raf_wave(
     }
     let batch: Vec<RafEntry> = match raf_store_mut(vm) {
         Some(store) => std::mem::take(&mut store.entries),
-        None => return Ok(()),
+        None => Vec::new(),
     };
-    if batch.is_empty() {
-        return Ok(());
+    if !batch.is_empty() {
+        drain_raf_batch(vm, batch, js_num(ts_ms), watchdog)?;
     }
-    let ts = js_num(ts_ms);
-    for entry in batch {
-        if let Some(wd) = watchdog {
-            wd.check()?;
-        }
-        invoke_raf_callback(vm, &entry, ts)?;
-        drain_microtasks(vm, watchdog)?;
-    }
-    drain_mutation_observers(vm, watchdog)?;
-    Ok(())
+    crate::js::web_xr::drain_xr_raf_wave(vm, ts_ms, watchdog)?;
+    drain_microtasks(vm, watchdog)?;
+    drain_mutation_observers(vm, watchdog)
 }
 
-/// Drain `requestAnimationFrame` callbacks according to `mode` with monotonic timestamps.
+/// Drain `requestAnimationFrame` and XR frame callbacks according to `mode` with monotonic timestamps.
 pub(crate) fn drain_animation_frames_with_mode(
     vm: &mut Vm,
     mode: RafMode,
@@ -360,26 +386,27 @@ pub(crate) fn drain_animation_frames_with_mode(
         }
         let batch: Vec<RafEntry> = match raf_store_mut(vm) {
             Some(store) => std::mem::take(&mut store.entries),
-            None => return Ok(()),
+            None => Vec::new(),
         };
-        if batch.is_empty() {
+        let has_xr = crate::js::web_xr::pending_xr_raf_count(vm) > 0;
+        if batch.is_empty() && !has_xr {
             return Ok(());
         }
         let ts_ms = with_bridge(vm, |state| state.elapsed_ms()).unwrap_or(RAF_TICK_MS);
-        let ts = js_num(ts_ms);
-        for entry in batch {
-            if let Some(wd) = watchdog {
-                wd.check()?;
-            }
-            invoke_raf_callback(vm, &entry, ts)?;
-            drain_microtasks(vm, watchdog)?;
+        if !batch.is_empty() {
+            drain_raf_batch(vm, batch, js_num(ts_ms), watchdog)?;
         }
-        drain_mutation_observers(vm, watchdog)?;
+        if has_xr {
+            crate::js::web_xr::drain_xr_raf_wave(vm, ts_ms, watchdog)?;
+            drain_microtasks(vm, watchdog)?;
+            drain_mutation_observers(vm, watchdog)?;
+        }
     }
     Ok(())
 }
 
 fn alloc_abort_entry(vm: &mut Vm, aborted: bool, reason: JsValue) -> EcmaResult<u64> {
+    let doc_id = with_bridge(vm, |s| s.active_doc).ok().flatten();
     let store = abort_signal_store_mut(vm)
         .ok_or_else(|| type_error("AbortSignal store not initialized"))?;
     if store.entries.len() >= MAX_ABORT_CONTROLLERS {
@@ -389,6 +416,7 @@ fn alloc_abort_entry(vm: &mut Vm, aborted: bool, reason: JsValue) -> EcmaResult<
     let id = store.next_id;
     store.entries.push(AbortSignalEntry {
         id,
+        doc_id,
         aborted,
         reason,
         onabort: None,
@@ -506,29 +534,38 @@ fn controller_abort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         cbs.extend(entry.listeners.iter().copied());
         cbs
     };
-    let signal_val = match this.as_handle() {
-        Some(ctrl) => {
-            let s = get_prop(vm, ctrl, "signal")?;
-            if s.as_handle()
-                .is_some_and(|h| h.kind() == ecmar::HeapKind::Object)
-            {
-                s
-            } else {
-                JsValue::from_handle(build_abort_signal_object(vm, id)?)
+    let mark = save_gc_roots(vm);
+    push_gc_roots(vm, &callbacks);
+    let res = (|| -> EcmaResult<()> {
+        let signal_val = match this.as_handle() {
+            Some(ctrl) => {
+                let s = get_prop(vm, ctrl, "signal")?;
+                if s.as_handle()
+                    .is_some_and(|h| h.kind() == ecmar::HeapKind::Object)
+                {
+                    s
+                } else {
+                    JsValue::from_handle(build_abort_signal_object(vm, id)?)
+                }
+            }
+            None => JsValue::from_handle(build_abort_signal_object(vm, id)?),
+        };
+        push_gc_root(vm, signal_val);
+        let ev = alloc_object(vm)?;
+        let event_val = JsValue::from_handle(ev);
+        push_gc_root(vm, event_val);
+        let type_val = js_str(vm, "abort")?;
+        define_readonly_prop(vm, ev, "type", type_val)?;
+        define_readonly_prop(vm, ev, "target", signal_val)?;
+        for cb in callbacks {
+            if is_callable(vm, cb) {
+                let _ = vm.call_value(cb, signal_val, &[event_val])?;
             }
         }
-        None => JsValue::from_handle(build_abort_signal_object(vm, id)?),
-    };
-    let ev = alloc_object(vm)?;
-    let type_val = js_str(vm, "abort")?;
-    define_readonly_prop(vm, ev, "type", type_val)?;
-    define_readonly_prop(vm, ev, "target", signal_val)?;
-    let event_val = JsValue::from_handle(ev);
-    for cb in callbacks {
-        if is_callable(vm, cb) {
-            let _ = vm.call_value(cb, signal_val, &[event_val])?;
-        }
-    }
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    res?;
     Ok(js_undef())
 }
 

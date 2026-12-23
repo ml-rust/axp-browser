@@ -230,7 +230,8 @@ mod tests {
     use crate::backend_router::EngineBackendRouter;
     use crate::link_router::{HostPattern, LinkRouteRule, LinkRouter, RouteSource};
     use crate::server::provider::capture::handle_capture;
-    use crate::server::provider::handlers::{handle_act, handle_find, handle_open};
+    use crate::server::provider::handlers::{handle_act, handle_find};
+    use crate::server::provider::open_close::handle_open;
     use crate::server::state::BrowserServerState;
 
     struct StubLocalAi;
@@ -270,8 +271,11 @@ mod tests {
 
     fn make_state(label: &str) -> (BrowserServerState<InProcessTestAdapter>, PathBuf) {
         let dir = test_temp_dir(label);
-        let state =
-            BrowserServerState::new(Arc::new(InProcessTestAdapter::new())).expect("server state");
+        let state = BrowserServerState::with_options(
+            Arc::new(InProcessTestAdapter::new()),
+            crate::BrowserServerOptions::insecure_for_tests(),
+        )
+        .expect("server state");
         (state, dir)
     }
 

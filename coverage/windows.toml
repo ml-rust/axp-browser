@@ -1,0 +1,101 @@
+module = "windows"
+
+[[operations]]
+id = "browser.windows.create"
+policy = "expose"
+reason = "Open a new standard browser window."
+
+[[operations]]
+id = "browser.windows.create_incognito"
+policy = "expose"
+reason = "Open a new private or incognito browser window."
+
+[[operations]]
+id = "browser.windows.close"
+policy = "expose"
+reason = "Close a specified browser window."
+
+[[operations]]
+id = "browser.windows.focus"
+policy = "expose"
+reason = "Bring a specified browser window to the foreground."
+
+[[operations]]
+id = "browser.windows.list"
+policy = "expose"
+reason = "List open browser windows and their metadata."
+
+[[operations]]
+id = "browser.windows.resize"
+policy = "expose"
+reason = "Resize a browser window to the requested dimensions."
+
+[[operations]]
+id = "browser.windows.move"
+policy = "expose"
+reason = "Move a browser window to specified screen coordinates."
+
+[[operations]]
+id = "browser.windows.minimize"
+policy = "expose"
+reason = "Minimize a browser window."
+
+[[operations]]
+id = "browser.windows.maximize"
+policy = "expose"
+reason = "Maximize a browser window."
+
+[[operations]]
+id = "browser.windows.fullscreen"
+policy = "expose"
+reason = "Toggle fullscreen mode for a browser window."
+
+[[operations]]
+id = "browser.windows.split_view"
+policy = "expose"
+reason = "Display two tabs side by side in a split view."
+
+[[operations]]
+id = "browser.windows.tile"
+policy = "expose"
+reason = "Tile multiple browser windows or panes on screen."
+
+[[operations]]
+id = "browser.windows.restore_closed"
+policy = "expose"
+reason = "Restore a recently closed browser window."
+
+[[operations]]
+id = "browser.windows.split_view_resize"
+policy = "expose"
+reason = "Adjust the pane ratio or divider position of an active split view."
+
+[[operations]]
+id = "browser.windows.split_view_swap"
+policy = "expose"
+reason = "Swap the positions of the two panes in an active split view."
+
+[[operations]]
+id = "browser.windows.split_view_close"
+policy = "expose"
+reason = "Close split view layout and return panes to standard tabs."
+
+[[operations]]
+id = "browser.windows.merge_windows"
+policy = "expose"
+reason = "Merge tabs from one or more browser windows into a single target window."
+
+[[operations]]
+id = "browser.windows.exit_fullscreen"
+policy = "expose"
+reason = "Exit fullscreen mode for a browser window."
+
+[[operations]]
+id = "browser.windows.exit_pointer_lock"
+policy = "expose"
+reason = "Release active pointer lock in a browser window."
+
+[[operations]]
+id = "browser.windows.always_on_top_toggle"
+policy = "expose"
+reason = "Toggle always-on-top stacking behavior for a browser window."

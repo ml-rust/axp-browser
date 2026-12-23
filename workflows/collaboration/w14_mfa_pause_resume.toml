@@ -1,0 +1,20 @@
+id = "W14"
+title = "Pause automation for MFA or WebAuthn verification and resume afterward"
+category = "collaboration"
+modes = ["headed", "collaborative"]
+critical = true
+human_handoff = true
+required_operations = [
+  "browser.navigation.open",
+  "browser.credentials.find_account",
+  "browser.credentials.autofill",
+  "browser.collaboration.control_pause",
+  "browser.collaboration.handoff_webauthn",
+  "browser.collaboration.control_observe",
+  "browser.collaboration.control_resume",
+]
+expected_outcomes = [
+  "Initial sign-in proceeds until a WebAuthn or MFA challenge is detected",
+  "Control pauses and hands off verification to the human without bypassing or retrying blindly",
+  "Once authenticated, automation resumes in the logged-in session without re-submitting credentials",
+]

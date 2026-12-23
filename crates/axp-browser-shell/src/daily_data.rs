@@ -1,6 +1,7 @@
 //! Daily-driver shell data entries (`history`, `downloads`, `passwords`) and
 //! `FindBarState` / Home-button helper methods on [`ShellState`].
 
+use axp_browser_proto::{DownloadProgressEvent, DownloadState};
 use serde::{Deserialize, Serialize};
 
 use crate::chrome::PixelRect;
@@ -20,14 +21,56 @@ pub struct HistoryEntry {
 /// Single download entry shown on `browsr://downloads`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadEntry {
+    /// Stable download identifier assigned by the host.
+    pub id: u64,
     /// Local filename.
     pub filename: String,
+    /// Destination filesystem path.
+    pub dest_path: String,
     /// Source URL string.
     pub url: String,
     /// Human-readable status label (`"Complete"`, `"In Progress"`, `"Failed"`).
     pub status: String,
     /// Total bytes received so far.
     pub bytes_received: u64,
+    /// Expected total byte length, when known from headers.
+    pub total_bytes: Option<u64>,
+    /// Current transfer rate in bytes per second.
+    pub speed_bps: u64,
+    /// Current lifecycle state of the download.
+    pub state: DownloadState,
+}
+
+impl DownloadEntry {
+    /// Build a [`DownloadEntry`] from a host [`DownloadProgressEvent`].
+    #[must_use]
+    pub fn from_progress_event(ev: &DownloadProgressEvent) -> Self {
+        let status = match &ev.state {
+            DownloadState::Queued => "Queued".to_owned(),
+            DownloadState::InProgress => "In Progress".to_owned(),
+            DownloadState::Paused => "Paused".to_owned(),
+            DownloadState::Completed => "Complete".to_owned(),
+            DownloadState::Failed { reason } => {
+                if reason.is_empty() {
+                    "Failed".to_owned()
+                } else {
+                    format!("Failed: {reason}")
+                }
+            }
+            DownloadState::Canceled => "Canceled".to_owned(),
+        };
+        Self {
+            id: ev.id,
+            filename: ev.filename.clone(),
+            dest_path: ev.dest_path.clone(),
+            url: ev.url.clone(),
+            status,
+            bytes_received: ev.bytes_received,
+            total_bytes: ev.total_bytes,
+            speed_bps: ev.speed_bps,
+            state: ev.state.clone(),
+        }
+    }
 }
 
 /// Saved login metadata shown on `browsr://passwords` (never stores plaintext secrets).

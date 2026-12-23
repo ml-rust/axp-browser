@@ -98,12 +98,15 @@ pub(crate) fn json_value_to_js(vm: &mut Vm, value: &serde_json::Value) -> EcmaRe
 
 /// Allocate an `ecmar` `ArrayBuffer` initialized with `bytes`.
 pub(crate) fn alloc_array_buffer(vm: &mut Vm, bytes: Vec<u8>) -> EcmaResult<Handle> {
-    vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data: bytes,
-        max_byte_length: None,
-        dirty: false,
-        on_before_read: None,
-    }))
+    vm.heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data: bytes,
+            max_byte_length: None,
+            detached: false,
+            immutable: false,
+            dirty: false,
+            on_before_read: None,
+        })))
 }
 
 /// Allocate an `ecmar` `Uint8Array` view backed by a new `ArrayBuffer`.
@@ -115,6 +118,7 @@ pub(crate) fn alloc_uint8_array(vm: &mut Vm, bytes: Vec<u8>) -> EcmaResult<Handl
         buffer,
         byte_offset: 0,
         length,
+        auto_length: false,
     }))
 }
 

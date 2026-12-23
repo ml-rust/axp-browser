@@ -1,0 +1,18 @@
+id = "W05"
+title = "Restore a recently closed window with its tabs and tab groups intact"
+category = "recovery"
+modes = ["headless", "headed", "collaborative"]
+critical = true
+required_operations = [
+  "browser.windows.list",
+  "browser.windows.close",
+  "browser.windows.restore_closed",
+  "browser.tabs.list",
+  "browser.tab_groups.restore",
+  "browser.history.restore",
+]
+expected_outcomes = [
+  "A closed browser window is restored with its original tab set and URLs",
+  "Associated tab groups are recovered with their names and membership intact",
+  "Restored tabs report accurate active state and navigation history",
+]

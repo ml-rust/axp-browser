@@ -17,11 +17,12 @@ pub(crate) use crate::js::class_list::element_get_class_list;
 use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_f64, arg_str, define_method, define_readonly_prop,
-    dom_exception, get_vm_data, js_num, js_str, js_undef, make_dom_exception_obj,
+    dom_exception, get_prop, get_vm_data, js_num, js_str, js_undef, make_dom_exception_obj,
     populate_dom_exception_obj, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::fetch_api::global_fetch;
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::history::install_history_api;
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 use crate::js::iframe_lifecycle::with_child_frame_globals;
@@ -41,62 +42,17 @@ thread_local! {
     static SELECTOR_CACHE: RefCell<HashMap<String, SelectorList>> = RefCell::new(HashMap::new());
 }
 
-/// Fast-path representation of a single simple CSS selector (`#id`, `.class`, or `tag`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SimpleSelector<'a> {
-    Id(&'a str),
-    Class(&'a str),
-    Tag(&'a str),
-}
-
-/// Classify `sel` as a single simple selector when it contains only ASCII identifier chars.
-#[must_use]
-pub(crate) fn classify_simple_selector(sel: &str) -> Option<SimpleSelector<'_>> {
-    if let Some(id) = sel.strip_prefix('#') {
-        if !id.is_empty()
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Some(SimpleSelector::Id(id));
-        }
-        return None;
-    }
-    if let Some(cls) = sel.strip_prefix('.') {
-        if !cls.is_empty()
-            && cls
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Some(SimpleSelector::Class(cls));
-        }
-        return None;
-    }
-    if !sel.is_empty() && sel.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return Some(SimpleSelector::Tag(sel));
-    }
-    None
-}
-
-/// Match an element slot directly against a [`SimpleSelector`].
-#[must_use]
-#[inline]
-pub(crate) fn simple_selector_matches(slot: &NodeSlot, simple: SimpleSelector<'_>) -> bool {
-    match simple {
-        SimpleSelector::Id(id) => slot.attr("id") == Some(id),
-        SimpleSelector::Class(cls) => slot
-            .attr("class")
-            .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == cls)),
-        SimpleSelector::Tag(tag) => slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)),
-    }
-}
+pub(crate) use crate::js::dom_index::{
+    DomLookupIndex, SimpleSelector, classify_simple_selector, query_list_indexed,
+    simple_selector_matches, slot_to_handle,
+};
 
 /// Borrow argument `idx` directly when it is already a JS string, falling back to `arg_str`.
 #[must_use]
 #[inline]
 pub(crate) fn arg_str_cow<'a>(vm: &'a Vm, args: &[JsValue], idx: usize) -> Cow<'a, str> {
     if let Some(s) = vm.heap.as_str(arg(args, idx)) {
-        Cow::Borrowed(s)
+        s
     } else {
         Cow::Owned(arg_str(vm, args, idx))
     }
@@ -124,14 +80,29 @@ pub(crate) struct TimerEntry {
     pub(crate) id: u64,
     pub(crate) delay_ms: u64,
     pub(crate) interval_ms: Option<u64>,
+    pub(crate) nesting_level: u32,
     pub(crate) doc_id: Option<u32>,
     pub(crate) callback: JsValue,
+}
+
+impl TimerEntry {
+    fn rescheduled(&self, delay_ms: u64) -> Option<Self> {
+        self.interval_ms.map(|interval| Self {
+            id: self.id,
+            delay_ms,
+            interval_ms: Some(interval),
+            nesting_level: self.nesting_level,
+            doc_id: self.doc_id,
+            callback: self.callback,
+        })
+    }
 }
 
 /// GC-traced pending timer queue stored on a rooted global object.
 #[derive(Default)]
 pub(crate) struct TimerStore {
     pub(crate) entries: Vec<TimerEntry>,
+    pub(crate) nesting_level: u32,
 }
 
 impl HostData for TimerStore {
@@ -188,42 +159,19 @@ pub(crate) fn install_window_web_apis(vm: &mut Vm, window_obj: Handle) -> EcmaRe
     install_realtime_apis(vm, window_obj)?;
     crate::js::webtransport::install_webtransport_api(vm, window_obj)?;
 
-    define_method(vm, window_obj, "setTimeout", Box::new(global_set_timeout))?;
-    define_method(
-        vm,
-        window_obj,
-        "clearTimeout",
-        Box::new(global_clear_timeout),
-    )?;
-    define_method(vm, window_obj, "setInterval", Box::new(global_set_interval))?;
-    define_method(
-        vm,
-        window_obj,
-        "clearInterval",
-        Box::new(global_clear_timeout),
-    )?;
-    define_method(vm, window_obj, "fetch", Box::new(global_fetch))?;
-
-    vm.register_host_fn(
-        "setTimeout",
-        Box::new(|vm, args| global_set_timeout(vm, js_undef(), args)),
-    )?;
-    vm.register_host_fn(
-        "clearTimeout",
-        Box::new(|vm, args| global_clear_timeout(vm, js_undef(), args)),
-    )?;
-    vm.register_host_fn(
-        "setInterval",
-        Box::new(|vm, args| global_set_interval(vm, js_undef(), args)),
-    )?;
-    vm.register_host_fn(
-        "clearInterval",
-        Box::new(|vm, args| global_clear_timeout(vm, js_undef(), args)),
-    )?;
-    vm.register_host_fn(
-        "fetch",
-        Box::new(|vm, args| global_fetch(vm, js_undef(), args)),
-    )?;
+    for (name, f) in [
+        (
+            "setTimeout",
+            global_set_timeout as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+        ),
+        ("clearTimeout", global_clear_timeout),
+        ("setInterval", global_set_interval),
+        ("clearInterval", global_clear_timeout),
+        ("fetch", global_fetch),
+    ] {
+        define_method(vm, window_obj, name, Box::new(f))?;
+        vm.register_host_fn(name, Box::new(move |vm, args| f(vm, js_undef(), args)))?;
+    }
 
     install_dom_exception(vm, window_obj)?;
     install_xml_http_request(vm, window_obj)?;
@@ -233,26 +181,49 @@ pub(crate) fn install_window_web_apis(vm: &mut Vm, window_obj: Handle) -> EcmaRe
     Ok(())
 }
 
-/// Fire `<body onload="...">` (if present) and dispatch `load` listeners on `window`.
+/// Return whether `dom` has a `<body>` or `<frameset>` element with a non-empty `onload` attribute.
+pub(crate) fn has_body_onload_attr(dom: &SlabDom) -> bool {
+    find_first_matching(dom, |slot| {
+        slot.tag()
+            .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("frameset"))
+    })
+    .and_then(|handle| dom.get_checked(handle.slot, handle.generation))
+    .and_then(|node| node.attr("onload"))
+    .is_some_and(|src| !src.trim().is_empty())
+}
+
+/// Fire `window.onload` or `<body onload="...">` / `<frameset onload="...">` and dispatch `load` listeners on `window`.
 pub(crate) fn dispatch_document_load_event(vm: &mut Vm) -> EcmaResult<()> {
-    let onload_src = with_doc_dom(vm, None, |state| {
-        find_first_matching(&state.dom, |slot| {
-            slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("body"))
-        })
-        .and_then(|handle| state.dom.get_checked(handle.slot, handle.generation))
-        .and_then(|node| node.attr("onload"))
-        .map(str::to_owned)
-        .filter(|src| !src.trim().is_empty())
-    })?;
-    if let Some(src) = onload_src {
-        let _ = vm.eval_source(&src)?;
-    }
     let window_val = vm.get_global("window").unwrap_or_else(JsValue::undefined);
     let event_obj = alloc_object(vm)?;
     let ev_type = js_str(vm, "load")?;
     define_readonly_prop(vm, event_obj, "type", ev_type)?;
     define_readonly_prop(vm, event_obj, "target", window_val)?;
-    dispatch_window_event_obj(vm, "load", JsValue::from_handle(event_obj))
+    let event_val = JsValue::from_handle(event_obj);
+
+    let win_onload = window_val
+        .as_handle()
+        .and_then(|win_h| get_prop(vm, win_h, "onload").ok())
+        .filter(|&val| is_callable(vm, val));
+    if let Some(handler) = win_onload {
+        let _ = vm.call_value(handler, window_val, &[event_val])?;
+    } else {
+        let onload_src = with_doc_dom(vm, None, |state| {
+            find_first_matching(&state.dom, |slot| {
+                slot.tag().is_some_and(|t| {
+                    t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("frameset")
+                })
+            })
+            .and_then(|handle| state.dom.get_checked(handle.slot, handle.generation))
+            .and_then(|node| node.attr("onload"))
+            .map(str::to_owned)
+            .filter(|src| !src.trim().is_empty())
+        })?;
+        if let Some(src) = onload_src {
+            let _ = vm.eval_source(&src)?;
+        }
+    }
+    dispatch_window_event_obj(vm, "load", event_val)
 }
 
 /// Find the first element in document order matching `predicate`.
@@ -269,9 +240,7 @@ pub(crate) fn find_all_matching(
     mut predicate: impl FnMut(&NodeSlot) -> bool,
     limit: usize,
 ) -> Vec<ElementHandle> {
-    let mut results = Vec::new();
-    let mut stack = vec![dom.document_slot()];
-    let mut visited = 0usize;
+    let (mut results, mut stack, mut visited) = (Vec::new(), vec![dom.document_slot()], 0usize);
     while let Some(idx) = stack.pop() {
         if visited >= MAX_TRAVERSAL_NODES || results.len() >= limit {
             break;
@@ -293,9 +262,32 @@ pub(crate) fn find_all_matching(
                 break;
             }
         }
-        for &child in slot.children.iter().rev() {
-            stack.push(child);
-        }
+        stack.extend(slot.children.iter().rev().copied());
+    }
+    results
+}
+
+/// Find the first element matching `simple` via early-exit DFS without building the index.
+#[must_use]
+pub(crate) fn find_first_simple(
+    dom: &SlabDom,
+    simple: SimpleSelector<'_>,
+    doc_id: Option<u32>,
+) -> Option<ElementHandle> {
+    find_all_simple(dom, simple, 1, doc_id).into_iter().next()
+}
+
+/// Find up to `limit` elements matching `simple` via early-exit DFS without building the index.
+#[must_use]
+pub(crate) fn find_all_simple(
+    dom: &SlabDom,
+    simple: SimpleSelector<'_>,
+    limit: usize,
+    doc_id: Option<u32>,
+) -> Vec<ElementHandle> {
+    let mut results = find_all_matching(dom, |slot| simple_selector_matches(slot, simple), limit);
+    for h in &mut results {
+        h.doc_id = doc_id;
     }
     results
 }
@@ -312,33 +304,32 @@ pub(crate) fn document_query_selector_all(
     check_string_limit(&selector, max_bytes, "selector")?;
     let handles = if let Some(simple) = classify_simple_selector(&selector) {
         with_doc_dom(vm, doc_id, |state| {
-            find_all_matching(
-                &state.dom,
-                |slot| simple_selector_matches(slot, simple),
-                MAX_QUERY_RESULTS,
-            )
-            .into_iter()
-            .map(|mut h| {
-                h.doc_id = doc_id;
-                h
-            })
-            .collect::<Vec<_>>()
+            state
+                .with_dom_index_if_ready(doc_id, |dom, index| {
+                    index
+                        .all_simple(simple, MAX_QUERY_RESULTS)
+                        .iter()
+                        .filter_map(|&slot| slot_to_handle(dom, slot, doc_id))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| find_all_simple(&state.dom, simple, MAX_QUERY_RESULTS, doc_id))
         })?
     } else {
         let list = parse_selector_cached(&selector)
             .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
         with_doc_dom(vm, doc_id, |state| {
-            find_all_matching(
+            if let Some(Some(indexed)) = state.with_dom_index_if_ready(doc_id, |dom, index| {
+                query_list_indexed(dom, index, &list, None, doc_id, MAX_QUERY_RESULTS)
+            }) {
+                return indexed;
+            }
+            let mut out = find_all_matching(
                 &state.dom,
                 |slot| selector_list_matches(&state.dom, slot.slot_index, &list),
                 MAX_QUERY_RESULTS,
-            )
-            .into_iter()
-            .map(|mut h| {
-                h.doc_id = doc_id;
-                h
-            })
-            .collect::<Vec<_>>()
+            );
+            out.iter_mut().for_each(|h| h.doc_id = doc_id);
+            out
         })?
     };
     let mut elements = Vec::with_capacity(handles.len());
@@ -362,8 +353,12 @@ pub(crate) fn element_remove_attribute(
         if handle.slot == state.dom.document_slot() {
             return Err("cannot remove attribute on document node");
         }
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
+        let has_attr = state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_some_and(|n| n.attr(&name).is_some());
+        if has_attr
+            && let Some(node) = state.dom.get_mut(handle.slot)
             && node.remove_attr(&name)
         {
             state.dom_mutated = true;
@@ -402,10 +397,17 @@ fn schedule_timer(
     if store.entries.len() >= max_timers {
         return Err(range_error("maximum pending timers exceeded"));
     }
+    let next_nesting = store.nesting_level.saturating_add(1);
+    let delay_ms = if next_nesting > 5 && delay_ms < 4 {
+        4
+    } else {
+        delay_ms
+    };
     store.entries.push(TimerEntry {
         id,
         delay_ms,
         interval_ms: repeating.then_some(delay_ms),
+        nesting_level: next_nesting,
         doc_id,
         callback,
     });
@@ -443,13 +445,40 @@ pub(crate) fn cancel_doc_timers(vm: &mut Vm, doc_id: u32) {
 
 /// Return the number of currently queued timers (`setTimeout` / `setInterval`).
 pub(crate) fn pending_timer_count(vm: &Vm) -> u32 {
-    let Some(root) = get_vm_data::<TimerStoreRoot>(vm) else {
-        return 0;
-    };
-    let Some(store) = vm.host_data::<TimerStore>(root.0) else {
-        return 0;
-    };
-    u32::try_from(store.entries.len()).unwrap_or(u32::MAX)
+    get_vm_data::<TimerStoreRoot>(vm)
+        .and_then(|r| vm.host_data::<TimerStore>(r.0))
+        .map_or(0, |s| u32::try_from(s.entries.len()).unwrap_or(u32::MAX))
+}
+
+fn max_timer_drains(vm: &mut Vm) -> Result<usize, CoreEngineError> {
+    with_bridge(vm, |s| s.limits.max_timer_drains)
+        .map_err(|e| CoreEngineError::Script(e.to_string()))
+}
+
+fn check_watchdog(wd: Option<&WatchdogTimer>) -> Result<(), CoreEngineError> {
+    wd.map_or(Ok(()), WatchdogTimer::check)
+}
+
+fn invoke_timer_callback(
+    vm: &mut Vm,
+    entry: &TimerEntry,
+    watchdog: Option<&WatchdogTimer>,
+) -> Result<(), CoreEngineError> {
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, entry.callback);
+    let prev = timer_store_mut(vm).map_or(0, |s| {
+        std::mem::replace(&mut s.nesting_level, entry.nesting_level)
+    });
+    let res = with_child_frame_globals(vm, entry.doc_id, |vm| {
+        vm.call_value(entry.callback, js_undef(), &[])
+    })
+    .map_err(|e| CoreEngineError::Script(e.to_string()));
+    if let Ok(store) = timer_store_mut(vm) {
+        store.nesting_level = prev;
+    }
+    let call_res = res.and_then(|_| drain_mutation_observers(vm, watchdog));
+    restore_gc_roots(vm, mark);
+    call_res
 }
 
 /// Advance queued timers by `advance_ms`, firing every due timer once (and zero-delay
@@ -459,27 +488,19 @@ pub(crate) fn drain_due_timers(
     advance_ms: u64,
     watchdog: Option<&WatchdogTimer>,
 ) -> Result<(), CoreEngineError> {
-    let max_drains = with_bridge(vm, |state| state.limits.max_timer_drains)
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-
+    let max_drains = max_timer_drains(vm)?;
     let mut fired_ids = HashSet::new();
-    let mut ready: Vec<(u64, u64, Option<u32>, JsValue)> = Vec::new();
+    let mut ready = Vec::new();
     if let Ok(store) = timer_store_mut(vm) {
         let old = std::mem::take(&mut store.entries);
         let mut remaining = Vec::with_capacity(old.len());
         for mut entry in old {
             if entry.delay_ms <= advance_ms {
                 fired_ids.insert(entry.id);
-                if let Some(interval) = entry.interval_ms {
-                    remaining.push(TimerEntry {
-                        id: entry.id,
-                        delay_ms: interval,
-                        interval_ms: Some(interval),
-                        doc_id: entry.doc_id,
-                        callback: entry.callback,
-                    });
+                if let Some(next) = entry.interval_ms.and_then(|iv| entry.rescheduled(iv)) {
+                    remaining.push(next);
                 }
-                ready.push((entry.delay_ms, entry.id, entry.doc_id, entry.callback));
+                ready.push(entry);
             } else {
                 entry.delay_ms -= advance_ms;
                 remaining.push(entry);
@@ -487,22 +508,28 @@ pub(crate) fn drain_due_timers(
         }
         store.entries = remaining;
     }
-
-    ready.sort_by_key(|(delay, id, _, _)| (*delay, *id));
-    let mut drains = 0usize;
-    for (_, _, doc_id, callback) in ready {
-        if drains >= max_drains {
-            return Ok(());
-        }
-        if let Some(wd) = watchdog {
-            wd.check()?;
-        }
-        drains = drains.saturating_add(1);
-        let _ = with_child_frame_globals(vm, doc_id, |vm| vm.call_value(callback, js_undef(), &[]))
-            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-        drain_mutation_observers(vm, watchdog)?;
+    ready.sort_by_key(|e| (e.delay_ms, e.id));
+    let mark = save_gc_roots(vm);
+    for entry in &ready {
+        push_gc_root(vm, entry.callback);
     }
-
+    let mut drains = 0usize;
+    let ready_res = (|| -> Result<(), CoreEngineError> {
+        for entry in ready {
+            if drains >= max_drains {
+                return Ok(());
+            }
+            check_watchdog(watchdog)?;
+            drains = drains.saturating_add(1);
+            invoke_timer_callback(vm, &entry, watchdog)?;
+        }
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    ready_res?;
+    if drains >= max_drains {
+        return Ok(());
+    }
     drain_zero_delay_timers(vm, &mut fired_ids, &mut drains, max_drains, watchdog)
 }
 
@@ -514,10 +541,8 @@ fn drain_zero_delay_timers(
     watchdog: Option<&WatchdogTimer>,
 ) -> Result<(), CoreEngineError> {
     while *drains < max_drains {
-        if let Some(wd) = watchdog {
-            wd.check()?;
-        }
-        let (doc_id, next_zero) = {
+        check_watchdog(watchdog)?;
+        let entry = {
             let Ok(store) = timer_store_mut(vm) else {
                 return Ok(());
             };
@@ -532,22 +557,13 @@ fn drain_zero_delay_timers(
             };
             let entry = store.entries.remove(idx);
             fired_ids.insert(entry.id);
-            if let Some(interval) = entry.interval_ms {
-                store.entries.push(TimerEntry {
-                    id: entry.id,
-                    delay_ms: interval,
-                    interval_ms: Some(interval),
-                    doc_id: entry.doc_id,
-                    callback: entry.callback,
-                });
+            if let Some(next) = entry.interval_ms.and_then(|iv| entry.rescheduled(iv)) {
+                store.entries.push(next);
             }
-            (entry.doc_id, entry.callback)
+            entry
         };
         *drains = drains.saturating_add(1);
-        let _ =
-            with_child_frame_globals(vm, doc_id, |vm| vm.call_value(next_zero, js_undef(), &[]))
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-        drain_mutation_observers(vm, watchdog)?;
+        invoke_timer_callback(vm, &entry, watchdog)?;
     }
     Ok(())
 }
@@ -562,13 +578,10 @@ pub(crate) fn drain_timers(
     max_delay_ms: Option<u64>,
     watchdog: Option<&WatchdogTimer>,
 ) -> Result<(), CoreEngineError> {
-    let max_drains = with_bridge(vm, |state| state.limits.max_timer_drains)
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    let max_drains = max_timer_drains(vm)?;
     for _ in 0..max_drains {
-        if let Some(wd) = watchdog {
-            wd.check()?;
-        }
-        let (doc_id, next_callback) = {
+        check_watchdog(watchdog)?;
+        let entry = {
             let Ok(store) = timer_store_mut(vm) else {
                 return Ok(());
             };
@@ -576,30 +589,81 @@ pub(crate) fn drain_timers(
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| max_delay_ms.is_none_or(|cap| entry.delay_ms <= cap))
-                .min_by_key(|(_, entry)| (entry.delay_ms, entry.id))
+                .filter(|(_, e)| max_delay_ms.is_none_or(|cap| e.delay_ms <= cap))
+                .min_by_key(|(_, e)| (e.delay_ms, e.id))
             else {
                 return Ok(());
             };
             let entry = store.entries.remove(best_idx);
-            if let Some(interval) = entry.interval_ms {
-                store.entries.push(TimerEntry {
-                    id: entry.id,
-                    delay_ms: entry.delay_ms.saturating_add(interval),
-                    interval_ms: Some(interval),
-                    doc_id: entry.doc_id,
-                    callback: entry.callback,
-                });
+            if let Some(next) = entry
+                .interval_ms
+                .and_then(|iv| entry.rescheduled(entry.delay_ms.saturating_add(iv)))
+            {
+                store.entries.push(next);
             }
-            (entry.doc_id, entry.callback)
+            entry
         };
-        let _ = with_child_frame_globals(vm, doc_id, |vm| {
-            vm.call_value(next_callback, js_undef(), &[])
-        })
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-        drain_mutation_observers(vm, watchdog)?;
+        invoke_timer_callback(vm, &entry, watchdog)?;
     }
     Ok(())
+}
+
+pub(crate) const DOM_EXCEPTION_CODES: &[(&str, f64)] = &[
+    ("INDEX_SIZE_ERR", 1.0),
+    ("DOMSTRING_SIZE_ERR", 2.0),
+    ("HIERARCHY_REQUEST_ERR", 3.0),
+    ("WRONG_DOCUMENT_ERR", 4.0),
+    ("INVALID_CHARACTER_ERR", 5.0),
+    ("NO_DATA_ALLOWED_ERR", 6.0),
+    ("NO_MODIFICATION_ALLOWED_ERR", 7.0),
+    ("NOT_FOUND_ERR", 8.0),
+    ("NOT_SUPPORTED_ERR", 9.0),
+    ("INUSE_ATTRIBUTE_ERR", 10.0),
+    ("INVALID_STATE_ERR", 11.0),
+    ("SYNTAX_ERR", 12.0),
+    ("INVALID_MODIFICATION_ERR", 13.0),
+    ("NAMESPACE_ERR", 14.0),
+    ("INVALID_ACCESS_ERR", 15.0),
+    ("VALIDATION_ERR", 16.0),
+    ("TYPE_MISMATCH_ERR", 17.0),
+    ("SECURITY_ERR", 18.0),
+    ("NETWORK_ERR", 19.0),
+    ("ABORT_ERR", 20.0),
+    ("URL_MISMATCH_ERR", 21.0),
+    ("QUOTA_EXCEEDED_ERR", 22.0),
+    ("TIMEOUT_ERR", 23.0),
+    ("INVALID_NODE_TYPE_ERR", 24.0),
+    ("DATA_CLONE_ERR", 25.0),
+];
+
+/// Map a standard `DOMException` error name to its legacy numeric `.code`.
+#[must_use]
+pub(crate) fn dom_exception_code(name: &str) -> u16 {
+    match name {
+        "IndexSizeError" => 1,
+        "HierarchyRequestError" => 3,
+        "WrongDocumentError" => 4,
+        "InvalidCharacterError" => 5,
+        "NoModificationAllowedError" => 7,
+        "NotFoundError" => 8,
+        "NotSupportedError" => 9,
+        "InUseAttributeError" => 10,
+        "InvalidStateError" => 11,
+        "SyntaxError" => 12,
+        "InvalidModificationError" => 13,
+        "NamespaceError" => 14,
+        "InvalidAccessError" => 15,
+        "TypeMismatchError" => 17,
+        "SecurityError" => 18,
+        "NetworkError" => 19,
+        "AbortError" => 20,
+        "URLMismatchError" => 21,
+        "QuotaExceededError" => 22,
+        "TimeoutError" => 23,
+        "InvalidNodeTypeError" => 24,
+        "DataCloneError" => 25,
+        _ => 0,
+    }
 }
 
 fn install_dom_exception(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
@@ -613,6 +677,10 @@ fn install_dom_exception(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
     {
         o.proto = Some(err_proto);
     }
+    for &(k, v) in DOM_EXCEPTION_CODES {
+        define_readonly_prop(vm, ctor_h, k, js_num(v))?;
+        define_readonly_prop(vm, proto, k, js_num(v))?;
+    }
     vm.set_host_state(crate::js::ecmar_rt::DomExceptionProto(proto));
     let ctor = JsValue::from_handle(ctor_h);
     let _ = vm.set_property(ctor, "prototype", JsValue::from_handle(proto));
@@ -623,20 +691,16 @@ fn install_dom_exception(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
 
 fn dom_exception_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let message = if arg(args, 0).is_undefined() {
-        String::new()
-    } else {
-        let s = arg_str(vm, args, 0);
-        check_string_limit(&s, max_bytes, "DOMException message")?;
-        s
+    let read_opt = |idx: usize, fallback: &str, label: &str| -> EcmaResult<String> {
+        if arg(args, idx).is_undefined() {
+            return Ok(fallback.to_owned());
+        }
+        let s = arg_str(vm, args, idx);
+        check_string_limit(&s, max_bytes, label)?;
+        Ok(s)
     };
-    let name = if arg(args, 1).is_undefined() {
-        "Error".to_owned()
-    } else {
-        let s = arg_str(vm, args, 1);
-        check_string_limit(&s, max_bytes, "DOMException name")?;
-        s
-    };
+    let message = read_opt(0, "", "DOMException message")?;
+    let name = read_opt(1, "Error", "DOMException name")?;
     if let Some(obj) = this
         .as_handle()
         .filter(|h| h.kind() == ecmar::HeapKind::Object)
@@ -644,5 +708,61 @@ fn dom_exception_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
         populate_dom_exception_obj(vm, obj, &name, &message)
     } else {
         make_dom_exception_obj(vm, &name, &message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use ecmar::Realm;
+
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::dom_bridge::{DomBridgeState, install_dom_globals};
+    use crate::js::ecmar_rt::make_vm_config;
+
+    use super::*;
+
+    #[test]
+    fn nested_zero_delay_timers_clamp_to_four_ms_after_level_five() {
+        let dom = parse_html_chunked("<!doctype html><html><body></body></html>");
+        let state = Rc::new(RefCell::new(DomBridgeState::new(
+            dom,
+            JsLimits::default(),
+            Some("http://127.0.0.1:8080/".to_owned()),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        )));
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None)).unwrap();
+        let _ = install_dom_globals(realm.vm_mut(), Rc::clone(&state)).unwrap();
+        realm
+            .eval(
+                r#"
+                var count = 0;
+                function tick() {
+                    count++;
+                    if (count < 20) {
+                        setTimeout(tick, 0);
+                    }
+                }
+                setTimeout(tick, 0);
+                "#,
+            )
+            .unwrap();
+        drain_due_timers(realm.vm_mut(), 0, None).unwrap();
+        let count_val = realm.eval("count").unwrap();
+        let after_zero = realm.format_value(count_val);
+        assert_eq!(after_zero, "5");
+        let queued = pending_timer_count(realm.vm_mut());
+        assert_eq!(queued, 1);
+        let root = get_vm_data::<TimerStoreRoot>(realm.vm_mut()).unwrap().0;
+        let store = realm.vm_mut().host_data::<TimerStore>(root).unwrap();
+        assert_eq!(store.entries[0].delay_ms, 4);
+        assert_eq!(store.entries[0].nesting_level, 6);
+        assert_eq!(store.nesting_level, 0);
     }
 }

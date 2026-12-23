@@ -12,7 +12,8 @@ use zeroize::Zeroizing;
 use crate::adapter::EngineAdapter;
 use crate::error::HostError;
 use crate::server::provider::schemas::{invalid_params, map_host_err, require_str};
-use crate::server::state::{BrowserServerState, TabRecord, decode_hex_opaque_ref};
+use crate::server::refs::decode_hex_opaque_ref;
+use crate::server::state::{BrowserServerState, TabRecord};
 
 /// Redacted detail message recorded in responses and receipts for a succeeded `fill_secret`.
 pub(super) const REDACTED_SECRET_DETAIL: &str = "secret filled";

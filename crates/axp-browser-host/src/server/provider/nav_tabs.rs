@@ -10,6 +10,7 @@ use crate::adapter::EngineAdapter;
 use crate::control::{ControlArbiter, TabInFlightTracker};
 use crate::error::HostError;
 use crate::profile_registry::validate_profile_id_or_ephemeral;
+use crate::server::provider::mutation_safety::{check_expected_revision, optional_bool};
 use crate::server::provider::observe_cache::invalidate_tab_cache;
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, require_str, require_u64,
@@ -134,16 +135,28 @@ pub(crate) async fn handle_navigate<A: EngineAdapter + 'static>(
     let tab_id = require_u64(params, "tab_id")?;
     let raw_url = optional_str(params, "url")?;
     let history_action = optional_str(params, "history")?;
+    let dry_run = optional_bool(params, "dry_run")?.unwrap_or(false);
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
         .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_NAVIGATE)
         .map_err(map_host_err)?;
+    check_expected_revision(params, tab.mutation_seq)?;
 
     let nav_target = resolve_nav_target(state, &tab, raw_url, history_action)?;
     let target_url = match &nav_target {
         NavTarget::Push(url) | NavTarget::Step(_, url) | NavTarget::Reload(url) => url.as_str(),
     };
+    if dry_run {
+        return InProcessOutput::json(&json!({
+            "tab_id": tab_id,
+            "dry_run": true,
+            "would_navigate": true,
+            "url": target_url,
+            "profile_id": tab.profile_id,
+            "mutation_seq": tab.mutation_seq,
+        }));
+    }
     let nav = state
         .adapter()
         .navigate_in_profile(tab_id, tab.root_frame_id, &tab.profile_id, target_url)
@@ -172,6 +185,9 @@ pub(crate) async fn handle_navigate<A: EngineAdapter + 'static>(
             &nav.url,
         )
         .await;
+    let undo_token = state
+        .record_undo(tab_id, "navigate", Some(tab.url.clone()))
+        .map_err(map_host_err)?;
 
     InProcessOutput::json(&json!({
         "tab_id": tab_id,
@@ -185,6 +201,7 @@ pub(crate) async fn handle_navigate<A: EngineAdapter + 'static>(
         "history_len": history_state.len,
         "can_go_back": history_state.can_go_back,
         "can_go_forward": history_state.can_go_forward,
+        "undo_token": undo_token,
     }))
 }
 
@@ -245,11 +262,21 @@ async fn handle_tabs_switch<A: EngineAdapter + 'static>(
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     let tab_id = require_u64(params, "tab_id")?;
+    let dry_run = optional_bool(params, "dry_run")?.unwrap_or(false);
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
         .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_TABS)
         .map_err(map_host_err)?;
+    check_expected_revision(params, tab.mutation_seq)?;
+    if dry_run {
+        return InProcessOutput::json(&json!({
+            "active_tab_id": tab_id,
+            "dry_run": true,
+            "would_switch": true,
+            "tab": tab_record_json(&tab),
+        }));
+    }
     if let Ok(mut history) = state.tab_history.lock() {
         history.set_active_tab(tab_id);
     }
@@ -265,6 +292,7 @@ async fn handle_tabs_new<A: EngineAdapter + 'static>(
 ) -> Result<InProcessOutput, AxpError> {
     let raw_url = optional_str(params, "url")?.unwrap_or("about:blank");
     let requested_profile = optional_str(params, "profile_id")?;
+    let dry_run = optional_bool(params, "dry_run")?.unwrap_or(false);
     validate_navigation_url_scheme(raw_url, raw_url)?;
     let plan = state
         .subsystems()
@@ -276,6 +304,15 @@ async fn handle_tabs_new<A: EngineAdapter + 'static>(
         .subsystems()
         .check_agent_capability(state.session_id(), &plan.target_profile_id, BROWSER_TABS)
         .map_err(map_host_err)?;
+    if dry_run {
+        return InProcessOutput::json(&json!({
+            "dry_run": true,
+            "would_open": true,
+            "url": plan.sanitized_url,
+            "profile_id": plan.target_profile_id,
+            "backend": plan.backend,
+        }));
+    }
     state
         .subsystems()
         .record_navigation(plan.backend)

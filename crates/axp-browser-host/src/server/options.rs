@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axp_browser_sandbox::SandboxReport;
+use axp_browser_store::BrowserStore;
 
 use crate::profile_registry::ProfileRegistry;
 use crate::receipts::ReceiptLedger;
@@ -12,13 +13,19 @@ use crate::receipts::ReceiptLedger;
 pub struct BrowserServerOptions {
     /// Optional durable action receipt ledger. Defaults to an in-memory ledger.
     pub receipts: Option<Arc<ReceiptLedger>>,
+    /// Optional durable `redb` session, tab, and undo store.
+    pub durable_store: Option<Arc<BrowserStore>>,
+    /// Optional directory for persistent on-disk `ArtifactStore` payloads.
+    pub artifact_dir: Option<PathBuf>,
     /// Optional directory root for staged downloads and uploads. Defaults to a temp directory.
     pub transfer_root: Option<PathBuf>,
+    /// Optional persistent state directory for AXP runtime session durability.
+    pub state_dir: Option<PathBuf>,
     /// Default profile identifier validated against `[a-z0-9_-]{1,64}`. Defaults to `"default"`.
     pub default_profile_id: String,
     /// Optional shared [`ProfileRegistry`] for multi-profile container resolution.
     pub profile_registry: Option<Arc<ProfileRegistry>>,
-    /// Optional renderer [`SandboxReport`] surfaced under `browser://tabs/{tab_id}/metrics`.
+    /// Optional renderer [`SandboxReport`] surfaced under `state://browser/tabs/{tab_id}/metrics`.
     pub sandbox_report: Option<SandboxReport>,
     /// Enforce fail-closed [`crate::AgentGrantBroker`] checks on agent provider handlers.
     pub enforce_agent_grants: bool,
@@ -30,16 +37,7 @@ pub struct BrowserServerOptions {
 
 impl Default for BrowserServerOptions {
     fn default() -> Self {
-        Self {
-            receipts: None,
-            transfer_root: None,
-            default_profile_id: "default".to_owned(),
-            profile_registry: None,
-            sandbox_report: None,
-            enforce_agent_grants: false,
-            mcp_edge: false,
-            mcp_bootstrap_token: None,
-        }
+        Self::production()
     }
 }
 
@@ -48,8 +46,28 @@ impl BrowserServerOptions {
     #[must_use]
     pub fn production() -> Self {
         Self {
+            receipts: None,
+            durable_store: None,
+            artifact_dir: None,
+            transfer_root: None,
+            state_dir: None,
+            default_profile_id: "default".to_owned(),
+            profile_registry: None,
+            sandbox_report: None,
             enforce_agent_grants: true,
-            ..Self::default()
+            mcp_edge: false,
+            mcp_bootstrap_token: None,
+        }
+    }
+
+    /// Construct server options with agent grant enforcement disabled.
+    ///
+    /// Intended strictly for tests and local benchmarks that intentionally bypass grant checks.
+    #[must_use]
+    pub fn insecure_for_tests() -> Self {
+        Self {
+            enforce_agent_grants: false,
+            ..Self::production()
         }
     }
 }
@@ -58,7 +76,10 @@ impl std::fmt::Debug for BrowserServerOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserServerOptions")
             .field("has_receipts", &self.receipts.is_some())
+            .field("has_durable_store", &self.durable_store.is_some())
+            .field("artifact_dir", &self.artifact_dir)
             .field("transfer_root", &self.transfer_root)
+            .field("state_dir", &self.state_dir)
             .field("default_profile_id", &self.default_profile_id)
             .field("has_profile_registry", &self.profile_registry.is_some())
             .field("has_sandbox_report", &self.sandbox_report.is_some())
@@ -69,5 +90,17 @@ impl std::fmt::Debug for BrowserServerOptions {
                 &self.mcp_bootstrap_token.is_some(),
             )
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BrowserServerOptions;
+
+    #[test]
+    fn default_and_production_enforce_agent_grants() {
+        assert!(BrowserServerOptions::default().enforce_agent_grants);
+        assert!(BrowserServerOptions::production().enforce_agent_grants);
+        assert!(!BrowserServerOptions::insecure_for_tests().enforce_agent_grants);
     }
 }

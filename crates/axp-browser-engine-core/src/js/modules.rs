@@ -130,8 +130,37 @@ impl ImportMap {
         Self::default()
     }
 
+    /// Return whether this import map has no `imports` or `scopes` entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.imports.is_empty() && self.scopes.is_empty()
+    }
+
+    /// Merge all `imports` and `scopes` entries from `other` into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        for (key, target) in &other.imports {
+            self.imports.insert(key.clone(), target.clone());
+        }
+        for (scope, map) in &other.scopes {
+            let entry = self.scopes.entry(scope.clone()).or_default();
+            for (key, target) in map {
+                entry.insert(key.clone(), target.clone());
+            }
+        }
+    }
+
     /// Parse a `<script type="importmap">` JSON payload and merge it into `self`.
     pub fn merge_json(&mut self, json: &str) -> Result<(), CoreEngineError> {
+        self.merge_json_with_base(json, None)
+    }
+
+    /// Parse a `<script type="importmap">` JSON payload, resolving relative target URLs
+    /// and scope prefixes against `base_url` per WHATWG Import Maps.
+    pub fn merge_json_with_base(
+        &mut self,
+        json: &str,
+        base_url: Option<&str>,
+    ) -> Result<(), CoreEngineError> {
         let value: Value = serde_json::from_str(json)
             .map_err(|err| CoreEngineError::Script(format!("invalid importmap JSON: {err}")))?;
         let Some(root) = value.as_object() else {
@@ -140,7 +169,7 @@ impl ImportMap {
             ));
         };
         if let Some(imports_val) = root.get("imports") {
-            let map = parse_specifier_map(imports_val, "imports")?;
+            let map = parse_specifier_map(imports_val, "imports", base_url)?;
             self.imports.extend(map);
         }
         if let Some(scopes_val) = root.get("scopes") {
@@ -150,9 +179,14 @@ impl ImportMap {
                 ));
             };
             for (scope_prefix, scope_map_val) in scopes_obj {
-                let scope_map = parse_specifier_map(scope_map_val, scope_prefix)?;
+                let normalized_scope = if base_url.is_some() {
+                    resolve_target_url(scope_prefix, base_url)
+                } else {
+                    scope_prefix.clone()
+                };
+                let scope_map = parse_specifier_map(scope_map_val, scope_prefix, base_url)?;
                 self.scopes
-                    .entry(scope_prefix.clone())
+                    .entry(normalized_scope)
                     .or_default()
                     .extend(scope_map);
             }
@@ -163,6 +197,12 @@ impl ImportMap {
     /// Resolve `specifier` relative to an optional `referrer_url`.
     #[must_use]
     pub fn resolve(&self, specifier: &str, referrer_url: Option<&str>) -> Option<String> {
+        let is_url_like = Url::parse(specifier).is_ok()
+            || specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || specifier.starts_with('/');
+        let normalized_spec = is_url_like.then(|| resolve_target_url(specifier, referrer_url));
+
         if let Some(referrer) = referrer_url {
             let mut matching_scopes: Vec<(&str, &BTreeMap<String, String>)> = self
                 .scopes
@@ -175,30 +215,28 @@ impl ImportMap {
                 .collect();
             matching_scopes.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
             for (_, scope_map) in matching_scopes {
-                if let Some(resolved) = resolve_in_map(scope_map, specifier) {
+                if let Some(resolved) =
+                    resolve_in_map_with_normalized(scope_map, specifier, normalized_spec.as_deref())
+                {
                     return Some(resolve_target_url(&resolved, referrer_url));
                 }
             }
         }
 
-        if let Some(resolved) = resolve_in_map(&self.imports, specifier) {
+        if let Some(resolved) =
+            resolve_in_map_with_normalized(&self.imports, specifier, normalized_spec.as_deref())
+        {
             return Some(resolve_target_url(&resolved, referrer_url));
         }
 
-        if Url::parse(specifier).is_ok() {
-            return Some(specifier.to_owned());
-        }
-        if specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/')
-        {
-            return Some(resolve_target_url(specifier, referrer_url));
-        }
-        None
+        normalized_spec
     }
 }
 
 fn parse_specifier_map(
     value: &Value,
     label: &str,
+    base_url: Option<&str>,
 ) -> Result<BTreeMap<String, String>, CoreEngineError> {
     let Some(obj) = value.as_object() else {
         return Err(CoreEngineError::Script(format!(
@@ -212,9 +250,33 @@ fn parse_specifier_map(
                 "importmap `{label}` entry `{key}` must be a string"
             )));
         };
-        out.insert(key.clone(), target_str.to_owned());
+        let resolved_key = if base_url.is_some()
+            && (key.starts_with("./") || key.starts_with("../") || key.starts_with('/'))
+        {
+            resolve_target_url(key, base_url)
+        } else {
+            key.clone()
+        };
+        let resolved_target = if base_url.is_some() {
+            resolve_target_url(target_str, base_url)
+        } else {
+            target_str.to_owned()
+        };
+        if resolved_key.ends_with('/') && !resolved_target.ends_with('/') {
+            continue;
+        }
+        out.insert(resolved_key, resolved_target);
     }
     Ok(out)
+}
+
+fn resolve_in_map_with_normalized(
+    map: &BTreeMap<String, String>,
+    specifier: &str,
+    normalized_spec: Option<&str>,
+) -> Option<String> {
+    resolve_in_map(map, specifier)
+        .or_else(|| normalized_spec.and_then(|ns| resolve_in_map(map, ns)))
 }
 
 fn resolve_in_map(map: &BTreeMap<String, String>, specifier: &str) -> Option<String> {
@@ -230,7 +292,10 @@ fn resolve_in_map(map: &BTreeMap<String, String>, specifier: &str) -> Option<Str
             best_prefix = Some((prefix.as_str(), target.as_str()));
         }
     }
-    best_prefix.map(|(prefix, target)| format!("{target}{}", &specifier[prefix.len()..]))
+    best_prefix.map(|(prefix, target)| {
+        let joined = format!("{target}{}", &specifier[prefix.len()..]);
+        Url::parse(&joined).map_or(joined, |u| u.to_string())
+    })
 }
 
 fn resolve_target_url(target: &str, referrer_url: Option<&str>) -> String {
@@ -251,6 +316,7 @@ pub(crate) struct ImportMapModuleLoader {
     import_map: Rc<RefCell<ImportMap>>,
     sources: Rc<RefCell<HashMap<String, ModuleFetchResponse>>>,
     fetched_count: Rc<RefCell<usize>>,
+    missing_module_urls: Rc<RefCell<Vec<String>>>,
     fetcher: Option<Rc<dyn ModuleFetcher>>,
     base_url: Option<String>,
 }
@@ -262,14 +328,47 @@ impl ImportMapModuleLoader {
             import_map: Rc::new(RefCell::new(ImportMap::new())),
             sources: Rc::new(RefCell::new(HashMap::new())),
             fetched_count: Rc::new(RefCell::new(0)),
+            missing_module_urls: Rc::new(RefCell::new(Vec::new())),
             fetcher: None,
             base_url,
+        }
+    }
+
+    /// Drain resolved module URLs requested via `load` that were absent from the cache.
+    pub(crate) fn take_missing_module_urls(&self) -> Vec<String> {
+        self.missing_module_urls
+            .try_borrow_mut()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+
+    fn record_missing_module_url(&self, resolved: &str) {
+        let trimmed = resolved.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("blob:"))
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.missing_module_urls.try_borrow_mut()
+            && guard.len() < MAX_MODULES
+            && !guard.iter().any(|u| u == trimmed)
+        {
+            guard.push(trimmed.to_owned());
         }
     }
 
     /// Return a shared handle to the underlying [`ImportMap`].
     pub(crate) fn import_map(&self) -> Rc<RefCell<ImportMap>> {
         Rc::clone(&self.import_map)
+    }
+
+    /// Merge entries from `other` into this loader's [`ImportMap`].
+    pub(crate) fn merge_import_map(&self, other: &ImportMap) {
+        if let Ok(mut guard) = self.import_map.try_borrow_mut() {
+            guard.merge(other);
+        }
     }
 
     /// Attach a pluggable [`ModuleFetcher`] for uncached external module URLs.
@@ -342,6 +441,7 @@ impl ImportMapModuleLoader {
         }
 
         let Some(ref fetcher) = self.fetcher else {
+            self.record_missing_module_url(resolved);
             return Err(CoreEngineError::Script(format!(
                 "module not found: `{resolved}`"
             )));
@@ -358,7 +458,13 @@ impl ImportMapModuleLoader {
         *count = count.saturating_add(1);
         drop(count);
 
-        let resp = fetcher.fetch(resolved)?;
+        let resp = match fetcher.fetch(resolved) {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.record_missing_module_url(resolved);
+                return Err(err);
+            }
+        };
         if !same_origin_or_cors(
             self.base_url.as_deref(),
             resolved,
@@ -376,19 +482,45 @@ impl ImportMapModuleLoader {
     }
 }
 
+const IFRAME_MODULE_SCOPE_PREFIX: &str = "axp-frame://";
+
+/// Scope a child-iframe ES module URL by browsing-context identity `(iframe_slot, generation)`
+/// so recreated or sibling iframes loading the same URL do not collide in the shared VM module map.
+pub(crate) fn scope_iframe_module_url(iframe_slot: u32, generation: u32, url: &str) -> String {
+    let (_, raw) = split_iframe_module_scope(url);
+    format!("{IFRAME_MODULE_SCOPE_PREFIX}{iframe_slot}/{generation}|{raw}")
+}
+
+fn split_iframe_module_scope(spec: &str) -> (Option<&str>, &str) {
+    if spec.starts_with(IFRAME_MODULE_SCOPE_PREFIX)
+        && let Some(pipe) = spec.find('|')
+    {
+        return (Some(&spec[..=pipe]), &spec[pipe + 1..]);
+    }
+    (None, spec)
+}
+
 impl ModuleLoader for ImportMapModuleLoader {
     fn resolve(&self, specifier: &str, referrer: &str) -> EcmaResult<String> {
-        let ref_opt = if referrer.is_empty() {
+        let (scope, real_referrer) = split_iframe_module_scope(referrer);
+        let (_, real_spec) = split_iframe_module_scope(specifier);
+        let ref_opt = if real_referrer.is_empty() {
             self.base_url.as_deref()
         } else {
-            Some(referrer)
+            Some(real_referrer)
         };
-        self.resolve_specifier(specifier, ref_opt)
-            .map_err(|err| EcmaError::TypeError(err.to_string()))
+        let resolved = self
+            .resolve_specifier(real_spec, ref_opt)
+            .map_err(|err| EcmaError::TypeError(err.to_string()))?;
+        Ok(match scope {
+            Some(prefix) => format!("{prefix}{resolved}"),
+            None => resolved,
+        })
     }
 
     fn load(&self, resolved: &str, _import_type: Option<&str>) -> EcmaResult<String> {
-        self.fetch_module_source(resolved)
+        let (_, real_resolved) = split_iframe_module_scope(resolved);
+        self.fetch_module_source(real_resolved)
             .map_err(|err| EcmaError::TypeError(err.to_string()))
     }
 }
@@ -414,4 +546,115 @@ pub(crate) fn evaluate_module_source_with_loader(
     eval_res?;
     drain_res?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iframe_module_scope_preserves_relative_resolution_and_isolates_generations() {
+        let loader =
+            ImportMapModuleLoader::new(Some("https://example.test/app/index.html".to_owned()));
+        loader.register_source_with_cors(
+            "https://example.test/app/dep.js",
+            "export const value = 42;",
+            None,
+        );
+        let gen1 = scope_iframe_module_url(7, 1, "https://example.test/app/main.js");
+        let gen2 = scope_iframe_module_url(7, 2, "https://example.test/app/main.js");
+        assert_ne!(gen1, gen2);
+        let dep1 = loader.resolve("./dep.js", &gen1).expect("resolve gen1");
+        let dep2 = loader.resolve("./dep.js", &gen2).expect("resolve gen2");
+        assert_ne!(dep1, dep2);
+        assert_eq!(
+            loader.load(&dep1, None).expect("load dep1"),
+            "export const value = 42;"
+        );
+        assert_eq!(
+            loader.load(&dep2, None).expect("load dep2"),
+            "export const value = 42;"
+        );
+    }
+
+    #[test]
+    fn import_map_resolves_exact_prefix_and_scopes_against_document_base_url() {
+        let mut map = ImportMap::new();
+        map.merge_json_with_base(
+            r#"{
+                "imports": {
+                    "three": "../build/three.module.js",
+                    "three/addons/": "./jsm/",
+                    "pkg/": "/vendor/pkg/",
+                    "pkg/sub/": "/vendor/pkg-sub-v2/"
+                },
+                "scopes": {
+                    "./jsm/": {
+                        "pkg": "/scoped/pkg-jsm.js"
+                    },
+                    "./jsm/controls/": {
+                        "pkg": "/scoped/pkg-controls.js"
+                    }
+                }
+            }"#,
+            Some("https://example.test/examples/webgl_cube.html"),
+        )
+        .expect("parse importmap");
+
+        // Exact match resolved against document base URL even from a nested referrer.
+        assert_eq!(
+            map.resolve(
+                "three",
+                Some("https://example.test/examples/jsm/controls/OrbitControls.js")
+            )
+            .as_deref(),
+            Some("https://example.test/build/three.module.js")
+        );
+
+        // Trailing-slash prefix resolution.
+        assert_eq!(
+            map.resolve(
+                "three/addons/controls/OrbitControls.js",
+                Some("https://example.test/examples/webgl_cube.html")
+            )
+            .as_deref(),
+            Some("https://example.test/examples/jsm/controls/OrbitControls.js")
+        );
+
+        // Longest trailing-slash prefix wins.
+        assert_eq!(
+            map.resolve(
+                "pkg/sub/a.js",
+                Some("https://example.test/examples/page.html")
+            )
+            .as_deref(),
+            Some("https://example.test/vendor/pkg-sub-v2/a.js")
+        );
+        assert_eq!(
+            map.resolve(
+                "pkg/other.js",
+                Some("https://example.test/examples/page.html")
+            )
+            .as_deref(),
+            Some("https://example.test/vendor/pkg/other.js")
+        );
+
+        // Scopes: longest matching scope prefix wins over shorter scope.
+        assert_eq!(
+            map.resolve(
+                "pkg",
+                Some("https://example.test/examples/jsm/controls/OrbitControls.js")
+            )
+            .as_deref(),
+            Some("https://example.test/scoped/pkg-controls.js")
+        );
+        assert_eq!(
+            map.resolve(
+                "pkg",
+                Some("https://example.test/examples/jsm/loaders/GLTFLoader.js")
+            )
+            .as_deref(),
+            Some("https://example.test/scoped/pkg-jsm.js")
+        );
+    }
 }

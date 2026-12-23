@@ -95,10 +95,17 @@ impl NodeSlot {
     /// Look up an attribute value by ASCII case-insensitive name.
     #[must_use]
     pub fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.attrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        } else {
+            self.attrs
+                .iter()
+                .find(|(k, _)| k.as_str() == name)
+                .map(|(_, v)| v.as_str())
+        }
     }
 
     /// Insert or replace an attribute value and update derived flags.
@@ -116,7 +123,12 @@ impl NodeSlot {
         {
             *existing = value;
         } else {
-            self.attrs.push((name.to_ascii_lowercase(), value));
+            let key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_owned()
+            };
+            self.attrs.push((key, value));
         }
     }
 
@@ -142,6 +154,9 @@ pub struct SlabDom {
     live_count: usize,
     quirks_mode: QuirksMode,
     mutation_epoch: u64,
+    pub(crate) style_slots: Vec<u32>,
+    pub(crate) style_epoch: u64,
+    pub(crate) has_element_in_style: bool,
 }
 
 impl Default for SlabDom {
@@ -162,6 +177,9 @@ impl SlabDom {
             live_count: 0,
             quirks_mode: QuirksMode::NoQuirks,
             mutation_epoch: 0,
+            style_slots: Vec::new(),
+            style_epoch: 0,
+            has_element_in_style: false,
         };
         dom.document_slot = dom.alloc_slot(NodeKind::Document, Vec::new());
         dom
@@ -177,6 +195,12 @@ impl SlabDom {
     #[must_use]
     pub fn len(&self) -> usize {
         self.live_count
+    }
+
+    /// Return the total number of backing slot entries, including freed slots.
+    #[must_use]
+    pub fn slot_capacity(&self) -> usize {
+        self.slots.len()
     }
 
     /// Return `true` when zero live nodes are stored.
@@ -211,8 +235,12 @@ impl SlabDom {
     /// Return a mutable reference to the live slot at `slot_index`.
     #[must_use]
     pub fn get_mut(&mut self, slot_index: u32) -> Option<&mut NodeSlot> {
+        let affects_style = !self.style_slots.is_empty() && self.slot_affects_style(slot_index);
         let slot = self.slots.get_mut(slot_index as usize)?.as_mut()?;
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        if affects_style {
+            self.style_epoch = self.style_epoch.wrapping_add(1);
+        }
         Some(slot)
     }
 
@@ -225,6 +253,8 @@ impl SlabDom {
 
     /// Allocate a new node slot, reusing a freed slot and bumping its generation when available.
     pub fn alloc_slot(&mut self, kind: NodeKind, attrs: Vec<(String, String)>) -> u32 {
+        let is_style =
+            matches!(&kind, NodeKind::Element { tag } if tag.eq_ignore_ascii_case("style"));
         let disabled = attrs
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("disabled"));
@@ -259,17 +289,67 @@ impl SlabDom {
             shadow_host: None,
         });
         self.live_count = self.live_count.saturating_add(1);
+        if is_style {
+            self.register_style_slot(slot_index);
+        }
         self.bump_mutation_epoch();
         slot_index
     }
 
     /// Append `child` as the last child of `parent`, detaching from any previous parent.
     pub fn append_child(&mut self, parent: u32, child: u32) {
-        self.detach(child);
-        if self.get(child).is_none() || self.get(parent).is_none() {
+        let Some(child_parent) = self.get(child).map(|c| c.parent) else {
+            return;
+        };
+        if self.get(parent).is_none() {
             return;
         }
+        if child_parent != NO_NODE {
+            self.detach(child);
+        }
         self.insert_child_at(parent, child, usize::MAX);
+    }
+
+    fn slot_links(&self, slot: u32) -> Option<(u32, u32, u32)> {
+        self.get(slot)
+            .map(|s| (s.parent, s.prev_sibling, s.next_sibling))
+    }
+
+    fn endpoint_pos(parent: &NodeSlot, target: u32, prev: u32, next: u32) -> Option<usize> {
+        if prev == NO_NODE && parent.children.first() == Some(&target) {
+            Some(0)
+        } else if next == NO_NODE && parent.children.last() == Some(&target) {
+            parent.children.len().checked_sub(1)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_insert_positions(
+        pslot: &NodeSlot,
+        before: u32,
+        b_ends: (u32, u32),
+        child: Option<(u32, u32, u32)>,
+    ) -> (Option<usize>, Option<usize>) {
+        let mut bpos = Self::endpoint_pos(pslot, before, b_ends.0, b_ends.1);
+        let mut cpos = child.and_then(|(c, p, n)| Self::endpoint_pos(pslot, c, p, n));
+        if bpos.is_some() && (child.is_none() || cpos.is_some()) {
+            return (bpos, cpos);
+        }
+        for (idx, &c) in pslot.children.iter().enumerate() {
+            if bpos.is_none() && c == before {
+                bpos = Some(idx);
+            } else if let Some((ch, _, _)) = child
+                && cpos.is_none()
+                && c == ch
+            {
+                cpos = Some(idx);
+            }
+            if bpos.is_some() && (child.is_none() || cpos.is_some()) {
+                break;
+            }
+        }
+        (bpos, cpos)
     }
 
     /// Insert `child` immediately before direct child `before` under `parent`.
@@ -277,90 +357,129 @@ impl SlabDom {
     /// Returns `false` if `child` is missing or `before` is not a direct child of `parent`,
     /// leaving the DOM unchanged.
     pub fn insert_before(&mut self, parent: u32, child: u32, before: u32) -> bool {
-        if self.get(child).is_none() {
-            return false;
-        }
-        let Some(before_is_child) = self.get(parent).map(|p| p.children.contains(&before)) else {
-            return false;
-        };
-        if !before_is_child {
-            return false;
-        }
-        if child == before {
-            return true;
-        }
-        self.detach(child);
-        let Some(pos) = self
-            .get(parent)
-            .and_then(|p| p.children.iter().position(|&c| c == before))
+        let (Some((cp, cprev, cnext)), Some((bp, bprev, bnext))) =
+            (self.slot_links(child), self.slot_links(before))
         else {
             return false;
         };
+        if bp != parent {
+            return false;
+        }
+        if child == before || (cp == parent && cnext == before) {
+            return true;
+        }
+        let Some(pslot) = self.get(parent) else {
+            return false;
+        };
+        let same = (cp == parent).then_some((child, cprev, cnext));
+        let (Some(mut pos), cpos) =
+            Self::resolve_insert_positions(pslot, before, (bprev, bnext), same)
+        else {
+            return false;
+        };
+        if let Some(old_pos) = cpos {
+            pos = if old_pos < pos { pos - 1 } else { pos };
+            self.unlink_siblings(cprev, cnext);
+            if let Some(ps) = self.get_mut(parent)
+                && ps.children.get(old_pos) == Some(&child)
+            {
+                ps.children.remove(old_pos);
+            }
+            self.set_links(child, NO_NODE, NO_NODE, NO_NODE);
+        } else if cp != NO_NODE {
+            self.detach(child);
+        }
         self.insert_child_at(parent, child, pos);
         true
     }
 
-    fn insert_child_at(&mut self, parent: u32, child: u32, pos: usize) {
-        let (prev, next) = {
-            let Some(parent_slot) = self.get_mut(parent) else {
-                return;
-            };
-            let clamped = pos.min(parent_slot.children.len());
-            let prev = clamped
-                .checked_sub(1)
-                .and_then(|i| parent_slot.children.get(i).copied())
-                .unwrap_or(NO_NODE);
-            let next = parent_slot
-                .children
-                .get(clamped)
-                .copied()
-                .unwrap_or(NO_NODE);
-            parent_slot.children.insert(clamped, child);
-            (prev, next)
-        };
+    fn set_links(&mut self, slot: u32, parent: u32, prev: u32, next: u32) {
+        if let Some(s) = self.get_mut(slot) {
+            (s.parent, s.prev_sibling, s.next_sibling) = (parent, prev, next);
+        }
+    }
+
+    fn unlink_siblings(&mut self, prev: u32, next: u32) {
         if prev != NO_NODE
-            && let Some(prev_slot) = self.get_mut(prev)
+            && let Some(s) = self.get_mut(prev)
         {
-            prev_slot.next_sibling = child;
+            s.next_sibling = next;
         }
         if next != NO_NODE
-            && let Some(next_slot) = self.get_mut(next)
+            && let Some(s) = self.get_mut(next)
         {
-            next_slot.prev_sibling = child;
+            s.prev_sibling = prev;
         }
-        if let Some(child_slot) = self.get_mut(child) {
-            child_slot.parent = parent;
-            child_slot.prev_sibling = prev;
-            child_slot.next_sibling = next;
+    }
+
+    fn insert_child_at(&mut self, parent: u32, child: u32, pos: usize) {
+        self.note_child_inserted_for_style(parent, child);
+        let Some(parent_slot) = self.get_mut(parent) else {
+            return;
+        };
+        let clamped = pos.min(parent_slot.children.len());
+        let prev = clamped
+            .checked_sub(1)
+            .and_then(|i| parent_slot.children.get(i).copied())
+            .unwrap_or(NO_NODE);
+        let next = parent_slot
+            .children
+            .get(clamped)
+            .copied()
+            .unwrap_or(NO_NODE);
+        parent_slot.children.insert(clamped, child);
+        if prev != NO_NODE
+            && let Some(s) = self.get_mut(prev)
+        {
+            s.next_sibling = child;
         }
+        if next != NO_NODE
+            && let Some(s) = self.get_mut(next)
+        {
+            s.prev_sibling = child;
+        }
+        self.set_links(child, parent, prev, next);
     }
 
     /// Detach `child` from its current parent without freeing it.
     pub fn detach(&mut self, child: u32) {
-        let Some(slot) = self.get(child) else {
+        let Some((parent, prev, next)) = self.slot_links(child) else {
             return;
         };
-        let (parent, prev, next) = (slot.parent, slot.prev_sibling, slot.next_sibling);
-        if prev != NO_NODE
-            && let Some(prev_slot) = self.get_mut(prev)
-        {
-            prev_slot.next_sibling = next;
+        if parent == NO_NODE && prev == NO_NODE && next == NO_NODE {
+            return;
         }
-        if next != NO_NODE
-            && let Some(next_slot) = self.get_mut(next)
-        {
-            next_slot.prev_sibling = prev;
-        }
+        self.unlink_siblings(prev, next);
         if parent != NO_NODE
             && let Some(parent_slot) = self.get_mut(parent)
         {
-            parent_slot.children.retain(|&c| c != child);
+            if parent_slot.children.last() == Some(&child) {
+                parent_slot.children.pop();
+            } else if prev == NO_NODE && parent_slot.children.first() == Some(&child) {
+                parent_slot.children.remove(0);
+            } else if let Some(pos) = parent_slot.children.iter().position(|&c| c == child) {
+                parent_slot.children.remove(pos);
+            }
         }
-        if let Some(child_slot) = self.get_mut(child) {
-            child_slot.parent = NO_NODE;
-            child_slot.prev_sibling = NO_NODE;
-            child_slot.next_sibling = NO_NODE;
+        self.set_links(child, NO_NODE, NO_NODE, NO_NODE);
+    }
+
+    /// Detach all direct children of `parent` in one pass and return their slot indices.
+    pub fn clear_children(&mut self, parent: u32) -> Vec<u32> {
+        let Some(p) = self.slots.get_mut(parent as usize).and_then(Option::as_mut) else {
+            return Vec::new();
+        };
+        let children = std::mem::take(&mut p.children);
+        for &child in &children {
+            if let Some(s) = self.slots.get_mut(child as usize).and_then(Option::as_mut) {
+                (s.parent, s.prev_sibling, s.next_sibling) = (NO_NODE, NO_NODE, NO_NODE);
+            }
         }
+        if !children.is_empty() {
+            self.note_children_cleared_for_style(parent);
+            self.bump_mutation_epoch();
+        }
+        children
     }
 
     /// Detach and recursively free `root` and all descendants into the generational free-list.
@@ -379,6 +498,7 @@ impl SlabDom {
             else {
                 continue;
             };
+            self.note_slot_removed_for_style(&slot, slot_index);
             if let Some(sr) = slot.shadow_root {
                 stack.push(sr);
             }
@@ -393,152 +513,9 @@ impl SlabDom {
         removed
     }
 
-    /// Return the value of attribute `name` on `slot_index`.
-    #[must_use]
-    pub fn attr(&self, slot_index: u32, name: &str) -> Option<&str> {
-        self.get(slot_index)?.attr(name)
-    }
-
-    /// Update the live control value of `slot_index`.
-    pub fn set_value(&mut self, slot_index: u32, value: String) -> bool {
-        if let Some(slot) = self.get_mut(slot_index) {
-            slot.value = Some(value);
-            return true;
-        }
-        false
-    }
-
-    /// Walk up the parent chain looking for the nearest element with attribute `name`.
-    #[must_use]
-    pub fn ancestor_with_attr(&self, start: u32, name: &str) -> Option<u32> {
-        let mut current = start;
-        let mut hops = 0usize;
-        while current != NO_NODE && hops < 512 {
-            let slot = self.get(current)?;
-            if slot.attr(name).is_some() {
-                return Some(current);
-            }
-            current = slot.parent;
-            hops = hops.saturating_add(1);
-        }
-        None
-    }
-
-    /// Walk up the parent chain looking for the nearest element with `tag`.
-    #[must_use]
-    pub fn ancestor_with_tag(&self, start: u32, tag: &str) -> Option<u32> {
-        let mut current = start;
-        let mut hops = 0usize;
-        while current != NO_NODE && hops < 512 {
-            let slot = self.get(current)?;
-            if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
-                return Some(current);
-            }
-            current = slot.parent;
-            hops = hops.saturating_add(1);
-        }
-        None
-    }
-
-    /// Attach a shadow root with `mode` to `host_slot`.
-    ///
-    /// Returns `None` for the document root, non-element slots, or hosts that already
-    /// have an attached shadow root.
-    pub fn attach_shadow(&mut self, host_slot: u32, mode: ShadowMode) -> Option<u32> {
-        if host_slot == self.document_slot {
-            return None;
-        }
-        let host = self.get(host_slot)?;
-        if !matches!(host.kind, NodeKind::Element { .. }) || host.shadow_root.is_some() {
-            return None;
-        }
-        let root_slot = self.alloc_slot(NodeKind::ShadowRoot(mode), Vec::new());
-        if let Some(root) = self.get_mut(root_slot) {
-            root.shadow_host = Some(host_slot);
-        }
-        if let Some(host_mut) = self.get_mut(host_slot) {
-            host_mut.shadow_root = Some(root_slot);
-        }
-        Some(root_slot)
-    }
-
-    /// Return the attached shadow root slot and mode for `host_slot`, if any.
-    #[must_use]
-    pub fn shadow_root(&self, host_slot: u32) -> Option<(u32, ShadowMode)> {
-        let host = self.get(host_slot)?;
-        let root_idx = host.shadow_root?;
-        let root = self.get(root_idx)?;
-        match root.kind {
-            NodeKind::ShadowRoot(mode) => Some((root_idx, mode)),
-            _ => None,
-        }
-    }
-
-    /// Return `true` if `slot` is a closed shadow root or lies inside one.
-    #[must_use]
-    pub fn is_inside_closed_shadow(&self, slot: u32) -> bool {
-        const MAX_PARENT_HOPS: usize = 512;
-        let mut current = slot;
-        let mut hops = 0usize;
-        while current != NO_NODE {
-            if hops >= MAX_PARENT_HOPS {
-                return true;
-            }
-            let Some(node) = self.get(current) else {
-                return false;
-            };
-            if matches!(node.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
-                return true;
-            }
-            current = node.parent;
-            hops = hops.saturating_add(1);
-        }
-        false
-    }
-
-    /// Collect concatenated descendant text content for `slot_index`.
-    #[must_use]
-    pub fn text_content(&self, slot_index: u32) -> String {
-        let mut out = String::new();
-        let mut stack = vec![slot_index];
-        let mut visited = 0usize;
-        while let Some(idx) = stack.pop() {
-            if visited >= 65_536 {
-                break;
-            }
-            let Some(slot) = self.get(idx) else {
-                continue;
-            };
-            visited = visited.saturating_add(1);
-            match &slot.kind {
-                NodeKind::Text(text) => out.push_str(text),
-                NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
-                    for &child in slot.children.iter().rev() {
-                        stack.push(child);
-                    }
-                }
-                NodeKind::Comment(_) => {}
-            }
-        }
-        out
-    }
-
     /// Iterate over all live slots in ascending slot-index order.
     pub fn iter_slots(&self) -> impl Iterator<Item = &NodeSlot> {
         self.slots.iter().filter_map(Option::as_ref)
-    }
-
-    /// Find the last child of `parent` if it is a text node and append `text` to it.
-    fn try_merge_tail_text(&mut self, parent: u32, text: &str) -> bool {
-        let last_child = self.get(parent).and_then(|p| p.children.last().copied());
-        if let Some(last_idx) = last_child
-            && let Some(slot) = self.get_mut(last_idx)
-            && let NodeKind::Text(existing) = &mut slot.kind
-        {
-            existing.push_str(text);
-            return true;
-        }
-        false
     }
 
     fn insert_before_sibling(&mut self, sibling: u32, child: NodeOrText<DomHandle>) {
@@ -587,7 +564,8 @@ impl SlabDom {
 /// Parse an HTML document in `64 KiB` UTF-8 boundary-aligned chunks into a `SlabDom`.
 #[must_use]
 pub fn parse_html_chunked(html: &str) -> SlabDom {
-    let sink = SlabTreeSink::new();
+    let mut dom = SlabDom::new();
+    let sink = SlabDomSink::for_document(&mut dom);
     let mut parser = parse_document(sink, html5ever::ParseOpts::default());
     let mut start = 0usize;
     while start < html.len() {
@@ -601,34 +579,47 @@ pub fn parse_html_chunked(html: &str) -> SlabDom {
         parser.process(StrTendril::from(&html[start..end]));
         start = end;
     }
-    parser.finish()
+    parser.finish();
+    dom
 }
 
 #[derive(Clone, Debug)]
-struct DomHandle {
-    slot: u32,
+pub(crate) struct DomHandle {
+    pub(crate) slot: u32,
     qual_name: QualName,
+}
+
+impl DomHandle {
+    pub(crate) fn new(slot: u32, qual_name: QualName) -> Self {
+        Self { slot, qual_name }
+    }
 }
 
 fn empty_qual_name() -> QualName {
     QualName::new(None, Namespace::default(), LocalName::from(""))
 }
 
-struct SlabTreeSink {
-    dom: RefCell<SlabDom>,
+pub(crate) struct SlabDomSink<'a> {
+    dom: RefCell<&'a mut SlabDom>,
     document: DomHandle,
+    is_fragment: bool,
 }
 
-impl SlabTreeSink {
-    fn new() -> Self {
-        let dom = SlabDom::new();
-        let document = DomHandle {
-            slot: dom.document_slot(),
-            qual_name: empty_qual_name(),
-        };
+impl<'a> SlabDomSink<'a> {
+    pub(crate) fn for_document(dom: &'a mut SlabDom) -> Self {
+        let doc_slot = dom.document_slot();
         Self {
             dom: RefCell::new(dom),
-            document,
+            document: DomHandle::new(doc_slot, empty_qual_name()),
+            is_fragment: false,
+        }
+    }
+
+    pub(crate) fn for_fragment(dom: &'a mut SlabDom, frag_root: u32) -> Self {
+        Self {
+            dom: RefCell::new(dom),
+            document: DomHandle::new(frag_root, empty_qual_name()),
+            is_fragment: true,
         }
     }
 }
@@ -645,14 +636,15 @@ fn convert_attrs(attrs: Vec<Attribute>) -> Vec<(String, String)> {
         .collect()
 }
 
-impl TreeSink for SlabTreeSink {
+impl TreeSink for SlabDomSink<'_> {
     type Handle = DomHandle;
-    type Output = SlabDom;
-    type ElemName<'a> = &'a QualName;
+    type Output = ();
+    type ElemName<'b>
+        = &'b QualName
+    where
+        Self: 'b;
 
-    fn finish(self) -> Self::Output {
-        self.dom.into_inner()
-    }
+    fn finish(self) -> Self::Output {}
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
 
@@ -708,7 +700,14 @@ impl TreeSink for SlabTreeSink {
         match child {
             NodeOrText::AppendNode(handle) => dom.append_child(parent.slot, handle.slot),
             NodeOrText::AppendText(text) => {
-                if !dom.try_merge_tail_text(parent.slot, &text) {
+                if let Some(last) = dom
+                    .get(parent.slot)
+                    .and_then(|p| p.children.last().copied())
+                    && let Some(slot) = dom.get_mut(last)
+                    && let NodeKind::Text(existing) = &mut slot.kind
+                {
+                    existing.push_str(&text);
+                } else {
                     let slot = dom.alloc_slot(NodeKind::Text(text.to_string()), Vec::new());
                     dom.append_child(parent.slot, slot);
                 }
@@ -751,6 +750,9 @@ impl TreeSink for SlabTreeSink {
     }
 
     fn set_quirks_mode(&self, mode: QuirksMode) {
+        if self.is_fragment {
+            return;
+        }
         let mut dom = self.dom.borrow_mut();
         dom.quirks_mode = mode;
         dom.bump_mutation_epoch();

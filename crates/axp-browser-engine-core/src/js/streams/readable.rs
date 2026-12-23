@@ -430,6 +430,7 @@ fn copy_into_byob(vm: &mut Vm, chunk: JsValue, view: JsValue) -> EcmaResult<JsVa
             buffer,
             byte_offset,
             length: copy_len,
+            auto_length: false,
         }),
     )?))
 }

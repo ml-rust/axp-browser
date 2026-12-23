@@ -95,3 +95,44 @@ jobs:
         run: cargo test -p axp-browser-sandbox
       - name: Clippy desktop binary
         run: cargo clippy -p axp-browser-bin --features desktop --all-targets -- -D warnings
+
+  conformance:
+    name: AXP Conformance Gate (Linux)
+    needs: [hygiene]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install socat
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends socat
+      - name: Install axp-conformance
+        run: cargo install --git https://github.com/ml-rust/axp.git axp-conformance
+      - name: Build axp-browser binary
+        run: cargo build -p axp-browser-bin --bin axp-browser
+      - name: Run axp-conformance against axp-browser serve
+        run: |
+          set -euo pipefail
+          WORKDIR="$(mktemp -d)"
+          chmod 0700 "$WORKDIR"
+          SOCK="$WORKDIR/axp-browser.sock"
+          PORT=17300
+          SERVER_PID=""
+          BRIDGE_PID=""
+          cleanup() {
+            if [ -n "$BRIDGE_PID" ]; then kill "$BRIDGE_PID" 2>/dev/null || true; fi
+            if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
+            rm -rf "$WORKDIR"
+          }
+          trap cleanup EXIT
+          ./target/debug/axp-browser serve --socket "$SOCK" &
+          SERVER_PID=$!
+          for _ in $(seq 1 50); do
+            if [ -S "$SOCK" ]; then break; fi
+            sleep 0.1
+          done
+          test -S "$SOCK"
+          socat "TCP-LISTEN:${PORT},bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:${SOCK}" &
+          BRIDGE_PID=$!
+          sleep 0.2
+          axp-conformance --url "http://127.0.0.1:${PORT}/axp" --workspace "$WORKDIR" --no-tools

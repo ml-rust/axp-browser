@@ -31,6 +31,8 @@ pub enum SettingsSection {
     AgentAxp,
     /// Account-free end-to-end encrypted sync (`browsr://settings#sync`).
     Sync,
+    /// Download destination and save-prompt preferences.
+    Downloads,
 }
 
 impl SettingsSection {
@@ -43,6 +45,7 @@ impl SettingsSection {
         Self::Profiles,
         Self::AgentAxp,
         Self::Sync,
+        Self::Downloads,
     ];
 
     /// Resolve a `browsr://settings` URL (including `#sync` fragment) to a section.
@@ -68,6 +71,7 @@ impl SettingsSection {
             Self::Profiles => SettingsCategory::Profiles,
             Self::AgentAxp => SettingsCategory::AgentAxp,
             Self::Sync => SettingsCategory::Sync,
+            Self::Downloads => SettingsCategory::Downloads,
         }
     }
 
@@ -298,4 +302,84 @@ fn build_sync_backend_cards(
         scene.hit(card, InternalHitTarget::SelectSyncBackend(opt));
     }
     y.saturating_add(card_h.saturating_mul(2).saturating_add(gap + 18))
+}
+
+/// Build the vector scene for `SettingsCategory::Downloads`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_downloads_panel(
+    mut painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
+    state: &ShellState,
+    x: u32,
+    mut y: u32,
+    w: u32,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+) {
+    let dir_label = state
+        .settings
+        .download_dir
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Default system Downloads folder");
+    let card = PixelRect {
+        x,
+        y,
+        width: w,
+        height: 62,
+    };
+    paint_option_card(painter.as_deref_mut(), card, false, palette, accent);
+    let btn_w = 88u32;
+    let btn_h = 30u32;
+    let btn = PixelRect {
+        x: card.x.saturating_add(card.width).saturating_sub(btn_w + 12),
+        y: card.y.saturating_add(card.height.saturating_sub(btn_h) / 2),
+        width: btn_w,
+        height: btn_h,
+    };
+    if let Some(p) = painter.as_deref_mut() {
+        p.fill_rounded_rect(btn, 6.0, accent);
+    }
+    scene.text(
+        card.x.saturating_add(14),
+        card.y.saturating_add(12),
+        card.width.saturating_sub(btn_w + 34),
+        1,
+        palette.text_muted,
+        "DOWNLOAD LOCATION",
+    );
+    scene.text(
+        card.x.saturating_add(14),
+        card.y.saturating_add(32),
+        card.width.saturating_sub(btn_w + 34),
+        1,
+        palette.text,
+        dir_label,
+    );
+    scene.text(
+        btn.x.saturating_add(14),
+        btn.y.saturating_add(btn.height.saturating_sub(GLYPH_H) / 2),
+        btn.width.saturating_sub(20),
+        1,
+        [255, 255, 255, 255],
+        "Change\u{2026}",
+    );
+    scene.hit(btn, InternalHitTarget::ChangeDownloadDir);
+
+    y = card.y.saturating_add(card.height + 12);
+    build_toggle_row(
+        painter,
+        scene,
+        PixelRect {
+            x,
+            y,
+            width: w,
+            height: 44,
+        },
+        "Ask where to save each file before downloading",
+        state.settings.ask_download_location,
+        InternalHitTarget::ToggleAskDownloadLocation,
+        palette,
+        accent,
+    );
 }

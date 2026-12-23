@@ -5,18 +5,42 @@ use ecmar::{EcmaError, EcmaResult, Handle, JsValue, Vm};
 use crate::dom::NodeSlot;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    StatelessMethodFn, alloc_object_with_proto, arg, arg_bool, arg_str, define_stateless_method,
-    dom_exception, get_vm_data, install_host_data_object, js_bool, js_undef, range_error, set_prop,
-    set_vm_data,
+    EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, StatelessMethodFn, WrapperCacheKey,
+    alloc_object_with_proto, arg, arg_bool, arg_str, define_stateless_method, dom_exception,
+    get_vm_data, install_host_data_object, js_bool, js_undef, range_error, set_prop, set_vm_data,
 };
 use crate::js::element::require_live_handle;
 use crate::js::iframe::with_doc_dom;
 use crate::js::observer::record_attribute_mutation;
 
 const DOM_TOKEN_LIST_PROTO_GLOBAL: &str = "__axp_proto_dom_token_list";
+const CLASS_LIST_CACHE_GLOBAL: &str = "__axp_class_list_cache";
 
 #[derive(Clone, Copy)]
 struct DomTokenListProto(Handle);
+
+#[derive(Clone, Copy)]
+struct ClassListCacheRoot(Handle);
+
+fn ensure_class_list_cache(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<ClassListCacheRoot>(vm).copied() {
+        return Ok(root.0);
+    }
+    let holder = vm.heap.alloc_object(None)?;
+    vm.set_host_data(holder, Box::new(EcmarWrapperCache::new()))?;
+    vm.set_global(CLASS_LIST_CACHE_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, ClassListCacheRoot(holder));
+    Ok(holder)
+}
+
+/// Evict cached `classList` wrappers belonging to child iframe `doc_id`.
+pub(crate) fn evict_doc_class_lists(vm: &mut Vm, doc_id: u32) {
+    if let Some(root) = get_vm_data::<ClassListCacheRoot>(vm).copied()
+        && let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root.0)
+    {
+        cache.evict(|(d, _, _)| *d == Some(doc_id));
+    }
+}
 
 fn define_stateless_symbol_iterator(
     vm: &mut Vm,
@@ -70,8 +94,21 @@ pub(crate) fn element_get_class_list(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    let key: WrapperCacheKey = (handle.doc_id, handle.slot, handle.generation);
+    if let Some(root) = get_vm_data::<ClassListCacheRoot>(vm).copied()
+        && let Some(cache) = vm.host_data::<EcmarWrapperCache>(root.0)
+        && let Some(cached) = cache.get(&key)
+    {
+        return Ok(JsValue::from_handle(cached));
+    }
     let proto = ensure_dom_token_list_proto(vm)?;
     let obj = install_host_data_object(vm, Some(proto), handle)?;
+    let root = ensure_class_list_cache(vm)?;
+    if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root)
+        && (cache.len() < MAX_ELEMENT_WRAPPERS || cache.get(&key).is_some())
+    {
+        cache.insert(key, obj);
+    }
     Ok(JsValue::from_handle(obj))
 }
 
@@ -110,16 +147,22 @@ impl From<ClassListError> for EcmaError {
     }
 }
 
-fn write_class_tokens(
+fn push_joined_token(out: &mut String, token: &str) {
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(token);
+}
+
+fn check_and_set_class_attr(
     node: &mut NodeSlot,
-    tokens: &[String],
+    joined: String,
     max_bytes: usize,
 ) -> Result<(), ClassListError> {
-    if tokens.is_empty() {
+    if joined.is_empty() {
         let _ = node.remove_attr("class");
         return Ok(());
     }
-    let joined = tokens.join(" ");
     if joined.len() > max_bytes {
         return Err(ClassListError::Range(
             "class attribute exceeded maximum length",
@@ -149,26 +192,42 @@ fn class_list_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                 "cannot mutate classList on document node",
             ));
         }
-        let Some(node) = state.dom.get_mut(handle.slot) else {
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
             return Ok(false);
         };
-        if node.generation != handle.generation {
+        let raw = node.attr("class").unwrap_or("");
+        let has_new = additions.iter().enumerate().any(|(i, token)| {
+            !additions[..i].iter().any(|prev| prev == token)
+                && !raw
+                    .split_ascii_whitespace()
+                    .any(|existing| existing == token)
+        });
+        if !has_new {
             return Ok(false);
         }
-        let mut tokens = read_class_tokens(node);
-        let mut changed = false;
-        for token in additions {
-            if !tokens.iter().any(|existing| existing == &token) {
-                tokens.push(token);
-                changed = true;
+        let mut out = String::with_capacity(raw.len() + total_bytes);
+        for existing in raw.split_ascii_whitespace() {
+            push_joined_token(&mut out, existing);
+        }
+        for (i, token) in additions.iter().enumerate() {
+            if !additions[..i].iter().any(|prev| prev == token)
+                && !raw
+                    .split_ascii_whitespace()
+                    .any(|existing| existing == token)
+            {
+                push_joined_token(&mut out, token);
             }
         }
-        if changed {
-            write_class_tokens(node, &tokens, max_bytes)?;
-            state.dom_mutated = true;
-            return Ok(true);
+        if out.len() > max_bytes {
+            return Err(ClassListError::Range(
+                "class attribute exceeded maximum length",
+            ));
         }
-        Ok(false)
+        if let Some(node) = state.dom.get_mut(handle.slot) {
+            check_and_set_class_attr(node, out, max_bytes)?;
+            state.dom_mutated = true;
+        }
+        Ok(true)
     })?;
     if outcome? {
         record_attribute_mutation(vm, handle, "class");
@@ -191,21 +250,27 @@ fn class_list_remove(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
                 "cannot mutate classList on document node",
             ));
         }
-        let Some(node) = state.dom.get_mut(handle.slot) else {
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
             return Ok(false);
         };
-        if node.generation != handle.generation {
+        let raw = node.attr("class").unwrap_or("");
+        if !raw
+            .split_ascii_whitespace()
+            .any(|existing| removals.iter().any(|r| r == existing))
+        {
             return Ok(false);
         }
-        let mut tokens = read_class_tokens(node);
-        let before = tokens.len();
-        tokens.retain(|existing| !removals.iter().any(|r| r == existing));
-        if tokens.len() != before {
-            write_class_tokens(node, &tokens, max_bytes)?;
-            state.dom_mutated = true;
-            return Ok(true);
+        let mut out = String::with_capacity(raw.len());
+        for existing in raw.split_ascii_whitespace() {
+            if !removals.iter().any(|r| r == existing) {
+                push_joined_token(&mut out, existing);
+            }
         }
-        Ok(false)
+        if let Some(node) = state.dom.get_mut(handle.slot) {
+            check_and_set_class_attr(node, out, max_bytes)?;
+            state.dom_mutated = true;
+        }
+        Ok(true)
     })?;
     if outcome? {
         record_attribute_mutation(vm, handle, "class");
@@ -230,28 +295,43 @@ fn class_list_toggle(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
                 "cannot mutate classList on document node",
             ));
         }
-        let Some(node) = state.dom.get_mut(handle.slot) else {
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
             return Ok((false, false));
         };
-        if node.generation != handle.generation {
-            return Ok((false, false));
-        }
-        let mut tokens = read_class_tokens(node);
-        let present = tokens.iter().any(|existing| existing == &token);
+        let raw = node.attr("class").unwrap_or("");
+        let present = raw
+            .split_ascii_whitespace()
+            .any(|existing| existing == token);
         let should_add = force.unwrap_or(!present);
-        let mut changed = false;
-        if should_add && !present {
-            tokens.push(token);
-            write_class_tokens(node, &tokens, max_bytes)?;
-            state.dom_mutated = true;
-            changed = true;
-        } else if !should_add && present {
-            tokens.retain(|existing| existing != &token);
-            write_class_tokens(node, &tokens, max_bytes)?;
-            state.dom_mutated = true;
-            changed = true;
+        if should_add == present {
+            return Ok((should_add, false));
         }
-        Ok((should_add, changed))
+        let out = if should_add {
+            let mut s = String::with_capacity(raw.len() + token.len() + 1);
+            for existing in raw.split_ascii_whitespace() {
+                push_joined_token(&mut s, existing);
+            }
+            push_joined_token(&mut s, &token);
+            s
+        } else {
+            let mut s = String::with_capacity(raw.len());
+            for existing in raw.split_ascii_whitespace() {
+                if existing != token {
+                    push_joined_token(&mut s, existing);
+                }
+            }
+            s
+        };
+        if out.len() > max_bytes {
+            return Err(ClassListError::Range(
+                "class attribute exceeded maximum length",
+            ));
+        }
+        if let Some(node) = state.dom.get_mut(handle.slot) {
+            check_and_set_class_attr(node, out, max_bytes)?;
+            state.dom_mutated = true;
+        }
+        Ok((should_add, true))
     })?;
     let (present, changed) = outcome?;
     if changed {

@@ -8,10 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axp_browser_bin::run_from;
 use axp_browser_engine_core::CoreRenderer;
-use axp_browser_host::{
-    BROWSER_CAPABILITIES, SocketPairAdapter, build_browser_app_state,
-    serve_browser_unix_with_shutdown,
-};
+use axp_browser_host::{BROWSER_CAPABILITIES, SocketPairAdapter, serve_browser_unix_with_shutdown};
 use axp_browser_ipc::FramedTransport;
 use axp_browser_net::sha256_hex;
 use axp_browser_present::{
@@ -413,7 +410,7 @@ async fn spawn_multiprocess_daemon() -> TestResult<(DaemonGuard, PathBuf)> {
         .arg(&socket_path)
         .arg("--multiprocess")
         .arg("--allow-loopback")
-        .arg("--enforce-agent-grants=false")
+        .arg("--unsafe-disable-grants")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -799,7 +796,10 @@ async fn spawn_live_stack() -> TestResult<LiveStack> {
         let _ = renderer.serve_loop(renderer_tx, DEMO_BUILD_ID).await;
     });
     let adapter = SocketPairAdapter::connect_loopback(host_tx, DEMO_BUILD_ID).await?;
-    let app_state = build_browser_app_state(Arc::new(adapter))?;
+    let app_state = axp_browser_host::build_browser_app_state_with_options(
+        Arc::new(adapter),
+        axp_browser_host::BrowserServerOptions::insecure_for_tests(),
+    )?;
     let (host_shutdown_tx, host_shutdown_rx) = oneshot::channel::<()>();
     let server_path = socket_path.clone();
     let host_task = tokio::spawn(async move {
@@ -2094,7 +2094,7 @@ async fn spawn_cli_serve_daemon(
         cmd.arg("--sandbox");
     }
     cmd.arg("--allow-loopback")
-        .arg("--enforce-agent-grants=false")
+        .arg("--unsafe-disable-grants")
         .arg("--data-dir")
         .arg(data_dir)
         .arg("--profile")

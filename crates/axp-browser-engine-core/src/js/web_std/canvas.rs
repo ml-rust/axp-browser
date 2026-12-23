@@ -53,11 +53,12 @@ impl HostData for CanvasCtxCache {
 
 #[derive(Default)]
 struct CanvasStore {
-    surfaces: HashMap<(u32, u32), Canvas2D>,
+    surfaces: HashMap<(Option<u32>, u32, u32), Canvas2D>,
 }
 
 #[derive(Clone)]
 struct CanvasCtxHandle {
+    doc_id: Option<u32>,
     slot: u32,
     generation: u32,
     transform: [f64; 6],
@@ -79,12 +80,27 @@ pub(super) fn install_canvas_store(vm: &mut Vm) {
     super::webgl2::install_webgl2_store(vm);
 }
 
+/// Evict cached 2D/WebGL canvas contexts and pixel surfaces belonging to child iframe `doc_id`.
+pub(crate) fn evict_doc_canvas_contexts(vm: &mut Vm, doc_id: u32) {
+    if let Some(root) = get_vm_data::<CanvasCtxCacheRoot>(vm).map(|r| r.0)
+        && let Some(cache) = vm.host_data_mut::<CanvasCtxCache>(root)
+    {
+        cache.contexts.retain(|&(d, _, _), _| d != Some(doc_id));
+    }
+    if let Some(store) = get_vm_data_mut::<CanvasStore>(vm) {
+        store.surfaces.retain(|&(d, _, _), _| d != Some(doc_id));
+    }
+    super::webgl2::evict_doc_webgl2_contexts(vm, doc_id);
+}
+
 /// Snapshot all allocated `<canvas>` 2D and WebGL2 RGBA8 buffers keyed by DOM slot index.
 pub(crate) fn snapshot_canvas_frames(vm: &mut Vm) -> HashMap<u32, (u32, u32, Vec<u8>)> {
     let mut frames = HashMap::new();
     if let Some(store) = get_vm_data_mut::<CanvasStore>(vm) {
-        for (&(slot, _gen), canvas) in &mut store.surfaces {
-            if let Some(frame) = canvas.snapshot_rgba() {
+        for (&(doc_id, slot, _gen), canvas) in &mut store.surfaces {
+            if doc_id.is_none()
+                && let Some(frame) = canvas.take_snapshot_if_dirty()
+            {
                 frames.insert(slot, frame);
             }
         }
@@ -101,7 +117,7 @@ pub(crate) fn element_get_context(
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let kind = arg_str(vm, args, 0);
-    let is_webgl = kind == "webgl2" || kind == "webgl";
+    let is_webgl = kind == "webgl2" || kind == "webgl" || kind == "experimental-webgl";
     if kind != "2d" && !is_webgl {
         return Ok(js_null());
     }
@@ -117,27 +133,20 @@ pub(crate) fn element_get_context(
     let Some((width, height)) = dims else {
         return Ok(js_null());
     };
-    let key = (handle.slot, handle.generation);
+    let key = (handle.doc_id, handle.slot, handle.generation);
     if is_webgl {
         let has_2d = get_vm_data::<CanvasStore>(vm).is_some_and(|s| s.surfaces.contains_key(&key));
         if has_2d {
             return Ok(js_null());
         }
-        return super::webgl2::get_webgl2_context(
-            vm,
-            handle.slot,
-            handle.generation,
-            width,
-            height,
-        );
+        return super::webgl2::get_webgl2_context(vm, this, key, width, height);
     }
-    if super::webgl2::has_webgl2_context(vm, handle.slot, handle.generation) {
+    if super::webgl2::has_webgl2_context(vm, handle.doc_id, handle.slot, handle.generation) {
         return Ok(js_null());
     }
-    let ctx_key = (handle.doc_id, handle.slot, handle.generation);
     if let Some(cached) = get_vm_data::<CanvasCtxCacheRoot>(vm)
         .and_then(|r| vm.host_data::<CanvasCtxCache>(r.0))
-        .and_then(|c| c.contexts.get(&ctx_key).copied())
+        .and_then(|c| c.contexts.get(&key).copied())
     {
         return Ok(JsValue::from_handle(cached));
     }
@@ -161,6 +170,7 @@ pub(crate) fn element_get_context(
         vm,
         this,
         CanvasCtxHandle {
+            doc_id: handle.doc_id,
             slot: handle.slot,
             generation: handle.generation,
             transform: IDENTITY_TRANSFORM,
@@ -169,7 +179,7 @@ pub(crate) fn element_get_context(
     )?;
     let holder = ensure_canvas_ctx_cache(vm)?;
     if let Some(cache) = vm.host_data_mut::<CanvasCtxCache>(holder) {
-        cache.contexts.insert(ctx_key, obj);
+        cache.contexts.insert(key, obj);
     }
     Ok(JsValue::from_handle(obj))
 }
@@ -297,7 +307,7 @@ pub(super) fn with_canvas_mut<R>(
 ) -> EcmaResult<R> {
     let handle = get_this_data::<CanvasCtxHandle>(vm, this)
         .ok_or_else(|| type_error("invalid CanvasRenderingContext2D"))?;
-    let key = (handle.slot, handle.generation);
+    let key = (handle.doc_id, handle.slot, handle.generation);
     let store = get_vm_data_mut::<CanvasStore>(vm)
         .ok_or_else(|| type_error("canvas store not initialized"))?;
     let canvas = store

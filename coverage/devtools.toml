@@ -1,0 +1,276 @@
+module = "devtools"
+
+[[operations]]
+id = "browser.devtools.open"
+policy = "expose"
+reason = "Open developer tools for the target tab."
+
+[[operations]]
+id = "browser.devtools.close"
+policy = "expose"
+reason = "Close developer tools for the target tab."
+
+[[operations]]
+id = "browser.devtools.console_read"
+policy = "expose"
+reason = "Read log, warning, and error messages from the developer console."
+
+[[operations]]
+id = "browser.devtools.console_clear"
+policy = "expose"
+reason = "Clear messages from the developer console buffer."
+
+[[operations]]
+id = "browser.devtools.console_eval"
+policy = "restricted"
+reason = "Evaluating arbitrary JavaScript runs code with full page origin privileges."
+
+[[operations]]
+id = "browser.devtools.network_list"
+policy = "expose"
+reason = "List captured network requests and responses."
+
+[[operations]]
+id = "browser.devtools.network_inspect"
+policy = "expose"
+reason = "Inspect headers, timing, and body of a captured network request."
+
+[[operations]]
+id = "browser.devtools.network_clear"
+policy = "expose"
+reason = "Clear the captured network request log."
+
+[[operations]]
+id = "browser.devtools.network_throttle"
+policy = "expose"
+reason = "Apply simulated network bandwidth and latency throttling."
+
+[[operations]]
+id = "browser.devtools.dom_inspect"
+policy = "expose"
+reason = "Inspect live DOM nodes and their attributes."
+
+[[operations]]
+id = "browser.devtools.dom_edit"
+policy = "expose"
+reason = "Edit DOM node attributes or structure for debugging."
+
+[[operations]]
+id = "browser.devtools.css_inspect"
+policy = "expose"
+reason = "Inspect computed and matched CSS rules for an element."
+
+[[operations]]
+id = "browser.devtools.css_edit"
+policy = "expose"
+reason = "Modify CSS declarations live for debugging."
+
+[[operations]]
+id = "browser.devtools.storage_inspect"
+policy = "expose"
+reason = "Inspect localStorage, sessionStorage, and IndexedDB entries."
+
+[[operations]]
+id = "browser.devtools.storage_clear"
+policy = "restricted"
+reason = "Clearing origin storage permanently deletes application state."
+
+[[operations]]
+id = "browser.devtools.performance_start"
+policy = "expose"
+reason = "Start recording a performance trace."
+
+[[operations]]
+id = "browser.devtools.performance_stop"
+policy = "expose"
+reason = "Stop recording an active performance trace."
+
+[[operations]]
+id = "browser.devtools.performance_export"
+policy = "expose"
+reason = "Export a recorded performance trace to a file."
+
+[[operations]]
+id = "browser.devtools.debugger_enable"
+policy = "expose"
+reason = "Enable the JavaScript debugger for the target tab."
+
+[[operations]]
+id = "browser.devtools.debugger_breakpoint_set"
+policy = "expose"
+reason = "Set a breakpoint at a script location."
+
+[[operations]]
+id = "browser.devtools.debugger_breakpoint_conditional"
+policy = "expose"
+reason = "Set a breakpoint that pauses when a condition holds."
+
+[[operations]]
+id = "browser.devtools.debugger_breakpoint_remove"
+policy = "expose"
+reason = "Remove an existing debugger breakpoint."
+
+[[operations]]
+id = "browser.devtools.debugger_pause"
+policy = "expose"
+reason = "Pause JavaScript execution in the target tab."
+
+[[operations]]
+id = "browser.devtools.debugger_resume"
+policy = "expose"
+reason = "Resume paused JavaScript execution."
+
+[[operations]]
+id = "browser.devtools.debugger_step_over"
+policy = "expose"
+reason = "Step over the current statement in the debugger."
+
+[[operations]]
+id = "browser.devtools.debugger_step_into"
+policy = "expose"
+reason = "Step into the current function call in the debugger."
+
+[[operations]]
+id = "browser.devtools.debugger_step_out"
+policy = "expose"
+reason = "Step out of the current call frame in the debugger."
+
+[[operations]]
+id = "browser.devtools.debugger_call_stack"
+policy = "expose"
+reason = "Inspect the active call stack while paused."
+
+[[operations]]
+id = "browser.devtools.debugger_eval_in_frame"
+policy = "restricted"
+reason = "Evaluating expressions in a stack frame runs arbitrary code in page context."
+
+[[operations]]
+id = "browser.devtools.debugger_scopes_inspect"
+policy = "expose"
+reason = "Inspect local, closure, and global variable scopes while paused."
+
+[[operations]]
+id = "browser.devtools.network_intercept_enable"
+policy = "restricted"
+reason = "Enabling network interception allows inspecting and mutating arbitrary outgoing requests and headers."
+
+[[operations]]
+id = "browser.devtools.network_mock_response"
+policy = "restricted"
+reason = "Mocking network responses alters page data and can bypass client-side security assumptions."
+
+[[operations]]
+id = "browser.devtools.network_block_url"
+policy = "expose"
+reason = "Block matching URL patterns in the network panel."
+
+[[operations]]
+id = "browser.devtools.network_replay_request"
+policy = "expose"
+reason = "Replay a captured network request for debugging."
+
+[[operations]]
+id = "browser.devtools.network_export_har"
+policy = "restricted"
+reason = "Exported HAR archives can contain cookies, authorization tokens, and sensitive payloads."
+
+[[operations]]
+id = "browser.devtools.network_copy_as_curl"
+policy = "restricted"
+reason = "Generated cURL commands expose request cookies, authorization headers, and credentials."
+
+[[operations]]
+id = "browser.devtools.emulate_device"
+policy = "expose"
+reason = "Emulate a named device profile including viewport and touch capabilities."
+
+[[operations]]
+id = "browser.devtools.emulate_viewport_dpr"
+policy = "expose"
+reason = "Override viewport dimensions and device pixel ratio."
+
+[[operations]]
+id = "browser.devtools.emulate_user_agent"
+policy = "expose"
+reason = "Override the User-Agent string for the target tab."
+
+[[operations]]
+id = "browser.devtools.emulate_geolocation"
+policy = "expose"
+reason = "Override reported geolocation coordinates for testing."
+
+[[operations]]
+id = "browser.devtools.emulate_timezone"
+policy = "expose"
+reason = "Override the timezone identifier reported to the page."
+
+[[operations]]
+id = "browser.devtools.emulate_locale"
+policy = "expose"
+reason = "Override the locale reported to the page."
+
+[[operations]]
+id = "browser.devtools.emulate_color_scheme"
+policy = "expose"
+reason = "Emulate prefers-color-scheme light or dark media features."
+
+[[operations]]
+id = "browser.devtools.emulate_reduced_motion"
+policy = "expose"
+reason = "Emulate the prefers-reduced-motion media feature."
+
+[[operations]]
+id = "browser.devtools.memory_heap_snapshot"
+policy = "expose"
+reason = "Capture a JavaScript heap snapshot for memory inspection."
+
+[[operations]]
+id = "browser.devtools.memory_collect_garbage"
+policy = "expose"
+reason = "Trigger garbage collection in the target tab."
+
+[[operations]]
+id = "browser.devtools.coverage_css_js_start"
+policy = "expose"
+reason = "Start recording CSS and JavaScript code coverage."
+
+[[operations]]
+id = "browser.devtools.coverage_css_js_stop"
+policy = "expose"
+reason = "Stop recording and report CSS and JavaScript coverage."
+
+[[operations]]
+id = "browser.devtools.app_indexeddb_inspect"
+policy = "expose"
+reason = "Inspect IndexedDB databases, object stores, and records."
+
+[[operations]]
+id = "browser.devtools.app_storage_edit"
+policy = "restricted"
+reason = "Editing origin storage mutates live application state."
+
+[[operations]]
+id = "browser.devtools.app_cache_storage_inspect"
+policy = "expose"
+reason = "Inspect Cache Storage entries for the current origin."
+
+[[operations]]
+id = "browser.devtools.app_manifest_inspect"
+policy = "expose"
+reason = "Inspect the web app manifest and its validation warnings."
+
+[[operations]]
+id = "browser.devtools.security_cert_panel"
+policy = "expose"
+reason = "Inspect TLS certificate and connection security details."
+
+[[operations]]
+id = "browser.devtools.a11y_contrast_audit"
+policy = "expose"
+reason = "Audit text and UI color contrast ratios on the page."
+
+[[operations]]
+id = "browser.devtools.a11y_tab_order_inspect"
+policy = "expose"
+reason = "Inspect keyboard focus and tab order across the page."

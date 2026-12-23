@@ -1,6 +1,7 @@
 //! Supervised out-of-process renderer lifecycle and crash recovery (`B12`).
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axp_browser_ipc::{WireNodeRef, WireObservation};
 use axp_browser_net::{CookieJar, PartitionedStorage};
@@ -13,8 +14,11 @@ use crate::adapter::{
 use crate::error::HostError;
 use crate::socket_adapter::SocketPairAdapter;
 use crate::spawn::{
-    ChildRendererConfig, ChildRendererHandle, spawn_renderer_child_with_profile_and_storage,
+    ChildExitStatus, ChildRendererConfig, ChildRendererHandle,
+    spawn_renderer_child_with_profile_and_storage,
 };
+
+const AUTO_RESTART_COOLDOWN: Duration = Duration::from_secs(60);
 
 struct ActiveRenderer {
     adapter: Arc<SocketPairAdapter>,
@@ -26,6 +30,8 @@ struct SupervisedState {
     generation: u64,
     crash_count: u64,
     crashed_this_gen: bool,
+    last_exit_status: Option<ChildExitStatus>,
+    last_auto_restart_at: Option<Instant>,
 }
 
 /// Supervises a live out-of-process renderer child and its IPC adapter.
@@ -90,6 +96,8 @@ impl SupervisedRenderer {
             generation: 1,
             crash_count: 0,
             crashed_this_gen: false,
+            last_exit_status: None,
+            last_auto_restart_at: None,
         };
         Ok(Self {
             config,
@@ -112,6 +120,22 @@ impl SupervisedRenderer {
         self.state.lock().await.crash_count
     }
 
+    /// Return the exit status captured from the most recently exited or reaped child.
+    pub async fn last_exit_status(&self) -> Option<ChildExitStatus> {
+        self.state.lock().await.last_exit_status
+    }
+
+    /// Return whether the crash-loop circuit breaker permits an automatic restart.
+    pub async fn can_auto_restart(&self) -> bool {
+        let state = self.state.lock().await;
+        can_auto_restart_at(state.last_auto_restart_at, Instant::now())
+    }
+
+    /// Record an automatic restart attempt to enforce the 60-second crash-loop cooldown.
+    pub async fn record_auto_restart(&self) {
+        self.state.lock().await.last_auto_restart_at = Some(Instant::now());
+    }
+
     /// Check whether the current child process is still running without blocking.
     ///
     /// Detects an exited child, records the crash once for that generation, and
@@ -121,9 +145,15 @@ impl SupervisedRenderer {
         let Some(active) = state.active.as_mut() else {
             return false;
         };
-        match active.child.try_exited() {
+        match active.child.try_exited_status() {
             Ok(None) => true,
-            Ok(Some(_)) | Err(_) => {
+            Ok(Some(status)) => {
+                state.last_exit_status = Some(status);
+                record_crash(&mut state);
+                state.active = None;
+                false
+            }
+            Err(_) => {
                 record_crash(&mut state);
                 state.active = None;
                 false
@@ -144,8 +174,10 @@ impl SupervisedRenderer {
             record_crash(&mut state);
             old_child
         };
-        if let Some(child) = old_child {
-            let _ = reap_child(child).await;
+        if let Some(child) = old_child
+            && let Ok(Some(status)) = reap_child(child).await
+        {
+            self.state.lock().await.last_exit_status = Some(status);
         }
 
         let (adapter, child) = spawn_renderer_child_with_profile_and_storage(
@@ -180,9 +212,13 @@ impl SupervisedRenderer {
         let Some(child) = old_child else {
             return Ok(());
         };
-        reap_child(child)
-            .await
-            .map_err(|err| HostError::Server(format!("failed to terminate renderer child: {err}")))
+        let status = reap_child(child).await.map_err(|err| {
+            HostError::Server(format!("failed to terminate renderer child: {err}"))
+        })?;
+        if let Some(captured) = status {
+            self.state.lock().await.last_exit_status = Some(captured);
+        }
+        Ok(())
     }
 
     async fn current_adapter(&self) -> Result<(u64, Arc<SocketPairAdapter>), HostError> {
@@ -215,8 +251,13 @@ impl SupervisedRenderer {
             record_crash(&mut state);
             state.active.take().map(|active| active.child)
         };
-        if let Some(child) = dead_child {
-            let _ = reap_child(child).await;
+        if let Some(child) = dead_child
+            && let Ok(Some(status)) = reap_child(child).await
+        {
+            let mut state = self.state.lock().await;
+            if state.generation == call_gen {
+                state.last_exit_status = Some(status);
+            }
         }
     }
 }
@@ -340,8 +381,35 @@ fn is_transport_error(err: &HostError) -> bool {
     matches!(err, HostError::TransportClosed | HostError::Ipc(_))
 }
 
-async fn reap_child(mut child: ChildRendererHandle) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || child.kill_now())
-        .await
-        .map_err(std::io::Error::other)?
+fn can_auto_restart_at(last_auto_restart_at: Option<Instant>, now: Instant) -> bool {
+    match last_auto_restart_at {
+        None => true,
+        Some(last) => now.saturating_duration_since(last) >= AUTO_RESTART_COOLDOWN,
+    }
+}
+
+async fn reap_child(mut child: ChildRendererHandle) -> std::io::Result<Option<ChildExitStatus>> {
+    tokio::task::spawn_blocking(move || {
+        child.kill_now()?;
+        Ok(child.last_exit_status())
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_restart_circuit_breaker_blocks_second_crash_within_60s() {
+        let start = Instant::now();
+        assert!(can_auto_restart_at(None, start));
+
+        let within_cooldown = start + Duration::from_secs(59);
+        assert!(!can_auto_restart_at(Some(start), within_cooldown));
+
+        let at_cooldown = start + AUTO_RESTART_COOLDOWN;
+        assert!(can_auto_restart_at(Some(start), at_cooldown));
+    }
 }

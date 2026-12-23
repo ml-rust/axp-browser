@@ -2,7 +2,8 @@
 //! `browsr://downloads`, `browsr://passwords`, and `browsr://extensions`.
 
 use axp_browser_proto::{
-    BOOKMARKS_URL, DOWNLOADS_URL, EXTENSIONS_URL, ExtensionEntry, HISTORY_URL, PASSWORDS_URL,
+    BOOKMARKS_URL, CRASHES_URL, DOWNLOADS_URL, DownloadState, EXTENSIONS_URL, ExtensionEntry,
+    HISTORY_URL, PASSWORDS_URL, REPORT_SITE_URL,
 };
 
 use crate::chrome::PixelRect;
@@ -35,6 +36,16 @@ pub(super) fn build_manager_scene(
         DOWNLOADS_URL => build_downloads_scene(painter, scene, state, rect, palette, accent),
         PASSWORDS_URL => build_passwords_scene(painter, scene, state, rect, palette, accent),
         EXTENSIONS_URL => build_extensions_scene(painter, scene, state, rect, palette, accent),
+        CRASHES_URL => {
+            super::diagnostics_pages::build_crashes_scene(
+                painter, scene, state, rect, palette, accent,
+            );
+        }
+        REPORT_SITE_URL => {
+            super::diagnostics_pages::build_report_site_scene(
+                painter, scene, state, rect, palette, accent,
+            );
+        }
         _ => return false,
     }
     true
@@ -181,23 +192,208 @@ pub(super) fn build_downloads_scene(
         );
         return;
     }
+    let has_finished = state.downloads.iter().any(|d| {
+        matches!(
+            d.state,
+            DownloadState::Completed | DownloadState::Failed { .. } | DownloadState::Canceled
+        )
+    });
+    if has_finished {
+        let btn_w = 126u32.min(w);
+        let btn_rect = PixelRect {
+            x: x.saturating_add(w.saturating_sub(btn_w)),
+            y,
+            width: btn_w,
+            height: 28,
+        };
+        draw_download_action_btn(
+            painter.as_deref_mut(),
+            scene,
+            btn_rect,
+            palette,
+            "Clear Finished",
+            InternalHitTarget::ClearFinishedDownloads,
+        );
+        y = y.saturating_add(36);
+    }
     for entry in state.downloads.iter().rev().take(MAX_ROWS) {
-        let subtitle = format!("{} - {} bytes", entry.status, entry.bytes_received);
+        let subtitle = format_download_subtitle(entry);
+        let row_rect = PixelRect {
+            x,
+            y,
+            width: w,
+            height: ROW_H,
+        };
         draw_list_row(
             painter.as_deref_mut(),
             scene,
-            PixelRect {
-                x,
-                y,
-                width: w,
-                height: ROW_H,
-            },
+            row_rect,
             palette,
             accent,
             &entry.filename,
             &subtitle,
         );
+        draw_download_row_actions(painter.as_deref_mut(), scene, row_rect, palette, entry);
+        if matches!(entry.state, DownloadState::InProgress)
+            && let Some(p) = painter.as_deref_mut()
+        {
+            draw_download_progress_bar(
+                p,
+                row_rect,
+                entry.bytes_received,
+                entry.total_bytes,
+                palette,
+                accent,
+            );
+        }
         y = y.saturating_add(ROW_H + ROW_GAP);
+    }
+}
+
+fn draw_download_action_btn(
+    painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
+    rect: PixelRect,
+    palette: &ChromePalette,
+    label: &str,
+    target: InternalHitTarget,
+) {
+    if let Some(p) = painter {
+        p.fill_rounded_rect(rect, 6.0, palette.input_bg);
+        p.stroke_rounded_rect(rect, 6.0, 1.0, palette.input_border);
+    }
+    let text_y = rect
+        .y
+        .saturating_add(rect.height.saturating_sub(GLYPH_H) / 2);
+    scene.text(
+        rect.x.saturating_add(8),
+        text_y,
+        rect.width.saturating_sub(16),
+        1,
+        palette.text,
+        label,
+    );
+    scene.hit(rect, target);
+}
+
+fn draw_download_row_actions(
+    mut painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
+    row_rect: PixelRect,
+    palette: &ChromePalette,
+    entry: &crate::daily_data::DownloadEntry,
+) {
+    let mut actions: Vec<(&str, InternalHitTarget)> = Vec::new();
+    match entry.state {
+        DownloadState::Queued | DownloadState::InProgress => {
+            actions.push(("Pause", InternalHitTarget::PauseDownload(entry.id)));
+            actions.push(("Cancel", InternalHitTarget::CancelDownload(entry.id)));
+        }
+        DownloadState::Paused => {
+            actions.push(("Resume", InternalHitTarget::ResumeDownload(entry.id)));
+            actions.push(("Cancel", InternalHitTarget::CancelDownload(entry.id)));
+        }
+        DownloadState::Failed { .. } | DownloadState::Canceled => {
+            actions.push(("Retry", InternalHitTarget::RetryDownload(entry.id)));
+        }
+        DownloadState::Completed => {
+            actions.push(("Folder", InternalHitTarget::OpenDownloadFolder(entry.id)));
+        }
+    }
+    let btn_w = 64u32;
+    let btn_h = 24u32;
+    let btn_y = row_rect
+        .y
+        .saturating_add(row_rect.height.saturating_sub(btn_h) / 2);
+    let mut right = row_rect.x.saturating_add(row_rect.width.saturating_sub(10));
+    for (label, target) in actions.into_iter().rev() {
+        let bx = right.saturating_sub(btn_w);
+        let rect = PixelRect {
+            x: bx,
+            y: btn_y,
+            width: btn_w,
+            height: btn_h,
+        };
+        draw_download_action_btn(painter.as_deref_mut(), scene, rect, palette, label, target);
+        right = bx.saturating_sub(6);
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_download_subtitle(entry: &crate::daily_data::DownloadEntry) -> String {
+    let size = match entry.total_bytes {
+        Some(total) => format!(
+            "{} / {}",
+            format_bytes(entry.bytes_received),
+            format_bytes(total)
+        ),
+        None => format_bytes(entry.bytes_received),
+    };
+    if entry.speed_bps > 0 && matches!(entry.state, DownloadState::InProgress) {
+        format!(
+            "{} · {} · {}/s",
+            entry.status,
+            size,
+            format_bytes(entry.speed_bps)
+        )
+    } else {
+        format!("{} · {}", entry.status, size)
+    }
+}
+
+fn draw_download_progress_bar(
+    painter: &mut VectorPainter,
+    row_rect: PixelRect,
+    received: u64,
+    total: Option<u64>,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+) {
+    let bar_h = 4u32;
+    let bar_w = row_rect.width.saturating_sub(28);
+    if bar_w == 0 {
+        return;
+    }
+    let bar_x = row_rect.x.saturating_add(14);
+    let bar_y = row_rect
+        .y
+        .saturating_add(row_rect.height.saturating_sub(bar_h + 4));
+    let track_rect = PixelRect {
+        x: bar_x,
+        y: bar_y,
+        width: bar_w,
+        height: bar_h,
+    };
+    painter.fill_rounded_rect(track_rect, 2.0, palette.input_border);
+    let fill_w = match total {
+        Some(t) if t > 0 => {
+            ((received as f64 / t as f64).clamp(0.0, 1.0) * bar_w as f64).round() as u32
+        }
+        _ => (bar_w / 3).max(8),
+    };
+    if fill_w > 0 {
+        let fill_rect = PixelRect {
+            x: bar_x,
+            y: bar_y,
+            width: fill_w.min(bar_w),
+            height: bar_h,
+        };
+        painter.fill_rounded_rect(fill_rect, 2.0, accent);
     }
 }
 
@@ -383,7 +579,7 @@ fn draw_extension_row(
     scene.hit(pill_rect, InternalHitTarget::ToggleExtensionEnabled(idx));
 }
 
-fn page_header(
+pub(super) fn page_header(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     rect: PixelRect,
@@ -419,7 +615,7 @@ fn page_header(
     (x, y.saturating_add(54), w)
 }
 
-fn draw_empty_card(
+pub(super) fn draw_empty_card(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     rect: PixelRect,
@@ -484,4 +680,93 @@ fn draw_list_row(
         palette.text_muted,
         subtitle,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use axp_browser_proto::{DOWNLOADS_URL, DownloadState, ShellControlCommand};
+
+    use crate::chrome::PixelRect;
+    use crate::daily_data::DownloadEntry;
+    use crate::internal_pages::actions::{
+        InternalHitTarget, control_command_for_internal_target, hit_test_internal_page,
+    };
+    use crate::internal_pages::widgets::{PageScene, dummy_palette};
+    use crate::model::ShellState;
+
+    use super::build_downloads_scene;
+
+    #[test]
+    fn downloads_scene_hit_tests_pause_and_clear_finished() {
+        let mut state = ShellState::new("default", Some(DOWNLOADS_URL));
+        state.downloads.push(DownloadEntry {
+            id: 1,
+            filename: "done.zip".to_owned(),
+            url: "https://example.com/done.zip".to_owned(),
+            dest_path: "/tmp/done.zip".to_owned(),
+            status: "Completed".to_owned(),
+            bytes_received: 100,
+            total_bytes: Some(100),
+            speed_bps: 0,
+            state: DownloadState::Completed,
+        });
+        state.downloads.push(DownloadEntry {
+            id: 2,
+            filename: "active.bin".to_owned(),
+            url: "https://example.com/active.bin".to_owned(),
+            dest_path: "/tmp/active.bin".to_owned(),
+            status: "Downloading".to_owned(),
+            bytes_received: 50,
+            total_bytes: Some(100),
+            speed_bps: 10,
+            state: DownloadState::InProgress,
+        });
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let palette = dummy_palette();
+        let mut scene = PageScene::new();
+        build_downloads_scene(None, &mut scene, &state, rect, &palette, [0, 120, 255, 255]);
+
+        let clear_hit = scene
+            .hits
+            .iter()
+            .find(|h| h.target == InternalHitTarget::ClearFinishedDownloads)
+            .map(|h| h.rect);
+        let pause_hit = scene
+            .hits
+            .iter()
+            .find(|h| h.target == InternalHitTarget::PauseDownload(2))
+            .map(|h| h.rect);
+
+        let clear_rect = clear_hit.expect("clear finished hit box");
+        let pause_rect = pause_hit.expect("pause download hit box");
+
+        let hit_clear = hit_test_internal_page(
+            &state,
+            rect,
+            (clear_rect.x + 4) as f32,
+            (clear_rect.y + 4) as f32,
+        );
+        assert_eq!(hit_clear, Some(InternalHitTarget::ClearFinishedDownloads));
+        assert_eq!(
+            control_command_for_internal_target(&state, &InternalHitTarget::ClearFinishedDownloads),
+            Some(ShellControlCommand::ClearDownloads)
+        );
+
+        let hit_pause = hit_test_internal_page(
+            &state,
+            rect,
+            (pause_rect.x + 4) as f32,
+            (pause_rect.y + 4) as f32,
+        );
+        assert_eq!(hit_pause, Some(InternalHitTarget::PauseDownload(2)));
+        assert_eq!(
+            control_command_for_internal_target(&state, &InternalHitTarget::PauseDownload(2)),
+            Some(ShellControlCommand::PauseDownload { id: 2 })
+        );
+    }
 }

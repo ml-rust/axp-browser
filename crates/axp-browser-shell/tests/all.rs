@@ -502,10 +502,15 @@ fn internal_manager_surfaces_render_light_and_dark_themes() {
                 visited_at_secs: 1,
             });
             state.downloads.push(DownloadEntry {
+                id: 1,
                 filename: "report.pdf".to_owned(),
+                dest_path: "/tmp/report.pdf".to_owned(),
                 url: "https://example.com/report.pdf".to_owned(),
                 status: "Complete".to_owned(),
                 bytes_received: 2048,
+                total_bytes: Some(2048),
+                speed_bps: 0,
+                state: axp_browser_proto::DownloadState::Completed,
             });
             state.saved_logins.push(SavedLoginEntry {
                 origin: "https://example.com".to_owned(),

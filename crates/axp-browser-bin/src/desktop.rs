@@ -2,8 +2,6 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -14,10 +12,12 @@ use axp_browser_present::{
     DamageRect, SidebandFrameMeta, ViewerInputEvent, validate_canvas_budget,
 };
 use axp_browser_proto::{
-    ControlPrivilege, DevToolsPerfMetrics, DevToolsSnapshot, ShellControlCommand,
+    ControlPrivilege, DevToolsPerfMetrics, DevToolsSnapshot, ShellControlCommand, WELCOME_URL,
 };
 use axp_browser_shell::{ShellLaunchConfig, run_desktop_shell};
 
+use crate::desktop_downloads::{self, DesktopDownloads};
+use crate::desktop_permissions::{self, DesktopPermissions};
 use crate::desktop_transport::{
     BoundControlServer, BoundSidebandListener, DesktopLaunchEndpoints, DesktopSidebandSession,
     DesktopTransportConfig, bind_desktop_endpoints,
@@ -25,7 +25,6 @@ use crate::desktop_transport::{
 
 const DESKTOP_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
 const DESKTOP_TAB_ID: u64 = 1;
-const HOST_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Run the `axp-browser desktop` command.
 pub fn run_desktop(
@@ -35,47 +34,27 @@ pub fn run_desktop(
     height: u32,
     allow_loopback: bool,
 ) -> ExitCode {
-    if let Some(target_url) = url {
-        return run_desktop_with_transport(
-            profile,
-            target_url,
-            width,
-            height,
-            allow_loopback,
-            DesktopTransportConfig::platform_default(),
-        );
-    }
-
-    let config = ShellLaunchConfig {
+    crate::panic_hook::install_host_panic_hook(crate::panic_hook::default_crashes_dir(None));
+    let target_url = url.unwrap_or_else(|| WELCOME_URL.to_owned());
+    run_desktop_with_transport(
         profile,
-        initial_url: None,
+        target_url,
         width,
         height,
-        sideband_socket: None,
-        sideband_endpoint: None,
-        surface_token: None,
-        control_socket: None,
-        control_endpoint: None,
-        control_token: None,
-    };
-    match run_desktop_shell(config) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("desktop shell error: {err}");
-            ExitCode::FAILURE
-        }
-    }
+        allow_loopback,
+        DesktopTransportConfig::platform_default(),
+    )
 }
 
 struct HostSessionGuard {
     dir: Option<PathBuf>,
-    shutdown: Arc<AtomicBool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for HostSessionGuard {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -98,21 +77,21 @@ fn run_desktop_with_transport(
         return ExitCode::from(2);
     }
 
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<DesktopLaunchEndpoints, String>>();
-    let host_url = target_url.clone();
-    let host_shutdown = Arc::clone(&shutdown);
+    let (host_url, host_profile) = (target_url.clone(), profile.clone());
 
     let thread = match std::thread::Builder::new()
         .name("axp-desktop-host".to_owned())
         .spawn(move || {
             run_host_thread(
                 transport,
+                host_profile,
                 host_url,
                 width,
                 height,
                 allow_loopback,
-                host_shutdown,
+                shutdown_rx,
                 ready_tx,
             );
         }) {
@@ -139,7 +118,7 @@ fn run_desktop_with_transport(
 
     let _guard = HostSessionGuard {
         dir: endpoints.temp_dir.clone(),
-        shutdown,
+        shutdown_tx,
         thread: Some(thread),
     };
 
@@ -164,13 +143,15 @@ fn run_desktop_with_transport(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_host_thread(
     transport: DesktopTransportConfig,
+    profile_id: String,
     target_url: String,
     width: u32,
     height: u32,
     allow_loopback: bool,
-    shutdown: Arc<AtomicBool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
     ready_tx: std::sync::mpsc::Sender<Result<DesktopLaunchEndpoints, String>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -187,6 +168,7 @@ fn run_host_thread(
 
     if let Err(err) = runtime.block_on(host_session_loop(
         transport,
+        profile_id,
         target_url,
         width,
         height,
@@ -218,7 +200,20 @@ fn spawn_control_accept_task(
                         | ShellControlCommand::Navigate { .. }
                         | ShellControlCommand::Back { .. }
                         | ShellControlCommand::Forward { .. }
-                        | ShellControlCommand::Reload { .. } => ctrl_tx
+                        | ShellControlCommand::Reload { .. }
+                        | ShellControlCommand::ApprovePermission { .. }
+                        | ShellControlCommand::SetSitePermission { .. }
+                        | ShellControlCommand::RevokePermission { .. }
+                        | ShellControlCommand::ClearPermissions
+                        | ShellControlCommand::PauseDownload { .. }
+                        | ShellControlCommand::ResumeDownload { .. }
+                        | ShellControlCommand::CancelDownload { .. }
+                        | ShellControlCommand::RetryDownload { .. }
+                        | ShellControlCommand::ClearDownloads
+                        | ShellControlCommand::OpenDownloadFolder { .. }
+                        | ShellControlCommand::DeleteCrashReport { .. }
+                        | ShellControlCommand::ClearCrashReports
+                        | ShellControlCommand::ApplyUpdateOnRestart => ctrl_tx
                             .try_send(command)
                             .map_err(|err| format!("control channel unavailable: {err}")),
                         other => Err(format!(
@@ -230,6 +225,7 @@ fn spawn_control_accept_task(
                 .await;
             if let Err(err) = res {
                 eprintln!("axp-browser desktop control error: {err}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
     })
@@ -368,27 +364,62 @@ async fn handle_viewer_input(
     Ok(())
 }
 
+struct DesktopControlCtx<'a> {
+    profile_id: &'a str,
+    arbiter: &'a mut ControlArbiter,
+    server: &'a mut DesktopSidebandSession,
+    adapter: &'a SocketPairAdapter,
+    nav_state: &'a mut DesktopNavState,
+    downloads: &'a DesktopDownloads,
+    permissions: &'a DesktopPermissions,
+    apply_update_on_restart: &'a mut bool,
+    size: (u32, u32),
+    frame_seq: &'a mut u64,
+}
+
 async fn handle_desktop_control(
     command: ShellControlCommand,
-    arbiter: &mut ControlArbiter,
-    server: &mut DesktopSidebandSession,
-    adapter: &SocketPairAdapter,
-    nav_state: &mut DesktopNavState,
-    size: (u32, u32),
-    frame_seq: &mut u64,
+    ctx: DesktopControlCtx<'_>,
 ) -> Result<(), String> {
+    if desktop_downloads::handle_download_control(&command, &ctx.downloads.manager).await {
+        return Ok(());
+    }
+    if crate::panic_hook::handle_crash_control(&command).await {
+        return Ok(());
+    }
+    if desktop_permissions::handle_permission_control(
+        &command,
+        ctx.profile_id,
+        &ctx.permissions.broker,
+        &ctx.permissions.coordinator,
+    ) {
+        return Ok(());
+    }
     let target = match command {
-        ShellControlCommand::Navigate { url, .. } => Some((url, None)),
-        ShellControlCommand::Back { .. } => nav_state.back_target().map(|(i, u)| (u, Some(i))),
-        ShellControlCommand::Forward { .. } => {
-            nav_state.forward_target().map(|(i, u)| (u, Some(i)))
+        ShellControlCommand::Navigate { url, .. } => {
+            if desktop_downloads::check_http_download_intercept(ctx.downloads, &url)
+                .await
+                .is_some()
+            {
+                return Ok(());
+            }
+            Some((url, None))
         }
-        ShellControlCommand::Reload { .. } => nav_state
+        ShellControlCommand::Back { .. } => ctx.nav_state.back_target().map(|(i, u)| (u, Some(i))),
+        ShellControlCommand::Forward { .. } => {
+            ctx.nav_state.forward_target().map(|(i, u)| (u, Some(i)))
+        }
+        ShellControlCommand::Reload { .. } => ctx
+            .nav_state
             .current_url()
-            .map(|u| (u, Some(nav_state.history_index))),
+            .map(|u| (u, Some(ctx.nav_state.history_index))),
+        ShellControlCommand::ApplyUpdateOnRestart => {
+            *ctx.apply_update_on_restart = true;
+            None
+        }
         other => {
-            if let Some(next_gen) = apply_control_command(arbiter, other)
-                && let Err(err) = adapter.push_control_generation(next_gen).await
+            if let Some(next_gen) = apply_control_command(ctx.arbiter, other)
+                && let Err(err) = ctx.adapter.push_control_generation(next_gen).await
             {
                 eprintln!("axp-browser desktop: push_control_generation({next_gen}) failed: {err}");
             }
@@ -396,9 +427,17 @@ async fn handle_desktop_control(
         }
     };
     if let Some((url, hist_idx)) = target {
-        let _ =
-            navigate_and_push_frame(server, adapter, nav_state, &url, size, frame_seq, hist_idx)
-                .await?;
+        ctx.permissions.coordinator.cancel_tab(DESKTOP_TAB_ID, None);
+        let _ = navigate_and_push_frame(
+            ctx.server,
+            ctx.adapter,
+            ctx.nav_state,
+            &url,
+            ctx.size,
+            ctx.frame_seq,
+            hist_idx,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -418,32 +457,22 @@ fn apply_control_command(
     }
 }
 
-async fn host_session_loop(
-    transport: DesktopTransportConfig,
-    target_url: String,
-    width: u32,
-    height: u32,
-    allow_loopback: bool,
-    shutdown: Arc<AtomicBool>,
-    ready_tx: std::sync::mpsc::Sender<Result<DesktopLaunchEndpoints, String>>,
-) -> Result<(), String> {
-    let (listener, control_server, endpoints) = match bind_desktop_endpoints(transport).await {
-        Ok(bound) => bound,
-        Err(err) => {
-            let _ = ready_tx.send(Err(err.clone()));
-            return Err(err);
-        }
-    };
-    let surface_token = endpoints.surface_token.clone();
+struct DesktopSessionInit {
+    adapter: SocketPairAdapter,
+    renderer_task: tokio::task::JoinHandle<()>,
+    frame_id: u64,
+    url: String,
+    profile_dir: Option<PathBuf>,
+    downloads: desktop_downloads::DesktopDownloads,
+    permissions: desktop_permissions::DesktopPermissions,
+}
 
-    let (host_tx, renderer_tx) = match FramedTransport::pair() {
-        Ok(pair) => pair,
-        Err(err) => {
-            let msg = err.to_string();
-            let _ = ready_tx.send(Err(msg.clone()));
-            return Err(msg);
-        }
-    };
+async fn init_desktop_session(
+    profile_id: &str,
+    target_url: &str,
+    allow_loopback: bool,
+) -> Result<DesktopSessionInit, String> {
+    let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
     let mut renderer_task = tokio::spawn(async move {
         let _ = renderer.serve_loop(renderer_tx, DESKTOP_BUILD_ID).await;
@@ -457,20 +486,78 @@ async fn host_session_loop(
     let adapter = match adapter_res {
         Ok(a) => a,
         Err(err) => {
-            let msg = err.to_string();
             shutdown_renderer(&mut renderer_task).await;
-            let _ = ready_tx.send(Err(msg.clone()));
-            return Err(msg);
+            return Err(err.to_string());
         }
     };
-
-    let nav = match adapter.open_url(DESKTOP_TAB_ID, &target_url).await {
+    let nav = match adapter.open_url(DESKTOP_TAB_ID, target_url).await {
         Ok(nav) => nav,
         Err(err) => {
-            let msg = err.to_string();
             shutdown_renderer(&mut renderer_task).await;
-            let _ = ready_tx.send(Err(msg.clone()));
-            return Err(msg);
+            return Err(err.to_string());
+        }
+    };
+    let (profile_dir, settings) = desktop_downloads::load_desktop_profile_and_settings(profile_id);
+    let downloads = match desktop_downloads::create_desktop_downloads(
+        profile_dir.as_deref(),
+        &settings,
+        allow_loopback,
+    ) {
+        Ok(dl) => dl,
+        Err(err) => {
+            shutdown_renderer(&mut renderer_task).await;
+            return Err(err);
+        }
+    };
+    crate::panic_hook::forward_persisted_crashes(&downloads.event_tx).await;
+    let _ = desktop_downloads::spawn_desktop_update_checker(
+        &settings,
+        profile_dir.as_deref(),
+        downloads.event_tx.clone(),
+    );
+    let permissions = match desktop_permissions::create_desktop_permissions(profile_dir.as_deref())
+    {
+        Ok(p) => p,
+        Err(err) => {
+            shutdown_renderer(&mut renderer_task).await;
+            return Err(err);
+        }
+    };
+    Ok(DesktopSessionInit {
+        adapter,
+        renderer_task,
+        frame_id: nav.frame_id,
+        url: nav.url,
+        profile_dir,
+        downloads,
+        permissions,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn host_session_loop(
+    transport: DesktopTransportConfig,
+    profile_id: String,
+    target_url: String,
+    width: u32,
+    height: u32,
+    allow_loopback: bool,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    ready_tx: std::sync::mpsc::Sender<Result<DesktopLaunchEndpoints, String>>,
+) -> Result<(), String> {
+    let (listener, control_server, endpoints) = match bind_desktop_endpoints(transport).await {
+        Ok(bound) => bound,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+    };
+    let surface_token = endpoints.surface_token.clone();
+    let init = match init_desktop_session(&profile_id, &target_url, allow_loopback).await {
+        Ok(init) => init,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
         }
     };
 
@@ -479,47 +566,63 @@ async fn host_session_loop(
 
     let _ = ready_tx.send(Ok(endpoints));
 
+    let mut renderer_slot = Some(init.renderer_task);
     let res = stream_frames_to_viewer(
         listener,
         ctrl_rx,
+        init.downloads,
+        init.permissions,
+        init.profile_dir.as_deref(),
+        &profile_id,
         &surface_token,
-        &adapter,
-        nav.frame_id,
-        nav.url,
+        &init.adapter,
+        &mut renderer_slot,
+        init.frame_id,
+        init.url,
         width,
         height,
-        &shutdown,
+        shutdown,
     )
     .await;
 
     ctrl_task.abort();
     let _ = ctrl_task.await;
-    let _ = adapter.close(DESKTOP_TAB_ID).await;
-    drop(adapter);
-    shutdown_renderer(&mut renderer_task).await;
+    let _ = init.adapter.close(DESKTOP_TAB_ID).await;
+    drop(init.adapter);
+    if let Some(mut task) = renderer_slot.take() {
+        shutdown_renderer(&mut task).await;
+    }
     res
+}
+
+async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    let _ = shutdown.changed().await;
 }
 
 async fn accept_viewer(
     listener: BoundSidebandListener,
     surface_token: &str,
-    shutdown: &AtomicBool,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<Option<DesktopSidebandSession>, String> {
+    if *shutdown.borrow() {
+        return Ok(None);
+    }
     match listener {
         #[cfg(target_os = "linux")]
         BoundSidebandListener::Unix {
             listener,
             expected_uid,
         } => {
-            let stream = loop {
-                if shutdown.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                match tokio::time::timeout(HOST_POLL_TIMEOUT, listener.accept()).await {
-                    Ok(Ok((s, _))) => break s,
-                    Ok(Err(err)) => return Err(format!("sideband accept failed: {err}")),
-                    Err(_) => continue,
-                }
+            let stream = tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown) => return Ok(None),
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(err) => return Err(format!("sideband accept failed: {err}")),
+                },
             };
             let server = axp_browser_present::SidebandServer::authenticate_viewer(
                 stream,
@@ -531,20 +634,13 @@ async fn accept_viewer(
             Ok(Some(DesktopSidebandSession::Unix(server)))
         }
         BoundSidebandListener::Tcp(server) => {
-            let session = loop {
-                if shutdown.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                match tokio::time::timeout(
-                    HOST_POLL_TIMEOUT,
-                    server.accept_authenticated(surface_token),
-                )
-                .await
-                {
-                    Ok(Ok(s)) => break s,
-                    Ok(Err(err)) => return Err(format!("tcp sideband auth failed: {err}")),
-                    Err(_) => continue,
-                }
+            let session = tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown) => return Ok(None),
+                res = server.accept_authenticated(surface_token) => match res {
+                    Ok(s) => s,
+                    Err(err) => return Err(format!("tcp sideband auth failed: {err}")),
+                },
             };
             Ok(Some(DesktopSidebandSession::Tcp(session)))
         }
@@ -555,21 +651,30 @@ async fn accept_viewer(
 async fn stream_frames_to_viewer(
     listener: BoundSidebandListener,
     mut ctrl_rx: tokio::sync::mpsc::Receiver<ShellControlCommand>,
+    mut downloads: DesktopDownloads,
+    permissions: DesktopPermissions,
+    profile_dir: Option<&std::path::Path>,
+    profile_id: &str,
     surface_token: &str,
     adapter: &SocketPairAdapter,
+    renderer_task: &mut Option<tokio::task::JoinHandle<()>>,
     frame_id: u64,
     initial_url: String,
     width: u32,
     height: u32,
-    shutdown: &AtomicBool,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let Some(mut server) = accept_viewer(listener, surface_token, shutdown).await? else {
+    let Some(mut server) = accept_viewer(listener, surface_token, &mut shutdown).await? else {
         return Ok(());
     };
 
-    let mut arbiter = ControlArbiter::default();
-    let mut nav_state = DesktopNavState::new(frame_id, initial_url);
-    let mut frame_seq = 1u64;
+    let (mut arbiter, mut nav_state, mut frame_seq) = (
+        ControlArbiter::default(),
+        DesktopNavState::new(frame_id, initial_url),
+        1u64,
+    );
+    let (mut dl_open, mut apply_update_on_restart, mut crash_count, mut last_crash_at) =
+        (true, false, 0u64, None);
     let url = nav_state.current_url().unwrap_or_default();
     send_captured_frame(
         &mut server,
@@ -582,24 +687,45 @@ async fn stream_frames_to_viewer(
     )
     .await?;
 
-    while !shutdown.load(Ordering::Acquire) {
+    while !*shutdown.borrow() {
         tokio::select! {
-            input_res = tokio::time::timeout(HOST_POLL_TIMEOUT, server.recv_input()) => {
-                match input_res {
-                    Ok(Ok(event)) => {
-                        handle_viewer_input(&mut server, adapter, &mut nav_state, event, (width, height), &mut frame_seq).await?;
-                    }
-                    Ok(Err(_)) => return Ok(()),
-                    Err(_) => {}
-                }
+            biased;
+            () = wait_for_shutdown(&mut shutdown) => break,
+            join_res = async { match renderer_task.as_mut() { Some(t) => t.await, None => std::future::pending().await } } => {
+                *renderer_task = None;
+                let ev = crate::panic_hook::record_renderer_crash(
+                    DESKTOP_TAB_ID,
+                    join_res,
+                    nav_state.current_url(),
+                    &mut crash_count,
+                    &mut last_crash_at,
+                );
+                let _ = server.send_event(&ev).await;
+                return Err("renderer task terminated unexpectedly".to_owned());
             }
+            input_res = server.recv_input() => match input_res {
+                Ok(event) => handle_viewer_input(&mut server, adapter, &mut nav_state, event, (width, height), &mut frame_seq).await?,
+                Err(_) => break,
+            },
+            dl_ev = downloads.event_rx.recv(), if dl_open => match dl_ev {
+                Some(ev) => server.send_event(&ev).await.map_err(|err| format!("send event failed: {err}"))?,
+                None => dl_open = false,
+            },
             ctrl_cmd = ctrl_rx.recv() => {
-                let Some(command) = ctrl_cmd else {
-                    return Ok(());
-                };
-                handle_desktop_control(command, &mut arbiter, &mut server, adapter, &mut nav_state, (width, height), &mut frame_seq).await?;
+                let Some(command) = ctrl_cmd else { break; };
+                handle_desktop_control(
+                    command,
+                    DesktopControlCtx {
+                        profile_id, arbiter: &mut arbiter, server: &mut server, adapter,
+                        nav_state: &mut nav_state, downloads: &downloads, permissions: &permissions,
+                        apply_update_on_restart: &mut apply_update_on_restart, size: (width, height), frame_seq: &mut frame_seq,
+                    },
+                ).await?;
             }
         }
+    }
+    if apply_update_on_restart {
+        desktop_downloads::apply_pending_update_if_staged(profile_dir).await;
     }
     Ok(())
 }
@@ -709,19 +835,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn loopback_tcp_transport_streams_live_devtools_and_control() {
         let (addr, http_task) = spawn_fixture_server().await;
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let host_shutdown = Arc::clone(&shutdown);
         let start_url = format!("http://{addr}/start");
 
         let host_thread = std::thread::spawn(move || {
             run_host_thread(
                 DesktopTransportConfig::loopback_tcp(),
+                "default".to_owned(),
                 start_url,
                 320,
                 200,
                 true,
-                host_shutdown,
+                shutdown_rx,
                 ready_tx,
             );
         });
@@ -757,7 +883,7 @@ mod tests {
         assert_eq!(dt2.title, "Next Page");
         assert!(dt2.perf.dom_nodes > 0);
 
-        shutdown.store(true, Ordering::Release);
+        let _ = shutdown_tx.send(true);
         drop(client);
         let _ = host_thread.join();
         http_task.abort();
@@ -804,19 +930,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn desktop_sideband_and_control_forward_input_and_history() {
         let (addr, http_task) = spawn_fixture_server().await;
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let host_shutdown = Arc::clone(&shutdown);
         let start_url = format!("http://{addr}/start");
 
         let host_thread = std::thread::spawn(move || {
             run_host_thread(
                 DesktopTransportConfig::platform_default(),
+                "default".to_owned(),
                 start_url,
                 320,
                 200,
                 true,
-                host_shutdown,
+                shutdown_rx,
                 ready_tx,
             );
         });
@@ -878,7 +1004,7 @@ mod tests {
         )
         .await;
 
-        shutdown.store(true, Ordering::Release);
+        let _ = shutdown_tx.send(true);
         drop(client);
         let _ = host_thread.join();
         http_task.abort();

@@ -1,5 +1,7 @@
 //! Interactive DevTools Console REPL evaluation against a frame's persistent JS realm.
 
+use std::sync::Arc;
+
 use axp_browser_proto::DevToolsConsoleEntry;
 
 use crate::error::CoreEngineError;
@@ -67,7 +69,8 @@ impl CoreRenderer {
         let url = frame.url.clone();
         let raf_mode = frame.js_raf_mode;
         let farbling_seed = frame.js_farbling_seed;
-        let module_sources = frame.module_sources.clone();
+        let module_sources = Arc::clone(&frame.module_sources);
+        let import_map = Arc::clone(&frame.import_map);
         let turn_state = TurnState {
             dom: std::mem::take(&mut frame.dom),
             local_storage: std::mem::take(local_storage),
@@ -82,8 +85,9 @@ impl CoreRenderer {
             expression.to_owned(),
             JsLimits::default(),
             Some(url.clone()),
-            self.fetch_cache.clone(),
+            Arc::clone(&self.fetch_cache),
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         );

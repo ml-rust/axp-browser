@@ -248,6 +248,15 @@ fn paint_content_and_overlays(
         palette,
         ctx.accent,
     );
+    crate::chrome_permissions::draw_permission_and_status_bars(
+        buf,
+        width,
+        height,
+        ctx.state,
+        layout.content.y as f32,
+        palette,
+        ctx.accent,
+    );
 }
 
 fn paint_chrome_containers(

@@ -1,11 +1,12 @@
 //! Dispatch helpers for [`super::actor`] worker thread commands.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::CoreEngineError;
 use crate::js::backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode};
 use crate::js::dom_bridge::FetchCacheKey;
-use crate::js::modules::ModuleFetchResponse;
+use crate::js::modules::{ImportMap, ModuleFetchResponse};
 use crate::js::realm::FrameJsRealm;
 
 use super::actor::{RealmCommand, TurnReply, TurnState, empty_turn_state, panic_payload_message};
@@ -65,7 +66,7 @@ pub(super) fn run_guarded_turn(
 pub(super) fn apply_turn_config(
     realm: &mut FrameJsRealm,
     raf_mode: RafMode,
-    module_sources: HashMap<String, ModuleFetchResponse>,
+    module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     farbling_seed: Option<FarblingSeed>,
 ) {
     realm.set_raf_mode(raf_mode);
@@ -85,8 +86,9 @@ fn run_eval_document_scripts(
     limits: JsLimits,
     base_url: Option<String>,
     max_timer_delay_ms: Option<u64>,
-    fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-    module_sources: HashMap<String, ModuleFetchResponse>,
+    skip_modules: bool,
+    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+    module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
 ) -> TurnReply {
@@ -97,6 +99,7 @@ fn run_eval_document_scripts(
             limits,
             base_url.as_deref(),
             max_timer_delay_ms,
+            skip_modules,
             Some((&mut state.local_storage, &mut state.session_storage)),
             &fetch_cache,
         );
@@ -112,13 +115,17 @@ fn run_eval_script(
     script: String,
     limits: JsLimits,
     base_url: Option<String>,
-    fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-    module_sources: HashMap<String, ModuleFetchResponse>,
+    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+    module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+    import_map: Arc<ImportMap>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
 ) -> TurnReply {
     run_guarded_turn(realm, epoch, state, |realm, state| {
         apply_turn_config(realm, raf_mode, module_sources, farbling_seed);
+        if !import_map.is_empty() {
+            realm.set_import_map(import_map);
+        }
         let (outcome, result) = realm.eval_script_with_value(
             &mut state.dom,
             &script,
@@ -147,12 +154,12 @@ fn run_dispatch_dom_event(
     key: Option<String>,
     limits: JsLimits,
     base_url: Option<String>,
-    fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
+    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
 ) -> TurnReply {
     run_guarded_turn(realm, epoch, state, |realm, state| {
-        apply_turn_config(realm, raf_mode, HashMap::new(), farbling_seed);
+        apply_turn_config(realm, raf_mode, Arc::new(HashMap::new()), farbling_seed);
         match realm.dispatch_dom_event(
             &mut state.dom,
             target_slot,
@@ -175,6 +182,9 @@ fn run_dispatch_dom_event(
 fn run_reset_epoch(realm: &mut FrameJsRealm, epoch: &mut u64, new_epoch: u64) -> TurnReply {
     *epoch = new_epoch;
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(r) = realm.realm.as_mut() {
+            super::web_modern::clear_geolocation_watches(r.vm_mut());
+        }
         realm.reset_for_epoch(new_epoch);
     }));
     if res.is_err() {
@@ -202,6 +212,7 @@ pub(super) fn execute_command_on_realm(
             limits,
             base_url,
             max_timer_delay_ms,
+            skip_modules,
             fetch_cache,
             module_sources,
             raf_mode,
@@ -213,6 +224,7 @@ pub(super) fn execute_command_on_realm(
             limits,
             base_url,
             max_timer_delay_ms,
+            skip_modules,
             fetch_cache,
             module_sources,
             raf_mode,
@@ -225,6 +237,7 @@ pub(super) fn execute_command_on_realm(
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         } => run_eval_script(
@@ -236,6 +249,7 @@ pub(super) fn execute_command_on_realm(
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         ),
@@ -286,10 +300,14 @@ fn execute_bench_command(
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         } => run_guarded_turn(realm, *epoch, state, |r, s| {
             apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            if !import_map.is_empty() {
+                r.set_import_map(import_map);
+            }
             let st = Some((&mut s.local_storage, &mut s.session_storage));
             let (out, err) = r.eval_module_graph(
                 &mut s.dom,
@@ -327,10 +345,14 @@ fn execute_bench_command(
             base_url,
             fetch_cache,
             module_sources,
+            import_map,
             raf_mode,
             farbling_seed,
         } => run_guarded_turn(realm, *epoch, state, |r, s| {
             apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            if !import_map.is_empty() {
+                r.set_import_map(import_map);
+            }
             let st = Some((&mut s.local_storage, &mut s.session_storage));
             let (out, err) = r.run_child_iframe(
                 &mut s.dom,
@@ -413,7 +435,61 @@ fn execute_tick_or_click_command(
             reply.clicked = clicked;
             reply
         }
+        RealmCommand::ResolveGeolocation { request_id, result } => {
+            run_resolve_geolocation(realm, *epoch, request_id, result)
+        }
         RealmCommand::ResetEpoch { new_epoch } => run_reset_epoch(realm, epoch, new_epoch),
-        _ => run_reset_epoch(realm, epoch, *epoch),
+        other => execute_control_command(realm, epoch, other),
     }
+}
+
+fn execute_control_command(
+    realm: &mut FrameJsRealm,
+    _epoch: &mut u64,
+    cmd: RealmCommand,
+) -> TurnReply {
+    match cmd {
+        RealmCommand::RecordUserActivation { now_ms } => {
+            if let Some(r) = realm.realm.as_mut()
+                && let Some(ap) = crate::js::ecmar_rt::get_vm_data_mut::<
+                    crate::js::autoplay::AutoplayState,
+                >(r.vm_mut())
+            {
+                ap.record_user_activation(now_ms);
+            }
+        }
+        RealmCommand::SetAutoplayOverride { origin, decision } => {
+            if let Some(r) = realm.realm.as_mut()
+                && let Some(ap) = crate::js::ecmar_rt::get_vm_data_mut::<
+                    crate::js::autoplay::AutoplayState,
+                >(r.vm_mut())
+            {
+                ap.site_overrides.insert(origin, decision);
+            }
+        }
+        _ => {}
+    }
+    TurnReply {
+        state: empty_turn_state(),
+        outcome: JsRunOutcome::default(),
+        eval_value: None,
+        pending_timers: 0,
+        pending_raf: 0,
+        clicked: false,
+        error: None,
+    }
+}
+
+fn run_resolve_geolocation(
+    realm: &mut FrameJsRealm,
+    epoch: u64,
+    request_id: u64,
+    result: axp_browser_ipc::WireGeolocationResult,
+) -> TurnReply {
+    run_guarded_turn(realm, epoch, empty_turn_state(), |realm, _state| {
+        if let Some(r) = realm.realm.as_mut() {
+            super::web_modern::resolve_geo_response(r.vm_mut(), request_id, &result);
+        }
+        (JsRunOutcome::default(), None, None)
+    })
 }

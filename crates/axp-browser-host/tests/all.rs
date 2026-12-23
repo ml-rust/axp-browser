@@ -298,7 +298,10 @@ async fn spawn_test_unix_server() -> TestResult<TestUnixServer> {
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use axp_browser_host::{build_browser_app_state, serve_browser_unix_with_shutdown};
+    use axp_browser_host::{
+        BrowserServerOptions, build_browser_app_state_with_options,
+        serve_browser_unix_with_shutdown,
+    };
     use tokio::sync::oneshot;
 
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -310,7 +313,10 @@ async fn spawn_test_unix_server() -> TestResult<TestUnixServer> {
     let socket_path = dir.join("axp.sock");
 
     let adapter = Arc::new(InProcessTestAdapter::new());
-    let app_state = build_browser_app_state(Arc::clone(&adapter))?;
+    let app_state = build_browser_app_state_with_options(
+        Arc::clone(&adapter),
+        BrowserServerOptions::insecure_for_tests(),
+    )?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_path = socket_path.clone();
     let task = tokio::spawn(async move {
@@ -414,7 +420,7 @@ async fn unix_socket_axp_v1_index_state_and_shutdown() -> TestResult {
         .ok_or("missing tab_id")?;
 
     for leaf in ["summary", "rev"] {
-        let uri = format!("browser://tabs/{tab_id}/{leaf}");
+        let uri = format!("state://browser/tabs/{tab_id}/{leaf}");
         let resp = unix_rpc(
             &srv.socket_path,
             "state.read",
@@ -2449,7 +2455,8 @@ async fn handle_act_rejects_tab_without_site_isolation_binding() -> TestResult {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use axp_browser_host::{
-        BROWSER_CAPABILITIES, build_browser_runtime, serve_browser_unix_with_shutdown,
+        BROWSER_CAPABILITIES, BrowserServerOptions, build_browser_runtime_with_options,
+        serve_browser_unix_with_shutdown,
     };
     use axp_proto::EnforcementTier;
     use axp_transport::{AppState, ServerPolicy};
@@ -2465,7 +2472,10 @@ async fn handle_act_rejects_tab_without_site_isolation_binding() -> TestResult {
     let socket_path = dir.join("axp.sock");
 
     let adapter = Arc::new(InProcessTestAdapter::new());
-    let (runtime, state) = build_browser_runtime(Arc::clone(&adapter))?;
+    let (runtime, state) = build_browser_runtime_with_options(
+        Arc::clone(&adapter),
+        BrowserServerOptions::insecure_for_tests(),
+    )?;
     let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
         .iter()
         .map(|cap| axp_proto::Capability(format!("tool:{cap}")))
@@ -2658,7 +2668,10 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
     let adapter = Arc::new(InProcessTestAdapter::new());
     let options = BrowserServerOptions {
         receipts: Some(Arc::clone(&ledger)),
+        durable_store: None,
+        artifact_dir: None,
         transfer_root: Some(transfer_root.clone()),
+        state_dir: None,
         default_profile_id: "work-1".to_owned(),
         profile_registry: None,
         sandbox_report: None,
@@ -2871,7 +2884,10 @@ async fn spawn_counting_unix_server(prefix: &str) -> TestResult<CountingUnixServ
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use axp_browser_host::{build_browser_app_state, serve_browser_unix_with_shutdown};
+    use axp_browser_host::{
+        BrowserServerOptions, build_browser_app_state_with_options,
+        serve_browser_unix_with_shutdown,
+    };
     use tokio::sync::oneshot;
 
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -2882,7 +2898,10 @@ async fn spawn_counting_unix_server(prefix: &str) -> TestResult<CountingUnixServ
         .create(&dir)?;
     let socket_path = dir.join("axp.sock");
     let adapter = Arc::new(CountingAdapter::new());
-    let app_state = build_browser_app_state(Arc::clone(&adapter))?;
+    let app_state = build_browser_app_state_with_options(
+        Arc::clone(&adapter),
+        BrowserServerOptions::insecure_for_tests(),
+    )?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_path = socket_path.clone();
     let task = tokio::spawn(async move {
@@ -3504,6 +3523,7 @@ async fn spawn_test_unix_server_with_options(
     let socket_path = dir.join("axp.sock");
 
     let adapter = Arc::new(InProcessTestAdapter::new());
+    let state_dir = options.state_dir.clone();
     let (runtime, state) = build_browser_runtime_with_options(Arc::clone(&adapter), options)?;
     let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
         .iter()
@@ -3515,7 +3535,8 @@ async fn spawn_test_unix_server_with_options(
         .with_allow_in_process_providers(true)
         .with_default_workspace_empty()
         .with_default_sandbox_tier(EnforcementTier::DevNone)
-        .with_default_capabilities_wire(&default_caps)?;
+        .with_default_capabilities_wire(&default_caps)?
+        .with_state_dir(state_dir);
     let app_state = AppState::with_runtime(runtime).try_with_policy(policy)?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -3552,7 +3573,7 @@ async fn browser_open_defaults_profile_id_and_binds_site_isolation() -> TestResu
 
     let options = BrowserServerOptions {
         default_profile_id: "primary".to_owned(),
-        ..BrowserServerOptions::default()
+        ..BrowserServerOptions::insecure_for_tests()
     };
     let (srv, state) = spawn_test_unix_server_with_options(options).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
@@ -3595,7 +3616,8 @@ async fn browser_open_isolates_distinct_profiles_on_same_origin() -> TestResult 
     use axp_browser_host::BrowserServerOptions;
     use serde_json::json;
 
-    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (srv, state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::insecure_for_tests()).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
 
     let work_open = run_cap_job(
@@ -3851,10 +3873,7 @@ async fn browser_open_ephemeral_isolates_receipts_and_transfers_from_default() -
             .map(|p| p.join("transfers")),
         default_profile_id: "default".to_owned(),
         profile_registry: Some(Arc::clone(&registry)),
-        sandbox_report: None,
-        enforce_agent_grants: false,
-        mcp_edge: false,
-        mcp_bootstrap_token: None,
+        ..BrowserServerOptions::insecure_for_tests()
     };
     let (srv, _state) = spawn_test_unix_server_with_options(options).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
@@ -4158,7 +4177,8 @@ async fn spawn_custom_test_server(
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use axp_browser_host::{
-        BROWSER_CAPABILITIES, build_browser_runtime, serve_browser_unix_with_shutdown,
+        BROWSER_CAPABILITIES, BrowserServerOptions, build_browser_runtime_with_options,
+        serve_browser_unix_with_shutdown,
     };
     use axp_proto::EnforcementTier;
     use axp_transport::{AppState, ServerPolicy};
@@ -4172,7 +4192,8 @@ async fn spawn_custom_test_server(
         .create(&dir)?;
     let socket_path = dir.join("axp.sock");
 
-    let (runtime, state) = build_browser_runtime(adapter)?;
+    let (runtime, state) =
+        build_browser_runtime_with_options(adapter, BrowserServerOptions::insecure_for_tests())?;
     let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
         .iter()
         .map(|cap| axp_proto::Capability(format!("tool:{cap}")))
@@ -5550,6 +5571,7 @@ fn update_manifest_verifies_ed25519_signature_and_artifact_sha256()
         sha256_hex: sha256_hex.clone(),
         published_at: "2026-12-20T00:00:00Z".to_owned(),
         signature_hex: String::new(),
+        key_id: String::new(),
     };
     let payload = canonical_manifest_payload(&manifest);
     let sig = key_pair.sign(&payload);
@@ -5921,9 +5943,10 @@ impl CaptureTestServer {
 
         use serde_json::json;
 
-        let app_state = axp_browser_host::build_browser_app_state(std::sync::Arc::new(
-            RedactingCaptureAdapter,
-        ))?;
+        let app_state = axp_browser_host::build_browser_app_state_with_options(
+            std::sync::Arc::new(RedactingCaptureAdapter),
+            axp_browser_host::BrowserServerOptions::insecure_for_tests(),
+        )?;
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir = std::env::temp_dir().join(format!(
             "axp-host-unit2-{label}-{}-{nonce}",
@@ -6013,8 +6036,46 @@ fn expected_masked_4x4() -> Result<Vec<u8>, axp_browser_present::PresentError> {
     Ok(buf)
 }
 
+async fn unix_http_get_bytes(
+    socket_path: &std::path::Path,
+    path: &str,
+    bearer_token: Option<&str>,
+    session_id: Option<&str>,
+    range: Option<&str>,
+) -> TestResult<(u16, Vec<u8>)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if let Some(token) = bearer_token {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(sid) = session_id {
+        req.push_str(&format!("X-Axp-Session-Id: {sid}\r\n"));
+    }
+    if let Some(r) = range {
+        req.push_str(&format!("Range: {r}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("missing HTTP header terminator")?;
+    let header = std::str::from_utf8(&raw[..sep])?;
+    let status: u16 = header
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .ok_or("missing HTTP status line")?
+        .parse()?;
+    Ok((status, raw[sep + 4..].to_vec()))
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn capture_masks_sensitive_rects_and_supports_include_bytes_toggle() -> TestResult {
+async fn capture_masks_sensitive_rects_and_returns_artifact_ref() -> TestResult {
     use axp_browser_present::{MAX_ENCODED_CAPTURE_BYTES, encode_rgba_png};
     use serde_json::json;
 
@@ -6040,25 +6101,80 @@ async fn capture_masks_sensitive_rects_and_supports_include_bytes_toggle() -> Te
         full["result"]["digest_hex"],
         axp_browser_net::sha256_hex(&[0xAAu8; 4 * 4 * 4])
     );
-    assert_eq!(full["result"]["mime_type"], "image/png");
-    assert_eq!(full["result"]["byte_length"], expected_png.len());
+    assert!(full["result"].get("image_base64").is_none());
+    assert!(full["result"].get("mime_type").is_none());
+    assert!(full["result"].get("byte_length").is_none());
+
+    let artifact = &full["result"]["artifact"];
+    let artifact_id = artifact["artifact_id"]
+        .as_str()
+        .ok_or("missing artifact.artifact_id")?;
+    assert_eq!(artifact_id.len(), 64);
+    assert!(artifact_id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(artifact["media_type"], "image/png");
+    assert_eq!(artifact["byte_len"], expected_png.len());
+
+    let path = format!("/artifacts/{artifact_id}");
+    let (status_unauth, _) = unix_http_get_bytes(&srv.socket_path, &path, None, None, None).await?;
     assert_eq!(
-        full["result"]["image_base64"],
-        axp_browser_net::base64_encode(&expected_png)
+        status_unauth, 401,
+        "unauthenticated GET {path} expected 401, got {status_unauth}"
     );
 
-    let meta_only = run_cap_job(
+    let open_read = unix_rpc(
         &srv.socket_path,
-        &srv.sid,
-        &srv.token,
-        "browser.capture",
-        json!({ "tab_id": srv.tab_id, "include_bytes": false }),
+        "session.open",
+        json!({
+            "protocol_version": "1.0.0",
+            "sandbox_tier": "dev-none",
+            "capabilities": ["artifact.read(*)"],
+        }),
     )
     .await?;
-    assert_eq!(meta_only["status"], "exited");
-    assert!(meta_only["result"].get("image_base64").is_none());
-    assert!(meta_only["result"].get("mime_type").is_none());
-    assert_eq!(meta_only["result"]["redacted_regions"], 1);
+    assert!(
+        open_read.get("error").is_none(),
+        "session.open (artifact.read) error: {open_read}"
+    );
+    let read_sid = open_read["result"]["session_id"]
+        .as_str()
+        .ok_or("missing session_id")?
+        .to_owned();
+    let read_token = open_read["result"]["cap_token"]
+        .as_str()
+        .ok_or("missing cap_token")?
+        .to_owned();
+
+    let (status, body) = unix_http_get_bytes(
+        &srv.socket_path,
+        &path,
+        Some(&read_token),
+        Some(&read_sid),
+        None,
+    )
+    .await?;
+    assert_eq!(status, 200, "GET {path} failed with status {status}");
+    assert_eq!(body, expected_png);
+
+    let (status_206, part) = unix_http_get_bytes(
+        &srv.socket_path,
+        &path,
+        Some(&read_token),
+        Some(&read_sid),
+        Some("bytes=0-7"),
+    )
+    .await?;
+    assert_eq!(status_206, 206);
+    assert_eq!(part, expected_png[..8]);
+
+    let (status_416, _) = unix_http_get_bytes(
+        &srv.socket_path,
+        &path,
+        Some(&read_token),
+        Some(&read_sid),
+        Some("bytes=999999-"),
+    )
+    .await?;
+    assert_eq!(status_416, 416);
 
     srv.finish().await
 }
@@ -6322,7 +6438,10 @@ async fn unit3_act_and_batch_support_new_ops_and_surface_dialogs() -> TestResult
         .mode(0o700)
         .create(&dir)?;
     let sock = dir.join("axp.sock");
-    let app_state = axp_browser_host::build_browser_app_state(std::sync::Arc::new(DialogAdapter))?;
+    let app_state = axp_browser_host::build_browser_app_state_with_options(
+        std::sync::Arc::new(DialogAdapter),
+        axp_browser_host::BrowserServerOptions::insecure_for_tests(),
+    )?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sp = sock.clone();
     let task = tokio::spawn(async move {
@@ -6424,7 +6543,7 @@ fn unit5_mcp_edge_requires_bootstrap_token_fail_closed() {
         BrowserServerOptions {
             mcp_edge: true,
             mcp_bootstrap_token: None,
-            ..BrowserServerOptions::default()
+            ..BrowserServerOptions::insecure_for_tests()
         },
     );
     assert!(missing.is_err(), "mcp_edge without token must fail closed");
@@ -6434,7 +6553,7 @@ fn unit5_mcp_edge_requires_bootstrap_token_fail_closed() {
         BrowserServerOptions {
             mcp_edge: true,
             mcp_bootstrap_token: Some("   ".to_owned()),
-            ..BrowserServerOptions::default()
+            ..BrowserServerOptions::insecure_for_tests()
         },
     );
     assert!(blank.is_err(), "mcp_edge with blank token must fail closed");
@@ -6444,7 +6563,7 @@ fn unit5_mcp_edge_requires_bootstrap_token_fail_closed() {
         BrowserServerOptions {
             mcp_edge: true,
             mcp_bootstrap_token: Some("test-bootstrap-token-xyz".to_owned()),
-            ..BrowserServerOptions::default()
+            ..BrowserServerOptions::insecure_for_tests()
         },
     );
     assert!(ok.is_ok(), "mcp_edge with valid token must succeed");
@@ -6938,11 +7057,8 @@ async fn cookies_rejects_missing_grant_and_invalid_scheme() -> TestResult {
     use axp_browser_host::BrowserServerOptions;
     use serde_json::json;
 
-    let (srv, _state) = spawn_test_unix_server_with_options(BrowserServerOptions {
-        enforce_agent_grants: true,
-        ..BrowserServerOptions::default()
-    })
-    .await?;
+    let (srv, _state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::production()).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
 
     let denied = run_cap_job(
@@ -7075,7 +7191,8 @@ async fn fill_secret_injects_value_and_redacts_response_and_receipt() -> TestRes
     use serde_json::json;
     use zeroize::Zeroizing;
 
-    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (srv, state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::insecure_for_tests()).await?;
     let vault = Arc::new(CredentialVault::in_memory(Zeroizing::new([0x42u8; 32]))?);
     let secret_pw = "super-secret-password-98765!";
     vault.put(
@@ -7186,7 +7303,8 @@ async fn fill_secret_fails_closed_on_locked_vault_and_missing_entry() -> TestRes
     use serde_json::json;
     use zeroize::Zeroizing;
 
-    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (srv, state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::insecure_for_tests()).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
     let ref_https =
         open_and_observe_first_ref(&srv.socket_path, &sid, &token, "https://login.test/signin")
@@ -7247,7 +7365,8 @@ async fn fill_secret_fails_closed_on_http_and_origin_mismatch() -> TestResult {
     use serde_json::json;
     use zeroize::Zeroizing;
 
-    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (srv, state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::insecure_for_tests()).await?;
     let vault = Arc::new(CredentialVault::in_memory(Zeroizing::new([0x55u8; 32]))?);
     vault.put(
         state.default_profile_id(),
@@ -7325,7 +7444,7 @@ async fn act_upload_file_consumes_approved_upload_fd_once_and_rejects_missing() 
 
     let (srv, _state) = spawn_test_unix_server_with_options(BrowserServerOptions {
         transfer_root: Some(root.clone()),
-        ..BrowserServerOptions::default()
+        ..BrowserServerOptions::insecure_for_tests()
     })
     .await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
@@ -7391,7 +7510,8 @@ async fn batch_invalidates_cache_supports_drag_and_redacts_fill_secret() -> Test
     use serde_json::json;
     use zeroize::Zeroizing;
 
-    let (srv, state) = spawn_test_unix_server_with_options(BrowserServerOptions::default()).await?;
+    let (srv, state) =
+        spawn_test_unix_server_with_options(BrowserServerOptions::insecure_for_tests()).await?;
     let vault = Arc::new(CredentialVault::in_memory(Zeroizing::new([0x77u8; 32]))?);
     let secret_pw = "batch-super-secret-42!";
     vault.put(
@@ -7472,4 +7592,1555 @@ async fn batch_invalidates_cache_supports_drag_and_redacts_fill_secret() -> Test
     }
 
     shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a4_all_capabilities_have_annotations_and_single_line_descriptions() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let index = unix_rpc(
+        &srv.socket_path,
+        "axp.index",
+        json!({ "session_id": sid, "cap_token": token }),
+    )
+    .await?;
+    assert!(index.get("error").is_none(), "axp.index error: {index}");
+    let list = index["result"]["entries"]
+        .as_array()
+        .ok_or("missing entries array in axp.index")?;
+    assert_eq!(
+        list.len(),
+        axp_browser_host::BROWSER_CAPABILITIES.len(),
+        "expected {} browser capabilities",
+        axp_browser_host::BROWSER_CAPABILITIES.len()
+    );
+    for cap in list {
+        let name = cap["name"].as_str().unwrap_or("<unknown>");
+        let detail = unix_rpc(
+            &srv.socket_path,
+            "axp.describe",
+            json!({ "session_id": sid, "cap_token": token, "name": name }),
+        )
+        .await?;
+        assert!(
+            detail.get("error").is_none(),
+            "axp.describe({name}) error: {detail}"
+        );
+        assert!(
+            detail["result"]
+                .get("annotations")
+                .is_some_and(|v| !v.is_null()),
+            "capability `{name}` missing annotations"
+        );
+        let desc = cap["desc"].as_str().unwrap_or("");
+        assert!(
+            !desc.contains('\n'),
+            "capability `{name}` description must be single-line: {desc:?}"
+        );
+        assert!(
+            (10..=120).contains(&desc.len()),
+            "capability `{name}` description length {} out of 10..=120: {desc:?}",
+            desc.len()
+        );
+    }
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a4_dry_run_act_does_not_advance_mutation_seq() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.com" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let obs = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let elem_ref = obs["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let dry = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "activate",
+            "dry_run": true
+        }),
+    )
+    .await?;
+    assert_eq!(dry["status"], "exited", "dry_run act failed: {dry}");
+    assert_eq!(dry["result"]["applied"], false);
+    assert_eq!(dry["result"]["dry_run"], true);
+    let seq_after_dry = dry["result"]["mutation_seq"]
+        .as_u64()
+        .ok_or("missing mutation_seq")?;
+
+    let dry_again = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "activate",
+            "dry_run": true,
+            "expected_revision": seq_after_dry
+        }),
+    )
+    .await?;
+    assert_eq!(dry_again["result"]["mutation_seq"], seq_after_dry);
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a4_expected_revision_conflict_on_act_navigate_close() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.com" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let obs = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let elem_ref = obs["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let act_conflict = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "activate",
+            "expected_revision": 9999
+        }),
+    )
+    .await?;
+    assert_ne!(
+        act_conflict["status"], "exited",
+        "expected revision conflict on act"
+    );
+
+    let nav_conflict = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.navigate",
+        json!({
+            "tab_id": tab_id,
+            "url": "https://example.org",
+            "expected_revision": 9999
+        }),
+    )
+    .await?;
+    assert_ne!(
+        nav_conflict["status"], "exited",
+        "expected revision conflict on navigate"
+    );
+
+    let close_conflict = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.close",
+        json!({
+            "tab_id": tab_id,
+            "expected_revision": 9999
+        }),
+    )
+    .await?;
+    assert_ne!(
+        close_conflict["status"], "exited",
+        "expected revision conflict on close"
+    );
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a4_act_idempotency_key_replays() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.com" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let obs = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let elem_ref = obs["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let first = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "activate",
+            "idempotency_key": "idem-key-1",
+            "op_seq": 1
+        }),
+    )
+    .await?;
+    assert_eq!(first["status"], "exited", "first act failed: {first}");
+
+    let second = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "activate",
+            "idempotency_key": "idem-key-1",
+            "op_seq": 1
+        }),
+    )
+    .await?;
+    assert_eq!(second["status"], "exited", "second act failed: {second}");
+    assert_eq!(second["result"]["replayed"], true);
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test]
+async fn durable_store_undo_and_artifact_persistence() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, BrowserStore,
+        dispatch_browser_capability,
+    };
+    use axp_core::{ArtifactStore, DEFAULT_ARTIFACT_MAX_BYTES, StateProvider};
+    use serde_json::json;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_root = std::env::temp_dir().join(format!(
+        "axp-browser-host-a5-{}-{nanos}",
+        std::process::id()
+    ));
+    let db_path = tmp_root.join("session.redb");
+    let artifact_dir = tmp_root.join("artifacts");
+
+    let store = Arc::new(BrowserStore::open(&db_path)?);
+    let state = Arc::new(BrowserServerState::with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions {
+            durable_store: Some(Arc::clone(&store)),
+            artifact_dir: Some(artifact_dir.clone()),
+            ..BrowserServerOptions::insecure_for_tests()
+        },
+    )?);
+
+    let state_provider = BrowserStateProvider::new(Arc::clone(&state));
+    let session = state_provider
+        .read("state://browser/session")
+        .ok_or("missing state://browser/session")?;
+    assert_eq!(session.value["durable"], true);
+
+    let opened = dispatch_browser_capability(
+        &state,
+        "browser.open",
+        &json!({ "url": "https://example.test/start" }),
+    )
+    .await?;
+    let tab_id = opened["tab_id"].as_u64().ok_or("missing tab_id")?;
+
+    let nav = dispatch_browser_capability(
+        &state,
+        "browser.navigate",
+        &json!({ "tab_id": tab_id, "url": "https://example.test/next" }),
+    )
+    .await?;
+    let undo_token = nav["undo_token"]
+        .as_str()
+        .ok_or("missing undo_token")?
+        .to_owned();
+    assert_eq!(nav["url"], "https://example.test/next");
+
+    let undone =
+        dispatch_browser_capability(&state, "browser.undo", &json!({ "undo_token": undo_token }))
+            .await?;
+    assert_eq!(undone["undone"], true);
+    assert_eq!(undone["url"], "https://example.test/start");
+
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+    let meta = state.artifact_store().put_with_filename(
+        "image/png",
+        None,
+        bytes::Bytes::from_static(png_bytes),
+    )?;
+    let reopened = ArtifactStore::on_disk(&artifact_dir, DEFAULT_ARTIFACT_MAX_BYTES)?;
+    let loaded = reopened
+        .get(&meta.id)
+        .ok_or("artifact missing after reopen")?;
+    assert_eq!(loaded.data.as_ref(), png_bytes);
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn p3b_browser_ui_capabilities_and_state_uri_work_headless()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let state = Arc::new(BrowserServerState::with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let state_provider = BrowserStateProvider::new(Arc::clone(&state));
+
+    let listed = state_provider.list(Some("state://browser/ui"));
+    assert!(listed.iter().any(|s| s.uri == "state://browser/ui"));
+    assert_eq!(listed[0].revision, 0);
+
+    let initial = state_provider
+        .read("state://browser/ui")
+        .ok_or("missing state://browser/ui")?;
+    assert_eq!(initial.value["revision"], 0);
+    assert_eq!(initial.value["state"]["theme_dark"], false);
+    assert_eq!(initial.value["state"]["devtools_open"], false);
+
+    let controls =
+        dispatch_browser_capability(&state, "browser.ui.chrome_controls_list", &json!({})).await?;
+    let nodes = controls["controls"]
+        .as_array()
+        .ok_or("controls must be an array")?;
+    assert!(!nodes.is_empty());
+    let new_tab_id = nodes
+        .iter()
+        .find(|n| n["command"] == "tabs.create")
+        .and_then(|n| n["id"].as_str())
+        .ok_or("missing tabs.create control")?
+        .to_owned();
+
+    let dry = dispatch_browser_capability(
+        &state,
+        "browser.ui.chrome_control_invoke",
+        &json!({ "control_id": new_tab_id, "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["revision"], 0);
+    let after_dry = state_provider
+        .read("state://browser/ui")
+        .ok_or("missing state://browser/ui after dry_run")?;
+    assert_eq!(after_dry.value["revision"], 0);
+
+    let invoked = dispatch_browser_capability(
+        &state,
+        "browser.ui.chrome_control_invoke",
+        &json!({ "control_id": new_tab_id }),
+    )
+    .await?;
+    assert_eq!(invoked["outcome"]["applied"], true);
+    assert_eq!(invoked["outcome"]["new_revision"], 1);
+    let after_invoke = state_provider
+        .read("state://browser/ui")
+        .ok_or("missing state://browser/ui after invoke")?;
+    assert_eq!(after_invoke.revision, 1);
+    assert_eq!(after_invoke.value["revision"], 1);
+
+    let shortcut = dispatch_browser_capability(
+        &state,
+        "browser.ui.shortcut_invoke",
+        &json!({ "shortcut": "Ctrl+Shift+I" }),
+    )
+    .await?;
+    assert_eq!(shortcut["outcome"]["applied"], true);
+    let after_shortcut = state_provider
+        .read("state://browser/ui")
+        .ok_or("missing state://browser/ui after shortcut")?;
+    assert_eq!(after_shortcut.value["state"]["devtools_open"], true);
+
+    let menus = dispatch_browser_capability(&state, "browser.ui.menu_list", &json!({})).await?;
+    let menu_rows = menus["menus"].as_array().ok_or("menus must be an array")?;
+    assert!(menu_rows.iter().any(|m| m["id"] == "view.toggle_theme"));
+
+    let menu_invoked = dispatch_browser_capability(
+        &state,
+        "browser.ui.menu_invoke",
+        &json!({ "menu_id": "view.toggle_theme" }),
+    )
+    .await?;
+    assert_eq!(menu_invoked["outcome"]["applied"], true);
+    let after_menu = state_provider
+        .read("state://browser/ui")
+        .ok_or("missing state://browser/ui after menu_invoke")?;
+    assert_eq!(after_menu.value["state"]["theme_dark"], true);
+    assert_eq!(after_menu.revision, 3);
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_open_reports_durable_lifecycle_when_state_dir_set() -> TestResult {
+    use axp_browser_host::BrowserServerOptions;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let state_dir = std::env::temp_dir().join(format!(
+        "axp-browser-host-durable-{}-{nanos}",
+        std::process::id()
+    ));
+    let (srv, _state) = spawn_test_unix_server_with_options(BrowserServerOptions {
+        state_dir: Some(state_dir.clone()),
+        ..BrowserServerOptions::insecure_for_tests()
+    })
+    .await?;
+    let caps: Vec<String> = axp_browser_host::BROWSER_CAPABILITIES
+        .iter()
+        .map(|cap| format!("tool:{cap}"))
+        .collect();
+    let open = unix_rpc(
+        &srv.socket_path,
+        "session.open",
+        serde_json::json!({
+            "protocol_version": "1.0.0",
+            "sandbox_tier": "dev-none",
+            "capabilities": caps,
+        }),
+    )
+    .await?;
+    assert!(open.get("error").is_none(), "session.open error: {open}");
+    assert_eq!(
+        open["result"]["lifecycle"]["durable"],
+        serde_json::json!(true),
+        "expected durable lifecycle when state_dir is set: {open}"
+    );
+    let _ = std::fs::remove_dir_all(&state_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn b1b_wave1_daily_driver_44_ops_and_state_uris() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let state_provider = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+
+    // Verify all 5 daily-driver state URIs are listed and readable.
+    let uris = state_provider.list(None);
+    for expected in [
+        "state://browser/bookmarks",
+        "state://browser/history",
+        "state://browser/tab_groups",
+        "state://browser/workspaces",
+        "state://browser/settings",
+    ] {
+        assert!(
+            uris.iter().any(|u| u.uri == expected),
+            "missing state URI {expected}"
+        );
+        assert!(
+            state_provider.read(expected).is_some(),
+            "state URI {expected} not readable"
+        );
+    }
+
+    // Bookmarks domain (+ dry_run)
+    let bm_dry = dispatch_browser_capability(
+        &state,
+        "browser.bookmarks.add",
+        &json!({ "title": "Dry", "url": "https://example.com", "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(bm_dry["dry_run"], true);
+    let bm_list = dispatch_browser_capability(&state, "browser.bookmarks.list", &json!({})).await?;
+    assert!(bm_list.is_object());
+
+    // History domain (+ dry_run)
+    let hist_dry =
+        dispatch_browser_capability(&state, "browser.history.clear", &json!({ "dry_run": true }))
+            .await?;
+    assert_eq!(hist_dry["dry_run"], true);
+    let hist_list = dispatch_browser_capability(&state, "browser.history.list", &json!({})).await?;
+    assert!(hist_list.is_object());
+
+    // Tab groups domain (+ dry_run)
+    let tg_dry = dispatch_browser_capability(
+        &state,
+        "browser.tab_groups.create",
+        &json!({ "title": "Work", "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(tg_dry["dry_run"], true);
+
+    // Workspaces domain (+ dry_run)
+    let ws_dry = dispatch_browser_capability(
+        &state,
+        "browser.workspaces.create",
+        &json!({ "name": "Dev", "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(ws_dry["dry_run"], true);
+    let ws_list =
+        dispatch_browser_capability(&state, "browser.workspaces.list", &json!({})).await?;
+    assert!(ws_list.is_object());
+
+    // Settings domain (+ dry_run)
+    let set_read = dispatch_browser_capability(&state, "browser.settings.read", &json!({})).await?;
+    assert!(set_read.is_object());
+    let set_dry = dispatch_browser_capability(
+        &state,
+        "browser.settings.reset",
+        &json!({ "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(set_dry["dry_run"], true);
+
+    Ok(())
+}
+
+async fn test_b2a_downloads(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let dry = dispatch_browser_capability(
+        state,
+        "browser.downloads.start",
+        &json!({ "url": "https://example.com/a.bin", "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(dry["dry_run"], true);
+
+    let started = dispatch_browser_capability(
+        state,
+        "browser.downloads.start",
+        &json!({ "url": "https://example.com/a.bin", "filename": "a.bin" }),
+    )
+    .await?;
+    let id = started["download"]["id"].clone();
+    let list = dispatch_browser_capability(state, "browser.downloads.list", &json!({})).await?;
+    assert!(list.is_object());
+
+    let _ =
+        dispatch_browser_capability(state, "browser.downloads.pause", &json!({ "id": id })).await?;
+    let _ = dispatch_browser_capability(state, "browser.downloads.resume", &json!({ "id": id }))
+        .await?;
+    let _ = dispatch_browser_capability(state, "browser.downloads.inspect", &json!({ "id": id }))
+        .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.downloads.keep_dangerous",
+        &json!({ "id": id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.downloads.set_default_dir",
+        &json!({ "dir": "/tmp/axp-downloads" }),
+    )
+    .await?;
+    let _ =
+        dispatch_browser_capability(state, "browser.downloads.clear_completed", &json!({})).await?;
+    Ok(())
+}
+
+async fn test_b2a_profiles(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let created =
+        dispatch_browser_capability(state, "browser.profiles.create", &json!({ "name": "Work" }))
+            .await?;
+    let id = created["profile"]["id"].clone();
+    let list = dispatch_browser_capability(state, "browser.profiles.list", &json!({})).await?;
+    assert!(list.is_object());
+
+    let _ =
+        dispatch_browser_capability(state, "browser.profiles.switch", &json!({ "id": id })).await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.profiles.configure",
+        &json!({ "id": id, "name": "Work2" }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(state, "browser.profiles.isolate", &json!({ "id": id }))
+        .await?;
+    let _ =
+        dispatch_browser_capability(state, "browser.profiles.delete", &json!({ "id": id })).await?;
+    Ok(())
+}
+
+async fn test_b2a_windows(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let win = dispatch_browser_capability(state, "browser.windows.create", &json!({})).await?;
+    let id = win["window"]["id"].clone();
+    let incog =
+        dispatch_browser_capability(state, "browser.windows.create_incognito", &json!({})).await?;
+    assert!(incog["window"]["id"].is_string());
+    let list = dispatch_browser_capability(state, "browser.windows.list", &json!({})).await?;
+    assert!(list.is_object());
+
+    let _ =
+        dispatch_browser_capability(state, "browser.windows.focus", &json!({ "id": id })).await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.resize",
+        &json!({ "id": id, "width": 1280, "height": 800 }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.move",
+        &json!({ "id": id, "x": 100, "y": 100 }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.split_view",
+        &json!({ "id": id, "tab_ids": [1, 2] }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.split_view_swap",
+        &json!({ "id": id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.split_view_close",
+        &json!({ "id": id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(state, "browser.windows.fullscreen", &json!({ "id": id }))
+        .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.exit_fullscreen",
+        &json!({ "id": id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.windows.always_on_top_toggle",
+        &json!({ "id": id }),
+    )
+    .await?;
+    let _ =
+        dispatch_browser_capability(state, "browser.windows.close", &json!({ "id": id })).await?;
+    let _ =
+        dispatch_browser_capability(state, "browser.windows.restore_closed", &json!({})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn b2a_wave2_downloads_profiles_windows_44_ops() -> TestResult {
+    use axp_browser_host::{BrowserServerOptions, BrowserServerState, BrowserStateProvider};
+    use axp_core::StateProvider;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let state_provider = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+
+    let uris = state_provider.list(None);
+    for expected in [
+        "state://browser/downloads",
+        "state://browser/profiles",
+        "state://browser/windows",
+    ] {
+        assert!(
+            uris.iter().any(|u| u.uri == expected),
+            "missing state URI {expected}"
+        );
+        assert!(
+            state_provider.read(expected).is_some(),
+            "state URI {expected} not readable"
+        );
+    }
+
+    test_b2a_downloads(&state).await?;
+    test_b2a_profiles(&state).await?;
+    test_b2a_windows(&state).await?;
+    Ok(())
+}
+
+async fn test_b2b_tabs(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let dry = dispatch_browser_capability(
+        state,
+        "browser.tabs.create",
+        &json!({ "url": "https://example.com", "dry_run": true }),
+    )
+    .await?;
+    assert!(dry.is_object());
+
+    let created = dispatch_browser_capability(
+        state,
+        "browser.tabs.create",
+        &json!({ "url": "https://example.com" }),
+    )
+    .await?;
+    let tab_id = created["tab"]["tab_id"].clone();
+    let list = dispatch_browser_capability(state, "browser.tabs.list", &json!({})).await?;
+    assert!(list["tabs"].is_array());
+
+    let _ = dispatch_browser_capability(state, "browser.tabs.pin", &json!({ "tab_id": tab_id }))
+        .await?;
+    let _ = dispatch_browser_capability(state, "browser.tabs.mute", &json!({ "tab_id": tab_id }))
+        .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.tabs.zoom_set",
+        &json!({ "tab_id": tab_id, "zoom_pct": 125 }),
+    )
+    .await?;
+    let zoom =
+        dispatch_browser_capability(state, "browser.tabs.zoom_get", &json!({ "tab_id": tab_id }))
+            .await?;
+    assert_eq!(zoom["zoom_pct"], 125);
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.tabs.zoom_reset",
+        &json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(state, "browser.tabs.close", &json!({ "tab_id": tab_id }))
+        .await?;
+    let _ = dispatch_browser_capability(state, "browser.tabs.restore", &json!({})).await?;
+    Ok(())
+}
+
+async fn test_b2b_navigation(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let added = dispatch_browser_capability(
+        state,
+        "browser.navigation.search_engine_add",
+        &json!({
+            "name": "Example",
+            "keyword": "ex",
+            "url_template": "https://example.com/?q={searchTerms}"
+        }),
+    )
+    .await?;
+    let engine_id = added["engine"]["id"].clone();
+    let list =
+        dispatch_browser_capability(state, "browser.navigation.search_engine_list", &json!({}))
+            .await?;
+    assert!(list["engines"].is_array());
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.search_engine_set_default",
+        &json!({ "id": engine_id }),
+    )
+    .await?;
+
+    let created = dispatch_browser_capability(
+        state,
+        "browser.tabs.create",
+        &json!({ "url": "https://example.com" }),
+    )
+    .await?;
+    let tab_id = created["tab"]["tab_id"].clone();
+
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.find_bar_open",
+        &json!({ "tab_id": tab_id, "query": "hello" }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.find_bar_set_query",
+        &json!({ "tab_id": tab_id, "query": "world" }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.find_bar_match_count",
+        &json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.find_bar_close",
+        &json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.address_bar.suggestions",
+        &json!({ "query": "ex" }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.site_info_inspect",
+        &json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let _ = dispatch_browser_capability(
+        state,
+        "browser.navigation.tls_cert_inspect",
+        &json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn b2b_wave2_tabs_and_navigation_56_ops() -> TestResult {
+    use axp_browser_host::{BrowserServerOptions, BrowserServerState, BrowserStateProvider};
+    use axp_core::StateProvider;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let state_provider = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+
+    let uris = state_provider.list(None);
+    for expected in [
+        "state://browser/tabs_meta",
+        "state://browser/search_engines",
+    ] {
+        assert!(
+            uris.iter().any(|u| u.uri == expected),
+            "missing state URI {expected}"
+        );
+        assert!(
+            state_provider.read(expected).is_some(),
+            "state URI {expected} not readable"
+        );
+    }
+
+    test_b2b_tabs(&state).await?;
+    test_b2b_navigation(&state).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn b3a_wave3_devtools_55_ops() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let state_provider = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = state_provider.list(None);
+    assert!(uris.iter().any(|u| u.uri == "state://browser/devtools"));
+    assert!(state_provider.read("state://browser/devtools").is_some());
+
+    let t = 1u64;
+    let call = |op, p| {
+        let state = &state;
+        async move { dispatch_browser_capability(state, op, &p).await }
+    };
+    call("browser.devtools.open", json!({ "tab_id": t })).await?;
+    call(
+        "browser.devtools.console_eval",
+        json!({ "tab_id": t, "expression": "1 + 1" }),
+    )
+    .await?;
+    call("browser.devtools.console_read", json!({ "tab_id": t })).await?;
+    let dry = call(
+        "browser.devtools.network_block_url",
+        json!({ "tab_id": t, "url_pattern": "*.ads.example", "dry_run": true }),
+    )
+    .await?;
+    assert!(dry["dry_run"].as_bool().unwrap_or(false));
+    call(
+        "browser.devtools.network_block_url",
+        json!({ "tab_id": t, "url_pattern": "*.ads.example" }),
+    )
+    .await?;
+    call(
+        "browser.devtools.network_export_har",
+        json!({ "tab_id": t }),
+    )
+    .await?;
+    call("browser.devtools.debugger_enable", json!({ "tab_id": t })).await?;
+    let bp = call(
+        "browser.devtools.debugger_breakpoint_set",
+        json!({ "tab_id": t, "url": "https://example.com/app.js", "line": 42 }),
+    )
+    .await?;
+    call(
+        "browser.devtools.debugger_breakpoint_remove",
+        json!({ "tab_id": t, "id": bp["breakpoint"]["id"] }),
+    )
+    .await?;
+    call(
+        "browser.devtools.emulate_device",
+        json!({ "tab_id": t, "device": "iPhone 15" }),
+    )
+    .await?;
+    call("browser.devtools.performance_start", json!({ "tab_id": t })).await?;
+    call("browser.devtools.performance_stop", json!({ "tab_id": t })).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn b3b_wave3_interaction_forms_understanding_clipboard_65_ops() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let sp = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = sp.list(None);
+    assert!(uris.iter().any(|u| u.uri == "state://browser/clipboard"));
+    assert!(uris.iter().any(|u| u.uri == "state://browser/dialogs"));
+    assert!(sp.read("state://browser/clipboard").is_some());
+    assert!(sp.read("state://browser/dialogs").is_some());
+
+    let t = 1u64;
+    let call = |op, p| {
+        let state = &state;
+        async move { dispatch_browser_capability(state, op, &p).await }
+    };
+    call(
+        "browser.interaction.focus",
+        json!({ "tab_id": t, "target": "#email" }),
+    )
+    .await?;
+    call(
+        "browser.interaction.select_text",
+        json!({ "tab_id": t, "text": "hello" }),
+    )
+    .await?;
+    call(
+        "browser.interaction.context_menu_open",
+        json!({ "tab_id": t }),
+    )
+    .await?;
+    call(
+        "browser.interaction.context_menu_list",
+        json!({ "tab_id": t }),
+    )
+    .await?;
+    call("browser.interaction.dialog_accept", json!({ "tab_id": t })).await?;
+
+    call(
+        "browser.forms.fill",
+        json!({ "tab_id": t, "field": "email", "value": "a@example.com" }),
+    )
+    .await?;
+    call("browser.forms.list", json!({ "tab_id": t })).await?;
+    call("browser.forms.validate", json!({ "tab_id": t })).await?;
+    let dry = call(
+        "browser.forms.submit",
+        json!({ "tab_id": t, "dry_run": true }),
+    )
+    .await?;
+    assert!(dry["dry_run"].as_bool().unwrap_or(false));
+    call("browser.forms.submit", json!({ "tab_id": t })).await?;
+
+    call("browser.understanding.observe", json!({ "tab_id": t })).await?;
+    call(
+        "browser.understanding.accessibility_tree",
+        json!({ "tab_id": t }),
+    )
+    .await?;
+
+    call("browser.clipboard.copy", json!({ "text": "copied" })).await?;
+    call("browser.clipboard.read", json!({})).await?;
+    call("browser.clipboard.read_formats", json!({})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn b4a_wave4a_media_page_actions_frames_78_ops() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_browser_proto::DAILY_WAVE4A_CAPABILITIES;
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    assert_eq!(DAILY_WAVE4A_CAPABILITIES.len(), 78);
+
+    let sp = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = sp.list(None);
+    for uri in [
+        "state://browser/media",
+        "state://browser/reading_list",
+        "state://browser/frames",
+    ] {
+        assert!(uris.iter().any(|u| u.uri == uri), "missing URI `{uri}`");
+        assert!(sp.read(uri).is_some(), "unreadable URI `{uri}`");
+    }
+
+    let t = "1";
+    let call = |op, p| {
+        let state = &state;
+        async move { dispatch_browser_capability(state, op, &p).await }
+    };
+
+    let dry = call(
+        "browser.media.play",
+        json!({ "tab_id": t, "dry_run": true }),
+    )
+    .await?;
+    assert!(dry["dry_run"].as_bool().unwrap_or(false));
+    call("browser.media.play", json!({ "tab_id": t })).await?;
+    call(
+        "browser.media.set_volume",
+        json!({ "tab_id": t, "volume": 0.5 }),
+    )
+    .await?;
+    call("browser.media.pip_enter", json!({ "tab_id": t })).await?;
+
+    let added = call(
+        "browser.page_actions.reading_list_add",
+        json!({ "url": "https://example.com/article", "title": "Article" }),
+    )
+    .await?;
+    let item_id = added["id"]
+        .as_str()
+        .or_else(|| added["item"]["id"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    call("browser.page_actions.reading_list_list", json!({})).await?;
+    call(
+        "browser.page_actions.reading_list_mark_read",
+        json!({ "id": item_id }),
+    )
+    .await?;
+    call(
+        "browser.page_actions.reading_list_remove",
+        json!({ "id": item_id }),
+    )
+    .await?;
+    call(
+        "browser.page_actions.translate_page",
+        json!({ "tab_id": t, "target_lang": "en" }),
+    )
+    .await?;
+
+    call("browser.frames.iframe_list", json!({ "tab_id": t })).await?;
+    call(
+        "browser.frames.popup_allow_origin",
+        json!({ "tab_id": t, "origin": "https://example.com" }),
+    )
+    .await?;
+    call(
+        "browser.frames.service_worker_bypass_for_network",
+        json!({ "tab_id": t, "enabled": true }),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn b4b_wave4b_privacy_and_auth_40_ops() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_browser_proto::DAILY_WAVE4B_CAPABILITIES;
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    assert_eq!(DAILY_WAVE4B_CAPABILITIES.len(), 40);
+
+    let sp = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = sp.list(None);
+    for uri in ["state://browser/privacy", "state://browser/auth"] {
+        assert!(uris.iter().any(|u| u.uri == uri), "missing URI `{uri}`");
+        assert!(sp.read(uri).is_some(), "unreadable URI `{uri}`");
+    }
+
+    let call = |op, p| {
+        let state = &state;
+        async move { dispatch_browser_capability(state, op, &p).await }
+    };
+
+    // Privacy: dry_run + cookies + tracking protection + DoH
+    let dry = call(
+        "browser.privacy.cookies_write",
+        json!({ "domain": "example.com", "name": "sid", "value": "v1", "dry_run": true }),
+    )
+    .await?;
+    assert!(dry["dry_run"].as_bool().unwrap_or(false));
+    call(
+        "browser.privacy.cookies_write",
+        json!({ "domain": "example.com", "name": "sid", "value": "v1" }),
+    )
+    .await?;
+    call("browser.privacy.cookies_list", json!({})).await?;
+    call(
+        "browser.privacy.tracking_protection_set",
+        json!({ "mode": "strict" }),
+    )
+    .await?;
+    call(
+        "browser.privacy.doh_configure",
+        json!({ "enabled": true, "provider": "https://dns.example.com/dns-query" }),
+    )
+    .await?;
+
+    // Auth: container create/list + passkey create/rename/delete + site_session_reset
+    call("browser.auth.container_create", json!({ "name": "Work" })).await?;
+    call("browser.auth.container_list", json!({})).await?;
+    let pk = call(
+        "browser.auth.passkey_create",
+        json!({ "rp_id": "example.com", "user_name": "alice", "label": "Primary" }),
+    )
+    .await?;
+    let pk_id = pk["passkey"]["id"]
+        .as_str()
+        .ok_or("missing passkey id")?
+        .to_owned();
+    call(
+        "browser.auth.passkey_rename",
+        json!({ "id": pk_id, "label": "Renamed" }),
+    )
+    .await?;
+    call("browser.auth.passkey_delete", json!({ "id": pk_id })).await?;
+    call(
+        "browser.auth.site_session_reset",
+        json!({ "origin": "https://example.com" }),
+    )
+    .await?;
+
+    // Verify state URIs reflect updates
+    let priv_entry = sp
+        .read("state://browser/privacy")
+        .ok_or("missing privacy")?;
+    assert_eq!(priv_entry.value["cookie_count"], 0);
+    let auth_entry = sp.read("state://browser/auth").ok_or("missing auth")?;
+    assert!(auth_entry.value["containers"].is_array());
+    assert!(auth_entry.value["passkeys"].is_array());
+    Ok(())
+}
+
+#[tokio::test]
+async fn b5a_wave5a_creds_prompts_diag_collab_ai_perms_63_ops() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_browser_proto::DAILY_WAVE5A_CAPABILITIES;
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    assert_eq!(DAILY_WAVE5A_CAPABILITIES.len(), 63);
+
+    let sp = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = sp.list(None);
+    for uri in [
+        "state://browser/prompts",
+        "state://browser/permissions",
+        "state://browser/diagnostics",
+        "state://browser/ai",
+    ] {
+        assert!(uris.iter().any(|u| u.uri == uri), "missing URI `{uri}`");
+        assert!(sp.read(uri).is_some(), "unreadable URI `{uri}`");
+    }
+
+    let call = |op, p| {
+        let state = &state;
+        async move { dispatch_browser_capability(state, op, &p).await }
+    };
+
+    // Credentials: password_generate + address_add/address_list
+    let pw = call("browser.credentials.password_generate", json!({})).await?;
+    assert_eq!(pw["length"], 20);
+    assert_eq!(pw["csprng"], true);
+    let added = call(
+        "browser.credentials.address_add",
+        json!({ "full_name": "Jane Doe", "street": "1 Main St", "city": "Example" }),
+    )
+    .await?;
+    assert_eq!(added["added"], true);
+    assert_eq!(added["address"]["full_name"], "Jane Doe");
+    let addrs = call("browser.credentials.address_list", json!({})).await?;
+    assert_eq!(addrs["count"], 1);
+    assert!(addrs["addresses"].is_array());
+
+    // Prompts: permission_prompt_list + notification_list
+    let perm_prompts = call("browser.prompts.permission_prompt_list", json!({})).await?;
+    assert_eq!(perm_prompts["kind"], "permission");
+    assert!(perm_prompts["items"].is_array());
+    let notifs = call("browser.prompts.notification_list", json!({})).await?;
+    assert_eq!(notifs["kind"], "notification");
+    assert!(notifs["items"].is_array());
+
+    // Diagnostics: flags_list + dns_cache_flush
+    let flags = call("browser.diagnostics.flags_list", json!({})).await?;
+    assert!(flags["flags"].is_object());
+    let flushed = call("browser.diagnostics.dns_cache_flush", json!({})).await?;
+    assert_eq!(flushed["flushed"], true);
+
+    // Collaboration: control_status
+    let status = call("browser.collaboration.control_status", json!({})).await?;
+    assert_eq!(status["mode"], "active");
+
+    // AI: approval_queue_list
+    let queue = call("browser.ai.approval_queue_list", json!({})).await?;
+    assert!(queue["items"].is_array());
+
+    // Permissions: grant/list/reset and state://browser/permissions reflection
+    let granted = call(
+        "browser.permissions.grant",
+        json!({ "origin": "https://example.com", "permission": "notifications" }),
+    )
+    .await?;
+    assert_eq!(granted["permission"]["decision"], "allow");
+    let perms = call("browser.permissions.list", json!({})).await?;
+    assert_eq!(perms["count"], 1);
+    assert!(perms["permissions"].is_array());
+    let perm_state = sp
+        .read("state://browser/permissions")
+        .ok_or("missing `state://browser/permissions`")?;
+    assert_eq!(
+        perm_state.value["permissions"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let reset = call(
+        "browser.permissions.reset",
+        json!({ "origin": "https://example.com" }),
+    )
+    .await?;
+    assert_eq!(reset["cleared"], 1);
+    let perm_state_after = sp
+        .read("state://browser/permissions")
+        .ok_or("missing `state://browser/permissions`")?;
+    assert_eq!(
+        perm_state_after.value["permissions"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    // Verify all 4 Wave 5a state URIs are readable
+    for uri in [
+        "state://browser/prompts",
+        "state://browser/permissions",
+        "state://browser/diagnostics",
+        "state://browser/ai",
+    ] {
+        let entry = sp.read(uri).ok_or_else(|| format!("missing `{uri}`"))?;
+        assert!(entry.value.is_object(), "expected object for `{uri}`");
+    }
+    Ok(())
+}
+
+async fn test_b5b_capture_pdf_print(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+    let call = |op, p| async move { dispatch_browser_capability(state, op, &p).await };
+
+    // Capture: recording_start / recording_stop / recording_export (ArtifactRef, zero base64)
+    let started = call(
+        "browser.capture.recording_start",
+        json!({ "id": "rec-1", "tab_id": "1" }),
+    )
+    .await?;
+    assert_eq!(started["recording"]["id"], "rec-1");
+    assert_eq!(started["recording"]["status"], "recording");
+    let stopped = call(
+        "browser.capture.recording_stop",
+        json!({ "id": "rec-1", "frame_count": 12 }),
+    )
+    .await?;
+    assert_eq!(stopped["recording"]["status"], "stopped");
+    let exported = call(
+        "browser.capture.recording_export",
+        json!({ "id": "rec-1", "filename": "rec-1.json" }),
+    )
+    .await?;
+    let rec_uri = exported["artifact_uri"]
+        .as_str()
+        .ok_or("missing recording artifact_uri")?;
+    assert!(rec_uri.starts_with("artifact://"));
+    assert!(exported["artifact"]["artifact_id"].is_string());
+    assert!(!exported.to_string().contains("base64"));
+
+    // PDF: open / navigate_page / export
+    let opened = call(
+        "browser.pdf.open",
+        json!({ "id": "pdf-1", "source": "https://example.test/doc.pdf", "title": "Spec", "page_count": 5 }),
+    )
+    .await?;
+    assert_eq!(opened["doc"]["id"], "pdf-1");
+    assert_eq!(opened["doc"]["current_page"], 1);
+    let nav = call(
+        "browser.pdf.navigate_page",
+        json!({ "id": "pdf-1", "page": 3 }),
+    )
+    .await?;
+    assert_eq!(nav["doc"]["current_page"], 3);
+    let pdf_exp = call(
+        "browser.pdf.export",
+        json!({ "id": "pdf-1", "filename": "doc.pdf" }),
+    )
+    .await?;
+    let pdf_uri = pdf_exp["artifact_uri"]
+        .as_str()
+        .ok_or("missing pdf artifact_uri")?;
+    assert!(pdf_uri.starts_with("artifact://"));
+    assert_eq!(pdf_exp["artifact"]["media_type"], "application/pdf");
+
+    // Printing: configure / save_pdf
+    let pcfg = call(
+        "browser.printing.configure",
+        json!({ "orientation": "landscape", "copies": 2 }),
+    )
+    .await?;
+    assert!(pcfg["config"].is_object());
+    let printed = call(
+        "browser.printing.save_pdf",
+        json!({ "title": "Report", "filename": "report.pdf" }),
+    )
+    .await?;
+    let print_uri = printed["artifact_uri"]
+        .as_str()
+        .ok_or("missing print artifact_uri")?;
+    assert!(print_uri.starts_with("artifact://"));
+    assert_eq!(printed["artifact"]["media_type"], "application/pdf");
+    Ok(())
+}
+
+async fn test_b5b_ext_lifecycle(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+    sp: &axp_browser_host::BrowserStateProvider<InProcessTestAdapter>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let call = |op, p| async move { dispatch_browser_capability(state, op, &p).await };
+
+    // Extensions: install / list / enable / remove
+    let installed = call(
+        "browser.extensions.install",
+        json!({ "id": "ext-1", "name": "Test Ext", "version": "1.0.0", "enabled": false }),
+    )
+    .await?;
+    assert_eq!(installed["installed"], true);
+    let listed = call("browser.extensions.list", json!({})).await?;
+    assert_eq!(listed["count"], 1);
+    let ext_state = sp
+        .read("state://browser/extensions")
+        .ok_or("missing `state://browser/extensions`")?;
+    assert_eq!(
+        ext_state.value["extensions"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let enabled = call("browser.extensions.enable", json!({ "id": "ext-1" })).await?;
+    assert_eq!(enabled["enabled"], true);
+    let removed = call("browser.extensions.remove", json!({ "id": "ext-1" })).await?;
+    assert_eq!(removed["removed"], true);
+
+    // Lifecycle: inspect_version / mode_detach_headless
+    let version = call("browser.lifecycle.inspect_version", json!({})).await?;
+    assert!(version["version"].is_string());
+    let detached = call("browser.lifecycle.mode_detach_headless", json!({})).await?;
+    assert_eq!(detached["mode"], "headless");
+    Ok(())
+}
+
+async fn test_b5b_sync_media_social(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let call = |op, p| async move { dispatch_browser_capability(state, op, &p).await };
+
+    // Sync: status / pause / resume
+    let sync_status = call("browser.sync.status", json!({})).await?;
+    assert!(sync_status["sync"].is_object());
+    let paused = call("browser.sync.pause", json!({})).await?;
+    assert_eq!(paused["paused"], true);
+    let resumed = call("browser.sync.resume", json!({})).await?;
+    assert_eq!(resumed["paused"], false);
+
+    // Media audio capture: start / stop
+    let audio_start = call(
+        "browser.media.audio_capture_start",
+        json!({ "source": "tab", "sample_rate": 48000 }),
+    )
+    .await?;
+    assert_eq!(audio_start["started"], true);
+    let session_id = audio_start["session"]["session_id"]
+        .as_str()
+        .ok_or("missing audio session_id")?;
+    let audio_stop = call(
+        "browser.media.audio_capture_stop",
+        json!({ "session_id": session_id }),
+    )
+    .await?;
+    assert_eq!(audio_stop["stopped"], true);
+
+    // Social submit: dry_run
+    let social = call(
+        "browser.social.submit",
+        json!({ "platform": "example", "content": "Hello", "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(social["dry_run"], true);
+    assert_eq!(social["submitted"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn b5b_wave5b_capture_pdf_ext_lifecycle_sync_print_49_ops() -> TestResult {
+    use axp_browser_host::{BrowserServerOptions, BrowserServerState, BrowserStateProvider};
+    use axp_browser_proto::DAILY_WAVE5B_CAPABILITIES;
+    use axp_core::StateProvider;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    assert_eq!(DAILY_WAVE5B_CAPABILITIES.len(), 49);
+
+    let sp = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = sp.list(None);
+    for uri in [
+        "state://browser/extensions",
+        "state://browser/sync",
+        "state://browser/lifecycle",
+    ] {
+        assert!(uris.iter().any(|u| u.uri == uri), "missing URI `{uri}`");
+        assert!(sp.read(uri).is_some(), "unreadable URI `{uri}`");
+    }
+
+    test_b5b_capture_pdf_print(&state).await?;
+    test_b5b_ext_lifecycle(&state, &sp).await?;
+    test_b5b_sync_media_social(&state).await?;
+
+    // Verify all 3 Wave 5b state URIs remain readable objects
+    for uri in [
+        "state://browser/extensions",
+        "state://browser/sync",
+        "state://browser/lifecycle",
+    ] {
+        let entry = sp.read(uri).ok_or_else(|| format!("missing `{uri}`"))?;
+        assert!(entry.value.is_object(), "expected object for `{uri}`");
+    }
+    Ok(())
 }

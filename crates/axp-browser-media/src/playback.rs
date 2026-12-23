@@ -10,7 +10,9 @@ use crate::video_frame::VideoPlaneFrame;
 /// Default maximum number of buffered video frames per playback session.
 pub const DEFAULT_MAX_VIDEO_QUEUE: usize = 30;
 /// Maximum allowed number of buffered video frames per playback session.
-pub const MAX_VIDEO_QUEUE: usize = 1_024;
+pub const MAX_VIDEO_QUEUE: usize = 32;
+/// Maximum total queued video plane bytes per playback session (64 MiB).
+pub const MAX_VIDEO_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Hardware-accelerated video decode backend reported by capability probing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,7 @@ pub fn probe_hw_decode_capabilities() -> Vec<HwDecodeCapability> {
 pub struct MediaPlaybackSession {
     clock: AudioMasterClock,
     video_queue: VecDeque<VideoPlaneFrame>,
+    queued_video_bytes: usize,
     max_video_queue: usize,
     muted: bool,
     volume: f32,
@@ -76,6 +79,7 @@ impl MediaPlaybackSession {
         Ok(Self {
             clock: AudioMasterClock::new(),
             video_queue: VecDeque::with_capacity(max_video_queue),
+            queued_video_bytes: 0,
             max_video_queue,
             muted: false,
             volume: 1.0,
@@ -108,6 +112,7 @@ impl MediaPlaybackSession {
     pub fn seek_us(&mut self, pts_us: u64) {
         self.clock.seek_us(pts_us);
         self.video_queue.clear();
+        self.queued_video_bytes = 0;
     }
 
     /// Mute or unmute session audio output.
@@ -144,6 +149,12 @@ impl MediaPlaybackSession {
         self.video_queue.len()
     }
 
+    /// Return the total plane byte size of queued video frames awaiting presentation.
+    #[must_use]
+    pub fn queued_video_bytes(&self) -> usize {
+        self.queued_video_bytes
+    }
+
     /// Validate and enqueue a decoded video frame without blocking.
     pub fn push_video_frame(&mut self, frame: VideoPlaneFrame) -> Result<(), MediaError> {
         frame.validate_planes()?;
@@ -153,7 +164,15 @@ impl MediaPlaybackSession {
                 self.max_video_queue
             )));
         }
+        let frame_bytes = frame_plane_bytes(&frame);
+        let next_bytes = self.queued_video_bytes.saturating_add(frame_bytes);
+        if next_bytes > MAX_VIDEO_QUEUE_BYTES {
+            return Err(MediaError::ResourceLimit(format!(
+                "video queue byte size {next_bytes} exceeds limit {MAX_VIDEO_QUEUE_BYTES}"
+            )));
+        }
         self.video_queue.push_back(frame);
+        self.queued_video_bytes = next_bytes;
         Ok(())
     }
 
@@ -166,11 +185,17 @@ impl MediaPlaybackSession {
             return None;
         }
         let mut latest = self.video_queue.pop_front()?;
+        self.queued_video_bytes = self
+            .queued_video_bytes
+            .saturating_sub(frame_plane_bytes(&latest));
         while let Some(next) = self.video_queue.front() {
             if next.pts_us > clock_pts_us {
                 break;
             }
             if let Some(popped) = self.video_queue.pop_front() {
+                self.queued_video_bytes = self
+                    .queued_video_bytes
+                    .saturating_sub(frame_plane_bytes(&popped));
                 latest = popped;
             }
         }
@@ -191,6 +216,14 @@ impl MediaPlaybackSession {
         }
         mixed
     }
+}
+
+fn frame_plane_bytes(frame: &VideoPlaneFrame) -> usize {
+    frame
+        .y_plane
+        .len()
+        .saturating_add(frame.u_plane.len())
+        .saturating_add(frame.v_plane.len())
 }
 
 #[cfg(test)]
@@ -231,6 +264,7 @@ mod tests {
         let due = session.next_due_video_frame(25_000);
         assert_eq!(due.map(|f| f.pts_us), Some(20_000));
         assert_eq!(session.queued_video_frames(), 0);
+        assert_eq!(session.queued_video_bytes(), 0);
         Ok(())
     }
 

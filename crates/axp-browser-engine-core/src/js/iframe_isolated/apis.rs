@@ -283,12 +283,16 @@ fn iso_xhr_send(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
     let (kind, err_msg) = if let Some(raw) = bytes {
         set_prop(vm, obj, "status", js_num(200.0))?;
         if rtype.eq_ignore_ascii_case("arraybuffer") {
-            let ab = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-                data: raw,
-                max_byte_length: None,
-                dirty: false,
-                on_before_read: None,
-            }))?;
+            let ab = vm
+                .heap
+                .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+                    data: raw,
+                    max_byte_length: None,
+                    detached: false,
+                    immutable: false,
+                    dirty: false,
+                    on_before_read: None,
+                })))?;
             set_prop(vm, obj, "response", JsValue::from_handle(ab))?;
         } else {
             let text = js_str(vm, &String::from_utf8_lossy(&raw))?;
@@ -454,17 +458,22 @@ fn iso_text_encoder_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> Ecma
 fn iso_text_encoder_encode(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let input = arg_str(vm, args, 0).into_bytes();
     let length = input.len();
-    let buffer = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data: input,
-        max_byte_length: None,
-        dirty: false,
-        on_before_read: None,
-    }))?;
+    let buffer = vm
+        .heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data: input,
+            max_byte_length: None,
+            detached: false,
+            immutable: false,
+            dirty: false,
+            on_before_read: None,
+        })))?;
     let arr = vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
         kind: TypedArrayKind::Uint8,
         buffer,
         byte_offset: 0,
         length,
+        auto_length: false,
     }))?;
     Ok(JsValue::from_handle(arr))
 }
@@ -499,12 +508,16 @@ fn read_resp<T: Default>(vm: &Vm, this: JsValue, f: impl FnOnce(&FetchRespData) 
 
 fn iso_resp_ab(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let bytes = read_resp(vm, this, |d| d.bytes.clone());
-    let ab = vm.heap.alloc(HeapObject::ArrayBuffer(JsArrayBuffer {
-        data: bytes,
-        max_byte_length: None,
-        dirty: false,
-        on_before_read: None,
-    }))?;
+    let ab = vm
+        .heap
+        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
+            data: bytes,
+            max_byte_length: None,
+            detached: false,
+            immutable: false,
+            dirty: false,
+            on_before_read: None,
+        })))?;
     make_resolved_promise(vm, JsValue::from_handle(ab))
 }
 

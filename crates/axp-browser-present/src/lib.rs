@@ -11,6 +11,7 @@ mod png_encode;
 mod pool;
 mod remote;
 mod sideband;
+mod sideband_protocol;
 mod sideband_tcp;
 mod surface;
 mod svg_surface;
@@ -41,14 +42,19 @@ pub use remote::{
     LoopbackStreamTransport, ModalitySet, RedactedFramePacket, RemoteStreamTransport,
     StreamNegotiation, build_redacted_frame_packet,
 };
-pub use sideband::{SIDEBAND_AUTH_TIMEOUT, SidebandFrameMeta, SidebandHello, ViewerInputEvent};
 #[cfg(target_os = "linux")]
 pub use sideband::{
     SidebandClient, SidebandReader, SidebandServer, SidebandWriter, bind_validated_listener,
     create_frame_memfd, validate_sideband_dir, verify_peer_uid,
 };
+#[cfg(target_os = "linux")]
+pub use sideband_protocol::SidebandReceivedPacket;
+pub use sideband_protocol::{
+    SIDEBAND_AUTH_TIMEOUT, SidebandFrameMeta, SidebandHello, SidebandHostPacket, ViewerInputEvent,
+};
 pub use sideband_tcp::{
-    TcpSidebandClient, TcpSidebandReader, TcpSidebandServer, TcpSidebandSession, TcpSidebandWriter,
+    TcpSidebandClient, TcpSidebandPacket, TcpSidebandReader, TcpSidebandServer, TcpSidebandSession,
+    TcpSidebandWriter,
 };
 pub use surface::{
     DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, DamageRect, LatestFrameQueue,

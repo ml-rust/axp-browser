@@ -1,17 +1,18 @@
 //! In-page `<video>` / `<audio>` `HTMLMediaElement` bindings and `MediaStore` for `ecmar`.
 
+use axp_browser_ipc::WireCredentialsMode;
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use axp_browser_ipc::WireCredentialsMode;
-use ecmar::{EcmaResult, Handle, JsValue, Vm};
-
+use crate::js::autoplay::{AutoplayDecision, check_and_record_autoplay};
 use crate::js::dom_bridge::{JsPendingFetch, check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     arg, arg_bool, arg_f64, arg_str, define_accessor, define_method, dom_exception, get_prop,
     get_vm_data, get_vm_data_mut, js_bool, js_null, js_num, js_str, js_undef,
-    make_rejected_promise, make_resolved_promise, set_prop, set_vm_data, type_error,
+    make_dom_exception_obj, make_rejected_promise, make_resolved_promise, set_prop, set_vm_data,
+    type_error,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::events::dispatch_event_on_handle;
@@ -308,6 +309,21 @@ fn read_media_state<R>(
 
 fn media_play(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    let (muted, src) = read_media_state(&handle, vm, |st| (st.muted, st.current_src.clone()))?;
+    let origin = with_bridge(vm, |s| {
+        s.last_url
+            .as_deref()
+            .or(s.base_url.as_deref())
+            .and_then(|u| url::Url::parse(u).ok())
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default()
+    })
+    .unwrap_or_default();
+    if check_and_record_autoplay(vm, origin, muted, src) == AutoplayDecision::Block {
+        let err =
+            make_dom_exception_obj(vm, "NotAllowedError", "play() requires user activation.")?;
+        return make_rejected_promise(vm, err);
+    }
     ensure_media_state(&handle, vm, |st| {
         st.paused = false;
         st.ended = false;
@@ -759,7 +775,11 @@ fn media_set_media_keys(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 mod tests {
     use std::collections::HashMap;
 
+    use axp_browser_proto::AutoplayPolicy;
+
+    use super::{get_vm_data, get_vm_data_mut, set_vm_data};
     use crate::dom::parse_html_chunked;
+    use crate::js::autoplay::{AutoplayState, monotonic_now_ms};
     use crate::js::{JsLimits, eval_script_on_dom_with_fetch};
 
     #[test]
@@ -998,5 +1018,83 @@ mod tests {
         assert_eq!(chunks[0].mime_type, "audio/wav");
         assert_eq!(chunks[0].bytes, vec![1, 2, 3, 4]);
         assert!(take_mse_appended_chunks(realm.vm_mut()).is_empty());
+    }
+
+    #[test]
+    fn unmuted_play_without_activation_rejects_with_not_allowed_error() {
+        let (_state, mut realm, _video_slot) = make_video_test_realm();
+        realm
+            .eval(
+                r#"
+                var v = document.getElementById('v');
+                v.src = 'https://example.com/clip.mp4';
+                var errName = '';
+                v.play().catch(function(e) { errName = e.name; });
+            "#,
+            )
+            .unwrap();
+        realm.drain_microtasks().unwrap();
+        let paused = realm.eval("v.paused").unwrap();
+        assert_eq!(realm.format_value(paused), "true");
+        let err_name = realm.eval("errName").unwrap();
+        assert_eq!(realm.format_value(err_name), "NotAllowedError");
+        let notices = get_vm_data::<AutoplayState>(realm.vm_mut())
+            .map(|s| s.blocked_notices.len())
+            .unwrap_or(0);
+        assert_eq!(notices, 1);
+    }
+
+    #[test]
+    fn muted_play_and_user_activation_respect_policy() {
+        let (_state, mut realm, _video_slot) = make_video_test_realm();
+        realm
+            .eval(
+                r#"
+                var v = document.getElementById('v');
+                v.muted = true;
+                var outcome = '';
+                v.play().then(function() { outcome = 'resolved'; }, function(e) { outcome = e.name; });
+            "#,
+            )
+            .unwrap();
+        realm.drain_microtasks().unwrap();
+        let v = realm.eval("outcome").unwrap();
+        assert_eq!(realm.format_value(v), "resolved");
+        let v = realm.eval("v.paused").unwrap();
+        assert_eq!(realm.format_value(v), "false");
+
+        set_vm_data(realm.vm_mut(), AutoplayState::new(AutoplayPolicy::BlockAll));
+        realm
+            .eval(
+                r#"
+                v.pause();
+                var outcome2 = '';
+                v.play().then(function() { outcome2 = 'resolved'; }, function(e) { outcome2 = e.name; });
+            "#,
+            )
+            .unwrap();
+        realm.drain_microtasks().unwrap();
+        let v = realm.eval("outcome2").unwrap();
+        assert_eq!(realm.format_value(v), "NotAllowedError");
+        let v = realm.eval("v.paused").unwrap();
+        assert_eq!(realm.format_value(v), "true");
+
+        let now = monotonic_now_ms();
+        if let Some(ap) = get_vm_data_mut::<AutoplayState>(realm.vm_mut()) {
+            ap.record_user_activation(now);
+        }
+        realm
+            .eval(
+                r#"
+                var outcome3 = '';
+                v.play().then(function() { outcome3 = 'resolved'; }, function(e) { outcome3 = e.name; });
+            "#,
+            )
+            .unwrap();
+        realm.drain_microtasks().unwrap();
+        let v = realm.eval("outcome3").unwrap();
+        assert_eq!(realm.format_value(v), "resolved");
+        let v = realm.eval("v.paused").unwrap();
+        assert_eq!(realm.format_value(v), "false");
     }
 }

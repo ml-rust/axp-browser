@@ -13,7 +13,7 @@ use rtcr::{
 
 use crate::error::PresentError;
 use crate::remote::{RedactedFramePacket, RemoteStreamTransport, StreamNegotiation};
-use crate::sideband::{SidebandFrameMeta, ViewerInputEvent};
+use crate::sideband_protocol::{SidebandFrameMeta, ViewerInputEvent};
 
 /// Default RTP payload type for browser video frames over WebRTC.
 pub const DEFAULT_VIDEO_PAYLOAD_TYPE: u8 = 96;

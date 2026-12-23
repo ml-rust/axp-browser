@@ -1,0 +1,51 @@
+module = "forms"
+
+[[operations]]
+id = "browser.forms.list"
+policy = "expose"
+reason = "List forms present on the active page."
+
+[[operations]]
+id = "browser.forms.inspect"
+policy = "expose"
+reason = "Inspect fields, labels, constraints, and current values of a form."
+
+[[operations]]
+id = "browser.forms.fill"
+policy = "expose"
+reason = "Fill text or value inputs in a form."
+
+[[operations]]
+id = "browser.forms.select_option"
+policy = "expose"
+reason = "Select one or more options in a select control."
+
+[[operations]]
+id = "browser.forms.check"
+policy = "expose"
+reason = "Check a checkbox or select a radio button."
+
+[[operations]]
+id = "browser.forms.uncheck"
+policy = "expose"
+reason = "Uncheck a checkbox input."
+
+[[operations]]
+id = "browser.forms.validate"
+policy = "expose"
+reason = "Run client-side constraint validation and read validation messages."
+
+[[operations]]
+id = "browser.forms.submit"
+policy = "expose"
+reason = "Submit a form."
+
+[[operations]]
+id = "browser.forms.reset"
+policy = "expose"
+reason = "Reset form fields to their default values."
+
+[[operations]]
+id = "browser.forms.upload"
+policy = "restricted"
+reason = "Uploading files attaches local filesystem contents to a remote origin."

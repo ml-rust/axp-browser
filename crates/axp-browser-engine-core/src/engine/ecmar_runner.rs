@@ -20,6 +20,8 @@ fn refresh_frame_after_mutation(frame: &mut FrameState) {
         &interaction,
     );
     frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+    frame.styles_dirty = false;
+    frame.layout_dirty = false;
     frame.mutation_seq = frame.mutation_seq.saturating_add(1);
     frame.cursor = frame.cursor.saturating_add(1);
 }

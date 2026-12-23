@@ -1,0 +1,116 @@
+module = "privacy"
+
+[[operations]]
+id = "browser.privacy.cookies_list"
+policy = "expose"
+reason = "List cookies for inspection scoped to an origin or profile."
+
+[[operations]]
+id = "browser.privacy.cookies_write"
+policy = "restricted"
+reason = "Writing cookies can forge or overwrite authenticated sessions."
+
+[[operations]]
+id = "browser.privacy.cookies_delete"
+policy = "restricted"
+reason = "Deleting cookies terminates active authenticated sessions."
+
+[[operations]]
+id = "browser.privacy.cookies_clear"
+policy = "restricted"
+reason = "Clearing all cookies is destructive across authenticated origins."
+
+[[operations]]
+id = "browser.privacy.clear_browsing_data"
+policy = "restricted"
+reason = "Clearing browsing data permanently removes history, cache, and site state."
+
+[[operations]]
+id = "browser.privacy.tracking_protection_read"
+policy = "expose"
+reason = "Read the current tracking protection mode and status."
+
+[[operations]]
+id = "browser.privacy.tracking_protection_set"
+policy = "restricted"
+reason = "Changing tracking protection alters browser privacy and security posture."
+
+[[operations]]
+id = "browser.privacy.site_data_inspect"
+policy = "expose"
+reason = "Inspect storage usage and site data entries per origin."
+
+[[operations]]
+id = "browser.privacy.site_data_clear"
+policy = "restricted"
+reason = "Clearing site data permanently removes origin storage and sessions."
+
+[[operations]]
+id = "browser.privacy.content_blocker_status"
+policy = "expose"
+reason = "Read the ad and tracker blocker status."
+
+[[operations]]
+id = "browser.privacy.content_blocker_toggle_site"
+policy = "restricted"
+reason = "Disabling the content blocker on a site weakens ad, tracker, and malware protections."
+
+[[operations]]
+id = "browser.privacy.content_blocker_rules_list"
+policy = "expose"
+reason = "List active ad and tracker blocking filter rules."
+
+[[operations]]
+id = "browser.privacy.content_blocker_rules_edit"
+policy = "restricted"
+reason = "Editing blocker rules alters browser filtering and security posture."
+
+[[operations]]
+id = "browser.privacy.doh_read"
+policy = "expose"
+reason = "Read DNS-over-HTTPS configuration and resolver settings."
+
+[[operations]]
+id = "browser.privacy.doh_configure"
+policy = "restricted"
+reason = "Changing DNS-over-HTTPS alters where all DNS queries are routed."
+
+[[operations]]
+id = "browser.privacy.proxy_read"
+policy = "expose"
+reason = "Read the active network proxy configuration."
+
+[[operations]]
+id = "browser.privacy.proxy_configure"
+policy = "restricted"
+reason = "Changing proxy settings can redirect all browser network traffic."
+
+[[operations]]
+id = "browser.privacy.tls_exception_list"
+policy = "expose"
+reason = "List saved HSTS and TLS certificate exceptions."
+
+[[operations]]
+id = "browser.privacy.tls_exception_add"
+policy = "human_only"
+reason = "Adding TLS certificate exceptions weakens transport security."
+
+[[operations]]
+id = "browser.privacy.tls_exception_remove"
+policy = "restricted"
+reason = "Removing TLS exceptions changes site connectivity and trust behavior."
+
+[[operations]]
+id = "browser.privacy.referrer_policy_read"
+policy = "expose"
+reason = "Read the default referrer policy setting."
+
+[[operations]]
+id = "browser.privacy.referrer_policy_set"
+policy = "restricted"
+reason = "Changing the referrer policy alters cross-origin privacy behavior."
+
+[[operations]]
+id = "browser.privacy.third_party_cookie_exceptions_manage"
+policy = "restricted"
+reason = "Managing third-party cookie exceptions alters cross-site tracking controls."

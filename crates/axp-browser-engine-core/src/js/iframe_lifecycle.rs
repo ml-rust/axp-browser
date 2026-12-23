@@ -17,6 +17,7 @@ use crate::js::ecmar_rt::{
 };
 use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::events::dispatch_event_on_handle;
+use crate::js::gc_roots::{push_gc_root, push_gc_roots, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{
     ABOUT_BLANK_HTML, ChildListener, ChildWindowHandle, child_window_store, child_window_store_mut,
     get_or_create_child_window, lookup_frame_origin, read_doc_id, swap_active_doc,
@@ -26,7 +27,9 @@ use crate::js::iframe_globals::{
 };
 pub(crate) use crate::js::iframe_globals::{restore_window_globals, swap_window_globals};
 use crate::js::iframe_nav::extract_top_level_decls;
-use crate::js::modules::{ImportMapModuleLoader, evaluate_module_source_with_loader};
+use crate::js::modules::{
+    ImportMapModuleLoader, evaluate_module_source_with_loader, scope_iframe_module_url,
+};
 
 pub(crate) fn is_callable(val: JsValue) -> bool {
     val.as_handle().is_some_and(|h| {
@@ -172,14 +175,21 @@ pub(crate) fn child_doc_open(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     Ok(this)
 }
 
-/// Append HTML markup to a child iframe's document via `document.write()`.
-pub(crate) fn child_doc_write(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+fn child_doc_write_inner(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    trailing_newline: bool,
+) -> EcmaResult<JsValue> {
     let Some(doc_id) = read_doc_id(vm, this) else {
         return Ok(js_undef());
     };
     let mut chunk = String::new();
     for &arg_val in args {
         chunk.push_str(&vm.format_value(arg_val));
+    }
+    if trailing_newline {
+        chunk.push('\n');
     }
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let should_flush = with_bridge(vm, |state| {
@@ -197,6 +207,20 @@ pub(crate) fn child_doc_write(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
         flush_child_doc(vm, doc_id, false)?;
     }
     Ok(js_undef())
+}
+
+/// Append HTML markup to a child iframe's document via `document.write()`.
+pub(crate) fn child_doc_write(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    child_doc_write_inner(vm, this, args, false)
+}
+
+/// Append HTML markup and a trailing newline to a child iframe's document via `document.writeln()`.
+pub(crate) fn child_doc_writeln(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    child_doc_write_inner(vm, this, args, true)
 }
 
 pub(crate) enum ChildScriptEntry {
@@ -217,7 +241,15 @@ pub(crate) fn collect_child_scripts(parsed: &crate::dom::SlabDom) -> Vec<ChildSc
         .filter_map(|s| match s.attr("src") {
             Some(src) => {
                 let trimmed = src.trim();
-                (!trimmed.is_empty()).then(|| ChildScriptEntry::External(trimmed.to_owned()))
+                if trimmed
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                    && let Some(code) = crate::js::data_url::decode_data_url_script(trimmed)
+                {
+                    (!code.trim().is_empty()).then_some(ChildScriptEntry::Inline(code))
+                } else {
+                    (!trimmed.is_empty()).then(|| ChildScriptEntry::External(trimmed.to_owned()))
+                }
             }
             None => {
                 let text = parsed.text_content(s.slot_index);
@@ -433,7 +465,9 @@ pub(crate) fn with_child_frame_globals<T>(
     f: impl FnOnce(&mut Vm) -> EcmaResult<T>,
 ) -> EcmaResult<Option<T>> {
     let Some(doc_id) = target_doc_id else {
-        return f(vm).map(Some);
+        let res = f(vm);
+        let _ = vm.drain_microtasks();
+        return res.map(Some);
     };
     if with_bridge(vm, |s| s.active_doc)? == Some(doc_id) {
         return f(vm).map(Some);
@@ -442,6 +476,7 @@ pub(crate) fn with_child_frame_globals<T>(
     else {
         return Ok(None);
     };
+    let _ = vm.drain_microtasks();
     let (_, _, saved) = enter_child_frame_globals(vm, doc_id, frame_gen)?;
     let res = f(vm);
     sync_window_globals_to_child(vm, &saved);
@@ -485,8 +520,15 @@ pub(crate) fn eval_child_module_in_context(
 ) -> Result<(), CoreEngineError> {
     let (_, _, saved) = enter_child_frame_globals(vm, iframe_slot, generation)
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let result =
-        evaluate_module_source_with_loader(source, Some(entry_url), loader, shared, vm, watchdog);
+    let scoped_entry = scope_iframe_module_url(iframe_slot, generation, entry_url);
+    let result = evaluate_module_source_with_loader(
+        source,
+        Some(&scoped_entry),
+        loader,
+        shared,
+        vm,
+        watchdog,
+    );
     let _ = vm.drain_microtasks();
     restore_window_globals(vm, saved);
     result
@@ -516,21 +558,59 @@ pub(crate) fn dispatch_iframe_lifecycle_and_load(
         })
         .unwrap_or_default();
 
-    let (child_win, child_doc, saved) = enter_child_frame_globals(vm, iframe_slot, generation)?;
+    let mark = save_gc_roots(vm);
+    push_gc_roots(vm, &doc_dcl);
+    push_gc_roots(vm, &win_load);
+    let (child_win, child_doc, saved) = match enter_child_frame_globals(vm, iframe_slot, generation)
+    {
+        Ok(triple) => triple,
+        Err(err) => {
+            restore_gc_roots(vm, mark);
+            return Err(err);
+        }
+    };
     let child_doc_val = JsValue::from_handle(child_doc);
     let child_win_val = JsValue::from_handle(child_win);
+    push_gc_roots(vm, &[child_doc_val, child_win_val]);
     let res = (|| -> EcmaResult<()> {
         let dcl_ev = make_simple_event(vm, "DOMContentLoaded", child_doc_val)?;
         for cb in doc_dcl {
             let _ = vm.call_value(cb, child_doc_val, &[dcl_ev])?;
         }
         let load_ev = make_simple_event(vm, "load", child_win_val)?;
+        let child_onload = get_prop(vm, child_win, "onload")
+            .ok()
+            .filter(|&val| is_callable(val));
+        if let Some(cb) = child_onload {
+            let _ = vm.call_value(cb, child_win_val, &[load_ev])?;
+        } else {
+            let body_onload = with_bridge(vm, |state| {
+                state
+                    .child_frames
+                    .get(&iframe_slot)
+                    .filter(|c| c.generation == generation)
+                    .and_then(|c| {
+                        c.dom.iter_slots().find(|slot| {
+                            slot.tag().is_some_and(|t| {
+                                t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("frameset")
+                            })
+                        })
+                    })
+                    .and_then(|node| node.attr("onload"))
+                    .map(str::to_owned)
+                    .filter(|src| !src.trim().is_empty())
+            })?;
+            if let Some(src) = body_onload {
+                let _ = vm.eval_source(&src)?;
+            }
+        }
         for cb in win_load {
             let _ = vm.call_value(cb, child_win_val, &[load_ev])?;
         }
         Ok(())
     })();
     restore_window_globals(vm, saved);
+    restore_gc_roots(vm, mark);
     res?;
     fire_parent_iframe_onload(vm, iframe_slot, generation)
 }
@@ -544,31 +624,38 @@ fn fire_parent_iframe_onload(vm: &mut Vm, doc_id: u32, generation: u32) -> EcmaR
     };
     let iframe_obj = make_element_object(parent_handle.clone(), vm)?;
     let iframe_val = JsValue::from_handle(iframe_obj);
-    let inline_onload = with_bridge(vm, |state| {
-        let prev = swap_active_doc(state, parent_doc_id);
-        let out = state
-            .dom
-            .get_checked(iframe_slot, generation)
-            .and_then(|node| node.attr("onload"))
-            .map(str::to_owned)
-            .filter(|s| !s.trim().is_empty());
-        let _ = swap_active_doc(state, prev);
-        out
-    })?;
-    if let Some(src) = inline_onload {
-        let _ = vm.eval_source(&src)?;
-    }
-    let prop_handler = child_window_store(vm).and_then(|store| {
-        store
-            .onload_handlers
-            .get(&doc_id)
-            .filter(|(g, _)| *g == generation)
-            .map(|(_, cb)| *cb)
-    });
-    if let Some(cb) = prop_handler {
-        let ev = make_simple_event(vm, "load", iframe_val)?;
-        let _ = vm.call_value(cb, iframe_val, &[ev])?;
-    }
-    let _ = dispatch_event_on_handle(parent_handle, "load", vm)?;
-    Ok(())
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, iframe_val);
+    let res = (|| -> EcmaResult<()> {
+        let inline_onload = with_bridge(vm, |state| {
+            let prev = swap_active_doc(state, parent_doc_id);
+            let out = state
+                .dom
+                .get_checked(iframe_slot, generation)
+                .and_then(|node| node.attr("onload"))
+                .map(str::to_owned)
+                .filter(|s| !s.trim().is_empty());
+            let _ = swap_active_doc(state, prev);
+            out
+        })?;
+        if let Some(src) = inline_onload {
+            let _ = vm.eval_source(&src)?;
+        }
+        let prop_handler = child_window_store(vm).and_then(|store| {
+            store
+                .onload_handlers
+                .get(&doc_id)
+                .filter(|(g, _)| *g == generation)
+                .map(|(_, cb)| *cb)
+        });
+        if let Some(cb) = prop_handler {
+            push_gc_root(vm, cb);
+            let ev = make_simple_event(vm, "load", iframe_val)?;
+            let _ = vm.call_value(cb, iframe_val, &[ev])?;
+        }
+        let _ = dispatch_event_on_handle(parent_handle, "load", vm)?;
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    res
 }

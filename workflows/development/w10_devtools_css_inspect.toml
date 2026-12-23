@@ -1,0 +1,18 @@
+id = "W10"
+title = "Inspect DOM and CSS rules in DevTools and verify a layout change"
+category = "development"
+modes = ["headless", "headed", "collaborative"]
+critical = false
+required_operations = [
+  "browser.navigation.open",
+  "browser.devtools.open",
+  "browser.devtools.dom_inspect",
+  "browser.devtools.css_inspect",
+  "browser.devtools.css_edit",
+  "browser.capture.screenshot_element",
+]
+expected_outcomes = [
+  "The target DOM node and its computed CSS rules are inspected accurately",
+  "Applying a targeted CSS edit updates the rendered layout without breaking adjacent elements",
+  "An element screenshot captures the resulting visual state for verification",
+]

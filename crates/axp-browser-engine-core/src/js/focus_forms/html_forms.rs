@@ -1,0 +1,481 @@
+//! HTML Form & Control DOM APIs (`type`, `name`, `title`, `label.htmlFor`,
+//! `select.add`/`select.remove`, `form.elements`, and `control.form`).
+
+use std::collections::HashMap;
+
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
+
+use super::html_tables::{has_tag, make_handle};
+use crate::dom::{NO_NODE, SlabDom};
+use crate::js::ecmar_rt::{
+    alloc_array, arg, arg_f64, arg_str, define_stateless_accessor, define_stateless_method,
+    js_null, js_str, js_undef, set_prop, type_error,
+};
+use crate::js::element::{
+    ElementHandle, element_remove, make_element_object, read_handle_from_value, require_live_handle,
+};
+use crate::js::iframe::with_doc_dom;
+
+/// Install HTML form and control DOM APIs onto `el_proto`.
+///
+/// Overrides the simpler `elements` and `remove` bindings installed earlier so
+/// control `type` normalization, `select.remove(index)`, and named `form.elements`
+/// lookups match standard DOM behavior.
+pub(crate) fn install_html_form_control_apis(vm: &mut Vm, el_proto: Handle) -> EcmaResult<()> {
+    define_stateless_accessor(
+        vm,
+        el_proto,
+        "type",
+        Some(element_get_type),
+        Some(element_set_type),
+    )?;
+    define_stateless_accessor(
+        vm,
+        el_proto,
+        "name",
+        Some(element_get_name),
+        Some(element_set_name),
+    )?;
+    define_stateless_accessor(
+        vm,
+        el_proto,
+        "title",
+        Some(element_get_title),
+        Some(element_set_title),
+    )?;
+    define_stateless_accessor(
+        vm,
+        el_proto,
+        "htmlFor",
+        Some(label_get_html_for),
+        Some(label_set_html_for),
+    )?;
+    define_stateless_accessor(
+        vm,
+        el_proto,
+        "httpEquiv",
+        Some(element_get_http_equiv),
+        Some(element_set_http_equiv),
+    )?;
+    define_stateless_method(vm, el_proto, "add", select_add)?;
+    define_stateless_method(vm, el_proto, "remove", select_or_element_remove)?;
+    define_stateless_accessor(vm, el_proto, "elements", Some(form_get_elements), None)?;
+    define_stateless_accessor(vm, el_proto, "form", Some(control_get_form), None)?;
+    Ok(())
+}
+
+fn normalize_input_type(raw: Option<&str>) -> &'static str {
+    let Some(t) = raw else {
+        return "text";
+    };
+    match t.to_ascii_lowercase().as_str() {
+        "hidden" => "hidden",
+        "text" => "text",
+        "search" => "search",
+        "tel" => "tel",
+        "url" => "url",
+        "email" => "email",
+        "password" => "password",
+        "date" => "date",
+        "month" => "month",
+        "week" => "week",
+        "time" => "time",
+        "datetime-local" => "datetime-local",
+        "number" => "number",
+        "range" => "range",
+        "color" => "color",
+        "checkbox" => "checkbox",
+        "radio" => "radio",
+        "file" => "file",
+        "submit" => "submit",
+        "image" => "image",
+        "reset" => "reset",
+        "button" => "button",
+        _ => "text",
+    }
+}
+
+fn normalize_button_type(raw: Option<&str>) -> &'static str {
+    let Some(t) = raw else {
+        return "submit";
+    };
+    match t.to_ascii_lowercase().as_str() {
+        "reset" => "reset",
+        "button" => "button",
+        "submit" => "submit",
+        _ => "submit",
+    }
+}
+
+fn element_get_type(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return String::new();
+        };
+        let Some(tag) = node.tag() else {
+            return String::new();
+        };
+        match tag.to_ascii_lowercase().as_str() {
+            "input" => normalize_input_type(node.attr("type")).to_owned(),
+            "button" => normalize_button_type(node.attr("type")).to_owned(),
+            "select" => {
+                if node.attr("multiple").is_some() {
+                    "select-multiple".to_owned()
+                } else {
+                    "select-one".to_owned()
+                }
+            }
+            "textarea" => "textarea".to_owned(),
+            "fieldset" => "fieldset".to_owned(),
+            _ => node.attr("type").unwrap_or_default().to_owned(),
+        }
+    })?;
+    js_str(vm, &val)
+}
+
+fn element_set_type(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = arg_str(vm, args, 0);
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_mut(handle.slot) else {
+            return;
+        };
+        let is_readonly = node.tag().is_some_and(|t| {
+            t.eq_ignore_ascii_case("select") || t.eq_ignore_ascii_case("textarea")
+        });
+        if !is_readonly {
+            node.set_attr("type", val);
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(js_undef())
+}
+
+fn get_reflected_attr(vm: &mut Vm, this: JsValue, attr: &str) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.attr(attr))
+            .unwrap_or_default()
+            .to_owned()
+    })?;
+    js_str(vm, &val)
+}
+
+fn set_reflected_attr(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    attr: &str,
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = arg_str(vm, args, 0);
+    with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot) {
+            node.set_attr(attr, val);
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(js_undef())
+}
+
+fn element_get_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    get_reflected_attr(vm, this, "name")
+}
+fn element_set_name(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    set_reflected_attr(vm, this, args, "name")
+}
+fn element_get_title(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    get_reflected_attr(vm, this, "title")
+}
+fn element_set_title(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    set_reflected_attr(vm, this, args, "title")
+}
+fn label_get_html_for(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    get_reflected_attr(vm, this, "for")
+}
+fn label_set_html_for(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    set_reflected_attr(vm, this, args, "for")
+}
+fn element_get_http_equiv(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    get_reflected_attr(vm, this, "http-equiv")
+}
+fn element_set_http_equiv(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    set_reflected_attr(vm, this, args, "http-equiv")
+}
+
+fn collect_select_options(dom: &SlabDom, root: u32, doc_id: Option<u32>) -> Vec<ElementHandle> {
+    let mut out = Vec::new();
+    let Some(start) = dom.get(root) else {
+        return out;
+    };
+    let mut stack: Vec<u32> = start.children.iter().rev().copied().collect();
+    while let Some(slot) = stack.pop() {
+        let Some(node) = dom.get(slot) else {
+            continue;
+        };
+        if node.tag().is_some_and(|t| t.eq_ignore_ascii_case("option")) {
+            out.push(make_handle(dom, slot, doc_id));
+        }
+        stack.extend(node.children.iter().rev().copied());
+    }
+    out
+}
+
+fn select_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let Some(elem) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Err(type_error("expected element argument"));
+    };
+    let before_val = arg(args, 1);
+    let before_handle = read_handle_from_value(vm, before_val);
+    let before_index = before_val
+        .as_number()
+        .filter(|n| n.is_finite())
+        .map(|n| n.trunc() as isize);
+    with_doc_dom(vm, handle.doc_id, |state| {
+        if !has_tag(&state.dom, handle.slot, "select") || elem.doc_id != handle.doc_id {
+            return;
+        }
+        if let Some(bh) = before_handle {
+            let parent = state.dom.get(bh.slot).map(|n| n.parent).unwrap_or(NO_NODE);
+            if parent != NO_NODE
+                && (parent == handle.slot || has_tag(&state.dom, parent, "optgroup"))
+            {
+                state.dom.insert_before(parent, elem.slot, bh.slot);
+                state.dom_mutated = true;
+                return;
+            }
+        } else if let Some(idx) = before_index {
+            let opts = collect_select_options(&state.dom, handle.slot, handle.doc_id);
+            if idx >= 0 && (idx as usize) < opts.len() {
+                let ref_slot = opts[idx as usize].slot;
+                let parent = state
+                    .dom
+                    .get(ref_slot)
+                    .map(|n| n.parent)
+                    .unwrap_or(handle.slot);
+                state.dom.insert_before(parent, elem.slot, ref_slot);
+                state.dom_mutated = true;
+                return;
+            }
+        }
+        state.dom.append_child(handle.slot, elem.slot);
+        state.dom_mutated = true;
+    })?;
+    Ok(js_undef())
+}
+
+fn select_or_element_remove(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if args.is_empty() || args[0].is_undefined() {
+        return element_remove(vm, this, args);
+    }
+    let handle = require_live_handle(vm, this)?;
+    let is_select = with_doc_dom(vm, handle.doc_id, |state| {
+        has_tag(&state.dom, handle.slot, "select")
+    })?;
+    if !is_select {
+        return element_remove(vm, this, args);
+    }
+    let idx =
+        arg_f64(vm, args, 0).map_or(0, |n| if n.is_finite() { n.trunc() as isize } else { 0 });
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let opts = collect_select_options(&state.dom, handle.slot, handle.doc_id);
+        if idx >= 0 && (idx as usize) < opts.len() {
+            state.dom.detach(opts[idx as usize].slot);
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(js_undef())
+}
+
+fn is_listed_form_control(dom: &SlabDom, slot: u32) -> bool {
+    let Some(node) = dom.get(slot) else {
+        return false;
+    };
+    let Some(tag) = node.tag() else {
+        return false;
+    };
+    match tag.to_ascii_lowercase().as_str() {
+        "input" => !node
+            .attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("image")),
+        "button" | "fieldset" | "object" | "output" | "select" | "textarea" => true,
+        _ => false,
+    }
+}
+
+fn collect_listed_form_controls(
+    dom: &SlabDom,
+    form_slot: u32,
+    doc_id: Option<u32>,
+) -> Vec<(ElementHandle, Option<String>, Option<String>)> {
+    let mut out = Vec::new();
+    let Some(root) = dom.get(form_slot) else {
+        return out;
+    };
+    let mut stack: Vec<u32> = root.children.iter().rev().copied().collect();
+    while let Some(slot) = stack.pop() {
+        let Some(node) = dom.get(slot) else {
+            continue;
+        };
+        if is_listed_form_control(dom, slot) {
+            let name = node
+                .attr("name")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let id = node.attr("id").filter(|s| !s.is_empty()).map(str::to_owned);
+            out.push((make_handle(dom, slot, doc_id), name, id));
+        }
+        stack.extend(node.children.iter().rev().copied());
+    }
+    out
+}
+
+fn form_get_elements(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let controls = with_doc_dom(vm, handle.doc_id, |state| {
+        if !has_tag(&state.dom, handle.slot, "form") {
+            return Vec::new();
+        }
+        collect_listed_form_controls(&state.dom, handle.slot, handle.doc_id)
+    })?;
+    let mut vals = Vec::with_capacity(controls.len());
+    let mut named: HashMap<String, Vec<JsValue>> = HashMap::new();
+    let mut named_order: Vec<String> = Vec::new();
+    for (ctrl_h, name, id) in controls {
+        let js_el = JsValue::from_handle(make_element_object(ctrl_h, vm)?);
+        vals.push(js_el);
+        for key in [name, id].into_iter().flatten() {
+            let entry = named.entry(key.clone()).or_insert_with(|| {
+                named_order.push(key);
+                Vec::new()
+            });
+            entry.push(js_el);
+        }
+    }
+    let arr = alloc_array(vm, vals)?;
+    let form_handle = this.as_handle();
+    for key in named_order {
+        let Some(group) = named.remove(&key) else {
+            continue;
+        };
+        let prop_val = if group.len() == 1 {
+            group[0]
+        } else {
+            JsValue::from_handle(alloc_array(vm, group)?)
+        };
+        set_prop(vm, arr, &key, prop_val)?;
+        if let Some(fh) = form_handle {
+            set_prop(vm, fh, &key, prop_val)?;
+        }
+    }
+    Ok(JsValue::from_handle(arr))
+}
+
+fn control_get_form(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let found = with_doc_dom(vm, handle.doc_id, |state| {
+        let mut cur = state
+            .dom
+            .get(handle.slot)
+            .map(|n| n.parent)
+            .unwrap_or(NO_NODE);
+        let mut hops = 0usize;
+        while cur != NO_NODE && hops < 512 {
+            if has_tag(&state.dom, cur, "form") {
+                return Some(make_handle(&state.dom, cur, handle.doc_id));
+            }
+            cur = state.dom.get(cur).map(|n| n.parent).unwrap_or(NO_NODE);
+            hops += 1;
+        }
+        None
+    })?;
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_null()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use ecmar::Realm;
+
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::dom_bridge::{DomBridgeState, install_dom_globals};
+
+    fn run_form_test(html: &str, script: &str) -> String {
+        let dom = parse_html_chunked(html);
+        let state = Rc::new(RefCell::new(DomBridgeState::new(
+            dom,
+            JsLimits::default(),
+            Some("http://127.0.0.1:8080/index.html".to_owned()),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        )));
+        let mut realm = Realm::new().unwrap();
+        let vm = realm.vm_mut();
+        let _window = install_dom_globals(vm, Rc::clone(&state)).unwrap();
+        let val = vm.eval_source(script).unwrap();
+        vm.format_value(val)
+    }
+
+    #[test]
+    fn form_control_properties_select_and_elements() {
+        let out = run_form_test(
+            r#"<!doctype html><html><body>
+                <form id="f">
+                    <input id="h" type="HIDDEN" name="secret" title="t1"/>
+                    <input id="u" type="bogus"/>
+                    <input id="img" type="image" name="pic"/>
+                    <button id="b">Go</button>
+                    <label id="l" for="h">Label</label>
+                    <select id="s"><option value="a">A</option></select>
+                </form>
+            </body></html>"#,
+            r#"
+            var f = document.getElementById("f");
+            var h = document.getElementById("h");
+            var u = document.getElementById("u");
+            var b = document.getElementById("b");
+            var l = document.getElementById("l");
+            var s = document.getElementById("s");
+            var opt = document.createElement("option");
+            opt.setAttribute("value", "b");
+            s.add(opt, s.options[0]);
+            var optsBefore = s.options.length;
+            var firstVal = s.options[0].getAttribute("value");
+            s.remove(1);
+            var optsAfter = s.options.length;
+            var els = f.elements;
+            var byName = els.secret === h && f.secret === h;
+            var formBack = h.form === f;
+            l.htmlFor = "u";
+            [
+                h.type,
+                u.type,
+                b.type,
+                h.name,
+                h.title,
+                l.htmlFor,
+                optsBefore,
+                firstVal,
+                optsAfter,
+                els.length,
+                byName,
+                formBack
+            ].join("|");
+            "#,
+        );
+        assert_eq!(out, "hidden|text|submit|secret|t1|u|2|b|1|4|true|true");
+    }
+}

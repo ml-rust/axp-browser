@@ -1,0 +1,51 @@
+module = "understanding"
+
+[[operations]]
+id = "browser.understanding.observe"
+policy = "expose"
+reason = "Capture a structured observation of the current page state."
+
+[[operations]]
+id = "browser.understanding.query"
+policy = "expose"
+reason = "Query elements or content on the page using selectors or semantic filters."
+
+[[operations]]
+id = "browser.understanding.read_text"
+policy = "expose"
+reason = "Extract visible readable text from the page or a subtree."
+
+[[operations]]
+id = "browser.understanding.extract_dom"
+policy = "expose"
+reason = "Extract a serialized representation of the DOM."
+
+[[operations]]
+id = "browser.understanding.extract_links"
+policy = "expose"
+reason = "Extract hyperlinks and their labels from the page."
+
+[[operations]]
+id = "browser.understanding.extract_tables"
+policy = "expose"
+reason = "Extract tabular data into structured rows and columns."
+
+[[operations]]
+id = "browser.understanding.search_page"
+policy = "expose"
+reason = "Search page content for matching text or patterns."
+
+[[operations]]
+id = "browser.understanding.inspect_element"
+policy = "expose"
+reason = "Inspect attributes, bounds, and state of a specific element."
+
+[[operations]]
+id = "browser.understanding.compare_pages"
+policy = "expose"
+reason = "Compare structural or text differences between two page states or tabs."
+
+[[operations]]
+id = "browser.understanding.accessibility_tree"
+policy = "expose"
+reason = "Read the page accessibility tree for semantic navigation and verification."

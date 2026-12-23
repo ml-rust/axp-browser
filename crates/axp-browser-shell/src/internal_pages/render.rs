@@ -13,7 +13,8 @@ use crate::model::ShellState;
 
 use super::actions::InternalHitTarget;
 use super::managers::build_manager_scene;
-use super::sync_settings::{SYNC_SETTINGS_URL, build_sync_panel};
+use super::privacy_panel::build_privacy_panel;
+use super::sync_settings::{SYNC_SETTINGS_URL, build_downloads_panel, build_sync_panel};
 use super::welcome::build_welcome_scene;
 use super::widgets::{
     PageScene, build_accent_swatches, build_layout_cards, build_search_grid, build_toggle_row,
@@ -152,6 +153,11 @@ pub(super) fn build_settings_scene(
         }
         SettingsCategory::Sync => {
             build_sync_panel(
+                painter, scene, state, main_x, body_y, main_w, palette, accent,
+            );
+        }
+        SettingsCategory::Downloads => {
+            build_downloads_panel(
                 painter, scene, state, main_x, body_y, main_w, palette, accent,
             );
         }
@@ -618,75 +624,6 @@ fn build_blocking_custom_rule_rows(
             format!("+{extra} more"),
         );
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_privacy_panel(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    state: &ShellState,
-    x: u32,
-    mut y: u32,
-    w: u32,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) {
-    let shield_on = state.settings.content_blocking.shield_mode != ShieldMode::Off;
-    y = build_toggle_row(
-        painter.as_deref_mut(),
-        scene,
-        PixelRect {
-            x,
-            y,
-            width: w,
-            height: 38,
-        },
-        "Block ads, trackers and more",
-        shield_on,
-        InternalHitTarget::ToggleShield,
-        palette,
-        accent,
-    );
-    y = y.saturating_add(8);
-    y = build_toggle_row(
-        painter.as_deref_mut(),
-        scene,
-        PixelRect {
-            x,
-            y,
-            width: w,
-            height: 38,
-        },
-        "Check for updates",
-        state.settings.check_for_updates,
-        InternalHitTarget::ToggleCheckForUpdates,
-        palette,
-        accent,
-    );
-    y = y.saturating_add(16);
-    let card = PixelRect {
-        x,
-        y,
-        width: w,
-        height: 54,
-    };
-    paint_option_card(painter, card, false, palette, accent);
-    scene.text(
-        card.x + 14,
-        card.y + 14,
-        card.width.saturating_sub(28),
-        1,
-        palette.text,
-        "Sandbox isolation active",
-    );
-    scene.text(
-        card.x + 14,
-        card.y + 30,
-        card.width.saturating_sub(28),
-        1,
-        palette.text_muted,
-        "Settings are stored atomically with symlink checks.",
-    );
 }
 
 #[allow(clippy::too_many_arguments)]

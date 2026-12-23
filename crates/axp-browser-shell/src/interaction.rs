@@ -28,6 +28,8 @@ pub struct UiInteractionState {
     pub last_tick: Option<Instant>,
     /// Disable transition interpolation and snap immediately when true.
     pub reduced_motion: bool,
+    /// Active asynchronous file dialog request identifier, if one is in flight.
+    pub active_dialog_request: Option<u64>,
     target_sidebar_width_px: f32,
     target_popover_alpha: f32,
     target_omnibox_focus_t: f32,
@@ -43,6 +45,7 @@ impl Default for UiInteractionState {
             omnibox_focus_t: 0.0,
             last_tick: None,
             reduced_motion: false,
+            active_dialog_request: None,
             target_sidebar_width_px: SIDEBAR_EXPANDED_WIDTH as f32,
             target_popover_alpha: 0.0,
             target_omnibox_focus_t: 0.0,
@@ -69,6 +72,7 @@ impl UiInteractionState {
             omnibox_focus_t: focus,
             last_tick: None,
             reduced_motion: false,
+            active_dialog_request: None,
             target_sidebar_width_px: sidebar_w,
             target_popover_alpha: popover,
             target_omnibox_focus_t: focus,

@@ -272,6 +272,7 @@ mod tests {
                 request_id: "r1".to_owned(),
                 kind: PermissionKind::Notifications,
                 allow: true,
+                persist: false,
             },
             ShellControlCommand::FillCredential {
                 entry_id: "c1".to_owned(),

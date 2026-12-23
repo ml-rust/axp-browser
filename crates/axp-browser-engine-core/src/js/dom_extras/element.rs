@@ -4,17 +4,18 @@
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
+use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::dom_ranges::element_append_child_impl;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
-    define_stateless_accessor, define_stateless_method, dom_exception, get_prop, js_null, js_num,
-    js_str, js_undef, type_error,
+    StatelessMethodFn, alloc_array, alloc_object, arg, arg_str, define_method,
+    define_readonly_prop, define_stateless_accessor, define_stateless_method, dom_exception,
+    get_prop, js_null, js_num, js_str, js_undef, type_error,
 };
 use crate::js::element::{
-    ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
+    ElementHandle, make_element_object, read_handle_from_value, reclaim_unwrapped_subtrees,
+    require_live_handle,
 };
 use crate::js::iframe::with_doc_dom;
 use crate::js::iframe_lifecycle::is_callable;
@@ -46,12 +47,12 @@ pub(crate) fn attach_extra_element_apis(vm: &mut Vm, proto: Handle) -> EcmaResul
 }
 
 fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    define_accessor(
+    define_stateless_accessor(
         vm,
         proto,
         "className",
-        Some(Box::new(element_get_class_name)),
-        Some(Box::new(element_set_class_name)),
+        Some(element_get_class_name),
+        Some(element_set_class_name),
     )?;
     define_stateless_accessor(
         vm,
@@ -60,64 +61,57 @@ fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Some(element_get_inner_html),
         Some(element_set_inner_html),
     )?;
-    define_accessor(vm, proto, "style", Some(Box::new(element_get_style)), None)?;
-    define_accessor(
-        vm,
-        proto,
-        "firstChild",
-        Some(Box::new(element_get_first_child)),
-        None,
-    )?;
-    define_accessor(
+    define_stateless_accessor(vm, proto, "style", Some(element_get_style), None)?;
+    define_stateless_accessor(vm, proto, "firstChild", Some(element_get_first_child), None)?;
+    define_stateless_accessor(
         vm,
         proto,
         "width",
-        Some(Box::new(element_get_width)),
-        Some(Box::new(element_set_width)),
+        Some(element_get_width),
+        Some(element_set_width),
     )?;
-    define_accessor(
+    define_stateless_accessor(
         vm,
         proto,
         "height",
-        Some(Box::new(element_get_height)),
-        Some(Box::new(element_set_height)),
+        Some(element_get_height),
+        Some(element_set_height),
     )?;
-    define_accessor(
+    define_stateless_accessor(
         vm,
         proto,
         "scrollTop",
-        Some(Box::new(el_get_scroll_top)),
-        Some(Box::new(el_set_scroll_top)),
+        Some(el_get_scroll_top),
+        Some(el_set_scroll_top),
     )?;
-    define_accessor(
+    define_stateless_accessor(
         vm,
         proto,
         "checked",
-        Some(Box::new(el_get_checked)),
-        Some(Box::new(el_set_checked)),
+        Some(el_get_checked),
+        Some(el_set_checked),
     )?;
-    define_accessor(vm, proto, "dataset", Some(Box::new(el_get_dataset)), None)?;
-    define_accessor(vm, proto, "tBodies", Some(Box::new(el_get_tbodies)), None)?;
-    define_accessor(
+    define_stateless_accessor(vm, proto, "dataset", Some(el_get_dataset), None)?;
+    define_stateless_accessor(vm, proto, "tBodies", Some(el_get_tbodies), None)?;
+    define_stateless_accessor(
         vm,
         proto,
         "nodeValue",
-        Some(Box::new(element_get_node_value)),
-        Some(Box::new(element_set_node_value)),
+        Some(element_get_node_value),
+        Some(element_set_node_value),
     )?;
-    define_accessor(
+    define_stateless_accessor(
         vm,
         proto,
         "data",
-        Some(Box::new(element_get_node_value)),
-        Some(Box::new(element_set_node_value)),
+        Some(element_get_node_value),
+        Some(element_set_node_value),
     )?;
     Ok(())
 }
 
 fn attach_layout_and_relation_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    type GetterFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let getters: [(&str, GetterFn); 17] = [
+    let getters: [(&str, StatelessMethodFn); 19] = [
         ("offsetWidth", element_get_layout_width),
         ("offsetHeight", element_get_layout_height),
         ("clientWidth", element_get_layout_width),
@@ -135,12 +129,12 @@ fn attach_layout_and_relation_accessors(vm: &mut Vm, proto: Handle) -> EcmaResul
         ("ownerDocument", el_get_owner_doc),
         ("parentNode", el_get_parent_node),
         ("parentElement", el_get_parent_element),
+        ("isConnected", el_get_is_connected),
+        ("namespaceURI", el_get_namespace_uri),
     ];
     for (name, getter) in getters {
-        define_accessor(vm, proto, name, Some(Box::new(getter)), None)?;
+        define_stateless_accessor(vm, proto, name, Some(getter), None)?;
     }
-    define_stateless_accessor(vm, proto, "isConnected", Some(el_get_is_connected), None)?;
-    define_stateless_accessor(vm, proto, "namespaceURI", Some(el_get_namespace_uri), None)?;
     Ok(())
 }
 
@@ -235,13 +229,19 @@ fn element_get_class_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
 fn element_set_class_name(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let value = arg_str(vm, args, 0);
+    let value = arg_str_cow(vm, args, 0);
     check_string_limit(&value, max_bytes, "className")?;
     with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get(handle.slot)
+            && node.generation == handle.generation
+            && node.attr("class") == Some(value.as_ref())
+        {
+            return;
+        }
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
-            node.set_attr("class", value);
+            node.set_attr("class", value.into_owned());
             state.dom_mutated = true;
         }
     })?;
@@ -256,10 +256,14 @@ fn element_set_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     check_string_limit(&name, max_bytes, "attribute name")?;
     check_string_limit(&value, max_bytes, "attribute value")?;
     with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-            && node.attr(&name) != Some(value.as_ref())
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_none_or(|n| n.attr(&name) == Some(value.as_ref()))
         {
+            return;
+        }
+        if let Some(node) = state.dom.get_mut(handle.slot) {
             node.set_attr(&name, value.into_owned());
             state.dom_mutated = true;
         }
@@ -286,8 +290,14 @@ pub(crate) fn element_remove_attribute_node(
         if handle.slot == state.dom.document_slot() {
             return Err("cannot remove attribute on document node");
         }
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_none_or(|n| n.attr(&name).is_none())
+        {
+            return Ok(false);
+        }
         if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
             && node.remove_attr(&name)
         {
             state.dom_mutated = true;
@@ -377,7 +387,11 @@ pub(crate) fn element_remove_child(
         if child_node.parent != parent.slot {
             return None;
         }
-        let iframes = crate::js::iframe_globals::collect_removed_iframes(&state.dom, &[child.slot]);
+        let iframes = if state.child_frames.is_empty() {
+            Vec::new()
+        } else {
+            crate::js::iframe_globals::collect_removed_iframes(&state.dom, &[child.slot])
+        };
         state.dom.detach(child.slot);
         state.dom_mutated = true;
         Some(iframes)
@@ -429,8 +443,10 @@ fn element_get_inner_html(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
 fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let html = arg_str(vm, args, 0);
+    let html = arg_str_cow(vm, args, 0);
     check_string_limit(&html, max_bytes, "innerHTML")?;
+    let is_empty = html.is_empty();
+    let is_plain_text = !is_empty && !html.contains('<') && !html.contains('&');
     let removed_iframes = with_doc_dom(vm, handle.doc_id, |state| {
         if state
             .dom
@@ -439,73 +455,49 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         {
             return Vec::new();
         }
-        let existing_children = state
-            .dom
-            .get(handle.slot)
-            .map(|n| n.children.clone())
-            .unwrap_or_default();
-        let iframes =
-            crate::js::iframe_globals::collect_removed_iframes(&state.dom, &existing_children);
-        for child in existing_children {
-            state.dom.detach(child);
+        let existing_children = state.dom.clear_children(handle.slot);
+        let iframes = if !state.child_frames.is_empty() && !existing_children.is_empty() {
+            crate::js::iframe_globals::collect_removed_iframes(&state.dom, &existing_children)
+        } else {
+            Vec::new()
+        };
+        if !existing_children.is_empty() {
+            reclaim_unwrapped_subtrees(vm, &mut state.dom, handle.doc_id, &existing_children);
         }
-        if !html.is_empty() {
-            let wrapped = format!("<!doctype html><html><body>{html}</body></html>");
-            let parsed = parse_html_chunked(&wrapped);
-            if let Some(body_slot) = parsed
-                .iter_slots()
-                .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
-                .map(|s| s.slot_index)
-                && let Some(body) = parsed.get(body_slot)
-            {
-                let top_children = body.children.clone();
-                for src_idx in top_children {
-                    clone_subtree_into(&parsed, src_idx, &mut state.dom, handle.slot, 0);
+        if is_plain_text {
+            let txt_slot = state
+                .dom
+                .alloc_slot(NodeKind::Text(html.into_owned()), Vec::new());
+            state.dom.append_child(handle.slot, txt_slot);
+        } else if !is_empty {
+            let mut tag_buf = [0u8; 32];
+            let mut tag_owned = String::new();
+            let context_tag = {
+                let raw = state
+                    .dom
+                    .get(handle.slot)
+                    .and_then(NodeSlot::tag)
+                    .unwrap_or("div");
+                if let Some(dst) = tag_buf.get_mut(..raw.len()) {
+                    dst.copy_from_slice(raw.as_bytes());
+                    std::str::from_utf8(dst).unwrap_or("div")
+                } else {
+                    tag_owned.push_str(raw);
+                    tag_owned.as_str()
                 }
-            }
+            };
+            state
+                .dom
+                .parse_html_fragment_into(handle.slot, context_tag, html.as_ref());
         }
         state.dom_mutated = true;
         iframes
     })?;
     crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
-    if !html.is_empty() {
+    if !is_empty && !is_plain_text {
         upgrade_custom_elements_in_subtree(vm, handle)?;
     }
     Ok(js_undef())
-}
-
-pub(super) fn clone_subtree_into(
-    src_dom: &SlabDom,
-    src_idx: u32,
-    dst_dom: &mut SlabDom,
-    dst_parent: u32,
-    depth: usize,
-) {
-    if depth > 64 {
-        return;
-    }
-    let Some(node) = src_dom.get(src_idx) else {
-        return;
-    };
-    match &node.kind {
-        NodeKind::Text(text) => {
-            let slot = dst_dom.alloc_slot(NodeKind::Text(text.clone()), Vec::new());
-            dst_dom.append_child(dst_parent, slot);
-        }
-        NodeKind::Comment(text) => {
-            let slot = dst_dom.alloc_slot(NodeKind::Comment(text.clone()), Vec::new());
-            dst_dom.append_child(dst_parent, slot);
-        }
-        NodeKind::Element { tag, .. } => {
-            let slot =
-                dst_dom.alloc_slot(NodeKind::Element { tag: tag.clone() }, node.attrs.clone());
-            dst_dom.append_child(dst_parent, slot);
-            for &child in &node.children {
-                clone_subtree_into(src_dom, child, dst_dom, slot, depth.saturating_add(1));
-            }
-        }
-        _ => {}
-    }
 }
 
 fn serialize_node(dom: &SlabDom, idx: u32, out: &mut String, depth: usize) {
@@ -983,6 +975,44 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "2|class|true|auto|auto|dir|0|false"
+        );
+    }
+
+    #[test]
+    fn inner_html_reclaims_unwrapped_subtrees_and_preserves_wrapped_detached_nodes() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="root"><span>keep</span></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var root = document.getElementById("root");
+                var saved = root.firstChild;
+                root.innerHTML = "";
+                var kept = saved.textContent;
+                for (var i = 0; i < 500; i++) {
+                    root.innerHTML = "<div class='item'><span>row " + i + "</span></div>";
+                }
+                document.getElementById("out").textContent = kept + "|" + root.firstChild.textContent;
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval innerHTML reclamation");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "keep|row 499");
+        assert!(
+            dom.slot_capacity() < 32,
+            "expected slot_capacity to reuse freed slots, got {}",
+            dom.slot_capacity()
         );
     }
 }

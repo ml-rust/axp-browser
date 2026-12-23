@@ -2,14 +2,106 @@
 
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{BezPath, PathEl, Point, Rect as KRect, Stroke};
-use vello_cpu::peniko::ImageAlphaType;
 use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 
-use super::blend::{box_blur_alpha, composite_buffer};
+use super::blend::{
+    apply_clip, box_blur_alpha, composite_buffer, shade_with_mask, unpremultiply_rgba_into,
+};
 use super::color::rgba_to_alpha_color_with_alpha;
 use super::types::{
-    CanvasCompositeOp, CanvasGradient, CanvasPaintStyle, CanvasPattern, ClipRect, MAX_PATH_ELEMENTS,
+    CanvasCompositeOp, CanvasGradient, CanvasPaintStyle, ClipRect, MAX_PATH_ELEMENTS,
 };
+
+#[derive(Clone, Copy)]
+enum ScratchSlot {
+    Layer,
+    ClipMask,
+    Aux,
+}
+
+const SCRATCH_TEMP_RETAIN_BYTES: usize = 262_144;
+const SCRATCH_FRAME_RETAIN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reusable rasterization buffers kept on `Canvas2D` to avoid per-flush allocations.
+#[derive(Default)]
+pub(crate) struct CanvasScratch {
+    pixmap: Option<Pixmap>,
+    resources: Resources,
+    layer: Vec<u8>,
+    clip_mask: Vec<u8>,
+    shadow: Vec<u8>,
+    aux: Vec<u8>,
+}
+
+impl CanvasScratch {
+    /// Release temporary scratch buffers above 256 KiB and frame buffers above 4 MiB.
+    pub(crate) fn release_large_buffers(&mut self) {
+        for buf in [&mut self.clip_mask, &mut self.shadow, &mut self.aux] {
+            if buf.capacity() > SCRATCH_TEMP_RETAIN_BYTES {
+                *buf = Vec::new();
+            }
+        }
+        if self.layer.capacity() > SCRATCH_FRAME_RETAIN_BYTES {
+            self.layer = Vec::new();
+        }
+        if let Some(pixmap) = self.pixmap.as_ref()
+            && pixmap.data_as_u8_slice().len() > SCRATCH_FRAME_RETAIN_BYTES
+        {
+            self.pixmap = None;
+        }
+    }
+
+    fn finish_ctx(&mut self, mut ctx: RenderContext, w: u16, h: u16, slot: ScratchSlot) {
+        ctx.flush();
+        let target = self.pixmap.get_or_insert_with(|| Pixmap::new(w, h));
+        if target.width() != w || target.height() != h {
+            target.resize(w, h);
+        }
+        ctx.render_with(
+            &mut *target,
+            &mut self.resources,
+            RasterizerSettings {
+                target_init: TargetInit::Clear(AlphaColor::<Srgb>::from_rgba8(0, 0, 0, 0)),
+                ..Default::default()
+            },
+        );
+        let out = match slot {
+            ScratchSlot::Layer => &mut self.layer,
+            ScratchSlot::ClipMask => &mut self.clip_mask,
+            ScratchSlot::Aux => &mut self.aux,
+        };
+        unpremultiply_rgba_into(target.data_as_u8_slice(), out);
+    }
+
+    fn rasterize(
+        &mut self,
+        w: u16,
+        h: u16,
+        geom: &DrawGeometry,
+        color: AlphaColor<Srgb>,
+        slot: ScratchSlot,
+    ) {
+        let mut ctx = RenderContext::new(w, h);
+        encode_geometry_solid(&mut ctx, geom, color);
+        self.finish_ctx(ctx, w, h, slot);
+    }
+
+    fn rasterize_mask(&mut self, w: u16, h: u16, geom: &DrawGeometry, slot: ScratchSlot) {
+        let white = AlphaColor::<Srgb>::from_rgba8(255, 255, 255, 255);
+        self.rasterize(w, h, geom, white, slot);
+    }
+}
+
+impl std::fmt::Debug for CanvasScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CanvasScratch").finish_non_exhaustive()
+    }
+}
+impl Clone for CanvasScratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ShadowSpec {
@@ -54,13 +146,10 @@ pub(crate) fn multiply_affine(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
 /// Apply a 2D affine transform to point `(x, y)`.
 #[must_use]
 pub(crate) fn transform_point(m: [f32; 6], x: f64, y: f64) -> Point {
-    let a = f64::from(m[0]);
-    let b = f64::from(m[1]);
-    let c = f64::from(m[2]);
-    let d = f64::from(m[3]);
-    let e = f64::from(m[4]);
-    let f = f64::from(m[5]);
-    Point::new(a * x + c * y + e, b * x + d * y + f)
+    Point::new(
+        f64::from(m[0]) * x + f64::from(m[2]) * y + f64::from(m[4]),
+        f64::from(m[1]) * x + f64::from(m[3]) * y + f64::from(m[5]),
+    )
 }
 
 /// Apply a 2D affine transform to every point of `path`.
@@ -140,6 +229,63 @@ pub(crate) fn path_bounds(path: &BezPath) -> Option<ClipRect> {
     })
 }
 
+/// Return the bounding [`ClipRect`] if `path` is a single closed axis-aligned rectangle.
+#[must_use]
+pub(crate) fn as_axis_aligned_rect(path: &BezPath) -> Option<ClipRect> {
+    let mut pts = [Point::ZERO; 5];
+    let (mut len, mut closed) = (0usize, false);
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) if len == 0 && !closed => {
+                pts[0] = p;
+                len = 1;
+            }
+            PathEl::LineTo(p) if len > 0 && len < 5 && !closed => {
+                pts[len] = p;
+                len += 1;
+            }
+            PathEl::ClosePath if len >= 4 && !closed => closed = true,
+            _ => return None,
+        }
+    }
+    if !closed || (len == 5 && pts[4] != pts[0]) {
+        return None;
+    }
+    let first_h = pts[0].y == pts[1].y && pts[0].x != pts[1].x;
+    if !first_h && !(pts[0].x == pts[1].x && pts[0].y != pts[1].y) {
+        return None;
+    }
+    for i in 0..4 {
+        let (a, b) = (pts[i], pts[(i + 1) % 4]);
+        let ok = if (i % 2 == 0) == first_h {
+            a.y == b.y && a.x != b.x
+        } else {
+            a.x == b.x && a.y != b.y
+        };
+        if !ok {
+            return None;
+        }
+    }
+    let (min_x, max_x) = pts[..4]
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.x), hi.max(p.x))
+        });
+    let (min_y, max_y) = pts[..4]
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.y), hi.max(p.y))
+        });
+    (min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()).then_some(
+        ClipRect {
+            x0: min_x,
+            y0: min_y,
+            x1: max_x,
+            y1: max_y,
+        },
+    )
+}
+
 /// Subdivide line segments in `path` according to `dashes` and `dash_offset`.
 #[must_use]
 pub(crate) fn apply_line_dash(path: &BezPath, dashes: &[f64], dash_offset: f64) -> BezPath {
@@ -181,13 +327,9 @@ pub(crate) fn apply_line_dash(path: &BezPath, dashes: &[f64], dash_offset: f64) 
                 emit_dashed_segment(cursor, subpath_start, &pattern, &mut state, &mut out);
                 cursor = subpath_start;
             }
-            PathEl::QuadTo(_, p2) => {
-                emit_dashed_segment(cursor, p2, &pattern, &mut state, &mut out);
-                cursor = p2;
-            }
-            PathEl::CurveTo(_, _, p3) => {
-                emit_dashed_segment(cursor, p3, &pattern, &mut state, &mut out);
-                cursor = p3;
+            PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => {
+                emit_dashed_segment(cursor, p, &pattern, &mut state, &mut out);
+                cursor = p;
             }
         }
     }
@@ -259,12 +401,18 @@ fn emit_dashed_segment(
 
 /// Rasterize a sequence of [`DrawOp`]s into `dst` (RGBA8, `width x height`),
 /// batching contiguous `SourceOver` solid-color unshadowed ops sharing a clip.
-pub(crate) fn render_draw_ops(dst: &mut [u8], width: u32, height: u32, ops: &[DrawOp]) {
+pub(crate) fn render_draw_ops(
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    ops: &[DrawOp],
+    scratch: &mut CanvasScratch,
+) {
     let mut i = 0;
     while i < ops.len() {
         let first = &ops[i];
         if !is_batchable_solid_op(first) {
-            render_draw_op(dst, width, height, first);
+            render_draw_op(dst, width, height, first, scratch);
             i += 1;
             continue;
         }
@@ -272,7 +420,7 @@ pub(crate) fn render_draw_ops(dst: &mut [u8], width: u32, height: u32, ops: &[Dr
         while end < ops.len() && is_batchable_solid_op(&ops[end]) && same_clip(first, &ops[end]) {
             end += 1;
         }
-        render_solid_batch(dst, width, height, &ops[i..end]);
+        render_solid_batch(dst, width, height, &ops[i..end], scratch);
         i = end;
     }
 }
@@ -299,7 +447,13 @@ fn is_full_canvas_clip(clip_rect: ClipRect, width: u32, height: u32) -> bool {
         && clip_rect.y1 >= f64::from(height)
 }
 
-fn render_solid_batch(dst: &mut [u8], width: u32, height: u32, batch: &[DrawOp]) {
+fn render_solid_batch(
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    batch: &[DrawOp],
+    scratch: &mut CanvasScratch,
+) {
     let Some(first) = batch.first() else {
         return;
     };
@@ -313,65 +467,83 @@ fn render_solid_batch(dst: &mut [u8], width: u32, height: u32, batch: &[DrawOp])
             encode_geometry_solid(&mut ctx, &op.geometry, color);
         }
     }
-    let mut layer = finish_render_context(ctx, w_u16, h_u16);
-    if !first.clip_paths.is_empty() || !is_full_canvas_clip(first.clip_rect, width, height) {
-        let clip_mask = build_clip_mask(w_u16, h_u16, &first.clip_paths);
+    let has_clip_mask = fill_clip_mask(w_u16, h_u16, &first.clip_paths, scratch);
+    scratch.finish_ctx(ctx, w_u16, h_u16, ScratchSlot::Layer);
+    if has_clip_mask || !is_full_canvas_clip(first.clip_rect, width, height) {
+        let clip_mask = has_clip_mask.then_some(scratch.clip_mask.as_slice());
         apply_clip(
-            &mut layer,
+            &mut scratch.layer,
             width,
             height,
             first.clip_rect,
-            clip_mask.as_deref(),
+            clip_mask,
         );
     }
-    composite_buffer(&layer, dst, CanvasCompositeOp::SourceOver);
+    composite_buffer(&scratch.layer, dst, CanvasCompositeOp::SourceOver);
 }
 
 /// Rasterize a single [`DrawOp`] and composite it into `dst` (RGBA8, `width x height`).
-pub(crate) fn render_draw_op(dst: &mut [u8], width: u32, height: u32, op: &DrawOp) {
+pub(crate) fn render_draw_op(
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    op: &DrawOp,
+    scratch: &mut CanvasScratch,
+) {
     let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(width), u16::try_from(height)) else {
         return;
     };
-    let clip_mask = build_clip_mask(w_u16, h_u16, &op.clip_paths);
-
-    let mut layer = match &op.paint {
+    let has_clip_mask = fill_clip_mask(w_u16, h_u16, &op.clip_paths, scratch);
+    if let Some(shadow) = &op.shadow {
+        build_shadow_layer(dst.len(), width, height, op, shadow, has_clip_mask, scratch);
+    }
+    match &op.paint {
         CanvasPaintStyle::Solid(rgba) => {
             let color = rgba_to_alpha_color_with_alpha(*rgba, op.global_alpha);
-            rasterize_geometry_solid(w_u16, h_u16, &op.geometry, color)
+            scratch.rasterize(w_u16, h_u16, &op.geometry, color, ScratchSlot::Layer);
         }
         CanvasPaintStyle::LinearGradient(grad) | CanvasPaintStyle::RadialGradient(grad) => {
-            let mask = rasterize_geometry_mask(w_u16, h_u16, &op.geometry);
-            shade_gradient(&mask, width, height, grad, op.global_alpha)
+            scratch.rasterize_mask(w_u16, h_u16, &op.geometry, ScratchSlot::Aux);
+            let ga = op.global_alpha;
+            shade_with_mask(
+                &scratch.aux,
+                &mut scratch.layer,
+                width,
+                height,
+                ga,
+                |px, py| {
+                    grad.sample_at(eval_gradient_t(
+                        grad,
+                        f64::from(px) + 0.5,
+                        f64::from(py) + 0.5,
+                    ))
+                },
+            );
         }
         CanvasPaintStyle::Pattern(pat) => {
-            let mask = rasterize_geometry_mask(w_u16, h_u16, &op.geometry);
-            shade_pattern(&mask, width, height, pat, op.global_alpha)
+            scratch.rasterize_mask(w_u16, h_u16, &op.geometry, ScratchSlot::Aux);
+            let ga = op.global_alpha;
+            shade_with_mask(
+                &scratch.aux,
+                &mut scratch.layer,
+                width,
+                height,
+                ga,
+                |px, py| pat.sample_pixel(px as i32, py as i32),
+            );
         }
-    };
-
-    apply_clip(
-        &mut layer,
-        width,
-        height,
-        op.clip_rect,
-        clip_mask.as_deref(),
-    );
-
-    if let Some(shadow) = &op.shadow {
-        let mut combined = build_shadow_layer(
-            dst.len(),
-            width,
-            height,
-            w_u16,
-            h_u16,
-            op,
-            shadow,
-            clip_mask.as_deref(),
+    }
+    let clip_mask = has_clip_mask.then_some(scratch.clip_mask.as_slice());
+    apply_clip(&mut scratch.layer, width, height, op.clip_rect, clip_mask);
+    if op.shadow.is_some() {
+        composite_buffer(
+            &scratch.layer,
+            &mut scratch.shadow,
+            CanvasCompositeOp::SourceOver,
         );
-        composite_buffer(&layer, &mut combined, CanvasCompositeOp::SourceOver);
-        composite_buffer(&combined, dst, op.composite_op);
+        composite_buffer(&scratch.shadow, dst, op.composite_op);
     } else {
-        composite_buffer(&layer, dst, op.composite_op);
+        composite_buffer(&scratch.layer, dst, op.composite_op);
     }
 }
 
@@ -383,6 +555,7 @@ pub(crate) fn clear_with_clip(
     geom: &DrawGeometry,
     clip_rect: ClipRect,
     clip_paths: &[BezPath],
+    scratch: &mut CanvasScratch,
 ) {
     if let DrawGeometry::FillRect(rect) = *geom
         && clip_paths.is_empty()
@@ -392,11 +565,11 @@ pub(crate) fn clear_with_clip(
         let x1 = (rect.x1.min(clip_rect.x1).ceil().max(0.0) as u32).min(width);
         let y1 = (rect.y1.min(clip_rect.y1).ceil().max(0.0) as u32).min(height);
         for py in y0..y1 {
-            let row_start = (py as usize)
+            let row = (py as usize)
                 .saturating_mul(width as usize)
                 .saturating_mul(4);
-            let start = row_start.saturating_add((x0 as usize).saturating_mul(4));
-            let end = row_start.saturating_add((x1 as usize).saturating_mul(4));
+            let start = row.saturating_add((x0 as usize).saturating_mul(4));
+            let end = row.saturating_add((x1 as usize).saturating_mul(4));
             if let Some(slice) = dst.get_mut(start..end) {
                 slice.fill(0);
             }
@@ -406,71 +579,87 @@ pub(crate) fn clear_with_clip(
     let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(width), u16::try_from(height)) else {
         return;
     };
-    let clip_mask = build_clip_mask(w_u16, h_u16, clip_paths);
-    let mut clear_mask = rasterize_geometry_mask(w_u16, h_u16, geom);
-    apply_clip(
-        &mut clear_mask,
-        width,
-        height,
-        clip_rect,
-        clip_mask.as_deref(),
-    );
-    composite_buffer(&clear_mask, dst, CanvasCompositeOp::DestinationOut);
+    let has_clip_mask = fill_clip_mask(w_u16, h_u16, clip_paths, scratch);
+    scratch.rasterize_mask(w_u16, h_u16, geom, ScratchSlot::Layer);
+    let clip_mask = has_clip_mask.then_some(scratch.clip_mask.as_slice());
+    apply_clip(&mut scratch.layer, width, height, clip_rect, clip_mask);
+    composite_buffer(&scratch.layer, dst, CanvasCompositeOp::DestinationOut);
 }
 
-fn build_clip_mask(w_u16: u16, h_u16: u16, clip_paths: &[BezPath]) -> Option<Vec<u8>> {
-    let first = clip_paths.first()?;
-    let mut mask = rasterize_geometry_mask(w_u16, h_u16, &DrawGeometry::FillPath(first.clone()));
+fn fill_clip_mask(w: u16, h: u16, clip_paths: &[BezPath], scratch: &mut CanvasScratch) -> bool {
+    let Some(first) = clip_paths.first() else {
+        return false;
+    };
+    scratch.rasterize_mask(
+        w,
+        h,
+        &DrawGeometry::FillPath(first.clone()),
+        ScratchSlot::ClipMask,
+    );
     for cp in &clip_paths[1..] {
-        let next = rasterize_geometry_mask(w_u16, h_u16, &DrawGeometry::FillPath(cp.clone()));
-        for (m_px, n_px) in mask
+        scratch.rasterize_mask(w, h, &DrawGeometry::FillPath(cp.clone()), ScratchSlot::Aux);
+        for (m_px, n_px) in scratch
+            .clip_mask
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(next.as_chunks::<4>().0.iter())
+            .zip(scratch.aux.as_chunks::<4>().0.iter())
         {
             m_px[3] = ((u16::from(m_px[3]) * u16::from(n_px[3]) + 127) / 255) as u8;
         }
     }
-    Some(mask)
+    true
 }
 
-#[allow(clippy::too_many_arguments)]
+#[inline]
+fn write_shadow_pixel(mask_alpha: u8, sa_mul: f64, color: [u8; 4], out_px: &mut [u8]) {
+    let alpha = (f64::from(mask_alpha) * sa_mul).round().clamp(0.0, 255.0) as u8;
+    if alpha > 0 {
+        out_px.copy_from_slice(&[color[0], color[1], color[2], alpha]);
+    } else {
+        out_px.fill(0);
+    }
+}
+
 fn build_shadow_layer(
     buf_len: usize,
     width: u32,
     height: u32,
-    w_u16: u16,
-    h_u16: u16,
     op: &DrawOp,
     shadow: &ShadowSpec,
-    clip_mask: Option<&[u8]>,
-) -> Vec<u8> {
-    let shifted = shift_geometry(&op.geometry, shadow.offset_x, shadow.offset_y);
-    let mask = rasterize_geometry_mask(w_u16, h_u16, &shifted);
-    let blurred = if shadow.blur > 0.5 {
-        box_blur_alpha(&mask, width, height, (shadow.blur.round() as usize).min(16))
-    } else {
-        mask
+    has_clip_mask: bool,
+    scratch: &mut CanvasScratch,
+) {
+    scratch.shadow.resize(buf_len, 0);
+    let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(width), u16::try_from(height)) else {
+        scratch.shadow.fill(0);
+        return;
     };
-    let mut shadow_layer = vec![0u8; buf_len];
+    let shifted = shift_geometry(&op.geometry, shadow.offset_x, shadow.offset_y);
+    scratch.rasterize_mask(w_u16, h_u16, &shifted, ScratchSlot::Layer);
     let sa_mul = (f64::from(shadow.color[3]) / 255.0) * op.global_alpha.clamp(0.0, 1.0);
-    for (m_px, s_px) in blurred
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(shadow_layer.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let alpha = (f64::from(m_px[3]) * sa_mul).round().clamp(0.0, 255.0) as u8;
-        if alpha > 0 {
-            s_px[0] = shadow.color[0];
-            s_px[1] = shadow.color[1];
-            s_px[2] = shadow.color[2];
-            s_px[3] = alpha;
+    if shadow.blur > 0.5 {
+        let radius = (shadow.blur.round() as usize).min(16);
+        let blurred = box_blur_alpha(&scratch.layer, width, height, radius);
+        for (&m_a, s_px) in blurred
+            .iter()
+            .zip(scratch.shadow.as_chunks_mut::<4>().0.iter_mut())
+        {
+            write_shadow_pixel(m_a, sa_mul, shadow.color, s_px);
+        }
+    } else {
+        for (m_px, s_px) in scratch
+            .layer
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(scratch.shadow.as_chunks_mut::<4>().0.iter_mut())
+        {
+            write_shadow_pixel(m_px[3], sa_mul, shadow.color, s_px);
         }
     }
-    apply_clip(&mut shadow_layer, width, height, op.clip_rect, clip_mask);
-    shadow_layer
+    let clip_mask = has_clip_mask.then_some(scratch.clip_mask.as_slice());
+    apply_clip(&mut scratch.shadow, width, height, op.clip_rect, clip_mask);
 }
 
 fn shift_geometry(geom: &DrawGeometry, dx: f64, dy: f64) -> DrawGeometry {
@@ -489,11 +678,6 @@ fn shift_geometry(geom: &DrawGeometry, dx: f64, dy: f64) -> DrawGeometry {
             line_width: *line_width,
         },
     }
-}
-
-fn rasterize_geometry_mask(w_u16: u16, h_u16: u16, geom: &DrawGeometry) -> Vec<u8> {
-    let white = AlphaColor::<Srgb>::from_rgba8(255, 255, 255, 255);
-    rasterize_geometry_solid(w_u16, h_u16, geom, white)
 }
 
 fn encode_geometry_solid(ctx: &mut RenderContext, geom: &DrawGeometry, color: AlphaColor<Srgb>) {
@@ -517,63 +701,6 @@ fn encode_geometry_solid(ctx: &mut RenderContext, geom: &DrawGeometry, color: Al
             ctx.stroke_path(path);
         }
     }
-}
-
-fn finish_render_context(mut ctx: RenderContext, w_u16: u16, h_u16: u16) -> Vec<u8> {
-    ctx.flush();
-    let mut target = Pixmap::new(w_u16, h_u16);
-    let mut resources = Resources::new();
-    ctx.render_with(
-        &mut target,
-        &mut resources,
-        RasterizerSettings {
-            target_init: TargetInit::Clear(AlphaColor::<Srgb>::from_rgba8(0, 0, 0, 0)),
-            ..Default::default()
-        },
-    );
-    target.take_rgba8(ImageAlphaType::Alpha)
-}
-
-fn rasterize_geometry_solid(
-    w_u16: u16,
-    h_u16: u16,
-    geom: &DrawGeometry,
-    color: AlphaColor<Srgb>,
-) -> Vec<u8> {
-    let mut ctx = RenderContext::new(w_u16, h_u16);
-    encode_geometry_solid(&mut ctx, geom, color);
-    finish_render_context(ctx, w_u16, h_u16)
-}
-
-fn shade_gradient(
-    mask: &[u8],
-    width: u32,
-    height: u32,
-    grad: &CanvasGradient,
-    global_alpha: f64,
-) -> Vec<u8> {
-    let mut out = vec![0u8; mask.len()];
-    let ga = global_alpha.clamp(0.0, 1.0) as f32;
-    for py in 0..height {
-        for px in 0..width {
-            let idx = ((py as usize) * (width as usize) + (px as usize)) * 4;
-            let ma = mask.get(idx + 3).copied().unwrap_or(0);
-            if ma == 0 {
-                continue;
-            }
-            let x = f64::from(px) + 0.5;
-            let y = f64::from(py) + 0.5;
-            let t = eval_gradient_t(grad, x, y);
-            let c = grad.sample_at(t);
-            let a = (f32::from(c[3]) * (f32::from(ma) / 255.0) * ga)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            if let Some(dst) = out.get_mut(idx..idx + 4) {
-                dst.copy_from_slice(&[c[0], c[1], c[2], a]);
-            }
-        }
-    }
-    out
 }
 
 fn eval_gradient_t(grad: &CanvasGradient, x: f64, y: f64) -> f32 {
@@ -633,70 +760,6 @@ fn eval_gradient_t(grad: &CanvasGradient, x: f64, y: f64) -> f32 {
                 }
             };
             t.clamp(0.0, 1.0) as f32
-        }
-    }
-}
-
-fn shade_pattern(
-    mask: &[u8],
-    width: u32,
-    height: u32,
-    pat: &CanvasPattern,
-    global_alpha: f64,
-) -> Vec<u8> {
-    let mut out = vec![0u8; mask.len()];
-    let ga = global_alpha.clamp(0.0, 1.0) as f32;
-    for py in 0..height {
-        for px in 0..width {
-            let idx = ((py as usize) * (width as usize) + (px as usize)) * 4;
-            let ma = mask.get(idx + 3).copied().unwrap_or(0);
-            if ma == 0 {
-                continue;
-            }
-            let c = pat.sample_pixel(px as i32, py as i32);
-            let a = (f32::from(c[3]) * (f32::from(ma) / 255.0) * ga)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            if let Some(dst) = out.get_mut(idx..idx + 4) {
-                dst.copy_from_slice(&[c[0], c[1], c[2], a]);
-            }
-        }
-    }
-    out
-}
-
-fn apply_clip(
-    layer: &mut [u8],
-    width: u32,
-    height: u32,
-    clip_rect: ClipRect,
-    clip_mask: Option<&[u8]>,
-) {
-    let cx0 = clip_rect.x0.floor().max(0.0) as u32;
-    let cy0 = clip_rect.y0.floor().max(0.0) as u32;
-    let cx1 = clip_rect.x1.ceil().max(0.0) as u32;
-    let cy1 = clip_rect.y1.ceil().max(0.0) as u32;
-    for py in 0..height {
-        let inside_y = py >= cy0 && py < cy1;
-        for px in 0..width {
-            let idx = ((py as usize) * (width as usize) + (px as usize)) * 4;
-            if !inside_y || px < cx0 || px >= cx1 {
-                if let Some(p) = layer.get_mut(idx..idx + 4) {
-                    p.fill(0);
-                }
-                continue;
-            }
-            if let Some(cm) = clip_mask {
-                let ca = cm.get(idx + 3).copied().unwrap_or(0);
-                if let Some(a) = layer.get_mut(idx + 3) {
-                    *a = ((u16::from(*a) * u16::from(ca) + 127) / 255) as u8;
-                    if *a == 0
-                        && let Some(p) = layer.get_mut(idx..idx + 4)
-                    {
-                        p.fill(0);
-                    }
-                }
-            }
         }
     }
 }

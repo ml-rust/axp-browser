@@ -1,12 +1,12 @@
-//! Core `M1` capability handlers (`open`, `observe`, `find`, `act`, `wait`, `close`).
+//! Core `M1` capability handlers (`observe`, `find`, `act`, `wait`).
 
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axp_browser_ipc::{MAX_NODES_PER_PATCH, WireNodeEntry, WireObservation, WireProjectionPatch};
 use axp_browser_proto::{
-    ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_CLOSE, BROWSER_FIND, BROWSER_OBSERVE,
-    BROWSER_OPEN, BROWSER_WAIT, ModalityKind,
+    ActionReceipt, ActionStatus, BROWSER_ACT, BROWSER_FIND, BROWSER_OBSERVE, BROWSER_WAIT,
+    ModalityKind,
 };
 use axp_core::{Error as AxpError, InProcessOutput, InvocationContext};
 use serde_json::{Value, json};
@@ -16,12 +16,14 @@ use crate::cache::{
     DEFAULT_SETTLE_MAX_WAIT_MS, DEFAULT_SETTLE_QUIET_WINDOW_MS, MAX_SETTLE_MAX_WAIT_MS,
     MAX_SETTLE_QUIET_WINDOW_MS, ObserveConsistency,
 };
-use crate::control::{ControlArbiter, InFlightGuard, InFlightOp, TabInFlightTracker};
+use crate::control::{InFlightGuard, InFlightOp};
 use crate::error::HostError;
-use crate::profile_registry::validate_profile_id_or_ephemeral;
 use crate::receipts::{DispatchDecision, OutcomeWrite};
 use crate::server::provider::fill_secret::{
     REDACTED_SECRET_DETAIL, REDACTED_SECRET_FAILED_DETAIL, resolve_act_op,
+};
+use crate::server::provider::mutation_safety::{
+    check_expected_revision, optional_bool, resolve_idempotency_key,
 };
 use crate::server::provider::observe_cache::{
     apply_head_tail_budget, cache_if_patch, fetch_cached_observation, fetch_child_observations,
@@ -32,7 +34,8 @@ use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u32, optional_u64, require_str,
     require_u64,
 };
-use crate::server::state::{BrowserServerState, TabRecord, decode_hex_opaque_ref};
+use crate::server::refs::decode_hex_opaque_ref;
+use crate::server::state::{BrowserServerState, TabRecord};
 
 const DEFAULT_MAX_NODES: u32 = 256;
 const DEFAULT_FIND_LIMIT: u32 = 32;
@@ -40,85 +43,6 @@ const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5_000;
 const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SETTLE_POLL_BACKOFF: Duration = Duration::from_millis(15);
-
-pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
-    state: &BrowserServerState<A>,
-    params: &Value,
-) -> Result<InProcessOutput, AxpError> {
-    let url = require_str(params, "url")?;
-    let requested_profile = optional_str(params, "profile_id")?;
-    let plan = state
-        .subsystems()
-        .prepare_navigation(url, requested_profile)
-        .map_err(map_host_err)?;
-    validate_profile_id_or_ephemeral(&plan.target_profile_id).map_err(map_host_err)?;
-    check_cap(state, &plan.target_profile_id, BROWSER_OPEN)?;
-    state
-        .subsystems()
-        .record_navigation(plan.backend)
-        .map_err(map_host_err)?;
-    let profile_id = plan.target_profile_id.as_str();
-    let tab_id = state.alloc_tab_id();
-    let nav = state
-        .adapter()
-        .open_url_in_profile(tab_id, profile_id, &plan.sanitized_url)
-        .await
-        .map_err(map_host_err)?;
-    if nav.tab_id != tab_id {
-        let _ = state.adapter().close(tab_id).await;
-        return Err(map_host_err(HostError::Protocol(format!(
-            "renderer returned mismatched tab_id {} for requested tab_id {tab_id}",
-            nav.tab_id
-        ))));
-    }
-    let swap = match state.bind_tab_site_isolation(
-        nav.tab_id,
-        profile_id,
-        nav.frame_id,
-        nav.origin_id,
-        nav.document_epoch,
-        &nav.url,
-    ) {
-        Ok(swap) => swap,
-        Err(err) => {
-            let _ = state.adapter().close(tab_id).await;
-            return Err(map_host_err(err));
-        }
-    };
-    let arbiter = ControlArbiter::default();
-    let control_generation = arbiter.control_generation();
-    let record = TabRecord {
-        tab_id: nav.tab_id,
-        profile_id: profile_id.to_owned(),
-        root_frame_id: nav.frame_id,
-        origin_id: nav.origin_id,
-        document_epoch: nav.document_epoch,
-        url: nav.url.clone(),
-        mutation_seq: 1,
-        cursor: 0,
-        viewport_rev: 0,
-        arbiter,
-        in_flight: Arc::new(StdMutex::new(TabInFlightTracker::new())),
-        surface_token: None,
-        lifecycle_state: axp_browser_proto::TabLifecycleState::Active,
-        discard_blockers: axp_browser_proto::DiscardBlockers::empty(),
-    };
-    state.upsert_tab(record).await;
-    if let Ok(mut history) = state.tab_history.lock() {
-        history.init_tab(nav.tab_id, nav.url.clone());
-    }
-    InProcessOutput::json(&json!({
-        "tab_id": nav.tab_id,
-        "profile_id": profile_id,
-        "frame_id": nav.frame_id,
-        "origin_id": nav.origin_id,
-        "document_epoch": nav.document_epoch,
-        "url": nav.url,
-        "control_generation": control_generation,
-        "process_slot": swap.active_slot.as_u64(),
-        "backend": plan.backend,
-    }))
-}
 
 pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
     state: &Arc<BrowserServerState<A>>,
@@ -421,7 +345,8 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
 ) -> Result<InProcessOutput, AxpError> {
     let ref_hex = require_str(params, "opaque_ref")?;
     let expected_control_gen = optional_u64(params, "expected_control_generation")?;
-    let op_id = optional_str(params, "op_id")?;
+    let op_id = resolve_idempotency_key(params, "op_id")?;
+    let dry_run = optional_bool(params, "dry_run")?.unwrap_or(false);
     let op_seq = optional_u64(params, "op_seq")?.unwrap_or(0);
 
     let token = decode_hex_opaque_ref(ref_hex).map_err(map_host_err)?;
@@ -457,7 +382,18 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
         .check_tab_subtree_frame_isolation(tab.tab_id, tab.root_frame_id, payload.frame_id)
         .map_err(map_host_err)?;
     check_cap(state, &tab.profile_id, BROWSER_ACT)?;
+    check_expected_revision(params, tab.mutation_seq)?;
     let (op, is_secret_fill) = resolve_act_op(state, &tab, &payload, params).await?;
+
+    if dry_run {
+        guard.complete();
+        return InProcessOutput::json(&json!({
+            "applied": false,
+            "dry_run": true,
+            "mutation_seq": tab.mutation_seq,
+            "detail": "dry_run validated",
+        }));
+    }
 
     let request = ActRequest {
         frame_id: payload.frame_id,
@@ -722,26 +658,6 @@ pub(crate) async fn handle_wait<A: EngineAdapter + 'static>(
     }
 }
 
-pub(crate) async fn handle_close<A: EngineAdapter + 'static>(
-    state: &BrowserServerState<A>,
-    params: &Value,
-) -> Result<InProcessOutput, AxpError> {
-    let tab_id = require_u64(params, "tab_id")?;
-    let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
-    check_cap(state, &tab.profile_id, BROWSER_CLOSE)?;
-    if let Err(err) = state.adapter().close(tab_id).await {
-        if matches!(err, HostError::TransportClosed) {
-            state.remove_tab(tab_id).await;
-        }
-        return Err(map_host_err(err));
-    }
-    state.remove_tab(tab_id).await;
-    InProcessOutput::json(&json!({
-        "tab_id": tab_id,
-        "closed": true,
-    }))
-}
-
 fn parse_consistency(params: &Value) -> Result<ObserveConsistency, AxpError> {
     match optional_str(params, "consistency")? {
         None | Some("consistent") => Ok(ObserveConsistency::Consistent),
@@ -753,7 +669,7 @@ fn parse_consistency(params: &Value) -> Result<ObserveConsistency, AxpError> {
     }
 }
 
-fn check_cap<A: EngineAdapter + 'static>(
+pub(super) fn check_cap<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     profile_id: &str,
     cap: &str,

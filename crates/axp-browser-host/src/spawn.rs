@@ -36,6 +36,30 @@ pub struct ChildRendererConfig {
     pub browser_headers: bool,
 }
 
+/// Process exit status captured from a reaped renderer child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildExitStatus {
+    /// Process exit code when terminated normally.
+    pub exit_code: Option<i32>,
+    /// Unix signal number when terminated by a signal.
+    pub signal: Option<i32>,
+}
+
+impl ChildExitStatus {
+    /// Convert a standard library [`ExitStatus`] into [`ChildExitStatus`].
+    #[must_use]
+    pub fn from_std_exit_status(status: ExitStatus) -> Self {
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+        #[cfg(not(unix))]
+        let signal = None;
+        Self {
+            exit_code: status.code(),
+            signal,
+        }
+    }
+}
+
 /// Handle owning a spawned renderer child process.
 ///
 /// Kills and reaps the child on drop if it is still running so no zombie processes leak.
@@ -43,6 +67,7 @@ pub struct ChildRendererConfig {
 pub struct ChildRendererHandle {
     child: Child,
     pid: u32,
+    reaped_status: Option<ChildExitStatus>,
 }
 
 impl ChildRendererHandle {
@@ -52,39 +77,83 @@ impl ChildRendererHandle {
         self.pid
     }
 
+    /// Return the captured exit status once the child has been observed or reaped.
+    #[must_use]
+    pub fn last_exit_status(&self) -> Option<ChildExitStatus> {
+        self.reaped_status
+    }
+
     /// Wait for the renderer child to exit and return its exit status.
     pub fn wait_exit(&mut self) -> io::Result<ExitStatus> {
-        self.child.wait()
+        let status = self.child.wait()?;
+        self.reaped_status = Some(ChildExitStatus::from_std_exit_status(status));
+        Ok(status)
     }
 
     /// Check whether the renderer child has exited without blocking.
     pub fn try_exited(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+        let status = self.child.try_wait()?;
+        if let Some(exited) = status {
+            self.reaped_status = Some(ChildExitStatus::from_std_exit_status(exited));
+        }
+        Ok(status)
+    }
+
+    /// Check whether the child has exited without double-waiting once reaped.
+    pub fn try_exited_status(&mut self) -> io::Result<Option<ChildExitStatus>> {
+        if let Some(status) = self.reaped_status {
+            return Ok(Some(status));
+        }
+        match self.child.try_wait()? {
+            Some(status) => {
+                let captured = ChildExitStatus::from_std_exit_status(status);
+                self.reaped_status = Some(captured);
+                Ok(Some(captured))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Terminate the renderer child process immediately and reap it.
     pub fn kill_now(&mut self) -> io::Result<()> {
-        if self.child.try_wait()?.is_none() {
-            match self.child.kill() {
-                Ok(()) => {}
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
-                    ) => {}
-                Err(err) => return Err(err),
-            }
-            let _ = self.child.wait()?;
+        if self.reaped_status.is_some() {
+            return Ok(());
         }
+        if let Some(status) = self.child.try_wait()? {
+            self.reaped_status = Some(ChildExitStatus::from_std_exit_status(status));
+            return Ok(());
+        }
+        match self.child.kill() {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
+                ) => {}
+            Err(err) => return Err(err),
+        }
+        let status = self.child.wait()?;
+        self.reaped_status = Some(ChildExitStatus::from_std_exit_status(status));
         Ok(())
     }
 }
 
 impl Drop for ChildRendererHandle {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if self.reaped_status.is_some() {
+            return;
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                self.reaped_status = Some(ChildExitStatus::from_std_exit_status(status));
+            }
+            Ok(None) => {
+                let _ = self.child.kill();
+                if let Ok(status) = self.child.wait() {
+                    self.reaped_status = Some(ChildExitStatus::from_std_exit_status(status));
+                }
+            }
+            Err(_) => {}
         }
     }
 }
@@ -164,7 +233,11 @@ pub async fn spawn_renderer_child_with_profile_and_storage(
     drop(child_fd);
 
     let pid = child.id();
-    let handle = ChildRendererHandle { child, pid };
+    let handle = ChildRendererHandle {
+        child,
+        pid,
+        reaped_status: None,
+    };
 
     parent_stream
         .set_nonblocking(true)

@@ -8,6 +8,7 @@ use url::Url;
 
 use crate::adapter::EngineAdapter;
 use crate::profile_registry::validate_profile_id_or_ephemeral;
+use crate::server::provider::mutation_safety::optional_bool;
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, map_net_err, optional_str, optional_u64, require_str,
 };
@@ -19,6 +20,7 @@ pub(crate) async fn handle_cookies<A: EngineAdapter + 'static>(
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     let action = require_str(params, "action")?;
+    let dry_run = optional_bool(params, "dry_run")?.unwrap_or(false);
     let (profile_id, raw_url) = resolve_target(state, params).await?;
     validate_profile_id_or_ephemeral(&profile_id).map_err(map_host_err)?;
     state
@@ -50,6 +52,14 @@ pub(crate) async fn handle_cookies<A: EngineAdapter + 'static>(
         }
         "set" => {
             let cookie = parse_cookie_from_params(params)?;
+            if dry_run {
+                return InProcessOutput::json(&json!({
+                    "profile_id": profile_id,
+                    "origin": origin,
+                    "stored": false,
+                    "dry_run": true,
+                }));
+            }
             let mut jar = jar_arc.lock().map_err(|_| AxpError::ExecutionFailed {
                 reason: "cookie jar lock poisoned".to_owned(),
             })?;
@@ -63,6 +73,14 @@ pub(crate) async fn handle_cookies<A: EngineAdapter + 'static>(
         }
         "clear" => {
             let filter_name = optional_str(params, "name")?;
+            if dry_run {
+                return InProcessOutput::json(&json!({
+                    "profile_id": profile_id,
+                    "origin": origin,
+                    "removed": 0,
+                    "dry_run": true,
+                }));
+            }
             let mut jar = jar_arc.lock().map_err(|_| AxpError::ExecutionFailed {
                 reason: "cookie jar lock poisoned".to_owned(),
             })?;

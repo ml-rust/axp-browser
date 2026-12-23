@@ -150,7 +150,8 @@ mod tests {
     };
     use crate::error::HostError;
     use crate::frame_tree::{FrameEntry, RectF32};
-    use crate::server::provider::handlers::{handle_act, handle_find, handle_observe, handle_open};
+    use crate::server::provider::handlers::{handle_act, handle_find, handle_observe};
+    use crate::server::provider::open_close::handle_open;
     use crate::server::state::{BrowserServerOptions, BrowserServerState};
 
     struct MultiFrameAdapter {
@@ -335,6 +336,9 @@ mod tests {
         let (adapter, state, tab_id) = setup_child_frame_state().await?;
 
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -380,7 +384,7 @@ mod tests {
         let queried_ref = q1_val["rows"][0]["ref"]
             .as_str()
             .ok_or("missing queried child ref")?;
-        let queried_token = crate::server::state::decode_hex_opaque_ref(queried_ref)?;
+        let queried_token = crate::server::refs::decode_hex_opaque_ref(queried_ref)?;
         let queried_payload = queried_token.open(state.session_key())?;
         assert_eq!(
             queried_payload.frame_id, 2,
@@ -425,6 +429,9 @@ mod tests {
         state.subsystems().set_vault(Some(vault))?;
 
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -485,6 +492,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_adapter, state, tab_id) = setup_child_frame_state().await?;
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -527,6 +537,9 @@ mod tests {
     {
         let (_adapter, state, tab_id) = setup_child_frame_state().await?;
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -560,6 +573,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_adapter, state, tab_id) = setup_child_frame_state().await?;
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -743,6 +759,9 @@ mod tests {
             }
         }
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -950,6 +969,9 @@ mod tests {
             )?;
         }
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Default::default(),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),

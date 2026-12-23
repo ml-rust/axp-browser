@@ -126,6 +126,30 @@ fn stage_label(stage: SandboxStage) -> &'static str {
     }
 }
 
+/// Derive the canonical `(granted_tier, enforced_by)` labels from a [`SandboxReport`].
+#[must_use]
+pub fn sandbox_enforcement_tier(report: &SandboxReport) -> (&'static str, &'static str) {
+    let granted_tier = if !report.degraded
+        && matches!(report.landlock_status, Some(LandlockStatus::FullyEnforced))
+    {
+        "kernel-lsm"
+    } else if report.degraded {
+        "degraded"
+    } else {
+        "none"
+    };
+    let enforced_by = if !report.degraded
+        && matches!(
+            report.landlock_status,
+            Some(LandlockStatus::FullyEnforced | LandlockStatus::PartiallyEnforced)
+        ) {
+        "os"
+    } else {
+        "process"
+    };
+    (granted_tier, enforced_by)
+}
+
 /// Probe host kernel sandbox capabilities without mutating the calling process.
 ///
 /// On Linux, probes Landlock ABI support via `landlock` without calling `restrict_self()`.

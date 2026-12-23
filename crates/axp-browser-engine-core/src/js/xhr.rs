@@ -71,17 +71,16 @@ fn is_callable(vm: &Vm, val: JsValue) -> bool {
 
 /// Install the host-brokered `XMLHttpRequest` constructor onto `window` and globalThis.
 pub(crate) fn install_xml_http_request(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
-    let ctor = vm.alloc_host_method(Box::new(xhr_ctor))?;
-    if let Some(ctor_handle) = ctor.as_handle() {
-        for (name, val) in [
-            ("UNSENT", 0.0),
-            ("OPENED", 1.0),
-            ("HEADERS_RECEIVED", 2.0),
-            ("LOADING", 3.0),
-            ("DONE", 4.0),
-        ] {
-            set_prop(vm, ctor_handle, name, js_num(val))?;
-        }
+    let (ctor_handle, _proto) = vm.create_constructor(Box::new(xhr_ctor))?;
+    let ctor = JsValue::from_handle(ctor_handle);
+    for (name, val) in [
+        ("UNSENT", 0.0),
+        ("OPENED", 1.0),
+        ("HEADERS_RECEIVED", 2.0),
+        ("LOADING", 3.0),
+        ("DONE", 4.0),
+    ] {
+        set_prop(vm, ctor_handle, name, js_num(val))?;
     }
     set_prop(vm, window_obj, "XMLHttpRequest", ctor)?;
     vm.set_global("XMLHttpRequest", ctor);

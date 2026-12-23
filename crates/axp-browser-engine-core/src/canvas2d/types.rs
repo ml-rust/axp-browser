@@ -232,7 +232,7 @@ impl CanvasGradient {
         if !offset.is_finite() || !(0.0..=1.0).contains(&offset) {
             return false;
         }
-        let Some(color) = super::color::parse_css_color(css) else {
+        let Some(color) = resolve_css_color(css) else {
             return false;
         };
         let stops = match self {
@@ -452,6 +452,130 @@ impl ClipRect {
         let y1 = self.y1.min(other.y1).max(y0);
         Self { x0, y0, x1, y1 }
     }
+}
+
+/// Fast zero-allocation parser for `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, and `rgba()`.
+///
+/// Falls back to [`super::color::parse_css_color`] for named colors and other forms.
+pub(crate) fn resolve_css_color(raw: &str) -> Option<[u8; 4]> {
+    parse_css_color_fast(raw).or_else(|| super::color::parse_css_color(raw))
+}
+
+fn parse_css_color_fast(raw: &str) -> Option<[u8; 4]> {
+    let bytes = raw.as_bytes().trim_ascii();
+    if let Some(hex) = bytes.strip_prefix(b"#") {
+        return parse_hex_bytes(hex);
+    }
+    if bytes.len() > 6 && bytes[..5].eq_ignore_ascii_case(b"rgba(") && bytes.ends_with(b")") {
+        return parse_rgb_bytes(&bytes[5..bytes.len() - 1]);
+    }
+    if bytes.len() > 5 && bytes[..4].eq_ignore_ascii_case(b"rgb(") && bytes.ends_with(b")") {
+        return parse_rgb_bytes(&bytes[4..bytes.len() - 1]);
+    }
+    None
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_pair(hi: u8, lo: u8) -> Option<u8> {
+    Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
+}
+
+fn parse_hex_bytes(hex: &[u8]) -> Option<[u8; 4]> {
+    match hex.len() {
+        3 => Some([
+            hex_nibble(hex[0])? * 17,
+            hex_nibble(hex[1])? * 17,
+            hex_nibble(hex[2])? * 17,
+            255,
+        ]),
+        4 => Some([
+            hex_nibble(hex[0])? * 17,
+            hex_nibble(hex[1])? * 17,
+            hex_nibble(hex[2])? * 17,
+            hex_nibble(hex[3])? * 17,
+        ]),
+        6 => Some([
+            hex_pair(hex[0], hex[1])?,
+            hex_pair(hex[2], hex[3])?,
+            hex_pair(hex[4], hex[5])?,
+            255,
+        ]),
+        8 => Some([
+            hex_pair(hex[0], hex[1])?,
+            hex_pair(hex[2], hex[3])?,
+            hex_pair(hex[4], hex[5])?,
+            hex_pair(hex[6], hex[7])?,
+        ]),
+        _ => None,
+    }
+}
+
+fn next_color_token<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    while let Some((&b, rest)) = bytes.split_first() {
+        if matches!(b, b',' | b'/' | b' ' | b'\t') {
+            *bytes = rest;
+        } else {
+            break;
+        }
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    let end = bytes
+        .iter()
+        .position(|&b| matches!(b, b',' | b'/' | b' ' | b'\t'))
+        .unwrap_or(bytes.len());
+    let (tok, rest) = bytes.split_at(end);
+    *bytes = rest;
+    Some(tok)
+}
+
+fn parse_rgb_channel_bytes(tok: &[u8]) -> Option<u8> {
+    if !tok.is_empty() && tok.len() <= 3 && tok.iter().all(u8::is_ascii_digit) {
+        let mut val: u16 = 0;
+        for &b in tok {
+            val = val * 10 + u16::from(b - b'0');
+        }
+        return Some(val.min(255) as u8);
+    }
+    let v = std::str::from_utf8(tok).ok()?.parse::<f32>().ok()?;
+    v.is_finite().then_some(v.round().clamp(0.0, 255.0) as u8)
+}
+
+fn parse_alpha_bytes(tok: &[u8]) -> Option<u8> {
+    if tok == b"0" {
+        return Some(0);
+    }
+    if tok == b"1" {
+        return Some(255);
+    }
+    let v = std::str::from_utf8(tok).ok()?.parse::<f32>().ok()?;
+    v.is_finite()
+        .then_some((v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+fn parse_rgb_bytes(mut inner: &[u8]) -> Option<[u8; 4]> {
+    let r = parse_rgb_channel_bytes(next_color_token(&mut inner)?)?;
+    let g = parse_rgb_channel_bytes(next_color_token(&mut inner)?)?;
+    let b = parse_rgb_channel_bytes(next_color_token(&mut inner)?)?;
+    let a = match next_color_token(&mut inner) {
+        Some(tok) => {
+            if next_color_token(&mut inner).is_some() {
+                return None;
+            }
+            parse_alpha_bytes(tok)?
+        }
+        None => 255,
+    };
+    Some([r, g, b, a])
 }
 
 /// Complete saved/restored drawing state for `Canvas2D`.

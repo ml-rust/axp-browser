@@ -1,8 +1,70 @@
 //! Interned dense `StyleMap` storing deduplicated `ComputedStyle` records by slot index.
 
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
+const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Fast, non-cryptographic hasher for internal lookup tables with numeric keys.
+#[derive(Default)]
+pub(super) struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline]
+    fn add_to_hash(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.add_to_hash(u64::from_ne_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            if let Some(dst) = buf.get_mut(..rem.len()) {
+                dst.copy_from_slice(rem);
+            }
+            self.add_to_hash(u64::from_ne_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+}
+
+pub(super) type FxBuildHasher = BuildHasherDefault<FxHasher>;
+pub(super) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 use super::types::{
     BorderRadii, BoxEdges, BoxShadow, ComputedStyle, GradientStop, GridTrack, GridTracks, Length,
@@ -141,14 +203,14 @@ impl StyleMap {
 /// Drops its hash index before returning the compact [`StyleMap`].
 pub(super) struct StyleInterner {
     map: StyleMap,
-    buckets: HashMap<u64, Vec<u32>>,
+    buckets: FxHashMap<u64, Vec<u32>>,
 }
 
 impl StyleInterner {
     pub(super) fn with_capacity(slot_capacity: usize) -> Self {
         Self {
             map: StyleMap::with_capacity(slot_capacity),
-            buckets: HashMap::with_capacity(64),
+            buckets: HashMap::with_capacity_and_hasher(64, FxBuildHasher::default()),
         }
     }
 
@@ -185,7 +247,7 @@ impl StyleInterner {
 }
 
 fn hash_computed_style(s: &ComputedStyle) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = FxHasher::default();
     hash_box_fields(s, &mut h);
     hash_paint_and_text_fields(s, &mut h);
     hash_flex_grid_fields(s, &mut h);
@@ -225,6 +287,10 @@ fn hash_paint_and_text_fields<H: Hasher>(s: &ComputedStyle, h: &mut H) {
     s.font_family.hash(h);
     s.font_weight.hash(h);
     s.font_italic.hash(h);
+    s.white_space.hash(h);
+    s.float.hash(h);
+    s.text_transform.hash(h);
+    s.cursor.hash(h);
     s.webkit_text_security.hash(h);
     s.isolation_isolate.hash(h);
     s.has_transform.hash(h);
@@ -388,6 +454,10 @@ fn paint_and_text_fields_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         && a.font_family == b.font_family
         && a.font_weight == b.font_weight
         && a.font_italic == b.font_italic
+        && a.white_space == b.white_space
+        && a.float == b.float
+        && a.text_transform == b.text_transform
+        && a.cursor == b.cursor
         && a.webkit_text_security == b.webkit_text_security
         && a.isolation_isolate == b.isolation_isolate
         && a.has_transform == b.has_transform

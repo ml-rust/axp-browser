@@ -1,6 +1,6 @@
 //! Bridge translating `SlabDom` and `StyleMap` into a `taffy` Block/Flex/Grid layout tree.
 
-use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use skrifa::FontRef;
 use taffy::style_helpers::{
@@ -58,6 +58,13 @@ struct Bridge<'a> {
     next_paint_order: u32,
 }
 
+fn cached_default_font() -> Option<&'static FontRef<'static>> {
+    static DEFAULT_FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
+    DEFAULT_FONT
+        .get_or_init(|| FontRef::new(resolve_bundled_orlo_font(None, 400, false)).ok())
+        .as_ref()
+}
+
 /// Compute a paint-ordered `LayoutTree` over `dom` using `taffy` for Block, Flexbox, and Grid.
 #[must_use]
 pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> LayoutTree {
@@ -84,13 +91,12 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
     };
 
     let root_slot = dom.document_slot();
-    let mut visiting = HashSet::new();
+    let mut visiting = vec![false; dom.slot_capacity()];
     let Some(root_id) = bridge.build_node(root_slot, None, 0, &mut visiting) else {
         return LayoutTree::new(safe_viewport, Vec::new(), 0);
     };
 
-    let default_font_bytes = resolve_bundled_orlo_font(None, 400, false);
-    let default_font = FontRef::new(default_font_bytes).ok();
+    let default_font = cached_default_font();
     let available = Size {
         width: AvailableSpace::Definite(vp_w),
         height: AvailableSpace::Definite(vp_h),
@@ -124,8 +130,7 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
                     AvailableSpace::MinContent => Some(1.0),
                     AvailableSpace::MaxContent => None,
                 });
-            let (measured_w, measured_h) =
-                measure_text_block(default_font.as_ref(), text, font_px, max_w);
+            let (measured_w, measured_h) = measure_text_block(default_font, text, font_px, max_w);
             taffy::LayoutOutput::from_outer_size(Size {
                 width: inputs.known_dimensions.width.unwrap_or(measured_w),
                 height: inputs.known_dimensions.height.unwrap_or(measured_h),
@@ -165,13 +170,15 @@ impl Bridge<'_> {
         slot_idx: u32,
         parent_display: Option<Display>,
         depth: usize,
-        visiting: &mut HashSet<u32>,
+        visiting: &mut [bool],
     ) -> Option<NodeId> {
-        if depth > MAX_LAYOUT_DEPTH || !visiting.insert(slot_idx) {
+        let idx = slot_idx as usize;
+        if depth > MAX_LAYOUT_DEPTH || idx >= visiting.len() || visiting[idx] {
             return None;
         }
+        visiting[idx] = true;
         let result = self.build_node_inner(slot_idx, parent_display, depth, visiting);
-        visiting.remove(&slot_idx);
+        visiting[idx] = false;
         result
     }
 
@@ -180,7 +187,7 @@ impl Bridge<'_> {
         slot_idx: u32,
         parent_display: Option<Display>,
         depth: usize,
-        visiting: &mut HashSet<u32>,
+        visiting: &mut [bool],
     ) -> Option<NodeId> {
         let slot = self.dom.get(slot_idx)?;
         if should_skip_slot(slot, self.styles) {
@@ -459,6 +466,9 @@ fn apply_flex_grid_style(
 }
 
 fn translate_tracks(tracks: &[GridTrack]) -> Vec<GridTemplateComponent<String>> {
+    if tracks.is_empty() {
+        return Vec::new();
+    }
     tracks
         .iter()
         .map(|track| {

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
@@ -310,6 +310,10 @@ fn is_loopback_host(url: &Url) -> bool {
 }
 
 fn build_tls_config() -> Result<Arc<ClientConfig>, SyncError> {
+    static DEFAULT_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(cfg) = DEFAULT_TLS_CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     #[allow(deprecated)]
@@ -317,9 +321,8 @@ fn build_tls_config() -> Result<Arc<ClientConfig>, SyncError> {
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| backend_err(format!("TLS config error: {err}")))?;
-    Ok(Arc::new(
-        builder.with_root_certificates(roots).with_no_client_auth(),
-    ))
+    let built = Arc::new(builder.with_root_certificates(roots).with_no_client_auth());
+    Ok(Arc::clone(DEFAULT_TLS_CONFIG.get_or_init(|| built)))
 }
 
 fn make_server_name(host: &str) -> Result<ServerName<'static>, SyncError> {

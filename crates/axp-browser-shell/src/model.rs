@@ -4,12 +4,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use axp_browser_proto::{BrowserSettings, ExtensionEntry, SettingsCategory, WELCOME_URL};
+use axp_browser_proto::{
+    BrokenSiteCategory, BrowserSettings, CrashReport, ExtensionEntry, SettingsCategory, WELCOME_URL,
+};
 
 use crate::{
     ai_drawer::AiDrawerState,
     bookmarks::BookmarkEntry,
     chrome::PixelRect,
+    chrome_permissions::{PermissionQueue, StoredPermissionRow},
     context_menu::ContextMenuState,
     daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry},
     devtools::DevToolsState,
@@ -75,19 +78,7 @@ pub struct TabItem {
     pub agent_active: bool,
 }
 
-/// Sidebar layout mode for tabs and workspaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SidebarMode {
-    /// Vertical sidebar showing icons and full tab titles.
-    #[default]
-    VerticalExpanded,
-    /// Narrow icon-only vertical sidebar.
-    VerticalCompact,
-    /// Classic horizontal top tab strip.
-    TopTabStrip,
-    /// Auto-hiding sidebar that reveals on hover or shortcut.
-    AutoHide,
-}
+pub use axp_browser_ui::SidebarMode;
 
 /// Shell color theme preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -409,6 +400,20 @@ pub struct ShellState {
     pub sync_ui: SyncSettingsUiState,
     /// Right-click context menu overlay state.
     pub context_menu: ContextMenuState,
+    /// Pending human permission prompt queue across tabs.
+    pub permissions: PermissionQueue,
+    /// Most recent blocked autoplay notification `(tab_id, top_site, origin)`.
+    pub autoplay_blocked: Option<(u64, String, String)>,
+    /// Persisted site permission rows rendered on `browsr://settings`.
+    pub stored_permissions: Vec<StoredPermissionRow>,
+    /// Crash report summaries recorded from host crash events.
+    pub crash_reports: Vec<CrashReport>,
+    /// Selected issue category on `browsr://report`.
+    pub report_site_category: BrokenSiteCategory,
+    /// Pre-filled sanitized URL preview on `browsr://report`.
+    pub report_site_url: Option<String>,
+    /// Available update notification `(version, channel)` received from host.
+    pub update_ready: Option<(String, String)>,
     next_tab_id: u64,
 }
 
@@ -493,6 +498,13 @@ impl ShellState {
             ai_drawer: AiDrawerState::new(),
             sync_ui: SyncSettingsUiState::default(),
             context_menu: ContextMenuState::default(),
+            permissions: PermissionQueue::new(),
+            autoplay_blocked: None,
+            stored_permissions: Vec::new(),
+            crash_reports: Vec::new(),
+            report_site_category: BrokenSiteCategory::Layout,
+            report_site_url: None,
+            update_ready: None,
             next_tab_id: 2,
         };
         state.sync_from_settings();

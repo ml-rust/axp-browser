@@ -2,14 +2,17 @@
 
 mod actor;
 mod actor_ops;
+mod autoplay;
 mod backend;
 mod blob;
 mod class_list;
 mod crypto;
 mod cssom_sheet;
+mod data_url;
 mod dom_bridge;
 mod dom_constructors;
 mod dom_extras;
+mod dom_index;
 mod dom_ranges;
 mod ecmar_backend;
 mod ecmar_dom;
@@ -21,6 +24,8 @@ mod events_plain;
 mod fetch_api;
 mod fetch_response;
 pub(crate) mod focus_forms;
+mod frame_promise;
+pub(crate) mod gc_roots;
 mod history;
 mod iframe;
 pub(crate) mod iframe_globals;
@@ -35,6 +40,7 @@ mod media_mse;
 mod module_imports;
 mod modules;
 mod observer;
+mod observer_proto;
 mod performance;
 mod realm;
 mod realm_ops;
@@ -47,13 +53,21 @@ mod web_apis;
 mod web_modern;
 mod web_std;
 mod web_storage;
+mod web_xr;
 mod webaudio;
 mod webtransport;
 mod worker;
 mod xhr;
 
 pub(crate) use actor::{JsRealmActor, TurnState};
+pub(crate) use autoplay::monotonic_now_ms;
+pub use autoplay::{
+    AutoplayDecision, AutoplayState, MAX_BLOCKED_NOTICES, USER_ACTIVATION_WINDOW_MS,
+    evaluate_autoplay, has_transient_user_activation,
+};
+
 pub use backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, WatchdogTimer};
+pub(crate) use data_url::decode_data_url_script;
 pub use dom_bridge::JsPendingFetch;
 pub use ecmar_backend::{EcmarEvalReport, JsEngineKind, eval_with_ecmar};
 pub use ecmar_dom::{
@@ -61,7 +75,7 @@ pub use ecmar_dom::{
 };
 pub(crate) use iframe::ChildFrameDoc;
 pub use isolated_world::{IsolatedWorldOutcome, execute_isolated_content_scripts};
-pub(crate) use module_imports::parse_static_module_imports;
+pub(crate) use module_imports::{parse_dynamic_module_imports, parse_static_module_imports};
 pub use modules::{
     ImportMap, MAX_MODULES, MapModuleFetcher, ModuleFetchResponse, ModuleFetcher,
     same_origin_or_cors,
@@ -73,3 +87,5 @@ pub(crate) use runtime::eval_script_on_dom_with_fetch;
 #[allow(unused_imports)]
 pub(crate) use runtime::execute_document_scripts_with_partial;
 pub use runtime::{execute_document_scripts, execute_document_scripts_with_modules};
+pub(crate) use web_apis::{has_body_onload_attr, parse_selector_cached};
+pub use web_modern::MAX_GEOLOCATION_WATCHES;

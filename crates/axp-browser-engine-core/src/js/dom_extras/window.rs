@@ -1,48 +1,20 @@
 //! Window and Document extras (`matchMedia`, `getComputedStyle`, viewport metrics,
 //! `screen`, `console` methods, `documentElement`, and `createElementNS`).
 
-use std::any::Any;
-use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
-
-use crate::css::{
-    Color, ColorScheme, ComputedStyle, Display, FlexDirection, FlexWrap, GridTrack, JustifyContent,
-    Length, Position, StyleMap, Visibility, compute_styles_with_media, selector_list_matches,
-};
-use crate::dom::{NO_NODE, NodeKind, SlabDom};
-use crate::js::cssom_sheet::with_adopted_dom;
-use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::dom::{NodeKind, SlabDom};
+use crate::js::dom_bridge::{check_string_limit, find_body_slot_fast, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop, get_this_data,
-    get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, set_prop,
-    set_vm_data,
+    alloc_object, arg_str, define_method, define_readonly_prop, get_prop, js_null, js_num,
+    js_undef, range_error, set_prop,
 };
-use crate::js::element::{ElementHandle, make_element_object, read_handle_from_value};
+use crate::js::element::{ElementHandle, make_element_object, reclaim_unwrapped_subtrees};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
-use crate::js::web_apis::parse_selector_cached;
-use ecmar::heap::{HeapObject, JsProxy};
 
+use super::computed_style::window_get_computed_style;
 pub(super) use super::media_query::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
-use super::media_query::{current_media_env, ensure_mql_store, window_match_media};
-
-const MAX_ANCESTOR_HOPS: usize = 512;
-
-struct ComputedStyleData {
-    props: HashMap<String, String>,
-    ordered_keys: Vec<String>,
-}
-
-impl HostData for ComputedStyleData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
+use super::media_query::{ensure_mql_store, window_match_media};
 
 /// Register `matchMedia`, `getComputedStyle`, viewport metrics, and `screen` on `window`.
 pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
@@ -173,550 +145,6 @@ fn console_assert(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult
     Ok(js_undef())
 }
 
-fn window_get_computed_style(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let data = match read_handle_from_value(vm, arg(args, 0)) {
-        Some(handle) => resolve_computed_style_data(vm, &handle),
-        None => ComputedStyleData {
-            props: HashMap::new(),
-            ordered_keys: Vec::new(),
-        },
-    };
-    let len = data.ordered_keys.len() as f64;
-    let obj = install_host_data_object(vm, vm.object_proto(), data)?;
-    define_readonly_prop(vm, obj, "length", js_num(len))?;
-    define_method(
-        vm,
-        obj,
-        "getPropertyValue",
-        Box::new(computed_get_property_value),
-    )?;
-    define_method(vm, obj, "item", Box::new(computed_item))?;
-    define_method(vm, obj, "setProperty", Box::new(console_noop))?;
-    define_method(vm, obj, "removeProperty", Box::new(empty_str))?;
-    let handler = alloc_object(vm)?;
-    define_method(vm, handler, "get", Box::new(computed_proxy_get))?;
-    define_method(vm, handler, "set", Box::new(|_, _, _| Ok(js_bool(false))))?;
-    let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
-        target: JsValue::from_handle(obj),
-        handler: JsValue::from_handle(handler),
-        revoked: false,
-    }))?;
-    Ok(JsValue::from_handle(proxy))
-}
-
-fn empty_str(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    js_str(vm, "")
-}
-
-fn computed_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let target = arg(args, 0);
-    let Some(target_obj) = target.as_handle() else {
-        return Ok(js_undef());
-    };
-    let prop_str = arg_str(vm, args, 1);
-    if matches!(
-        prop_str.as_str(),
-        "getPropertyValue" | "item" | "length" | "setProperty" | "removeProperty"
-    ) {
-        return get_prop(vm, target_obj, &prop_str);
-    }
-    js_str(vm, &lookup_computed_prop(vm, target, &prop_str))
-}
-
-fn computed_get_property_value(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    js_str(vm, &lookup_computed_prop(vm, this, &arg_str(vm, args, 0)))
-}
-
-fn unwrap_computed_target(vm: &Vm, val: JsValue) -> JsValue {
-    if let Some(h) = val.as_handle()
-        && let Some(HeapObject::Proxy(p)) = vm.heap.get(h)
-    {
-        return p.target;
-    }
-    val
-}
-
-fn computed_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let target = unwrap_computed_target(vm, this);
-    let idx = vm.to_number(arg(args, 0));
-    let key = if idx.is_finite() && idx >= 0.0 {
-        get_this_data::<ComputedStyleData>(vm, target)
-            .and_then(|d| d.ordered_keys.get(idx as usize))
-            .cloned()
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    js_str(vm, &key)
-}
-
-fn lookup_computed_prop(vm: &Vm, target: JsValue, raw_name: &str) -> String {
-    let actual = unwrap_computed_target(vm, target);
-    let Some(data) = get_this_data::<ComputedStyleData>(vm, actual) else {
-        return String::new();
-    };
-    let key = if raw_name.starts_with("--") {
-        raw_name.to_owned()
-    } else {
-        camel_to_kebab(raw_name)
-    };
-    data.props.get(&key).cloned().unwrap_or_default()
-}
-
-struct ComputedStyleCache {
-    doc_id: Option<u32>,
-    viewport_w: u32,
-    viewport_h: u32,
-    color_scheme: ColorScheme,
-    mutation_epoch: u64,
-    adopted_hash: u64,
-    styles: StyleMap,
-    custom_css_blocks: Vec<String>,
-}
-
-fn hash_adopted_styles(adopted: &[String]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    adopted.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn collect_custom_css_blocks(dom: &SlabDom, adopted: &[String]) -> Vec<String> {
-    const MAX_STYLE_WALK_NODES: usize = 65_536;
-    let mut blocks = Vec::new();
-    let mut stack = vec![dom.document_slot()];
-    let mut visited = 0usize;
-    while let Some(idx) = stack.pop() {
-        if visited >= MAX_STYLE_WALK_NODES {
-            break;
-        }
-        let Some(slot) = dom.get(idx) else {
-            continue;
-        };
-        visited = visited.saturating_add(1);
-        if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
-            let text = dom.text_content(slot.slot_index);
-            if text.contains("--") {
-                blocks.push(text);
-            }
-            continue;
-        }
-        if let Some(sr) = slot.shadow_root {
-            stack.push(sr);
-        }
-        stack.extend(slot.children.iter().rev().copied());
-    }
-    for css in adopted {
-        if css.contains("--") {
-            blocks.push(css.clone());
-        }
-    }
-    blocks
-}
-
-fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedStyleData {
-    let env = current_media_env(vm);
-    let (vw, vh, scheme) = (
-        env.viewport_width.to_bits(),
-        env.viewport_height.to_bits(),
-        env.color_scheme,
-    );
-    let resolved = with_adopted_dom(vm, handle.doc_id, |dom, adopted| {
-        let node = dom.get_checked(handle.slot, handle.generation)?;
-        let mutation_epoch = dom.mutation_epoch();
-        let adopted_hash = hash_adopted_styles(adopted);
-        if let Some(c) = get_vm_data::<ComputedStyleCache>(vm)
-            && c.doc_id == handle.doc_id
-            && c.viewport_w == vw
-            && c.viewport_h == vh
-            && c.color_scheme == scheme
-            && c.mutation_epoch == mutation_epoch
-            && c.adopted_hash == adopted_hash
-        {
-            let style = c.styles.get(&handle.slot)?;
-            let rw = resolve_axis_length(style.width, node.attr("width"), DEFAULT_VIEWPORT_WIDTH);
-            let rh =
-                resolve_axis_length(style.height, node.attr("height"), DEFAULT_VIEWPORT_HEIGHT);
-            let custom = collect_custom_props(dom, handle.slot, &c.custom_css_blocks);
-            return Some((serialize_computed_style(style, rw, rh, custom), None));
-        }
-        let styles = compute_styles_with_media(dom, &env);
-        let custom_css_blocks = collect_custom_css_blocks(dom, adopted);
-        let style = styles.get(&handle.slot)?;
-        let rw = resolve_axis_length(style.width, node.attr("width"), DEFAULT_VIEWPORT_WIDTH);
-        let rh = resolve_axis_length(style.height, node.attr("height"), DEFAULT_VIEWPORT_HEIGHT);
-        let custom = collect_custom_props(dom, handle.slot, &custom_css_blocks);
-        let data = serialize_computed_style(style, rw, rh, custom);
-        let cache = ComputedStyleCache {
-            doc_id: handle.doc_id,
-            viewport_w: vw,
-            viewport_h: vh,
-            color_scheme: scheme,
-            mutation_epoch,
-            adopted_hash,
-            styles,
-            custom_css_blocks,
-        };
-        Some((data, Some(cache)))
-    });
-    match resolved.ok().flatten() {
-        Some((data, maybe_cache)) => {
-            if let Some(cache) = maybe_cache {
-                set_vm_data(vm, cache);
-            }
-            data
-        }
-        None => ComputedStyleData {
-            props: HashMap::new(),
-            ordered_keys: Vec::new(),
-        },
-    }
-}
-
-fn collect_custom_props(
-    dom: &SlabDom,
-    target_slot: u32,
-    css_blocks: &[String],
-) -> Vec<(String, String)> {
-    let mut chain = Vec::new();
-    let (mut cur, mut hops) = (target_slot, 0usize);
-    while cur != NO_NODE && hops < MAX_ANCESTOR_HOPS {
-        chain.push(cur);
-        cur = dom.get(cur).map_or(NO_NODE, |n| n.parent);
-        hops = hops.saturating_add(1);
-    }
-    chain.reverse();
-    let mut map: HashMap<String, String> = HashMap::new();
-    for slot_idx in chain {
-        for css in css_blocks {
-            extract_matching_custom_props(dom, slot_idx, css, &mut map);
-        }
-        if let Some(inline) = dom.get(slot_idx).and_then(|n| n.attr("style")) {
-            extract_custom_decls(inline, &mut map);
-        }
-    }
-    map.into_iter().collect()
-}
-
-fn extract_matching_custom_props(
-    dom: &SlabDom,
-    slot_idx: u32,
-    css: &str,
-    out: &mut HashMap<String, String>,
-) {
-    let mut rest = css;
-    while let Some(open) = rest.find('{') {
-        let selector = rest[..open].trim();
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find('}') else {
-            break;
-        };
-        let body = &after_open[..close];
-        rest = &after_open[close + 1..];
-        if !selector.starts_with('@')
-            && body.contains("--")
-            && let Ok(list) = parse_selector_cached(selector)
-            && selector_list_matches(dom, slot_idx, &list)
-        {
-            extract_custom_decls(body, out);
-        }
-    }
-}
-
-fn extract_custom_decls(body: &str, out: &mut HashMap<String, String>) {
-    for part in body.split(';') {
-        let Some((raw_k, raw_v)) = part.split_once(':') else {
-            continue;
-        };
-        let key = raw_k.trim();
-        if !key.starts_with("--") {
-            continue;
-        }
-        let val = raw_v
-            .trim()
-            .trim_end_matches("!important")
-            .trim_end_matches("!IMPORTANT")
-            .trim();
-        if !val.is_empty() {
-            out.insert(key.to_owned(), val.to_owned());
-        }
-    }
-}
-
-fn serialize_computed_style(
-    s: &ComputedStyle,
-    resolved_width: String,
-    resolved_height: String,
-    custom: Vec<(String, String)>,
-) -> ComputedStyleData {
-    let mut props = HashMap::new();
-    let mut ordered_keys = Vec::new();
-    let mut push = |k: &str, v: String| {
-        ordered_keys.push(k.to_owned());
-        props.insert(k.to_owned(), v);
-    };
-    lookup_box_style_prop(s, resolved_width, resolved_height, &mut push);
-    for (k, v) in [
-        ("margin-top", s.margin.top),
-        ("margin-right", s.margin.right),
-        ("margin-bottom", s.margin.bottom),
-        ("margin-left", s.margin.left),
-        ("padding-top", s.padding.top),
-        ("padding-right", s.padding.right),
-        ("padding-bottom", s.padding.bottom),
-        ("padding-left", s.padding.left),
-        ("border-width", s.border_width),
-        ("border-top-width", s.border_width),
-        ("border-right-width", s.border_width),
-        ("border-bottom-width", s.border_width),
-        ("border-left-width", s.border_width),
-        ("border-radius", s.border_radius),
-        ("gap", s.gap),
-        ("row-gap", s.row_gap),
-        ("column-gap", s.column_gap),
-    ] {
-        push(k, format_px(v));
-    }
-    lookup_flex_grid_style_prop(s, &mut push);
-    for (k, v) in custom {
-        push(&k, v);
-    }
-    ComputedStyleData {
-        props,
-        ordered_keys,
-    }
-}
-
-fn lookup_box_style_prop(
-    s: &ComputedStyle,
-    resolved_width: String,
-    resolved_height: String,
-    push: &mut impl FnMut(&str, String),
-) {
-    push(
-        "display",
-        match s.display {
-            Display::None => "none",
-            Display::Block => "block",
-            Display::Inline => "inline",
-            Display::Flex => "flex",
-            Display::Grid => "grid",
-            Display::Table => "table",
-            Display::TableRow => "table-row",
-            Display::TableCell => "table-cell",
-        }
-        .to_owned(),
-    );
-    push(
-        "visibility",
-        if s.visibility == Visibility::Hidden {
-            "hidden"
-        } else {
-            "visible"
-        }
-        .to_owned(),
-    );
-    push("opacity", format_num(s.opacity));
-    push(
-        "position",
-        match s.position {
-            Position::Static => "static",
-            Position::Relative => "relative",
-            Position::Absolute => "absolute",
-            Position::Fixed => "fixed",
-            Position::Sticky => "sticky",
-        }
-        .to_owned(),
-    );
-    push(
-        "z-index",
-        s.z_index
-            .map_or_else(|| "auto".to_owned(), |z| z.to_string()),
-    );
-    push(
-        "color",
-        s.color
-            .map_or_else(|| "rgb(0, 0, 0)".to_owned(), format_color),
-    );
-    push(
-        "background-color",
-        s.background
-            .map_or_else(|| "rgba(0, 0, 0, 0)".to_owned(), format_color),
-    );
-    push("width", resolved_width);
-    push("height", resolved_height);
-    push("max-width", format_max_length(s.max_width));
-    push("max-height", format_max_length(s.max_height));
-    push("box-sizing", "content-box".to_owned());
-    push("top", format_length(s.top));
-    push("left", format_length(s.left));
-    push("font-size", format_px(s.font_size));
-    push("font-family", s.font_family.clone().unwrap_or_default());
-    push("font-weight", s.font_weight.to_string());
-    push(
-        "font-style",
-        if s.font_italic { "italic" } else { "normal" }.to_owned(),
-    );
-}
-
-fn lookup_flex_grid_style_prop(s: &ComputedStyle, push: &mut impl FnMut(&str, String)) {
-    if let Some(bc) = s.border_color {
-        push("border-color", format_color(bc));
-    }
-    push(
-        "overflow",
-        if s.overflow_hidden {
-            "hidden"
-        } else {
-            "visible"
-        }
-        .to_owned(),
-    );
-    push(
-        "pointer-events",
-        if s.pointer_events_none {
-            "none"
-        } else {
-            "auto"
-        }
-        .to_owned(),
-    );
-    push(
-        "flex-direction",
-        match s.flex_direction {
-            FlexDirection::Row => "row",
-            FlexDirection::Column => "column",
-            FlexDirection::RowReverse => "row-reverse",
-            FlexDirection::ColumnReverse => "column-reverse",
-        }
-        .to_owned(),
-    );
-    push(
-        "flex-wrap",
-        if s.flex_wrap == FlexWrap::Wrap {
-            "wrap"
-        } else {
-            "nowrap"
-        }
-        .to_owned(),
-    );
-    push(
-        "justify-content",
-        match s.justify_content {
-            JustifyContent::FlexStart => "flex-start",
-            JustifyContent::Center => "center",
-            JustifyContent::FlexEnd => "flex-end",
-            JustifyContent::SpaceBetween => "space-between",
-            JustifyContent::SpaceAround => "space-around",
-            JustifyContent::SpaceEvenly => "space-evenly",
-        }
-        .to_owned(),
-    );
-    push("flex-grow", format_num(s.flex_grow));
-    push("flex-shrink", format_num(s.flex_shrink));
-    push(
-        "grid-template-columns",
-        format_grid_tracks(s.grid_template_columns()),
-    );
-    push(
-        "grid-template-rows",
-        format_grid_tracks(s.grid_template_rows()),
-    );
-}
-
-fn format_color(c: Color) -> String {
-    if c.a == 255 {
-        format!("rgb({}, {}, {})", c.r, c.g, c.b)
-    } else {
-        format!(
-            "rgba({}, {}, {}, {})",
-            c.r,
-            c.g,
-            c.b,
-            format_num(f32::from(c.a) / 255.0)
-        )
-    }
-}
-
-fn resolve_axis_length(len: Length, attr_val: Option<&str>, default_px: f64) -> String {
-    match len {
-        Length::Auto => {
-            let px = attr_val
-                .and_then(|raw| raw.trim().trim_end_matches("px").trim().parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(default_px as f32);
-            format_px(px)
-        }
-        other => format_length(other),
-    }
-}
-
-fn format_max_length(l: Length) -> String {
-    match l {
-        Length::Auto => "none".to_owned(),
-        other => format_length(other),
-    }
-}
-
-fn format_length(l: Length) -> String {
-    match l {
-        Length::Auto => "auto".to_owned(),
-        Length::Px(px) => format_px(px),
-        Length::Percent(pct) => format!("{}%", format_num(pct)),
-        Length::Calc { px, pct } => format!("calc({}% + {}px)", format_num(pct), format_num(px)),
-    }
-}
-
-fn format_px(n: f32) -> String {
-    format!("{}px", format_num(n))
-}
-
-fn format_num(n: f32) -> String {
-    if !n.is_finite() {
-        return "0".to_owned();
-    }
-    let rounded = (n * 1000.0).round() / 1000.0;
-    if (rounded - rounded.trunc()).abs() < 1e-6 {
-        format!("{}", rounded as i64)
-    } else {
-        format!("{rounded:.3}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_owned()
-    }
-}
-
-fn format_grid_tracks(tracks: &[GridTrack]) -> String {
-    if tracks.is_empty() {
-        return "none".to_owned();
-    }
-    tracks
-        .iter()
-        .map(|t| match *t {
-            GridTrack::Px(px) => format_px(px),
-            GridTrack::Fr(fr) => format!("{}fr", format_num(fr)),
-            GridTrack::Auto => "auto".to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn camel_to_kebab(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 4);
-    for ch in name.chars() {
-        if ch.is_ascii_uppercase() {
-            out.push('-');
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 /// Property getter for `document.documentElement`.
 pub(crate) fn document_get_document_element(
     vm: &mut Vm,
@@ -752,6 +180,37 @@ pub(crate) fn document_get_document_element(
     }
 }
 
+/// Return `true` when `name` is a valid XML 1.0 Name for `createElement`/`createElementNS`.
+#[must_use]
+pub(crate) fn is_valid_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let valid_start = first.is_ascii_alphabetic()
+        || first == '_'
+        || first == ':'
+        || (first >= '\u{C0}' && !matches!(first, '\u{D7}' | '\u{F7}'));
+    if !valid_start {
+        return false;
+    }
+    chars.all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | '.' | ':')
+            || (c >= '\u{B7}' && !matches!(c, '\u{D7}' | '\u{F7}'))
+    })
+}
+
+/// Return `true` when `this` has one or more child nodes.
+pub(crate) fn node_has_child_nodes(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let has = crate::js::element::with_live_node(vm, this, |_, _, n| !n.children.is_empty())?;
+    Ok(crate::js::ecmar_rt::js_bool(has))
+}
+
 /// Implementation of `document.createElementNS(namespace, qualifiedName)`.
 pub(crate) fn document_create_element_ns(
     vm: &mut Vm,
@@ -760,19 +219,54 @@ pub(crate) fn document_create_element_ns(
 ) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let ns_uri = match args.first().copied() {
+        Some(v) if !v.is_nullish() => {
+            let s = vm.format_value(v);
+            check_string_limit(&s, max_bytes, "namespaceURI")?;
+            (!s.is_empty()).then_some(s)
+        }
+        _ => None,
+    };
     let raw_tag = arg_str(vm, args, 1);
     check_string_limit(&raw_tag, max_bytes, "tagName")?;
-    let local_name = raw_tag
-        .split_once(':')
-        .map_or(raw_tag.as_str(), |(_, local)| local);
+    if raw_tag.is_empty() || !is_valid_xml_name(&raw_tag) {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "invalid qualifiedName",
+        ));
+    }
+    if raw_tag.starts_with(':') || raw_tag.ends_with(':') || raw_tag.matches(':').count() > 1 {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "NamespaceError",
+            "invalid QName",
+        ));
+    }
+    let (prefix, local_name) = match raw_tag.split_once(':') {
+        Some((p, l)) => (Some(p), l),
+        None => (None, raw_tag.as_str()),
+    };
+    if prefix.is_some() && ns_uri.is_none() {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "NamespaceError",
+            "prefix requires a non-null namespaceURI",
+        ));
+    }
+    let stored_tag = if prefix.is_some() {
+        raw_tag.clone()
+    } else {
+        local_name.to_ascii_lowercase()
+    };
     let handle = with_doc_dom(vm, doc_id, |state| {
-        let slot = state.dom.alloc_slot(
-            NodeKind::Element {
-                tag: local_name.to_ascii_lowercase(),
-            },
-            Vec::new(),
-        );
+        let slot = state
+            .dom
+            .alloc_slot(NodeKind::Element { tag: stored_tag }, Vec::new());
         let generation = state.dom.get(slot).map_or(0, |n| n.generation);
+        state
+            .element_namespaces
+            .insert((doc_id, slot, generation), ns_uri);
         state.dom_mutated = true;
         ElementHandle {
             slot,
@@ -780,5 +274,259 @@ pub(crate) fn document_create_element_ns(
             doc_id,
         }
     })?;
-    Ok(JsValue::from_handle(make_element_object(handle, vm)?))
+    let obj = make_element_object(handle, vm)?;
+    let local_val = crate::js::ecmar_rt::js_str(vm, local_name)?;
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, obj, "localName", local_val);
+    let prefix_val = match prefix {
+        Some(p) => crate::js::ecmar_rt::js_str(vm, p)?,
+        None => js_null(),
+    };
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, obj, "prefix", prefix_val);
+    Ok(JsValue::from_handle(obj))
+}
+
+fn ensure_write_target(dom: &mut SlabDom) -> (u32, bool) {
+    if let Some(body) = find_body_slot_fast(dom) {
+        return (body, false);
+    }
+    let doc_slot = dom.document_slot();
+    let html_slot = dom.get(doc_slot).and_then(|doc| {
+        doc.children.iter().copied().find(|&c| {
+            dom.get(c)
+                .and_then(|n| n.tag())
+                .is_some_and(|t| t.eq_ignore_ascii_case("html"))
+        })
+    });
+    if let Some(html) = html_slot {
+        let body = dom.alloc_slot(
+            NodeKind::Element {
+                tag: "body".to_owned(),
+            },
+            Vec::new(),
+        );
+        dom.append_child(html, body);
+        return (body, true);
+    }
+    (doc_slot, false)
+}
+
+fn document_write_impl(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    append_newline: bool,
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let (max_bytes, at_limit) = with_bridge(vm, |state| {
+        (
+            state.limits.max_string_bytes,
+            state.created_elements >= state.limits.max_created_elements,
+        )
+    })?;
+    let mut html = String::new();
+    for &arg_val in args {
+        let part = vm.format_value(arg_val);
+        if html.len().saturating_add(part.len()) > max_bytes {
+            return Err(range_error(&format!(
+                "document.write exceeded maximum length of {max_bytes} bytes"
+            )));
+        }
+        html.push_str(&part);
+    }
+    if append_newline {
+        if html.len().saturating_add(1) > max_bytes {
+            return Err(range_error(&format!(
+                "document.write exceeded maximum length of {max_bytes} bytes"
+            )));
+        }
+        html.push('\n');
+    }
+    if html.is_empty() {
+        return Ok(js_undef());
+    }
+    if at_limit {
+        return Err(range_error("document.write limit exceeded"));
+    }
+    let is_plain_text = !html.contains('<') && !html.contains('&');
+    with_doc_dom(vm, doc_id, |state| {
+        let (target_slot, created_body) = ensure_write_target(&mut state.dom);
+        if created_body {
+            state.created_elements = state.created_elements.saturating_add(1);
+        }
+        if is_plain_text {
+            let txt = state.dom.alloc_slot(NodeKind::Text(html), Vec::new());
+            state.dom.append_child(target_slot, txt);
+            state.created_elements = state.created_elements.saturating_add(1);
+        } else {
+            let nodes = state
+                .dom
+                .parse_html_fragment_into(target_slot, "body", &html);
+            state.created_elements = state.created_elements.saturating_add(nodes.len());
+        }
+        state.dom_mutated = true;
+    })?;
+    Ok(js_undef())
+}
+
+/// Implementation of `document.write(...args)`.
+pub(crate) fn document_write(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    document_write_impl(vm, this, args, false)
+}
+
+/// Implementation of `document.writeln(...args)`.
+pub(crate) fn document_writeln(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    document_write_impl(vm, this, args, true)
+}
+
+/// Implementation of `document.open()`.
+pub(crate) fn document_open(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let removed_iframes = with_doc_dom(vm, doc_id, |state| {
+        let target = find_body_slot_fast(&state.dom).unwrap_or_else(|| state.dom.document_slot());
+        let existing_children = state.dom.clear_children(target);
+        let iframes = if !state.child_frames.is_empty() && !existing_children.is_empty() {
+            crate::js::iframe_globals::collect_removed_iframes(&state.dom, &existing_children)
+        } else {
+            Vec::new()
+        };
+        if !existing_children.is_empty() {
+            reclaim_unwrapped_subtrees(vm, &mut state.dom, doc_id, &existing_children);
+        }
+        state.dom_mutated = true;
+        iframes
+    })?;
+    if !removed_iframes.is_empty() {
+        crate::js::iframe_globals::cleanup_removed_iframes(vm, doc_id, &removed_iframes);
+    }
+    Ok(this)
+}
+
+/// Implementation of `document.close()`.
+pub(crate) fn document_close(
+    _vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    Ok(js_undef())
+}
+
+/// Native `document.elementFromPoint(x, y)`.
+pub(crate) fn document_element_from_point(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let found = with_doc_dom(vm, doc_id, |state| {
+        state
+            .dom
+            .iter_slots()
+            .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
+            .map(|s| crate::js::element::ElementHandle {
+                slot: s.slot_index,
+                generation: s.generation,
+                doc_id,
+            })
+    })?;
+    match found {
+        Some(h) => Ok(JsValue::from_handle(
+            crate::js::element::make_element_object(h, vm)?,
+        )),
+        None => Ok(crate::js::ecmar_rt::js_null()),
+    }
+}
+
+/// Native `document.title` getter.
+pub(crate) fn document_get_title(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let title = crate::js::iframe::with_target_dom(vm, doc_id, |dom, _, _| {
+        crate::js::dom_bridge::find_title_slot_fast(dom)
+            .map_or_else(String::new, |s| dom.text_content(s))
+    })?;
+    crate::js::ecmar_rt::js_str(vm, &title)
+}
+
+/// Native `document.title` setter.
+pub(crate) fn document_set_title(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let title = crate::js::ecmar_rt::arg_str(vm, args, 0);
+    let max_string_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&title, max_string_bytes, "document.title")?;
+    crate::js::iframe::with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
+        let title_handle = crate::js::dom_bridge::find_title_slot_fast(dom)
+            .and_then(|slot| crate::js::web_apis::slot_to_handle(dom, slot, doc_id));
+        if let Some(handle) = title_handle
+            && crate::js::element::set_text_content(dom, handle, title)
+        {
+            *mutated = true;
+        }
+    })?;
+    Ok(JsValue::undefined())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::realm::FrameJsRealm;
+
+    #[test]
+    fn document_write_writeln_open_close_on_main_and_created_documents() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><p id="old">old</p></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let logs = realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var opened = document.open() === document;
+                var afterOpen = document.getElementById("old") === null;
+                document.write('<div id="w">hello</div>');
+                document.writeln('<span>line</span>');
+                var closed = document.close() === undefined;
+                var mainW = document.getElementById("w").textContent;
+                var mainSpan = document.getElementsByTagName("span")[0].textContent;
+                var mainHasNl = document.body.lastChild.nodeValue === "\n";
+
+                var sub = document.implementation.createHTMLDocument("Sub");
+                var subOpened = sub.open() === sub;
+                sub.write('<div id="w">sub-hello</div>');
+                sub.writeln('<span>sub-line</span>');
+                var subClosed = sub.close() === undefined;
+                var subW = sub.getElementById("w").textContent;
+                var subSpan = sub.getElementsByTagName("span")[0].textContent;
+                var subHasNl = sub.body.lastChild.nodeValue === "\n";
+
+                console.log([
+                    opened, afterOpen, closed, mainW, mainSpan, mainHasNl,
+                    subOpened, subClosed, subW, subSpan, subHasNl
+                ].join("|"));
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval document.write suite");
+        assert_eq!(
+            logs.console_logs,
+            vec!["true|true|true|hello|line|true|true|true|sub-hello|sub-line|true"]
+        );
+        assert!(logs.dom_mutated);
+    }
 }

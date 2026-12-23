@@ -11,8 +11,11 @@ mod cli_bridge;
 mod compat_sidecar;
 mod control;
 mod cosmetic;
+mod crash_store;
+mod downloads;
 mod error;
 mod frame_tree;
+mod geolocation;
 mod har;
 mod lifecycle;
 mod link_router;
@@ -35,6 +38,8 @@ mod spawn;
 #[cfg(unix)]
 mod supervisor;
 mod updater;
+mod updater_client;
+mod updater_extract;
 mod validity;
 mod vault;
 #[cfg(target_os = "linux")]
@@ -46,6 +51,7 @@ pub use adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, InProcessTestAdapter, InputResult,
     NavigatedState, SettledState, WatermarkState,
 };
+pub use axp_browser_store::{BrowserStore, StoredTabRecord, UndoEntry};
 pub use backend_router::{
     BackendUsageMetrics, CompatOptInResult, EngineBackendRouter, MAX_CAPABILITY_LOG_ENTRIES,
 };
@@ -78,8 +84,21 @@ pub use control::{
     TakeoverPhase, host_protocol_version,
 };
 pub use cosmetic::cosmetic_rules_for_url;
+pub use crash_store::{
+    CRASH_DEDUP_WINDOW_SECS, CrashStore, MAX_CRASH_REPORT_BYTES, MAX_CRASH_REPORTS, submit_report,
+};
+pub use downloads::{
+    DEFAULT_MAX_DOWNLOAD_BYTES, DownloadManager, DownloadManagerConfig, DownloadStore,
+    MAX_DOWNLOAD_HISTORY_ENTRIES, StoredDownload, allocate_unique_part_path,
+    apply_best_effort_quarantine, resolve_default_download_dir,
+};
 pub use error::HostError;
 pub use frame_tree::{FrameEntry, FrameTree, RectF32};
+pub use geolocation::{
+    DEFAULT_PERMISSION_PROMPT_TIMEOUT, DisabledProvider, GeolocationError, GeolocationErrorCode,
+    GeolocationPosition, GeolocationProvider, MockGeolocationProvider, PermissionPromptCoordinator,
+    PermissionRequestParams,
+};
 pub use har::{MAX_HAR_ENTRIES, export_har_1_2};
 pub use lifecycle::{DemotionOutcome, TabLifecycleController, WakeOutcome};
 pub use link_router::{
@@ -90,7 +109,7 @@ pub use link_router::{
 pub use multi_process_adapter::MultiProcessEngine;
 pub use oopif::{OpenerEdge, OpenerOp, OpenerRegistry};
 pub use os_keyring::{FallbackVaultKeyring, KeyringBackend, KeyringManager, OsKeyringBackend};
-pub use permissions::{AgentGrantBroker, SitePermissionBroker};
+pub use permissions::{AgentGrantBroker, SitePermissionBroker, StoredPermission};
 pub use process_pool::{
     BfCacheEntry, CoopCoepGroup, MAX_PROCESS_SLOTS, ProcessSlotId, ProcessSwapOutcome,
     SiteInstanceKey, SiteProcessPool,
@@ -123,12 +142,19 @@ pub use socket_adapter::{
 };
 #[cfg(unix)]
 pub use spawn::{
-    ChildRendererConfig, ChildRendererHandle, DEFAULT_RENDERER_BUILD_ID, spawn_renderer_child,
+    ChildExitStatus, ChildRendererConfig, ChildRendererHandle, DEFAULT_RENDERER_BUILD_ID,
+    spawn_renderer_child,
 };
 #[cfg(unix)]
 pub use supervisor::SupervisedRenderer;
 pub use updater::{
-    UpdateManifest, canonical_manifest_payload, verify_artifact_sha256, verify_update_manifest,
+    RELEASE_PUBLIC_KEYS, SemVer, UpdateManifest, canonical_manifest_payload, is_newer_version,
+    parse_semver, verify_artifact_sha256, verify_manifest_with_keyring, verify_update_manifest,
+};
+pub use updater_client::{UpdateClient, UpdateClientConfig};
+pub use updater_extract::{
+    MAX_UNPACKED_BYTES, MAX_UNPACKED_FILES, apply_staged_binary, extract_tar_gz_safe,
+    extract_zip_safe,
 };
 pub use validity::{MAX_VALIDITY_NODES, NO_PARENT, NodeValidityTable, ValidityEntry};
 pub use vault::{CredentialVault, VaultSecret, derive_key_pbkdf2};

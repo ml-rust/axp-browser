@@ -5,30 +5,32 @@ use std::collections::HashMap;
 
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
-use crate::dom::{NO_NODE, NodeKind};
+use crate::dom::NO_NODE;
 use crate::error::CoreEngineError;
 use crate::js::backend::WatchdogTimer;
-use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_bridge::with_bridge;
 use crate::js::dom_ranges::build_dom_rect;
 pub(crate) use crate::js::dom_ranges::{
     document_create_document_fragment, document_create_range, document_create_tree_walker,
-    document_element_from_point,
 };
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop,
-    get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object, js_null, js_num, js_str,
-    js_undef, range_error, set_prop, set_vm_data, type_error,
+    alloc_array, alloc_object, arg, define_method, define_readonly_prop, get_prop, get_this_data,
+    get_vm_data, get_vm_data_mut, install_host_data_object, js_null, js_num, js_str, js_undef,
+    range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
-use crate::js::events::dispatch_event_on_handle;
-use crate::js::iframe::with_doc_dom;
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
+use crate::js::iframe::{with_doc_dom, with_target_dom};
+pub(crate) use crate::js::observer_proto::{
+    element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
+    element_get_tag_name, element_set_id, element_submit,
+};
 
-const MAX_CHILDREN_RESULTS: usize = 4_096;
-const MAX_SUBMITTED_FORMS: usize = 64;
 const MAX_PARENT_HOPS: usize = 512;
 const OBSERVER_ROOTS_GLOBAL: &str = "__axp_observer_roots";
+const OBSERVER_PROTO_GLOBAL: &str = "__axp_proto_mutation_observer";
 const RESIZE_QUEUE_GLOBAL: &str = "__axp_resize_observer_queue";
 
 /// Recorded DOM mutation delivered to matching [`ObserverEntry`] instances.
@@ -45,6 +47,7 @@ pub(crate) struct MutationRecordData {
 #[derive(Clone)]
 pub(crate) struct ObserverEntry {
     pub(crate) id: u64,
+    pub(crate) owner_doc_id: Option<u32>,
     pub(crate) callback: JsValue,
     pub(crate) active: bool,
     pub(crate) target: Option<ElementHandle>,
@@ -57,20 +60,22 @@ pub(crate) struct ObserverEntry {
 #[derive(Default)]
 struct ObserverGcRoots {
     callbacks: HashMap<u64, JsValue>,
+    wrappers: HashMap<u64, Handle>,
 }
 
 impl HostData for ObserverGcRoots {
     fn as_any(&self) -> &dyn Any {
         self
     }
-
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
-
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         for &cb in self.callbacks.values() {
             visitor(cb);
+        }
+        for &w in self.wrappers.values() {
+            visitor(JsValue::from_handle(w));
         }
     }
 }
@@ -80,6 +85,7 @@ impl HostData for ObserverGcRoots {
 pub(crate) struct ObserverStore {
     pub(crate) entries: Vec<ObserverEntry>,
     gc_root: Option<Handle>,
+    proto: Option<Handle>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +97,6 @@ impl HostData for ObserverHandle {
     fn as_any(&self) -> &dyn Any {
         self
     }
-
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
@@ -121,19 +126,46 @@ fn is_callable(val: JsValue) -> bool {
 
 /// Register the `MutationObserver` constructor on globals and `window`.
 pub(crate) fn install_mutation_observer(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    set_vm_data(vm, ObserverStore::default());
-    let (ctor, _proto) = vm.create_constructor(Box::new(mutation_observer_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(mutation_observer_ctor))?;
+    define_method(vm, proto, "observe", Box::new(observer_observe))?;
+    define_method(vm, proto, "disconnect", Box::new(observer_disconnect))?;
+    define_method(vm, proto, "takeRecords", Box::new(observer_take_records))?;
+    vm.set_global(OBSERVER_PROTO_GLOBAL, JsValue::from_handle(proto));
+    set_vm_data(
+        vm,
+        ObserverStore {
+            proto: Some(proto),
+            ..ObserverStore::default()
+        },
+    );
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "MutationObserver", val)?;
     vm.set_global("MutationObserver", val);
     Ok(())
 }
 
-fn build_observer_object(vm: &mut Vm, id: u64) -> EcmaResult<Handle> {
-    let obj = install_host_data_object(vm, vm.object_proto(), ObserverHandle { id })?;
-    define_method(vm, obj, "observe", Box::new(observer_observe))?;
-    define_method(vm, obj, "disconnect", Box::new(observer_disconnect))?;
-    define_method(vm, obj, "takeRecords", Box::new(observer_take_records))?;
+fn get_or_build_observer_object(vm: &mut Vm, id: u64) -> EcmaResult<Handle> {
+    let (root, proto) = get_vm_data::<ObserverStore>(vm)
+        .map(|s| (s.gc_root, s.proto))
+        .unwrap_or((None, None));
+    if let Some(root) = root
+        && let Some(roots) = vm.host_data::<ObserverGcRoots>(root)
+        && let Some(&cached) = roots.wrappers.get(&id)
+    {
+        return Ok(cached);
+    }
+    let obj = install_host_data_object(
+        vm,
+        proto.or_else(|| vm.object_proto()),
+        ObserverHandle { id },
+    )?;
+    let root = match root {
+        Some(r) => r,
+        None => ensure_observer_gc_root(vm)?,
+    };
+    if let Some(roots) = vm.host_data_mut::<ObserverGcRoots>(root) {
+        roots.wrappers.insert(id, obj);
+    }
     Ok(obj)
 }
 
@@ -166,8 +198,8 @@ pub(crate) fn install_resize_observer(vm: &mut Vm, window: Handle) -> EcmaResult
 
 /// Measure an element's width/height from attributes (falling back to viewport for `html`/`body`).
 pub(crate) fn measure_element_box(vm: &Vm, handle: &ElementHandle) -> (f64, f64) {
-    with_doc_dom(vm, handle.doc_id, |state| {
-        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+    with_target_dom(vm, handle.doc_id, |dom, _, _| {
+        let Some(node) = dom.get_checked(handle.slot, handle.generation) else {
             return (0.0, 0.0);
         };
         let is_vp = node
@@ -197,11 +229,9 @@ impl HostData for ResizeObsState {
     fn as_any(&self) -> &dyn Any {
         self
     }
-
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
-
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         visitor(self.callback);
     }
@@ -216,11 +246,9 @@ impl HostData for ResizeObserverQueue {
     fn as_any(&self) -> &dyn Any {
         self
     }
-
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
-
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         for (obs, _) in &self.entries {
             visitor(*obs);
@@ -262,18 +290,26 @@ fn deliver_next_resize_observer(
     let Some((observer, target)) = next else {
         return Ok(js_undef());
     };
-    let cb = {
-        let Some(st) = get_this_data::<ResizeObsState>(vm, observer) else {
-            return Ok(js_undef());
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, observer);
+    let res = (|| -> EcmaResult<()> {
+        let cb = {
+            let Some(st) = get_this_data::<ResizeObsState>(vm, observer) else {
+                return Ok(());
+            };
+            if !st.targets.borrow().contains(&target) {
+                return Ok(());
+            }
+            st.callback
         };
-        if !st.targets.borrow().contains(&target) {
-            return Ok(js_undef());
-        }
-        st.callback
-    };
-    let entry = build_resize_entry(vm, target)?;
-    let arr = alloc_array(vm, vec![entry])?;
-    let _ = vm.call_value(cb, observer, &[JsValue::from_handle(arr), observer])?;
+        push_gc_root(vm, cb);
+        let entry = build_resize_entry(vm, target)?;
+        let arr = alloc_array(vm, vec![entry])?;
+        let _ = vm.call_value(cb, observer, &[JsValue::from_handle(arr), observer])?;
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    res?;
     Ok(js_undef())
 }
 
@@ -293,17 +329,18 @@ fn resize_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     Ok(JsValue::from_handle(obj))
 }
 
+fn build_size_box(vm: &mut Vm, w: f64, h: f64) -> EcmaResult<Handle> {
+    let b = alloc_object(vm)?;
+    define_readonly_prop(vm, b, "inlineSize", js_num(w))?;
+    define_readonly_prop(vm, b, "blockSize", js_num(h))?;
+    alloc_array(vm, vec![JsValue::from_handle(b)])
+}
+
 fn build_resize_entry(vm: &mut Vm, target: ElementHandle) -> EcmaResult<JsValue> {
     let (w, h) = measure_element_box(vm, &target);
     let content_rect = build_dom_rect(vm, 0.0, 0.0, w, h)?;
-    let border_box = alloc_object(vm)?;
-    define_readonly_prop(vm, border_box, "inlineSize", js_num(w))?;
-    define_readonly_prop(vm, border_box, "blockSize", js_num(h))?;
-    let content_box = alloc_object(vm)?;
-    define_readonly_prop(vm, content_box, "inlineSize", js_num(w))?;
-    define_readonly_prop(vm, content_box, "blockSize", js_num(h))?;
-    let b_arr = alloc_array(vm, vec![JsValue::from_handle(border_box)])?;
-    let c_arr = alloc_array(vm, vec![JsValue::from_handle(content_box)])?;
+    let b_arr = build_size_box(vm, w, h)?;
+    let c_arr = build_size_box(vm, w, h)?;
     let entry = alloc_object(vm)?;
     let t_val = JsValue::from_handle(make_element_object(target, vm)?);
     define_readonly_prop(vm, entry, "target", t_val)?;
@@ -359,10 +396,10 @@ fn mutation_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
     if !is_callable(callback) {
         return Err(type_error("MutationObserver requires a callable callback"));
     }
-    let (id, max_observers) = with_bridge(vm, |state| {
+    let (id, max_observers, owner_doc_id) = with_bridge(vm, |state| {
         let next = state.next_observer_id;
         state.next_observer_id = state.next_observer_id.saturating_add(1);
-        (next, state.limits.max_observers)
+        (next, state.limits.max_observers, state.active_doc)
     })?;
     let root = ensure_observer_gc_root(vm)?;
     let store = get_vm_data_mut::<ObserverStore>(vm)
@@ -372,6 +409,7 @@ fn mutation_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
     }
     store.entries.push(ObserverEntry {
         id,
+        owner_doc_id,
         callback,
         active: false,
         target: None,
@@ -383,7 +421,7 @@ fn mutation_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
     if let Some(roots) = vm.host_data_mut::<ObserverGcRoots>(root) {
         roots.callbacks.insert(id, callback);
     }
-    Ok(JsValue::from_handle(build_observer_object(vm, id)?))
+    Ok(JsValue::from_handle(get_or_build_observer_object(vm, id)?))
 }
 
 fn read_observer_id(vm: &Vm, this: JsValue) -> Option<u64> {
@@ -426,42 +464,97 @@ fn observer_disconnect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         && let Some(roots) = vm.host_data_mut::<ObserverGcRoots>(root)
     {
         roots.callbacks.remove(&id);
+        roots.wrappers.remove(&id);
     }
     Ok(js_undef())
 }
 
+/// Remove `MutationObserver` entries targeting child iframe `doc_id` and evict their GC roots.
+pub(crate) fn remove_doc_observers(vm: &mut Vm, doc_id: u32) {
+    let (removed_ids, gc_root) = {
+        let Some(store) = get_vm_data_mut::<ObserverStore>(vm) else {
+            return;
+        };
+        let mut removed = Vec::new();
+        store.entries.retain(|entry| {
+            let drop = entry.owner_doc_id == Some(doc_id)
+                || entry
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| t.doc_id == Some(doc_id));
+            if drop {
+                removed.push(entry.id);
+            }
+            !drop
+        });
+        (removed, store.gc_root)
+    };
+    if !removed_ids.is_empty()
+        && let Some(root) = gc_root
+        && let Some(roots) = vm.host_data_mut::<ObserverGcRoots>(root)
+    {
+        for id in removed_ids {
+            roots.callbacks.remove(&id);
+            roots.wrappers.remove(&id);
+        }
+    }
+    if let Some(root) = get_vm_data::<ResizeQueueRoot>(vm).map(|r| r.0)
+        && let Some(queue) = vm.host_data_mut::<ResizeObserverQueue>(root)
+    {
+        queue
+            .entries
+            .retain(|(_, target)| target.doc_id != Some(doc_id));
+    }
+}
+
+fn record_kind_matches(entry: &ObserverEntry, record_type: &str) -> bool {
+    match record_type {
+        "childList" => entry.child_list,
+        "attributes" => entry.attributes,
+        _ => false,
+    }
+}
+
 /// Queue a mutation record into all matching active observers.
 pub(crate) fn record_mutation(vm: &mut Vm, record: MutationRecordData) {
-    let has_matching_observer = get_vm_data::<ObserverStore>(vm).is_some_and(|store| {
-        store.entries.iter().any(|entry| {
-            entry.active
-                && entry.target.is_some()
-                && match record.record_type {
-                    "childList" => entry.child_list,
-                    "attributes" => entry.attributes,
-                    _ => false,
+    let (has_match, needs_ancestors) =
+        get_vm_data::<ObserverStore>(vm).map_or((false, false), |store| {
+            let (mut any, mut subtree) = (false, false);
+            for entry in &store.entries {
+                if entry.active
+                    && entry.target.is_some()
+                    && record_kind_matches(entry, record.record_type)
+                {
+                    any = true;
+                    if entry.subtree {
+                        subtree = true;
+                        break;
+                    }
                 }
-        })
-    });
-    if !has_matching_observer {
+            }
+            (any, subtree)
+        });
+    if !has_match {
         return;
     }
 
     let Ok((max_records, ancestors)) = with_doc_dom(vm, record.target.doc_id, |state| {
         let mut chain = Vec::new();
-        let mut current = state
-            .dom
-            .get(record.target.slot)
-            .map_or(NO_NODE, |s| s.parent);
-        let mut hops = 0usize;
-        while current != NO_NODE && hops < MAX_PARENT_HOPS {
-            if let Some(slot) = state.dom.get(current) {
-                chain.push((current, slot.generation));
-                current = slot.parent;
-            } else {
-                break;
+        if needs_ancestors {
+            let mut current = state
+                .dom
+                .get(record.target.slot)
+                .map_or(NO_NODE, |s| s.parent);
+            let mut hops = 0usize;
+            while current != NO_NODE && hops < MAX_PARENT_HOPS {
+                if let Some(slot) = state.dom.get(current) {
+                    chain.push((current, slot.generation));
+                    current = slot.parent;
+                } else {
+                    break;
+                }
+                hops = hops.saturating_add(1);
             }
-            hops = hops.saturating_add(1);
         }
         (state.limits.max_mutation_records, chain)
     }) else {
@@ -472,23 +565,18 @@ pub(crate) fn record_mutation(vm: &mut Vm, record: MutationRecordData) {
         return;
     };
     for entry in &mut store.entries {
-        if !entry.active || entry.records.len() >= max_records {
-            continue;
-        }
-        let kind_matches = match record.record_type {
-            "childList" => entry.child_list,
-            "attributes" => entry.attributes,
-            _ => false,
-        };
-        if !kind_matches {
+        if !entry.active
+            || entry.records.len() >= max_records
+            || !record_kind_matches(entry, record.record_type)
+        {
             continue;
         }
         let Some(ref target) = entry.target else {
             continue;
         };
-        let target_matches = *target == record.target
-            || (entry.subtree && ancestors.contains(&(target.slot, target.generation)));
-        if target_matches {
+        if *target == record.target
+            || (entry.subtree && ancestors.contains(&(target.slot, target.generation)))
+        {
             entry.records.push(record.clone());
         }
     }
@@ -504,15 +592,19 @@ pub(crate) fn has_active_child_list_observer(vm: &Vm) -> bool {
     })
 }
 
-/// Record an `"attributes"` mutation for `attr_name` on `target`.
-pub(crate) fn record_attribute_mutation(vm: &mut Vm, target: ElementHandle, attr_name: &str) {
-    let has_attr_observer = get_vm_data::<ObserverStore>(vm).is_some_and(|store| {
+/// Return whether any active `MutationObserver` is watching `"attributes"` records.
+pub(crate) fn has_active_attribute_observer(vm: &Vm) -> bool {
+    get_vm_data::<ObserverStore>(vm).is_some_and(|store| {
         store
             .entries
             .iter()
             .any(|entry| entry.active && entry.attributes && entry.target.is_some())
-    });
-    if !has_attr_observer {
+    })
+}
+
+/// Record an `"attributes"` mutation for `attr_name` on `target`.
+pub(crate) fn record_attribute_mutation(vm: &mut Vm, target: ElementHandle, attr_name: &str) {
+    if !has_active_attribute_observer(vm) {
         return;
     }
     record_mutation(
@@ -602,191 +694,25 @@ pub(crate) fn drain_mutation_observers(
             (entry.id, entry.callback, records)
         };
         let (observer_id, callback, records) = pending;
-        let records_val =
-            build_record_array(vm, records).map_err(|e| CoreEngineError::Script(e.to_string()))?;
-        let observer_val = JsValue::from_handle(
-            build_observer_object(vm, observer_id)
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?,
-        );
-        vm.call_value(callback, js_undef(), &[records_val, observer_val])
-            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+        let mark = save_gc_roots(vm);
+        push_gc_root(vm, callback);
+        let res = (|| -> Result<(), CoreEngineError> {
+            let records_val = build_record_array(vm, records)
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            push_gc_root(vm, records_val);
+            let observer_val = JsValue::from_handle(
+                get_or_build_observer_object(vm, observer_id)
+                    .map_err(|e| CoreEngineError::Script(e.to_string()))?,
+            );
+            push_gc_root(vm, observer_val);
+            vm.call_value(callback, js_undef(), &[records_val, observer_val])
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            Ok(())
+        })();
+        restore_gc_roots(vm, mark);
+        res?;
     }
     Ok(())
-}
-
-/// Getter for `el.parentNode`.
-pub(crate) fn element_get_parent_node(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let mut is_doc_parent = false;
-    let parent = with_doc_dom(vm, handle.doc_id, |state| {
-        let node = state.dom.get_checked(handle.slot, handle.generation)?;
-        if node.parent == NO_NODE {
-            return None;
-        }
-        let parent_slot = state.dom.get(node.parent)?;
-        if matches!(parent_slot.kind, NodeKind::Document) {
-            is_doc_parent = true;
-            return None;
-        }
-        Some(ElementHandle {
-            slot: parent_slot.slot_index,
-            generation: parent_slot.generation,
-            doc_id: handle.doc_id,
-        })
-    })?;
-    if is_doc_parent {
-        if let Some(doc_id) = handle.doc_id {
-            let frame_gen =
-                with_bridge(vm, |st| st.child_frames.get(&doc_id).map(|c| c.generation))?
-                    .unwrap_or(0);
-            let doc = crate::js::iframe::get_or_create_child_document(vm, doc_id, frame_gen)?;
-            return Ok(JsValue::from_handle(doc));
-        }
-        return Ok(vm.get_global("document").unwrap_or_else(js_null));
-    }
-    match parent {
-        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-        None => Ok(js_null()),
-    }
-}
-
-/// Getter for `el.children` returning direct element children capped at `4_096`.
-pub(crate) fn element_get_children(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let handles = with_doc_dom(vm, handle.doc_id, |state| {
-        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
-            return Vec::new();
-        };
-        node.children
-            .iter()
-            .filter_map(|&idx| {
-                let child = state.dom.get(idx)?;
-                matches!(child.kind, NodeKind::Element { .. }).then_some(ElementHandle {
-                    slot: child.slot_index,
-                    generation: child.generation,
-                    doc_id: handle.doc_id,
-                })
-            })
-            .take(MAX_CHILDREN_RESULTS)
-            .collect::<Vec<_>>()
-    })?;
-    let mut vals = Vec::with_capacity(handles.len());
-    for child in handles {
-        vals.push(JsValue::from_handle(make_element_object(child, vm)?));
-    }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
-}
-
-/// Getter for `el.firstElementChild`.
-pub(crate) fn element_get_first_element_child(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let first = with_doc_dom(vm, handle.doc_id, |state| {
-        let node = state.dom.get_checked(handle.slot, handle.generation)?;
-        node.children.iter().find_map(|&idx| {
-            let child = state.dom.get(idx)?;
-            matches!(child.kind, NodeKind::Element { .. }).then_some(ElementHandle {
-                slot: child.slot_index,
-                generation: child.generation,
-                doc_id: handle.doc_id,
-            })
-        })
-    })?;
-    match first {
-        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-        None => Ok(js_null()),
-    }
-}
-
-/// Getter for `el.tagName` returning uppercase ASCII tag for elements, `""` otherwise.
-pub(crate) fn element_get_tag_name(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let tag_name = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.tag())
-            .map(str::to_ascii_uppercase)
-            .unwrap_or_default()
-    })?;
-    js_str(vm, &tag_name)
-}
-
-/// Getter for `el.id`.
-pub(crate) fn element_get_id(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let id = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.attr("id"))
-            .unwrap_or_default()
-            .to_owned()
-    })?;
-    js_str(vm, &id)
-}
-
-/// Setter for `el.id`.
-pub(crate) fn element_set_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let value = arg_str(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&value, max_bytes, "id")?;
-    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
-        if handle.slot == state.dom.document_slot() {
-            return Err("HierarchyRequestError: cannot set id on document node");
-        }
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
-            node.set_attr("id", value);
-            state.dom_mutated = true;
-            return Ok(true);
-        }
-        Ok(false)
-    })?;
-    if outcome.map_err(|msg| ecmar::EcmaError::Thrown(msg.to_owned()))? {
-        record_attribute_mutation(vm, handle, "id");
-    }
-    Ok(js_undef())
-}
-
-/// Implementation of `form.submit()`.
-pub(crate) fn element_submit(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let form_key = with_doc_dom(vm, handle.doc_id, |state| {
-        let slot = state.dom.get_checked(handle.slot, handle.generation)?;
-        let id = slot
-            .attr("id")
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("slot:{}", handle.slot));
-        Some(id)
-    })?;
-    let _ = dispatch_event_on_handle(handle, "submit", vm)?;
-    if let Some(key) = form_key {
-        with_bridge(vm, |state| {
-            if state.submitted_forms.len() < MAX_SUBMITTED_FORMS {
-                state.submitted_forms.push(key);
-            }
-        })?;
-    }
-    Ok(js_undef())
 }
 
 #[cfg(test)]

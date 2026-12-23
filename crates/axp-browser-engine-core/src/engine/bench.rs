@@ -1,26 +1,37 @@
 //! Benchmark-mode limits, spec-ordered external/defer/module script execution,
 //! event-loop ticking, CSS-selector clicking, and text querying for [`CoreRenderer`].
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use axp_browser_ipc::{
     MAX_BENCH_SUBRESOURCE_HINTS, MAX_SUBRESOURCE_HINTS, RendererToHost, WireSubresourceHint,
     WireSubresourceKind,
 };
 
-use crate::css::{parse_selector_list_strict, selector_list_matches};
+use crate::css::selector_list_matches;
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
+use crate::js::parse_selector_cached;
 use crate::js::{
-    ImportMap, JsFetchResponse, JsLimits, JsRealmActor, TurnState, parse_static_module_imports,
+    ImportMap, JsLimits, JsRealmActor, TurnState, parse_dynamic_module_imports,
+    parse_static_module_imports,
 };
 
+/// Maximum total external module scripts queued while expanding an ES module graph.
+pub(super) const MAX_MODULE_GRAPH_SCRIPTS: usize = 256;
+
+use super::bench_subresources::{
+    append_missing_module_hints, discover_dynamic_dom_subresources, is_modulepreload_rel,
+    push_inline_data_script,
+};
 use super::frame_state::{
-    FrameState, append_pending_fetch_hints, apply_turn_side_effects, diff_local_storage,
-    normalized_origin,
+    FetchCacheMap, FrameState, append_pending_fetch_hints, apply_turn_side_effects,
+    diff_local_storage, normalized_origin,
 };
 use super::renderer::CoreRenderer;
-use super::subresource_ingest::{has_document_hint, resolve_url_against_base, strip_url_fragment};
+use super::subresource_ingest::resolve_url_against_base;
 
 /// Classification of a `<script>` element for spec-ordered execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,8 +64,27 @@ pub(super) enum PendingScriptEntry {
 pub(super) struct ScriptManifest {
     pub(super) entries: Vec<PendingScriptEntry>,
     pub(super) external_urls: HashSet<String>,
+    pub(super) module_urls: HashSet<String>,
     pub(super) import_map: ImportMap,
     pub(super) has_external: bool,
+    pub(super) has_module_deps: bool,
+}
+
+fn collect_modulepreload_link(
+    manifest: &mut ScriptManifest,
+    slot: &crate::dom::NodeSlot,
+    base_url: &str,
+) {
+    if let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty())
+        && !href
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        && manifest.module_urls.len() < MAX_MODULE_GRAPH_SCRIPTS
+    {
+        manifest
+            .module_urls
+            .insert(resolve_url_against_base(base_url, href));
+    }
 }
 
 /// Collect all `<script>` elements in document tree order, separating inline,
@@ -71,6 +101,12 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
             continue;
         };
         visited = visited.saturating_add(1);
+        if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("link"))
+            && is_modulepreload_rel(slot.attr("rel"))
+        {
+            collect_modulepreload_link(&mut manifest, slot, base_url);
+            continue;
+        }
         if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
             let raw_type = slot.attr("type").map(str::trim).unwrap_or("");
             let is_module = raw_type.eq_ignore_ascii_case("module");
@@ -82,28 +118,40 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
             }
 
             if let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+                if src
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                {
+                    push_inline_data_script(&mut manifest, base_url, src, is_module, is_classic);
+                    continue;
+                }
                 let resolved_url = resolve_url_against_base(base_url, src);
                 if is_module {
                     manifest.has_external = true;
+                    manifest.has_module_deps = true;
                     manifest.external_urls.insert(resolved_url.clone());
+                    manifest.module_urls.insert(resolved_url.clone());
+                    let raw_url = src.to_owned();
                     manifest.entries.push(PendingScriptEntry::ExternalModule {
-                        raw_url: src.to_owned(),
+                        raw_url,
                         resolved_url,
                     });
                 } else if is_classic {
                     manifest.has_external = true;
                     manifest.external_urls.insert(resolved_url.clone());
-                    if is_defer {
-                        manifest.entries.push(PendingScriptEntry::ExternalDefer {
-                            raw_url: src.to_owned(),
+                    let raw_url = src.to_owned();
+                    let entry = if is_defer {
+                        PendingScriptEntry::ExternalDefer {
+                            raw_url,
                             resolved_url,
-                        });
+                        }
                     } else {
-                        manifest.entries.push(PendingScriptEntry::ExternalClassic {
-                            raw_url: src.to_owned(),
+                        PendingScriptEntry::ExternalClassic {
+                            raw_url,
                             resolved_url,
-                        });
-                    }
+                        }
+                    };
+                    manifest.entries.push(entry);
                 }
                 continue;
             }
@@ -113,9 +161,12 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
                 continue;
             }
             if is_importmap {
-                let _ = manifest.import_map.merge_json(&text);
+                let _ = manifest
+                    .import_map
+                    .merge_json_with_base(&text, Some(base_url));
                 manifest.entries.push(PendingScriptEntry::ImportMap(text));
             } else if is_module {
+                collect_inline_module_deps(&mut manifest, base_url, &text);
                 manifest
                     .entries
                     .push(PendingScriptEntry::InlineModule(text));
@@ -137,6 +188,32 @@ pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptMa
         }
     }
     manifest
+}
+
+pub(super) fn collect_inline_module_deps(
+    manifest: &mut ScriptManifest,
+    base_url: &str,
+    source: &str,
+) {
+    for spec in parse_static_module_imports(source) {
+        if manifest.module_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
+            return;
+        }
+        if let Some(resolved) = manifest.import_map.resolve(&spec, Some(base_url)) {
+            manifest.external_urls.insert(resolved.clone());
+            manifest.module_urls.insert(resolved);
+            manifest.has_external = true;
+            manifest.has_module_deps = true;
+        }
+    }
+    for spec in parse_dynamic_module_imports(source) {
+        if manifest.module_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
+            return;
+        }
+        if let Some(resolved) = manifest.import_map.resolve(&spec, Some(base_url)) {
+            manifest.module_urls.insert(resolved);
+        }
+    }
 }
 
 fn is_classic_script_type(raw_type: &str) -> bool {
@@ -167,147 +244,26 @@ pub(super) fn is_tracked_script_url(frame: &FrameState, raw_or_resolved: &str) -
     })
 }
 
-fn should_skip_subresource_src(src: &str, is_iframe: bool) -> bool {
-    let is_data = src
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
-    let is_blob = src
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("blob:"));
-    is_data || (is_iframe && (is_blob || src.eq_ignore_ascii_case("about:blank")))
-}
-
-fn collect_nested_iframe_hints(frame: &mut FrameState, newly_found: &mut Vec<WireSubresourceHint>) {
-    let mut nested = Vec::new();
-    for child in frame.child_frames.values() {
-        for slot in child.dom.iter_slots() {
-            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")) {
-                continue;
-            }
-            let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if should_skip_subresource_src(src, true) {
-                continue;
-            }
-            nested.push((src.to_owned(), resolve_url_against_base(&child.url, src)));
-        }
-    }
-    for (src, resolved) in nested {
-        let no_frag = strip_url_fragment(&resolved);
-        let key = format!("iframe-nested:{no_frag}");
-        let loaded = frame
-            .child_frames
-            .values()
-            .any(|c| c.loaded && strip_url_fragment(&c.url) == no_frag);
-        let pending = frame
-            .pending_iframes
-            .values()
-            .any(|p| strip_url_fragment(&p.resolved_url) == no_frag);
-        let queued = has_document_hint(
-            &frame.pending_tick_subresources,
-            &frame.url,
-            &src,
-            &resolved,
-        ) || has_document_hint(newly_found, &frame.url, &src, &resolved);
-        if !loaded && !pending && !queued && frame.seen_subresource_urls.insert(key) {
-            newly_found.push(WireSubresourceHint::get(
-                WireSubresourceKind::Document,
-                resolved,
-            ));
-        }
-    }
-}
-
-/// Scan the live DOM tree (skipping inert `<template>` subtrees and `<script nomodule>`)
-/// for any newly added `<script src>` or `<iframe src>` elements not yet seen.
-fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hints: usize) {
-    let mut newly_found = Vec::new();
-    let mut stack = vec![frame.dom.document_slot()];
-    let mut visited = 0usize;
-    while let Some(idx) = stack.pop() {
-        if visited >= 200_000 {
-            break;
-        }
-        let Some(slot) = frame.dom.get(idx) else {
-            continue;
-        };
-        visited = visited.saturating_add(1);
-        if slot
-            .tag()
-            .is_some_and(|t| t.eq_ignore_ascii_case("template"))
-        {
-            continue;
-        }
-        if matches!(slot.kind, NodeKind::Element { .. } | NodeKind::Document) {
-            for &child in slot.children.iter().rev() {
-                stack.push(child);
-            }
-        }
-        let Some(tag) = slot.tag() else {
-            continue;
-        };
-        let is_script = tag.eq_ignore_ascii_case("script");
-        let is_iframe = tag.eq_ignore_ascii_case("iframe");
-        if (!is_script && !is_iframe) || (is_script && slot.attr("nomodule").is_some()) {
-            continue;
-        }
-        let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if should_skip_subresource_src(src, is_iframe) {
-            continue;
-        }
-        let resolved = resolve_url_against_base(&frame.url, src);
-        if is_iframe {
-            let no_frag = strip_url_fragment(&resolved);
-            let key = format!("iframe:{}:{}:{no_frag}", slot.slot_index, slot.generation);
-            let loaded = frame.child_frames.get(&slot.slot_index).is_some_and(|c| {
-                c.generation == slot.generation && c.loaded && strip_url_fragment(&c.url) == no_frag
-            });
-            let pending = frame
-                .pending_iframes
-                .get(&slot.slot_index)
-                .is_some_and(|p| {
-                    p.generation == slot.generation
-                        && strip_url_fragment(&p.resolved_url) == no_frag
-                });
-            let queued =
-                has_document_hint(&frame.pending_tick_subresources, &frame.url, src, &resolved)
-                    || has_document_hint(&newly_found, &frame.url, src, &resolved);
-            if !loaded && !pending && !queued && frame.seen_subresource_urls.insert(key) {
-                newly_found.push(WireSubresourceHint::get(
-                    WireSubresourceKind::Document,
-                    src.to_owned(),
-                ));
-            }
-        } else if frame.seen_subresource_urls.insert(resolved) {
-            newly_found.push(WireSubresourceHint::get(
-                WireSubresourceKind::Script,
-                src.to_owned(),
-            ));
-        }
-    }
-    collect_nested_iframe_hints(frame, &mut newly_found);
-    for hint in newly_found {
-        if frame.pending_tick_subresources.len() >= max_hints {
-            break;
-        }
-        frame.pending_tick_subresources.push(hint);
-    }
-}
-
-/// Extract static ES module imports from `source`, resolve against `module_url`,
+/// Extract static and dynamic ES module imports from `source`, resolve against `module_url`,
 /// and queue any un-fetched URLs into `frame.pending_script_urls` and
-/// `frame.pending_tick_subresources`.
+/// `frame.pending_tick_subresources`, bounded by [`MAX_MODULE_GRAPH_SCRIPTS`].
 pub(super) fn queue_module_static_imports(
     frame: &mut FrameState,
     module_url: &str,
     source: &str,
     max_hints: usize,
 ) {
-    let specifiers = parse_static_module_imports(source);
-    for spec in specifiers {
+    let mut specifiers = parse_static_module_imports(source);
+    let static_count = specifiers.len();
+    for dyn_spec in parse_dynamic_module_imports(source) {
+        if !specifiers.contains(&dyn_spec) {
+            specifiers.push(dyn_spec);
+        }
+    }
+    for (idx, spec) in specifiers.into_iter().enumerate() {
+        if frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
+            break;
+        }
         let Some(resolved) = frame.import_map.resolve(&spec, Some(module_url)) else {
             continue;
         };
@@ -316,9 +272,14 @@ pub(super) fn queue_module_static_imports(
         {
             continue;
         }
-        frame.pending_script_urls.insert(resolved.clone());
-        frame.seen_subresource_urls.insert(resolved.clone());
-        if frame.pending_tick_subresources.len() < max_hints {
+        if frame.pending_tick_subresources.len() >= max_hints {
+            break;
+        }
+        if frame.seen_subresource_urls.insert(resolved.clone()) {
+            frame.module_script_urls.insert(resolved.clone());
+            if idx < static_count {
+                frame.pending_script_urls.insert(resolved.clone());
+            }
             frame
                 .pending_tick_subresources
                 .push(WireSubresourceHint::get(
@@ -369,42 +330,45 @@ impl CoreRenderer {
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
 
-        let (pending_timers, pending_raf, pending_fetches) = if frame.js_actor.is_some() {
-            let origin = normalized_origin(&frame.url);
-            let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-            let turn_state = take_turn_state(frame, local_storage);
-            let url = frame.url.clone();
-            let raf_mode = frame.js_raf_mode;
-            let farbling_seed = frame.js_farbling_seed;
-            let module_sources = frame.module_sources.clone();
-            let fetch_cache = self.fetch_cache.clone();
-            let (returned, tick, err) = match frame.js_actor.as_mut() {
-                Some(actor) => actor.tick_frame(
-                    turn_state,
-                    advance_ms,
-                    limits,
-                    Some(url),
-                    fetch_cache,
-                    module_sources,
-                    raf_mode,
-                    farbling_seed,
-                ),
-                None => (turn_state, Default::default(), None),
+        let (pending_timers, pending_raf, pending_fetches, missing_modules) =
+            if frame.js_actor.is_some() {
+                let origin = normalized_origin(&frame.url);
+                let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+                let turn_state = take_turn_state(frame, local_storage);
+                let url = frame.url.clone();
+                let raf_mode = frame.js_raf_mode;
+                let farbling_seed = frame.js_farbling_seed;
+                let module_sources = Arc::clone(&frame.module_sources);
+                let fetch_cache = Arc::clone(&self.fetch_cache);
+                let (returned, tick, err) = match frame.js_actor.as_mut() {
+                    Some(actor) => actor.tick_frame(
+                        turn_state,
+                        advance_ms,
+                        limits,
+                        Some(url),
+                        fetch_cache,
+                        module_sources,
+                        raf_mode,
+                        farbling_seed,
+                    ),
+                    None => (turn_state, Default::default(), None),
+                };
+                restore_turn_state(frame, local_storage, returned);
+                if let Some(error) = err {
+                    frame.last_script_error = Some(error.to_string());
+                }
+                apply_turn_side_effects(frame, &tick.outcome);
+                (
+                    tick.pending_timers,
+                    tick.pending_raf,
+                    tick.outcome.pending_fetches,
+                    tick.outcome.missing_module_urls,
+                )
+            } else {
+                (0, 0, Vec::new(), Vec::new())
             };
-            restore_turn_state(frame, local_storage, returned);
-            if let Some(error) = err {
-                frame.last_script_error = Some(error.to_string());
-            }
-            apply_turn_side_effects(frame, &tick.outcome);
-            (
-                tick.pending_timers,
-                tick.pending_raf,
-                tick.outcome.pending_fetches,
-            )
-        } else {
-            (0, 0, Vec::new())
-        };
 
+        append_missing_module_hints(frame, &missing_modules, max_hints);
         discover_dynamic_dom_subresources(frame, max_hints);
         let mut pending_subresources = std::mem::take(&mut frame.pending_tick_subresources);
         pending_subresources.truncate(max_hints);
@@ -438,8 +402,8 @@ impl CoreRenderer {
         let epoch = frame.document_epoch;
         let raf_mode = frame.js_raf_mode;
         let farbling_seed = frame.js_farbling_seed;
-        let module_sources = frame.module_sources.clone();
-        let fetch_cache = self.fetch_cache.clone();
+        let module_sources = Arc::clone(&frame.module_sources);
+        let fetch_cache = Arc::clone(&self.fetch_cache);
         let actor = frame
             .js_actor
             .get_or_insert_with(|| JsRealmActor::new(epoch));
@@ -458,6 +422,7 @@ impl CoreRenderer {
             frame.last_script_error = Some(error.to_string());
         }
         apply_turn_side_effects(frame, &outcome);
+        append_missing_module_hints(frame, &outcome.missing_module_urls, max_hints);
         discover_dynamic_dom_subresources(frame, max_hints);
         append_pending_fetch_hints(
             &mut frame.pending_tick_subresources,
@@ -480,39 +445,50 @@ impl CoreRenderer {
             .frames
             .get(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let Ok(list) = parse_selector_list_strict(selector) else {
+        let frame_addr = std::ptr::from_ref(frame) as usize;
+        let doc_epoch = frame.document_epoch;
+        let root_epoch = frame.dom.mutation_epoch();
+        if let Some(hit) = QUERY_TEXT_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .get(&(frame_id, selector.to_owned()))
+                .filter(|entry| {
+                    entry.frame_addr == frame_addr
+                        && entry.document_epoch == doc_epoch
+                        && entry.root_epoch == root_epoch
+                })
+                .map(|entry| (entry.found, entry.text.clone()))
+        }) {
+            return Ok(RendererToHost::QuerySelectorTextResult {
+                found: hit.0,
+                text: hit.1,
+            });
+        }
+        let Ok(list) = parse_selector_cached(selector) else {
             return Ok(RendererToHost::QuerySelectorTextResult {
                 found: false,
                 text: None,
             });
         };
-        let mut stack = vec![frame.dom.document_slot()];
-        let mut visited = 0usize;
-        while let Some(idx) = stack.pop() {
-            if visited >= 65_536 {
-                break;
+        let (found, text) = find_selector_text(&frame.dom, &list);
+        QUERY_TEXT_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            let key = (frame_id, selector.to_owned());
+            if map.len() >= MAX_QUERY_TEXT_CACHE_ENTRIES && !map.contains_key(&key) {
+                map.clear();
             }
-            let Some(slot) = frame.dom.get(idx) else {
-                continue;
-            };
-            visited = visited.saturating_add(1);
-            if matches!(slot.kind, NodeKind::Element { .. })
-                && selector_list_matches(&frame.dom, slot.slot_index, &list)
-            {
-                let text = frame.dom.text_content(slot.slot_index).trim().to_owned();
-                return Ok(RendererToHost::QuerySelectorTextResult {
-                    found: true,
-                    text: Some(text),
-                });
-            }
-            for &child in slot.children.iter().rev() {
-                stack.push(child);
-            }
-        }
-        Ok(RendererToHost::QuerySelectorTextResult {
-            found: false,
-            text: None,
-        })
+            map.insert(
+                key,
+                QueryTextCacheEntry {
+                    frame_addr,
+                    document_epoch: doc_epoch,
+                    root_epoch,
+                    found,
+                    text: text.clone(),
+                },
+            );
+        });
+        Ok(RendererToHost::QuerySelectorTextResult { found, text })
     }
 
     /// Execute all pending scripts in spec order once every external script and static
@@ -537,7 +513,7 @@ impl CoreRenderer {
         let origin = normalized_origin(&frame.url);
         let local_storage = self.local_storage_by_origin.entry(origin).or_default();
         let before_storage = local_storage.clone();
-        let fetch_cache = self.fetch_cache.clone();
+        let fetch_cache = Arc::clone(&self.fetch_cache);
 
         run_ordered_script_phases(
             frame,
@@ -557,7 +533,7 @@ fn run_ordered_script_phases(
     entries: &[PendingScriptEntry],
     limits: JsLimits,
     max_hints: usize,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) {
     let mut classic_phase = Vec::new();
@@ -642,14 +618,15 @@ fn eval_classic_step(
     source: &str,
     limits: JsLimits,
     max_hints: usize,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) {
     let epoch = frame.document_epoch;
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
-    let module_sources = frame.module_sources.clone();
+    let module_sources = Arc::clone(&frame.module_sources);
+    let import_map = Arc::clone(&frame.import_map);
     let turn_state = take_turn_state(frame, local_storage);
     let actor = frame
         .js_actor
@@ -659,8 +636,9 @@ fn eval_classic_step(
         source.to_owned(),
         limits,
         Some(url),
-        fetch_cache.clone(),
+        Arc::clone(fetch_cache),
         module_sources,
+        import_map,
         raf_mode,
         farbling_seed,
     );
@@ -677,14 +655,15 @@ fn eval_module_step(
     source: &str,
     limits: JsLimits,
     max_hints: usize,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) {
     let epoch = frame.document_epoch;
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
-    let module_sources = frame.module_sources.clone();
+    let module_sources = Arc::clone(&frame.module_sources);
+    let import_map = Arc::clone(&frame.import_map);
     let turn_state = take_turn_state(frame, local_storage);
     let actor = frame
         .js_actor
@@ -695,8 +674,9 @@ fn eval_module_step(
         source.to_owned(),
         limits,
         Some(url),
-        fetch_cache.clone(),
+        Arc::clone(fetch_cache),
         module_sources,
+        import_map,
         raf_mode,
         farbling_seed,
     );
@@ -711,13 +691,13 @@ fn dispatch_lifecycle_step(
     frame: &mut FrameState,
     limits: JsLimits,
     max_hints: usize,
-    fetch_cache: &HashMap<(String, String, String, String), JsFetchResponse>,
+    fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) {
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
-    let module_sources = frame.module_sources.clone();
+    let module_sources = Arc::clone(&frame.module_sources);
     if frame.js_actor.is_none() {
         return;
     }
@@ -729,7 +709,7 @@ fn dispatch_lifecycle_step(
         turn_state,
         limits,
         Some(url),
-        fetch_cache.clone(),
+        Arc::clone(fetch_cache),
         module_sources,
         raf_mode,
         farbling_seed,
@@ -764,12 +744,52 @@ fn restore_turn_state(
     frame.child_frames = returned.child_frames;
 }
 
+const MAX_QUERY_TEXT_CACHE_ENTRIES: usize = 64;
+
+struct QueryTextCacheEntry {
+    frame_addr: usize,
+    document_epoch: u64,
+    root_epoch: u64,
+    found: bool,
+    text: Option<String>,
+}
+
+thread_local! {
+    static QUERY_TEXT_CACHE: RefCell<HashMap<(u64, String), QueryTextCacheEntry>> =
+        RefCell::new(HashMap::new());
+}
+
+fn find_selector_text(dom: &SlabDom, list: &crate::css::SelectorList) -> (bool, Option<String>) {
+    let mut stack = vec![dom.document_slot()];
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= 65_536 {
+            break;
+        }
+        let Some(slot) = dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if matches!(slot.kind, NodeKind::Element { .. })
+            && selector_list_matches(dom, slot.slot_index, list)
+        {
+            let text = dom.text_content(slot.slot_index).trim().to_owned();
+            return (true, Some(text));
+        }
+        for &child in slot.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    (false, None)
+}
+
 fn finish_turn_outcome(
     frame: &mut FrameState,
     outcome: &crate::js::JsRunOutcome,
     max_hints: usize,
 ) {
     apply_turn_side_effects(frame, outcome);
+    append_missing_module_hints(frame, &outcome.missing_module_urls, max_hints);
     append_pending_fetch_hints(
         &mut frame.pending_tick_subresources,
         &outcome.pending_fetches,

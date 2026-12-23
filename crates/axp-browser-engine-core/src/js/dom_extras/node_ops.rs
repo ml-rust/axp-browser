@@ -4,9 +4,7 @@
 use ecmar::{EcmaResult, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
-use crate::js::dom_bridge::{
-    build_document_object_for, check_string_limit, read_str_arg, with_bridge,
-};
+use crate::js::dom_bridge::{build_document_object_for, check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::ecmar_rt::{
     alloc_array, arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_num, js_str, js_undef,
@@ -15,8 +13,10 @@ use crate::js::ecmar_rt::{
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
-use crate::js::iframe::{ChildFrameDoc, read_doc_id, with_doc_dom};
-use crate::js::web_apis::{find_all_matching, find_first_matching};
+use crate::js::iframe::{ChildFrameDoc, child_window_store_mut, read_doc_id, with_doc_dom};
+use crate::js::web_apis::{
+    SimpleSelector, arg_str_cow, find_all_matching, find_first_matching, slot_to_handle,
+};
 
 const MAX_QUERY_RESULTS: usize = 4_096;
 const MAX_CLONE_DEPTH: usize = 64;
@@ -66,11 +66,22 @@ pub(crate) fn document_get_elements_by_tag_name(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let tag = read_str_arg(vm, args, 0);
+    let tag = arg_str_cow(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&tag, max_bytes, "tag name")?;
     let match_all = tag == "*";
     let handles = with_doc_dom(vm, doc_id, |state| {
+        if !match_all
+            && let Some(indexed) = state.with_dom_index_if_ready(doc_id, |dom, index| {
+                index
+                    .all_simple(SimpleSelector::Tag(tag.as_ref()), MAX_QUERY_RESULTS)
+                    .iter()
+                    .filter_map(|&slot| slot_to_handle(dom, slot, doc_id))
+                    .collect::<Vec<_>>()
+            })
+        {
+            return indexed;
+        }
         find_all_matching(
             &state.dom,
             |slot| match_all || slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(&tag)),
@@ -93,7 +104,7 @@ pub(crate) fn document_get_elements_by_class_name(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let raw = read_str_arg(vm, args, 0);
+    let raw = arg_str_cow(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&raw, max_bytes, "class name")?;
     let wanted: Vec<&str> = raw.split_ascii_whitespace().collect();
@@ -101,6 +112,17 @@ pub(crate) fn document_get_elements_by_class_name(
         return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
     }
     let handles = with_doc_dom(vm, doc_id, |state| {
+        if let [single] = wanted.as_slice()
+            && let Some(indexed) = state.with_dom_index_if_ready(doc_id, |dom, index| {
+                index
+                    .all_simple(SimpleSelector::Class(single), MAX_QUERY_RESULTS)
+                    .iter()
+                    .filter_map(|&slot| slot_to_handle(dom, slot, doc_id))
+                    .collect::<Vec<_>>()
+            })
+        {
+            return indexed;
+        }
         find_all_matching(
             &state.dom,
             |slot| {
@@ -137,7 +159,7 @@ pub(crate) fn document_create_html_document(
         }
         _ => None,
     };
-    let new_doc_id = with_bridge(vm, |state| {
+    let (new_doc_id, owner_doc_id) = with_bridge(vm, |state| {
         let mut id = SYNTHETIC_DOC_ID_BASE;
         while state.child_frames.contains_key(&id) {
             id = id.wrapping_add(1).max(SYNTHETIC_DOC_ID_BASE);
@@ -166,9 +188,105 @@ pub(crate) fn document_create_html_document(
                 write_buf: String::new(),
             },
         );
-        id
+        (id, state.active_doc)
     })?;
+    if let Some(store) = child_window_store_mut(vm) {
+        store.synthetic_doc_owners.insert(new_doc_id, owner_doc_id);
+    }
     let doc = build_document_object_for(vm, Some(new_doc_id))?;
+    Ok(JsValue::from_handle(doc))
+}
+
+/// Implementation of `document.implementation.createDocumentType(name, publicId, systemId)`.
+pub(crate) fn document_create_document_type(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let name = arg_str(vm, args, 0);
+    let public_id = arg_str(vm, args, 1);
+    let system_id = arg_str(vm, args, 2);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&name, max_bytes, "doctype name")?;
+    if !super::window::is_valid_xml_name(&name) {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "invalid doctype name",
+        ));
+    }
+    let dt = crate::js::ecmar_rt::alloc_object(vm)?;
+    let name_val = js_str(vm, &name)?;
+    let pub_val = js_str(vm, &public_id)?;
+    let sys_val = js_str(vm, &system_id)?;
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "name", name_val);
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeName", name_val);
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "publicId", pub_val);
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "systemId", sys_val);
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeType", js_num(10.0));
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeValue", js_null());
+    let _ = crate::js::ecmar_rt::set_prop(vm, dt, "ownerDocument", js_null());
+    Ok(JsValue::from_handle(dt))
+}
+
+/// Implementation of `document.implementation.createDocument(namespaceURI, qualifiedName, doctype)`.
+pub(crate) fn document_create_document(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let qname_raw = arg(args, 1);
+    let qname = if qname_raw.is_nullish() {
+        String::new()
+    } else {
+        let s = vm.format_value(qname_raw);
+        let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+        check_string_limit(&s, max_bytes, "qualifiedName")?;
+        if !s.is_empty() && !super::window::is_valid_xml_name(&s) {
+            return Err(crate::js::ecmar_rt::throw_dom_exception(
+                vm,
+                "InvalidCharacterError",
+                "invalid qualifiedName",
+            ));
+        }
+        s
+    };
+    let doctype_val = if arg(args, 2).is_nullish() {
+        js_null()
+    } else {
+        arg(args, 2)
+    };
+    let (new_doc_id, owner_doc_id) = with_bridge(vm, |state| {
+        let mut id = SYNTHETIC_DOC_ID_BASE;
+        while state.child_frames.contains_key(&id) {
+            id = id.wrapping_add(1).max(SYNTHETIC_DOC_ID_BASE);
+        }
+        let mut dom = SlabDom::new();
+        if !qname.is_empty() {
+            let root = dom.alloc_slot(NodeKind::Element { tag: qname }, Vec::new());
+            let doc_slot = dom.document_slot();
+            dom.append_child(doc_slot, root);
+        }
+        state.child_frames.insert(
+            id,
+            ChildFrameDoc {
+                dom,
+                url: "about:blank".to_owned(),
+                generation: 0,
+                loaded: true,
+                write_buf: String::new(),
+            },
+        );
+        (id, state.active_doc)
+    })?;
+    if let Some(store) = child_window_store_mut(vm) {
+        store.synthetic_doc_owners.insert(new_doc_id, owner_doc_id);
+    }
+    let doc = build_document_object_for(vm, Some(new_doc_id))?;
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, doc, "doctype", doctype_val);
+    if let Some(dt_h) = doctype_val.as_handle() {
+        let _ = crate::js::ecmar_rt::set_prop(vm, dt_h, "ownerDocument", JsValue::from_handle(doc));
+    }
     Ok(JsValue::from_handle(doc))
 }
 
@@ -360,23 +478,27 @@ pub(super) fn el_compare_document_position(
     Ok(js_num(mask))
 }
 
-fn insert_cloned_children(
-    parsed: &SlabDom,
-    top_children: &[u32],
-    dom: &mut SlabDom,
-    target_parent: u32,
-    before: Option<u32>,
-) {
-    for &src_idx in top_children {
-        let prev_len = dom.get(target_parent).map_or(0, |n| n.children.len());
-        super::element::clone_subtree_into(parsed, src_idx, dom, target_parent, 0);
-        if let Some(anchor) = before
-            && let Some(new_slot) = dom
-                .get(target_parent)
-                .and_then(|n| n.children.get(prev_len).copied())
-        {
-            dom.insert_before(target_parent, new_slot, anchor);
+fn adjacent_insert_target(
+    dom: &SlabDom,
+    slot: u32,
+    parent_slot: u32,
+    position: &str,
+) -> Option<(u32, Option<u32>)> {
+    match position {
+        "beforeend" => Some((slot, None)),
+        "afterbegin" => {
+            let first = dom.get(slot).and_then(|n| n.children.first().copied());
+            Some((slot, first))
         }
+        "beforebegin" if parent_slot != NO_NODE => Some((parent_slot, Some(slot))),
+        "afterend" if parent_slot != NO_NODE => {
+            let next = dom.get(parent_slot).and_then(|p| {
+                let pos = p.children.iter().position(|&c| c == slot)?;
+                p.children.get(pos + 1).copied()
+            });
+            Some((parent_slot, next))
+        }
+        _ => None,
     }
 }
 
@@ -397,48 +519,64 @@ pub(super) fn el_insert_adjacent_html(
         ));
     }
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let html = arg_str(vm, args, 1);
+    let html = arg_str_cow(vm, args, 1);
     check_string_limit(&html, max_bytes, "insertAdjacentHTML")?;
+    if html.is_empty() {
+        return Ok(js_undef());
+    }
     with_doc_dom(vm, handle.doc_id, |st| {
         let Some(node) = st.dom.get_checked(handle.slot, handle.generation) else {
             return;
         };
         let parent_slot = node.parent;
-        if matches!(position.as_str(), "beforebegin" | "afterend") && parent_slot == NO_NODE {
-            return;
-        }
-        let parsed =
-            parse_html_chunked(&format!("<!doctype html><html><body>{html}</body></html>"));
-        let Some(body_slot) = parsed
-            .iter_slots()
-            .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
-            .map(|s| s.slot_index)
+        let Some((target_parent, before)) =
+            adjacent_insert_target(&st.dom, handle.slot, parent_slot, position.as_str())
         else {
             return;
         };
-        let top = parsed
-            .get(body_slot)
-            .map_or_else(Vec::new, |b| b.children.clone());
-        match position.as_str() {
-            "beforeend" => insert_cloned_children(&parsed, &top, &mut st.dom, handle.slot, None),
-            "afterbegin" => {
-                let first = st
-                    .dom
-                    .get(handle.slot)
-                    .and_then(|n| n.children.first().copied());
-                insert_cloned_children(&parsed, &top, &mut st.dom, handle.slot, first);
+        if !html.contains('<') && !html.contains('&') {
+            let txt_slot = st
+                .dom
+                .alloc_slot(NodeKind::Text(html.into_owned()), Vec::new());
+            match before {
+                Some(anchor) => {
+                    st.dom.insert_before(target_parent, txt_slot, anchor);
+                }
+                None => st.dom.append_child(target_parent, txt_slot),
             }
-            "beforebegin" => {
-                insert_cloned_children(&parsed, &top, &mut st.dom, parent_slot, Some(handle.slot));
+            st.dom_mutated = true;
+            return;
+        }
+        let mut tag_buf = [0u8; 32];
+        let mut tag_owned = String::new();
+        let context_tag = {
+            let raw = st
+                .dom
+                .get(target_parent)
+                .and_then(|n| n.tag())
+                .unwrap_or("div");
+            if let Some(dst) = tag_buf.get_mut(..raw.len()) {
+                dst.copy_from_slice(raw.as_bytes());
+                std::str::from_utf8(dst).unwrap_or("div")
+            } else {
+                tag_owned.push_str(raw);
+                tag_owned.as_str()
             }
-            "afterend" => {
-                let next = st.dom.get(parent_slot).and_then(|p| {
-                    let pos = p.children.iter().position(|&c| c == handle.slot)?;
-                    p.children.get(pos + 1).copied()
-                });
-                insert_cloned_children(&parsed, &top, &mut st.dom, parent_slot, next);
+        };
+        let parsed = st
+            .dom
+            .parse_html_fragment_into(NO_NODE, context_tag, html.as_ref());
+        match before {
+            Some(anchor) => {
+                for slot in parsed {
+                    st.dom.insert_before(target_parent, slot, anchor);
+                }
             }
-            _ => return,
+            None => {
+                for slot in parsed {
+                    st.dom.append_child(target_parent, slot);
+                }
+            }
         }
         st.dom_mutated = true;
     })?;
@@ -535,6 +673,87 @@ pub(crate) fn element_is_content_editable(
     Ok(js_bool(editable))
 }
 
+/// Implementation of `Node.prototype.normalize()` per the WHATWG DOM spec.
+///
+/// Removes empty `Text` nodes and merges adjacent `Text` sibling nodes into the
+/// first `Text` node throughout the subtree rooted at `this`.
+pub(crate) fn node_normalize(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    const MAX_NORMALIZE_NODES: usize = 65_536;
+    const MAX_NORMALIZE_DEPTH: usize = 64;
+    let handle = require_live_handle(vm, this)?;
+    with_doc_dom(vm, handle.doc_id, |state| {
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_none()
+        {
+            return;
+        }
+        let mut stack = vec![(handle.slot, 0usize)];
+        let mut visited = 0usize;
+        let mut mutated = false;
+        while let Some((parent_idx, depth)) = stack.pop() {
+            if visited >= MAX_NORMALIZE_NODES || depth > MAX_NORMALIZE_DEPTH {
+                break;
+            }
+            visited = visited.saturating_add(1);
+            let Some(children) = state.dom.get(parent_idx).map(|n| n.children.clone()) else {
+                continue;
+            };
+            let mut prev_text_slot: Option<u32> = None;
+            let mut child_parents = Vec::new();
+            for child_idx in children {
+                let is_text = state
+                    .dom
+                    .get(child_idx)
+                    .map(|n| match &n.kind {
+                        NodeKind::Text(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or(None);
+                if let Some(text) = is_text {
+                    if text.is_empty() {
+                        state.dom.detach(child_idx);
+                        mutated = true;
+                    } else if let Some(first_idx) = prev_text_slot {
+                        if let Some(NodeKind::Text(dst)) =
+                            state.dom.get_mut(first_idx).map(|n| &mut n.kind)
+                        {
+                            dst.push_str(&text);
+                        }
+                        state.dom.detach(child_idx);
+                        mutated = true;
+                    } else {
+                        prev_text_slot = Some(child_idx);
+                    }
+                } else {
+                    prev_text_slot = None;
+                    if depth < MAX_NORMALIZE_DEPTH
+                        && state.dom.get(child_idx).is_some_and(|n| {
+                            !n.children.is_empty()
+                                && matches!(
+                                    n.kind,
+                                    NodeKind::Element { .. }
+                                        | NodeKind::Document
+                                        | NodeKind::ShadowRoot(_)
+                                )
+                        })
+                    {
+                        child_parents.push((child_idx, depth.saturating_add(1)));
+                    }
+                }
+            }
+            for item in child_parents.into_iter().rev() {
+                stack.push(item);
+            }
+        }
+        if mutated {
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(js_undef())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -593,5 +812,50 @@ mod tests {
             dom.text_content(out_slot.slot_index),
             "9,#document,CSS1Compat,true,true|1|true|2|1|true|true|true|0,20,10,4,2,1"
         );
+    }
+
+    #[test]
+    fn node_normalize_merges_adjacent_text_and_removes_empty_recursively() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="root"><span id="nested"></span></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var root = document.getElementById("root");
+                var nested = document.getElementById("nested");
+                root.appendChild(document.createTextNode(""));
+                var first = document.createTextNode("a");
+                root.appendChild(first);
+                root.appendChild(document.createTextNode(""));
+                root.appendChild(document.createTextNode("b"));
+                nested.appendChild(document.createTextNode(""));
+                nested.appendChild(document.createTextNode("x"));
+                nested.appendChild(document.createTextNode("y"));
+                nested.appendChild(document.createTextNode(""));
+                root.normalize();
+                var out = [
+                    root.childNodes.length,
+                    nested.childNodes.length,
+                    nested.firstChild.nodeValue,
+                    root.childNodes[1].nodeValue,
+                    first.nodeValue
+                ].join("|");
+                document.getElementById("out").textContent = out;
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval normalize");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "2|1|xy|ab|ab");
     }
 }

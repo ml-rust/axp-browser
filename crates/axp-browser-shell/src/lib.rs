@@ -4,6 +4,7 @@
 mod a11y;
 mod ai_drawer;
 mod app;
+mod app_events;
 mod app_input;
 mod app_windows;
 mod bookmarks;
@@ -14,6 +15,7 @@ mod chrome_font_vector;
 mod chrome_icons;
 mod chrome_overlays;
 mod chrome_paint;
+mod chrome_permissions;
 mod chrome_vector;
 mod context_menu;
 mod control;
@@ -48,6 +50,10 @@ pub use chrome::{
     ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout, hit_test_chrome,
 };
 pub use chrome_paint::{render_browser_frame, render_browser_frame_with_interaction};
+pub use chrome_permissions::{
+    MAX_PENDING_PERMISSIONS_PER_TAB, PERMISSION_ALLOW_GUARD_MS, PendingPermissionPrompt,
+    PermissionQueue, StoredPermissionRow, monotonic_now_ms,
+};
 pub use context_menu::{ContextMenuAction, ContextMenuState, draw_context_menu};
 pub use control::{
     ControlEndpoint, ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth,
@@ -60,7 +66,7 @@ pub use devtools::{DevToolsState, DevToolsTab};
 pub use error::ShellError;
 pub use file_dialog::{
     FileDialogBackend, FileDialogFilter, FileDialogMode, FileDialogRequest, MockFileDialogBackend,
-    OsFileDialogBackend,
+    OsFileDialogBackend, spawn_file_dialog,
 };
 pub use gpu::{
     COPY_BYTES_PER_ROW_ALIGNMENT, GpuCompositor, PackedDamageUpload, align_bytes_per_row,

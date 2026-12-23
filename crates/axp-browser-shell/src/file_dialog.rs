@@ -2,17 +2,22 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use winit::event_loop::EventLoopProxy;
 
 use crate::error::ShellError;
+use crate::sideband_bridge::ShellUserEvent;
 
-/// Mode selecting whether the file dialog opens an existing file or chooses a save destination.
+/// Mode selecting whether the file dialog opens a file, chooses a save path, or picks a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileDialogMode {
     /// Select an existing file to open.
     OpenFile,
     /// Select a destination path to save.
     SaveFile,
+    /// Select an existing directory.
+    PickDirectory,
 }
 
 /// Filename extension filter shown in native file dialogs.
@@ -88,6 +93,35 @@ impl FileDialogRequest {
 pub trait FileDialogBackend: Send + Sync {
     /// Present `request` and return the chosen path, or `Ok(None)` when cancelled.
     fn pick(&self, request: &FileDialogRequest) -> Result<Option<PathBuf>, ShellError>;
+}
+
+/// Spawn a background thread that runs `backend.pick(&request)` and delivers the result as a
+/// [`ShellUserEvent::FileDialogResult`] on `proxy`.
+///
+/// Errors and thread-spawn failures deliver `path: None` so callers never remain stuck waiting.
+pub fn spawn_file_dialog(
+    backend: Arc<dyn FileDialogBackend>,
+    request_id: u64,
+    request: FileDialogRequest,
+    proxy: EventLoopProxy<ShellUserEvent>,
+) {
+    let fallback_proxy = proxy.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name("axp-file-dialog".to_owned())
+        .spawn(move || {
+            let path =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.pick(&request)))
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten();
+            let _ = proxy.send_event(ShellUserEvent::FileDialogResult { request_id, path });
+        });
+    if spawn_res.is_err() {
+        let _ = fallback_proxy.send_event(ShellUserEvent::FileDialogResult {
+            request_id,
+            path: None,
+        });
+    }
 }
 
 /// OS-native file picker backend invoking platform tools with strict argv separation.
@@ -169,22 +203,30 @@ fn pick_linux(request: &FileDialogRequest) -> Result<Option<PathBuf>, ShellError
     let mut zenity = Command::new("zenity");
     zenity.arg("--file-selection");
     zenity.arg(format!("--title={}", request.title));
-    if request.mode == FileDialogMode::SaveFile {
-        zenity.arg("--save");
-        zenity.arg("--confirm-overwrite");
+    match request.mode {
+        FileDialogMode::OpenFile => {}
+        FileDialogMode::SaveFile => {
+            zenity.arg("--save");
+            zenity.arg("--confirm-overwrite");
+        }
+        FileDialogMode::PickDirectory => {
+            zenity.arg("--directory");
+        }
     }
     if let Some(ref default_path) = request.default_path {
         zenity.arg(format!("--filename={}", default_path.to_string_lossy()));
     }
-    for filter in &request.filters {
-        if !filter.extensions.is_empty() {
-            let patterns = filter
-                .extensions
-                .iter()
-                .map(|e| format!("*.{e}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            zenity.arg(format!("--file-filter={} | {patterns}", filter.name));
+    if request.mode != FileDialogMode::PickDirectory {
+        for filter in &request.filters {
+            if !filter.extensions.is_empty() {
+                let patterns = filter
+                    .extensions
+                    .iter()
+                    .map(|e| format!("*.{e}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                zenity.arg(format!("--file-filter={} | {patterns}", filter.name));
+            }
         }
     }
     if let Ok(output) = zenity.output() {
@@ -196,6 +238,7 @@ fn pick_linux(request: &FileDialogRequest) -> Result<Option<PathBuf>, ShellError
     match request.mode {
         FileDialogMode::OpenFile => kdialog.arg("--getopenfilename"),
         FileDialogMode::SaveFile => kdialog.arg("--getsavefilename"),
+        FileDialogMode::PickDirectory => kdialog.arg("--getexistingdirectory"),
     };
     kdialog.arg("--");
     kdialog.arg(
@@ -222,6 +265,9 @@ fn pick_macos(request: &FileDialogRequest) -> Result<Option<PathBuf>, ShellError
         FileDialogMode::SaveFile => {
             "on run argv\nset chosen to choose file name with prompt (item 1 of argv)\nreturn POSIX path of chosen\nend run"
         }
+        FileDialogMode::PickDirectory => {
+            "on run argv\nset chosen to choose folder with prompt (item 1 of argv)\nreturn POSIX path of chosen\nend run"
+        }
     };
     let output = Command::new("osascript")
         .arg("-e")
@@ -243,6 +289,9 @@ fn pick_windows(request: &FileDialogRequest) -> Result<Option<PathBuf>, ShellErr
         }
         FileDialogMode::SaveFile => {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = $env:AXP_DIALOG_TITLE; if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.FileName) }"
+        }
+        FileDialogMode::PickDirectory => {
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = $env:AXP_DIALOG_TITLE; if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }"
         }
     };
     let output = Command::new("powershell")
@@ -308,11 +357,7 @@ pub(crate) fn write_saved_page_atomic(
     path: &std::path::Path,
     bytes: &[u8],
 ) -> Result<(), ShellError> {
-    use std::fs::{self, OpenOptions};
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    use axp_browser_proto::{check_path_not_symlink, unique_temp_path, write_and_sync_temp};
 
     if bytes.len() > MAX_SAVED_PAGE_BYTES {
         return Err(ShellError::InvalidState(format!(
@@ -325,61 +370,31 @@ pub(crate) fn write_saved_page_atomic(
             "save-page destination path is invalid".to_owned(),
         ));
     }
-    reject_symlink_target(path)?;
+    check_path_not_symlink(path)
+        .map_err(|err| ShellError::InvalidState(format!("save-page target rejected: {err}")))?;
 
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => std::path::Path::new("."),
     };
-    let pid = std::process::id();
-    let (tmp_path, mut tmp_file) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".axp-save-{pid}-{seq}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(f) => break (candidate, f),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(ShellError::InvalidState(format!(
-                    "failed to create temp file for save-page: {err}"
-                )));
-            }
-        }
-    };
-
-    let write_res = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all());
-    drop(tmp_file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+    let tmp_path = unique_temp_path(parent, ".axp-save-");
+    if let Err(err) = write_and_sync_temp(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(ShellError::InvalidState(format!(
             "failed to write save-page temp file: {err}"
         )));
     }
-    if let Err(err) = reject_symlink_target(path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+    if let Err(err) = check_path_not_symlink(path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ShellError::InvalidState(format!(
+            "save-page target rejected: {err}"
+        )));
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(ShellError::InvalidState(format!(
             "failed to commit saved page to destination: {err}"
         )));
     }
     Ok(())
-}
-
-fn reject_symlink_target(path: &std::path::Path) -> Result<(), ShellError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(ShellError::InvalidState(
-            "refusing to save page through a symlink target".to_owned(),
-        )),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(ShellError::InvalidState(format!(
-            "failed to inspect save-page destination: {err}"
-        ))),
-    }
 }

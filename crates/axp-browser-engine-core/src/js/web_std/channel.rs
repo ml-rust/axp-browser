@@ -9,9 +9,10 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, define_accessor, define_method, define_readonly_prop, get_prop,
-    get_this_data, get_vm_data_mut, install_host_data_object, js_null, js_str, js_undef,
-    range_error, set_prop, set_vm_data, type_error,
+    get_this_data, get_this_data_mut, get_vm_data, install_host_data_object, js_null, js_str,
+    js_undef, range_error, set_prop, set_vm_data, type_error,
 };
+use crate::js::gc_roots::{push_gc_root, push_gc_roots, restore_gc_roots, save_gc_roots};
 
 use super::abort_sched::enqueue_microtask;
 use super::helpers::{
@@ -21,10 +22,42 @@ use super::helpers::{
 
 const MAX_PORT_QUEUE: usize = 4096;
 const MAX_PORT_LISTENERS: usize = 256;
+const MESSAGE_PORT_QUEUE_GLOBAL: &str = "__axp_message_port_queue";
 
 #[derive(Default)]
 struct MessagePortQueue {
     entries: Vec<(Handle, JsValue)>,
+}
+
+impl HostData for MessagePortQueue {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for &(port, val) in &self.entries {
+            visitor(JsValue::from_handle(port));
+            visitor(val);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MessagePortQueueRoot(Handle);
+
+fn ensure_message_port_queue(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<MessagePortQueueRoot>(vm).copied() {
+        return Ok(root.0);
+    }
+    let holder = vm.heap.alloc_object(None)?;
+    vm.set_host_data(holder, Box::new(MessagePortQueue::default()))?;
+    vm.set_global(MESSAGE_PORT_QUEUE_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, MessagePortQueueRoot(holder));
+    Ok(holder)
 }
 
 #[derive(Default)]
@@ -48,11 +81,25 @@ impl HostData for MessagePortData {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(inner) = self.inner.try_borrow() {
+            if let Some(peer) = inner.peer {
+                visitor(JsValue::from_handle(peer));
+            }
+            if let Some(onmessage) = inner.onmessage {
+                visitor(onmessage);
+            }
+            for &listener in &inner.listeners {
+                visitor(listener);
+            }
+        }
+    }
 }
 
 /// Register the global `MessageChannel` constructor and delivery queue.
 pub(crate) fn install_message_channel(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    set_vm_data(vm, MessagePortQueue::default());
+    let _ = ensure_message_port_queue(vm)?;
     let _ = register_ctor(vm, window, "MessageChannel", Box::new(message_channel_ctor))?;
     Ok(())
 }
@@ -76,12 +123,12 @@ fn build_message_port(vm: &mut Vm) -> EcmaResult<Handle> {
 fn message_channel_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let port1 = build_message_port(vm)?;
     let port2 = build_message_port(vm)?;
-    if let Some(d1) = vm.host_data::<MessagePortData>(port1)
+    if let Some(d1) = vm.host_data_mut::<MessagePortData>(port1)
         && let Ok(mut inner) = d1.inner.try_borrow_mut()
     {
         inner.peer = Some(port2);
     }
-    if let Some(d2) = vm.host_data::<MessagePortData>(port2)
+    if let Some(d2) = vm.host_data_mut::<MessagePortData>(port2)
         && let Ok(mut inner) = d2.inner.try_borrow_mut()
     {
         inner.peer = Some(port1);
@@ -102,7 +149,7 @@ fn port_get_onmessage(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
 fn port_set_onmessage(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let raw = arg(args, 0);
     let cb = is_callable(vm, raw).then_some(raw);
-    if let Some(d) = get_this_data::<MessagePortData>(vm, this)
+    if let Some(d) = get_this_data_mut::<MessagePortData>(vm, this)
         && let Ok(mut inner) = d.inner.try_borrow_mut()
     {
         inner.onmessage = cb;
@@ -131,7 +178,7 @@ fn port_add_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     if !is_callable(vm, cb) {
         return Ok(js_undef());
     }
-    let full = if let Some(d) = get_this_data::<MessagePortData>(vm, this)
+    let full = if let Some(d) = get_this_data_mut::<MessagePortData>(vm, this)
         && let Ok(mut inner) = d.inner.try_borrow_mut()
     {
         if inner.listeners.len() >= MAX_PORT_LISTENERS {
@@ -158,7 +205,8 @@ fn port_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         return Ok(js_undef());
     };
     let cloned = structured_clone_value(vm, arg(args, 0), 0)?;
-    let Some(q) = get_vm_data_mut::<MessagePortQueue>(vm) else {
+    let root = ensure_message_port_queue(vm)?;
+    let Some(q) = vm.host_data_mut::<MessagePortQueue>(root) else {
         return Ok(js_undef());
     };
     if q.entries.len() >= MAX_PORT_QUEUE {
@@ -171,16 +219,34 @@ fn port_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
 }
 
 fn deliver_port_msg(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let next = get_vm_data_mut::<MessagePortQueue>(vm).and_then(|q| {
-        if q.entries.is_empty() {
-            None
-        } else {
-            Some(q.entries.remove(0))
-        }
-    });
+    let next = get_vm_data::<MessagePortQueueRoot>(vm)
+        .copied()
+        .and_then(|root| vm.host_data_mut::<MessagePortQueue>(root.0))
+        .and_then(|q| {
+            if q.entries.is_empty() {
+                None
+            } else {
+                Some(q.entries.remove(0))
+            }
+        });
     let Some((peer, data)) = next else {
         return Ok(js_undef());
     };
+    let mark = save_gc_roots(vm);
+    let peer_val = JsValue::from_handle(peer);
+    push_gc_root(vm, peer_val);
+    push_gc_root(vm, data);
+    let res = deliver_port_msg_inner(vm, peer, peer_val, data);
+    restore_gc_roots(vm, mark);
+    res
+}
+
+fn deliver_port_msg_inner(
+    vm: &mut Vm,
+    peer: Handle,
+    peer_val: JsValue,
+    data: JsValue,
+) -> EcmaResult<JsValue> {
     let Some((closed, cbs)) = vm.host_data::<MessagePortData>(peer).and_then(|d| {
         let inner = d.inner.try_borrow().ok()?;
         let mut cbs = inner.listeners.clone();
@@ -194,13 +260,14 @@ fn deliver_port_msg(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResul
     if closed || cbs.is_empty() {
         return Ok(js_undef());
     }
-    let peer_val = JsValue::from_handle(peer);
+    push_gc_roots(vm, &cbs);
     let ev = alloc_object(vm)?;
+    let ev_val = JsValue::from_handle(ev);
+    push_gc_root(vm, ev_val);
     let msg_type = js_str(vm, "message")?;
     define_readonly_prop(vm, ev, "type", msg_type)?;
     define_readonly_prop(vm, ev, "data", data)?;
     define_readonly_prop(vm, ev, "target", peer_val)?;
-    let ev_val = JsValue::from_handle(ev);
     for cb in cbs {
         if is_callable(vm, cb) {
             let _ = vm.call_value(cb, peer_val, &[ev_val])?;

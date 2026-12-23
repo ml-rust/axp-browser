@@ -8,8 +8,10 @@ mod flex_grid;
 mod nesting;
 mod parser;
 mod property_registry;
+mod rule_index;
 mod selector;
 mod selector_match;
+mod single_style;
 mod style_map;
 mod types;
 mod values;
@@ -22,17 +24,21 @@ pub use at_rules_ext::{
 };
 pub use cascade::{
     compute_styles, compute_styles_with_cosmetic, compute_styles_with_media,
-    compute_styles_with_state,
+    compute_styles_with_media_and_extra, compute_styles_with_state,
 };
 pub use property_registry::{
     PropertyRegistry, PropertySyntax, RegisteredProperty, validate_syntax_value,
 };
-pub(crate) use selector::{SelectorList, parse_selector_list_strict, selector_list_matches};
+pub(crate) use selector::{
+    Selector, SelectorList, parse_selector_list_strict, selector_list_matches,
+};
+pub use single_style::{CompiledStylesheet, compute_single_element_style};
 pub use style_map::StyleMap;
 pub use types::{
-    AlignItems, BorderRadii, BoxEdges, BoxShadow, Color, ComputedStyle, Display, FlexDirection,
-    FlexWrap, GridLine, GridPlacement, GridTrack, GridTracks, InteractionState, JustifyContent,
-    Length, LinearGradient, MAX_GRID_TRACKS, Position, Transform2D, Visibility,
+    AlignItems, BorderRadii, BoxEdges, BoxShadow, Color, ComputedStyle, Cursor, Display,
+    FlexDirection, FlexWrap, Float, GridLine, GridPlacement, GridTrack, GridTracks,
+    InteractionState, JustifyContent, Length, LinearGradient, MAX_GRID_TRACKS, Position,
+    TextTransform, Transform2D, Visibility, WhiteSpace,
 };
 pub use values_ext::{
     ImageSetCandidate, SafeAreaInsets, parse_image_set, resolve_env_references, resolve_image_set,

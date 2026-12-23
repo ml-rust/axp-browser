@@ -83,11 +83,19 @@ pub(super) fn is_callable(val: JsValue) -> bool {
     })
 }
 
-fn illegal_dom_ctor(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn illegal_dom_ctor(
+    _vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     Err(type_error("Illegal constructor"))
 }
 
-fn event_target_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn event_target_ctor(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     if this
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::Object)
@@ -211,23 +219,25 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
     let dom_protos = crate::js::element::dom_prototypes(vm);
     let mut protos: HashMap<&'static str, Handle> = HashMap::with_capacity(DOM_CTORS.len());
     for &(name, parent_name) in DOM_CTORS {
-        let ctor_fn: HostMethodFn = match name {
-            "HTMLElement" => Box::new(html_element_ctor),
-            "EventTarget" => Box::new(event_target_ctor),
-            _ => Box::new(illegal_dom_ctor),
-        };
-        let (ctor, fresh_proto) = vm.create_constructor(ctor_fn)?;
         let shared = dom_protos.and_then(|dp| match name {
-            "EventTarget" => Some(dp.event_target_proto),
-            "Node" => Some(dp.node_proto),
-            "Element" => Some(dp.element_proto),
-            "HTMLElement" => Some(dp.html_element_proto),
+            "EventTarget" => Some((dp.event_target_ctor, dp.event_target_proto)),
+            "Node" => Some((dp.node_ctor, dp.node_proto)),
+            "Element" => Some((dp.element_ctor, dp.element_proto)),
+            "HTMLElement" => Some((dp.html_element_ctor, dp.html_element_proto)),
             _ => None,
         });
-        let proto = shared.unwrap_or(fresh_proto);
+        let (ctor, proto) = if let Some(pair) = shared {
+            pair
+        } else {
+            let ctor_fn: HostMethodFn = match name {
+                "HTMLElement" => Box::new(html_element_ctor),
+                "EventTarget" => Box::new(event_target_ctor),
+                _ => Box::new(illegal_dom_ctor),
+            };
+            vm.create_constructor(ctor_fn)?
+        };
         let ctor_val = JsValue::from_handle(ctor);
         let _ = set_prop(vm, proto, "constructor", ctor_val);
-        let _ = set_prop(vm, ctor, "prototype", JsValue::from_handle(proto));
         if shared.is_none()
             && let Some(parent_proto) = parent_name.and_then(|p| protos.get(p).copied())
             && let Some(HeapObject::Object(obj)) = vm.heap.get_mut(proto)
@@ -242,17 +252,28 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
     Ok(())
 }
 
+/// All 12 standard DOM `Node` type constants.
+pub(crate) const NODE_TYPE_CONSTANTS: &[(&str, f64)] = &[
+    ("ELEMENT_NODE", 1.0),
+    ("ATTRIBUTE_NODE", 2.0),
+    ("TEXT_NODE", 3.0),
+    ("CDATA_SECTION_NODE", 4.0),
+    ("ENTITY_REFERENCE_NODE", 5.0),
+    ("ENTITY_NODE", 6.0),
+    ("PROCESSING_INSTRUCTION_NODE", 7.0),
+    ("COMMENT_NODE", 8.0),
+    ("DOCUMENT_NODE", 9.0),
+    ("DOCUMENT_TYPE_NODE", 10.0),
+    ("DOCUMENT_FRAGMENT_NODE", 11.0),
+    ("NOTATION_NODE", 12.0),
+];
+
 fn install_ctor_extras(vm: &mut Vm, name: &str, ctor: Handle, proto: Handle) -> EcmaResult<()> {
     match name {
         "Node" => {
-            for (k, v) in [
-                ("ELEMENT_NODE", 1.0),
-                ("TEXT_NODE", 3.0),
-                ("COMMENT_NODE", 8.0),
-                ("DOCUMENT_NODE", 9.0),
-                ("DOCUMENT_FRAGMENT_NODE", 11.0),
-            ] {
+            for &(k, v) in NODE_TYPE_CONSTANTS {
                 define_readonly_prop(vm, ctor, k, js_num(v))?;
+                define_readonly_prop(vm, proto, k, js_num(v))?;
             }
         }
         "HTMLInputElement" => {
@@ -354,6 +375,18 @@ pub(crate) fn window_add_event_listener(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    if let Some(doc_id) = crate::js::dom_bridge::with_bridge(vm, |s| s.active_doc)
+        .ok()
+        .flatten()
+    {
+        let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+        let callback = arg(args, 1);
+        if !is_callable(callback) {
+            return Err(type_error("addEventListener requires a callable listener"));
+        }
+        record_child_listener(vm, doc_id, false, event_type, callback);
+        return Ok(js_undef());
+    }
     add_lifecycle_listener(vm, LifecycleTarget::Window, args)
 }
 
@@ -379,6 +412,23 @@ pub(crate) fn window_remove_event_listener(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    if let Some(doc_id) = crate::js::dom_bridge::with_bridge(vm, |s| s.active_doc)
+        .ok()
+        .flatten()
+    {
+        let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
+        let callback = arg(args, 1);
+        if let Some(store) = crate::js::iframe::child_window_store_mut(vm) {
+            for ((d, _), list) in &mut store.listeners {
+                if *d == doc_id {
+                    list.retain(|e| {
+                        e.is_document || e.event_type != event_type || e.callback != callback
+                    });
+                }
+            }
+        }
+        return Ok(js_undef());
+    }
     remove_lifecycle_listener(vm, LifecycleTarget::Window, args)
 }
 
