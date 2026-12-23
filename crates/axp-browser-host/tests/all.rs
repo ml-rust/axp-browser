@@ -6014,8 +6014,46 @@ fn expected_masked_4x4() -> Result<Vec<u8>, axp_browser_present::PresentError> {
     Ok(buf)
 }
 
+async fn unix_http_get_bytes(
+    socket_path: &std::path::Path,
+    path: &str,
+    bearer_token: Option<&str>,
+    session_id: Option<&str>,
+    range: Option<&str>,
+) -> TestResult<(u16, Vec<u8>)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if let Some(token) = bearer_token {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(sid) = session_id {
+        req.push_str(&format!("X-Axp-Session-Id: {sid}\r\n"));
+    }
+    if let Some(r) = range {
+        req.push_str(&format!("Range: {r}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("missing HTTP header terminator")?;
+    let header = std::str::from_utf8(&raw[..sep])?;
+    let status: u16 = header
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .ok_or("missing HTTP status line")?
+        .parse()?;
+    Ok((status, raw[sep + 4..].to_vec()))
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn capture_masks_sensitive_rects_and_supports_include_bytes_toggle() -> TestResult {
+async fn capture_masks_sensitive_rects_and_returns_artifact_ref() -> TestResult {
     use axp_browser_present::{MAX_ENCODED_CAPTURE_BYTES, encode_rgba_png};
     use serde_json::json;
 
@@ -6041,25 +6079,80 @@ async fn capture_masks_sensitive_rects_and_supports_include_bytes_toggle() -> Te
         full["result"]["digest_hex"],
         axp_browser_net::sha256_hex(&[0xAAu8; 4 * 4 * 4])
     );
-    assert_eq!(full["result"]["mime_type"], "image/png");
-    assert_eq!(full["result"]["byte_length"], expected_png.len());
+    assert!(full["result"].get("image_base64").is_none());
+    assert!(full["result"].get("mime_type").is_none());
+    assert!(full["result"].get("byte_length").is_none());
+
+    let artifact = &full["result"]["artifact"];
+    let artifact_id = artifact["artifact_id"]
+        .as_str()
+        .ok_or("missing artifact.artifact_id")?;
+    assert_eq!(artifact_id.len(), 64);
+    assert!(artifact_id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(artifact["media_type"], "image/png");
+    assert_eq!(artifact["byte_len"], expected_png.len());
+
+    let path = format!("/artifacts/{artifact_id}");
+    let (status_unauth, _) = unix_http_get_bytes(&srv.socket_path, &path, None, None, None).await?;
     assert_eq!(
-        full["result"]["image_base64"],
-        axp_browser_net::base64_encode(&expected_png)
+        status_unauth, 401,
+        "unauthenticated GET {path} expected 401, got {status_unauth}"
     );
 
-    let meta_only = run_cap_job(
+    let open_read = unix_rpc(
         &srv.socket_path,
-        &srv.sid,
-        &srv.token,
-        "browser.capture",
-        json!({ "tab_id": srv.tab_id, "include_bytes": false }),
+        "session.open",
+        json!({
+            "protocol_version": "1.0.0",
+            "sandbox_tier": "dev-none",
+            "capabilities": ["artifact.read(*)"],
+        }),
     )
     .await?;
-    assert_eq!(meta_only["status"], "exited");
-    assert!(meta_only["result"].get("image_base64").is_none());
-    assert!(meta_only["result"].get("mime_type").is_none());
-    assert_eq!(meta_only["result"]["redacted_regions"], 1);
+    assert!(
+        open_read.get("error").is_none(),
+        "session.open (artifact.read) error: {open_read}"
+    );
+    let read_sid = open_read["result"]["session_id"]
+        .as_str()
+        .ok_or("missing session_id")?
+        .to_owned();
+    let read_token = open_read["result"]["cap_token"]
+        .as_str()
+        .ok_or("missing cap_token")?
+        .to_owned();
+
+    let (status, body) = unix_http_get_bytes(
+        &srv.socket_path,
+        &path,
+        Some(&read_token),
+        Some(&read_sid),
+        None,
+    )
+    .await?;
+    assert_eq!(status, 200, "GET {path} failed with status {status}");
+    assert_eq!(body, expected_png);
+
+    let (status_206, part) = unix_http_get_bytes(
+        &srv.socket_path,
+        &path,
+        Some(&read_token),
+        Some(&read_sid),
+        Some("bytes=0-7"),
+    )
+    .await?;
+    assert_eq!(status_206, 206);
+    assert_eq!(part, expected_png[..8]);
+
+    let (status_416, _) = unix_http_get_bytes(
+        &srv.socket_path,
+        &path,
+        Some(&read_token),
+        Some(&read_sid),
+        Some("bytes=999999-"),
+    )
+    .await?;
+    assert_eq!(status_416, 416);
 
     srv.finish().await
 }

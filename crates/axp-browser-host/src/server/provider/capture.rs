@@ -2,7 +2,7 @@
 //! `region`/`target_ref` crop, deterministic `max_side` downscale, and bounded PNG output.
 
 use axp_browser_ipc::WireObservation;
-use axp_browser_net::{base64_encode, sha256_hex};
+use axp_browser_net::sha256_hex;
 use axp_browser_present::{
     CaptureBarrier, DEFAULT_CAPTURE_MAX_SIDE, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH,
     DamageRect, HARD_CAPTURE_MAX_SIDE, MAX_CANVAS_DIM, MAX_ENCODED_CAPTURE_BYTES, SensitiveReason,
@@ -11,6 +11,7 @@ use axp_browser_present::{
 };
 use axp_browser_proto::{BROWSER_CAPTURE, ModalityKind};
 use axp_core::{Error as AxpError, InProcessOutput};
+use bytes::Bytes;
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
@@ -26,7 +27,6 @@ struct CaptureParams {
     tab_id: u64,
     expected_viewport_rev: Option<u64>,
     scale: f64,
-    include_bytes: bool,
     max_side: u32,
     region: Option<DamageRect>,
     target_ref: Option<String>,
@@ -121,9 +121,42 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
     width = dw;
     height = dh;
 
-    let digest_hex = sha256_hex(scaled.as_ref());
-    let mut payload = json!({
-        "tab_id": req.tab_id,
+    store_capture_artifact(
+        state,
+        &tab,
+        req.tab_id,
+        width,
+        height,
+        scaled.as_ref(),
+        redacted_regions,
+    )
+}
+
+fn store_capture_artifact<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    tab_id: u64,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    redacted_regions: usize,
+) -> Result<InProcessOutput, AxpError> {
+    let digest_hex = sha256_hex(rgba);
+    let png =
+        encode_rgba_png(width, height, rgba, MAX_ENCODED_CAPTURE_BYTES).map_err(exec_failed)?;
+    let filename = format!("capture-tab{tab_id}-rev{}.png", tab.viewport_rev);
+    let meta = state
+        .artifact_store()
+        .put_with_filename("image/png", Some(filename), Bytes::from(png))
+        .map_err(exec_failed)?;
+    let payload = json!({
+        "artifact": {
+            "artifact_id": meta.id,
+            "media_type": meta.media_type,
+            "byte_len": meta.byte_len,
+            "filename": meta.filename,
+        },
+        "tab_id": tab_id,
         "frame_id": tab.root_frame_id,
         "document_epoch": tab.document_epoch,
         "viewport_rev": tab.viewport_rev,
@@ -132,15 +165,6 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
         "digest_hex": digest_hex,
         "redacted_regions": redacted_regions,
     });
-    if req.include_bytes {
-        let png = encode_rgba_png(width, height, scaled.as_ref(), MAX_ENCODED_CAPTURE_BYTES)
-            .map_err(exec_failed)?;
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("mime_type".to_owned(), json!("image/png"));
-            obj.insert("byte_length".to_owned(), json!(png.len()));
-            obj.insert("image_base64".to_owned(), json!(base64_encode(&png)));
-        }
-    }
     InProcessOutput::json(&payload)
 }
 
@@ -181,12 +205,6 @@ fn parse_capture_params(params: &Value) -> Result<CaptureParams, AxpError> {
     let tab_id = require_u64(params, "tab_id")?;
     let expected_viewport_rev = optional_u64(params, "expected_viewport_rev")?;
     let scale = parse_capture_scale(params)?;
-    let include_bytes = match params.get("include_bytes") {
-        None | Some(Value::Null) => true,
-        Some(value) => value
-            .as_bool()
-            .ok_or_else(|| invalid_params("field `include_bytes` must be a boolean"))?,
-    };
     let max_side_u64 =
         optional_u64(params, "max_side")?.unwrap_or(u64::from(DEFAULT_CAPTURE_MAX_SIDE));
     if max_side_u64 == 0 || max_side_u64 > u64::from(HARD_CAPTURE_MAX_SIDE) {
@@ -210,7 +228,6 @@ fn parse_capture_params(params: &Value) -> Result<CaptureParams, AxpError> {
         tab_id,
         expected_viewport_rev,
         scale,
-        include_bytes,
         max_side,
         region,
         target_ref,

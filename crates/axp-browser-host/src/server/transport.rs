@@ -52,7 +52,8 @@ pub fn build_browser_runtime_with_options<A: EngineAdapter + 'static>(
 ) -> Result<(AxpRuntime, Arc<BrowserServerState<A>>), HostError> {
     let state = Arc::new(BrowserServerState::with_options(adapter, options)?);
     let provider = Arc::new(build_browser_provider(Arc::clone(&state))?);
-    let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
+    let runtime = AxpRuntime::with_registry(ProviderRegistry::new())
+        .with_artifacts(state.artifact_store().clone());
     state.set_state_store(runtime.state().clone());
     runtime
         .register_provider(provider)

@@ -8,7 +8,6 @@ use axp_browser_host::{
     dispatch_browser_capability,
 };
 use axp_browser_ipc::{WireNodeEntry, WireObservation};
-use axp_browser_net::base64_decode;
 use axp_browser_present::decode_rgba_png;
 use axp_browser_proto::{
     BROWSER_ACT, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN,
@@ -83,14 +82,13 @@ pub(super) async fn run_b13(
         BROWSER_CAPTURE,
         &json!({
             "tab_id": tab_id,
-            "include_bytes": true,
             "max_side": 2048,
         }),
     )
     .await?;
     let redacted_regions = cap_res["redacted_regions"].as_u64().unwrap_or(0) as usize;
     let pixel_mask_verified =
-        redacted_regions > 0 && verify_captured_png_mask(&cap_res, password_bounds)?;
+        redacted_regions > 0 && verify_captured_png_mask(&state, &cap_res, password_bounds)?;
 
     let submit_ref = find_submit_button_ref(&after_obs)?;
     let submit_res = call_cap(
@@ -366,14 +364,20 @@ fn parse_bounds(val: &Value) -> Option<[f32; 4]> {
     ])
 }
 
-fn verify_captured_png_mask(cap_res: &Value, bounds: [f32; 4]) -> Result<bool, String> {
-    let b64 = cap_res["image_base64"]
+fn verify_captured_png_mask(
+    state: &BrowserServerState<SocketPairAdapter>,
+    cap_res: &Value,
+    bounds: [f32; 4],
+) -> Result<bool, String> {
+    let artifact_id = cap_res["artifact"]["artifact_id"]
         .as_str()
-        .ok_or_else(|| "browser.capture missing image_base64".to_owned())?;
-    let png_bytes =
-        base64_decode(b64).map_err(|e| format!("failed to base64-decode capture PNG: {e}"))?;
-    let (width, height, rgba) =
-        decode_rgba_png(&png_bytes).map_err(|e| format!("failed to decode capture PNG: {e}"))?;
+        .ok_or_else(|| "browser.capture missing artifact.artifact_id".to_owned())?;
+    let artifact = state
+        .artifact_store()
+        .get(artifact_id)
+        .ok_or_else(|| format!("capture artifact {artifact_id} not found in store"))?;
+    let (width, height, rgba) = decode_rgba_png(&artifact.data)
+        .map_err(|e| format!("failed to decode capture PNG: {e}"))?;
     Ok(verify_box_pixels(width, height, &rgba, bounds))
 }
 

@@ -10,7 +10,7 @@ use axp_browser_proto::{
     DiscardBlockers, OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey, TabLifecycleState,
 };
 use axp_browser_sandbox::SandboxReport;
-use axp_core::HostStateStore;
+use axp_core::{ArtifactStore, HostStateStore};
 use tokio::sync::Mutex;
 use zeroize::Zeroize;
 
@@ -110,6 +110,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     next_tab_id: AtomicU64,
     rev: AtomicU64,
     state_store: StdMutex<Option<HostStateStore>>,
+    artifact_store: ArtifactStore,
     pub(super) approved_uploads: StdMutex<crate::server::approved_uploads::ApprovedUploadStore>,
     pub(super) tab_history: StdMutex<crate::server::tab_history::TabHistoryStore>,
 }
@@ -188,6 +189,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             next_tab_id: AtomicU64::new(1),
             rev: AtomicU64::new(1),
             state_store: StdMutex::new(None),
+            artifact_store: ArtifactStore::new(),
             approved_uploads: StdMutex::new(
                 crate::server::approved_uploads::ApprovedUploadStore::default(),
             ),
@@ -223,6 +225,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn receipts(&self) -> &ReceiptLedger {
         &self.receipts
+    }
+
+    /// Borrow the artifact store backing `browser.capture` and `GET /artifacts/{id}`.
+    #[must_use]
+    pub fn artifact_store(&self) -> &ArtifactStore {
+        &self.artifact_store
     }
 
     /// Resolve the isolated [`ReceiptLedger`] for `profile_id`.
