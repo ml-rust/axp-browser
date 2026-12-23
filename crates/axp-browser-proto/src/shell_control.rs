@@ -165,6 +165,21 @@ pub enum ShellControlCommand {
         /// Target tab identifier.
         tab_id: u64,
     },
+    /// Create a new tab in the active window (privileged shell only).
+    CreateTab {
+        /// Optional initial URL for the new tab.
+        url: Option<String>,
+    },
+    /// Close a tab by identifier (privileged shell only).
+    CloseTab {
+        /// Target tab identifier.
+        tab_id: u64,
+    },
+    /// Activate (focus) a tab in the active window (privileged shell only).
+    ActivateTab {
+        /// Target tab identifier.
+        tab_id: u64,
+    },
 }
 
 impl ShellControlCommand {
@@ -190,6 +205,9 @@ impl ShellControlCommand {
             Self::Back { .. } => "Back",
             Self::Forward { .. } => "Forward",
             Self::Reload { .. } => "Reload",
+            Self::CreateTab { .. } => "CreateTab",
+            Self::CloseTab { .. } => "CloseTab",
+            Self::ActivateTab { .. } => "ActivateTab",
             Self::SetSitePermission { .. } => "SetSitePermission",
             Self::RevokePermission { .. } => "RevokePermission",
             Self::ClearPermissions => "ClearPermissions",
