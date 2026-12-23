@@ -2,20 +2,22 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use axp_browser_engine_core::CoreRenderer;
-use axp_browser_host::{ControlArbiter, EngineAdapter, SocketPairAdapter};
-use axp_browser_ipc::{FramedTransport, WireInputEvent};
-use axp_browser_present::{
-    DamageRect, SidebandFrameMeta, ViewerInputEvent, validate_canvas_budget,
+use axp_browser_host::{
+    ActorContext, BrowserServerOptions, BrowserServerState, ExecOptions, SocketPairAdapter,
 };
-use axp_browser_proto::{
-    ControlPrivilege, DevToolsPerfMetrics, DevToolsSnapshot, ShellControlCommand, WELCOME_URL,
-};
+use axp_browser_ipc::FramedTransport;
+use axp_browser_present::validate_canvas_budget;
+use axp_browser_proto::{ControlPrivilege, ShellControlCommand, WELCOME_URL};
 use axp_browser_shell::{ShellLaunchConfig, run_desktop_shell};
 
+use crate::desktop_control::{
+    DesktopControlCtx, handle_desktop_control, handle_viewer_input, send_captured_frame,
+};
 use crate::desktop_downloads::{self, DesktopDownloads};
 use crate::desktop_permissions::{self, DesktopPermissions};
 use crate::desktop_transport::{
@@ -24,7 +26,7 @@ use crate::desktop_transport::{
 };
 
 const DESKTOP_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
-const DESKTOP_TAB_ID: u64 = 1;
+pub(crate) const DESKTOP_WINDOW_ID: u64 = 1;
 
 /// Run the `axp-browser desktop` command.
 pub fn run_desktop(
@@ -201,6 +203,9 @@ fn spawn_control_accept_task(
                         | ShellControlCommand::Back { .. }
                         | ShellControlCommand::Forward { .. }
                         | ShellControlCommand::Reload { .. }
+                        | ShellControlCommand::CreateTab { .. }
+                        | ShellControlCommand::CloseTab { .. }
+                        | ShellControlCommand::ActivateTab { .. }
                         | ShellControlCommand::ApprovePermission { .. }
                         | ShellControlCommand::SetSitePermission { .. }
                         | ShellControlCommand::RevokePermission { .. }
@@ -231,237 +236,17 @@ fn spawn_control_accept_task(
     })
 }
 
-struct DesktopNavState {
-    active_frame_id: u64,
-    history: Vec<String>,
-    history_index: usize,
-}
-
-impl DesktopNavState {
-    fn new(frame_id: u64, initial_url: String) -> Self {
-        Self {
-            active_frame_id: frame_id,
-            history: vec![initial_url],
-            history_index: 0,
-        }
-    }
-
-    fn record_push(&mut self, url: String) {
-        let keep = self.history_index.saturating_add(1);
-        self.history.truncate(keep);
-        self.history.push(url);
-        self.history_index = self.history.len().saturating_sub(1);
-    }
-
-    fn back_target(&self) -> Option<(usize, String)> {
-        let idx = self.history_index.checked_sub(1)?;
-        self.history.get(idx).cloned().map(|url| (idx, url))
-    }
-
-    fn forward_target(&self) -> Option<(usize, String)> {
-        let idx = self.history_index.checked_add(1)?;
-        self.history.get(idx).cloned().map(|url| (idx, url))
-    }
-
-    fn current_url(&self) -> Option<String> {
-        self.history.get(self.history_index).cloned()
-    }
-}
-
-fn viewer_to_wire_input(event: ViewerInputEvent) -> Option<WireInputEvent> {
-    match event {
-        ViewerInputEvent::AckFrame { .. } => None,
-        ViewerInputEvent::PointerMove { x, y } => Some(WireInputEvent::PointerMove { x, y }),
-        ViewerInputEvent::PointerDown { x, y, button } => {
-            Some(WireInputEvent::PointerDown { x, y, button })
-        }
-        ViewerInputEvent::PointerUp { x, y, button } => {
-            Some(WireInputEvent::PointerUp { x, y, button })
-        }
-        ViewerInputEvent::Wheel { dx, dy } => Some(WireInputEvent::Wheel { dx, dy }),
-        ViewerInputEvent::KeyDown { key } => Some(WireInputEvent::KeyDown { key }),
-        ViewerInputEvent::TextInput { text } => Some(WireInputEvent::TextInput { text }),
-    }
-}
-
-async fn navigate_and_push_frame(
-    server: &mut DesktopSidebandSession,
-    adapter: &SocketPairAdapter,
-    nav_state: &mut DesktopNavState,
-    url: &str,
-    size: (u32, u32),
-    frame_seq: &mut u64,
-    record_history: Option<usize>,
-) -> Result<bool, String> {
-    let nav = match adapter
-        .navigate(DESKTOP_TAB_ID, nav_state.active_frame_id, url)
-        .await
-    {
-        Ok(nav) => nav,
-        Err(err) => {
-            eprintln!("axp-browser desktop: navigate({url}) failed: {err}");
-            return Ok(false);
-        }
-    };
-    nav_state.active_frame_id = nav.frame_id;
-    match record_history {
-        Some(idx) => nav_state.history_index = idx,
-        None => nav_state.record_push(nav.url),
-    }
-    *frame_seq = frame_seq.saturating_add(1);
-    let fid = nav_state.active_frame_id;
-    let url = nav_state.current_url().unwrap_or_default();
-    send_captured_frame(server, adapter, fid, &url, size.0, size.1, *frame_seq).await?;
-    Ok(true)
-}
-
-async fn handle_viewer_input(
-    server: &mut DesktopSidebandSession,
-    adapter: &SocketPairAdapter,
-    nav_state: &mut DesktopNavState,
-    event: ViewerInputEvent,
-    size: (u32, u32),
-    frame_seq: &mut u64,
-) -> Result<(), String> {
-    if matches!(
-        event,
-        ViewerInputEvent::AckFrame { .. } | ViewerInputEvent::PointerMove { .. }
-    ) {
-        return Ok(());
-    }
-    let Some(wire_event) = viewer_to_wire_input(event) else {
-        return Ok(());
-    };
-    let outcome = match adapter
-        .send_input(nav_state.active_frame_id, wire_event)
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            eprintln!("axp-browser desktop: send_input failed: {err}");
-            return Ok(());
-        }
-    };
-    if let Some(target_url) = outcome.navigate_url {
-        let _ = navigate_and_push_frame(
-            server,
-            adapter,
-            nav_state,
-            &target_url,
-            size,
-            frame_seq,
-            None,
-        )
-        .await?;
-        return Ok(());
-    }
-    if outcome.applied {
-        *frame_seq = frame_seq.saturating_add(1);
-        let fid = nav_state.active_frame_id;
-        let url = nav_state.current_url().unwrap_or_default();
-        send_captured_frame(server, adapter, fid, &url, size.0, size.1, *frame_seq).await?;
-    }
-    Ok(())
-}
-
-struct DesktopControlCtx<'a> {
-    profile_id: &'a str,
-    arbiter: &'a mut ControlArbiter,
-    server: &'a mut DesktopSidebandSession,
-    adapter: &'a SocketPairAdapter,
-    nav_state: &'a mut DesktopNavState,
-    downloads: &'a DesktopDownloads,
-    permissions: &'a DesktopPermissions,
-    apply_update_on_restart: &'a mut bool,
-    size: (u32, u32),
-    frame_seq: &'a mut u64,
-}
-
-async fn handle_desktop_control(
-    command: ShellControlCommand,
-    ctx: DesktopControlCtx<'_>,
-) -> Result<(), String> {
-    if desktop_downloads::handle_download_control(&command, &ctx.downloads.manager).await {
-        return Ok(());
-    }
-    if crate::panic_hook::handle_crash_control(&command).await {
-        return Ok(());
-    }
-    if desktop_permissions::handle_permission_control(
-        &command,
-        ctx.profile_id,
-        &ctx.permissions.broker,
-        &ctx.permissions.coordinator,
-    ) {
-        return Ok(());
-    }
-    let target = match command {
-        ShellControlCommand::Navigate { url, .. } => {
-            if desktop_downloads::check_http_download_intercept(ctx.downloads, &url)
-                .await
-                .is_some()
-            {
-                return Ok(());
-            }
-            Some((url, None))
-        }
-        ShellControlCommand::Back { .. } => ctx.nav_state.back_target().map(|(i, u)| (u, Some(i))),
-        ShellControlCommand::Forward { .. } => {
-            ctx.nav_state.forward_target().map(|(i, u)| (u, Some(i)))
-        }
-        ShellControlCommand::Reload { .. } => ctx
-            .nav_state
-            .current_url()
-            .map(|u| (u, Some(ctx.nav_state.history_index))),
-        ShellControlCommand::ApplyUpdateOnRestart => {
-            *ctx.apply_update_on_restart = true;
-            None
-        }
-        other => {
-            if let Some(next_gen) = apply_control_command(ctx.arbiter, other)
-                && let Err(err) = ctx.adapter.push_control_generation(next_gen).await
-            {
-                eprintln!("axp-browser desktop: push_control_generation({next_gen}) failed: {err}");
-            }
-            None
-        }
-    };
-    if let Some((url, hist_idx)) = target {
-        ctx.permissions.coordinator.cancel_tab(DESKTOP_TAB_ID, None);
-        let _ = navigate_and_push_frame(
-            ctx.server,
-            ctx.adapter,
-            ctx.nav_state,
-            &url,
-            ctx.size,
-            ctx.frame_seq,
-            hist_idx,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-fn apply_control_command(
-    arbiter: &mut ControlArbiter,
-    command: ShellControlCommand,
-) -> Option<u64> {
-    match command {
-        ShellControlCommand::TakeOver { .. } => {
-            let next_gen = arbiter.request_human_control();
-            arbiter.finish_takeover();
-            Some(next_gen)
-        }
-        ShellControlCommand::ResumeAgent { .. } => Some(arbiter.release_human_control(true)),
-        _ => None,
-    }
+pub(crate) async fn active_tab_frame(
+    state: &BrowserServerState<SocketPairAdapter>,
+) -> Option<(u64, u64, String)> {
+    let tab_id = state.active_tab_id(DESKTOP_WINDOW_ID)?;
+    let tab = state.get_tab(tab_id).await.ok()?;
+    Some((tab.tab_id, tab.root_frame_id, tab.url))
 }
 
 struct DesktopSessionInit {
-    adapter: SocketPairAdapter,
+    state: Arc<BrowserServerState<SocketPairAdapter>>,
     renderer_task: tokio::task::JoinHandle<()>,
-    frame_id: u64,
-    url: String,
     profile_dir: Option<PathBuf>,
     downloads: desktop_downloads::DesktopDownloads,
     permissions: desktop_permissions::DesktopPermissions,
@@ -470,6 +255,8 @@ struct DesktopSessionInit {
 async fn init_desktop_session(
     profile_id: &str,
     target_url: &str,
+    width: u32,
+    height: u32,
     allow_loopback: bool,
 ) -> Result<DesktopSessionInit, String> {
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
@@ -484,19 +271,38 @@ async fn init_desktop_session(
         SocketPairAdapter::connect(host_tx, DESKTOP_BUILD_ID).await
     };
     let adapter = match adapter_res {
-        Ok(a) => a,
+        Ok(a) => Arc::new(a),
         Err(err) => {
             shutdown_renderer(&mut renderer_task).await;
             return Err(err.to_string());
         }
     };
-    let nav = match adapter.open_url(DESKTOP_TAB_ID, target_url).await {
-        Ok(nav) => nav,
+    let options = BrowserServerOptions {
+        default_profile_id: profile_id.to_owned(),
+        ..BrowserServerOptions::default()
+    };
+    let state = match BrowserServerState::with_options(adapter, options) {
+        Ok(s) => Arc::new(s),
         Err(err) => {
             shutdown_renderer(&mut renderer_task).await;
             return Err(err.to_string());
         }
     };
+    state.set_measured_viewport(width, height, true);
+    if let Err(err) = state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            DESKTOP_WINDOW_ID,
+            Some(profile_id),
+            target_url,
+            &ExecOptions::default(),
+        )
+        .await
+    {
+        shutdown_renderer(&mut renderer_task).await;
+        return Err(err.to_string());
+    }
     let (profile_dir, settings) = desktop_downloads::load_desktop_profile_and_settings(profile_id);
     let downloads = match desktop_downloads::create_desktop_downloads(
         profile_dir.as_deref(),
@@ -524,10 +330,8 @@ async fn init_desktop_session(
         }
     };
     Ok(DesktopSessionInit {
-        adapter,
+        state,
         renderer_task,
-        frame_id: nav.frame_id,
-        url: nav.url,
         profile_dir,
         downloads,
         permissions,
@@ -553,13 +357,14 @@ async fn host_session_loop(
         }
     };
     let surface_token = endpoints.surface_token.clone();
-    let init = match init_desktop_session(&profile_id, &target_url, allow_loopback).await {
-        Ok(init) => init,
-        Err(err) => {
-            let _ = ready_tx.send(Err(err.clone()));
-            return Err(err);
-        }
-    };
+    let init =
+        match init_desktop_session(&profile_id, &target_url, width, height, allow_loopback).await {
+            Ok(init) => init,
+            Err(err) => {
+                let _ = ready_tx.send(Err(err.clone()));
+                return Err(err);
+            }
+        };
 
     let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(32);
     let ctrl_task = spawn_control_accept_task(control_server, ctrl_tx);
@@ -575,10 +380,8 @@ async fn host_session_loop(
         init.profile_dir.as_deref(),
         &profile_id,
         &surface_token,
-        &init.adapter,
+        &init.state,
         &mut renderer_slot,
-        init.frame_id,
-        init.url,
         width,
         height,
         shutdown,
@@ -587,8 +390,15 @@ async fn host_session_loop(
 
     ctrl_task.abort();
     let _ = ctrl_task.await;
-    let _ = init.adapter.close(DESKTOP_TAB_ID).await;
-    drop(init.adapter);
+    let open_tabs = init.state.commands().list_tabs(None).await;
+    for tab in open_tabs {
+        let _ = init
+            .state
+            .commands()
+            .close_tab(&ActorContext::Human, tab.tab_id, &ExecOptions::default())
+            .await;
+    }
+    drop(init.state);
     if let Some(mut task) = renderer_slot.take() {
         shutdown_renderer(&mut task).await;
     }
@@ -656,10 +466,8 @@ async fn stream_frames_to_viewer(
     profile_dir: Option<&std::path::Path>,
     profile_id: &str,
     surface_token: &str,
-    adapter: &SocketPairAdapter,
+    state: &Arc<BrowserServerState<SocketPairAdapter>>,
     renderer_task: &mut Option<tokio::task::JoinHandle<()>>,
-    frame_id: u64,
-    initial_url: String,
     width: u32,
     height: u32,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -668,24 +476,22 @@ async fn stream_frames_to_viewer(
         return Ok(());
     };
 
-    let (mut arbiter, mut nav_state, mut frame_seq) = (
-        ControlArbiter::default(),
-        DesktopNavState::new(frame_id, initial_url),
-        1u64,
-    );
+    state.set_measured_viewport(width, height, true);
+    let mut frame_seq = 1u64;
     let (mut dl_open, mut apply_update_on_restart, mut crash_count, mut last_crash_at) =
         (true, false, 0u64, None);
-    let url = nav_state.current_url().unwrap_or_default();
-    send_captured_frame(
-        &mut server,
-        adapter,
-        nav_state.active_frame_id,
-        &url,
-        width,
-        height,
-        frame_seq,
-    )
-    .await?;
+    if let Some((_, fid, url)) = active_tab_frame(state).await {
+        send_captured_frame(
+            &mut server,
+            state.adapter(),
+            fid,
+            &url,
+            width,
+            height,
+            frame_seq,
+        )
+        .await?;
+    }
 
     while !*shutdown.borrow() {
         tokio::select! {
@@ -693,18 +499,18 @@ async fn stream_frames_to_viewer(
             () = wait_for_shutdown(&mut shutdown) => break,
             join_res = async { match renderer_task.as_mut() { Some(t) => t.await, None => std::future::pending().await } } => {
                 *renderer_task = None;
+                let (crash_tab_id, crash_url) = match active_tab_frame(state).await {
+                    Some((tid, _, url)) => (tid, Some(url)),
+                    None => (0, None),
+                };
                 let ev = crate::panic_hook::record_renderer_crash(
-                    DESKTOP_TAB_ID,
-                    join_res,
-                    nav_state.current_url(),
-                    &mut crash_count,
-                    &mut last_crash_at,
+                    crash_tab_id, join_res, crash_url, &mut crash_count, &mut last_crash_at,
                 );
                 let _ = server.send_event(&ev).await;
                 return Err("renderer task terminated unexpectedly".to_owned());
             }
             input_res = server.recv_input() => match input_res {
-                Ok(event) => handle_viewer_input(&mut server, adapter, &mut nav_state, event, (width, height), &mut frame_seq).await?,
+                Ok(event) => handle_viewer_input(&mut server, state, event, (width, height), &mut frame_seq).await?,
                 Err(_) => break,
             },
             dl_ev = downloads.event_rx.recv(), if dl_open => match dl_ev {
@@ -716,11 +522,17 @@ async fn stream_frames_to_viewer(
                 handle_desktop_control(
                     command,
                     DesktopControlCtx {
-                        profile_id, arbiter: &mut arbiter, server: &mut server, adapter,
-                        nav_state: &mut nav_state, downloads: &downloads, permissions: &permissions,
-                        apply_update_on_restart: &mut apply_update_on_restart, size: (width, height), frame_seq: &mut frame_seq,
+                        profile_id,
+                        server: &mut server,
+                        state,
+                        downloads: &downloads,
+                        permissions: &permissions,
+                        apply_update_on_restart: &mut apply_update_on_restart,
+                        size: (width, height),
+                        frame_seq: &mut frame_seq,
                     },
-                ).await?;
+                )
+                .await?;
             }
         }
     }
@@ -728,62 +540,6 @@ async fn stream_frames_to_viewer(
         desktop_downloads::apply_pending_update_if_staged(profile_dir).await;
     }
     Ok(())
-}
-
-async fn send_captured_frame(
-    server: &mut DesktopSidebandSession,
-    adapter: &SocketPairAdapter,
-    frame_id: u64,
-    url: &str,
-    width: u32,
-    height: u32,
-    frame_seq: u64,
-) -> Result<(), String> {
-    let start = std::time::Instant::now();
-    let capture = adapter
-        .capture(frame_id, width, height)
-        .await
-        .map_err(|err| format!("frame capture failed: {err}"))?;
-    let paint_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
-    let mut devtools = match adapter.query_devtools(frame_id).await {
-        Ok(snap) => snap,
-        Err(err) => {
-            eprintln!("axp-browser desktop: query_devtools({frame_id}) failed: {err}");
-            DevToolsSnapshot {
-                url: url.to_owned(),
-                title: url.to_owned(),
-                perf: DevToolsPerfMetrics::default(),
-                ..DevToolsSnapshot::default()
-            }
-        }
-    };
-    if devtools.url.is_empty() {
-        devtools.url = url.to_owned();
-    }
-    if devtools.title.is_empty() {
-        devtools.title = url.to_owned();
-    }
-    devtools.perf.paint_us = paint_us;
-    devtools.perf.frame_bytes = capture.rgba.len() as u64;
-    devtools.push_axp_summary(format!(
-        "frame={frame_id} seq={frame_seq} {}x{}",
-        capture.width, capture.height
-    ));
-    let meta = SidebandFrameMeta {
-        frame_id: frame_seq,
-        viewport_revision: frame_seq,
-        width: capture.width,
-        height: capture.height,
-        damage: DamageRect {
-            x: 0,
-            y: 0,
-            width: capture.width,
-            height: capture.height,
-        },
-        byte_len: capture.rgba.len() as u64,
-        devtools: Some(devtools.capped()),
-    };
-    server.send_frame(&meta, &capture.rgba).await
 }
 
 async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {
@@ -799,7 +555,7 @@ async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axp_browser_present::TcpSidebandClient;
+    use axp_browser_present::{TcpSidebandClient, ViewerInputEvent};
     use axp_browser_proto::ShellControlRequest;
     use axp_browser_shell::send_control_request_endpoint;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -872,7 +628,7 @@ mod tests {
         let req = ShellControlRequest {
             token: Some(endpoints.control_token.clone()),
             command: ShellControlCommand::Navigate {
-                tab_id: DESKTOP_TAB_ID,
+                tab_id: 1,
                 url: format!("http://{addr}/next"),
             },
         };
@@ -898,17 +654,11 @@ mod tests {
         mut last_frame_id: u64,
     ) {
         for cmd in [
-            ShellControlCommand::Back {
-                tab_id: DESKTOP_TAB_ID,
-            },
-            ShellControlCommand::Forward {
-                tab_id: DESKTOP_TAB_ID,
-            },
-            ShellControlCommand::Reload {
-                tab_id: DESKTOP_TAB_ID,
-            },
+            ShellControlCommand::Back { tab_id: 1 },
+            ShellControlCommand::Forward { tab_id: 1 },
+            ShellControlCommand::Reload { tab_id: 1 },
             ShellControlCommand::Navigate {
-                tab_id: DESKTOP_TAB_ID,
+                tab_id: 1,
                 url: start_url,
             },
         ] {

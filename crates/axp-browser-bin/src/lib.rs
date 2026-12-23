@@ -9,6 +9,8 @@ mod cli;
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
+mod desktop_control;
+#[cfg(feature = "desktop")]
 mod desktop_downloads;
 #[cfg(feature = "desktop")]
 mod desktop_permissions;
