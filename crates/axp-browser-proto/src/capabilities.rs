@@ -83,6 +83,18 @@ pub const BROWSER_PROFILES: &str = "browser.profiles";
 /// Capability name for reading, updating, and resetting browser settings.
 pub const BROWSER_SETTINGS: &str = "browser.settings";
 
+/// Capability name for listing authoritative live frames.
+pub const BROWSER_FRAMES: &str = "browser.frames";
+
+/// Capability name for querying live DevTools snapshots and telemetry.
+pub const BROWSER_DEVTOOLS: &str = "browser.devtools";
+
+/// Capability name for inspecting host runtime diagnostics and processes.
+pub const BROWSER_DIAGNOSTICS: &str = "browser.diagnostics";
+
+/// Capability name for listing loaded browser extensions.
+pub const BROWSER_EXTENSIONS: &str = "browser.extensions";
+
 /// All stable `browser.*` capabilities exposed over AXP `1.0`.
 pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_OPEN,
@@ -112,6 +124,10 @@ pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_PERMISSIONS,
     BROWSER_PROFILES,
     BROWSER_SETTINGS,
+    BROWSER_FRAMES,
+    BROWSER_DEVTOOLS,
+    BROWSER_DIAGNOSTICS,
+    BROWSER_EXTENSIONS,
 ];
 
 /// Return the target AXP wire protocol version string from `axp-proto`.
@@ -184,7 +200,7 @@ mod tests {
     #[test]
     fn protocol_version_matches_axp_v1() {
         assert_eq!(axp_protocol_version(), "1.0.0");
-        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 27);
+        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 31);
     }
 
     #[test]
