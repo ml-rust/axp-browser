@@ -29,7 +29,9 @@ pub(crate) use navigation::NavKind;
 pub use permissions::PermissionSummary;
 pub use presentation::{AttachPresentationResult, DetachPresentationResult, PresentationMode};
 pub use profiles::ProfileSummary;
-pub use registry::{OPERATION_REGISTRY, OperationSpec, find_operation_spec};
+pub use registry::{
+    AuthorityKind, ExposureClass, OPERATION_REGISTRY, OperationSpec, find_operation_spec,
+};
 pub use settings::{SettingUpdateResult, SettingsSnapshot};
 pub use tabs_ext::{ClosedTabEntry, MAX_CLOSED_TABS, TabFlagResult};
 pub use windows::{CloseWindowResult, DEFAULT_WINDOW_ID, WindowRecord};
