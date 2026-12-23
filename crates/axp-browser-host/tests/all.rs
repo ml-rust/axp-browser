@@ -2671,6 +2671,7 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
         durable_store: None,
         artifact_dir: None,
         transfer_root: Some(transfer_root.clone()),
+        state_dir: None,
         default_profile_id: "work-1".to_owned(),
         profile_registry: None,
         sandbox_report: None,
@@ -3522,6 +3523,7 @@ async fn spawn_test_unix_server_with_options(
     let socket_path = dir.join("axp.sock");
 
     let adapter = Arc::new(InProcessTestAdapter::new());
+    let state_dir = options.state_dir.clone();
     let (runtime, state) = build_browser_runtime_with_options(Arc::clone(&adapter), options)?;
     let default_caps: Vec<axp_proto::Capability> = BROWSER_CAPABILITIES
         .iter()
@@ -3533,7 +3535,8 @@ async fn spawn_test_unix_server_with_options(
         .with_allow_in_process_providers(true)
         .with_default_workspace_empty()
         .with_default_sandbox_tier(EnforcementTier::DevNone)
-        .with_default_capabilities_wire(&default_caps)?;
+        .with_default_capabilities_wire(&default_caps)?
+        .with_state_dir(state_dir);
     let app_state = AppState::with_runtime(runtime).try_with_policy(policy)?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -3864,18 +3867,13 @@ async fn browser_open_ephemeral_isolates_receipts_and_transfers_from_default() -
     let default_ctx = registry.get_or_open("default")?;
     let options = BrowserServerOptions {
         receipts: Some(Arc::clone(&default_ctx.receipts)),
-        durable_store: None,
-        artifact_dir: None,
         transfer_root: default_ctx
             .profile_dir
             .as_ref()
             .map(|p| p.join("transfers")),
         default_profile_id: "default".to_owned(),
         profile_registry: Some(Arc::clone(&registry)),
-        sandbox_report: None,
-        enforce_agent_grants: false,
-        mcp_edge: false,
-        mcp_bootstrap_token: None,
+        ..BrowserServerOptions::insecure_for_tests()
     };
     let (srv, _state) = spawn_test_unix_server_with_options(options).await?;
     let (sid, token) = open_v1_session(&srv.socket_path).await?;
@@ -8042,5 +8040,46 @@ async fn p3b_browser_ui_capabilities_and_state_uri_work_headless()
     assert_eq!(after_menu.value["state"]["theme_dark"], true);
     assert_eq!(after_menu.revision, 3);
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_open_reports_durable_lifecycle_when_state_dir_set() -> TestResult {
+    use axp_browser_host::BrowserServerOptions;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let state_dir = std::env::temp_dir().join(format!(
+        "axp-browser-host-durable-{}-{nanos}",
+        std::process::id()
+    ));
+    let (srv, _state) = spawn_test_unix_server_with_options(BrowserServerOptions {
+        state_dir: Some(state_dir.clone()),
+        ..BrowserServerOptions::insecure_for_tests()
+    })
+    .await?;
+    let caps: Vec<String> = axp_browser_host::BROWSER_CAPABILITIES
+        .iter()
+        .map(|cap| format!("tool:{cap}"))
+        .collect();
+    let open = unix_rpc(
+        &srv.socket_path,
+        "session.open",
+        serde_json::json!({
+            "protocol_version": "1.0.0",
+            "sandbox_tier": "dev-none",
+            "capabilities": caps,
+        }),
+    )
+    .await?;
+    assert!(open.get("error").is_none(), "session.open error: {open}");
+    assert_eq!(
+        open["result"]["lifecycle"]["durable"],
+        serde_json::json!(true),
+        "expected durable lifecycle when state_dir is set: {open}"
+    );
+    let _ = std::fs::remove_dir_all(&state_dir);
     Ok(())
 }

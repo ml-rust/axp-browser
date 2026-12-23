@@ -217,6 +217,7 @@ fn open_profile_storage(
         durable_store: Some(Arc::new(durable_store)),
         artifact_dir: Some(layout.profile_dir.join("artifacts")),
         transfer_root: Some(layout.transfers_dir.clone()),
+        state_dir: Some(layout.profile_dir.join("axp-state")),
         default_profile_id: profile.to_owned(),
         enforce_agent_grants,
         mcp_edge,

@@ -86,6 +86,7 @@ pub fn build_browser_app_state_and_state_with_options<A: EngineAdapter + 'static
     adapter: Arc<A>,
     mut options: BrowserServerOptions,
 ) -> Result<(AppState, Arc<BrowserServerState<A>>), HostError> {
+    let state_dir = options.state_dir.clone();
     let mcp_edge = options.mcp_edge;
     let mcp_token = if mcp_edge {
         let token = options
@@ -130,6 +131,9 @@ pub fn build_browser_app_state_and_state_with_options<A: EngineAdapter + 'static
         .map_err(|err| HostError::Server(err.to_string()))?
         .with_mcp_edge(mcp_edge)
         .with_allow_unauthenticated_mcp_auto_session(false);
+    if let Some(dir) = state_dir {
+        policy = policy.with_state_dir(Some(dir));
+    }
     if let Some(token) = mcp_token {
         policy = policy
             .with_bootstrap_token(&token)

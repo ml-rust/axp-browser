@@ -19,6 +19,8 @@ pub struct BrowserServerOptions {
     pub artifact_dir: Option<PathBuf>,
     /// Optional directory root for staged downloads and uploads. Defaults to a temp directory.
     pub transfer_root: Option<PathBuf>,
+    /// Optional persistent state directory for AXP runtime session durability.
+    pub state_dir: Option<PathBuf>,
     /// Default profile identifier validated against `[a-z0-9_-]{1,64}`. Defaults to `"default"`.
     pub default_profile_id: String,
     /// Optional shared [`ProfileRegistry`] for multi-profile container resolution.
@@ -48,6 +50,7 @@ impl BrowserServerOptions {
             durable_store: None,
             artifact_dir: None,
             transfer_root: None,
+            state_dir: None,
             default_profile_id: "default".to_owned(),
             profile_registry: None,
             sandbox_report: None,
@@ -76,6 +79,7 @@ impl std::fmt::Debug for BrowserServerOptions {
             .field("has_durable_store", &self.durable_store.is_some())
             .field("artifact_dir", &self.artifact_dir)
             .field("transfer_root", &self.transfer_root)
+            .field("state_dir", &self.state_dir)
             .field("default_profile_id", &self.default_profile_id)
             .field("has_profile_registry", &self.profile_registry.is_some())
             .field("has_sandbox_report", &self.sandbox_report.is_some())
