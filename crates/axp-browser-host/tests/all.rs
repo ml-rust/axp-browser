@@ -7591,3 +7591,272 @@ async fn batch_invalidates_cache_supports_drag_and_redacts_fill_secret() -> Test
 
     shutdown_test_unix_server(srv).await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a4_all_capabilities_have_annotations_and_single_line_descriptions() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let index = unix_rpc(
+        &srv.socket_path,
+        "axp.index",
+        json!({ "session_id": sid, "cap_token": token }),
+    )
+    .await?;
+    assert!(index.get("error").is_none(), "axp.index error: {index}");
+    let list = index["result"]["entries"]
+        .as_array()
+        .ok_or("missing entries array in axp.index")?;
+    assert_eq!(
+        list.len(),
+        axp_browser_host::BROWSER_CAPABILITIES.len(),
+        "expected {} browser capabilities",
+        axp_browser_host::BROWSER_CAPABILITIES.len()
+    );
+    for cap in list {
+        let name = cap["name"].as_str().unwrap_or("<unknown>");
+        let detail = unix_rpc(
+            &srv.socket_path,
+            "axp.describe",
+            json!({ "session_id": sid, "cap_token": token, "name": name }),
+        )
+        .await?;
+        assert!(
+            detail.get("error").is_none(),
+            "axp.describe({name}) error: {detail}"
+        );
+        assert!(
+            detail["result"]
+                .get("annotations")
+                .is_some_and(|v| !v.is_null()),
+            "capability `{name}` missing annotations"
+        );
+        let desc = cap["desc"].as_str().unwrap_or("");
+        assert!(
+            !desc.contains('\n'),
+            "capability `{name}` description must be single-line: {desc:?}"
+        );
+        assert!(
+            (10..=120).contains(&desc.len()),
+            "capability `{name}` description length {} out of 10..=120: {desc:?}",
+            desc.len()
+        );
+    }
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a4_dry_run_act_does_not_advance_mutation_seq() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.com" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let obs = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let elem_ref = obs["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let dry = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "activate",
+            "dry_run": true
+        }),
+    )
+    .await?;
+    assert_eq!(dry["status"], "exited", "dry_run act failed: {dry}");
+    assert_eq!(dry["result"]["applied"], false);
+    assert_eq!(dry["result"]["dry_run"], true);
+    let seq_after_dry = dry["result"]["mutation_seq"]
+        .as_u64()
+        .ok_or("missing mutation_seq")?;
+
+    let dry_again = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "activate",
+            "dry_run": true,
+            "expected_revision": seq_after_dry
+        }),
+    )
+    .await?;
+    assert_eq!(dry_again["result"]["mutation_seq"], seq_after_dry);
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a4_expected_revision_conflict_on_act_navigate_close() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.com" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let obs = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let elem_ref = obs["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let act_conflict = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "activate",
+            "expected_revision": 9999
+        }),
+    )
+    .await?;
+    assert_ne!(
+        act_conflict["status"], "exited",
+        "expected revision conflict on act"
+    );
+
+    let nav_conflict = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.navigate",
+        json!({
+            "tab_id": tab_id,
+            "url": "https://example.org",
+            "expected_revision": 9999
+        }),
+    )
+    .await?;
+    assert_ne!(
+        nav_conflict["status"], "exited",
+        "expected revision conflict on navigate"
+    );
+
+    let close_conflict = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.close",
+        json!({
+            "tab_id": tab_id,
+            "expected_revision": 9999
+        }),
+    )
+    .await?;
+    assert_ne!(
+        close_conflict["status"], "exited",
+        "expected revision conflict on close"
+    );
+    shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a4_act_idempotency_key_replays() -> TestResult {
+    use serde_json::json;
+
+    let srv = spawn_test_unix_server().await?;
+    let (sid, token) = open_v1_session(&srv.socket_path).await?;
+
+    let opened = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.open",
+        json!({ "url": "https://example.com" }),
+    )
+    .await?;
+    let tab_id = opened["result"]["tab_id"]
+        .as_u64()
+        .ok_or("missing tab_id")?;
+    let obs = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.observe",
+        json!({ "tab_id": tab_id }),
+    )
+    .await?;
+    let elem_ref = obs["result"]["nodes"][0]["opaque_ref"]
+        .as_str()
+        .ok_or("missing opaque_ref")?
+        .to_owned();
+
+    let first = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "activate",
+            "idempotency_key": "idem-key-1",
+            "op_seq": 1
+        }),
+    )
+    .await?;
+    assert_eq!(first["status"], "exited", "first act failed: {first}");
+
+    let second = run_cap_job(
+        &srv.socket_path,
+        &sid,
+        &token,
+        "browser.act",
+        json!({
+            "opaque_ref": elem_ref,
+            "action": "activate",
+            "idempotency_key": "idem-key-1",
+            "op_seq": 1
+        }),
+    )
+    .await?;
+    assert_eq!(second["status"], "exited", "second act failed: {second}");
+    assert_eq!(second["result"]["replayed"], true);
+    shutdown_test_unix_server(srv).await
+}

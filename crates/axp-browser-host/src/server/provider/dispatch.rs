@@ -16,10 +16,9 @@ use crate::server::provider::batch::handle_batch;
 use crate::server::provider::capture::handle_capture;
 use crate::server::provider::control_transfer::{handle_control, handle_transfer};
 use crate::server::provider::cookies::handle_cookies;
-use crate::server::provider::handlers::{
-    handle_act, handle_close, handle_find, handle_observe, handle_open, handle_wait,
-};
+use crate::server::provider::handlers::{handle_act, handle_find, handle_observe, handle_wait};
 use crate::server::provider::nav_tabs::{handle_navigate, handle_tabs};
+use crate::server::provider::open_close::{handle_close, handle_open};
 use crate::server::provider::query::handle_query;
 use crate::server::state::BrowserServerState;
 

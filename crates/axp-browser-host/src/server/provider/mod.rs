@@ -9,8 +9,10 @@ mod cookies;
 mod dispatch;
 mod fill_secret;
 pub(crate) mod handlers;
+pub(crate) mod mutation_safety;
 pub(crate) mod nav_tabs;
 mod observe_cache;
+pub(crate) mod open_close;
 pub(crate) mod query;
 mod schemas;
 

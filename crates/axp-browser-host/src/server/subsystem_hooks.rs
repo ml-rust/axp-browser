@@ -230,7 +230,8 @@ mod tests {
     use crate::backend_router::EngineBackendRouter;
     use crate::link_router::{HostPattern, LinkRouteRule, LinkRouter, RouteSource};
     use crate::server::provider::capture::handle_capture;
-    use crate::server::provider::handlers::{handle_act, handle_find, handle_open};
+    use crate::server::provider::handlers::{handle_act, handle_find};
+    use crate::server::provider::open_close::handle_open;
     use crate::server::state::BrowserServerState;
 
     struct StubLocalAi;

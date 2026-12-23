@@ -150,7 +150,8 @@ mod tests {
     };
     use crate::error::HostError;
     use crate::frame_tree::{FrameEntry, RectF32};
-    use crate::server::provider::handlers::{handle_act, handle_find, handle_observe, handle_open};
+    use crate::server::provider::handlers::{handle_act, handle_find, handle_observe};
+    use crate::server::provider::open_close::handle_open;
     use crate::server::state::{BrowserServerOptions, BrowserServerState};
 
     struct MultiFrameAdapter {

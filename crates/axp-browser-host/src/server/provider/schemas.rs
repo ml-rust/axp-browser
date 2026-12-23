@@ -9,6 +9,7 @@ use axp_browser_proto::{
     BROWSER_TRANSFER, BROWSER_WAIT,
 };
 use axp_core::{Error as AxpError, InProcessProvider, InProcessProviderBuilder};
+use axp_proto::CapabilityAnnotations;
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
@@ -18,12 +19,25 @@ use crate::server::provider::batch::handle_batch;
 use crate::server::provider::capture::handle_capture;
 use crate::server::provider::control_transfer::{handle_control, handle_transfer};
 use crate::server::provider::cookies::handle_cookies;
-use crate::server::provider::handlers::{
-    handle_act, handle_close, handle_find, handle_observe, handle_open, handle_wait,
-};
+use crate::server::provider::handlers::{handle_act, handle_find, handle_observe, handle_wait};
 use crate::server::provider::nav_tabs::{handle_navigate, handle_tabs};
+use crate::server::provider::open_close::{handle_close, handle_open};
 use crate::server::provider::query::handle_query;
 use crate::server::state::BrowserServerState;
+
+fn read_only_ann() -> CapabilityAnnotations {
+    CapabilityAnnotations::new()
+        .with_read_only(true)
+        .with_idempotent(true)
+}
+
+fn destructive_ann() -> CapabilityAnnotations {
+    CapabilityAnnotations::new().with_destructive(true)
+}
+
+fn mutating_ann() -> CapabilityAnnotations {
+    CapabilityAnnotations::new()
+}
 
 /// Stable `M1` capability identifiers registered by [`build_browser_provider`].
 pub const M1_BROWSER_CAPABILITIES: &[&str] = &[
@@ -85,16 +99,19 @@ fn register_open<A: EngineAdapter + 'static>(
         "type": "object",
         "properties": {
             "url": { "type": "string" },
-            "profile_id": { "type": "string" }
+            "profile_id": { "type": "string" },
+            "dry_run": { "type": "boolean" }
         },
         "required": ["url"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_OPEN,
         "Open a URL in a new browser tab and return its handle.",
-        "browser.open(url: string, profile_id?: string): object",
+        "browser.open(url: string, profile_id?: string, dry_run?: boolean): object",
         schema,
+        None,
+        Some(mutating_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_open(&state, params).await })
@@ -119,11 +136,13 @@ fn register_observe<A: EngineAdapter + 'static>(
         "required": ["tab_id"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_OBSERVE,
         "Observe bounded semantic nodes for an open browser tab.",
         "browser.observe(tab_id: integer, consistency?: string, max_nodes?: integer, quiet_window_ms?: integer, max_wait_ms?: integer): object",
         schema,
+        None,
+        Some(read_only_ann()),
         move |params, ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_observe(&state, params, ctx).await })
@@ -145,11 +164,13 @@ fn register_find<A: EngineAdapter + 'static>(
         "required": ["tab_id", "query"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_FIND,
         "Search semantic nodes in a tab and return opaque element refs.",
         "browser.find(tab_id: integer, query: string, limit?: integer): object",
         schema,
+        None,
+        Some(read_only_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_find(&state, params).await })
@@ -194,11 +215,13 @@ fn register_query<A: EngineAdapter + 'static>(
         "required": ["tab"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_QUERY,
         "Run a bounded structured semantic query over a tab and return opaque element refs.",
         "browser.query(tab: integer, role?: string, name_contains?: string, predicates?: array, select?: array, limit?: integer): object",
         schema,
+        None,
+        Some(read_only_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_query(&state, params).await })
@@ -243,17 +266,22 @@ fn register_act<A: EngineAdapter + 'static>(
             "dx": { "type": "number" },
             "dy": { "type": "number" },
             "expected_control_generation": { "type": "integer", "minimum": 0 },
+            "expected_revision": { "type": "integer", "minimum": 0 },
+            "idempotency_key": { "type": "string" },
+            "dry_run": { "type": "boolean" },
             "op_id": { "type": "string" },
             "op_seq": { "type": "integer", "minimum": 0 }
         },
         "required": ["opaque_ref", "action"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_ACT,
         "Execute an authenticated action on a sealed opaque element ref.",
-        "browser.act(opaque_ref: string, action: string, text?: string): object",
+        "browser.act(opaque_ref: string, action: string, text?: string, idempotency_key?: string, expected_revision?: integer, dry_run?: boolean): object",
         schema,
+        None,
+        Some(mutating_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_act(&state, params).await })
@@ -269,6 +297,9 @@ fn register_batch<A: EngineAdapter + 'static>(
         "type": "object",
         "properties": {
             "batch_op_id": { "type": "string" },
+            "idempotency_key": { "type": "string" },
+            "expected_revision": { "type": "integer", "minimum": 0 },
+            "dry_run": { "type": "boolean" },
             "op_seq": { "type": "integer", "minimum": 0 },
             "control_gen": { "type": "integer", "minimum": 0 },
             "steps": {
@@ -306,7 +337,8 @@ fn register_batch<A: EngineAdapter + 'static>(
                         "vault_entry_id": { "type": "string", "minLength": 1, "maxLength": 256 },
                         "dx": { "type": "number" },
                         "dy": { "type": "number" },
-                        "irreversible": { "type": "boolean" }
+                        "irreversible": { "type": "boolean" },
+                        "expected_revision": { "type": "integer", "minimum": 0 }
                     },
                     "required": ["tab", "ref", "action"],
                     "additionalProperties": false
@@ -316,11 +348,13 @@ fn register_batch<A: EngineAdapter + 'static>(
         "required": ["batch_op_id", "op_seq", "control_gen", "steps"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_BATCH,
         "Execute a crash-safe bounded multi-step action batch with receipt persistence.",
-        "browser.batch(batch_op_id: string, op_seq: integer, control_gen: integer, steps: array): object",
+        "browser.batch(batch_op_id: string, op_seq: integer, control_gen: integer, steps: array, idempotency_key?: string, expected_revision?: integer, dry_run?: boolean): object",
         schema,
+        None,
+        Some(mutating_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_batch(&state, params).await })
@@ -343,11 +377,13 @@ fn register_wait<A: EngineAdapter + 'static>(
         "required": ["tab_id"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_WAIT,
         "Wait until a tab reaches a mutation sequence or query match.",
         "browser.wait(tab_id: integer, min_mutation_seq?: integer, query?: string): object",
         schema,
+        None,
+        Some(read_only_ann()),
         move |params, ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_wait(&state, params, ctx).await })
@@ -362,16 +398,20 @@ fn register_close<A: EngineAdapter + 'static>(
     let schema = json!({
         "type": "object",
         "properties": {
-            "tab_id": { "type": "integer", "minimum": 1 }
+            "tab_id": { "type": "integer", "minimum": 1 },
+            "expected_revision": { "type": "integer", "minimum": 0 },
+            "dry_run": { "type": "boolean" }
         },
         "required": ["tab_id"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_CLOSE,
         "Close an open browser tab and discard its host state.",
-        "browser.close(tab_id: integer): object",
+        "browser.close(tab_id: integer, expected_revision?: integer, dry_run?: boolean): object",
         schema,
+        None,
+        Some(destructive_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_close(&state, params).await })
@@ -395,11 +435,13 @@ fn register_control<A: EngineAdapter + 'static>(
         "required": ["tab_id", "action"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_CONTROL,
         "Arbitrate live human takeover, watch mode, and agent resume for a tab.",
         "browser.control(tab_id: integer, action: string): object",
         schema,
+        None,
+        Some(mutating_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_control(&state, params).await })
@@ -424,16 +466,19 @@ fn register_transfer<A: EngineAdapter + 'static>(
             "encoding": { "type": "string", "enum": ["utf8", "base64"] },
             "rel_path": { "type": "string" },
             "profile_id": { "type": "string" },
-            "tab_id": { "type": "integer", "minimum": 1 }
+            "tab_id": { "type": "integer", "minimum": 1 },
+            "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_TRANSFER,
         "Stage/commit downloads, cancel transfers, and verify approved uploads.",
         "browser.transfer(action: string, ...): object",
         schema,
+        None,
+        Some(mutating_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_transfer(&state, params).await })
@@ -468,11 +513,13 @@ fn register_capture<A: EngineAdapter + 'static>(
         "required": ["tab_id"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_CAPTURE,
         "Capture a redacted, bounded PNG visual snapshot and digest for an open tab.",
         "browser.capture(tab_id: integer, expected_viewport_rev?: integer, scale?: number, max_side?: integer, region?: object, target_ref?: string): object",
         schema,
+        None,
+        Some(read_only_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_capture(&state, params).await })
@@ -489,16 +536,20 @@ fn register_navigate<A: EngineAdapter + 'static>(
         "properties": {
             "tab_id": { "type": "integer", "minimum": 1 },
             "url": { "type": "string" },
-            "history": { "type": "string", "enum": ["back", "forward", "reload"] }
+            "history": { "type": "string", "enum": ["back", "forward", "reload"] },
+            "expected_revision": { "type": "integer", "minimum": 0 },
+            "dry_run": { "type": "boolean" }
         },
         "required": ["tab_id"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_NAVIGATE,
         "Navigate an existing open browser tab to a new URL or step its session history.",
-        "browser.navigate(tab_id: integer, url?: string, history?: string): object",
+        "browser.navigate(tab_id: integer, url?: string, history?: string, idempotency_key?: string, expected_revision?: integer, dry_run?: boolean): object",
         schema,
+        None,
+        Some(mutating_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_navigate(&state, params).await })
@@ -516,16 +567,20 @@ fn register_tabs<A: EngineAdapter + 'static>(
             "action": { "type": "string", "enum": ["list", "switch", "new"] },
             "tab_id": { "type": "integer", "minimum": 1 },
             "url": { "type": "string" },
-            "profile_id": { "type": "string" }
+            "profile_id": { "type": "string" },
+            "expected_revision": { "type": "integer", "minimum": 0 },
+            "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_TABS,
         "List, switch, or open browser tabs and inspect their live frame metadata.",
-        "browser.tabs(action: string, tab_id?: integer, url?: string, profile_id?: string): object",
+        "browser.tabs(action: string, tab_id?: integer, url?: string, profile_id?: string, idempotency_key?: string, expected_revision?: integer, dry_run?: boolean): object",
         schema,
+        None,
+        Some(mutating_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_tabs(&state, params).await })
@@ -551,16 +606,19 @@ fn register_cookies<A: EngineAdapter + 'static>(
             "secure": { "type": "boolean" },
             "http_only": { "type": "boolean" },
             "same_site": { "type": "string", "enum": ["strict", "lax", "none"] },
-            "max_age_secs": { "type": "integer" }
+            "max_age_secs": { "type": "integer" },
+            "dry_run": { "type": "boolean" }
         },
         "required": ["action"],
         "additionalProperties": false
     });
-    builder.capability(
+    builder.capability_with_meta(
         BROWSER_COOKIES,
         "Get, set, or clear origin-scoped cookies for a profile or tab.",
-        "browser.cookies(action: string, tab_id?: integer, url?: string, profile_id?: string, name?: string, value?: string): object",
+        "browser.cookies(action: string, tab_id?: integer, url?: string, profile_id?: string, name?: string, value?: string, idempotency_key?: string, expected_revision?: integer, dry_run?: boolean): object",
         schema,
+        None,
+        Some(mutating_ann()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_cookies(&state, params).await })
