@@ -3,13 +3,16 @@
 use std::sync::Arc;
 
 use axp_browser_proto::{
-    BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_COOKIES,
-    BROWSER_FIND, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TABS,
-    BROWSER_TRANSFER, BROWSER_UI_CHROME_CONTROL_INVOKE, BROWSER_UI_CHROME_CONTROLS_LIST,
-    BROWSER_UI_MENU_INVOKE, BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO,
-    BROWSER_WAIT,
+    BROWSER_ACT, BROWSER_BATCH, BROWSER_BOOKMARKS, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL,
+    BROWSER_COOKIES, BROWSER_DOWNLOADS, BROWSER_FIND, BROWSER_HISTORY, BROWSER_NAVIGATE,
+    BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_PERMISSIONS, BROWSER_PROFILES, BROWSER_QUERY,
+    BROWSER_SETTINGS, BROWSER_TABS, BROWSER_TRANSFER, BROWSER_UI_CHROME_CONTROL_INVOKE,
+    BROWSER_UI_CHROME_CONTROLS_LIST, BROWSER_UI_MENU_INVOKE, BROWSER_UI_MENU_LIST,
+    BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO, BROWSER_WAIT, BROWSER_WINDOWS,
 };
-use axp_core::{CancellationToken, CapabilitySet, InvocationContext};
+use axp_core::{
+    CancellationToken, CapabilitySet, Error as AxpError, InProcessOutput, InvocationContext,
+};
 use serde_json::Value;
 
 use crate::adapter::EngineAdapter;
@@ -21,6 +24,10 @@ use crate::server::provider::cookies::handle_cookies;
 use crate::server::provider::handlers::{handle_act, handle_find, handle_observe, handle_wait};
 use crate::server::provider::nav_tabs::{handle_navigate, handle_tabs};
 use crate::server::provider::open_close::{handle_close, handle_open};
+use crate::server::provider::priority1::{
+    handle_bookmarks, handle_downloads, handle_history, handle_permissions, handle_profiles,
+    handle_settings, handle_windows,
+};
 use crate::server::provider::query::handle_query;
 use crate::server::provider::ui::{
     handle_chrome_control_invoke, handle_chrome_controls_list, handle_menu_invoke,
@@ -71,14 +78,31 @@ pub async fn dispatch_browser_capability<A: EngineAdapter + 'static>(
         BROWSER_UI_SHORTCUT_INVOKE => handle_shortcut_invoke(state, params).await,
         BROWSER_UI_MENU_LIST => handle_menu_list(state, params).await,
         BROWSER_UI_MENU_INVOKE => handle_menu_invoke(state, params).await,
-        other => {
-            return Err(HostError::InvalidParams(format!(
-                "unsupported browser capability `{other}`"
-            )));
-        }
+        other => dispatch_priority1_capability(state, other, params)
+            .await
+            .ok_or_else(|| {
+                HostError::InvalidParams(format!("unsupported browser capability `{other}`"))
+            })?,
     }
     .map_err(|err| HostError::Server(err.to_string()))?;
     output.result.ok_or_else(|| {
         HostError::Server(format!("capability `{capability}` returned empty output"))
     })
+}
+
+async fn dispatch_priority1_capability<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+    capability: &str,
+    params: &Value,
+) -> Option<Result<InProcessOutput, AxpError>> {
+    match capability {
+        BROWSER_WINDOWS => Some(handle_windows(state, params).await),
+        BROWSER_BOOKMARKS => Some(handle_bookmarks(state, params).await),
+        BROWSER_HISTORY => Some(handle_history(state, params).await),
+        BROWSER_DOWNLOADS => Some(handle_downloads(state, params).await),
+        BROWSER_PERMISSIONS => Some(handle_permissions(state, params).await),
+        BROWSER_PROFILES => Some(handle_profiles(state, params).await),
+        BROWSER_SETTINGS => Some(handle_settings(state, params).await),
+        _ => None,
+    }
 }

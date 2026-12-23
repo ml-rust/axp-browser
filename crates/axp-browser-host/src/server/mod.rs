@@ -9,14 +9,14 @@ mod refs;
 #[cfg(target_os = "linux")]
 mod sideband_loop;
 pub(crate) mod state;
-mod state_provider;
+pub(crate) mod state_provider;
 mod state_tabs;
 mod subsystem_hooks;
 mod subsystems;
 pub(crate) mod tab_history;
 mod tab_snapshot;
 mod transport;
-mod ui_state;
+pub(crate) mod ui_state;
 
 pub use options::BrowserServerOptions;
 pub use provider::{

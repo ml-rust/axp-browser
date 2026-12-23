@@ -1,13 +1,15 @@
 //! Shared state and `OpaqueRef` hex helpers for the AXP browser host server.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use axp_browser_net::{CookieJar, TransferBroker, TransferLimits};
+use axp_browser_net::{
+    CookieJar, IpFilterPolicy, NetworkClient, NetworkClientConfig, TransferBroker, TransferLimits,
+};
 use axp_browser_proto::{
-    DiscardBlockers, OpaqueRef, OpaqueRefPayload, SessionKey, TabLifecycleState,
+    BrowserSettings, DiscardBlockers, OpaqueRef, OpaqueRefPayload, SessionKey, TabLifecycleState,
 };
 use axp_browser_sandbox::SandboxReport;
 use axp_browser_store::{BrowserStore, UndoEntry};
@@ -18,11 +20,16 @@ use zeroize::Zeroize;
 use crate::activation::UserActivationState;
 use crate::adapter::EngineAdapter;
 use crate::cache::ObservationCache;
-use crate::commands::{BrowserCommandService, CommandIdempotencyStore, PresentationMode};
+use crate::commands::{
+    BrowserCommandService, ClosedTabEntry, CommandIdempotencyStore, DEFAULT_WINDOW_ID,
+    PresentationMode, WindowRecord,
+};
 use crate::control::{ControlArbiter, TabInFlightTracker};
+use crate::downloads::{DownloadManager, DownloadManagerConfig, DownloadStore};
 use crate::error::HostError;
 use crate::frame_tree::{FrameEntry, FrameTree, RectF32};
 use crate::oopif::OpenerRegistry;
+use crate::permissions::SitePermissionBroker;
 use crate::process_pool::{
     CoopCoepGroup, ProcessSwapOutcome, SiteInstanceKey, SiteProcessPool, origin_from_url,
 };
@@ -35,6 +42,35 @@ use crate::server::tab_snapshot::TabSnapshot;
 
 /// Maximum number of concurrent `browser.capture` operations allowed per host instance.
 pub(crate) const MAX_CONCURRENT_CAPTURES: usize = 4;
+
+fn init_download_manager(
+    download_dir: PathBuf,
+    allow_loopback: bool,
+) -> Result<DownloadManager, HostError> {
+    let dl_store = DownloadStore::in_memory()?;
+    let ip_policy = if allow_loopback {
+        IpFilterPolicy::AllowLoopback
+    } else {
+        IpFilterPolicy::PublicOnly
+    };
+    let dl_client = Arc::new(
+        NetworkClient::new(NetworkClientConfig {
+            ip_policy,
+            ..NetworkClientConfig::default()
+        })
+        .map_err(|err| HostError::Server(format!("init download client: {err}")))?,
+    );
+    let (dl_event_tx, _dl_event_rx) = tokio::sync::mpsc::channel(64);
+    Ok(DownloadManager::new(
+        DownloadManagerConfig {
+            download_dir,
+            ..DownloadManagerConfig::default()
+        },
+        dl_store,
+        dl_client,
+        dl_event_tx,
+    ))
+}
 
 /// Mutable server-side record for a single open browser tab.
 #[derive(Debug, Clone)]
@@ -69,6 +105,10 @@ pub struct TabRecord {
     pub lifecycle_state: TabLifecycleState,
     /// Active discard blockers preventing automatic sleep or hibernation.
     pub discard_blockers: DiscardBlockers,
+    /// Whether this tab is pinned in its window's tab strip.
+    pub pinned: bool,
+    /// Whether audio output from this tab is muted.
+    pub muted: bool,
 }
 
 pub(crate) use crate::server::options::BrowserServerOptions;
@@ -95,6 +135,12 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     pub(crate) tabs: Mutex<HashMap<u64, TabRecord>>,
     pub(super) snapshots: StdMutex<HashMap<u64, TabSnapshot>>,
     pub(crate) active_tab_by_window: StdMutex<HashMap<u64, u64>>,
+    windows: StdMutex<HashMap<u64, WindowRecord>>,
+    next_window_id: AtomicU64,
+    pub(super) closed_tabs: StdMutex<VecDeque<ClosedTabEntry>>,
+    settings: StdMutex<BrowserSettings>,
+    downloads: Mutex<DownloadManager>,
+    permissions: StdMutex<SitePermissionBroker>,
     pub(crate) command_idempotency: StdMutex<CommandIdempotencyStore>,
     next_tab_id: AtomicU64,
     rev: AtomicU64,
@@ -158,6 +204,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         };
         let upload_root = transfer_dir.join("uploads");
         create_dir_0700(&upload_root)?;
+        let download_dir = transfer_dir.join("downloads");
         let transfer_broker = TransferBroker::new(transfer_dir, TransferLimits::default())
             .map_err(|err| HostError::Storage(err.to_string()))?;
         let artifact_store = match options.artifact_dir {
@@ -169,6 +216,10 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         subsystems.set_enforce_agent_grants(options.enforce_agent_grants);
         let daily_store =
             crate::server::daily_store::DailyStoreHandle::new(options.durable_store.clone())?;
+        let downloads = init_download_manager(download_dir, options.allow_loopback_downloads)?;
+        let permissions = SitePermissionBroker::in_memory()?;
+        let mut windows = HashMap::new();
+        windows.insert(DEFAULT_WINDOW_ID, WindowRecord::default_primary());
         Ok(Self {
             adapter,
             receipts,
@@ -190,6 +241,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             tabs: Mutex::new(HashMap::new()),
             snapshots: StdMutex::new(HashMap::new()),
             active_tab_by_window: StdMutex::new(HashMap::new()),
+            windows: StdMutex::new(windows),
+            next_window_id: AtomicU64::new(DEFAULT_WINDOW_ID + 1),
+            closed_tabs: StdMutex::new(VecDeque::new()),
+            settings: StdMutex::new(BrowserSettings::default()),
+            downloads: Mutex::new(downloads),
+            permissions: StdMutex::new(permissions),
             command_idempotency: StdMutex::new(CommandIdempotencyStore::default()),
             next_tab_id: AtomicU64::new(1),
             rev: AtomicU64::new(1),
@@ -288,6 +345,48 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn profile_registry(&self) -> Option<&Arc<ProfileRegistry>> {
         self.profile_registry.as_ref()
+    }
+
+    /// Borrow the optional shared [`ProfileRegistry`] for internal command services.
+    #[must_use]
+    pub(crate) fn profile_registry_ref(&self) -> Option<&Arc<ProfileRegistry>> {
+        self.profile_registry.as_ref()
+    }
+
+    /// Borrow the async-guarded [`DownloadManager`] for internal command services.
+    #[must_use]
+    pub(crate) fn downloads_mutex(&self) -> &Mutex<DownloadManager> {
+        &self.downloads
+    }
+
+    /// Borrow the synchronous [`SitePermissionBroker`] for internal command services.
+    #[must_use]
+    pub(crate) fn permissions_mutex(&self) -> &StdMutex<SitePermissionBroker> {
+        &self.permissions
+    }
+
+    /// Borrow the window registry mutex.
+    #[must_use]
+    pub(crate) fn windows_mutex(&self) -> &StdMutex<HashMap<u64, WindowRecord>> {
+        &self.windows
+    }
+
+    /// Allocate the next unique window identifier.
+    #[must_use]
+    pub(crate) fn alloc_window_id(&self) -> u64 {
+        self.next_window_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Borrow the closed-tab reopen ring mutex.
+    #[must_use]
+    pub(crate) fn closed_tabs_mutex(&self) -> &StdMutex<VecDeque<ClosedTabEntry>> {
+        &self.closed_tabs
+    }
+
+    /// Borrow the live [`BrowserSettings`] mutex.
+    #[must_use]
+    pub(crate) fn settings_mutex(&self) -> &StdMutex<BrowserSettings> {
+        &self.settings
     }
 
     /// Borrow the optional renderer [`SandboxReport`], if configured.

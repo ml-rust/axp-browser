@@ -193,6 +193,8 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             surface_token: None,
             lifecycle_state: TabLifecycleState::Active,
             discard_blockers: DiscardBlockers::empty(),
+            pinned: false,
+            muted: false,
         };
         self.state.upsert_tab(record).await;
         if let Ok(mut history) = self.state.tab_history.lock() {

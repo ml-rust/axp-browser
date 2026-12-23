@@ -31,6 +31,8 @@ pub(crate) mod mutation_safety;
 pub(crate) mod nav_tabs;
 pub(crate) mod observe_cache;
 pub(crate) mod open_close;
+mod priority1;
+mod priority1_schemas;
 pub(crate) mod query;
 mod schemas;
 mod ui;

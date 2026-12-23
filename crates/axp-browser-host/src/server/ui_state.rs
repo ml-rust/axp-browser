@@ -212,6 +212,16 @@ impl HostUiState {
         &self.ui.home_url
     }
 
+    /// Update the live dark-theme preference in `UiState`.
+    pub(crate) fn set_theme_dark(&mut self, dark: bool) {
+        self.ui.theme_dark = dark;
+    }
+
+    /// Update the live home URL in `UiState`.
+    pub(crate) fn set_home_url(&mut self, url: String) {
+        self.ui.home_url = url;
+    }
+
     /// Dispatch a [`UiCommand`] through [`CommandDispatcher`] for `actor`.
     ///
     /// # Errors

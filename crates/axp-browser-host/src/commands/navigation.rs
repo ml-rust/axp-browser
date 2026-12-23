@@ -183,6 +183,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
                 &nav.url,
             )
             .await;
+        self.record_history_visit(&nav.url, None);
         let result = NavCommandResult {
             tab_id,
             frame_id: nav.frame_id,

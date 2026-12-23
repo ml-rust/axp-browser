@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use axp_browser_net::NetError;
 use axp_browser_proto::{
-    BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_COOKIES,
-    BROWSER_FIND, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TABS,
-    BROWSER_TRANSFER, BROWSER_UI_CHROME_CONTROL_INVOKE, BROWSER_UI_CHROME_CONTROLS_LIST,
-    BROWSER_UI_MENU_INVOKE, BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO,
-    BROWSER_WAIT,
+    BROWSER_ACT, BROWSER_BATCH, BROWSER_BOOKMARKS, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL,
+    BROWSER_COOKIES, BROWSER_DOWNLOADS, BROWSER_FIND, BROWSER_HISTORY, BROWSER_NAVIGATE,
+    BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_PERMISSIONS, BROWSER_PROFILES, BROWSER_QUERY,
+    BROWSER_SETTINGS, BROWSER_TABS, BROWSER_TRANSFER, BROWSER_UI_CHROME_CONTROL_INVOKE,
+    BROWSER_UI_CHROME_CONTROLS_LIST, BROWSER_UI_MENU_INVOKE, BROWSER_UI_MENU_LIST,
+    BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO, BROWSER_WAIT, BROWSER_WINDOWS,
 };
 use axp_core::{Error as AxpError, InProcessProvider, InProcessProviderBuilder};
 use axp_proto::CapabilityAnnotations;
@@ -24,6 +25,7 @@ use crate::server::provider::cookies::handle_cookies;
 use crate::server::provider::handlers::{handle_act, handle_find, handle_observe, handle_wait};
 use crate::server::provider::nav_tabs::{handle_navigate, handle_tabs};
 use crate::server::provider::open_close::{handle_close, handle_open};
+use crate::server::provider::priority1_schemas::register_priority1_capabilities;
 use crate::server::provider::query::handle_query;
 use crate::server::provider::ui_schemas::register_ui_capabilities;
 use crate::server::provider::undo::handle_undo;
@@ -75,6 +77,13 @@ pub const BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_UI_SHORTCUT_INVOKE,
     BROWSER_UI_MENU_LIST,
     BROWSER_UI_MENU_INVOKE,
+    BROWSER_WINDOWS,
+    BROWSER_BOOKMARKS,
+    BROWSER_HISTORY,
+    BROWSER_DOWNLOADS,
+    BROWSER_PERMISSIONS,
+    BROWSER_PROFILES,
+    BROWSER_SETTINGS,
 ];
 
 /// Build the in-process `"browser"` provider wired to `state`.
@@ -97,7 +106,8 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
     let builder = register_tabs(builder, Arc::clone(&state));
     let builder = register_cookies(builder, Arc::clone(&state));
     let builder = register_undo(builder, Arc::clone(&state));
-    let builder = register_ui_capabilities(builder, state);
+    let builder = register_ui_capabilities(builder, Arc::clone(&state));
+    let builder = register_priority1_capabilities(builder, state);
     builder
         .build()
         .map_err(|err| HostError::Server(err.to_string()))
@@ -577,11 +587,25 @@ fn register_tabs<A: EngineAdapter + 'static>(
     let schema = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["list", "switch", "new"] },
+            "action": {
+                "type": "string",
+                "enum": [
+                    "list",
+                    "switch",
+                    "new",
+                    "duplicate",
+                    "reopen",
+                    "pin",
+                    "unpin",
+                    "mute",
+                    "unmute"
+                ]
+            },
             "tab_id": { "type": "integer", "minimum": 1 },
             "url": { "type": "string" },
             "profile_id": { "type": "string" },
             "expected_revision": { "type": "integer", "minimum": 0 },
+            "idempotency_key": { "type": "string" },
             "dry_run": { "type": "boolean" }
         },
         "required": ["action"],

@@ -7,6 +7,7 @@ use axp_browser_store::StoredTabRecord;
 use axp_core::HostStateStore;
 
 use crate::adapter::EngineAdapter;
+use crate::commands::{ClosedTabEntry, MAX_CLOSED_TABS};
 use crate::control::{InFlightGuard, InFlightOp};
 use crate::error::HostError;
 use crate::server::state::{BrowserServerState, TabRecord};
@@ -138,31 +139,45 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         self.notify_tab_changed(tab_id, revision);
     }
 
-    /// Remove a tab record and emit removal events on the attached `HostStateStore`.
+    /// Remove a tab record, push it to the closed-tab ring, and emit removal events.
     pub async fn remove_tab(&self, tab_id: u64) -> bool {
         let (removed, next_in_window) = {
             let mut tabs = self.tabs.lock().await;
-            let removed = tabs
-                .remove(&tab_id)
-                .map(|tab| (tab.root_frame_id, tab.window_id));
-            let next_in_window = removed.and_then(|(_, window_id)| {
+            let removed = tabs.remove(&tab_id);
+            let next_in_window = removed.as_ref().and_then(|tab| {
+                let window_id = tab.window_id;
                 tabs.values()
-                    .filter(|tab| tab.window_id == window_id)
-                    .map(|tab| tab.tab_id)
+                    .filter(|t| t.window_id == window_id)
+                    .map(|t| t.tab_id)
                     .min()
                     .map(|next| (window_id, next))
-                    .or(None)
             });
             (removed, next_in_window)
         };
-        if let Some((_, window_id)) = removed
-            && let Ok(mut active) = self.active_tab_by_window.lock()
-            && active.get(&window_id).copied() == Some(tab_id)
+        let Some(removed_tab) = removed else {
+            return false;
+        };
+        let closed_entry = ClosedTabEntry {
+            window_id: removed_tab.window_id,
+            profile_id: removed_tab.profile_id,
+            url: removed_tab.url,
+            pinned: removed_tab.pinned,
+            muted: removed_tab.muted,
+            closed_at_millis: self.daily_store().now_millis(),
+        };
+        if let Ok(mut closed) = self.closed_tabs.lock() {
+            if closed.len() >= MAX_CLOSED_TABS {
+                closed.pop_front();
+            }
+            closed.push_back(closed_entry);
+        }
+        if let Ok(mut active) = self.active_tab_by_window.lock()
+            && active.get(&removed_tab.window_id).copied() == Some(tab_id)
         {
             if let Some((_, next_tab_id)) = next_in_window {
-                active.insert(window_id, next_tab_id);
+                active.insert(removed_tab.window_id, next_tab_id);
             } else {
-                active.remove(&window_id);
+                active.remove(&removed_tab.window_id);
             }
         }
         if let Ok(mut snaps) = self.snapshots.lock() {
@@ -174,36 +189,39 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         if let Some(store) = &self.durable_store {
             let _ = store.remove_tab(tab_id);
         }
-        if let Some((root_frame_id, _)) = removed {
-            if let Ok(mut activation) = self.activation.lock() {
-                activation.remove_frame(root_frame_id);
-            }
-            if let Ok(mut cache) = self.observation_cache.lock() {
-                cache.invalidate_frame(root_frame_id);
-            }
-            self.detach_tab_site_isolation(tab_id, root_frame_id);
-            let revision = self.next_rev();
-            if let Some(store) = self.clone_state_store() {
-                for leaf in super::state_provider::TAB_LEAVES {
-                    store.notify_removed(
-                        format!("{}{tab_id}/{leaf}", super::state_provider::TABS_URI_PREFIX),
-                        revision,
-                    );
-                }
-                store.notify_changed(
-                    super::state_provider::TABS_LIST_URI.to_owned(),
-                    "application/json",
-                    revision,
-                );
-                store.notify_changed(
-                    super::state_provider::UI_URI.to_owned(),
-                    "application/json",
+        if let Ok(mut activation) = self.activation.lock() {
+            activation.remove_frame(removed_tab.root_frame_id);
+        }
+        if let Ok(mut cache) = self.observation_cache.lock() {
+            cache.invalidate_frame(removed_tab.root_frame_id);
+        }
+        self.detach_tab_site_isolation(tab_id, removed_tab.root_frame_id);
+        let revision = self.next_rev();
+        if let Some(store) = self.clone_state_store() {
+            for leaf in super::state_provider::TAB_LEAVES {
+                store.notify_removed(
+                    format!("{}{tab_id}/{leaf}", super::state_provider::TABS_URI_PREFIX),
                     revision,
                 );
             }
-            true
-        } else {
-            false
+            store.notify_changed(
+                super::state_provider::TABS_LIST_URI.to_owned(),
+                "application/json",
+                revision,
+            );
+            store.notify_changed(
+                super::state_provider::UI_URI.to_owned(),
+                "application/json",
+                revision,
+            );
+        }
+        true
+    }
+
+    /// Emit a state-change SSE notification for `uri` on the attached `HostStateStore`.
+    pub(crate) fn notify_state_changed(&self, uri: &str, revision: u64) {
+        if let Some(store) = self.clone_state_store() {
+            store.notify_changed(uri.to_owned(), "application/json", revision);
         }
     }
 

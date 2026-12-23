@@ -14,6 +14,7 @@ use axp_browser_proto::ControlOwner;
 mod capture_acceptance;
 mod command_layer;
 mod containment;
+mod priority1_domains;
 mod w01_lifecycle;
 
 #[test]
@@ -2683,6 +2684,7 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
         enforce_agent_grants: false,
         mcp_edge: false,
         mcp_bootstrap_token: None,
+        allow_loopback_downloads: false,
     };
     let (_runtime, state) = build_browser_runtime_with_options(adapter, options)?;
     assert_eq!(state.default_profile_id(), "work-1");

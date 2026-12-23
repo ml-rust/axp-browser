@@ -345,6 +345,17 @@ impl ProfileRegistry {
             .ok()
             .is_some_and(|map| map.contains_key(profile_id))
     }
+
+    /// Return all currently registered profile identifiers in sorted order.
+    #[must_use]
+    pub fn list_ids(&self) -> Vec<String> {
+        let Ok(map) = self.profiles.lock() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = map.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
 }
 
 pub(crate) fn create_dir_0700(path: &Path) -> Result<(), HostError> {

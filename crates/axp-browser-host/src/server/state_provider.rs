@@ -1,6 +1,9 @@
 //! Lazy `axp_core::StateProvider` exposing canonical `state://` URIs for host and tabs.
 
+use std::collections::BTreeMap;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_browser_proto::ControlOwner;
@@ -14,8 +17,15 @@ use crate::server::state::BrowserServerState;
 
 pub(super) const PRESENCE_URI: &str = "state://host/presence";
 pub(super) const TABS_LIST_URI: &str = "state://browser/tabs";
-pub(super) const UI_URI: &str = "state://browser/ui";
+pub(crate) const UI_URI: &str = "state://browser/ui";
 const SESSION_URI: &str = "state://browser/session";
+const WINDOWS_URI: &str = "state://browser/windows";
+const BOOKMARKS_URI: &str = "state://browser/bookmarks";
+const HISTORY_URI: &str = "state://browser/history";
+const DOWNLOADS_URI: &str = "state://browser/downloads";
+const PERMISSIONS_URI: &str = "state://browser/permissions";
+const PROFILES_URI: &str = "state://browser/profiles";
+const SETTINGS_URI: &str = "state://browser/settings";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -64,7 +74,19 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
         let snaps = self.state.list_snapshots();
         let host_rev = self.state.revision();
         let mut out = Vec::new();
-        for uri in [PRESENCE_URI, TABS_LIST_URI, UI_URI, SESSION_URI] {
+        for uri in [
+            PRESENCE_URI,
+            TABS_LIST_URI,
+            UI_URI,
+            SESSION_URI,
+            WINDOWS_URI,
+            BOOKMARKS_URI,
+            HISTORY_URI,
+            DOWNLOADS_URI,
+            PERMISSIONS_URI,
+            PROFILES_URI,
+            SETTINGS_URI,
+        ] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
                     uri.to_owned(),
@@ -204,7 +226,7 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 "tab_count": snaps.len(),
                 "durable": self.state.is_durable(),
             }),
-            _ => return None,
+            other => self.read_priority1_uri(other, host_rev, &snaps)?,
         };
         Some(StateEntry::new(
             uri.to_owned(),
@@ -212,6 +234,118 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
             host_rev,
             value,
         ))
+    }
+
+    fn read_priority1_uri(
+        &self,
+        uri: &str,
+        host_rev: u64,
+        snaps: &[crate::server::tab_snapshot::TabSnapshot],
+    ) -> Option<Value> {
+        match uri {
+            WINDOWS_URI => Some(self.read_windows_value(host_rev)),
+            BOOKMARKS_URI => {
+                let bookmarks = self.state.commands().list_bookmarks(None).ok()?;
+                Some(json!({
+                    "bookmarks": bookmarks,
+                    "total_count": bookmarks.len(),
+                }))
+            }
+            HISTORY_URI => {
+                let entries = self.state.commands().list_history(None, None).ok()?;
+                Some(json!({
+                    "entries": entries,
+                    "total_count": entries.len(),
+                }))
+            }
+            DOWNLOADS_URI => Some(self.read_downloads_value(host_rev)),
+            PERMISSIONS_URI => {
+                let permissions = self.state.commands().list_permissions();
+                Some(json!({
+                    "permissions": permissions,
+                    "total_count": permissions.len(),
+                }))
+            }
+            PROFILES_URI => Some(self.read_profiles_value(snaps)),
+            SETTINGS_URI => {
+                let snapshot = self.state.commands().get_settings().ok()?;
+                serde_json::to_value(snapshot).ok()
+            }
+            _ => None,
+        }
+    }
+
+    fn read_windows_value(&self, host_rev: u64) -> Value {
+        let tab_counts = self.state.tabs.try_lock().ok().map(|tabs| {
+            let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+            for tab in tabs.values() {
+                *counts.entry(tab.window_id).or_insert(0) += 1;
+            }
+            counts
+        });
+        let mut windows = self
+            .state
+            .windows_mutex()
+            .lock()
+            .map(|guard| guard.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for win in &mut windows {
+            win.active_tab_id = self.state.active_tab_id(win.window_id);
+            if let Some(counts) = &tab_counts {
+                win.tab_count = counts.get(&win.window_id).copied().unwrap_or(0);
+            }
+            win.revision = host_rev;
+        }
+        windows.sort_by_key(|w| w.window_id);
+        json!({
+            "windows": windows,
+            "total_count": windows.len(),
+        })
+    }
+
+    fn read_downloads_value(&self, host_rev: u64) -> Value {
+        let Ok(manager) = self.state.downloads_mutex().try_lock() else {
+            return json!({ "downloads": [], "total_count": 0, "busy": true, "revision": host_rev });
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let fut = pin!(manager.list());
+        match fut.poll(&mut cx) {
+            Poll::Ready(downloads) => json!({
+                "downloads": downloads,
+                "total_count": downloads.len(),
+            }),
+            Poll::Pending => {
+                json!({ "downloads": [], "total_count": 0, "busy": true, "revision": host_rev })
+            }
+        }
+    }
+
+    fn read_profiles_value(&self, snaps: &[crate::server::tab_snapshot::TabSnapshot]) -> Value {
+        let default_id = self.state.default_profile_id();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        counts.insert(default_id.to_owned(), 0);
+        if let Some(registry) = self.state.profile_registry_ref() {
+            for id in registry.list_ids() {
+                counts.entry(id).or_insert(0);
+            }
+        }
+        for snap in snaps {
+            *counts.entry(snap.profile_id.clone()).or_insert(0) += 1;
+        }
+        let profiles: Vec<Value> = counts
+            .into_iter()
+            .map(|(profile_id, active_tab_count)| {
+                json!({
+                    "profile_id": profile_id,
+                    "is_default": profile_id == default_id,
+                    "active_tab_count": active_tab_count,
+                })
+            })
+            .collect();
+        json!({
+            "profiles": profiles,
+            "total_count": profiles.len(),
+        })
     }
 }
 
@@ -245,6 +379,8 @@ mod tests {
                 surface_token: None,
                 lifecycle_state: TabLifecycleState::Active,
                 discard_blockers: DiscardBlockers::empty(),
+                pinned: false,
+                muted: false,
             })
             .await;
     }
@@ -375,6 +511,8 @@ mod tests {
                 surface_token: None,
                 lifecycle_state: TabLifecycleState::Active,
                 discard_blockers: DiscardBlockers::empty(),
+                pinned: false,
+                muted: false,
             })
             .await;
 

@@ -232,7 +232,94 @@ async fn handle_tabs_new<A: EngineAdapter + 'static>(
     }))
 }
 
-/// List, switch, or open browser tabs (`browser.tabs`).
+fn tabs_exec_opts(params: &Value) -> Result<ExecOptions, AxpError> {
+    Ok(ExecOptions {
+        dry_run: optional_bool(params, "dry_run")?.unwrap_or(false),
+        expected_revision: crate::server::provider::schemas::optional_u64(
+            params,
+            "expected_revision",
+        )?,
+        idempotency_key: optional_str(params, "idempotency_key")?.map(str::to_owned),
+    })
+}
+
+async fn handle_tabs_duplicate<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    params: &Value,
+) -> Result<InProcessOutput, AxpError> {
+    let tab_id = require_u64(params, "tab_id")?;
+    let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    state
+        .subsystems()
+        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_TABS)
+        .map_err(map_host_err)?;
+    let actor = ActorContext::Agent {
+        session_id: state.session_id(),
+    };
+    let opts = tabs_exec_opts(params)?;
+    let result = state
+        .commands()
+        .duplicate_tab(&actor, tab_id, &opts)
+        .await
+        .map_err(map_host_err)?;
+    InProcessOutput::json(&result)
+}
+
+async fn handle_tabs_reopen<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    params: &Value,
+) -> Result<InProcessOutput, AxpError> {
+    state
+        .subsystems()
+        .check_agent_capability(state.session_id(), state.default_profile_id(), BROWSER_TABS)
+        .map_err(map_host_err)?;
+    let actor = ActorContext::Agent {
+        session_id: state.session_id(),
+    };
+    let opts = tabs_exec_opts(params)?;
+    let result = state
+        .commands()
+        .reopen_closed_tab(&actor, &opts)
+        .await
+        .map_err(map_host_err)?;
+    InProcessOutput::json(&result)
+}
+
+async fn handle_tabs_flag<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    params: &Value,
+    pinned: Option<bool>,
+    muted: Option<bool>,
+) -> Result<InProcessOutput, AxpError> {
+    let tab_id = require_u64(params, "tab_id")?;
+    let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    state
+        .subsystems()
+        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_TABS)
+        .map_err(map_host_err)?;
+    let actor = ActorContext::Agent {
+        session_id: state.session_id(),
+    };
+    let opts = tabs_exec_opts(params)?;
+    let result = match (pinned, muted) {
+        (Some(flag), _) => state
+            .commands()
+            .set_tab_pinned(&actor, tab_id, flag, &opts)
+            .await
+            .map_err(map_host_err)?,
+        (_, Some(flag)) => state
+            .commands()
+            .set_tab_muted(&actor, tab_id, flag, &opts)
+            .await
+            .map_err(map_host_err)?,
+        (None, None) => {
+            return Err(invalid_params("missing tab flag update"));
+        }
+    };
+    InProcessOutput::json(&result)
+}
+
+/// List, switch, open, duplicate, reopen, pin/unpin, or mute/unmute browser tabs (`browser.tabs`).
 pub(super) async fn handle_tabs<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
@@ -242,8 +329,14 @@ pub(super) async fn handle_tabs<A: EngineAdapter + 'static>(
         "list" => handle_tabs_list(state).await,
         "switch" => handle_tabs_switch(state, params).await,
         "new" => handle_tabs_new(state, params).await,
+        "duplicate" => handle_tabs_duplicate(state, params).await,
+        "reopen" => handle_tabs_reopen(state, params).await,
+        "pin" => handle_tabs_flag(state, params, Some(true), None).await,
+        "unpin" => handle_tabs_flag(state, params, Some(false), None).await,
+        "mute" => handle_tabs_flag(state, params, None, Some(true)).await,
+        "unmute" => handle_tabs_flag(state, params, None, Some(false)).await,
         other => Err(invalid_params(format!(
-            "unsupported tabs action `{other}`; expected list, switch, or new"
+            "unsupported tabs action `{other}`; expected list, switch, new, duplicate, reopen, pin, unpin, mute, or unmute"
         ))),
     }
 }

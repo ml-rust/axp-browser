@@ -1,18 +1,32 @@
 //! Unified authoritative browser command layer shared by AXP providers,
 //! `browser.ui.*` chrome controls, and host-internal callers.
 
+mod bookmarks_history;
+mod downloads;
 mod envelope;
 mod idempotency;
 mod navigation;
+mod permissions;
 mod presentation;
+mod profiles;
 mod registry;
+mod settings;
 mod tabs;
+mod tabs_ext;
+mod windows;
 
+pub use bookmarks_history::{BookmarkRemoveResult, ClearHistoryResult};
+pub use downloads::DownloadSummary;
 pub use envelope::{
     ActorContext, BrowserCommandService, CloseTabResult, ExecOptions, NavCommandResult,
     TabCommandResult,
 };
 pub use idempotency::{COMMAND_IDEMPOTENCY_CAPACITY, CommandIdempotencyStore};
 pub(crate) use navigation::NavKind;
+pub use permissions::PermissionSummary;
 pub use presentation::{AttachPresentationResult, DetachPresentationResult, PresentationMode};
+pub use profiles::ProfileSummary;
 pub use registry::{OPERATION_REGISTRY, OperationSpec, find_operation_spec};
+pub use settings::{SettingUpdateResult, SettingsSnapshot};
+pub use tabs_ext::{ClosedTabEntry, MAX_CLOSED_TABS, TabFlagResult};
+pub use windows::{CloseWindowResult, DEFAULT_WINDOW_ID, WindowRecord};

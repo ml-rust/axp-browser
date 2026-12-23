@@ -33,6 +33,8 @@ pub struct BrowserServerOptions {
     pub mcp_edge: bool,
     /// Bearer bootstrap token required when `mcp_edge` is enabled (never logged or formatted).
     pub mcp_bootstrap_token: Option<String>,
+    /// Allow loopback HTTP downloads (for local fixtures/testing).
+    pub allow_loopback_downloads: bool,
 }
 
 impl Default for BrowserServerOptions {
@@ -57,6 +59,7 @@ impl BrowserServerOptions {
             enforce_agent_grants: true,
             mcp_edge: false,
             mcp_bootstrap_token: None,
+            allow_loopback_downloads: false,
         }
     }
 
@@ -89,6 +92,7 @@ impl std::fmt::Debug for BrowserServerOptions {
                 "has_mcp_bootstrap_token",
                 &self.mcp_bootstrap_token.is_some(),
             )
+            .field("allow_loopback_downloads", &self.allow_loopback_downloads)
             .finish()
     }
 }
@@ -102,5 +106,7 @@ mod tests {
         assert!(BrowserServerOptions::default().enforce_agent_grants);
         assert!(BrowserServerOptions::production().enforce_agent_grants);
         assert!(!BrowserServerOptions::insecure_for_tests().enforce_agent_grants);
+        assert!(!BrowserServerOptions::default().allow_loopback_downloads);
+        assert!(!BrowserServerOptions::production().allow_loopback_downloads);
     }
 }
