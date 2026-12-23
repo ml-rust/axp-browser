@@ -116,7 +116,10 @@ pub fn extract_zip_safe(
                 "update archive must not contain symlinks".to_owned(),
             ));
         }
-        let rel = validate_archive_entry_path(entry.name())?;
+        let entry_name = entry
+            .name()
+            .map_err(|err| HostError::InvalidInput(format!("invalid zip entry name: {err}")))?;
+        let rel = validate_archive_entry_path(&entry_name)?;
         let out_path = dest_dir.join(&rel);
 
         if entry.is_dir() {
