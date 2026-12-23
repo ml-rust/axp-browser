@@ -14,73 +14,54 @@
   ],
   "steps": [
     {
-      "id": "tabs-list-read-only",
-      "capability": "browser.tabs",
-      "operation": "list",
+      "id": "diagnostics-processes-read-only",
+      "capability": "browser.diagnostics",
+      "operation": "processes",
       "variant": "read_only",
       "params": {
-        "action": "list"
+        "action": "processes"
       },
       "expect_status": "exited",
       "observe_state_uris": [
-        "state://browser/tabs"
+        "state://browser/diagnostics"
       ],
       "predicates": [
         {
-          "uri": "state://browser/tabs",
-          "pointer": "/tabs",
-          "op": "exists"
-        },
-        {
-          "uri": "state://browser/tabs",
+          "uri": "state://browser/diagnostics",
           "op": "unchanged_from_before"
         }
       ]
     },
     {
-      "id": "settings-get-read-only",
-      "capability": "browser.settings",
-      "operation": "get",
+      "id": "ui-chrome-controls-web-read-only",
+      "capability": "browser.ui.chrome_controls_list",
       "variant": "read_only",
       "params": {
-        "action": "get"
+        "surface": "web"
       },
       "expect_status": "exited",
       "observe_state_uris": [
-        "state://browser/settings"
+        "state://browser/ui"
       ],
       "predicates": [
         {
-          "uri": "state://browser/settings",
-          "pointer": "/settings",
-          "op": "exists"
-        },
-        {
-          "uri": "state://browser/settings",
+          "uri": "state://browser/ui",
           "op": "unchanged_from_before"
         }
       ]
     },
     {
-      "id": "bookmarks-list-read-only",
-      "capability": "browser.bookmarks",
-      "operation": "list",
+      "id": "ui-chrome-controls-all-read-only",
+      "capability": "browser.ui.chrome_controls_list",
       "variant": "read_only",
-      "params": {
-        "action": "list"
-      },
+      "params": {},
       "expect_status": "exited",
       "observe_state_uris": [
-        "state://browser/bookmarks"
+        "state://browser/ui"
       ],
       "predicates": [
         {
-          "uri": "state://browser/bookmarks",
-          "pointer": "/bookmarks",
-          "op": "exists"
-        },
-        {
-          "uri": "state://browser/bookmarks",
+          "uri": "state://browser/ui",
           "op": "unchanged_from_before"
         }
       ]
@@ -416,20 +397,20 @@
       ]
     },
     {
-      "id": "permissions-list-read-only",
-      "capability": "browser.permissions",
-      "operation": "list",
+      "id": "lifecycle-status-read-only",
+      "capability": "browser.lifecycle",
+      "operation": "inspect_version",
       "variant": "read_only",
       "params": {
-        "action": "list"
+        "action": "inspect_version"
       },
       "expect_status": "exited",
       "observe_state_uris": [
-        "state://browser/permissions"
+        "state://browser/session"
       ],
       "predicates": [
         {
-          "uri": "state://browser/permissions",
+          "uri": "state://browser/session",
           "op": "unchanged_from_before"
         }
       ]

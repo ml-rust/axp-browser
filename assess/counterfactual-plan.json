@@ -1,0 +1,24 @@
+{
+  "suite_id": "axp-browser-settings-counterfactual",
+  "seed": "axp-browser-v1-cf-01",
+  "mode": "mutable",
+  "capability": "browser.settings",
+  "operation": "set",
+  "target_state_uri": "state://browser/settings",
+  "target_pointer": "/settings/download_dir",
+  "param_field": "value",
+  "unaffected_state_uris": [
+    "state://browser/bookmarks",
+    "state://browser/tabs"
+  ],
+  "base_params": {
+    "action": "set",
+    "key": "download_dir"
+  },
+  "value_b": "/tmp/axp-cf-dir-b",
+  "value_c": "/tmp/axp-cf-dir-c",
+  "restore_value": "/tmp/axp-cf-dir-restore",
+  "grants": [
+    "tool:browser.settings"
+  ]
+}

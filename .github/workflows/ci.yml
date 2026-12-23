@@ -107,11 +107,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install socat
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends socat
-      - name: Install axp-conformance (pinned to v1.0.0)
-        run: cargo install --git https://github.com/ml-rust/axp.git --rev 8aa5b935f462aa035a087c2d3190e34afcd11f29 axp-conformance
+      - name: Install axp-conformance (pinned to 71a7ca7)
+        run: cargo install --git https://github.com/ml-rust/axp.git --rev 71a7ca7 axp-conformance
       - name: Build axp-browser binary
         run: cargo build -p axp-browser-bin --bin axp-browser
-      - name: Run AXP 1.0 protocol conformance (--no-tools) against axp-browser serve
+      - name: Run AXP 1.0 conformance (browser.diagnostics) against axp-browser serve
         run: |
           set -euo pipefail
           WORKDIR="$(mktemp -d)"
@@ -136,4 +136,4 @@ jobs:
           socat "TCP-LISTEN:${PORT},bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:${SOCK}" &
           BRIDGE_PID=$!
           sleep 0.2
-          axp-conformance --url "http://127.0.0.1:${PORT}" --workspace "$WORKDIR" --no-tools
+          axp-conformance --url "http://127.0.0.1:${PORT}" --workspace "$WORKDIR" --tool browser.diagnostics --tool-params '{"action":"summary"}'
