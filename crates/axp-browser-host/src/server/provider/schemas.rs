@@ -109,6 +109,7 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
         super::daily_wave3b::register_daily_wave3b_capabilities(builder, Arc::clone(&state));
     let builder = super::daily_wave4a::register_daily_wave4a_capabilities(builder, &state);
     let builder = super::daily_wave4b::register_daily_wave4b_capabilities(builder, &state);
+    let builder = super::daily_wave5a::register_daily_wave5a_capabilities(builder, &state);
     builder
         .build()
         .map_err(|err| HostError::Server(err.to_string()))

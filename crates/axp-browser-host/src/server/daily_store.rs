@@ -283,4 +283,91 @@ impl DailyStoreHandle {
             "passkeys": passkeys,
         })
     }
+
+    /// Serialize stored prompt items for `state://browser/prompts`.
+    #[must_use]
+    pub(crate) fn snapshot_prompts(&self) -> Value {
+        let items = self.store.list_prompt_items().unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "items": items,
+        })
+    }
+
+    /// Serialize stored site permissions for `state://browser/permissions`.
+    #[must_use]
+    pub(crate) fn snapshot_permissions(&self) -> Value {
+        let permissions = self.store.list_site_permissions().unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "permissions": permissions,
+        })
+    }
+
+    /// Serialize diagnostics settings for `state://browser/diagnostics`.
+    #[must_use]
+    pub(crate) fn snapshot_diagnostics(&self) -> Value {
+        let settings: Vec<Value> = self
+            .store
+            .list_settings()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.key.starts_with("diagnostics."))
+            .map(|s| json!({ "key": s.key, "value": s.value }))
+            .collect();
+        json!({
+            "revision": self.revision(),
+            "settings": settings,
+        })
+    }
+
+    /// Serialize AI settings (with secret fields redacted) and approval queue for `state://browser/ai`.
+    #[must_use]
+    pub(crate) fn snapshot_ai(&self) -> Value {
+        let settings: Vec<Value> = self
+            .store
+            .list_settings()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.key.starts_with("ai."))
+            .map(|s| json!({ "key": s.key, "value": redact_ai_secrets(s.value) }))
+            .collect();
+        let approval_queue = self
+            .store
+            .get_setting("ai.approval_queue")
+            .ok()
+            .flatten()
+            .map_or_else(|| json!([]), |s| redact_ai_secrets(s.value));
+        json!({
+            "revision": self.revision(),
+            "settings": settings,
+            "approval_queue": approval_queue,
+        })
+    }
+}
+
+fn is_secret_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "api_key" | "token" | "secret" | "password" | "authorization"
+    )
+}
+
+fn redact_ai_secrets(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let v = if is_secret_key(&k) {
+                        Value::String("[REDACTED]".to_owned())
+                    } else {
+                        redact_ai_secrets(v)
+                    };
+                    (k, v)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_ai_secrets).collect()),
+        other => other,
+    }
 }

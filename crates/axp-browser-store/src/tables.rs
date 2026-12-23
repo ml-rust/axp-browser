@@ -83,6 +83,21 @@ pub const AUTH_CONTAINERS_TABLE: TableDefinition<&str, &[u8]> =
 /// Passkey metadata records table (`id -> JSON bytes`).
 pub const PASSKEYS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("passkeys");
 
+/// Credential metadata records table (`id -> JSON bytes`, never raw passwords).
+pub const CREDENTIALS_META_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("credentials_meta");
+
+/// Autofill address records table (`id -> JSON bytes`).
+pub const ADDRESSES_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("autofill_addresses");
+
+/// Queued prompt records table (`id -> JSON bytes`).
+pub const PROMPTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("prompts_queue");
+
+/// Site permission records table (`key -> JSON bytes`).
+pub const PERMISSIONS_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("site_permissions");
+
 /// Durable representation of an open browser tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTabRecord {

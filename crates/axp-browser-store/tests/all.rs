@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_browser_store::{
-    BrowserStore, ClipboardRecord, ClosedTabRecord, ContainerRecord, DevToolsBreakpointRecord,
-    DevToolsNetRuleRecord, DevToolsSessionRecord, DialogRecord, DownloadRecord, FindBarStateRecord,
-    FramesStateRecord, InteractionStateRecord, MediaStateRecord, PasskeyRecord,
-    PrivacyConfigRecord, ProfileRecord, ReadingListRecord, SearchEngineRecord, StoreError,
-    StoredBookmark, StoredBookmarkFolder, StoredCookieRecord, StoredHistoryEntry, StoredSetting,
-    StoredTabGroup, StoredWorkspace, TabMetaRecord, WindowRecord,
+    AddressRecord, BrowserStore, ClipboardRecord, ClosedTabRecord, ContainerRecord,
+    CredentialMetaRecord, DevToolsBreakpointRecord, DevToolsNetRuleRecord, DevToolsSessionRecord,
+    DialogRecord, DownloadRecord, FindBarStateRecord, FramesStateRecord, InteractionStateRecord,
+    MediaStateRecord, PasskeyRecord, PrivacyConfigRecord, ProfileRecord, PromptItemRecord,
+    ReadingListRecord, SearchEngineRecord, SitePermissionRecord, StoreError, StoredBookmark,
+    StoredBookmarkFolder, StoredCookieRecord, StoredHistoryEntry, StoredSetting, StoredTabGroup,
+    StoredWorkspace, TabMetaRecord, WindowRecord,
 };
 use serde_json::json;
 
@@ -616,6 +617,96 @@ fn reopen_persists_wave4b_privacy_cookies_containers_and_passkeys() -> Result<()
         assert_eq!(store.list_passkeys()?, vec![passkey]);
         assert!(store.delete_passkey("pk-1")?);
         assert!(!store.delete_passkey("pk-1")?);
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn reopen_persists_wave5a_records() -> Result<(), StoreError> {
+    let path = temp_db_path("wave5a");
+    let cred = CredentialMetaRecord {
+        id: "cred-1".into(),
+        origin: "https://example.com".into(),
+        username: "alice".into(),
+        label: "Personal".into(),
+        updated_at_ms: 1_700_000_002_000,
+    };
+    let addr = AddressRecord {
+        id: "addr-1".into(),
+        full_name: "Alice Example".into(),
+        street: "1 Main St".into(),
+        city: "Metropolis".into(),
+        postal_code: "10001".into(),
+        country: "US".into(),
+        email: "alice@example.com".into(),
+        phone: "+1-555-0100".into(),
+        updated_at_ms: 1_700_000_002_001,
+    };
+    let prompt = PromptItemRecord {
+        id: "prm-1".into(),
+        kind: "permission".into(),
+        origin: "https://example.com".into(),
+        title: "Camera access".into(),
+        body: "Allow camera?".into(),
+        status: "pending".into(),
+        created_at_ms: 1_700_000_002_002,
+    };
+    let perm_a = SitePermissionRecord {
+        key: "https://example.com|camera".into(),
+        origin: "https://example.com".into(),
+        permission: "camera".into(),
+        decision: "allow".into(),
+        updated_at_ms: 1_700_000_002_003,
+    };
+    let perm_b = SitePermissionRecord {
+        key: "https://other.test|notifications".into(),
+        origin: "https://other.test".into(),
+        permission: "notifications".into(),
+        decision: "deny".into(),
+        updated_at_ms: 1_700_000_002_004,
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.put_credential_meta(&cred)?;
+        store.put_address(&addr)?;
+        store.put_prompt_item(&prompt)?;
+        store.put_site_permission(&perm_a)?;
+        store.put_site_permission(&perm_b)?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_credential_meta("cred-1")?, Some(cred.clone()));
+        assert_eq!(store.get_credential_meta("missing")?, None);
+        assert_eq!(store.list_credentials_meta()?, vec![cred]);
+        assert!(store.delete_credential_meta("cred-1")?);
+        assert!(!store.delete_credential_meta("cred-1")?);
+
+        assert_eq!(store.get_address("addr-1")?, Some(addr.clone()));
+        assert_eq!(store.get_address("missing")?, None);
+        assert_eq!(store.list_addresses()?, vec![addr]);
+        assert!(store.delete_address("addr-1")?);
+        assert!(!store.delete_address("addr-1")?);
+
+        assert_eq!(store.get_prompt_item("prm-1")?, Some(prompt.clone()));
+        assert_eq!(store.get_prompt_item("missing")?, None);
+        assert_eq!(store.list_prompt_items()?, vec![prompt]);
+        assert!(store.delete_prompt_item("prm-1")?);
+        assert!(!store.delete_prompt_item("prm-1")?);
+
+        assert_eq!(store.list_site_permissions()?.len(), 2);
+        assert_eq!(
+            store.get_site_permission(&perm_a.key)?,
+            Some(perm_a.clone())
+        );
+        assert_eq!(
+            store.clear_site_permissions(Some("https://example.com"))?,
+            1
+        );
+        assert_eq!(store.list_site_permissions()?, vec![perm_b.clone()]);
+        assert!(store.delete_site_permission(&perm_b.key)?);
+        assert!(!store.delete_site_permission(&perm_b.key)?);
+        assert_eq!(store.clear_site_permissions(None)?, 0);
     }
     let _ = std::fs::remove_file(&path);
     Ok(())

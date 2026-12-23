@@ -34,6 +34,10 @@ pub(super) const READING_LIST_URI: &str = "state://browser/reading_list";
 pub(super) const FRAMES_URI: &str = "state://browser/frames";
 pub(super) const PRIVACY_URI: &str = "state://browser/privacy";
 pub(super) const AUTH_URI: &str = "state://browser/auth";
+pub(super) const PROMPTS_URI: &str = "state://browser/prompts";
+pub(super) const PERMISSIONS_URI: &str = "state://browser/permissions";
+pub(super) const DIAGNOSTICS_URI: &str = "state://browser/diagnostics";
+pub(super) const AI_URI: &str = "state://browser/ai";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -119,6 +123,10 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
             FRAMES_URI,
             PRIVACY_URI,
             AUTH_URI,
+            PROMPTS_URI,
+            PERMISSIONS_URI,
+            DIAGNOSTICS_URI,
+            AI_URI,
         ] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
@@ -221,6 +229,10 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
             FRAMES_URI => ds.snapshot_frames(),
             PRIVACY_URI => ds.snapshot_privacy(),
             AUTH_URI => ds.snapshot_auth(),
+            PROMPTS_URI => ds.snapshot_prompts(),
+            PERMISSIONS_URI => ds.snapshot_permissions(),
+            DIAGNOSTICS_URI => ds.snapshot_diagnostics(),
+            AI_URI => ds.snapshot_ai(),
             _ => return None,
         };
         Some(StateEntry::new(

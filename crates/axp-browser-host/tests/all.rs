@@ -8827,3 +8827,119 @@ async fn b4b_wave4b_privacy_and_auth_40_ops() -> TestResult {
     assert!(auth_entry.value["passkeys"].is_array());
     Ok(())
 }
+
+#[tokio::test]
+async fn b5a_wave5a_creds_prompts_diag_collab_ai_perms_63_ops() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_browser_proto::DAILY_WAVE5A_CAPABILITIES;
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    assert_eq!(DAILY_WAVE5A_CAPABILITIES.len(), 63);
+
+    let sp = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = sp.list(None);
+    for uri in [
+        "state://browser/prompts",
+        "state://browser/permissions",
+        "state://browser/diagnostics",
+        "state://browser/ai",
+    ] {
+        assert!(uris.iter().any(|u| u.uri == uri), "missing URI `{uri}`");
+        assert!(sp.read(uri).is_some(), "unreadable URI `{uri}`");
+    }
+
+    let call = |op, p| {
+        let state = &state;
+        async move { dispatch_browser_capability(state, op, &p).await }
+    };
+
+    // Credentials: password_generate + address_add/address_list
+    let pw = call("browser.credentials.password_generate", json!({})).await?;
+    assert_eq!(pw["length"], 20);
+    assert_eq!(pw["csprng"], true);
+    let added = call(
+        "browser.credentials.address_add",
+        json!({ "full_name": "Jane Doe", "street": "1 Main St", "city": "Example" }),
+    )
+    .await?;
+    assert_eq!(added["added"], true);
+    assert_eq!(added["address"]["full_name"], "Jane Doe");
+    let addrs = call("browser.credentials.address_list", json!({})).await?;
+    assert_eq!(addrs["count"], 1);
+    assert!(addrs["addresses"].is_array());
+
+    // Prompts: permission_prompt_list + notification_list
+    let perm_prompts = call("browser.prompts.permission_prompt_list", json!({})).await?;
+    assert_eq!(perm_prompts["kind"], "permission");
+    assert!(perm_prompts["items"].is_array());
+    let notifs = call("browser.prompts.notification_list", json!({})).await?;
+    assert_eq!(notifs["kind"], "notification");
+    assert!(notifs["items"].is_array());
+
+    // Diagnostics: flags_list + dns_cache_flush
+    let flags = call("browser.diagnostics.flags_list", json!({})).await?;
+    assert!(flags["flags"].is_object());
+    let flushed = call("browser.diagnostics.dns_cache_flush", json!({})).await?;
+    assert_eq!(flushed["flushed"], true);
+
+    // Collaboration: control_status
+    let status = call("browser.collaboration.control_status", json!({})).await?;
+    assert_eq!(status["mode"], "active");
+
+    // AI: approval_queue_list
+    let queue = call("browser.ai.approval_queue_list", json!({})).await?;
+    assert!(queue["items"].is_array());
+
+    // Permissions: grant/list/reset and state://browser/permissions reflection
+    let granted = call(
+        "browser.permissions.grant",
+        json!({ "origin": "https://example.com", "permission": "notifications" }),
+    )
+    .await?;
+    assert_eq!(granted["permission"]["decision"], "allow");
+    let perms = call("browser.permissions.list", json!({})).await?;
+    assert_eq!(perms["count"], 1);
+    assert!(perms["permissions"].is_array());
+    let perm_state = sp
+        .read("state://browser/permissions")
+        .ok_or("missing `state://browser/permissions`")?;
+    assert_eq!(
+        perm_state.value["permissions"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let reset = call(
+        "browser.permissions.reset",
+        json!({ "origin": "https://example.com" }),
+    )
+    .await?;
+    assert_eq!(reset["cleared"], 1);
+    let perm_state_after = sp
+        .read("state://browser/permissions")
+        .ok_or("missing `state://browser/permissions`")?;
+    assert_eq!(
+        perm_state_after.value["permissions"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    // Verify all 4 Wave 5a state URIs are readable
+    for uri in [
+        "state://browser/prompts",
+        "state://browser/permissions",
+        "state://browser/diagnostics",
+        "state://browser/ai",
+    ] {
+        let entry = sp.read(uri).ok_or_else(|| format!("missing `{uri}`"))?;
+        assert!(entry.value.is_object(), "expected object for `{uri}`");
+    }
+    Ok(())
+}
