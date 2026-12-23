@@ -539,6 +539,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "axp-browser-ui"
+version = "0.1.0"
+dependencies = [
+ "accesskit",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "axp-core"
 version = "0.11.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
