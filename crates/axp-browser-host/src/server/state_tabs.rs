@@ -207,6 +207,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     /// Emit a state-change SSE notification for `uri` on the attached `HostStateStore`.
     pub(crate) fn notify_state_changed(&self, uri: &str, revision: u64) {
         self.domain_revs.record(uri, revision);
+        self.daily_store().record_revision(revision);
         if let Some(store) = self.clone_state_store() {
             store.notify_changed(uri.to_owned(), "application/json", revision);
         }

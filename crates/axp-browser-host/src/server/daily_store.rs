@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axp_browser_store::BrowserStore;
+use axp_browser_store::{BrowserStore, StoredSetting};
 use serde_json::{Value, json};
 
 use crate::error::HostError;
+
+const HOST_REV_KEY: &str = "__axp_host_rev";
 
 /// Shared handle providing revision tracking, monotonic IDs, and state snapshots
 /// over the daily-driver [`BrowserStore`].
@@ -29,9 +31,15 @@ impl DailyStoreHandle {
                     .map_err(|e| HostError::Server(format!("init daily store: {e}")))?,
             ),
         };
+        let persisted_rev = store
+            .get_setting(HOST_REV_KEY)
+            .ok()
+            .flatten()
+            .and_then(|s| s.value.as_u64())
+            .unwrap_or(0);
         Ok(Self {
             store,
-            revision: AtomicU64::new(0),
+            revision: AtomicU64::new(persisted_rev),
             id_seq: AtomicU64::new(1),
         })
     }
@@ -48,9 +56,30 @@ impl DailyStoreHandle {
         self.revision.load(Ordering::Acquire)
     }
 
-    /// Atomically increment the revision counter and return the new revision.
+    /// Atomically increment the revision counter, persist it, and return the new revision.
     pub fn bump_revision(&self) -> u64 {
-        self.revision.fetch_add(1, Ordering::AcqRel) + 1
+        let next = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        self.persist_revision(next);
+        next
+    }
+
+    /// Advance the revision counter to at least `rev` and persist if it increased.
+    pub(crate) fn record_revision(&self, rev: u64) {
+        let prev = self.revision.fetch_max(rev, Ordering::AcqRel);
+        if rev > prev {
+            self.persist_revision(rev);
+        }
+    }
+
+    /// Persist `rev` to the underlying [`BrowserStore`] under [`HOST_REV_KEY`].
+    pub(crate) fn persist_revision(&self, rev: u64) {
+        let setting = StoredSetting {
+            key: HOST_REV_KEY.to_owned(),
+            value: json!(rev),
+            category: "internal".to_owned(),
+            updated_at_millis: self.now_millis(),
+        };
+        let _ = self.store.set_setting(&setting);
     }
 
     /// Generate a monotonically increasing identifier with the given prefix.

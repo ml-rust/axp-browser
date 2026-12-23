@@ -10,15 +10,16 @@
   ],
   "endpoint": "http://127.0.0.1:18492",
   "token": null,
-  "state_uri": "state://browser/bookmarks",
+  "state_uri": "state://browser/settings",
   "startup_timeout_ms": 10000,
-  "mutate_capability": "browser.bookmarks",
+  "mutate_capability": "browser.settings",
   "mutate_params_template": {
-    "action": "add",
-    "url": "https://example.com/restart-{{value}}",
-    "title": "{{value}}"
+    "action": "set",
+    "key": "download_dir",
+    "value": "/tmp/{{value}}"
   },
-  "mutation_value_field": "title",
-  "unaffected_uri": "state://browser/settings",
+  "mutation_value_field": "value",
+  "expected_target_field": "settings.download_dir",
+  "unaffected_uri": "state://browser/bookmarks",
   "ephemeral_declared": false
 }

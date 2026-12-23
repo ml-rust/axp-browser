@@ -226,6 +226,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         subsystems.set_enforce_agent_grants(options.enforce_agent_grants);
         let daily_store =
             crate::server::daily_store::DailyStoreHandle::new(options.durable_store.clone())?;
+        let initial_rev = daily_store.revision();
         let downloads = init_download_manager(download_dir, options.allow_loopback_downloads)?;
         let permissions = SitePermissionBroker::in_memory()?;
         let mut windows = HashMap::new();
@@ -254,15 +255,15 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             windows: StdMutex::new(windows),
             next_window_id: AtomicU64::new(DEFAULT_WINDOW_ID + 1),
             closed_tabs: StdMutex::new(VecDeque::new()),
-            settings: StdMutex::new(BrowserSettings::default()),
+            settings: StdMutex::new(crate::server::domain_revs::hydrate_settings(daily_store.store())),
             downloads: Mutex::new(downloads),
             permissions: StdMutex::new(permissions),
             permission_prompts: Arc::new(PermissionPromptCoordinator::new()),
             crash_store: Arc::new(CrashStore::new(crashes_dir)),
             command_idempotency: StdMutex::new(CommandIdempotencyStore::default()),
             next_tab_id: AtomicU64::new(1),
-            rev: AtomicU64::new(1),
-            domain_revs: crate::server::domain_revs::DomainRevTracker::default(),
+            rev: AtomicU64::new(initial_rev.max(1)),
+            domain_revs: crate::server::domain_revs::DomainRevTracker::with_baseline(initial_rev),
             state_store: StdMutex::new(None),
             durable_store: options.durable_store,
             daily_store,
