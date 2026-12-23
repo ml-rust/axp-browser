@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
 use crate::server::provider::schemas::{
-    invalid_params, map_host_err, optional_u64, require_str, require_u64,
+    invalid_params, map_host_err, optional_str, optional_u64, require_str, require_u64,
 };
 use crate::server::state::BrowserServerState;
 
@@ -105,7 +105,7 @@ pub(crate) async fn handle_diagnostics<A: EngineAdapter + 'static>(
     }
 
     check_cap(state, BROWSER_DIAGNOSTICS)?;
-    let action = match require_str(params, "action")? {
+    let action = match optional_str(params, "action")?.unwrap_or("summary") {
         "summary" => DiagnosticsAction::Summary,
         "processes" => DiagnosticsAction::Processes,
         other => {
@@ -153,7 +153,7 @@ pub(crate) async fn handle_extensions<A: EngineAdapter + 'static>(
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     check_cap(state, BROWSER_EXTENSIONS)?;
-    let action = require_str(params, "action")?;
+    let action = optional_str(params, "action")?.unwrap_or("list");
     match action {
         "list" => {
             let extensions = state.commands().list_extensions().map_err(map_host_err)?;

@@ -190,6 +190,11 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         value: Value,
         opts: &ExecOptions,
     ) -> Result<SettingUpdateResult, HostError> {
+        let mut live = self
+            .state
+            .settings_mutex()
+            .lock()
+            .map_err(|_| HostError::Server("settings mutex poisoned".to_owned()))?;
         self.check_expected_uri_revision(SETTINGS_URI, opts)?;
         let digest = CommandIdempotencyStore::canonical_request_digest(
             "settings.set",
@@ -199,12 +204,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             return Ok(replayed);
         }
         // Validate against a clone before mutating live state.
-        let mut preview = self
-            .state
-            .settings_mutex()
-            .lock()
-            .map_err(|_| HostError::Server("settings mutex poisoned".to_owned()))?
-            .clone();
+        let mut preview = live.clone();
         let (theme_dark_update, home_url_update) =
             apply_validated_setting(&mut preview, key, &value)?;
         if opts.dry_run {
@@ -214,14 +214,6 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
                 revision: self.state.uri_revision(SETTINGS_URI),
                 dry_run: true,
             });
-        }
-        {
-            let mut live = self
-                .state
-                .settings_mutex()
-                .lock()
-                .map_err(|_| HostError::Server("settings mutex poisoned".to_owned()))?;
-            *live = preview;
         }
         let stored = StoredSetting {
             key: key.to_owned(),
@@ -234,6 +226,11 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             .store()
             .set_setting(&stored)
             .map_err(|err| HostError::Storage(err.to_string()))?;
+        *live = preview;
+        let revision = self.state.next_rev();
+        self.state.daily_store().bump_revision();
+        self.state.notify_state_changed(SETTINGS_URI, revision);
+        drop(live);
         if theme_dark_update.is_some() || home_url_update.is_some() {
             self.state.with_ui_state(|ui| {
                 if let Some(dark) = theme_dark_update {
@@ -244,9 +241,6 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
                 }
             })?;
         }
-        let revision = self.state.next_rev();
-        self.state.daily_store().bump_revision();
-        self.state.notify_state_changed(SETTINGS_URI, revision);
         self.state.notify_state_changed(UI_URI, revision);
         let result = SettingUpdateResult {
             key: key.to_owned(),
@@ -264,6 +258,11 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         _actor: &ActorContext,
         opts: &ExecOptions,
     ) -> Result<SettingsSnapshot, HostError> {
+        let mut live = self
+            .state
+            .settings_mutex()
+            .lock()
+            .map_err(|_| HostError::Server("settings mutex poisoned".to_owned()))?;
         self.check_expected_uri_revision(SETTINGS_URI, opts)?;
         let digest =
             CommandIdempotencyStore::canonical_request_digest("settings.reset", &json!({}));
@@ -280,28 +279,22 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
                 revision: self.state.uri_revision(SETTINGS_URI),
             });
         }
-        {
-            let mut live = self
-                .state
-                .settings_mutex()
-                .lock()
-                .map_err(|_| HostError::Server("settings mutex poisoned".to_owned()))?;
-            *live = defaults.clone();
-        }
         self.state
             .daily_store()
             .store()
             .reset_settings()
             .map_err(|err| HostError::Storage(err.to_string()))?;
+        *live = defaults.clone();
+        let revision = self.state.next_rev();
+        self.state.daily_store().bump_revision();
+        self.state.notify_state_changed(SETTINGS_URI, revision);
+        drop(live);
         let default_home = defaults.home_url.clone();
         let default_dark = defaults.theme == ThemePreference::Dark;
         self.state.with_ui_state(|ui| {
             ui.set_theme_dark(default_dark);
             ui.set_home_url(default_home);
         })?;
-        let revision = self.state.next_rev();
-        self.state.daily_store().bump_revision();
-        self.state.notify_state_changed(SETTINGS_URI, revision);
         self.state.notify_state_changed(UI_URI, revision);
         let snapshot = SettingsSnapshot {
             theme_dark: default_dark,

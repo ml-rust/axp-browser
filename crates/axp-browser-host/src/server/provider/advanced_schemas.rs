@@ -95,13 +95,12 @@ fn register_diagnostics<A: EngineAdapter + 'static>(
         "properties": {
             "action": { "type": "string", "enum": ["processes", "summary"] }
         },
-        "required": ["action"],
         "additionalProperties": false
     });
     builder.capability_with_meta(
         BROWSER_DIAGNOSTICS,
         "Inspect host runtime diagnostics and live tab process state.",
-        "browser.diagnostics(action: string): object",
+        "browser.diagnostics(action?: string): object",
         schema,
         None,
         Some(read_only_ann()),
@@ -121,13 +120,12 @@ fn register_extensions<A: EngineAdapter + 'static>(
         "properties": {
             "action": { "type": "string", "enum": ["list"] }
         },
-        "required": ["action"],
         "additionalProperties": false
     });
     builder.capability_with_meta(
         BROWSER_EXTENSIONS,
         "List loaded extensions registered in the host broker.",
-        "browser.extensions(action: string): object",
+        "browser.extensions(action?: string): object",
         schema,
         None,
         Some(read_only_ann()),
