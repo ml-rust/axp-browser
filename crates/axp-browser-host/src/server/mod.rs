@@ -14,6 +14,7 @@ mod subsystems;
 mod tab_history;
 mod tab_snapshot;
 mod transport;
+mod ui_state;
 
 pub use options::BrowserServerOptions;
 pub use provider::{

@@ -36,6 +36,7 @@ ALLOWED_WORKSPACE_DEPS: dict[str, set[str]] = {
         "axp-browser-net",
         "axp-browser-projection",
         "axp-browser-present",
+        "axp-browser-ui",
         "axp-browser-sync",
         "axp-browser-ai",
         "axp-browser-ext",

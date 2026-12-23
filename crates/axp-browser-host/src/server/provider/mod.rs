@@ -15,6 +15,8 @@ mod observe_cache;
 pub(crate) mod open_close;
 pub(crate) mod query;
 mod schemas;
+mod ui;
+mod ui_schemas;
 pub(crate) mod undo;
 
 pub use challenge::{detect_challenge_interstitial, detect_challenge_interstitial_multi};

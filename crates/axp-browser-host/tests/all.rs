@@ -7944,3 +7944,103 @@ async fn durable_store_undo_and_artifact_persistence() -> Result<(), Box<dyn std
     let _ = std::fs::remove_dir_all(&tmp_root);
     Ok(())
 }
+
+#[tokio::test]
+async fn p3b_browser_ui_capabilities_and_state_uri_work_headless()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let state = Arc::new(BrowserServerState::with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let state_provider = BrowserStateProvider::new(Arc::clone(&state));
+
+    let listed = state_provider.list(Some("state://browser/ui"));
+    assert!(listed.iter().any(|s| s.uri == "state://browser/ui"));
+    assert_eq!(listed[0].revision, 0);
+
+    let initial = state_provider
+        .read("state://browser/ui")
+        .ok_or("missing state://browser/ui")?;
+    assert_eq!(initial.value["revision"], 0);
+    assert_eq!(initial.value["state"]["theme_dark"], false);
+    assert_eq!(initial.value["state"]["devtools_open"], false);
+
+    let controls =
+        dispatch_browser_capability(&state, "browser.ui.chrome_controls_list", &json!({})).await?;
+    let nodes = controls["controls"]
+        .as_array()
+        .ok_or("controls must be an array")?;
+    assert!(!nodes.is_empty());
+    let new_tab_id = nodes
+        .iter()
+        .find(|n| n["command"] == "tabs.create")
+        .and_then(|n| n["id"].as_str())
+        .ok_or("missing tabs.create control")?
+        .to_owned();
+
+    let dry = dispatch_browser_capability(
+        &state,
+        "browser.ui.chrome_control_invoke",
+        &json!({ "control_id": new_tab_id, "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["revision"], 0);
+    let after_dry = state_provider
+        .read("state://browser/ui")
+        .ok_or("missing state://browser/ui after dry_run")?;
+    assert_eq!(after_dry.value["revision"], 0);
+
+    let invoked = dispatch_browser_capability(
+        &state,
+        "browser.ui.chrome_control_invoke",
+        &json!({ "control_id": new_tab_id }),
+    )
+    .await?;
+    assert_eq!(invoked["outcome"]["applied"], true);
+    assert_eq!(invoked["outcome"]["new_revision"], 1);
+    let after_invoke = state_provider
+        .read("state://browser/ui")
+        .ok_or("missing state://browser/ui after invoke")?;
+    assert_eq!(after_invoke.revision, 1);
+    assert_eq!(after_invoke.value["revision"], 1);
+
+    let shortcut = dispatch_browser_capability(
+        &state,
+        "browser.ui.shortcut_invoke",
+        &json!({ "shortcut": "Ctrl+Shift+I" }),
+    )
+    .await?;
+    assert_eq!(shortcut["outcome"]["applied"], true);
+    let after_shortcut = state_provider
+        .read("state://browser/ui")
+        .ok_or("missing state://browser/ui after shortcut")?;
+    assert_eq!(after_shortcut.value["state"]["devtools_open"], true);
+
+    let menus = dispatch_browser_capability(&state, "browser.ui.menu_list", &json!({})).await?;
+    let menu_rows = menus["menus"].as_array().ok_or("menus must be an array")?;
+    assert!(menu_rows.iter().any(|m| m["id"] == "view.toggle_theme"));
+
+    let menu_invoked = dispatch_browser_capability(
+        &state,
+        "browser.ui.menu_invoke",
+        &json!({ "menu_id": "view.toggle_theme" }),
+    )
+    .await?;
+    assert_eq!(menu_invoked["outcome"]["applied"], true);
+    let after_menu = state_provider
+        .read("state://browser/ui")
+        .ok_or("missing state://browser/ui after menu_invoke")?;
+    assert_eq!(after_menu.value["state"]["theme_dark"], true);
+    assert_eq!(after_menu.revision, 3);
+
+    Ok(())
+}

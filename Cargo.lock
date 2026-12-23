@@ -373,6 +373,7 @@ dependencies = [
  "axp-browser-sandbox",
  "axp-browser-store",
  "axp-browser-sync",
+ "axp-browser-ui",
  "axp-core",
  "axp-proto",
  "axp-transport",

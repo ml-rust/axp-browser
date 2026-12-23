@@ -47,6 +47,21 @@ pub const BROWSER_COOKIES: &str = "browser.cookies";
 /// Capability name for reverting a prior mutating browser action using an `undo_token`.
 pub const BROWSER_UNDO: &str = "browser.undo";
 
+/// Capability name for listing interactive browser chrome controls.
+pub const BROWSER_UI_CHROME_CONTROLS_LIST: &str = "browser.ui.chrome_controls_list";
+
+/// Capability name for invoking an interactive browser chrome control.
+pub const BROWSER_UI_CHROME_CONTROL_INVOKE: &str = "browser.ui.chrome_control_invoke";
+
+/// Capability name for invoking a browser keyboard shortcut.
+pub const BROWSER_UI_SHORTCUT_INVOKE: &str = "browser.ui.shortcut_invoke";
+
+/// Capability name for listing available browser menu entries.
+pub const BROWSER_UI_MENU_LIST: &str = "browser.ui.menu_list";
+
+/// Capability name for invoking a browser menu entry.
+pub const BROWSER_UI_MENU_INVOKE: &str = "browser.ui.menu_invoke";
+
 /// All stable `browser.*` capabilities exposed over AXP `1.0`.
 pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_OPEN,
@@ -64,6 +79,11 @@ pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_TABS,
     BROWSER_COOKIES,
     BROWSER_UNDO,
+    BROWSER_UI_CHROME_CONTROLS_LIST,
+    BROWSER_UI_CHROME_CONTROL_INVOKE,
+    BROWSER_UI_SHORTCUT_INVOKE,
+    BROWSER_UI_MENU_LIST,
+    BROWSER_UI_MENU_INVOKE,
 ];
 
 /// Return the target AXP wire protocol version string from `axp-proto`.
@@ -136,7 +156,7 @@ mod tests {
     #[test]
     fn protocol_version_matches_axp_v1() {
         assert_eq!(axp_protocol_version(), "1.0.0");
-        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 15);
+        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 20);
     }
 
     #[test]

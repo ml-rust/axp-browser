@@ -96,6 +96,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     artifact_store: ArtifactStore,
     pub(super) approved_uploads: StdMutex<crate::server::approved_uploads::ApprovedUploadStore>,
     pub(super) tab_history: StdMutex<crate::server::tab_history::TabHistoryStore>,
+    ui_state: StdMutex<crate::server::ui_state::HostUiState>,
 }
 
 impl<A: EngineAdapter + 'static> BrowserServerState<A> {
@@ -184,7 +185,20 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
                 crate::server::approved_uploads::ApprovedUploadStore::default(),
             ),
             tab_history: StdMutex::new(crate::server::tab_history::TabHistoryStore::default()),
+            ui_state: StdMutex::new(crate::server::ui_state::HostUiState::default()),
         })
+    }
+
+    /// Execute `f` with exclusive access to the host's window-independent UI state.
+    pub(crate) fn with_ui_state<T>(
+        &self,
+        f: impl FnOnce(&mut crate::server::ui_state::HostUiState) -> T,
+    ) -> Result<T, HostError> {
+        let mut guard = self
+            .ui_state
+            .lock()
+            .map_err(|_| HostError::Server("ui state mutex poisoned".to_owned()))?;
+        Ok(f(&mut guard))
     }
 
     /// Return the validated default profile identifier bound to this server state.

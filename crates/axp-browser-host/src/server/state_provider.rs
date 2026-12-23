@@ -15,6 +15,7 @@ use crate::server::state::BrowserServerState;
 pub(super) const PRESENCE_URI: &str = "state://host/presence";
 pub(super) const TABS_LIST_URI: &str = "state://browser/tabs";
 const SESSION_URI: &str = "state://browser/session";
+pub(super) const UI_URI: &str = "state://browser/ui";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -71,6 +72,14 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
                     max_rev,
                 ));
             }
+        }
+        if prefix.is_none_or(|p| UI_URI.starts_with(p)) {
+            let ui_rev = self.state.with_ui_state(|ui| ui.revision()).unwrap_or(0);
+            out.push(StateSummary::new(
+                UI_URI.to_owned(),
+                "application/json",
+                ui_rev,
+            ));
         }
         for snap in snaps {
             for leaf in TAB_LEAVES {
@@ -181,6 +190,18 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 "tab_count": snaps.len(),
                 "durable": self.state.is_durable(),
             }),
+            UI_URI => {
+                let (ui_rev, value) = self
+                    .state
+                    .with_ui_state(|ui| (ui.revision(), ui.snapshot()))
+                    .ok()?;
+                return Some(StateEntry::new(
+                    uri.to_owned(),
+                    "application/json",
+                    ui_rev,
+                    value,
+                ));
+            }
             _ => return None,
         };
         Some(StateEntry::new(
