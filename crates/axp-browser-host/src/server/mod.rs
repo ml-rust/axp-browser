@@ -11,6 +11,7 @@ mod state_provider;
 mod subsystem_hooks;
 mod subsystems;
 mod tab_history;
+mod tab_snapshot;
 mod transport;
 
 pub use options::BrowserServerOptions;
@@ -24,12 +25,13 @@ pub use sideband_loop::{
     DEFAULT_SIDEBAND_CAPTURE_HEIGHT, DEFAULT_SIDEBAND_CAPTURE_WIDTH, run_sideband_accept_loop,
 };
 pub use state::{
-    BrowserServerState, TabRecord, TabSnapshot, decode_hex_opaque_ref, encode_hex,
-    mint_surface_token, validate_profile_id,
+    BrowserServerState, TabRecord, decode_hex_opaque_ref, encode_hex, mint_surface_token,
+    validate_profile_id,
 };
 pub use state_provider::BrowserStateProvider;
 pub use subsystem_hooks::NavigationPlan;
 pub use subsystems::HostSubsystems;
+pub use tab_snapshot::TabSnapshot;
 pub use transport::{
     MCP_DEFAULT_BROWSER_CAPABILITIES, build_browser_app_state,
     build_browser_app_state_and_state_with_options, build_browser_app_state_with_options,

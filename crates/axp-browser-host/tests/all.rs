@@ -414,7 +414,7 @@ async fn unix_socket_axp_v1_index_state_and_shutdown() -> TestResult {
         .ok_or("missing tab_id")?;
 
     for leaf in ["summary", "rev"] {
-        let uri = format!("browser://tabs/{tab_id}/{leaf}");
+        let uri = format!("state://browser/tabs/{tab_id}/{leaf}");
         let resp = unix_rpc(
             &srv.socket_path,
             "state.read",

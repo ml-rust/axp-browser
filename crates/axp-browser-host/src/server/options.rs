@@ -18,7 +18,7 @@ pub struct BrowserServerOptions {
     pub default_profile_id: String,
     /// Optional shared [`ProfileRegistry`] for multi-profile container resolution.
     pub profile_registry: Option<Arc<ProfileRegistry>>,
-    /// Optional renderer [`SandboxReport`] surfaced under `browser://tabs/{tab_id}/metrics`.
+    /// Optional renderer [`SandboxReport`] surfaced under `state://browser/tabs/{tab_id}/metrics`.
     pub sandbox_report: Option<SandboxReport>,
     /// Enforce fail-closed [`crate::AgentGrantBroker`] checks on agent provider handlers.
     pub enforce_agent_grants: bool,

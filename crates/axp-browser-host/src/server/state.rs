@@ -28,6 +28,7 @@ use crate::profile_registry::{ProfileRegistry, create_dir_0700, default_transfer
 use crate::receipts::ReceiptLedger;
 use crate::security_policy::ChildProcessSecurityPolicy;
 use crate::server::subsystems::HostSubsystems;
+use crate::server::tab_snapshot::TabSnapshot;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const SURFACE_TOKEN_BYTES: usize = 32;
@@ -63,54 +64,6 @@ pub struct TabRecord {
     pub lifecycle_state: TabLifecycleState,
     /// Active discard blockers preventing automatic sleep or hibernation.
     pub discard_blockers: DiscardBlockers,
-}
-
-/// Lock-friendly read-only snapshot of a tab exported to `BrowserStateProvider`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TabSnapshot {
-    /// Host-assigned tab identifier.
-    pub tab_id: u64,
-    /// Immutable profile identifier owning this tab.
-    pub profile_id: String,
-    /// Root frame identifier.
-    pub root_frame_id: u64,
-    /// Active origin identifier.
-    pub origin_id: u64,
-    /// Active document epoch.
-    pub document_epoch: u64,
-    /// Current committed URL string.
-    pub url: String,
-    /// Last known mutation sequence.
-    pub mutation_seq: u64,
-    /// Last known projection patch cursor.
-    pub cursor: u64,
-    /// Active control generation.
-    pub control_generation: u64,
-    /// Last published state revision for this tab.
-    pub revision: u64,
-    /// Current tab lifecycle state.
-    pub lifecycle_state: TabLifecycleState,
-    /// Active discard blockers.
-    pub discard_blockers: DiscardBlockers,
-}
-
-impl TabSnapshot {
-    fn from_record(record: &TabRecord, revision: u64) -> Self {
-        Self {
-            tab_id: record.tab_id,
-            profile_id: record.profile_id.clone(),
-            root_frame_id: record.root_frame_id,
-            origin_id: record.origin_id,
-            document_epoch: record.document_epoch,
-            url: record.url.clone(),
-            mutation_seq: record.mutation_seq,
-            cursor: record.cursor,
-            control_generation: record.arbiter.control_generation(),
-            revision,
-            lifecycle_state: record.lifecycle_state,
-            discard_blockers: record.discard_blockers,
-        }
-    }
 }
 
 /// Validate a browser profile identifier (`[a-z0-9_-]{1,64}`).
@@ -661,9 +614,17 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             self.detach_tab_site_isolation(tab_id, root_frame_id);
             let revision = self.next_rev();
             if let Some(store) = self.clone_state_store() {
-                store.notify_removed(format!("browser://tabs/{tab_id}/summary"), revision);
-                store.notify_removed(format!("browser://tabs/{tab_id}/rev"), revision);
-                store.notify_removed(format!("browser://tabs/{tab_id}/metrics"), revision);
+                for leaf in super::state_provider::TAB_LEAVES {
+                    store.notify_removed(
+                        format!("{}{tab_id}/{leaf}", super::state_provider::TABS_URI_PREFIX),
+                        revision,
+                    );
+                }
+                store.notify_changed(
+                    super::state_provider::TABS_LIST_URI.to_owned(),
+                    "application/json",
+                    revision,
+                );
             }
             true
         } else {
@@ -723,21 +684,16 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
 
     fn notify_tab_changed(&self, tab_id: u64, revision: u64) {
         if let Some(store) = self.clone_state_store() {
-            store.notify_changed(
-                format!("browser://tabs/{tab_id}/summary"),
-                "application/json",
-                revision,
-            );
-            store.notify_changed(
-                format!("browser://tabs/{tab_id}/rev"),
-                "application/json",
-                revision,
-            );
-            store.notify_changed(
-                format!("browser://tabs/{tab_id}/metrics"),
-                "application/json",
-                revision,
-            );
+            for leaf in super::state_provider::TAB_LEAVES {
+                let uri = format!("{}{tab_id}/{leaf}", super::state_provider::TABS_URI_PREFIX);
+                store.notify_changed(uri, "application/json", revision);
+            }
+            for uri in [
+                super::state_provider::TABS_LIST_URI,
+                super::state_provider::PRESENCE_URI,
+            ] {
+                store.notify_changed(uri.to_owned(), "application/json", revision);
+            }
         }
     }
 }
