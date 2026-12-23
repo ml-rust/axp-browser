@@ -4,10 +4,11 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_browser_store::{
-    BrowserStore, ClosedTabRecord, DevToolsBreakpointRecord, DevToolsNetRuleRecord,
-    DevToolsSessionRecord, DownloadRecord, FindBarStateRecord, ProfileRecord, SearchEngineRecord,
-    StoreError, StoredBookmark, StoredBookmarkFolder, StoredHistoryEntry, StoredSetting,
-    StoredTabGroup, StoredWorkspace, TabMetaRecord, WindowRecord,
+    BrowserStore, ClipboardRecord, ClosedTabRecord, DevToolsBreakpointRecord,
+    DevToolsNetRuleRecord, DevToolsSessionRecord, DialogRecord, DownloadRecord, FindBarStateRecord,
+    InteractionStateRecord, ProfileRecord, SearchEngineRecord, StoreError, StoredBookmark,
+    StoredBookmarkFolder, StoredHistoryEntry, StoredSetting, StoredTabGroup, StoredWorkspace,
+    TabMetaRecord, WindowRecord,
 };
 use serde_json::json;
 
@@ -405,6 +406,63 @@ fn reopen_persists_devtools_sessions_breakpoints_and_rules() -> Result<(), Store
         assert_eq!(store.list_devtools_net_rules(None)?, vec![rule.clone()]);
         assert_eq!(store.delete_devtools_net_rule("rule-1")?, Some(rule));
         assert_eq!(store.list_devtools_net_rules(None)?, vec![]);
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn reopen_persists_clipboard_dialogs_and_interaction_state() -> Result<(), StoreError> {
+    let path = temp_db_path("interaction");
+    let clipboard = ClipboardRecord {
+        id: "default".to_owned(),
+        text: Some("hello world".to_owned()),
+        html: Some("<b>hello world</b>".to_owned()),
+        image_mime: Some("image/png".to_owned()),
+        image_bytes_len: 128,
+        files: vec!["/tmp/sample.txt".to_owned()],
+        formats: vec!["text/plain".to_owned(), "text/html".to_owned()],
+        updated_at_ms: 1_700_000_001_000,
+    };
+    let dialog = DialogRecord {
+        tab_id: 11,
+        open: true,
+        kind: "prompt".to_owned(),
+        message: "Enter name".to_owned(),
+        default_prompt: Some("alice".to_owned()),
+        last_action: Some("accept".to_owned()),
+        last_response: Some("bob".to_owned()),
+        updated_at_ms: 1_700_000_001_001,
+    };
+    let state = InteractionStateRecord {
+        tab_id: 11,
+        focused_target: Some("#email".to_owned()),
+        selection_text: "selected text".to_owned(),
+        context_menu_open: true,
+        context_menu_items: vec!["Copy".to_owned(), "Paste".to_owned()],
+        ime_active: true,
+        ime_text: "nihongo".to_owned(),
+        form_values: json!({"email": "bob@example.com"}),
+        updated_at_ms: 1_700_000_001_002,
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.put_clipboard(&clipboard)?;
+        store.put_dialog(&dialog)?;
+        store.put_interaction_state(&state)?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_clipboard("default")?, Some(clipboard));
+        assert_eq!(store.get_clipboard("missing")?, None);
+
+        assert_eq!(store.get_dialog(11)?, Some(dialog.clone()));
+        assert_eq!(store.get_dialog(99)?, None);
+        assert_eq!(store.list_dialogs()?, vec![dialog]);
+
+        assert_eq!(store.get_interaction_state(11)?, Some(state.clone()));
+        assert_eq!(store.get_interaction_state(99)?, None);
+        assert_eq!(store.list_interaction_states()?, vec![state]);
     }
     let _ = std::fs::remove_file(&path);
     Ok(())

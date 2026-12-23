@@ -8577,3 +8577,78 @@ async fn b3a_wave3_devtools_55_ops() -> TestResult {
     call("browser.devtools.performance_stop", json!({ "tab_id": t })).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn b3b_wave3_interaction_forms_understanding_clipboard_65_ops() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let sp = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = sp.list(None);
+    assert!(uris.iter().any(|u| u.uri == "state://browser/clipboard"));
+    assert!(uris.iter().any(|u| u.uri == "state://browser/dialogs"));
+    assert!(sp.read("state://browser/clipboard").is_some());
+    assert!(sp.read("state://browser/dialogs").is_some());
+
+    let t = 1u64;
+    let call = |op, p| {
+        let state = &state;
+        async move { dispatch_browser_capability(state, op, &p).await }
+    };
+    call(
+        "browser.interaction.focus",
+        json!({ "tab_id": t, "target": "#email" }),
+    )
+    .await?;
+    call(
+        "browser.interaction.select_text",
+        json!({ "tab_id": t, "text": "hello" }),
+    )
+    .await?;
+    call(
+        "browser.interaction.context_menu_open",
+        json!({ "tab_id": t }),
+    )
+    .await?;
+    call(
+        "browser.interaction.context_menu_list",
+        json!({ "tab_id": t }),
+    )
+    .await?;
+    call("browser.interaction.dialog_accept", json!({ "tab_id": t })).await?;
+
+    call(
+        "browser.forms.fill",
+        json!({ "tab_id": t, "field": "email", "value": "a@example.com" }),
+    )
+    .await?;
+    call("browser.forms.list", json!({ "tab_id": t })).await?;
+    call("browser.forms.validate", json!({ "tab_id": t })).await?;
+    let dry = call(
+        "browser.forms.submit",
+        json!({ "tab_id": t, "dry_run": true }),
+    )
+    .await?;
+    assert!(dry["dry_run"].as_bool().unwrap_or(false));
+    call("browser.forms.submit", json!({ "tab_id": t })).await?;
+
+    call("browser.understanding.observe", json!({ "tab_id": t })).await?;
+    call(
+        "browser.understanding.accessibility_tree",
+        json!({ "tab_id": t }),
+    )
+    .await?;
+
+    call("browser.clipboard.copy", json!({ "text": "copied" })).await?;
+    call("browser.clipboard.read", json!({})).await?;
+    call("browser.clipboard.read_formats", json!({})).await?;
+    Ok(())
+}

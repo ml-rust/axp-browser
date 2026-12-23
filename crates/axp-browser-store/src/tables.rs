@@ -50,6 +50,16 @@ pub const DEVTOOLS_BREAKPOINTS_TABLE: TableDefinition<&str, &str> =
 pub const DEVTOOLS_NET_RULES_TABLE: TableDefinition<&str, &str> =
     TableDefinition::new("devtools_net_rules");
 
+/// Clipboard snapshot records table (`clipboard_id -> JSON`).
+pub const CLIPBOARD_TABLE: TableDefinition<&str, &str> = TableDefinition::new("clipboard");
+
+/// Per-tab browser dialog records table (`tab_id_str -> JSON`).
+pub const DIALOGS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("dialogs");
+
+/// Per-tab interaction state records table (`tab_id_str -> JSON`).
+pub const INTERACTION_STATE_TABLE: TableDefinition<&str, &str> =
+    TableDefinition::new("interaction_state");
+
 /// Durable representation of an open browser tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTabRecord {

@@ -9,7 +9,7 @@ use axp_browser_proto::{
     BROWSER_UI_MENU_INVOKE, BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO,
     BROWSER_WAIT,
 };
-use axp_core::{CancellationToken, CapabilitySet, InvocationContext};
+use axp_core::{CancellationToken, CapabilitySet, Error as AxpError, InvocationContext};
 use serde_json::Value;
 
 use crate::adapter::EngineAdapter;
@@ -72,21 +72,7 @@ pub async fn dispatch_browser_capability<A: EngineAdapter + 'static>(
         BROWSER_UI_MENU_LIST => handle_menu_list(state, params).await,
         BROWSER_UI_MENU_INVOKE => handle_menu_invoke(state, params).await,
         other => {
-            if let Some(res) = super::daily::dispatch_daily_wave1(state, other, params).await {
-                return res.map_err(|err| HostError::Server(err.to_string()));
-            }
-            if let Some(res) = super::daily_wave2::dispatch_daily_wave2a(state, other, params).await
-            {
-                return res.map_err(|err| HostError::Server(err.to_string()));
-            }
-            if let Some(res) =
-                super::daily_wave2b::dispatch_daily_wave2b(state, other, params).await
-            {
-                return res.map_err(|err| HostError::Server(err.to_string()));
-            }
-            if let Some(res) =
-                super::daily_wave3a::dispatch_daily_wave3a(state, other, params).await
-            {
+            if let Some(res) = dispatch_daily_waves(state, other, params).await {
                 return res.map_err(|err| HostError::Server(err.to_string()));
             }
             return Err(HostError::InvalidParams(format!(
@@ -98,4 +84,24 @@ pub async fn dispatch_browser_capability<A: EngineAdapter + 'static>(
     output.result.ok_or_else(|| {
         HostError::Server(format!("capability `{capability}` returned empty output"))
     })
+}
+
+async fn dispatch_daily_waves<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    name: &str,
+    params: &Value,
+) -> Option<Result<Value, AxpError>> {
+    if let Some(res) = super::daily::dispatch_daily_wave1(state, name, params).await {
+        return Some(res);
+    }
+    if let Some(res) = super::daily_wave2::dispatch_daily_wave2a(state, name, params).await {
+        return Some(res);
+    }
+    if let Some(res) = super::daily_wave2b::dispatch_daily_wave2b(state, name, params).await {
+        return Some(res);
+    }
+    if let Some(res) = super::daily_wave3a::dispatch_daily_wave3a(state, name, params).await {
+        return Some(res);
+    }
+    super::daily_wave3b::dispatch_daily_wave3b(state, name, params).await
 }

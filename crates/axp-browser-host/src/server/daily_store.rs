@@ -187,4 +187,32 @@ impl DailyStoreHandle {
             "net_rules": net_rules,
         })
     }
+
+    /// Serialize the current clipboard entry for `state://browser/clipboard`.
+    #[must_use]
+    pub(crate) fn snapshot_clipboard(&self) -> Value {
+        let current = self.store.get_clipboard("current").ok().flatten();
+        json!({
+            "revision": self.revision(),
+            "current": current,
+        })
+    }
+
+    /// Serialize active dialog and interaction states for `state://browser/dialogs`.
+    #[must_use]
+    pub(crate) fn snapshot_dialogs(&self) -> Value {
+        let states = self.store.list_interaction_states().unwrap_or_default();
+        let dialogs: Vec<_> = self
+            .store
+            .list_dialogs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.open)
+            .collect();
+        json!({
+            "revision": self.revision(),
+            "dialogs": dialogs,
+            "states": states,
+        })
+    }
 }
