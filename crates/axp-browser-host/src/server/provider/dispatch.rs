@@ -112,5 +112,8 @@ async fn dispatch_daily_waves<A: EngineAdapter + 'static>(
     if let Some(res) = super::daily_wave4b::dispatch_daily_wave4b(state, name, params).await {
         return Some(res);
     }
-    super::daily_wave5a::dispatch_daily_wave5a(state, name, params).await
+    if let Some(res) = super::daily_wave5a::dispatch_daily_wave5a(state, name, params).await {
+        return Some(res);
+    }
+    super::daily_wave5b::dispatch_daily_wave5b(state, name, params).await
 }

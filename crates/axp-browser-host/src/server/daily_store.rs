@@ -344,6 +344,50 @@ impl DailyStoreHandle {
             "approval_queue": approval_queue,
         })
     }
+
+    /// Serialize installed extensions for `state://browser/extensions`.
+    #[must_use]
+    pub(crate) fn snapshot_extensions(&self) -> Value {
+        let extensions = self.store.list_extensions().unwrap_or_default();
+        json!({
+            "revision": self.revision(),
+            "extensions": extensions,
+        })
+    }
+
+    /// Serialize sync settings (with secret fields redacted) for `state://browser/sync`.
+    #[must_use]
+    pub(crate) fn snapshot_sync(&self) -> Value {
+        let settings: Vec<Value> = self
+            .store
+            .list_settings()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.key.starts_with("sync."))
+            .map(|s| json!({ "key": s.key, "value": redact_ai_secrets(s.value) }))
+            .collect();
+        json!({
+            "revision": self.revision(),
+            "settings": settings,
+        })
+    }
+
+    /// Serialize lifecycle settings for `state://browser/lifecycle`.
+    #[must_use]
+    pub(crate) fn snapshot_lifecycle(&self) -> Value {
+        let settings: Vec<Value> = self
+            .store
+            .list_settings()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.key.starts_with("lifecycle."))
+            .map(|s| json!({ "key": s.key, "value": s.value }))
+            .collect();
+        json!({
+            "revision": self.revision(),
+            "settings": settings,
+        })
+    }
 }
 
 fn is_secret_key(key: &str) -> bool {

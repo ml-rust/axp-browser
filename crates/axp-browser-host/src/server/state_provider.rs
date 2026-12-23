@@ -38,6 +38,9 @@ pub(super) const PROMPTS_URI: &str = "state://browser/prompts";
 pub(super) const PERMISSIONS_URI: &str = "state://browser/permissions";
 pub(super) const DIAGNOSTICS_URI: &str = "state://browser/diagnostics";
 pub(super) const AI_URI: &str = "state://browser/ai";
+pub(super) const EXTENSIONS_URI: &str = "state://browser/extensions";
+pub(super) const SYNC_URI: &str = "state://browser/sync";
+pub(super) const LIFECYCLE_URI: &str = "state://browser/lifecycle";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -127,6 +130,9 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
             PERMISSIONS_URI,
             DIAGNOSTICS_URI,
             AI_URI,
+            EXTENSIONS_URI,
+            SYNC_URI,
+            LIFECYCLE_URI,
         ] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
@@ -233,6 +239,9 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
             PERMISSIONS_URI => ds.snapshot_permissions(),
             DIAGNOSTICS_URI => ds.snapshot_diagnostics(),
             AI_URI => ds.snapshot_ai(),
+            EXTENSIONS_URI => ds.snapshot_extensions(),
+            SYNC_URI => ds.snapshot_sync(),
+            LIFECYCLE_URI => ds.snapshot_lifecycle(),
             _ => return None,
         };
         Some(StateEntry::new(

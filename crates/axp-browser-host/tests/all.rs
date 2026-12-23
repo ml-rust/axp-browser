@@ -8943,3 +8943,204 @@ async fn b5a_wave5a_creds_prompts_diag_collab_ai_perms_63_ops() -> TestResult {
     }
     Ok(())
 }
+
+async fn test_b5b_capture_pdf_print(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+    let call = |op, p| async move { dispatch_browser_capability(state, op, &p).await };
+
+    // Capture: recording_start / recording_stop / recording_export (ArtifactRef, zero base64)
+    let started = call(
+        "browser.capture.recording_start",
+        json!({ "id": "rec-1", "tab_id": "1" }),
+    )
+    .await?;
+    assert_eq!(started["recording"]["id"], "rec-1");
+    assert_eq!(started["recording"]["status"], "recording");
+    let stopped = call(
+        "browser.capture.recording_stop",
+        json!({ "id": "rec-1", "frame_count": 12 }),
+    )
+    .await?;
+    assert_eq!(stopped["recording"]["status"], "stopped");
+    let exported = call(
+        "browser.capture.recording_export",
+        json!({ "id": "rec-1", "filename": "rec-1.json" }),
+    )
+    .await?;
+    let rec_uri = exported["artifact_uri"]
+        .as_str()
+        .ok_or("missing recording artifact_uri")?;
+    assert!(rec_uri.starts_with("artifact://"));
+    assert!(exported["artifact"]["artifact_id"].is_string());
+    assert!(!exported.to_string().contains("base64"));
+
+    // PDF: open / navigate_page / export
+    let opened = call(
+        "browser.pdf.open",
+        json!({ "id": "pdf-1", "source": "https://example.test/doc.pdf", "title": "Spec", "page_count": 5 }),
+    )
+    .await?;
+    assert_eq!(opened["doc"]["id"], "pdf-1");
+    assert_eq!(opened["doc"]["current_page"], 1);
+    let nav = call(
+        "browser.pdf.navigate_page",
+        json!({ "id": "pdf-1", "page": 3 }),
+    )
+    .await?;
+    assert_eq!(nav["doc"]["current_page"], 3);
+    let pdf_exp = call(
+        "browser.pdf.export",
+        json!({ "id": "pdf-1", "filename": "doc.pdf" }),
+    )
+    .await?;
+    let pdf_uri = pdf_exp["artifact_uri"]
+        .as_str()
+        .ok_or("missing pdf artifact_uri")?;
+    assert!(pdf_uri.starts_with("artifact://"));
+    assert_eq!(pdf_exp["artifact"]["media_type"], "application/pdf");
+
+    // Printing: configure / save_pdf
+    let pcfg = call(
+        "browser.printing.configure",
+        json!({ "orientation": "landscape", "copies": 2 }),
+    )
+    .await?;
+    assert!(pcfg["config"].is_object());
+    let printed = call(
+        "browser.printing.save_pdf",
+        json!({ "title": "Report", "filename": "report.pdf" }),
+    )
+    .await?;
+    let print_uri = printed["artifact_uri"]
+        .as_str()
+        .ok_or("missing print artifact_uri")?;
+    assert!(print_uri.starts_with("artifact://"));
+    assert_eq!(printed["artifact"]["media_type"], "application/pdf");
+    Ok(())
+}
+
+async fn test_b5b_ext_lifecycle(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+    sp: &axp_browser_host::BrowserStateProvider<InProcessTestAdapter>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let call = |op, p| async move { dispatch_browser_capability(state, op, &p).await };
+
+    // Extensions: install / list / enable / remove
+    let installed = call(
+        "browser.extensions.install",
+        json!({ "id": "ext-1", "name": "Test Ext", "version": "1.0.0", "enabled": false }),
+    )
+    .await?;
+    assert_eq!(installed["installed"], true);
+    let listed = call("browser.extensions.list", json!({})).await?;
+    assert_eq!(listed["count"], 1);
+    let ext_state = sp
+        .read("state://browser/extensions")
+        .ok_or("missing `state://browser/extensions`")?;
+    assert_eq!(
+        ext_state.value["extensions"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let enabled = call("browser.extensions.enable", json!({ "id": "ext-1" })).await?;
+    assert_eq!(enabled["enabled"], true);
+    let removed = call("browser.extensions.remove", json!({ "id": "ext-1" })).await?;
+    assert_eq!(removed["removed"], true);
+
+    // Lifecycle: inspect_version / mode_detach_headless
+    let version = call("browser.lifecycle.inspect_version", json!({})).await?;
+    assert!(version["version"].is_string());
+    let detached = call("browser.lifecycle.mode_detach_headless", json!({})).await?;
+    assert_eq!(detached["mode"], "headless");
+    Ok(())
+}
+
+async fn test_b5b_sync_media_social(
+    state: &std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+) -> TestResult {
+    use axp_browser_host::dispatch_browser_capability;
+    use serde_json::json;
+
+    let call = |op, p| async move { dispatch_browser_capability(state, op, &p).await };
+
+    // Sync: status / pause / resume
+    let sync_status = call("browser.sync.status", json!({})).await?;
+    assert!(sync_status["sync"].is_object());
+    let paused = call("browser.sync.pause", json!({})).await?;
+    assert_eq!(paused["paused"], true);
+    let resumed = call("browser.sync.resume", json!({})).await?;
+    assert_eq!(resumed["paused"], false);
+
+    // Media audio capture: start / stop
+    let audio_start = call(
+        "browser.media.audio_capture_start",
+        json!({ "source": "tab", "sample_rate": 48000 }),
+    )
+    .await?;
+    assert_eq!(audio_start["started"], true);
+    let session_id = audio_start["session"]["session_id"]
+        .as_str()
+        .ok_or("missing audio session_id")?;
+    let audio_stop = call(
+        "browser.media.audio_capture_stop",
+        json!({ "session_id": session_id }),
+    )
+    .await?;
+    assert_eq!(audio_stop["stopped"], true);
+
+    // Social submit: dry_run
+    let social = call(
+        "browser.social.submit",
+        json!({ "platform": "example", "content": "Hello", "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(social["dry_run"], true);
+    assert_eq!(social["submitted"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn b5b_wave5b_capture_pdf_ext_lifecycle_sync_print_49_ops() -> TestResult {
+    use axp_browser_host::{BrowserServerOptions, BrowserServerState, BrowserStateProvider};
+    use axp_browser_proto::DAILY_WAVE5B_CAPABILITIES;
+    use axp_core::StateProvider;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    assert_eq!(DAILY_WAVE5B_CAPABILITIES.len(), 49);
+
+    let sp = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+    let uris = sp.list(None);
+    for uri in [
+        "state://browser/extensions",
+        "state://browser/sync",
+        "state://browser/lifecycle",
+    ] {
+        assert!(uris.iter().any(|u| u.uri == uri), "missing URI `{uri}`");
+        assert!(sp.read(uri).is_some(), "unreadable URI `{uri}`");
+    }
+
+    test_b5b_capture_pdf_print(&state).await?;
+    test_b5b_ext_lifecycle(&state, &sp).await?;
+    test_b5b_sync_media_social(&state).await?;
+
+    // Verify all 3 Wave 5b state URIs remain readable objects
+    for uri in [
+        "state://browser/extensions",
+        "state://browser/sync",
+        "state://browser/lifecycle",
+    ] {
+        let entry = sp.read(uri).ok_or_else(|| format!("missing `{uri}`"))?;
+        assert!(entry.value.is_object(), "expected object for `{uri}`");
+    }
+    Ok(())
+}

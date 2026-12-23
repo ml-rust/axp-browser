@@ -6,11 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axp_browser_store::{
     AddressRecord, BrowserStore, ClipboardRecord, ClosedTabRecord, ContainerRecord,
     CredentialMetaRecord, DevToolsBreakpointRecord, DevToolsNetRuleRecord, DevToolsSessionRecord,
-    DialogRecord, DownloadRecord, FindBarStateRecord, FramesStateRecord, InteractionStateRecord,
-    MediaStateRecord, PasskeyRecord, PrivacyConfigRecord, ProfileRecord, PromptItemRecord,
-    ReadingListRecord, SearchEngineRecord, SitePermissionRecord, StoreError, StoredBookmark,
-    StoredBookmarkFolder, StoredCookieRecord, StoredHistoryEntry, StoredSetting, StoredTabGroup,
-    StoredWorkspace, TabMetaRecord, WindowRecord,
+    DialogRecord, DownloadRecord, ExtensionRecord, FindBarStateRecord, FramesStateRecord,
+    InteractionStateRecord, MediaStateRecord, PasskeyRecord, PdfDocRecord, PrivacyConfigRecord,
+    ProfileRecord, PromptItemRecord, ReadingListRecord, RecordingRecord, SearchEngineRecord,
+    SitePermissionRecord, StoreError, StoredBookmark, StoredBookmarkFolder, StoredCookieRecord,
+    StoredHistoryEntry, StoredSetting, StoredTabGroup, StoredWorkspace, TabMetaRecord,
+    WindowRecord,
 };
 use serde_json::json;
 
@@ -707,6 +708,69 @@ fn reopen_persists_wave5a_records() -> Result<(), StoreError> {
         assert!(store.delete_site_permission(&perm_b.key)?);
         assert!(!store.delete_site_permission(&perm_b.key)?);
         assert_eq!(store.clear_site_permissions(None)?, 0);
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn reopen_persists_wave5b_records() -> Result<(), StoreError> {
+    let path = temp_db_path("wave5b");
+    let ext = ExtensionRecord {
+        id: "ext-1".into(),
+        name: "Reader Helper".into(),
+        version: "1.2.3".into(),
+        enabled: true,
+        permissions: vec!["tabs".into(), "storage".into()],
+        config: json!({ "theme": "dark" }),
+        installed_at_ms: 1_700_000_003_000,
+    };
+    let pdf = PdfDocRecord {
+        id: "pdf-1".into(),
+        source: "https://example.com/spec.pdf".into(),
+        title: "Spec".into(),
+        page_count: 12,
+        current_page: 3,
+        zoom: 1.25,
+        rotation: 90,
+        annotations: vec![json!({ "page": 3, "note": "check" })],
+        form_fields: json!({ "signer": "alice" }),
+        updated_at_ms: 1_700_000_003_001,
+    };
+    let rec = RecordingRecord {
+        id: "rec-1".into(),
+        tab_id: "tab-1".into(),
+        status: "stopped".into(),
+        frame_count: 42,
+        artifact_uri: Some("file:///tmp/rec-1.webm".into()),
+        started_at_ms: 1_700_000_003_002,
+        updated_at_ms: 1_700_000_003_003,
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.put_extension(&ext)?;
+        store.put_pdf_doc(&pdf)?;
+        store.put_recording(&rec)?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_extension("ext-1")?, Some(ext.clone()));
+        assert_eq!(store.get_extension("missing")?, None);
+        assert_eq!(store.list_extensions()?, vec![ext]);
+        assert!(store.delete_extension("ext-1")?);
+        assert!(!store.delete_extension("ext-1")?);
+
+        assert_eq!(store.get_pdf_doc("pdf-1")?, Some(pdf.clone()));
+        assert_eq!(store.get_pdf_doc("missing")?, None);
+        assert_eq!(store.list_pdf_docs()?, vec![pdf]);
+        assert!(store.delete_pdf_doc("pdf-1")?);
+        assert!(!store.delete_pdf_doc("pdf-1")?);
+
+        assert_eq!(store.get_recording("rec-1")?, Some(rec.clone()));
+        assert_eq!(store.get_recording("missing")?, None);
+        assert_eq!(store.list_recordings()?, vec![rec]);
+        assert!(store.delete_recording("rec-1")?);
+        assert!(!store.delete_recording("rec-1")?);
     }
     let _ = std::fs::remove_file(&path);
     Ok(())

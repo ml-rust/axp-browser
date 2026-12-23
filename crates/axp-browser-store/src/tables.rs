@@ -98,6 +98,16 @@ pub const PROMPTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pr
 pub const PERMISSIONS_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("site_permissions");
 
+/// Installed browser extension records table (`id -> JSON bytes`).
+pub const EXTENSIONS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("extensions_store");
+
+/// Open PDF document state records table (`id -> JSON bytes`).
+pub const PDF_DOCS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pdf_docs");
+
+/// Capture recording session records table (`id -> JSON bytes`).
+pub const RECORDINGS_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("capture_recordings");
+
 /// Durable representation of an open browser tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTabRecord {

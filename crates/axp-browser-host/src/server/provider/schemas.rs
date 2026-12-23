@@ -110,6 +110,7 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
     let builder = super::daily_wave4a::register_daily_wave4a_capabilities(builder, &state);
     let builder = super::daily_wave4b::register_daily_wave4b_capabilities(builder, &state);
     let builder = super::daily_wave5a::register_daily_wave5a_capabilities(builder, &state);
+    let builder = super::daily_wave5b::register_daily_wave5b_capabilities(builder, &state);
     builder
         .build()
         .map_err(|err| HostError::Server(err.to_string()))
