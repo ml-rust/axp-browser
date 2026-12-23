@@ -62,6 +62,27 @@ pub const BROWSER_UI_MENU_LIST: &str = "browser.ui.menu_list";
 /// Capability name for invoking a browser menu entry.
 pub const BROWSER_UI_MENU_INVOKE: &str = "browser.ui.menu_invoke";
 
+/// Capability name for managing browser windows.
+pub const BROWSER_WINDOWS: &str = "browser.windows";
+
+/// Capability name for managing browser bookmarks.
+pub const BROWSER_BOOKMARKS: &str = "browser.bookmarks";
+
+/// Capability name for inspecting and clearing browsing history.
+pub const BROWSER_HISTORY: &str = "browser.history";
+
+/// Capability name for managing browser downloads.
+pub const BROWSER_DOWNLOADS: &str = "browser.downloads";
+
+/// Capability name for inspecting and managing site permissions.
+pub const BROWSER_PERMISSIONS: &str = "browser.permissions";
+
+/// Capability name for listing and creating browser profiles.
+pub const BROWSER_PROFILES: &str = "browser.profiles";
+
+/// Capability name for reading, updating, and resetting browser settings.
+pub const BROWSER_SETTINGS: &str = "browser.settings";
+
 /// All stable `browser.*` capabilities exposed over AXP `1.0`.
 pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_OPEN,
@@ -84,6 +105,13 @@ pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_UI_SHORTCUT_INVOKE,
     BROWSER_UI_MENU_LIST,
     BROWSER_UI_MENU_INVOKE,
+    BROWSER_WINDOWS,
+    BROWSER_BOOKMARKS,
+    BROWSER_HISTORY,
+    BROWSER_DOWNLOADS,
+    BROWSER_PERMISSIONS,
+    BROWSER_PROFILES,
+    BROWSER_SETTINGS,
 ];
 
 /// Return the target AXP wire protocol version string from `axp-proto`.
@@ -156,7 +184,7 @@ mod tests {
     #[test]
     fn protocol_version_matches_axp_v1() {
         assert_eq!(axp_protocol_version(), "1.0.0");
-        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 20);
+        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 27);
     }
 
     #[test]
