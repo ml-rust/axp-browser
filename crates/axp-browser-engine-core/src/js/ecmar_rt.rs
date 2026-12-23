@@ -633,6 +633,7 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
         hot_threshold: 4_096,
         jit_loop_free_threshold: 16_384,
         sync_tier2_budget_ns_per_sec: 0,
+        max_jit_code_bytes: 64 * 1024 * 1024,
         watchdog: watchdog_fn,
         ..VmConfig::default()
     }
