@@ -15,6 +15,7 @@ mod advanced_domains;
 mod capture_acceptance;
 mod command_layer;
 mod containment;
+mod fault_injection;
 mod priority1_domains;
 mod w01_lifecycle;
 
