@@ -321,6 +321,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "axp-browser-compositor"
+version = "0.1.0"
+dependencies = [
+ "axp-browser-present",
+ "axp-browser-ui",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "axp-browser-engine-core"
 version = "0.1.0"
 dependencies = [
@@ -442,6 +452,18 @@ dependencies = [
  "tokio-rustls",
  "url",
  "webpki-roots",
+]
+
+[[package]]
+name = "axp-browser-offscreen"
+version = "0.1.0"
+dependencies = [
+ "axp-browser-compositor",
+ "axp-browser-present",
+ "axp-browser-ui",
+ "serde",
+ "sha2",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

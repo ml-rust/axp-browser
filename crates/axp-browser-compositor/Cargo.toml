@@ -1,0 +1,21 @@
+[package]
+name = "axp-browser-compositor"
+description = "Headless pure-CPU RGBA8 scene compositor, capture target taxonomy, and mask-before-crop PNG pipeline for axp-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+axp-browser-present = { workspace = true }
+axp-browser-ui = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
