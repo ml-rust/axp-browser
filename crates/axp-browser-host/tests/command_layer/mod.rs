@@ -327,3 +327,43 @@ async fn ui_snapshot_reflects_live_tabs_and_measured_viewport() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn unaffected_domain_state_uri_stays_invariant_across_bookmark_mutation() -> TestResult {
+    let state = make_state()?;
+    let provider = BrowserStateProvider::new(Arc::clone(&state));
+
+    let bookmarks_before = provider
+        .read("state://browser/bookmarks")
+        .ok_or("missing state://browser/bookmarks before")?;
+    let settings_before = provider
+        .read("state://browser/settings")
+        .ok_or("missing state://browser/settings before")?;
+    let settings_json_before = serde_json::to_vec(&settings_before.value)?;
+
+    let _bookmark = state.commands().add_bookmark(
+        &ActorContext::Human,
+        "https://example.test/isolation",
+        Some("Isolation Check"),
+        None,
+        &ExecOptions::default(),
+    )?;
+
+    let bookmarks_after = provider
+        .read("state://browser/bookmarks")
+        .ok_or("missing state://browser/bookmarks after")?;
+    let settings_after = provider
+        .read("state://browser/settings")
+        .ok_or("missing state://browser/settings after")?;
+    let settings_json_after = serde_json::to_vec(&settings_after.value)?;
+
+    assert!(
+        bookmarks_after.revision > bookmarks_before.revision,
+        "expected state://browser/bookmarks rev to advance: before={} after={}",
+        bookmarks_before.revision,
+        bookmarks_after.revision
+    );
+    assert_eq!(settings_after.revision, settings_before.revision);
+    assert_eq!(settings_json_after, settings_json_before);
+    Ok(())
+}

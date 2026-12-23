@@ -27,12 +27,12 @@ pub(super) const TABS_LIST_URI: &str = "state://browser/tabs";
 pub(crate) const UI_URI: &str = "state://browser/ui";
 const SESSION_URI: &str = "state://browser/session";
 const WINDOWS_URI: &str = "state://browser/windows";
-const BOOKMARKS_URI: &str = "state://browser/bookmarks";
+pub(crate) const BOOKMARKS_URI: &str = "state://browser/bookmarks";
 const HISTORY_URI: &str = "state://browser/history";
 const DOWNLOADS_URI: &str = "state://browser/downloads";
 const PERMISSIONS_URI: &str = "state://browser/permissions";
 const PROFILES_URI: &str = "state://browser/profiles";
-const SETTINGS_URI: &str = "state://browser/settings";
+pub(crate) const SETTINGS_URI: &str = "state://browser/settings";
 const FRAMES_URI: &str = "state://browser/frames";
 const DIAGNOSTICS_URI: &str = "state://browser/diagnostics";
 const EXTENSIONS_URI: &str = "state://browser/extensions";
@@ -82,7 +82,6 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
 impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
     fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
         let snaps = self.state.list_snapshots();
-        let host_rev = self.state.revision();
         let mut out = Vec::new();
         for uri in [
             PRESENCE_URI,
@@ -109,7 +108,7 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
                 out.push(StateSummary::new(
                     uri.to_owned(),
                     "application/json",
-                    host_rev,
+                    self.state.uri_revision(uri),
                 ));
             }
         }
@@ -174,7 +173,7 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
 impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
     fn read_host_uri(&self, uri: &str) -> Option<StateEntry> {
         let snaps = self.state.list_snapshots();
-        let host_rev = self.state.revision();
+        let entry_rev = self.state.uri_revision(uri);
         let value = match uri {
             PRESENCE_URI => {
                 let control_generation = snaps
@@ -244,12 +243,12 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 "tab_count": snaps.len(),
                 "durable": self.state.is_durable(),
             }),
-            other => self.read_priority1_uri(other, host_rev, &snaps)?,
+            other => self.read_priority1_uri(other, entry_rev, &snaps)?,
         };
         Some(StateEntry::new(
             uri.to_owned(),
             "application/json",
-            host_rev,
+            entry_rev,
             value,
         ))
     }
@@ -257,11 +256,11 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
     fn read_priority1_uri(
         &self,
         uri: &str,
-        host_rev: u64,
+        entry_rev: u64,
         snaps: &[crate::server::tab_snapshot::TabSnapshot],
     ) -> Option<Value> {
         match uri {
-            WINDOWS_URI => Some(self.read_windows_value(host_rev)),
+            WINDOWS_URI => Some(self.read_windows_value(entry_rev)),
             BOOKMARKS_URI => {
                 let bookmarks = self.state.commands().list_bookmarks(None).ok()?;
                 Some(json!({
@@ -276,7 +275,7 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                     "total_count": entries.len(),
                 }))
             }
-            DOWNLOADS_URI => Some(self.read_downloads_value(host_rev)),
+            DOWNLOADS_URI => Some(self.read_downloads_value(entry_rev)),
             PERMISSIONS_URI => {
                 let permissions = self.state.commands().list_permissions();
                 Some(json!({

@@ -49,13 +49,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         }
         let revision = self.next_rev();
         self.notify_tab_changed(tab_id, revision);
-        if let Some(store) = self.clone_state_store() {
-            store.notify_changed(
-                super::state_provider::UI_URI.to_owned(),
-                "application/json",
-                revision,
-            );
-        }
+        self.notify_state_changed(super::state_provider::UI_URI, revision);
         revision
     }
 
@@ -204,22 +198,15 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
                     revision,
                 );
             }
-            store.notify_changed(
-                super::state_provider::TABS_LIST_URI.to_owned(),
-                "application/json",
-                revision,
-            );
-            store.notify_changed(
-                super::state_provider::UI_URI.to_owned(),
-                "application/json",
-                revision,
-            );
         }
+        self.notify_state_changed(super::state_provider::TABS_LIST_URI, revision);
+        self.notify_state_changed(super::state_provider::UI_URI, revision);
         true
     }
 
     /// Emit a state-change SSE notification for `uri` on the attached `HostStateStore`.
     pub(crate) fn notify_state_changed(&self, uri: &str, revision: u64) {
+        self.domain_revs.record(uri, revision);
         if let Some(store) = self.clone_state_store() {
             store.notify_changed(uri.to_owned(), "application/json", revision);
         }
@@ -282,12 +269,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
                 let uri = format!("{}{tab_id}/{leaf}", super::state_provider::TABS_URI_PREFIX);
                 store.notify_changed(uri, "application/json", revision);
             }
-            for uri in [
-                super::state_provider::TABS_LIST_URI,
-                super::state_provider::PRESENCE_URI,
-            ] {
-                store.notify_changed(uri.to_owned(), "application/json", revision);
-            }
+        }
+        for uri in [
+            super::state_provider::TABS_LIST_URI,
+            super::state_provider::PRESENCE_URI,
+        ] {
+            self.notify_state_changed(uri, revision);
         }
     }
 }

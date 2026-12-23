@@ -178,6 +178,8 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             ui.set_measured_viewport(width, height, ui.is_attached());
         })?;
         self.state.notify_state_changed(UI_URI, revision);
+        self.state
+            .notify_state_changed("state://browser/windows", revision);
         self.record_idempotency(opts, digest, &record)?;
         Ok(record)
     }
@@ -247,6 +249,8 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             ui.set_measured_viewport(record.width, record.height, ui.is_attached());
         })?;
         self.state.notify_state_changed(UI_URI, revision);
+        self.state
+            .notify_state_changed("state://browser/windows", revision);
         self.record_idempotency(opts, digest, &record)?;
         Ok(record)
     }
@@ -314,6 +318,8 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             })?;
         }
         self.state.notify_state_changed(UI_URI, revision);
+        self.state
+            .notify_state_changed("state://browser/windows", revision);
         self.record_idempotency(opts, digest, &record)?;
         Ok(record)
     }
@@ -397,6 +403,8 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         }
         let revision = self.state.next_rev();
         self.state.notify_state_changed(UI_URI, revision);
+        self.state
+            .notify_state_changed("state://browser/windows", revision);
         let result = CloseWindowResult {
             window_id,
             closed: true,

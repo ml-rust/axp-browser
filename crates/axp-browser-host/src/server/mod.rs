@@ -2,6 +2,7 @@
 
 mod approved_uploads;
 mod daily_store;
+mod domain_revs;
 mod frame_scope;
 mod options;
 pub(crate) mod provider;

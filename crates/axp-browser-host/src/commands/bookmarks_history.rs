@@ -9,6 +9,7 @@ use crate::commands::envelope::{ActorContext, BrowserCommandService, ExecOptions
 use crate::commands::idempotency::CommandIdempotencyStore;
 use crate::commands::tabs::validate_navigation_url_scheme;
 use crate::error::HostError;
+use crate::server::state_provider::BOOKMARKS_URI;
 
 /// Authoritative outcome returned by [`BrowserCommandService::remove_bookmark`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +55,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         folder_id: Option<&str>,
         opts: &ExecOptions,
     ) -> Result<StoredBookmark, HostError> {
-        self.check_expected_revision(opts)?;
+        self.check_expected_uri_revision(BOOKMARKS_URI, opts)?;
         let trimmed_url = url.trim();
         validate_navigation_url_scheme(trimmed_url, trimmed_url)?;
         let resolved_title = title
@@ -101,7 +102,8 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             .save_bookmark(&bookmark)
             .map_err(|err| HostError::Storage(err.to_string()))?;
         daily.bump_revision();
-        let _ = self.state.next_rev();
+        let revision = self.state.next_rev();
+        self.state.notify_state_changed(BOOKMARKS_URI, revision);
         self.record_idempotency(opts, digest, &bookmark)?;
         Ok(bookmark)
     }
@@ -113,7 +115,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         id: &str,
         opts: &ExecOptions,
     ) -> Result<BookmarkRemoveResult, HostError> {
-        self.check_expected_revision(opts)?;
+        self.check_expected_uri_revision(BOOKMARKS_URI, opts)?;
         let digest = CommandIdempotencyStore::canonical_request_digest(
             "bookmarks.remove",
             &json!({ "id": id }),
@@ -131,7 +133,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             return Ok(BookmarkRemoveResult {
                 id: id.to_owned(),
                 removed: exists,
-                revision: self.state.revision(),
+                revision: self.state.uri_revision(BOOKMARKS_URI),
                 dry_run: true,
             });
         }
@@ -142,9 +144,11 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             .is_some();
         let revision = if removed {
             daily.bump_revision();
-            self.state.next_rev()
+            let rev = self.state.next_rev();
+            self.state.notify_state_changed(BOOKMARKS_URI, rev);
+            rev
         } else {
-            self.state.revision()
+            self.state.uri_revision(BOOKMARKS_URI)
         };
         let result = BookmarkRemoveResult {
             id: id.to_owned(),

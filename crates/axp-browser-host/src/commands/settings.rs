@@ -9,7 +9,7 @@ use crate::adapter::EngineAdapter;
 use crate::commands::envelope::{ActorContext, BrowserCommandService, ExecOptions};
 use crate::commands::idempotency::CommandIdempotencyStore;
 use crate::error::HostError;
-use crate::server::state_provider::UI_URI;
+use crate::server::state_provider::{SETTINGS_URI, UI_URI};
 
 const KEY_JAVASCRIPT_ENABLED: &str = "javascript_enabled";
 const KEY_DO_NOT_TRACK: &str = "do_not_track";
@@ -178,7 +178,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             settings,
             javascript_enabled,
             do_not_track,
-            revision: self.state.revision(),
+            revision: self.state.uri_revision(SETTINGS_URI),
         })
     }
 
@@ -190,7 +190,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         value: Value,
         opts: &ExecOptions,
     ) -> Result<SettingUpdateResult, HostError> {
-        self.check_expected_revision(opts)?;
+        self.check_expected_uri_revision(SETTINGS_URI, opts)?;
         let digest = CommandIdempotencyStore::canonical_request_digest(
             "settings.set",
             &json!({ "key": key, "value": value }),
@@ -211,7 +211,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             return Ok(SettingUpdateResult {
                 key: key.to_owned(),
                 value,
-                revision: self.state.revision(),
+                revision: self.state.uri_revision(SETTINGS_URI),
                 dry_run: true,
             });
         }
@@ -246,6 +246,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         }
         let revision = self.state.next_rev();
         self.state.daily_store().bump_revision();
+        self.state.notify_state_changed(SETTINGS_URI, revision);
         self.state.notify_state_changed(UI_URI, revision);
         let result = SettingUpdateResult {
             key: key.to_owned(),
@@ -263,7 +264,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         _actor: &ActorContext,
         opts: &ExecOptions,
     ) -> Result<SettingsSnapshot, HostError> {
-        self.check_expected_revision(opts)?;
+        self.check_expected_uri_revision(SETTINGS_URI, opts)?;
         let digest =
             CommandIdempotencyStore::canonical_request_digest("settings.reset", &json!({}));
         if let Some(replayed) = self.lookup_idempotency::<SettingsSnapshot>(opts, &digest)? {
@@ -276,7 +277,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
                 settings: defaults,
                 javascript_enabled: true,
                 do_not_track: false,
-                revision: self.state.revision(),
+                revision: self.state.uri_revision(SETTINGS_URI),
             });
         }
         {
@@ -300,6 +301,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         })?;
         let revision = self.state.next_rev();
         self.state.daily_store().bump_revision();
+        self.state.notify_state_changed(SETTINGS_URI, revision);
         self.state.notify_state_changed(UI_URI, revision);
         let snapshot = SettingsSnapshot {
             theme_dark: default_dark,

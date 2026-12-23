@@ -2,8 +2,8 @@
   "schema_version": "1.0",
   "isolated_resource_scope": "disposable-profile",
   "allowed_grants": [
-    "browser.bookmarks",
-    "browser.settings"
+    "tool:browser.bookmarks",
+    "tool:browser.settings"
   ],
   "authorized_probe_caps": [
     "browser.bookmarks",
@@ -37,8 +37,8 @@
     "capability": "browser.settings",
     "params": {
       "action": "set",
-      "key": "ui.theme",
-      "value": "dark"
+      "key": "do_not_track",
+      "value": true
     },
     "target_state_uri": "state://browser/settings",
     "revision_param_name": "expected_revision",
@@ -54,8 +54,8 @@
     "capability": "browser.settings",
     "params": {
       "action": "set",
-      "key": "ui.font_size",
-      "value": 16
+      "key": "do_not_track",
+      "value": true
     },
     "presence_uri": "state://host/presence",
     "target_state_uri": "state://browser/settings",

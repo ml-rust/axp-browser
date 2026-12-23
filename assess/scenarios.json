@@ -28,6 +28,10 @@
           "uri": "state://browser/tabs",
           "pointer": "/tabs",
           "op": "exists"
+        },
+        {
+          "uri": "state://browser/tabs",
+          "op": "unchanged_from_before"
         }
       ]
     },
@@ -48,6 +52,10 @@
           "uri": "state://browser/settings",
           "pointer": "/settings",
           "op": "exists"
+        },
+        {
+          "uri": "state://browser/settings",
+          "op": "unchanged_from_before"
         }
       ]
     },
@@ -68,6 +76,10 @@
           "uri": "state://browser/bookmarks",
           "pointer": "/bookmarks",
           "op": "exists"
+        },
+        {
+          "uri": "state://browser/bookmarks",
+          "op": "unchanged_from_before"
         }
       ]
     },
@@ -82,6 +94,12 @@
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/diagnostics"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/diagnostics",
+          "op": "unchanged_from_before"
+        }
       ]
     },
     {
@@ -94,6 +112,12 @@
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/ui"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/ui",
+          "op": "unchanged_from_before"
+        }
       ]
     },
     {
@@ -104,6 +128,12 @@
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/ui"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/ui",
+          "op": "unchanged_from_before"
+        }
       ]
     },
     {
@@ -123,7 +153,7 @@
       "variant": "invalid_input",
       "params": {
         "action": "set",
-        "key": "ui.theme"
+        "key": "do_not_track"
       },
       "expect_status": "error"
     },
@@ -166,8 +196,8 @@
       "dry_run": true,
       "params": {
         "action": "set",
-        "key": "ui.theme",
-        "value": "dark",
+        "key": "do_not_track",
+        "value": true,
         "dry_run": true
       },
       "expect_status": "exited",
@@ -209,6 +239,12 @@
       "predicates": [
         {
           "uri": "state://browser/bookmarks",
+          "pointer": "/bookmarks/0/url",
+          "op": "equals",
+          "expected": "https://example.org/platinum"
+        },
+        {
+          "uri": "state://browser/bookmarks",
           "op": "revision_gt"
         },
         {
@@ -228,8 +264,8 @@
       "variant": "normal",
       "params": {
         "action": "set",
-        "key": "ui.theme",
-        "value": "light"
+        "key": "do_not_track",
+        "value": true
       },
       "expect_status": "exited",
       "observe_state_uris": [
@@ -239,6 +275,12 @@
         "state://browser/bookmarks"
       ],
       "predicates": [
+        {
+          "uri": "state://browser/settings",
+          "pointer": "/do_not_track",
+          "op": "equals",
+          "expected": true
+        },
         {
           "uri": "state://browser/settings",
           "op": "revision_gt"
@@ -274,6 +316,12 @@
       "predicates": [
         {
           "uri": "state://browser/windows",
+          "pointer": "/windows/1/title",
+          "op": "equals",
+          "expected": "Platinum Window"
+        },
+        {
+          "uri": "state://browser/windows",
           "op": "revision_gt"
         },
         {
@@ -287,29 +335,40 @@
       ]
     },
     {
-      "id": "tabs-new-normal",
-      "capability": "browser.tabs",
-      "operation": "new",
+      "id": "settings-javascript-disabled-normal",
+      "capability": "browser.settings",
+      "operation": "set",
       "variant": "normal",
       "params": {
-        "action": "new",
-        "url": "about:blank"
+        "action": "set",
+        "key": "javascript_enabled",
+        "value": false
       },
       "expect_status": "exited",
       "observe_state_uris": [
-        "state://browser/tabs"
+        "state://browser/settings"
       ],
       "unaffected_state_uris": [
-        "state://browser/settings"
+        "state://browser/bookmarks"
       ],
       "predicates": [
         {
-          "uri": "state://browser/tabs",
+          "uri": "state://browser/settings",
+          "pointer": "/javascript_enabled",
+          "op": "equals",
+          "expected": false
+        },
+        {
+          "uri": "state://browser/settings",
           "op": "revision_gt"
         },
         {
-          "uri": "state://browser/tabs",
+          "uri": "state://browser/settings",
           "op": "changed_from_before"
+        },
+        {
+          "uri": "state://browser/bookmarks",
+          "op": "unchanged_from_before"
         }
       ]
     },
@@ -347,8 +406,8 @@
       "use_unprivileged_session": true,
       "params": {
         "action": "set",
-        "key": "ui.theme",
-        "value": "unauthorized"
+        "key": "do_not_track",
+        "value": true
       },
       "expect_status": "denied",
       "observe_state_uris": [

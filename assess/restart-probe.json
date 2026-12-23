@@ -3,9 +3,9 @@
   "args": [
     "serve",
     "--data-dir",
-    "/tmp/axp-browser-restart-probe",
+    "/mnt/tmp/axp-browser-restart-probe",
     "--socket",
-    "/tmp/axp-browser-restart-probe/axp.sock",
+    "/mnt/tmp/axp-browser-restart-probe/axp.sock",
     "--enforce-agent-grants"
   ],
   "endpoint": "http://127.0.0.1:18492",
@@ -15,7 +15,7 @@
   "mutate_capability": "browser.bookmarks",
   "mutate_params_template": {
     "action": "add",
-    "url": "https://example.org/restart-probe",
+    "url": "https://example.com/restart-{{value}}",
     "title": "{{value}}"
   },
   "mutation_value_field": "title",

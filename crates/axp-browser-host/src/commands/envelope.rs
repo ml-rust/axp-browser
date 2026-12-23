@@ -114,6 +114,20 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         Ok(())
     }
 
+    pub(crate) fn check_expected_uri_revision(
+        &self,
+        uri: &str,
+        opts: &ExecOptions,
+    ) -> Result<(), HostError> {
+        if let Some(expected) = opts.expected_revision {
+            let actual = self.state.uri_revision(uri);
+            if expected != actual {
+                return Err(HostError::RevisionConflict { expected, actual });
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_actor_control(
         &self,
         actor: &ActorContext,

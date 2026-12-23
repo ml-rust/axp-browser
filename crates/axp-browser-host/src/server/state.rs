@@ -148,6 +148,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     pub(crate) command_idempotency: StdMutex<CommandIdempotencyStore>,
     next_tab_id: AtomicU64,
     rev: AtomicU64,
+    pub(super) domain_revs: crate::server::domain_revs::DomainRevTracker,
     pub(super) state_store: StdMutex<Option<HostStateStore>>,
     pub(super) durable_store: Option<Arc<BrowserStore>>,
     daily_store: crate::server::daily_store::DailyStoreHandle,
@@ -261,6 +262,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             command_idempotency: StdMutex::new(CommandIdempotencyStore::default()),
             next_tab_id: AtomicU64::new(1),
             rev: AtomicU64::new(1),
+            domain_revs: crate::server::domain_revs::DomainRevTracker::default(),
             state_store: StdMutex::new(None),
             durable_store: options.durable_store,
             daily_store,
@@ -763,6 +765,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn next_rev(&self) -> u64 {
         self.rev.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Return the last recorded monotonic state revision for `uri`, or `0`.
+    #[must_use]
+    pub fn uri_revision(&self, uri: &str) -> u64 {
+        self.domain_revs.get(uri)
     }
 
     /// Seal a node identity into a lowercase hex-encoded `OpaqueRef` string.
