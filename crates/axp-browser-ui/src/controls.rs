@@ -421,7 +421,7 @@ fn push_omnibox_and_banner_nodes(
             input,
             NodeSpec {
                 key: "takeover_banner".to_owned(),
-                role: "button",
+                role: "status",
                 name: "Take Over Control".to_owned(),
                 command: "control.takeover_human",
                 bounds: banner_rect,

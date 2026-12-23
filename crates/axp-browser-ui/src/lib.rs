@@ -15,7 +15,7 @@ pub use commands::{
 };
 pub use controls::{
     ControlNode, ControlNodeAction, ControlRegistry, ControlSurface, build_chrome_control_tree,
-    command_for_hit,
+    command_for_hit, opaque_control_id,
 };
 pub use error::UiError;
 pub use input::{

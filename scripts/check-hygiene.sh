@@ -49,7 +49,7 @@ ALLOWED_WORKSPACE_DEPS: dict[str, set[str]] = {
         "axp-browser-sandbox",
         "axp-browser-net",
     },
-    "axp-browser-shell": {"axp-browser-proto", "axp-browser-present"},
+    "axp-browser-shell": {"axp-browser-proto", "axp-browser-present", "axp-browser-ui"},
     "axp-browser-media": {"axp-browser-proto", "axp-browser-ipc", "axp-browser-sandbox"},
     "axp-browser-bin": {
         "axp-browser-proto",

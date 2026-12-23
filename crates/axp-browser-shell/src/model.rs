@@ -78,19 +78,7 @@ pub struct TabItem {
     pub agent_active: bool,
 }
 
-/// Sidebar layout mode for tabs and workspaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SidebarMode {
-    /// Vertical sidebar showing icons and full tab titles.
-    #[default]
-    VerticalExpanded,
-    /// Narrow icon-only vertical sidebar.
-    VerticalCompact,
-    /// Classic horizontal top tab strip.
-    TopTabStrip,
-    /// Auto-hiding sidebar that reveals on hover or shortcut.
-    AutoHide,
-}
+pub use axp_browser_ui::SidebarMode;
 
 /// Shell color theme preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

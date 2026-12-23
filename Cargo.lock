@@ -498,6 +498,7 @@ dependencies = [
  "accesskit",
  "axp-browser-present",
  "axp-browser-proto",
+ "axp-browser-ui",
  "pollster",
  "rendr",
  "serde",

@@ -113,8 +113,8 @@ impl DevToolsTab {
             Self::Network => "NET",
             Self::Console => "CON",
             Self::Sources => "SRC",
-            Self::Performance => "PRF",
-            Self::Storage => "STG",
+            Self::Performance => "PERF",
+            Self::Storage => "STOR",
             Self::AxpSemantic => "AXP",
         }
     }
