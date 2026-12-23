@@ -498,6 +498,9 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
     for &(k, v) in crate::js::dom_constructors::NODE_TYPE_CONSTANTS {
         define_readonly_prop(vm, doc_obj, k, js_num(v))?;
     }
+    for name in crate::js::element::STANDARD_EVENT_HANDLER_PROPS.split_ascii_whitespace() {
+        set_prop(vm, doc_obj, name, JsValue::null())?;
+    }
 
     type DocGetter = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
     let getters: [(&str, DocGetter); 8] = [

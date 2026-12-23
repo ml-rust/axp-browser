@@ -158,7 +158,7 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
     Ok(protos)
 }
 
-const STANDARD_EVENT_HANDLER_PROPS: &str = "\
+pub(crate) const STANDARD_EVENT_HANDLER_PROPS: &str = "\
     onclick ondblclick onmousedown onmouseup onmousemove onmouseover onmouseout \
     onmouseenter onmouseleave onkeydown onkeyup onkeypress oninput onchange onsubmit \
     onreset onfocus onblur onfocusin onfocusout onscroll onwheel onload onerror onresize \
