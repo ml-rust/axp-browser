@@ -493,9 +493,9 @@ pub(super) fn make_pose_obj(
         .or_else(|| vm.object_proto());
     let obj = alloc_object(vm)?;
     if let Some(p) = proto
-        && let Some(ecmar::HeapObject::Object(o)) = vm.heap.get_mut(obj)
+        && let Some(mut o) = vm.heap.obj_mut(obj)
     {
-        o.proto = Some(p);
+        o.set_proto(Some(p));
     }
     let tr = make_rigid_transform(vm, transform)?;
     define_readonly_prop(vm, obj, "transform", tr)?;
@@ -513,9 +513,9 @@ pub(super) fn make_viewer_pose_obj(
         .or_else(|| vm.object_proto());
     let obj = alloc_object(vm)?;
     if let Some(p) = proto
-        && let Some(ecmar::HeapObject::Object(o)) = vm.heap.get_mut(obj)
+        && let Some(mut o) = vm.heap.obj_mut(obj)
     {
-        o.proto = Some(p);
+        o.set_proto(Some(p));
     }
     let tr = make_rigid_transform(vm, transform)?;
     define_readonly_prop(vm, obj, "transform", tr)?;
@@ -535,9 +535,9 @@ fn make_view_obj(vm: &mut Vm, spec: &XrViewSpec) -> EcmaResult<JsValue> {
         .or_else(|| vm.object_proto());
     let obj = alloc_object(vm)?;
     if let Some(p) = proto
-        && let Some(ecmar::HeapObject::Object(o)) = vm.heap.get_mut(obj)
+        && let Some(mut o) = vm.heap.obj_mut(obj)
     {
-        o.proto = Some(p);
+        o.set_proto(Some(p));
     }
     let eye = js_str(vm, spec.eye.as_str())?;
     let proj = alloc_f32_matrix(vm, &spec.projection_matrix)?;
@@ -571,9 +571,9 @@ pub(super) fn make_session_event(
         .or_else(|| vm.object_proto());
     let obj = alloc_object(vm)?;
     if let Some(p) = proto
-        && let Some(ecmar::HeapObject::Object(o)) = vm.heap.get_mut(obj)
+        && let Some(mut o) = vm.heap.obj_mut(obj)
     {
-        o.proto = Some(p);
+        o.set_proto(Some(p));
     }
     let type_val = js_str(vm, type_name)?;
     define_readonly_prop(vm, obj, "type", type_val)?;
@@ -595,9 +595,9 @@ pub(super) fn input_source_event_ctor(
         .or_else(|| vm.object_proto());
     let obj = alloc_object(vm)?;
     if let Some(p) = proto
-        && let Some(ecmar::HeapObject::Object(o)) = vm.heap.get_mut(obj)
+        && let Some(mut o) = vm.heap.obj_mut(obj)
     {
-        o.proto = Some(p);
+        o.set_proto(Some(p));
     }
     let type_val = js_str(vm, &type_name)?;
     define_readonly_prop(vm, obj, "type", type_val)?;
@@ -624,9 +624,9 @@ pub(super) fn ref_space_event_ctor(
         .or_else(|| vm.object_proto());
     let obj = alloc_object(vm)?;
     if let Some(p) = proto
-        && let Some(ecmar::HeapObject::Object(o)) = vm.heap.get_mut(obj)
+        && let Some(mut o) = vm.heap.obj_mut(obj)
     {
-        o.proto = Some(p);
+        o.set_proto(Some(p));
     }
     let type_val = js_str(vm, &type_name)?;
     define_readonly_prop(vm, obj, "type", type_val)?;

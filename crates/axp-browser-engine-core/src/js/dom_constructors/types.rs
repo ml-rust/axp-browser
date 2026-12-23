@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 
-use ecmar::{EcmaResult, Handle, HeapKind, HeapObject, HostData, HostMethodFn, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HeapKind, HostData, HostMethodFn, JsValue, Vm};
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::registry::html_element_ctor;
@@ -240,9 +240,9 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
         let _ = set_prop(vm, proto, "constructor", ctor_val);
         if shared.is_none()
             && let Some(parent_proto) = parent_name.and_then(|p| protos.get(p).copied())
-            && let Some(HeapObject::Object(obj)) = vm.heap.get_mut(proto)
+            && let Some(mut obj) = vm.heap.obj_mut(proto)
         {
-            obj.proto = Some(parent_proto);
+            obj.set_proto(Some(parent_proto));
         }
         install_ctor_extras(vm, name, ctor, proto)?;
         protos.insert(name, proto);

@@ -4,7 +4,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use ecmar::heap::{HeapObject, JsArrayBuffer, JsTypedArray, TypedArrayKind};
+use ecmar::heap::{CellRef, HeapObject, JsArrayBuffer, JsTypedArray, TypedArrayKind};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::dom_bridge::with_bridge;
@@ -185,12 +185,12 @@ fn append_blob_part(val: JsValue, out: &mut Vec<u8>, vm: &Vm) {
             out.extend_from_slice(&blob.bytes);
             return;
         }
-        match vm.heap.get(handle) {
-            Some(HeapObject::ArrayBuffer(ab)) => {
+        match vm.heap.cell(handle) {
+            Some(CellRef::ArrayBuffer(ab)) => {
                 out.extend_from_slice(&ab.data);
                 return;
             }
-            Some(HeapObject::TypedArray(ta)) => {
+            Some(CellRef::TypedArray(ta)) => {
                 let byte_len = ta.length.saturating_mul(ta.kind.byte_width());
                 if let Some(data) = vm.heap.buffer_bytes(ta.buffer)
                     && let Some(end) = ta.byte_offset.checked_add(byte_len)

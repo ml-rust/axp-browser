@@ -7,7 +7,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use ecmar::heap::{HeapObject, PromiseState};
+use ecmar::heap::PromiseState;
 use ecmar::{
     EcmaError, EcmaResult, Handle, HostData, HostFn, HostMethodFn, JsValue, PropertyAttributes, Vm,
     VmConfig,
@@ -417,7 +417,7 @@ pub fn install_host_data_object(
 fn unwrap_proxy_handle(vm: &Vm, mut val: JsValue) -> Option<Handle> {
     for _ in 0..8 {
         let h = val.as_handle()?;
-        if let Some(ecmar::heap::HeapObject::Proxy(p)) = vm.heap.get(h) {
+        if let Some(p) = vm.heap.proxy(h) {
             if p.revoked {
                 return None;
             }
@@ -607,12 +607,12 @@ pub fn make_pending_promise(vm: &mut Vm) -> EcmaResult<(Handle, JsValue, JsValue
 /// Return the formatted rejection reason if `val` is a rejected `Promise`.
 #[must_use]
 pub fn rejected_promise_reason(vm: &Vm, val: JsValue) -> Option<String> {
-    match vm.heap.get(val.as_handle()?) {
-        Some(HeapObject::Promise(p)) => match p.state {
+    match vm.heap.promise(val.as_handle()?) {
+        Some(p) => match p.state {
             PromiseState::Rejected(reason) => Some(vm.format_value(reason)),
             PromiseState::Pending | PromiseState::Fulfilled(_) => None,
         },
-        _ => None,
+        None => None,
     }
 }
 

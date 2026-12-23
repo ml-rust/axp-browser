@@ -1,4 +1,3 @@
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HeapKind, JsValue, Vm};
 
 use crate::js::ecmar_rt::{alloc_object, get_prop, js_bool, set_prop};
@@ -65,9 +64,9 @@ pub(super) fn bind_receiver(vm: &mut Vm, fn_val: JsValue, receiver: Handle) -> E
 
 pub(super) fn extract_bytes_opt(vm: &Vm, val: JsValue) -> Option<Vec<u8>> {
     let h = val.as_handle()?;
-    match vm.heap.get(h) {
-        Some(HeapObject::ArrayBuffer(ab)) => Some(ab.data.clone()),
-        Some(HeapObject::TypedArray(ta)) => {
+    match vm.heap.cell(h) {
+        Some(ecmar::heap::CellRef::ArrayBuffer(ab)) => Some(ab.data.clone()),
+        Some(ecmar::heap::CellRef::TypedArray(ta)) => {
             let len = ta.length.saturating_mul(ta.kind.byte_width());
             let end = ta.byte_offset.checked_add(len)?;
             Some(

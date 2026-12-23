@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use ecmar::heap::HeapObject;
+use ecmar::heap::CellRef;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
@@ -135,8 +135,8 @@ impl HostData for ObjectStoreHandle {
 fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|handle| {
         matches!(
-            vm.heap.get(handle),
-            Some(HeapObject::Function(_) | HeapObject::NativeFn(_))
+            vm.heap.cell(handle),
+            Some(CellRef::Function(_) | CellRef::NativeFn(_))
         )
     })
 }

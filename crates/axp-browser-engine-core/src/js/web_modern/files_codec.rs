@@ -1,7 +1,6 @@
 use std::any::Any;
 use std::rc::Rc;
 
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::blob::BlobData;
@@ -316,9 +315,9 @@ fn te_encode_into(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let dst_h = arg(args, 1)
         .as_handle()
         .ok_or_else(|| type_error("encodeInto expects Uint8Array"))?;
-    let (buffer, byte_offset, length) = match vm.heap.get(dst_h) {
-        Some(HeapObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset, ta.length),
-        _ => return Err(type_error("encodeInto expects Uint8Array")),
+    let (buffer, byte_offset, length) = match vm.heap.typed_array(dst_h) {
+        Some(ta) => (ta.buffer, ta.byte_offset, ta.length),
+        None => return Err(type_error("encodeInto expects Uint8Array")),
     };
     let (mut read, mut written, mut buf) = (0usize, 0usize, [0u8; 4]);
     if let Some(target) = vm.heap.buffer_bytes_mut(buffer) {

@@ -3,7 +3,6 @@
 use std::any::Any;
 
 use axp_browser_ipc::{WireCredentialsMode, fnv1a_64_hex};
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use url::Url;
 
@@ -547,7 +546,7 @@ fn parse_fetch_headers(
     if let Some(entries) = crate::js::web_std::extract_headers_entries(vm, obj) {
         return Ok(Ok(entries));
     }
-    if matches!(vm.heap.get(obj), Some(HeapObject::Array(_))) {
+    if vm.heap.array(obj).is_some() {
         return parse_fetch_header_pairs(vm, obj, max);
     }
     parse_fetch_header_record(vm, obj, max)
@@ -573,21 +572,21 @@ fn parse_fetch_header_pairs(
     arr_handle: Handle,
     max: usize,
 ) -> EcmaResult<Result<HeaderList, &'static str>> {
-    let pairs: Vec<JsValue> = match vm.heap.get(arr_handle) {
-        Some(HeapObject::Array(elems)) => elems.iter().take(MAX_FETCH_HEADERS).copied().collect(),
-        _ => return Ok(Err("fetch headers array invalid")),
+    let pairs: Vec<JsValue> = match vm.heap.array(arr_handle) {
+        Some(elems) => elems.iter().take(MAX_FETCH_HEADERS).copied().collect(),
+        None => return Ok(Err("fetch headers array invalid")),
     };
     let mut out = Vec::with_capacity(pairs.len());
     for pair_val in pairs {
         let Some(pair_handle) = pair_val.as_handle() else {
             return Ok(Err("fetch header entry must be a [name, value] pair"));
         };
-        let (name, val) = match vm.heap.get(pair_handle) {
-            Some(HeapObject::Array(elems)) => (
-                arg_str(vm, elems, 0),
-                arg_opt_str(vm, elems, 1).unwrap_or_default(),
+        let (name, val) = match vm.heap.array(pair_handle) {
+            Some(elems) => (
+                arg_str(vm, &elems, 0),
+                arg_opt_str(vm, &elems, 1).unwrap_or_default(),
             ),
-            _ => {
+            None => {
                 let k = get_prop(vm, pair_handle, "0")?;
                 let v = get_prop(vm, pair_handle, "1")?;
                 (vm.format_value(k), vm.format_value(v))
@@ -605,15 +604,16 @@ fn parse_fetch_header_record(
     obj: Handle,
     max: usize,
 ) -> EcmaResult<Result<HeaderList, &'static str>> {
-    let keys: Vec<String> = match vm.heap.get(obj) {
-        Some(HeapObject::Object(o)) => vm
+    let keys: Vec<String> = match vm.heap.obj(obj) {
+        Some(o) => vm
             .shapes
-            .keys(o.shape)
+            .keys(o.shape())
             .iter()
+            .filter(|k| !k.is_private())
             .take(MAX_FETCH_HEADERS)
-            .map(|k| k.as_ref().to_owned())
+            .map(|k| vm.shapes.key_name(*k).into_owned())
             .collect(),
-        _ => return Ok(Ok(Vec::new())),
+        None => return Ok(Ok(Vec::new())),
     };
     let mut out = Vec::with_capacity(keys.len());
     for name in keys {

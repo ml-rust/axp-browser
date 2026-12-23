@@ -6,7 +6,6 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::css::{SelectorList, parse_selector_list_strict, selector_list_matches};
@@ -144,8 +143,12 @@ fn timer_store_mut(vm: &mut Vm) -> EcmaResult<&mut TimerStore> {
 fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|handle| {
         matches!(
-            vm.heap.get(handle),
-            Some(HeapObject::Function(_) | HeapObject::NativeFn(_) | HeapObject::Proxy(_))
+            vm.heap.cell(handle),
+            Some(
+                ecmar::heap::CellRef::Function(_)
+                    | ecmar::heap::CellRef::NativeFn(_)
+                    | ecmar::heap::CellRef::Proxy(_)
+            )
         )
     })
 }
@@ -673,9 +676,9 @@ fn install_dom_exception(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
         .and_then(|v| vm.get_property(v, "prototype").ok())
         .and_then(|p| p.as_handle())
         .filter(|h| h.kind() == ecmar::HeapKind::Object)
-        && let Some(ecmar::HeapObject::Object(o)) = vm.heap.get_mut(proto)
+        && let Some(mut o) = vm.heap.obj_mut(proto)
     {
-        o.proto = Some(err_proto);
+        o.set_proto(Some(err_proto));
     }
     for &(k, v) in DOM_EXCEPTION_CODES {
         define_readonly_prop(vm, ctor_h, k, js_num(v))?;

@@ -581,7 +581,6 @@ fn seed_default_agent_grants<A: axp_browser_host::EngineAdapter + 'static>(
     }
 }
 
-
 fn attach_credential_vault<A: axp_browser_host::EngineAdapter + 'static>(
     server_state: &axp_browser_host::BrowserServerState<A>,
     layout: Option<&ProfileStorageLayout>,

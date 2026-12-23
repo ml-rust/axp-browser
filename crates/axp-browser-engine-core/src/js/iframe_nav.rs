@@ -302,6 +302,7 @@ pub(crate) fn wrap_frame_window_proxy(
         target: JsValue::from_handle(target_win),
         handler: JsValue::from_handle(handler),
         revoked: false,
+        callable: false,
     }))?;
     if let (Some(doc_id), Some(g)) = (target_doc_id, generation)
         && let Some(store) = child_window_store_mut(vm)
@@ -345,6 +346,7 @@ fn wrap_frame_fn_proxy(
             target: target_fn,
             handler: JsValue::from_handle(fn_handler),
             revoked: false,
+            callable: true,
         },
     ))?))
 }
@@ -492,10 +494,7 @@ fn call_in_frame_context(
     };
     let mut call_args: Vec<JsValue> = arg(args, 2)
         .as_handle()
-        .and_then(|h| match vm.heap.get(h) {
-            Some(HeapObject::Array(items)) => Some(items.clone()),
-            _ => None,
-        })
+        .and_then(|h| vm.heap.array(h).map(|items| items.to_vec()))
         .unwrap_or_default();
     if wrap_first_cb
         && data.target_doc_id.is_some()
@@ -569,9 +568,7 @@ fn wrap_instance_if_object(
     val: JsValue,
     data: FrameProxyTarget,
 ) -> EcmaResult<JsValue> {
-    let is_obj = val
-        .as_handle()
-        .is_some_and(|h| matches!(vm.heap.get(h), Some(HeapObject::Object(_))));
+    let is_obj = val.as_handle().is_some_and(|h| vm.heap.obj(h).is_some());
     if !is_obj {
         return Ok(val);
     }
@@ -584,6 +581,7 @@ fn wrap_instance_if_object(
             target: val,
             handler: JsValue::from_handle(handler),
             revoked: false,
+            callable: false,
         },
     ))?))
 }
@@ -605,6 +603,7 @@ fn frame_instance_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             target: val,
             handler: JsValue::from_handle(fn_handler),
             revoked: false,
+            callable: true,
         },
     ))?))
 }

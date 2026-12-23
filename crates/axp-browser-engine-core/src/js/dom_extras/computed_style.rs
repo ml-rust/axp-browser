@@ -118,6 +118,7 @@ pub(super) fn window_get_computed_style(
         target: JsValue::from_handle(obj),
         handler: JsValue::from_handle(handler),
         revoked: false,
+        callable: false,
     }))?;
     Ok(JsValue::from_handle(proxy))
 }
@@ -155,7 +156,7 @@ fn computed_get_property_value(
 
 fn unwrap_computed_target(vm: &Vm, val: JsValue) -> JsValue {
     if let Some(h) = val.as_handle()
-        && let Some(HeapObject::Proxy(p)) = vm.heap.get(h)
+        && let Some(p) = vm.heap.proxy(h)
     {
         return p.target;
     }

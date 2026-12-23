@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use axp_browser_ipc::WireCredentialsMode;
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::backend::JsFetchResponse;
@@ -63,8 +62,8 @@ impl HostData for XhrData {
 fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|handle| {
         matches!(
-            vm.heap.get(handle),
-            Some(HeapObject::Function(_) | HeapObject::NativeFn(_))
+            vm.heap.cell(handle),
+            Some(ecmar::heap::CellRef::Function(_) | ecmar::heap::CellRef::NativeFn(_))
         )
     })
 }

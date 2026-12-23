@@ -245,6 +245,7 @@ pub(super) fn el_get_dataset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
         target: JsValue::from_handle(target),
         handler: JsValue::from_handle(handler),
         revoked: false,
+        callable: false,
     }))?;
     let root = ensure_dataset_proxy_cache(vm)?;
     if let Some(cache) = vm.host_data_mut::<DatasetProxyCache>(root)

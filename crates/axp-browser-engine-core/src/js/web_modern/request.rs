@@ -2,7 +2,6 @@ use std::any::Any;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
@@ -70,14 +69,15 @@ fn parse_request_headers(
     if let Some(existing) = crate::js::web_std::extract_headers_entries(vm, hdr_h) {
         return existing;
     }
-    let keys: Vec<String> = match vm.heap.get(hdr_h) {
-        Some(HeapObject::Object(o)) => vm
+    let keys: Vec<String> = match vm.heap.obj(hdr_h) {
+        Some(o) => vm
             .shapes
-            .keys(o.shape)
+            .keys(o.shape())
             .iter()
-            .map(|k| k.as_ref().to_owned())
+            .filter(|k| !k.is_private())
+            .map(|k| vm.shapes.key_name(*k).into_owned())
             .collect(),
-        _ => Vec::new(),
+        None => Vec::new(),
     };
     for k in keys {
         if let Ok(v) = get_prop(vm, hdr_h, &k) {

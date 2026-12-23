@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::cell::RefCell;
 
-use ecmar::heap::{HeapObject, JsArrayBuffer, JsTypedArray, TypedArrayKind};
+use ecmar::heap::{CellRef, HeapObject, JsArrayBuffer, JsTypedArray, TypedArrayKind};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::blob::make_blob_object;
@@ -372,13 +372,13 @@ fn iso_get_random_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
     let obj = target
         .as_handle()
         .ok_or_else(|| type_error("crypto.getRandomValues expects a TypedArray"))?;
-    let (buf, byte_off, byte_len) = match vm.heap.get(obj) {
-        Some(HeapObject::TypedArray(ta)) => (
+    let (buf, byte_off, byte_len) = match vm.heap.typed_array(obj) {
+        Some(ta) => (
             ta.buffer,
             ta.byte_offset,
             ta.length.saturating_mul(ta.kind.byte_width()),
         ),
-        _ => return Err(type_error("crypto.getRandomValues expects a TypedArray")),
+        None => return Err(type_error("crypto.getRandomValues expects a TypedArray")),
     };
     let random: Vec<u8> = (0..byte_len).map(|_| next_rand_byte(vm)).collect();
     if let Some(dst) = vm.heap.buffer_bytes_mut(buf)
@@ -397,13 +397,13 @@ fn extract_buffer_bytes(vm: &Vm, val: JsValue) -> Vec<u8> {
     if let Some(bytes) = vm.heap.buffer_bytes(obj) {
         return bytes.to_vec();
     }
-    let (buf, off, len) = match vm.heap.get(obj) {
-        Some(HeapObject::TypedArray(ta)) => (
+    let (buf, off, len) = match vm.heap.cell(obj) {
+        Some(CellRef::TypedArray(ta)) => (
             ta.buffer,
             ta.byte_offset,
             ta.length.saturating_mul(ta.kind.byte_width()),
         ),
-        Some(HeapObject::DataView(dv)) => (dv.buffer, dv.byte_offset, dv.byte_length),
+        Some(CellRef::DataView(dv)) => (dv.buffer, dv.byte_offset, dv.byte_length),
         _ => return Vec::new(),
     };
     vm.heap

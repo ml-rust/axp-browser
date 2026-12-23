@@ -385,13 +385,13 @@ fn ctx_create_analyser(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRe
 
 fn fill_typed_array_bytes(vm: &mut Vm, val: JsValue, fill: u8) {
     let Some(h) = val.as_handle() else { return };
-    let (buffer, byte_offset, len) = match vm.heap.get(h) {
-        Some(HeapObject::TypedArray(ta)) => (
+    let (buffer, byte_offset, len) = match vm.heap.typed_array(h) {
+        Some(ta) => (
             ta.buffer,
             ta.byte_offset,
             ta.length.saturating_mul(ta.kind.byte_width()),
         ),
-        _ => return,
+        None => return,
     };
     if let Some(buf) = vm.heap.buffer_bytes_mut(buffer)
         && let Some(dst) = buf.get_mut(byte_offset..byte_offset + len)
@@ -414,9 +414,9 @@ fn fill_float_freq(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     let Some(h) = arg(args, 0).as_handle() else {
         return Ok(js_undef());
     };
-    let (buffer, byte_offset, length) = match vm.heap.get(h) {
-        Some(HeapObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset, ta.length),
-        _ => return Ok(js_undef()),
+    let (buffer, byte_offset, length) = match vm.heap.typed_array(h) {
+        Some(ta) => (ta.buffer, ta.byte_offset, ta.length),
+        None => return Ok(js_undef()),
     };
     if let Some(buf) = vm.heap.buffer_bytes_mut(buffer) {
         let neg_inf = f32::NEG_INFINITY.to_le_bytes();

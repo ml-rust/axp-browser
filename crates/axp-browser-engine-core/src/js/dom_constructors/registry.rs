@@ -4,7 +4,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use ecmar::{EcmaResult, Handle, HeapObject, HostData, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{cache_element_wrapper, check_string_limit, with_bridge};
@@ -43,10 +43,7 @@ fn construct_registered_custom_element(vm: &mut Vm, this: JsValue) -> EcmaResult
     let Some(this_h) = this.as_handle() else {
         return Err(type_error("Illegal constructor"));
     };
-    let this_proto = match vm.heap.get(this_h) {
-        Some(HeapObject::Object(o)) => o.proto,
-        _ => None,
-    };
+    let this_proto = vm.heap.obj(this_h).and_then(|o| o.proto());
     let Some(this_proto) = this_proto else {
         return Err(type_error("Illegal constructor"));
     };
@@ -297,9 +294,9 @@ fn set_object_proto(vm: &mut Vm, obj: Handle, ctor: JsValue) -> EcmaResult<()> {
         return Ok(());
     };
     if let Some(proto_h) = proto_val.as_handle()
-        && let Some(HeapObject::Object(o)) = vm.heap.get_mut(obj)
+        && let Some(mut o) = vm.heap.obj_mut(obj)
     {
-        o.proto = Some(proto_h);
+        o.set_proto(Some(proto_h));
     }
     Ok(())
 }

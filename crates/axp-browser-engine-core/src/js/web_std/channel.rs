@@ -4,7 +4,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ecmar::heap::{HeapObject, TypedArrayKind};
+use ecmar::heap::TypedArrayKind;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
@@ -283,25 +283,19 @@ fn structured_clone_value(vm: &mut Vm, val: JsValue, depth: usize) -> EcmaResult
     let Some(handle) = val.as_handle() else {
         return Ok(val);
     };
-    if let Some(bytes) = match vm.heap.get(handle) {
-        Some(HeapObject::ArrayBuffer(ab)) => Some(ab.data.clone()),
-        _ => None,
-    } {
+    if let Some(bytes) = vm.heap.array_buffer(handle).map(|ab| ab.data.clone()) {
         return Ok(JsValue::from_handle(alloc_array_buffer(vm, bytes)?));
     }
-    if let Some((kind, bytes)) = match vm.heap.get(handle) {
-        Some(HeapObject::TypedArray(ta)) => {
-            let byte_len = ta.length.saturating_mul(ta.kind.byte_width());
-            let slice = vm
-                .heap
-                .buffer_bytes(ta.buffer)
-                .and_then(|d| d.get(ta.byte_offset..ta.byte_offset.saturating_add(byte_len)))
-                .map(<[u8]>::to_vec)
-                .unwrap_or_default();
-            Some((ta.kind, slice))
-        }
-        _ => None,
-    } {
+    if let Some((kind, bytes)) = vm.heap.typed_array(handle).map(|ta| {
+        let byte_len = ta.length.saturating_mul(ta.kind.byte_width());
+        let slice = vm
+            .heap
+            .buffer_bytes(ta.buffer)
+            .and_then(|d| d.get(ta.byte_offset..ta.byte_offset.saturating_add(byte_len)))
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+        (ta.kind, slice)
+    }) {
         let ta_kind = if matches!(kind, TypedArrayKind::Uint8) {
             TypedArrayKind::Uint8
         } else {
@@ -310,17 +304,18 @@ fn structured_clone_value(vm: &mut Vm, val: JsValue, depth: usize) -> EcmaResult
         return Ok(JsValue::from_handle(alloc_typed_array(vm, ta_kind, bytes)?));
     }
     if is_array(vm, handle) {
-        let items: Vec<JsValue> = match vm.heap.get(handle) {
-            Some(HeapObject::Array(arr)) => arr.clone(),
-            _ => Vec::new(),
-        };
+        let items: Vec<JsValue> = vm
+            .heap
+            .array(handle)
+            .map(|arr| arr.to_vec())
+            .unwrap_or_default();
         let mut cloned = Vec::with_capacity(items.len());
         for item in items {
             cloned.push(structured_clone_value(vm, item, depth + 1)?);
         }
         return Ok(JsValue::from_handle(alloc_array(vm, cloned)?));
     }
-    if matches!(vm.heap.get(handle), Some(HeapObject::Object(_))) {
+    if vm.heap.obj(handle).is_some() {
         let keys = object_own_keys(vm, handle);
         let out = alloc_object(vm)?;
         for key in keys {

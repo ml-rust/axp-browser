@@ -412,11 +412,9 @@ fn copy_into_byob(vm: &mut Vm, chunk: JsValue, view: JsValue) -> EcmaResult<JsVa
     let (Some(vh), Some(src)) = (view.as_handle(), extract_bytes_opt(vm, chunk)) else {
         return Ok(chunk);
     };
-    let (buffer, byte_offset, length, byte_width) = match vm.heap.get(vh) {
-        Some(HeapObject::TypedArray(ta)) => {
-            (ta.buffer, ta.byte_offset, ta.length, ta.kind.byte_width())
-        }
-        _ => return Ok(chunk),
+    let (buffer, byte_offset, length, byte_width) = match vm.heap.typed_array(vh) {
+        Some(ta) => (ta.buffer, ta.byte_offset, ta.length, ta.kind.byte_width()),
+        None => return Ok(chunk),
     };
     let copy_len = length.saturating_mul(byte_width).min(src.len());
     if let Some(buf) = vm.heap.buffer_bytes_mut(buffer)

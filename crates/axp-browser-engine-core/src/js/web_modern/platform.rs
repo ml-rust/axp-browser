@@ -2,7 +2,6 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
@@ -545,13 +544,13 @@ fn opfs_sync_read(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let dst_h = arg(args, 0)
         .as_handle()
         .ok_or_else(|| type_error("read requires TypedArray"))?;
-    let (buf_h, boff, len) = match vm.heap.get(dst_h) {
-        Some(HeapObject::TypedArray(ta)) => (
+    let (buf_h, boff, len) = match vm.heap.typed_array(dst_h) {
+        Some(ta) => (
             ta.buffer,
             ta.byte_offset,
             ta.length.saturating_mul(ta.kind.byte_width()),
         ),
-        _ => return Err(type_error("read requires TypedArray")),
+        None => return Err(type_error("read requires TypedArray")),
     };
     let mut tmp = vec![0u8; len];
     let n = get_this_data::<OpfsSyncData>(vm, this)

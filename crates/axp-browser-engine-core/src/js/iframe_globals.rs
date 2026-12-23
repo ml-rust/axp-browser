@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::collections::HashSet;
 
-use ecmar::heap::HeapObject;
+use ecmar::heap::CellRef;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyDescriptor, PropertyKind, Vm};
 
 use crate::dom::SlabDom;
@@ -70,16 +70,22 @@ struct ProtoSnapshotEntry {
 }
 
 fn own_keys_of(vm: &Vm, handle: Handle) -> Vec<String> {
-    let Some(HeapObject::Object(obj)) = vm.heap.get(handle) else {
+    let Some(obj) = vm.heap.obj(handle) else {
         return Vec::new();
     };
-    if let Some(dict) = obj.dict.as_ref() {
-        return dict.entries.iter().map(|(k, _, _)| k.clone()).collect();
+    if let Some(dict) = obj.dict() {
+        return dict
+            .entries
+            .iter()
+            .filter(|(k, _, _)| !k.is_private())
+            .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
+            .collect();
     }
     vm.shapes
-        .keys(obj.shape)
+        .keys(obj.shape())
         .iter()
-        .map(|k| k.as_ref().to_owned())
+        .filter(|k| !k.is_private())
+        .map(|k| vm.shapes.key_name(*k).into_owned())
         .collect()
 }
 
@@ -143,10 +149,11 @@ pub(crate) fn snapshot_pristine_prototypes(vm: &mut Vm) -> EcmaResult<()> {
         if !seen.insert(proto_handle) {
             continue;
         }
-        let Some((frozen, extensible)) = vm.heap.get(proto_handle).and_then(|o| match o {
-            HeapObject::Object(obj) => Some((obj.frozen, obj.extensible)),
-            _ => None,
-        }) else {
+        let Some((frozen, extensible)) = vm
+            .heap
+            .obj(proto_handle)
+            .map(|obj| (obj.frozen(), obj.extensible()))
+        else {
             continue;
         };
         let keys = own_keys_of(vm, proto_handle);
@@ -210,9 +217,9 @@ pub(crate) fn restore_pristine_prototypes(vm: &mut Vm) {
         let _ = vm.set_property(owner, prop_name, orig_val);
     }
     for entry in entries {
-        if let Some(HeapObject::Object(obj)) = vm.heap.get_mut(entry.handle) {
-            obj.frozen = false;
-            obj.extensible = true;
+        if let Some(mut obj) = vm.heap.obj_mut(entry.handle) {
+            obj.set_frozen(false);
+            obj.set_extensible(true);
         } else {
             continue;
         }
@@ -227,9 +234,9 @@ pub(crate) fn restore_pristine_prototypes(vm: &mut Vm) {
                 .heap
                 .define_property(entry.handle, &key, val, desc, &mut vm.shapes);
         }
-        if let Some(HeapObject::Object(obj)) = vm.heap.get_mut(entry.handle) {
-            obj.frozen = entry.frozen;
-            obj.extensible = entry.extensible;
+        if let Some(mut obj) = vm.heap.obj_mut(entry.handle) {
+            obj.set_frozen(entry.frozen);
+            obj.set_extensible(entry.extensible);
         }
     }
 }
@@ -499,9 +506,9 @@ fn is_fixed_child_prop(k: &str) -> bool {
 fn unwrap_window_target(vm: &Vm, mut val: JsValue) -> Option<Handle> {
     for _ in 0..8 {
         let h = val.as_handle()?;
-        match vm.heap.get(h) {
-            Some(HeapObject::Proxy(p)) if !p.revoked => val = p.target,
-            Some(HeapObject::Proxy(_)) => return None,
+        match vm.heap.cell(h) {
+            Some(CellRef::Proxy(p)) if !p.revoked => val = p.target,
+            Some(CellRef::Proxy(_)) => return None,
             _ => return Some(h),
         }
     }
@@ -538,23 +545,24 @@ fn restore_global(vm: &mut Vm, key: &str, prev: Option<JsValue>) {
 }
 
 fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<String> {
-    let Some(HeapObject::Object(obj)) = vm.heap.get(child_win) else {
+    let Some(obj) = vm.heap.obj(child_win) else {
         return Vec::new();
     };
-    if let Some(dict) = obj.dict.as_ref() {
+    if let Some(dict) = obj.dict() {
         return dict
             .entries
             .iter()
-            .map(|(k, _, _)| k)
+            .filter(|(k, _, _)| !k.is_private())
+            .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
             .filter(|k| !is_fixed_child_prop(k))
-            .cloned()
             .collect();
     }
     vm.shapes
-        .keys(obj.shape)
+        .keys(obj.shape())
         .iter()
+        .filter(|k| !k.is_private())
+        .map(|k| vm.shapes.key_name(*k).into_owned())
         .filter(|k| !is_fixed_child_prop(k))
-        .map(|k| k.as_ref().to_owned())
         .collect()
 }
 

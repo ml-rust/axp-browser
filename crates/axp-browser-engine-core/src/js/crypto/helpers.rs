@@ -1,6 +1,6 @@
 //! Shared algorithm enums, buffer conversion, key usage flags, and base64url helpers for `ecmar`.
 
-use ecmar::heap::{HeapObject, JsArrayBuffer};
+use ecmar::heap::{CellRef, HeapObject, JsArrayBuffer};
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use ring::{digest, hkdf, hmac, pbkdf2};
 
@@ -103,9 +103,9 @@ pub(super) fn extract_buffer_bytes(vm: &Vm, val: JsValue) -> EcmaResult<Vec<u8>>
     let handle = val
         .as_handle()
         .ok_or_else(|| type_error("expected ArrayBuffer or TypedArray"))?;
-    match vm.heap.get(handle) {
-        Some(HeapObject::ArrayBuffer(ab)) => Ok(ab.data.clone()),
-        Some(HeapObject::TypedArray(ta)) => {
+    match vm.heap.cell(handle) {
+        Some(CellRef::ArrayBuffer(ab)) => Ok(ab.data.clone()),
+        Some(CellRef::TypedArray(ta)) => {
             let byte_len = ta.length.saturating_mul(ta.kind.byte_width());
             let data = vm
                 .heap
@@ -140,7 +140,7 @@ pub(super) fn parse_key_usages(vm: &mut Vm, val: JsValue) -> EcmaResult<(u8, Vec
     let Some(obj) = val.as_handle() else {
         return Err(dom_exception("SyntaxError", "keyUsages must be an array"));
     };
-    if !matches!(vm.heap.get(obj), Some(HeapObject::Array(_))) {
+    if vm.heap.array(obj).is_none() {
         return Err(dom_exception("SyntaxError", "keyUsages must be an array"));
     }
     let len_val = get_prop(vm, obj, "length")?;

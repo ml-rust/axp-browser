@@ -2,7 +2,6 @@
 
 use std::any::Any;
 
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
@@ -137,7 +136,7 @@ fn parse_protocols(vm: &mut Vm, val: JsValue) -> EcmaResult<Vec<String>> {
         return Ok(Vec::new());
     }
     let items = if let Some(h) = val.as_handle()
-        && let Some(HeapObject::Array(elems)) = vm.heap.get(h)
+        && let Some(elems) = vm.heap.array(h)
     {
         elems.iter().map(|v| vm.format_value(*v)).collect()
     } else {
@@ -159,9 +158,9 @@ fn parse_protocols(vm: &mut Vm, val: JsValue) -> EcmaResult<Vec<String>> {
 
 fn extract_binary_payload(vm: &Vm, val: JsValue) -> Option<Vec<u8>> {
     let h = val.as_handle()?;
-    match vm.heap.get(h) {
-        Some(HeapObject::ArrayBuffer(ab)) => Some(ab.data.clone()),
-        Some(HeapObject::TypedArray(ta)) => {
+    match vm.heap.cell(h) {
+        Some(ecmar::heap::CellRef::ArrayBuffer(ab)) => Some(ab.data.clone()),
+        Some(ecmar::heap::CellRef::TypedArray(ta)) => {
             let len = ta.length.saturating_mul(ta.kind.byte_width());
             let end = ta.byte_offset.checked_add(len)?;
             Some(

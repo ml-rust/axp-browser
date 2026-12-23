@@ -3,7 +3,6 @@
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use url::Url;
 
@@ -340,8 +339,8 @@ pub(super) fn fire_event(
 fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|h| {
         matches!(
-            vm.heap.get(h),
-            Some(HeapObject::Function(_) | HeapObject::NativeFn(_))
+            vm.heap.cell(h),
+            Some(ecmar::heap::CellRef::Function(_) | ecmar::heap::CellRef::NativeFn(_))
         )
     })
 }

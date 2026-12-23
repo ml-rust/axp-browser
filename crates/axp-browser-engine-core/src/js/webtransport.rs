@@ -6,7 +6,7 @@
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 
-use ecmar::heap::{HeapObject, TypedArrayKind};
+use ecmar::heap::TypedArrayKind;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use url::Url;
 
@@ -501,9 +501,9 @@ fn datagram_sink_write(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 
 fn extract_bytes(vm: &Vm, val: JsValue) -> Vec<u8> {
     if let Some(handle) = val.as_handle() {
-        match vm.heap.get(handle) {
-            Some(HeapObject::ArrayBuffer(ab)) => return ab.data.clone(),
-            Some(HeapObject::TypedArray(ta)) => {
+        match vm.heap.cell(handle) {
+            Some(ecmar::heap::CellRef::ArrayBuffer(ab)) => return ab.data.clone(),
+            Some(ecmar::heap::CellRef::TypedArray(ta)) => {
                 let width = match ta.kind {
                     TypedArrayKind::Int8 | TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
                         1

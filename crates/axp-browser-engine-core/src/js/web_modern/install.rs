@@ -1,4 +1,3 @@
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HeapKind, JsValue, Vm};
 
 use crate::js::blob::BlobData;
@@ -116,9 +115,9 @@ pub(super) fn extract_bytes_from_val(vm: &Vm, val: JsValue) -> Option<Vec<u8>> {
     if let Some(b) = vm.host_data::<ResponseBlobData>(h) {
         return Some(b.bytes.clone());
     }
-    match vm.heap.get(h) {
-        Some(HeapObject::ArrayBuffer(ab)) => Some(ab.data.clone()),
-        Some(HeapObject::TypedArray(ta)) => {
+    match vm.heap.cell(h) {
+        Some(ecmar::heap::CellRef::ArrayBuffer(ab)) => Some(ab.data.clone()),
+        Some(ecmar::heap::CellRef::TypedArray(ta)) => {
             let end = ta
                 .byte_offset
                 .checked_add(ta.length.saturating_mul(ta.kind.byte_width()))?;

@@ -1,6 +1,5 @@
 //! `navigator.xr` (`XRSystem`) and `XRSession` bindings for W3C WebXR Device API 1.0.
 
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::js::dom_bridge::with_bridge;
@@ -31,9 +30,9 @@ use super::types::{
 
 fn set_proto_chain(vm: &mut Vm, child: Handle, parent: Option<Handle>) {
     if let Some(p) = parent
-        && let Some(HeapObject::Object(obj)) = vm.heap.get_mut(child)
+        && let Some(mut obj) = vm.heap.obj_mut(child)
     {
-        obj.proto = Some(p);
+        obj.set_proto(Some(p));
     }
 }
 

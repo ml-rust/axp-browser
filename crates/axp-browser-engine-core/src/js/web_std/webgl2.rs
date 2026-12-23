@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 
-use ecmar::heap::{HeapObject, JsTypedArray, TypedArrayKind};
+use ecmar::heap::{JsTypedArray, TypedArrayKind};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::canvas2d::MAX_TOTAL_CANVAS_BYTES;
@@ -247,8 +247,8 @@ fn ensure_webgl_globals(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     attach_gl_ext_methods(vm, gl1_proto)?;
     attach_gl2_methods(vm, gl1_proto)?;
-    if let Some(ecmar::HeapObject::Object(obj)) = vm.heap.get_mut(gl2_proto) {
-        obj.proto = Some(gl1_proto);
+    if let Some(mut obj) = vm.heap.obj_mut(gl2_proto) {
+        obj.set_proto(Some(gl1_proto));
     }
     let cache = WebGlProtoCache {
         gl1_ctor: Some(gl1_ctor),
@@ -312,10 +312,7 @@ pub(super) fn require_id(vm: &Vm, val: JsValue, label: &str) -> EcmaResult<u32> 
 }
 
 fn typed_array_info(vm: &Vm, handle: Handle) -> Option<JsTypedArray> {
-    match vm.heap.get(handle) {
-        Some(HeapObject::TypedArray(ta)) => Some(*ta),
-        _ => None,
-    }
+    vm.heap.typed_array(handle).copied()
 }
 
 fn typed_array_byte_range(ta: JsTypedArray, count: usize) -> Option<(usize, usize)> {
@@ -399,7 +396,7 @@ fn object_length_fast(vm: &mut Vm, obj: Handle) -> EcmaResult<usize> {
     if let Some(ta) = typed_array_info(vm, obj) {
         return Ok(ta.length);
     }
-    if let Some(HeapObject::Array(elems)) = vm.heap.get(obj) {
+    if let Some(elems) = vm.heap.array(obj) {
         return Ok(elems.len());
     }
     let len_val = get_prop(vm, obj, "length")?;
@@ -418,7 +415,7 @@ pub(super) fn read_f32_slice(vm: &mut Vm, obj: Handle, max_len: usize) -> EcmaRe
         }
         return Ok(out);
     }
-    if let Some(HeapObject::Array(elems)) = vm.heap.get(obj) {
+    if let Some(elems) = vm.heap.array(obj) {
         let out = elems
             .iter()
             .take(max_len)
@@ -458,7 +455,7 @@ pub(super) fn read_u8_slice(vm: &mut Vm, obj: Handle, expected: usize) -> EcmaRe
         bytes.resize(expected, 0);
         return Ok(bytes);
     }
-    if let Some(HeapObject::Array(elems)) = vm.heap.get(obj) {
+    if let Some(elems) = vm.heap.array(obj) {
         let mut bytes = Vec::with_capacity(expected);
         for &v in elems.iter().take(expected) {
             let n = v.as_number().unwrap_or_else(|| vm.to_number(v));
@@ -499,7 +496,7 @@ fn write_u8_slice(vm: &mut Vm, dst: Handle, bytes: &[u8]) -> EcmaResult<()> {
         }
         return Ok(());
     }
-    if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(dst) {
+    if let Some(mut elems) = vm.heap.array_mut(dst) {
         let write_len = elems.len().min(bytes.len());
         for (slot, &b) in elems.iter_mut().zip(bytes.iter()).take(write_len) {
             *slot = js_num(f64::from(b));

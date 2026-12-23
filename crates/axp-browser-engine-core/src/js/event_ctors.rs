@@ -3,7 +3,6 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
 
 use crate::js::ecmar_rt::{
@@ -169,18 +168,18 @@ pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaRes
     let mut protos = [None; EVENT_CTORS.len()];
     for (idx, &name) in EVENT_CTORS.iter().enumerate() {
         let (ctor_handle, proto) = vm.create_constructor(Box::new(move |vm, this, args| {
-            let proto_opt = this.as_handle().and_then(|h| match vm.heap.get(h) {
-                Some(HeapObject::Object(o)) => o.proto,
-                _ => None,
-            });
+            let proto_opt = this
+                .as_handle()
+                .and_then(|h| vm.heap.obj(h))
+                .and_then(|o| o.proto());
             construct_event(vm, name, idx, proto_opt, args)
         }))?;
         let ctor_val = JsValue::from_handle(ctor_handle);
         let _ = set_prop(vm, proto, "constructor", ctor_val);
         let _ = set_prop(vm, ctor_handle, "prototype", JsValue::from_handle(proto));
         if let Some(base_proto) = event_proto {
-            if let Some(HeapObject::Object(obj)) = vm.heap.get_mut(proto) {
-                obj.proto = Some(base_proto);
+            if let Some(mut obj) = vm.heap.obj_mut(proto) {
+                obj.set_proto(Some(base_proto));
             }
         } else {
             install_event_proto_members(vm, proto)?;
@@ -215,7 +214,7 @@ fn lookup_event_proto(vm: &mut Vm, ctor_name: &str) -> Option<Handle> {
         .and_then(|v| v.as_handle())
         .and_then(|ctor| get_prop(vm, ctor, "prototype").ok())
         .and_then(|v| v.as_handle())
-        .filter(|h| matches!(vm.heap.get(*h), Some(HeapObject::Object(_))))
+        .filter(|h| vm.heap.obj(*h).is_some())
 }
 
 fn construct_event(
@@ -363,14 +362,15 @@ pub(crate) fn copy_custom_event_props(
     source: Handle,
     target: Handle,
 ) -> EcmaResult<()> {
-    let keys: Vec<String> = match vm.heap.get(source) {
-        Some(ecmar::HeapObject::Object(obj)) => vm
+    let keys: Vec<String> = match vm.heap.obj(source) {
+        Some(obj) => vm
             .shapes
-            .keys(obj.shape)
+            .keys(obj.shape())
             .iter()
-            .map(|k| k.as_ref().to_owned())
+            .filter(|k| !k.is_private())
+            .map(|k| vm.shapes.key_name(*k).into_owned())
             .collect(),
-        _ => return Ok(()),
+        None => return Ok(()),
     };
     for key in keys {
         if EVENT_PROTECTED_KEYS.contains(&key.as_str()) {
@@ -528,10 +528,8 @@ pub(crate) fn build_dispatched_event_object(
     source_obj: Option<Handle>,
 ) -> EcmaResult<Handle> {
     let custom_proto = source_obj
-        .and_then(|s| match vm.heap.get(s) {
-            Some(HeapObject::Object(o)) => o.proto,
-            _ => None,
-        })
+        .and_then(|s| vm.heap.obj(s))
+        .and_then(|o| o.proto())
         .filter(|&p| Some(p) != vm.object_proto());
     let event_obj = if let Some(p) = custom_proto {
         build_event_object_with_proto(

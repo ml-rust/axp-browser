@@ -96,8 +96,8 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
         (element_proto, node_proto),
         (html_element_proto, element_proto),
     ] {
-        if let Some(ecmar::HeapObject::Object(obj)) = vm.heap.get_mut(child) {
-            obj.proto = Some(parent);
+        if let Some(mut obj) = vm.heap.obj_mut(child) {
+            obj.set_proto(Some(parent));
         }
     }
     for (name, proto) in [

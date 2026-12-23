@@ -4,9 +4,9 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use ecmar::heap::CellRef;
 use ecmar::{
-    EcmaError, EcmaResult, Handle, HeapKind, HeapObject, HostData, JsValue, PropertyAttributes,
-    Realm, Vm,
+    EcmaError, EcmaResult, Handle, HeapKind, HostData, JsValue, PropertyAttributes, Realm, Vm,
 };
 use serde_json::{Map, Number, Value};
 
@@ -311,16 +311,16 @@ fn populate_storage_get(
     let Some(handle) = val.as_handle() else {
         return Ok(());
     };
-    match vm.heap.get(handle) {
-        Some(HeapObject::Array(elems)) => {
-            for elem in elems {
+    match vm.heap.cell(handle) {
+        Some(CellRef::Array(elems)) => {
+            for elem in elems.iter() {
                 let key = vm.format_value(*elem);
                 if let Some(stored) = state.storage.get(&key) {
                     out.insert(key, decode_stored_value(stored));
                 }
             }
         }
-        Some(HeapObject::Object(_)) => {
+        Some(CellRef::Object(_)) => {
             if let Some(Value::Object(defaults)) =
                 js_to_json(vm, val).map_err(EcmaError::TypeError)?
             {
@@ -556,7 +556,7 @@ fn collect_key_list(arg: Option<JsValue>, vm: &Vm) -> Vec<String> {
         return vec![vm.format_value(val)];
     }
     if let Some(handle) = val.as_handle()
-        && let Some(HeapObject::Array(elems)) = vm.heap.get(handle)
+        && let Some(elems) = vm.heap.array(handle)
     {
         return elems.iter().map(|e| vm.format_value(*e)).collect();
     }
@@ -629,55 +629,57 @@ fn js_to_json_depth(vm: &Vm, value: JsValue, depth: usize) -> Result<Option<Valu
     let Some(handle) = value.as_handle() else {
         return Ok(None);
     };
-    match vm.heap.get(handle) {
-        Some(HeapObject::String(_)) => Ok(vm
+    match vm.heap.cell(handle) {
+        Some(CellRef::String(_)) => Ok(vm
             .heap
             .get_string(handle)
             .map(|s| Value::String(s.into_owned()))),
-        Some(HeapObject::Array(elems)) => {
+        Some(CellRef::Array(elems)) => {
             let mut out = Vec::with_capacity(elems.len());
-            for elem in elems {
+            for elem in elems.iter() {
                 let v =
                     js_to_json_depth(vm, *elem, depth.saturating_add(1))?.unwrap_or(Value::Null);
                 out.push(v);
             }
             Ok(Some(Value::Array(out)))
         }
-        Some(HeapObject::Object(obj)) => {
+        Some(CellRef::Object(obj)) => {
             let mut map = Map::new();
-            if let Some(dict) = obj.dict.as_ref() {
+            if let Some(dict) = obj.dict() {
                 for (key, slot_val, desc) in &dict.entries {
-                    if desc.is_some_and(|d| !d.attrs.enumerable) {
+                    if key.is_private() || desc.is_some_and(|d| !d.attrs.enumerable) {
                         continue;
                     }
                     if let Some(json_val) =
                         js_to_json_depth(vm, *slot_val, depth.saturating_add(1))?
                     {
-                        map.insert(key.clone(), json_val);
+                        map.insert(vm.shapes.key_name(*key).into_owned(), json_val);
                     }
                 }
             } else {
-                for (slot_idx, key) in vm.shapes.keys(obj.shape).iter().enumerate() {
-                    let slot_u32 = u32::try_from(slot_idx).unwrap_or(u32::MAX);
-                    if !vm.heap.is_enumerable_slot(handle, slot_u32) {
+                for (slot_idx, key) in vm.shapes.keys(obj.shape()).iter().enumerate() {
+                    if key.is_private() {
                         continue;
                     }
+                    let slot_u32 = u32::try_from(slot_idx).unwrap_or(u32::MAX);
+                    if !vm.heap.is_enumerable_slot(handle, slot_u32, &vm.shapes) {
+                        continue;
+                    }
+                    let key_name = vm.shapes.key_name(*key);
                     let slot_val = vm
                         .heap
-                        .get_own_property(handle, key, &vm.shapes)
+                        .get_own_property(handle, &key_name, &vm.shapes)
                         .unwrap_or_else(JsValue::undefined);
                     if let Some(json_val) = js_to_json_depth(vm, slot_val, depth.saturating_add(1))?
                     {
-                        map.insert(key.as_ref().to_owned(), json_val);
+                        map.insert(key_name.into_owned(), json_val);
                     }
                 }
             }
             Ok(Some(Value::Object(map)))
         }
-        Some(HeapObject::BigInt(_)) => Err("Do not know how to serialize a BigInt".to_owned()),
-        Some(HeapObject::Function(_) | HeapObject::NativeFn(_) | HeapObject::Symbol(_)) | None => {
-            Ok(None)
-        }
+        Some(CellRef::BigInt(_)) => Err("Do not know how to serialize a BigInt".to_owned()),
+        Some(CellRef::Function(_) | CellRef::NativeFn(_) | CellRef::Symbol(_)) | None => Ok(None),
         Some(_) => Ok(Some(Value::Object(Map::new()))),
     }
 }

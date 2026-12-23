@@ -5,7 +5,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
-use ecmar::heap::HeapObject;
 use ecmar::{EcmaError, EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
 use wasmtime::{
     AsContext, AsContextMut, Config, Engine, Func, Global, GlobalType, Module, Mutability, Ref,
@@ -381,8 +380,8 @@ pub(super) fn extract_wasm_bytes(vm: &Vm, val: JsValue) -> EcmaResult<Vec<u8>> {
     if let Some(bytes) = vm.heap.buffer_bytes(handle) {
         return Ok(bytes.to_vec());
     }
-    match vm.heap.get(handle) {
-        Some(HeapObject::TypedArray(ta)) => {
+    match vm.heap.cell(handle) {
+        Some(ecmar::heap::CellRef::TypedArray(ta)) => {
             let byte_off = ta.byte_offset;
             let byte_len = ta
                 .length
@@ -400,7 +399,7 @@ pub(super) fn extract_wasm_bytes(vm: &Vm, val: JsValue) -> EcmaResult<Vec<u8>> {
                 .ok_or_else(|| range_error("TypedArray out of bounds"))?;
             Ok(slice.to_vec())
         }
-        Some(HeapObject::DataView(dv)) => {
+        Some(ecmar::heap::CellRef::DataView(dv)) => {
             let data = vm
                 .heap
                 .buffer_bytes(dv.buffer)

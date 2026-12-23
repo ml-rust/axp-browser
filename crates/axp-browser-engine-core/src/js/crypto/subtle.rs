@@ -2,7 +2,7 @@
 
 use std::any::Any;
 
-use ecmar::heap::{HeapObject, TypedArrayKind};
+use ecmar::heap::TypedArrayKind;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use ring::{digest, hmac};
 
@@ -106,8 +106,8 @@ fn crypto_get_random_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
             "getRandomValues requires an integer TypedArray",
         ));
     };
-    let (buffer, byte_offset, byte_len) = match vm.heap.get(handle) {
-        Some(HeapObject::TypedArray(ta)) => {
+    let (buffer, byte_offset, byte_len) = match vm.heap.typed_array(handle) {
+        Some(ta) => {
             if matches!(
                 ta.kind,
                 TypedArrayKind::Float16 | TypedArrayKind::Float32 | TypedArrayKind::Float64

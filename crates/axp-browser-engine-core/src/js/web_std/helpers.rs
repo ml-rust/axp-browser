@@ -60,8 +60,12 @@ pub(super) fn register_fn(
 pub(crate) fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|h| {
         matches!(
-            vm.heap.get(h),
-            Some(HeapObject::Function(_) | HeapObject::NativeFn(_) | HeapObject::Proxy(_))
+            vm.heap.cell(h),
+            Some(
+                ecmar::heap::CellRef::Function(_)
+                    | ecmar::heap::CellRef::NativeFn(_)
+                    | ecmar::heap::CellRef::Proxy(_)
+            )
         )
     })
 }
@@ -82,19 +86,20 @@ pub(super) fn read_str_arg(
 }
 
 pub(super) fn object_own_keys(vm: &Vm, obj: Handle) -> Vec<String> {
-    match vm.heap.get(obj) {
-        Some(HeapObject::Object(o)) => vm
+    match vm.heap.obj(obj) {
+        Some(o) => vm
             .shapes
-            .keys(o.shape)
+            .keys(o.shape())
             .iter()
-            .map(|k| k.as_ref().to_owned())
+            .filter(|k| !k.is_private())
+            .map(|k| vm.shapes.key_name(*k).into_owned())
             .collect(),
-        _ => Vec::new(),
+        None => Vec::new(),
     }
 }
 
 pub(super) fn is_array(vm: &Vm, obj: Handle) -> bool {
-    matches!(vm.heap.get(obj), Some(HeapObject::Array(_)))
+    vm.heap.array(obj).is_some()
 }
 
 pub(super) fn alloc_array_buffer(vm: &mut Vm, data: Vec<u8>) -> EcmaResult<Handle> {
@@ -129,9 +134,9 @@ pub(super) fn buffer_byte_len(vm: &Vm, val: JsValue) -> EcmaResult<usize> {
     let handle = val
         .as_handle()
         .ok_or_else(|| type_error("expected ArrayBuffer or TypedArray"))?;
-    match vm.heap.get(handle) {
-        Some(HeapObject::ArrayBuffer(ab)) => Ok(ab.data.len()),
-        Some(HeapObject::TypedArray(ta)) => {
+    match vm.heap.cell(handle) {
+        Some(ecmar::heap::CellRef::ArrayBuffer(ab)) => Ok(ab.data.len()),
+        Some(ecmar::heap::CellRef::TypedArray(ta)) => {
             if vm.heap.buffer_bytes(ta.buffer).is_none() {
                 return Err(type_error("ArrayBuffer is detached"));
             }

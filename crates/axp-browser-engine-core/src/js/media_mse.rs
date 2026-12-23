@@ -4,7 +4,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ecmar::heap::HeapObject;
+use ecmar::heap::CellRef;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 pub(crate) use crate::js::blob::install_blob_api;
@@ -487,8 +487,8 @@ fn build_source_buffer_object(
 fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|h| {
         matches!(
-            vm.heap.get(h),
-            Some(HeapObject::Function(_) | HeapObject::NativeFn(_))
+            vm.heap.cell(h),
+            Some(CellRef::Function(_) | CellRef::NativeFn(_))
         )
     })
 }
@@ -510,14 +510,14 @@ fn sb_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     let key = format!("__axp_sb_on_{event_type}");
     let existing = get_prop(vm, obj, &key)?;
     let arr_handle = match existing.as_handle() {
-        Some(h) if matches!(vm.heap.get(h), Some(HeapObject::Array(_))) => h,
+        Some(h) if vm.heap.array(h).is_some() => h,
         _ => {
             let created = alloc_array(vm, Vec::new())?;
             set_prop(vm, obj, &key, JsValue::from_handle(created))?;
             created
         }
     };
-    if let Some(HeapObject::Array(items)) = vm.heap.get_mut(arr_handle) {
+    if let Some(mut items) = vm.heap.array_mut(arr_handle) {
         if items.len() >= MAX_SB_LISTENERS {
             return Err(dom_exception(
                 "QuotaExceededError",
@@ -569,9 +569,9 @@ fn sb_fire_event(
     };
     let key = format!("__axp_sb_on_{event_type}");
     let listeners = get_prop(vm, this_obj, &key)?;
-    let callbacks: Vec<JsValue> = match listeners.as_handle().and_then(|h| vm.heap.get(h)) {
-        Some(HeapObject::Array(arr)) => arr.clone(),
-        _ => return Ok(()),
+    let callbacks: Vec<JsValue> = match listeners.as_handle().and_then(|h| vm.heap.array(h)) {
+        Some(arr) => arr.to_vec(),
+        None => return Ok(()),
     };
     let event = alloc_object(vm)?;
     let type_val = js_str(vm, event_type)?;
@@ -647,9 +647,9 @@ fn buffer_byte_length(vm: &Vm, val: JsValue) -> EcmaResult<usize> {
     let handle = val
         .as_handle()
         .ok_or_else(|| type_error("appendBuffer requires ArrayBuffer or TypedArray"))?;
-    match vm.heap.get(handle) {
-        Some(HeapObject::ArrayBuffer(ab)) => Ok(ab.data.len()),
-        Some(HeapObject::TypedArray(ta)) => {
+    match vm.heap.cell(handle) {
+        Some(CellRef::ArrayBuffer(ab)) => Ok(ab.data.len()),
+        Some(CellRef::TypedArray(ta)) => {
             if vm.heap.buffer_bytes(ta.buffer).is_none() {
                 return Err(type_error("ArrayBuffer is detached"));
             }
@@ -665,9 +665,9 @@ fn extract_buffer_bytes(vm: &Vm, val: JsValue) -> EcmaResult<Vec<u8>> {
     let handle = val
         .as_handle()
         .ok_or_else(|| type_error("appendBuffer requires ArrayBuffer or TypedArray"))?;
-    match vm.heap.get(handle) {
-        Some(HeapObject::ArrayBuffer(ab)) => Ok(ab.data.clone()),
-        Some(HeapObject::TypedArray(ta)) => {
+    match vm.heap.cell(handle) {
+        Some(CellRef::ArrayBuffer(ab)) => Ok(ab.data.clone()),
+        Some(CellRef::TypedArray(ta)) => {
             let backing = vm
                 .heap
                 .buffer_bytes(ta.buffer)
