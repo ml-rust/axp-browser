@@ -1,0 +1,171 @@
+//! Integration tests verifying reopen persistence across all Wave 1 daily-driver domains.
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axp_browser_store::{
+    BrowserStore, StoreError, StoredBookmark, StoredBookmarkFolder, StoredHistoryEntry,
+    StoredSetting, StoredTabGroup, StoredWorkspace,
+};
+use serde_json::json;
+
+fn temp_db_path(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::env::temp_dir().join(format!(
+        "axp-browser-store-{label}-{}-{nanos}.redb",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn reopen_persists_bookmarks_and_folders() -> Result<(), StoreError> {
+    let path = temp_db_path("bookmarks");
+    let folder = StoredBookmarkFolder {
+        id: "f-dev".to_owned(),
+        name: "Dev".to_owned(),
+        parent_id: None,
+        order: 1,
+        created_at_millis: 100,
+    };
+    let bookmark = StoredBookmark {
+        id: "bm-1".to_owned(),
+        title: "Rust Docs".to_owned(),
+        url: "https://doc.rust-lang.org/".to_owned(),
+        folder_id: Some("f-dev".to_owned()),
+        order: 1,
+        created_at_millis: 101,
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.import_bookmarks(
+            std::slice::from_ref(&folder),
+            std::slice::from_ref(&bookmark),
+        )?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_bookmark_folder("f-dev")?, Some(folder.clone()));
+        assert_eq!(store.get_bookmark("bm-1")?, Some(bookmark.clone()));
+        assert_eq!(store.search_bookmarks("rust")?, vec![bookmark.clone()]);
+        let (folders, bookmarks) = store.export_bookmarks()?;
+        assert_eq!(folders, vec![folder]);
+        assert_eq!(bookmarks, vec![bookmark]);
+        assert!(store.remove_bookmark("bm-1")?.is_some());
+        assert_eq!(store.list_bookmarks()?, vec![]);
+        assert!(store.remove_bookmark_folder("f-dev")?.is_some());
+        assert_eq!(store.list_bookmark_folders()?, vec![]);
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn reopen_persists_history_and_closed_history() -> Result<(), StoreError> {
+    let path = temp_db_path("history");
+    let entry = StoredHistoryEntry {
+        id: 1,
+        url: "https://example.test/docs".to_owned(),
+        title: "Example Docs".to_owned(),
+        visited_at_millis: 200,
+        visit_count: 2,
+        closed: false,
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.append_history(&entry)?;
+        store.record_closed_history(&entry)?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_history(1)?, Some(entry.clone()));
+        assert_eq!(store.list_history(Some(10))?, vec![entry.clone()]);
+        assert_eq!(store.search_history("docs", None)?, vec![entry]);
+        let restored = store.take_closed_history()?;
+        assert_eq!(restored.as_ref().map(|e| e.closed), Some(true));
+        assert_eq!(store.take_closed_history()?, None);
+        assert!(store.delete_history_entry(1)?.is_some());
+        assert!(store.list_history(None)?.is_empty());
+        store.clear_history()?;
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn reopen_persists_tab_groups_and_workspaces() -> Result<(), StoreError> {
+    let path = temp_db_path("tabs-ws");
+    let group = StoredTabGroup {
+        id: "grp-1".to_owned(),
+        title: "Research".to_owned(),
+        color: "blue".to_owned(),
+        collapsed: false,
+        tab_ids: vec![1, 2],
+        order: 0,
+        saved: true,
+    };
+    let ws1 = StoredWorkspace {
+        id: "ws-1".to_owned(),
+        name: "Default".to_owned(),
+        active: true,
+        tab_ids: vec![1, 2],
+        group_ids: vec!["grp-1".to_owned()],
+        saved: true,
+        updated_at_millis: 300,
+    };
+    let ws2 = StoredWorkspace {
+        id: "ws-2".to_owned(),
+        name: "Review".to_owned(),
+        active: false,
+        tab_ids: vec![3],
+        group_ids: vec![],
+        saved: true,
+        updated_at_millis: 301,
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.save_tab_group(&group)?;
+        store.save_workspace(&ws1)?;
+        store.save_workspace(&ws2)?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_tab_group("grp-1")?, Some(group.clone()));
+        assert_eq!(store.list_tab_groups()?, vec![group]);
+        assert_eq!(store.list_workspaces()?.len(), 2);
+        let active = store.set_active_workspace("ws-2")?;
+        assert_eq!(active.as_ref().map(|w| w.id.as_str()), Some("ws-2"));
+        assert_eq!(store.get_workspace("ws-1")?.map(|w| w.active), Some(false));
+        assert_eq!(store.get_workspace("ws-2")?.map(|w| w.active), Some(true));
+        assert!(store.remove_tab_group("grp-1")?.is_some());
+        assert!(store.remove_workspace("ws-2")?.is_some());
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn reopen_persists_settings_and_reset_clears() -> Result<(), StoreError> {
+    let path = temp_db_path("settings");
+    let zoom = StoredSetting {
+        key: "accessibility.zoom".to_owned(),
+        value: json!(125),
+        category: "accessibility".to_owned(),
+        updated_at_millis: 400,
+    };
+    {
+        let store = BrowserStore::open(&path)?;
+        store.set_setting(&zoom)?;
+    }
+    {
+        let store = BrowserStore::open(&path)?;
+        assert_eq!(store.get_setting("accessibility.zoom")?, Some(zoom.clone()));
+        assert_eq!(store.list_settings()?, vec![zoom.clone()]);
+        assert_eq!(store.search_settings("accessibility")?, vec![zoom]);
+        store.reset_settings()?;
+        assert!(store.list_settings()?.is_empty());
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}

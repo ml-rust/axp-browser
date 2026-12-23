@@ -4,13 +4,17 @@ use std::path::Path;
 
 use redb::{Database, ReadableTable, backends::InMemoryBackend};
 
+use crate::daily_tables::{
+    BOOKMARK_FOLDERS_TABLE, BOOKMARKS_TABLE, CLOSED_HISTORY_TABLE, HISTORY_TABLE, SETTINGS_TABLE,
+    TAB_GROUPS_TABLE, WORKSPACES_TABLE,
+};
 use crate::error::StoreError;
 use crate::tables::{SESSIONS_TABLE, StoredTabRecord, TABS_TABLE, UNDO_TABLE, UndoEntry};
 
 /// Durable `redb`-backed store for sessions, tabs, and single-use undo entries.
 #[derive(Debug)]
 pub struct BrowserStore {
-    db: Database,
+    pub(crate) db: Database,
 }
 
 impl BrowserStore {
@@ -41,6 +45,13 @@ impl BrowserStore {
         let _ = write_txn.open_table(SESSIONS_TABLE)?;
         let _ = write_txn.open_table(TABS_TABLE)?;
         let _ = write_txn.open_table(UNDO_TABLE)?;
+        let _ = write_txn.open_table(BOOKMARKS_TABLE)?;
+        let _ = write_txn.open_table(BOOKMARK_FOLDERS_TABLE)?;
+        let _ = write_txn.open_table(HISTORY_TABLE)?;
+        let _ = write_txn.open_table(CLOSED_HISTORY_TABLE)?;
+        let _ = write_txn.open_table(TAB_GROUPS_TABLE)?;
+        let _ = write_txn.open_table(WORKSPACES_TABLE)?;
+        let _ = write_txn.open_table(SETTINGS_TABLE)?;
         write_txn.commit()?;
         Ok(())
     }
