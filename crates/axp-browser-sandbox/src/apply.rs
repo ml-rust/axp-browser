@@ -115,6 +115,7 @@ pub fn apply_landlock_policy(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn stage_label(stage: SandboxStage) -> &'static str {
     match stage {
         SandboxStage::UnshareNamespaces => "unshare_namespaces",
