@@ -16,6 +16,11 @@ pub(super) const PRESENCE_URI: &str = "state://host/presence";
 pub(super) const TABS_LIST_URI: &str = "state://browser/tabs";
 const SESSION_URI: &str = "state://browser/session";
 pub(super) const UI_URI: &str = "state://browser/ui";
+pub(super) const BOOKMARKS_URI: &str = "state://browser/bookmarks";
+pub(super) const HISTORY_URI: &str = "state://browser/history";
+pub(super) const TAB_GROUPS_URI: &str = "state://browser/tab_groups";
+pub(super) const WORKSPACES_URI: &str = "state://browser/workspaces";
+pub(super) const SETTINGS_URI: &str = "state://browser/settings";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -81,6 +86,22 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
                 ui_rev,
             ));
         }
+        let daily_rev = self.state.daily_store().revision();
+        for uri in [
+            BOOKMARKS_URI,
+            HISTORY_URI,
+            TAB_GROUPS_URI,
+            WORKSPACES_URI,
+            SETTINGS_URI,
+        ] {
+            if prefix.is_none_or(|p| uri.starts_with(p)) {
+                out.push(StateSummary::new(
+                    uri.to_owned(),
+                    "application/json",
+                    daily_rev,
+                ));
+            }
+        }
         for snap in snaps {
             for leaf in TAB_LEAVES {
                 let uri = format!("{TABS_URI_PREFIX}{}/{leaf}", snap.tab_id);
@@ -140,7 +161,28 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
 }
 
 impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
+    fn read_daily_uri(&self, uri: &str) -> Option<StateEntry> {
+        let ds = self.state.daily_store();
+        let value = match uri {
+            BOOKMARKS_URI => ds.snapshot_bookmarks(),
+            HISTORY_URI => ds.snapshot_history(),
+            TAB_GROUPS_URI => ds.snapshot_tab_groups(),
+            WORKSPACES_URI => ds.snapshot_workspaces(),
+            SETTINGS_URI => ds.snapshot_settings(),
+            _ => return None,
+        };
+        Some(StateEntry::new(
+            uri.to_owned(),
+            "application/json",
+            ds.revision(),
+            value,
+        ))
+    }
+
     fn read_host_uri(&self, uri: &str) -> Option<StateEntry> {
+        if let Some(entry) = self.read_daily_uri(uri) {
+            return Some(entry);
+        }
         let snaps = self.state.list_snapshots();
         let max_rev = snaps.iter().map(|s| s.revision).max().unwrap_or(0);
         let value = match uri {

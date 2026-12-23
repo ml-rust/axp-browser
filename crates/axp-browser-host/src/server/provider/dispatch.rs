@@ -72,6 +72,9 @@ pub async fn dispatch_browser_capability<A: EngineAdapter + 'static>(
         BROWSER_UI_MENU_LIST => handle_menu_list(state, params).await,
         BROWSER_UI_MENU_INVOKE => handle_menu_invoke(state, params).await,
         other => {
+            if let Some(res) = super::daily::dispatch_daily_wave1(state, other, params).await {
+                return res.map_err(|err| HostError::Server(err.to_string()));
+            }
             return Err(HostError::InvalidParams(format!(
                 "unsupported browser capability `{other}`"
             )));

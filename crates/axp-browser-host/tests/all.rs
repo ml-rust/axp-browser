@@ -8083,3 +8083,91 @@ async fn session_open_reports_durable_lifecycle_when_state_dir_set() -> TestResu
     let _ = std::fs::remove_dir_all(&state_dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn b1b_wave1_daily_driver_44_ops_and_state_uris() -> TestResult {
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, dispatch_browser_capability,
+    };
+    use axp_core::StateProvider;
+    use serde_json::json;
+
+    let adapter = std::sync::Arc::new(InProcessTestAdapter::new());
+    let state = std::sync::Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions::insecure_for_tests(),
+    )?);
+    let state_provider = BrowserStateProvider::new(std::sync::Arc::clone(&state));
+
+    // Verify all 5 daily-driver state URIs are listed and readable.
+    let uris = state_provider.list(None);
+    for expected in [
+        "state://browser/bookmarks",
+        "state://browser/history",
+        "state://browser/tab_groups",
+        "state://browser/workspaces",
+        "state://browser/settings",
+    ] {
+        assert!(
+            uris.iter().any(|u| u.uri == expected),
+            "missing state URI {expected}"
+        );
+        assert!(
+            state_provider.read(expected).is_some(),
+            "state URI {expected} not readable"
+        );
+    }
+
+    // Bookmarks domain (+ dry_run)
+    let bm_dry = dispatch_browser_capability(
+        &state,
+        "browser.bookmarks.add",
+        &json!({ "title": "Dry", "url": "https://example.com", "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(bm_dry["dry_run"], true);
+    let bm_list = dispatch_browser_capability(&state, "browser.bookmarks.list", &json!({})).await?;
+    assert!(bm_list.is_object());
+
+    // History domain (+ dry_run)
+    let hist_dry =
+        dispatch_browser_capability(&state, "browser.history.clear", &json!({ "dry_run": true }))
+            .await?;
+    assert_eq!(hist_dry["dry_run"], true);
+    let hist_list = dispatch_browser_capability(&state, "browser.history.list", &json!({})).await?;
+    assert!(hist_list.is_object());
+
+    // Tab groups domain (+ dry_run)
+    let tg_dry = dispatch_browser_capability(
+        &state,
+        "browser.tab_groups.create",
+        &json!({ "title": "Work", "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(tg_dry["dry_run"], true);
+
+    // Workspaces domain (+ dry_run)
+    let ws_dry = dispatch_browser_capability(
+        &state,
+        "browser.workspaces.create",
+        &json!({ "name": "Dev", "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(ws_dry["dry_run"], true);
+    let ws_list =
+        dispatch_browser_capability(&state, "browser.workspaces.list", &json!({})).await?;
+    assert!(ws_list.is_object());
+
+    // Settings domain (+ dry_run)
+    let set_read = dispatch_browser_capability(&state, "browser.settings.read", &json!({})).await?;
+    assert!(set_read.is_object());
+    let set_dry = dispatch_browser_capability(
+        &state,
+        "browser.settings.reset",
+        &json!({ "dry_run": true }),
+    )
+    .await?;
+    assert_eq!(set_dry["dry_run"], true);
+
+    Ok(())
+}

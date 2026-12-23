@@ -6,6 +6,7 @@ pub(crate) mod capture;
 mod challenge;
 pub(crate) mod control_transfer;
 mod cookies;
+mod daily;
 mod dispatch;
 mod fill_secret;
 pub(crate) mod handlers;

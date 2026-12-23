@@ -92,6 +92,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     rev: AtomicU64,
     state_store: StdMutex<Option<HostStateStore>>,
     durable_store: Option<Arc<BrowserStore>>,
+    daily_store: crate::server::daily_store::DailyStoreHandle,
     ephemeral_undo: StdMutex<HashMap<String, UndoEntry>>,
     artifact_store: ArtifactStore,
     pub(super) approved_uploads: StdMutex<crate::server::approved_uploads::ApprovedUploadStore>,
@@ -155,6 +156,8 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         };
         let subsystems = Arc::new(HostSubsystems::new(&options.default_profile_id)?);
         subsystems.set_enforce_agent_grants(options.enforce_agent_grants);
+        let daily_store =
+            crate::server::daily_store::DailyStoreHandle::new(options.durable_store.clone())?;
         Ok(Self {
             adapter,
             receipts,
@@ -179,6 +182,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             rev: AtomicU64::new(1),
             state_store: StdMutex::new(None),
             durable_store: options.durable_store,
+            daily_store,
             ephemeral_undo: StdMutex::new(HashMap::new()),
             artifact_store,
             approved_uploads: StdMutex::new(
@@ -246,6 +250,11 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn durable_store(&self) -> Option<&Arc<BrowserStore>> {
         self.durable_store.as_ref()
+    }
+    /// Borrow the daily-driver store handle.
+    #[must_use]
+    pub(crate) const fn daily_store(&self) -> &crate::server::daily_store::DailyStoreHandle {
+        &self.daily_store
     }
 
     /// Record a single-use undo entry and return its generated `undo_token`.

@@ -1,6 +1,7 @@
 //! Native AXP v1.0 Unix-socket server, in-process `browser.*` provider, and state views.
 
 mod approved_uploads;
+mod daily_store;
 mod frame_scope;
 mod options;
 mod provider;
