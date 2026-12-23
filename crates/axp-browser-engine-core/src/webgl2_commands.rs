@@ -85,12 +85,20 @@ pub const SCISSOR_TEST: u32 = 0x0C11;
 pub const SRC_ALPHA: u32 = 0x0302;
 /// WebGL2 `ONE_MINUS_SRC_ALPHA` blend factor constant.
 pub const ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+/// WebGL2 `NEVER` depth comparison constant.
+pub const NEVER: u32 = 0x0200;
 /// WebGL2 `LESS` depth comparison constant.
 pub const LESS: u32 = 0x0201;
-/// WebGL2 `LEQUAL` depth comparison constant.
-pub const LEQUAL: u32 = 0x0203;
 /// WebGL2 `EQUAL` depth comparison constant.
 pub const EQUAL: u32 = 0x0202;
+/// WebGL2 `LEQUAL` depth comparison constant.
+pub const LEQUAL: u32 = 0x0203;
+/// WebGL2 `GREATER` depth comparison constant.
+pub const GREATER: u32 = 0x0204;
+/// WebGL2 `NOTEQUAL` depth comparison constant.
+pub const NOTEQUAL: u32 = 0x0205;
+/// WebGL2 `GEQUAL` depth comparison constant.
+pub const GEQUAL: u32 = 0x0206;
 /// WebGL2 `ALWAYS` depth comparison constant.
 pub const ALWAYS: u32 = 0x0207;
 
@@ -326,4 +334,5 @@ pub(crate) struct ProgramObject {
     pub(crate) fragment_shader: Option<u32>,
     pub(crate) linked: bool,
     pub(crate) fragment_color: [f32; 4],
+    pub(crate) mvp_matrix: Option<[f32; 16]>,
 }

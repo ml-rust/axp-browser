@@ -219,8 +219,8 @@ const EXT_METHODS: &[(&str, StatelessMethodFn)] = &[
     ("enable", gl_enable),
     ("disable", gl_disable),
     ("depthFunc", gl_depth_func),
-    ("depthMask", gl_noop),
-    ("clearDepth", gl_noop),
+    ("depthMask", gl_depth_mask),
+    ("clearDepth", gl_clear_depth),
     ("clearStencil", gl_noop),
     ("frontFace", gl_noop),
     ("cullFace", gl_noop),
@@ -440,6 +440,24 @@ fn gl_depth_func(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     let func = arg_f64(vm, args, 0).unwrap_or(0.0) as u32;
     with_gl_mut(vm, this, |gl| {
         gl.depth_func(func);
+        Ok(())
+    })?;
+    Ok(js_undef())
+}
+
+fn gl_depth_mask(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let flag = vm.is_truthy(arg(args, 0));
+    with_gl_mut(vm, this, |gl| {
+        gl.depth_mask(flag);
+        Ok(())
+    })?;
+    Ok(js_undef())
+}
+
+fn gl_clear_depth(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let d = arg_f64(vm, args, 0).unwrap_or(1.0) as f32;
+    with_gl_mut(vm, this, |gl| {
+        gl.clear_depth(d);
         Ok(())
     })?;
     Ok(js_undef())

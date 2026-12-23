@@ -23,9 +23,10 @@ use crate::webgl2_commands::{
     MAX_VERTEX_ATTRIBS, ProgramObject, ShaderObject,
 };
 use crate::webgl2_raster::{
-    AttribPointer, checked_webgl_bytes, clamp01, copy_rgba_rect, decode_vertices,
-    index_element_stride, parse_fragment_vec4_color, rasterize_indexed_triangles,
-    rasterize_triangle, to_u8, validate_tex_image_2d,
+    AttribPointer, DepthState, checked_read_pixels_len, checked_webgl_bytes, clamp01,
+    copy_rgba_rect, parse_fragment_vec4_color, rasterize_array_triangles,
+    rasterize_indexed_triangles, to_u8, transpose_mat4, validate_buffer_upload,
+    validate_draw_elements, validate_tex_image_2d,
 };
 
 /// Bounded sandboxed WebGL2 rendering context backed by a software RGBA8 framebuffer.
@@ -34,8 +35,11 @@ pub struct WebGl2Context {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    depth: Vec<f32>,
     dirty: bool,
     clear_color: [f32; 4],
+    clear_depth: f32,
+    depth_mask: bool,
     viewport: (i32, i32, i32, i32),
     scissor: (i32, i32, i32, i32),
     enabled_caps: HashSet<u32>,
@@ -67,12 +71,16 @@ impl WebGl2Context {
     /// Allocate a new zeroed RGBA8 WebGL2 context bounded by [`MAX_WEBGL_DIM`] and [`MAX_WEBGL_BYTES`].
     pub fn new(width: u32, height: u32) -> Result<Self, CoreEngineError> {
         let byte_len = checked_webgl_bytes(width, height, MAX_WEBGL_DIM, MAX_WEBGL_BYTES)?;
+        let pixel_count = (width as usize).saturating_mul(height as usize);
         Ok(Self {
             width,
             height,
             rgba: vec![0u8; byte_len],
+            depth: vec![1.0f32; pixel_count],
             dirty: false,
             clear_color: [0.0, 0.0, 0.0, 0.0],
+            clear_depth: 1.0,
+            depth_mask: true,
             viewport: (0, 0, width as i32, height as i32),
             scissor: (0, 0, width as i32, height as i32),
             enabled_caps: HashSet::new(),
@@ -158,6 +166,16 @@ impl WebGl2Context {
         });
     }
 
+    /// Set the clear depth value clamped to `[0.0, 1.0]`.
+    pub fn clear_depth(&mut self, depth: f32) {
+        self.clear_depth = clamp01(depth);
+    }
+
+    /// Enable or disable writing into the depth buffer.
+    pub fn depth_mask(&mut self, flag: bool) {
+        self.depth_mask = flag;
+    }
+
     /// Clear framebuffer attachments indicated by `mask`.
     pub fn clear(&mut self, mask: u32) {
         self.record(WebGl2Command::Clear { mask });
@@ -170,6 +188,9 @@ impl WebGl2Context {
             ];
             self.rgba.as_chunks_mut::<4>().0.fill(px);
             self.dirty = true;
+        }
+        if mask & DEPTH_BUFFER_BIT != 0 {
+            self.depth.fill(self.clear_depth);
         }
     }
 
@@ -254,36 +275,19 @@ impl WebGl2Context {
 
     /// Upload float data to the buffer currently bound at `target`.
     pub fn buffer_data(&mut self, target: u32, floats: Vec<f32>) -> Result<(), CoreEngineError> {
-        if floats.len() > MAX_BUFFER_FLOATS {
-            return Err(CoreEngineError::Paint(format!(
-                "WebGL2 buffer upload {} floats exceeds maximum ({MAX_BUFFER_FLOATS})",
-                floats.len()
-            )));
-        }
         let id = match target {
             ARRAY_BUFFER => self.bound_array_buffer,
             ELEMENT_ARRAY_BUFFER => self.bound_element_buffer,
             _ => None,
         }
         .ok_or_else(|| CoreEngineError::Paint("WebGL2 bufferData with no bound buffer".into()))?;
-        let old_bytes = self
-            .buffers
-            .get(&id)
-            .ok_or_else(|| CoreEngineError::Paint(format!("unknown WebGL2 buffer {id}")))?
-            .len()
-            .saturating_mul(std::mem::size_of::<f32>());
-        let current_total = self.buffers.values().fold(0usize, |acc, buf| {
-            acc.saturating_add(buf.len().saturating_mul(std::mem::size_of::<f32>()))
-        });
-        let new_bytes = floats.len().saturating_mul(std::mem::size_of::<f32>());
-        let projected = current_total
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        if projected > MAX_TOTAL_BUFFER_BYTES {
-            return Err(CoreEngineError::Paint(format!(
-                "WebGL2 total buffer bytes {projected} exceeds maximum ({MAX_TOTAL_BUFFER_BYTES})"
-            )));
-        }
+        validate_buffer_upload(
+            &self.buffers,
+            id,
+            floats.len(),
+            MAX_BUFFER_FLOATS,
+            MAX_TOTAL_BUFFER_BYTES,
+        )?;
         let slot = self
             .buffers
             .get_mut(&id)
@@ -445,8 +449,18 @@ impl WebGl2Context {
         });
     }
 
-    /// Record a column-major `mat4` uniform update.
+    /// Record a column-major `mat4` uniform update and bind it on the active program.
     pub fn uniform_matrix4fv(&mut self, location: i32, transpose: bool, value: [f32; 16]) {
+        let mat = if transpose {
+            transpose_mat4(value)
+        } else {
+            value
+        };
+        if let Some(prog_id) = self.active_program
+            && let Some(prog) = self.programs.get_mut(&prog_id)
+        {
+            prog.mvp_matrix = Some(mat);
+        }
         self.record(WebGl2Command::UniformMatrix4fv {
             location,
             transpose,
@@ -634,6 +648,14 @@ impl WebGl2Context {
         self.attribs.insert(index, entry);
     }
 
+    fn depth_state(&self) -> DepthState {
+        DepthState {
+            enabled: self.enabled_caps.contains(&DEPTH_TEST),
+            func: self.depth_func,
+            mask: self.depth_mask,
+        }
+    }
+
     /// Rasterize `count` vertices starting at `first` from the bound `ARRAY_BUFFER`.
     pub fn draw_arrays(
         &mut self,
@@ -658,26 +680,27 @@ impl WebGl2Context {
         let Some(prog) = self.programs.get(&prog_id).filter(|p| p.linked) else {
             return Ok(());
         };
-        let default_color = prog.fragment_color;
         let Some(buf_id) = self.bound_array_buffer else {
             return Ok(());
         };
         let Some(data) = self.buffers.get(&buf_id) else {
             return Ok(());
         };
-        let vertices = decode_vertices(data, &self.attribs, default_color, first, count);
-        for tri in vertices.as_chunks::<3>().0 {
-            rasterize_triangle(
-                &mut self.rgba,
-                self.width,
-                self.height,
-                self.viewport,
-                tri[0],
-                tri[1],
-                tri[2],
-            );
-        }
-        if vertices.len() >= 3 {
+        let depth_state = self.depth_state();
+        if rasterize_array_triangles(
+            &mut self.rgba,
+            &mut self.depth,
+            self.width,
+            self.height,
+            self.viewport,
+            depth_state,
+            prog.mvp_matrix,
+            data,
+            &self.attribs,
+            prog.fragment_color,
+            first,
+            count,
+        ) {
             self.dirty = true;
         }
         Ok(())
@@ -691,26 +714,7 @@ impl WebGl2Context {
         index_type: u32,
         offset: usize,
     ) -> Result<(), CoreEngineError> {
-        if mode != TRIANGLES {
-            return Err(CoreEngineError::Paint(format!(
-                "unsupported WebGL2 draw mode {mode:#x}"
-            )));
-        }
-        let Some(stride) = index_element_stride(index_type) else {
-            return Err(CoreEngineError::Paint(format!(
-                "unsupported WebGL2 index type {index_type:#x}"
-            )));
-        };
-        if !offset.is_multiple_of(stride) {
-            return Err(CoreEngineError::Paint(format!(
-                "WebGL2 drawElements offset {offset} is not aligned to stride {stride}"
-            )));
-        }
-        if count > MAX_VERTICES {
-            return Err(CoreEngineError::Paint(format!(
-                "WebGL2 drawElements count {count} exceeds MAX_VERTICES ({MAX_VERTICES})"
-            )));
-        }
+        validate_draw_elements(mode, TRIANGLES, count, index_type, offset, MAX_VERTICES)?;
         self.record(WebGl2Command::DrawElements {
             mode,
             count,
@@ -733,11 +737,15 @@ impl WebGl2Context {
         else {
             return Ok(());
         };
+        let depth_state = self.depth_state();
         if rasterize_indexed_triangles(
             &mut self.rgba,
+            &mut self.depth,
             self.width,
             self.height,
             self.viewport,
+            depth_state,
+            prog.mvp_matrix,
             vdata,
             edata,
             &self.attribs,
@@ -760,18 +768,7 @@ impl WebGl2Context {
         width: i32,
         height: i32,
     ) -> Result<Vec<u8>, CoreEngineError> {
-        if width < 0 || height < 0 {
-            return Err(CoreEngineError::Paint("negative readPixels size".into()));
-        }
-        let byte_len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| CoreEngineError::Paint("WebGL2 readPixels overflow".into()))?;
-        if byte_len > MAX_WEBGL_BYTES {
-            return Err(CoreEngineError::Paint(format!(
-                "WebGL2 readPixels {byte_len} bytes exceeds {MAX_WEBGL_BYTES}"
-            )));
-        }
+        let byte_len = checked_read_pixels_len(width, height, MAX_WEBGL_BYTES)?;
         let mut out = vec![0u8; byte_len];
         copy_rgba_rect(
             &self.rgba,
@@ -900,5 +897,127 @@ mod tests {
         );
         assert!(gl.draw_elements(TRIANGLES, 3, UNSIGNED_SHORT, 0).is_ok());
         assert!(gl.snapshot_rgba().is_some());
+    }
+
+    fn perspective_mat4(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
+        let f = 1.0 / (fov_y_rad * 0.5).tan();
+        let nf = 1.0 / (near - far);
+        [
+            f / aspect,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            f,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            (far + near) * nf,
+            -1.0,
+            0.0,
+            0.0,
+            2.0 * far * near * nf,
+            0.0,
+        ]
+    }
+
+    fn setup_mvp_context(width: u32, height: u32) -> WebGl2Context {
+        let mut gl = WebGl2Context::new(width, height).expect("valid context");
+        let vs = gl.create_shader(VERTEX_SHADER).expect("vs");
+        let fs = gl.create_shader(FRAGMENT_SHADER).expect("fs");
+        gl.shader_source(vs, "void main() { gl_Position = uMVP * vec4(aPos, 1.0); }")
+            .expect("vs src");
+        gl.shader_source(fs, "void main() { fragColor = vColor; }")
+            .expect("fs src");
+        assert!(gl.compile_shader(vs).expect("compile vs"));
+        assert!(gl.compile_shader(fs).expect("compile fs"));
+        let prog = gl.create_program().expect("prog");
+        gl.attach_shader(prog, vs).expect("attach vs");
+        gl.attach_shader(prog, fs).expect("attach fs");
+        assert!(gl.link_program(prog).expect("link"));
+        gl.use_program(Some(prog)).expect("use");
+        let vbo = gl.create_buffer().expect("vbo");
+        gl.bind_buffer(ARRAY_BUFFER, Some(vbo));
+        // Tri 0 (near green at z = -1.5), Tri 1 (far red at z = -3.0).
+        gl.buffer_data(
+            ARRAY_BUFFER,
+            vec![
+                0.0, 0.8, -1.5, 0.1, 0.85, 0.2, 1.0, -0.8, -0.8, -1.5, 0.1, 0.85, 0.2, 1.0, 0.8,
+                -0.8, -1.5, 0.1, 0.85, 0.2, 1.0, 0.0, 1.6, -3.0, 0.9, 0.1, 0.1, 1.0, -1.6, -1.6,
+                -3.0, 0.9, 0.1, 0.1, 1.0, 1.6, -1.6, -3.0, 0.9, 0.1, 0.1, 1.0,
+            ],
+        )
+        .expect("buffer data");
+        gl.enable_vertex_attrib_array(0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer(0, 3, 28, 0);
+        gl.vertex_attrib_pointer(1, 4, 28, 12);
+        let proj = perspective_mat4(
+            std::f32::consts::FRAC_PI_2,
+            width as f32 / height as f32,
+            0.1,
+            100.0,
+        );
+        gl.uniform_matrix4fv(0, false, proj);
+        gl.viewport(0, 0, width as i32, height as i32);
+        gl.clear_color(0.05, 0.08, 0.16, 1.0);
+        gl
+    }
+
+    #[test]
+    fn depth_test_keeps_near_green_in_front_of_far_red_under_mvp() {
+        let mut gl = setup_mvp_context(64, 64);
+        gl.enable(DEPTH_TEST);
+        gl.depth_func(LESS);
+        gl.clear_depth(1.0);
+        gl.clear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
+        gl.draw_arrays(TRIANGLES, 0, 6).expect("draw");
+        let center = gl.read_pixels(32, 32, 1, 1).expect("read center");
+        assert!(
+            center[1] > 180 && center[0] < 60 && center[2] < 80,
+            "expected green, got {center:?}"
+        );
+        let corner = gl.read_pixels(1, 1, 1, 1).expect("read corner");
+        assert!(
+            corner[0] < 30 && corner[2] > 25 && corner[2] < 65,
+            "expected clear, got {corner:?}"
+        );
+
+        // Without DEPTH_TEST, far red drawn second overwrites near green.
+        gl.disable(DEPTH_TEST);
+        gl.clear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
+        gl.draw_arrays(TRIANGLES, 0, 6).expect("draw");
+        let center_no_depth = gl.read_pixels(32, 32, 1, 1).expect("read center");
+        assert!(
+            center_no_depth[0] > 200 && center_no_depth[1] < 50,
+            "expected red, got {center_no_depth:?}"
+        );
+    }
+
+    #[test]
+    fn clear_depth_resets_depth_buffer_properly() {
+        let mut gl = setup_mvp_context(64, 64);
+        gl.enable(DEPTH_TEST);
+        gl.depth_func(LESS);
+        // Clearing depth to 0.0 rejects all fragments in (0.0, 1.0] under LESS.
+        gl.clear_depth(0.0);
+        gl.clear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
+        gl.draw_arrays(TRIANGLES, 0, 6).expect("draw");
+        let blocked = gl.read_pixels(32, 32, 1, 1).expect("read blocked");
+        assert!(
+            blocked[0] < 30 && blocked[2] > 25 && blocked[2] < 65,
+            "expected clear, got {blocked:?}"
+        );
+
+        // Resetting depth back to 1.0 allows the near green triangle to pass.
+        gl.clear_depth(1.0);
+        gl.clear(DEPTH_BUFFER_BIT);
+        gl.draw_arrays(TRIANGLES, 0, 6).expect("draw");
+        let passed = gl.read_pixels(32, 32, 1, 1).expect("read passed");
+        assert!(
+            passed[1] > 180 && passed[0] < 60 && passed[2] < 80,
+            "expected green, got {passed:?}"
+        );
     }
 }
