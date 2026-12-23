@@ -51,6 +51,7 @@ pub use adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, InProcessTestAdapter, InputResult,
     NavigatedState, SettledState, WatermarkState,
 };
+pub use axp_browser_store::{BrowserStore, StoredTabRecord, UndoEntry};
 pub use backend_router::{
     BackendUsageMetrics, CompatOptInResult, EngineBackendRouter, MAX_CAPABILITY_LOG_ENTRIES,
 };

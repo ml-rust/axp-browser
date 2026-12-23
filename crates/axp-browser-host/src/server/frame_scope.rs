@@ -384,7 +384,7 @@ mod tests {
         let queried_ref = q1_val["rows"][0]["ref"]
             .as_str()
             .ok_or("missing queried child ref")?;
-        let queried_token = crate::server::state::decode_hex_opaque_ref(queried_ref)?;
+        let queried_token = crate::server::refs::decode_hex_opaque_ref(queried_ref)?;
         let queried_payload = queried_token.open(state.session_key())?;
         assert_eq!(
             queried_payload.frame_id, 2,

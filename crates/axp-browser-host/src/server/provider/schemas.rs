@@ -6,7 +6,7 @@ use axp_browser_net::NetError;
 use axp_browser_proto::{
     BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_COOKIES,
     BROWSER_FIND, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TABS,
-    BROWSER_TRANSFER, BROWSER_WAIT,
+    BROWSER_TRANSFER, BROWSER_UNDO, BROWSER_WAIT,
 };
 use axp_core::{Error as AxpError, InProcessProvider, InProcessProviderBuilder};
 use axp_proto::CapabilityAnnotations;
@@ -23,6 +23,7 @@ use crate::server::provider::handlers::{handle_act, handle_find, handle_observe,
 use crate::server::provider::nav_tabs::{handle_navigate, handle_tabs};
 use crate::server::provider::open_close::{handle_close, handle_open};
 use crate::server::provider::query::handle_query;
+use crate::server::provider::undo::handle_undo;
 use crate::server::state::BrowserServerState;
 
 fn read_only_ann() -> CapabilityAnnotations {
@@ -65,6 +66,7 @@ pub const BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_NAVIGATE,
     BROWSER_TABS,
     BROWSER_COOKIES,
+    BROWSER_UNDO,
 ];
 
 /// Build the in-process `"browser"` provider wired to `state`.
@@ -85,7 +87,8 @@ pub fn build_browser_provider<A: EngineAdapter + 'static>(
     let builder = register_capture(builder, Arc::clone(&state));
     let builder = register_navigate(builder, Arc::clone(&state));
     let builder = register_tabs(builder, Arc::clone(&state));
-    let builder = register_cookies(builder, state);
+    let builder = register_cookies(builder, Arc::clone(&state));
+    let builder = register_undo(builder, state);
     builder
         .build()
         .map_err(|err| HostError::Server(err.to_string()))
@@ -622,6 +625,33 @@ fn register_cookies<A: EngineAdapter + 'static>(
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_cookies(&state, params).await })
+        },
+    )
+}
+
+fn register_undo<A: EngineAdapter + 'static>(
+    builder: InProcessProviderBuilder,
+    state: Arc<BrowserServerState<A>>,
+) -> InProcessProviderBuilder {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "undo_token": { "type": "string" },
+            "dry_run": { "type": "boolean" }
+        },
+        "required": ["undo_token"],
+        "additionalProperties": false
+    });
+    builder.capability_with_meta(
+        BROWSER_UNDO,
+        "Revert a prior mutating browser action using its single-use undo_token.",
+        "browser.undo(undo_token: string, dry_run?: boolean): object",
+        schema,
+        None,
+        Some(mutating_ann()),
+        move |params, _ctx| {
+            let state = Arc::clone(&state);
+            Box::pin(async move { handle_undo(&state, params).await })
         },
     )
 }

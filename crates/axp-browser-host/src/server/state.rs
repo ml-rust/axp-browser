@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use axp_browser_net::{CookieJar, TransferBroker, TransferLimits};
 use axp_browser_proto::{
-    DiscardBlockers, OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey, TabLifecycleState,
+    DiscardBlockers, OpaqueRef, OpaqueRefPayload, SessionKey, TabLifecycleState,
 };
 use axp_browser_sandbox::SandboxReport;
+use axp_browser_store::{BrowserStore, StoredTabRecord, UndoEntry};
 use axp_core::{ArtifactStore, HostStateStore};
 use tokio::sync::Mutex;
 use zeroize::Zeroize;
@@ -27,11 +28,9 @@ use crate::process_pool::{
 use crate::profile_registry::{ProfileRegistry, create_dir_0700, default_transfer_root};
 use crate::receipts::ReceiptLedger;
 use crate::security_policy::ChildProcessSecurityPolicy;
+use crate::server::refs::{encode_hex, validate_profile_id};
 use crate::server::subsystems::HostSubsystems;
 use crate::server::tab_snapshot::TabSnapshot;
-
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-const SURFACE_TOKEN_BYTES: usize = 32;
 
 /// Mutable server-side record for a single open browser tab.
 #[derive(Debug, Clone)]
@@ -66,24 +65,6 @@ pub struct TabRecord {
     pub discard_blockers: DiscardBlockers,
 }
 
-/// Validate a browser profile identifier (`[a-z0-9_-]{1,64}`).
-pub fn validate_profile_id(profile: &str) -> Result<(), HostError> {
-    if profile.is_empty() || profile.len() > 64 {
-        return Err(HostError::InvalidParams(format!(
-            "invalid profile id `{profile}`: must be 1..=64 bytes matching [a-z0-9_-]"
-        )));
-    }
-    if !profile
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-    {
-        return Err(HostError::InvalidParams(format!(
-            "invalid profile id `{profile}`: must contain only ASCII lowercase letters, digits, '_', or '-'"
-        )));
-    }
-    Ok(())
-}
-
 pub(crate) use crate::server::options::BrowserServerOptions;
 
 /// Shared state owned by the in-process `browser.*` AXP provider and state provider.
@@ -110,6 +91,8 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     next_tab_id: AtomicU64,
     rev: AtomicU64,
     state_store: StdMutex<Option<HostStateStore>>,
+    durable_store: Option<Arc<BrowserStore>>,
+    ephemeral_undo: StdMutex<HashMap<String, UndoEntry>>,
     artifact_store: ArtifactStore,
     pub(super) approved_uploads: StdMutex<crate::server::approved_uploads::ApprovedUploadStore>,
     pub(super) tab_history: StdMutex<crate::server::tab_history::TabHistoryStore>,
@@ -164,6 +147,11 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         create_dir_0700(&upload_root)?;
         let transfer_broker = TransferBroker::new(transfer_dir, TransferLimits::default())
             .map_err(|err| HostError::Storage(err.to_string()))?;
+        let artifact_store = match options.artifact_dir {
+            Some(dir) => ArtifactStore::on_disk(dir, axp_core::DEFAULT_ARTIFACT_MAX_BYTES)
+                .map_err(|err| HostError::Storage(err.to_string()))?,
+            None => ArtifactStore::new(),
+        };
         let subsystems = Arc::new(HostSubsystems::new(&options.default_profile_id)?);
         subsystems.set_enforce_agent_grants(options.enforce_agent_grants);
         Ok(Self {
@@ -189,7 +177,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             next_tab_id: AtomicU64::new(1),
             rev: AtomicU64::new(1),
             state_store: StdMutex::new(None),
-            artifact_store: ArtifactStore::new(),
+            durable_store: options.durable_store,
+            ephemeral_undo: StdMutex::new(HashMap::new()),
+            artifact_store,
             approved_uploads: StdMutex::new(
                 crate::server::approved_uploads::ApprovedUploadStore::default(),
             ),
@@ -231,6 +221,73 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub fn artifact_store(&self) -> &ArtifactStore {
         &self.artifact_store
+    }
+    /// Return `true` when this server state is backed by a durable [`BrowserStore`].
+    #[must_use]
+    pub fn is_durable(&self) -> bool {
+        self.durable_store.is_some() && self.artifact_store.is_persistent()
+    }
+
+    /// Borrow the optional durable [`BrowserStore`], if configured.
+    #[must_use]
+    pub fn durable_store(&self) -> Option<&Arc<BrowserStore>> {
+        self.durable_store.as_ref()
+    }
+
+    /// Record a single-use undo entry and return its generated `undo_token`.
+    pub fn record_undo(
+        &self,
+        tab_id: u64,
+        kind: &str,
+        previous_url: Option<String>,
+    ) -> Result<String, HostError> {
+        let created_at_millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let token = format!("undo-{}", crate::server::refs::mint_surface_token()?);
+        let entry = UndoEntry {
+            undo_token: token.clone(),
+            tab_id,
+            kind: kind.to_owned(),
+            previous_url,
+            created_at_millis,
+        };
+        if let Some(store) = &self.durable_store {
+            store
+                .push_undo(&entry)
+                .map_err(|err| HostError::Storage(err.to_string()))?;
+        } else if let Ok(mut map) = self.ephemeral_undo.lock() {
+            map.insert(token.clone(), entry);
+        }
+        Ok(token)
+    }
+
+    /// Read the undo entry for `undo_token` without consuming it.
+    pub fn peek_undo(&self, undo_token: &str) -> Result<Option<UndoEntry>, HostError> {
+        if let Some(store) = &self.durable_store {
+            return store
+                .peek_undo(undo_token)
+                .map_err(|err| HostError::Storage(err.to_string()));
+        }
+        Ok(self
+            .ephemeral_undo
+            .lock()
+            .ok()
+            .and_then(|map| map.get(undo_token).cloned()))
+    }
+
+    /// Atomically take and remove the undo entry for `undo_token`.
+    pub fn take_undo(&self, undo_token: &str) -> Result<Option<UndoEntry>, HostError> {
+        if let Some(store) = &self.durable_store {
+            return store
+                .take_undo(undo_token)
+                .map_err(|err| HostError::Storage(err.to_string()));
+        }
+        Ok(self
+            .ephemeral_undo
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(undo_token)))
     }
 
     /// Resolve the isolated [`ReceiptLedger`] for `profile_id`.
@@ -506,11 +563,20 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     /// Insert or update a tab record and emit `summary` and `rev` notifications.
     pub async fn upsert_tab(&self, record: TabRecord) {
         let tab_id = record.tab_id;
+        let stored = StoredTabRecord {
+            tab_id,
+            url: record.url.clone(),
+            profile_id: record.profile_id.clone(),
+            mutation_seq: record.mutation_seq,
+        };
         let revision = self.next_rev();
         let snapshot = TabSnapshot::from_record(&record, revision);
         {
             let mut tabs = self.tabs.lock().await;
             tabs.insert(tab_id, record);
+        }
+        if let Some(store) = &self.durable_store {
+            let _ = store.save_tab(&stored);
         }
         if let Ok(mut snaps) = self.snapshots.lock() {
             snaps.insert(tab_id, snapshot);
@@ -612,6 +678,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         if let Ok(mut history) = self.tab_history.lock() {
             history.remove_tab(tab_id);
         }
+        if let Some(store) = &self.durable_store {
+            let _ = store.remove_tab(tab_id);
+        }
         if let Some(root_frame_id) = removed_root_frame {
             if let Ok(mut activation) = self.activation.lock() {
                 activation.remove_frame(root_frame_id);
@@ -703,58 +772,5 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
                 store.notify_changed(uri.to_owned(), "application/json", revision);
             }
         }
-    }
-}
-
-/// Mint a fresh 32-byte CSPRNG visual surface token encoded as lowercase hex.
-pub fn mint_surface_token() -> Result<String, HostError> {
-    let mut raw = [0u8; SURFACE_TOKEN_BYTES];
-    if let Err(err) = getrandom::fill(&mut raw) {
-        raw.zeroize();
-        return Err(HostError::Entropy(err.to_string()));
-    }
-    let hex = encode_hex(&raw);
-    raw.zeroize();
-    Ok(hex)
-}
-
-/// Encode raw bytes as a lowercase hexadecimal string.
-#[must_use]
-pub fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
-    }
-    out
-}
-
-/// Decode a 128-character hexadecimal string into an unverified [`OpaqueRef`].
-pub fn decode_hex_opaque_ref(hex: &str) -> Result<OpaqueRef, HostError> {
-    let expected_len = OPAQUE_REF_BYTES * 2;
-    let bytes = hex.as_bytes();
-    if bytes.len() != expected_len {
-        return Err(HostError::InvalidParams(format!(
-            "opaque_ref must be {expected_len} hex characters, got {}",
-            bytes.len()
-        )));
-    }
-    let mut decoded = [0u8; OPAQUE_REF_BYTES];
-    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
-        let hi = decode_nibble(chunk[0])?;
-        let lo = decode_nibble(chunk[1])?;
-        decoded[idx] = (hi << 4) | lo;
-    }
-    OpaqueRef::from_slice(&decoded).map_err(|err| HostError::Protocol(err.to_string()))
-}
-
-fn decode_nibble(byte: u8) -> Result<u8, HostError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(HostError::InvalidParams(
-            "opaque_ref contains non-hex character".to_owned(),
-        )),
     }
 }

@@ -13,7 +13,8 @@ use crate::server::provider::mutation_safety::{
 };
 use crate::server::provider::observe_cache::invalidate_frame_cache;
 use crate::server::provider::schemas::{invalid_params, map_host_err, require_str, require_u64};
-use crate::server::state::{BrowserServerState, decode_hex_opaque_ref};
+use crate::server::refs::decode_hex_opaque_ref;
+use crate::server::state::BrowserServerState;
 
 pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,

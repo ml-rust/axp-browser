@@ -21,7 +21,8 @@ use crate::server::provider::mutation_safety::optional_bool;
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, map_net_err, optional_str, optional_u64, require_str, require_u64,
 };
-use crate::server::state::{BrowserServerState, mint_surface_token};
+use crate::server::refs::mint_surface_token;
+use crate::server::state::BrowserServerState;
 
 pub(crate) async fn handle_control<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,

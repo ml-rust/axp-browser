@@ -1,0 +1,41 @@
+//! `redb` table definitions and serializable record types.
+
+use redb::TableDefinition;
+use serde::{Deserialize, Serialize};
+
+/// Session metadata table (`session_id -> JSON`).
+pub const SESSIONS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("sessions");
+
+/// Open tab records table (`tab_id -> JSON`).
+pub const TABS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("tabs");
+
+/// Undo entries table (`undo_token -> JSON`).
+pub const UNDO_TABLE: TableDefinition<&str, &str> = TableDefinition::new("undo");
+
+/// Durable representation of an open browser tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredTabRecord {
+    /// Stable tab identifier.
+    pub tab_id: u64,
+    /// Last committed root-frame URL.
+    pub url: String,
+    /// Profile identifier owning this tab.
+    pub profile_id: String,
+    /// Last observed document mutation sequence number.
+    pub mutation_seq: u64,
+}
+
+/// Durable undo entry bound to a single-use `undo_token`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoEntry {
+    /// Single-use opaque token returned to callers of mutating capabilities.
+    pub undo_token: String,
+    /// Tab identifier targeted by this undo entry.
+    pub tab_id: u64,
+    /// Operation kind (`"navigate"`, `"open"`, etc.).
+    pub kind: String,
+    /// Previous URL to restore when undoing a navigation, if any.
+    pub previous_url: Option<String>,
+    /// Unix timestamp in milliseconds when the entry was recorded.
+    pub created_at_millis: u64,
+}

@@ -179,7 +179,7 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
             SESSION_URI => json!({
                 "mode": "headless",
                 "tab_count": snaps.len(),
-                "durable": false,
+                "durable": self.state.is_durable(),
             }),
             _ => return None,
         };

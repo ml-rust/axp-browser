@@ -4,6 +4,7 @@ mod approved_uploads;
 mod frame_scope;
 mod options;
 mod provider;
+mod refs;
 #[cfg(target_os = "linux")]
 mod sideband_loop;
 mod state;
@@ -20,14 +21,12 @@ pub use provider::{
     detect_challenge_interstitial, detect_challenge_interstitial_multi,
     dispatch_browser_capability,
 };
+pub use refs::{decode_hex_opaque_ref, encode_hex, mint_surface_token, validate_profile_id};
 #[cfg(target_os = "linux")]
 pub use sideband_loop::{
     DEFAULT_SIDEBAND_CAPTURE_HEIGHT, DEFAULT_SIDEBAND_CAPTURE_WIDTH, run_sideband_accept_loop,
 };
-pub use state::{
-    BrowserServerState, TabRecord, decode_hex_opaque_ref, encode_hex, mint_surface_token,
-    validate_profile_id,
-};
+pub use state::{BrowserServerState, TabRecord};
 pub use state_provider::BrowserStateProvider;
 pub use subsystem_hooks::NavigationPlan;
 pub use subsystems::HostSubsystems;

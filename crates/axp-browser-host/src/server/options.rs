@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axp_browser_sandbox::SandboxReport;
+use axp_browser_store::BrowserStore;
 
 use crate::profile_registry::ProfileRegistry;
 use crate::receipts::ReceiptLedger;
@@ -12,6 +13,10 @@ use crate::receipts::ReceiptLedger;
 pub struct BrowserServerOptions {
     /// Optional durable action receipt ledger. Defaults to an in-memory ledger.
     pub receipts: Option<Arc<ReceiptLedger>>,
+    /// Optional durable `redb` session, tab, and undo store.
+    pub durable_store: Option<Arc<BrowserStore>>,
+    /// Optional directory for persistent on-disk `ArtifactStore` payloads.
+    pub artifact_dir: Option<PathBuf>,
     /// Optional directory root for staged downloads and uploads. Defaults to a temp directory.
     pub transfer_root: Option<PathBuf>,
     /// Default profile identifier validated against `[a-z0-9_-]{1,64}`. Defaults to `"default"`.
@@ -40,6 +45,8 @@ impl BrowserServerOptions {
     pub fn production() -> Self {
         Self {
             receipts: None,
+            durable_store: None,
+            artifact_dir: None,
             transfer_root: None,
             default_profile_id: "default".to_owned(),
             profile_registry: None,
@@ -66,6 +73,8 @@ impl std::fmt::Debug for BrowserServerOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserServerOptions")
             .field("has_receipts", &self.receipts.is_some())
+            .field("has_durable_store", &self.durable_store.is_some())
+            .field("artifact_dir", &self.artifact_dir)
             .field("transfer_root", &self.transfer_root)
             .field("default_profile_id", &self.default_profile_id)
             .field("has_profile_registry", &self.profile_registry.is_some())

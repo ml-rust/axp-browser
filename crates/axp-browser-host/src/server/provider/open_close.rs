@@ -91,6 +91,9 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
     if let Ok(mut history) = state.tab_history.lock() {
         history.init_tab(nav.tab_id, nav.url.clone());
     }
+    let undo_token = state
+        .record_undo(nav.tab_id, "open", None)
+        .map_err(map_host_err)?;
     InProcessOutput::json(&json!({
         "tab_id": nav.tab_id,
         "profile_id": profile_id,
@@ -101,6 +104,7 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
         "control_generation": control_generation,
         "process_slot": swap.active_slot.as_u64(),
         "backend": plan.backend,
+        "undo_token": undo_token,
     }))
 }
 

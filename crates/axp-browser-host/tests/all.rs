@@ -2668,6 +2668,8 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
     let adapter = Arc::new(InProcessTestAdapter::new());
     let options = BrowserServerOptions {
         receipts: Some(Arc::clone(&ledger)),
+        durable_store: None,
+        artifact_dir: None,
         transfer_root: Some(transfer_root.clone()),
         default_profile_id: "work-1".to_owned(),
         profile_registry: None,
@@ -3862,6 +3864,8 @@ async fn browser_open_ephemeral_isolates_receipts_and_transfers_from_default() -
     let default_ctx = registry.get_or_open("default")?;
     let options = BrowserServerOptions {
         receipts: Some(Arc::clone(&default_ctx.receipts)),
+        durable_store: None,
+        artifact_dir: None,
         transfer_root: default_ctx
             .profile_dir
             .as_ref()
@@ -7859,4 +7863,84 @@ async fn a4_act_idempotency_key_replays() -> TestResult {
     assert_eq!(second["status"], "exited", "second act failed: {second}");
     assert_eq!(second["result"]["replayed"], true);
     shutdown_test_unix_server(srv).await
+}
+
+#[tokio::test]
+async fn durable_store_undo_and_artifact_persistence() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStateProvider, BrowserStore,
+        dispatch_browser_capability,
+    };
+    use axp_core::{ArtifactStore, DEFAULT_ARTIFACT_MAX_BYTES, StateProvider};
+    use serde_json::json;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_root = std::env::temp_dir().join(format!(
+        "axp-browser-host-a5-{}-{nanos}",
+        std::process::id()
+    ));
+    let db_path = tmp_root.join("session.redb");
+    let artifact_dir = tmp_root.join("artifacts");
+
+    let store = Arc::new(BrowserStore::open(&db_path)?);
+    let state = Arc::new(BrowserServerState::with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions {
+            durable_store: Some(Arc::clone(&store)),
+            artifact_dir: Some(artifact_dir.clone()),
+            ..BrowserServerOptions::insecure_for_tests()
+        },
+    )?);
+
+    let state_provider = BrowserStateProvider::new(Arc::clone(&state));
+    let session = state_provider
+        .read("state://browser/session")
+        .ok_or("missing state://browser/session")?;
+    assert_eq!(session.value["durable"], true);
+
+    let opened = dispatch_browser_capability(
+        &state,
+        "browser.open",
+        &json!({ "url": "https://example.test/start" }),
+    )
+    .await?;
+    let tab_id = opened["tab_id"].as_u64().ok_or("missing tab_id")?;
+
+    let nav = dispatch_browser_capability(
+        &state,
+        "browser.navigate",
+        &json!({ "tab_id": tab_id, "url": "https://example.test/next" }),
+    )
+    .await?;
+    let undo_token = nav["undo_token"]
+        .as_str()
+        .ok_or("missing undo_token")?
+        .to_owned();
+    assert_eq!(nav["url"], "https://example.test/next");
+
+    let undone =
+        dispatch_browser_capability(&state, "browser.undo", &json!({ "undo_token": undo_token }))
+            .await?;
+    assert_eq!(undone["undone"], true);
+    assert_eq!(undone["url"], "https://example.test/start");
+
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+    let meta = state.artifact_store().put_with_filename(
+        "image/png",
+        None,
+        bytes::Bytes::from_static(png_bytes),
+    )?;
+    let reopened = ArtifactStore::on_disk(&artifact_dir, DEFAULT_ARTIFACT_MAX_BYTES)?;
+    let loaded = reopened
+        .get(&meta.id)
+        .ok_or("artifact missing after reopen")?;
+    assert_eq!(loaded.data.as_ref(), png_bytes);
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    Ok(())
 }

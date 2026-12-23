@@ -87,6 +87,7 @@ axp-browser-net = { path = "crates/axp-browser-net", version = "0.1.0" }
 axp-browser-projection = { path = "crates/axp-browser-projection", version = "0.1.0" }
 axp-browser-present = { path = "crates/axp-browser-present", version = "0.1.0" }
 axp-browser-host = { path = "crates/axp-browser-host", version = "0.1.0" }
+axp-browser-store = { path = "crates/axp-browser-store", version = "0.1.0" }
 axp-browser-sync = { path = "crates/axp-browser-sync", version = "0.1.0" }
 axp-browser-ai = { path = "crates/axp-browser-ai", version = "0.1.0" }
 axp-browser-ext = { path = "crates/axp-browser-ext", version = "0.1.0" }

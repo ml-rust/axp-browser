@@ -34,7 +34,8 @@ use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u32, optional_u64, require_str,
     require_u64,
 };
-use crate::server::state::{BrowserServerState, TabRecord, decode_hex_opaque_ref};
+use crate::server::refs::decode_hex_opaque_ref;
+use crate::server::state::{BrowserServerState, TabRecord};
 
 const DEFAULT_MAX_NODES: u32 = 256;
 const DEFAULT_FIND_LIMIT: u32 = 32;

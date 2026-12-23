@@ -27,6 +27,7 @@ axp-browser-present = { workspace = true, default-features = false }
 axp-browser-projection = { workspace = true }
 axp-browser-proto = { workspace = true }
 axp-browser-sandbox = { workspace = true }
+axp-browser-store = { workspace = true }
 axp-browser-sync = { workspace = true, optional = true }
 axp-core = { workspace = true }
 bytes = { workspace = true }

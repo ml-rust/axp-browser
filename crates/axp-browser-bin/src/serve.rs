@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{
-    BrowserServerOptions, ReceiptLedger, SocketPairAdapter,
+    BrowserServerOptions, BrowserStore, ReceiptLedger, SocketPairAdapter,
     build_browser_app_state_and_state_with_options, serve_browser_unix_with_shutdown,
     validate_profile_id,
 };
@@ -205,8 +205,17 @@ fn open_profile_storage(
             recovered.len()
         );
     }
+    let session_store_path = layout.profile_dir.join("session.redb");
+    let durable_store = BrowserStore::open(&session_store_path).map_err(|err| {
+        format!(
+            "failed to open durable session store at {}: {err}",
+            session_store_path.display()
+        )
+    })?;
     let options = BrowserServerOptions {
         receipts: Some(Arc::new(ledger)),
+        durable_store: Some(Arc::new(durable_store)),
+        artifact_dir: Some(layout.profile_dir.join("artifacts")),
         transfer_root: Some(layout.transfers_dir.clone()),
         default_profile_id: profile.to_owned(),
         enforce_agent_grants,

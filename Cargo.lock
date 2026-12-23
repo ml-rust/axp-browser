@@ -371,6 +371,7 @@ dependencies = [
  "axp-browser-projection",
  "axp-browser-proto",
  "axp-browser-sandbox",
+ "axp-browser-store",
  "axp-browser-sync",
  "axp-core",
  "axp-proto",
@@ -508,6 +509,16 @@ dependencies = [
  "vello_cpu",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "axp-browser-store"
+version = "0.1.0"
+dependencies = [
+ "redb",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

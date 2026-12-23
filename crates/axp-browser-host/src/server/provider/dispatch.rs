@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axp_browser_proto::{
     BROWSER_ACT, BROWSER_BATCH, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL, BROWSER_COOKIES,
     BROWSER_FIND, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_QUERY, BROWSER_TABS,
-    BROWSER_TRANSFER, BROWSER_WAIT,
+    BROWSER_TRANSFER, BROWSER_UNDO, BROWSER_WAIT,
 };
 use axp_core::{CancellationToken, CapabilitySet, InvocationContext};
 use serde_json::Value;
@@ -20,6 +20,7 @@ use crate::server::provider::handlers::{handle_act, handle_find, handle_observe,
 use crate::server::provider::nav_tabs::{handle_navigate, handle_tabs};
 use crate::server::provider::open_close::{handle_close, handle_open};
 use crate::server::provider::query::handle_query;
+use crate::server::provider::undo::handle_undo;
 use crate::server::state::BrowserServerState;
 
 const IN_PROCESS_BYTE_CAP: usize = 2 * 1024 * 1024;
@@ -58,6 +59,7 @@ pub async fn dispatch_browser_capability<A: EngineAdapter + 'static>(
         BROWSER_NAVIGATE => handle_navigate(state, params).await,
         BROWSER_TABS => handle_tabs(state, params).await,
         BROWSER_COOKIES => handle_cookies(state, params).await,
+        BROWSER_UNDO => handle_undo(state, params).await,
         other => {
             return Err(HostError::InvalidParams(format!(
                 "unsupported browser capability `{other}`"

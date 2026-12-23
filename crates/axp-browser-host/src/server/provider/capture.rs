@@ -19,7 +19,8 @@ use crate::server::provider::observe_cache::fetch_consistent_observation;
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u64, require_u64,
 };
-use crate::server::state::{BrowserServerState, TabRecord, decode_hex_opaque_ref};
+use crate::server::refs::decode_hex_opaque_ref;
+use crate::server::state::{BrowserServerState, TabRecord};
 
 const MAX_OBSERVE_NODES_FOR_TARGET_CROP: u32 = 4_096;
 

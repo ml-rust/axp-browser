@@ -44,6 +44,9 @@ pub const BROWSER_TABS: &str = "browser.tabs";
 /// Capability name for origin-scoped cookie inspection and mutation.
 pub const BROWSER_COOKIES: &str = "browser.cookies";
 
+/// Capability name for reverting a prior mutating browser action using an `undo_token`.
+pub const BROWSER_UNDO: &str = "browser.undo";
+
 /// All stable `browser.*` capabilities exposed over AXP `1.0`.
 pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_OPEN,
@@ -60,6 +63,7 @@ pub const ALL_BROWSER_CAPABILITIES: &[&str] = &[
     BROWSER_NAVIGATE,
     BROWSER_TABS,
     BROWSER_COOKIES,
+    BROWSER_UNDO,
 ];
 
 /// Return the target AXP wire protocol version string from `axp-proto`.
@@ -132,7 +136,7 @@ mod tests {
     #[test]
     fn protocol_version_matches_axp_v1() {
         assert_eq!(axp_protocol_version(), "1.0.0");
-        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 14);
+        assert_eq!(ALL_BROWSER_CAPABILITIES.len(), 15);
     }
 
     #[test]

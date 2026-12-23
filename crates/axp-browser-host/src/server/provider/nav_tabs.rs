@@ -185,6 +185,9 @@ pub(crate) async fn handle_navigate<A: EngineAdapter + 'static>(
             &nav.url,
         )
         .await;
+    let undo_token = state
+        .record_undo(tab_id, "navigate", Some(tab.url.clone()))
+        .map_err(map_host_err)?;
 
     InProcessOutput::json(&json!({
         "tab_id": tab_id,
@@ -198,6 +201,7 @@ pub(crate) async fn handle_navigate<A: EngineAdapter + 'static>(
         "history_len": history_state.len,
         "can_go_back": history_state.can_go_back,
         "can_go_forward": history_state.can_go_forward,
+        "undo_token": undo_token,
     }))
 }
 
