@@ -1,6 +1,8 @@
 //! In-process AXP `browser.*` provider registering all `M1` and `M2b` capabilities.
 
 mod action_parse;
+mod advanced;
+mod advanced_schemas;
 mod batch;
 pub(crate) mod capture;
 mod challenge;

@@ -13,6 +13,10 @@ use axp_proto::{StateEntry, StateSummary};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
+use crate::commands::{DiagnosticsSummary, presentation_mode_label};
+use crate::error::HostError;
+use crate::frame_tree::FrameEntry;
+use crate::server::frame_scope::{MAX_OBSERVE_FRAME_DEPTH, MAX_OBSERVE_FRAMES};
 use crate::server::state::BrowserServerState;
 
 pub(super) const PRESENCE_URI: &str = "state://host/presence";
@@ -26,6 +30,9 @@ const DOWNLOADS_URI: &str = "state://browser/downloads";
 const PERMISSIONS_URI: &str = "state://browser/permissions";
 const PROFILES_URI: &str = "state://browser/profiles";
 const SETTINGS_URI: &str = "state://browser/settings";
+const FRAMES_URI: &str = "state://browser/frames";
+const DIAGNOSTICS_URI: &str = "state://browser/diagnostics";
+const EXTENSIONS_URI: &str = "state://browser/extensions";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -86,6 +93,9 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
             PERMISSIONS_URI,
             PROFILES_URI,
             SETTINGS_URI,
+            FRAMES_URI,
+            DIAGNOSTICS_URI,
+            EXTENSIONS_URI,
         ] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
                 out.push(StateSummary::new(
@@ -271,6 +281,48 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 let snapshot = self.state.commands().get_settings().ok()?;
                 serde_json::to_value(snapshot).ok()
             }
+            other => self.read_advanced_uri(other, snaps),
+        }
+    }
+
+    fn read_advanced_uri(
+        &self,
+        uri: &str,
+        snaps: &[crate::server::tab_snapshot::TabSnapshot],
+    ) -> Option<Value> {
+        match uri {
+            FRAMES_URI => {
+                let frames = self.state.commands().list_frames(None).ok()?;
+                Some(json!({
+                    "frames": frames,
+                    "total_count": frames.len(),
+                }))
+            }
+            DIAGNOSTICS_URI => {
+                let frame_count = self.state.live_frame_count().ok()?;
+                let presentation_mode = presentation_mode_label(self.state.presentation_mode());
+                let (sandbox_granted_tier, sandbox_enforced_by) = self
+                    .state
+                    .sandbox_report()
+                    .map(sandbox_enforcement_tier)
+                    .map(|(tier, enforced)| (Some(tier.to_owned()), Some(enforced.to_owned())))
+                    .unwrap_or((None, None));
+                let summary = DiagnosticsSummary {
+                    live_tab_count: snaps.len(),
+                    frame_count,
+                    presentation_mode: presentation_mode.to_owned(),
+                    sandbox_enforced_by,
+                    sandbox_granted_tier,
+                };
+                serde_json::to_value(summary).ok()
+            }
+            EXTENSIONS_URI => {
+                let extensions = self.state.commands().list_extensions().ok()?;
+                Some(json!({
+                    "extensions": extensions,
+                    "total_count": extensions.len(),
+                }))
+            }
             _ => None,
         }
     }
@@ -346,6 +398,52 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
             "profiles": profiles,
             "total_count": profiles.len(),
         })
+    }
+}
+
+impl<A: EngineAdapter + 'static> BrowserServerState<A> {
+    /// Return live `(frame_id, FrameEntry)` pairs from the host-owned frame tree.
+    pub(crate) fn list_frame_entries(
+        &self,
+        tab_id: Option<u64>,
+    ) -> Result<Vec<(u64, FrameEntry)>, HostError> {
+        let snaps = self.list_snapshots();
+        let tree = self
+            .frame_tree
+            .lock()
+            .map_err(|_| HostError::Server("frame_tree lock poisoned".to_owned()))?;
+        let mut out = Vec::new();
+        for snap in snaps {
+            if tab_id.is_some_and(|filter| filter != snap.tab_id) {
+                continue;
+            }
+            let ids = tree.subtree_frame_ids_bounded(
+                snap.root_frame_id,
+                MAX_OBSERVE_FRAME_DEPTH,
+                MAX_OBSERVE_FRAMES,
+            );
+            if ids.is_empty() {
+                if let Some(entry) = tree.get(snap.root_frame_id) {
+                    out.push((snap.root_frame_id, *entry));
+                }
+            } else {
+                for frame_id in ids {
+                    if let Some(entry) = tree.get(frame_id) {
+                        out.push((frame_id, *entry));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return the total number of live frames tracked in the host-owned frame tree.
+    pub(crate) fn live_frame_count(&self) -> Result<usize, HostError> {
+        let tree = self
+            .frame_tree
+            .lock()
+            .map_err(|_| HostError::Server("frame_tree lock poisoned".to_owned()))?;
+        Ok(tree.len())
     }
 }
 

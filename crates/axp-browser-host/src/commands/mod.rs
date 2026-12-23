@@ -1,6 +1,7 @@
 //! Unified authoritative browser command layer shared by AXP providers,
 //! `browser.ui.*` chrome controls, and host-internal callers.
 
+mod advanced;
 mod bookmarks_history;
 mod downloads;
 mod envelope;
@@ -15,6 +16,8 @@ mod tabs;
 mod tabs_ext;
 mod windows;
 
+pub(crate) use advanced::presentation_mode_label;
+pub use advanced::{DiagnosticsSummary, ExtensionSummary, FrameSummary};
 pub use bookmarks_history::{BookmarkRemoveResult, ClearHistoryResult};
 pub use downloads::DownloadSummary;
 pub use envelope::{

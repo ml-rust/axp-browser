@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use axp_browser_proto::{
     BROWSER_ACT, BROWSER_BATCH, BROWSER_BOOKMARKS, BROWSER_CAPTURE, BROWSER_CLOSE, BROWSER_CONTROL,
-    BROWSER_COOKIES, BROWSER_DOWNLOADS, BROWSER_FIND, BROWSER_HISTORY, BROWSER_NAVIGATE,
-    BROWSER_OBSERVE, BROWSER_OPEN, BROWSER_PERMISSIONS, BROWSER_PROFILES, BROWSER_QUERY,
-    BROWSER_SETTINGS, BROWSER_TABS, BROWSER_TRANSFER, BROWSER_UI_CHROME_CONTROL_INVOKE,
-    BROWSER_UI_CHROME_CONTROLS_LIST, BROWSER_UI_MENU_INVOKE, BROWSER_UI_MENU_LIST,
-    BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO, BROWSER_WAIT, BROWSER_WINDOWS,
+    BROWSER_COOKIES, BROWSER_DEVTOOLS, BROWSER_DIAGNOSTICS, BROWSER_DOWNLOADS, BROWSER_EXTENSIONS,
+    BROWSER_FIND, BROWSER_FRAMES, BROWSER_HISTORY, BROWSER_NAVIGATE, BROWSER_OBSERVE, BROWSER_OPEN,
+    BROWSER_PERMISSIONS, BROWSER_PROFILES, BROWSER_QUERY, BROWSER_SETTINGS, BROWSER_TABS,
+    BROWSER_TRANSFER, BROWSER_UI_CHROME_CONTROL_INVOKE, BROWSER_UI_CHROME_CONTROLS_LIST,
+    BROWSER_UI_MENU_INVOKE, BROWSER_UI_MENU_LIST, BROWSER_UI_SHORTCUT_INVOKE, BROWSER_UNDO,
+    BROWSER_WAIT, BROWSER_WINDOWS,
 };
 use axp_core::{
     CancellationToken, CapabilitySet, Error as AxpError, InProcessOutput, InvocationContext,
@@ -17,6 +18,9 @@ use serde_json::Value;
 
 use crate::adapter::EngineAdapter;
 use crate::error::HostError;
+use crate::server::provider::advanced::{
+    handle_devtools, handle_diagnostics, handle_extensions, handle_frames,
+};
 use crate::server::provider::batch::handle_batch;
 use crate::server::provider::capture::handle_capture;
 use crate::server::provider::control_transfer::{handle_control, handle_transfer};
@@ -78,7 +82,7 @@ pub async fn dispatch_browser_capability<A: EngineAdapter + 'static>(
         BROWSER_UI_SHORTCUT_INVOKE => handle_shortcut_invoke(state, params).await,
         BROWSER_UI_MENU_LIST => handle_menu_list(state, params).await,
         BROWSER_UI_MENU_INVOKE => handle_menu_invoke(state, params).await,
-        other => dispatch_priority1_capability(state, other, params)
+        other => dispatch_extended_capability(state, other, params)
             .await
             .ok_or_else(|| {
                 HostError::InvalidParams(format!("unsupported browser capability `{other}`"))
@@ -88,6 +92,17 @@ pub async fn dispatch_browser_capability<A: EngineAdapter + 'static>(
     output.result.ok_or_else(|| {
         HostError::Server(format!("capability `{capability}` returned empty output"))
     })
+}
+
+async fn dispatch_extended_capability<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+    capability: &str,
+    params: &Value,
+) -> Option<Result<InProcessOutput, AxpError>> {
+    if let Some(res) = dispatch_priority1_capability(state, capability, params).await {
+        return Some(res);
+    }
+    dispatch_advanced_capability(state, capability, params).await
 }
 
 async fn dispatch_priority1_capability<A: EngineAdapter + 'static>(
@@ -103,6 +118,20 @@ async fn dispatch_priority1_capability<A: EngineAdapter + 'static>(
         BROWSER_PERMISSIONS => Some(handle_permissions(state, params).await),
         BROWSER_PROFILES => Some(handle_profiles(state, params).await),
         BROWSER_SETTINGS => Some(handle_settings(state, params).await),
+        _ => None,
+    }
+}
+
+async fn dispatch_advanced_capability<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+    capability: &str,
+    params: &Value,
+) -> Option<Result<InProcessOutput, AxpError>> {
+    match capability {
+        BROWSER_FRAMES => Some(handle_frames(state, params).await),
+        BROWSER_DEVTOOLS => Some(handle_devtools(state, params).await),
+        BROWSER_DIAGNOSTICS => Some(handle_diagnostics(state, params).await),
+        BROWSER_EXTENSIONS => Some(handle_extensions(state, params).await),
         _ => None,
     }
 }
