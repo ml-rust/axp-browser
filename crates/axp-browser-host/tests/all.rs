@@ -11,8 +11,10 @@ use axp_browser_ipc::{
 use axp_browser_present::PresentationMode;
 use axp_browser_proto::ControlOwner;
 
+mod capture_acceptance;
 mod command_layer;
 mod containment;
+mod w01_lifecycle;
 
 #[test]
 fn host_control_and_frame_tree_smoke() -> Result<(), HostError> {

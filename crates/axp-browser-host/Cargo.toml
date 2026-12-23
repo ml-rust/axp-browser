@@ -20,6 +20,7 @@ webrtc = ["axp-browser-present/webrtc"]
 
 [dependencies]
 axp-browser-ai = { workspace = true, optional = true }
+axp-browser-compositor = { workspace = true }
 axp-browser-ext = { workspace = true, optional = true }
 axp-browser-ipc = { workspace = true }
 axp-browser-net = { workspace = true }

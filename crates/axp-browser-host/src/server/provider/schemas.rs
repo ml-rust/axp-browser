@@ -510,6 +510,7 @@ fn register_capture<A: EngineAdapter + 'static>(
             "scale": { "type": "number", "minimum": 0.25, "maximum": 4.0 },
             "max_side": { "type": "integer", "minimum": 1, "maximum": 2048 },
             "target_ref": { "type": "string" },
+            "target": { "type": "string", "enum": ["viewport", "chrome", "window"] },
             "region": {
                 "type": "object",
                 "properties": {
@@ -528,7 +529,7 @@ fn register_capture<A: EngineAdapter + 'static>(
     builder.capability_with_meta(
         BROWSER_CAPTURE,
         "Capture a redacted, bounded PNG visual snapshot and digest for an open tab.",
-        "browser.capture(tab_id: integer, expected_viewport_rev?: integer, scale?: number, max_side?: integer, region?: object, target_ref?: string): object",
+        "browser.capture(tab_id: integer, expected_viewport_rev?: integer, scale?: number, max_side?: integer, region?: object, target_ref?: string, target?: string): object",
         schema,
         None,
         Some(read_only_ann()),

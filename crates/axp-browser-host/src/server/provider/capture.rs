@@ -1,6 +1,7 @@
 //! Handler for `browser.capture`: mandatory full-frame split masking, optional
 //! `region`/`target_ref` crop, deterministic `max_side` downscale, and bounded PNG output.
 
+use axp_browser_compositor::{CompositorFrameInput, WebPaneSurface, composite_frame};
 use axp_browser_ipc::WireObservation;
 use axp_browser_net::sha256_hex;
 use axp_browser_present::{
@@ -24,6 +25,13 @@ use crate::server::state::{BrowserServerState, TabRecord};
 
 const MAX_OBSERVE_NODES_FOR_TARGET_CROP: u32 = 4_096;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestedCaptureTarget {
+    Viewport,
+    Chrome,
+    Window,
+}
+
 struct CaptureParams {
     tab_id: u64,
     expected_viewport_rev: Option<u64>,
@@ -31,6 +39,7 @@ struct CaptureParams {
     max_side: u32,
     region: Option<DamageRect>,
     target_ref: Option<String>,
+    target: RequestedCaptureTarget,
 }
 
 /// Handle `browser.capture` with full-frame redaction before crop, downscale, hash, or encode.
@@ -41,48 +50,18 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
     let req = parse_capture_params(params)?;
     let tab = state.get_tab(req.tab_id).await.map_err(map_host_err)?;
     check_capture_policy(state, &tab, req.tab_id)?;
+    let _capture_permit = state
+        .capture_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| exec_failed("capture semaphore closed"))?;
 
     let mut barrier = open_capture_barrier(req.expected_viewport_rev, tab.viewport_rev)?;
     let (max_width, max_height) = scaled_canvas_bounds(req.scale);
     validate_canvas_budget(max_width, max_height).map_err(exec_failed)?;
 
-    let captured = state
-        .adapter()
-        .capture(tab.root_frame_id, max_width, max_height)
-        .await
-        .map_err(map_host_err)?;
-    barrier.frame_ready(tab.viewport_rev).map_err(exec_failed)?;
-
-    let expected_bytes =
-        validate_canvas_budget(captured.width, captured.height).map_err(exec_failed)?;
-    if captured.rgba.len() as u64 != expected_bytes {
-        return Err(AxpError::ExecutionFailed {
-            reason: format!(
-                "capture buffer size mismatch: expected {expected_bytes} bytes, got {}",
-                captured.rgba.len()
-            ),
-        });
-    }
-
-    // Security invariant: mask all sensitive rects on the FULL captured frame BEFORE
-    // any crop, downscale, digest calculation, or PNG encoding.
-    let sensitive_rects: Vec<SensitiveRect> = captured
-        .sensitive_rects
-        .iter()
-        .map(|r| SensitiveRect {
-            rect: DamageRect {
-                x: r.x,
-                y: r.y,
-                width: r.width,
-                height: r.height,
-            },
-            reason: SensitiveReason::HostPolicyRule,
-        })
-        .collect();
-    let mut rgba = captured.rgba;
-    let redacted_regions =
-        mask_rgba_for_agent(captured.width, captured.height, &mut rgba, &sensitive_rects)
-            .map_err(exec_failed)?;
+    let (frame_w, frame_h, mut rgba, redacted_regions) =
+        capture_surface(state, &tab, req.target, max_width, max_height, &mut barrier).await?;
 
     let eff_scale_x = f64::from(max_width) / f64::from(DEFAULT_VIEWPORT_WIDTH);
     let eff_scale_y = f64::from(max_height) / f64::from(DEFAULT_VIEWPORT_HEIGHT);
@@ -94,8 +73,8 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
                 ref_hex,
                 eff_scale_x,
                 eff_scale_y,
-                captured.width,
-                captured.height,
+                frame_w,
+                frame_h,
             )
             .await?,
         ),
@@ -108,7 +87,7 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
         }
     };
 
-    let (mut width, mut height) = (captured.width, captured.height);
+    let (mut width, mut height) = (frame_w, frame_h);
     if let Some(region) = crop_rect {
         let (cw, ch, cropped) = crop_rgba(width, height, &rgba, region)
             .map_err(|err| invalid_params(err.to_string()))?;
@@ -131,6 +110,122 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
         scaled.as_ref(),
         redacted_regions,
     )
+}
+
+async fn capture_surface<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    target: RequestedCaptureTarget,
+    max_width: u32,
+    max_height: u32,
+    barrier: &mut CaptureBarrier,
+) -> Result<(u32, u32, Vec<u8>, usize), AxpError> {
+    match target {
+        RequestedCaptureTarget::Viewport => {
+            let (width, height, rgba, redacted) =
+                capture_masked_tab_rgba(state, tab, max_width, max_height).await?;
+            barrier.frame_ready(tab.viewport_rev).map_err(exec_failed)?;
+            Ok((width, height, rgba, redacted))
+        }
+        RequestedCaptureTarget::Chrome | RequestedCaptureTarget::Window => {
+            let (web_panes, mut redacted) = if target == RequestedCaptureTarget::Window {
+                let (pw, ph, rgba, pane_redacted) =
+                    capture_masked_tab_rgba(state, tab, max_width, max_height).await?;
+                (
+                    vec![WebPaneSurface {
+                        tab_id: tab.tab_id,
+                        width: pw,
+                        height: ph,
+                        rgba,
+                    }],
+                    pane_redacted,
+                )
+            } else {
+                (Vec::new(), 0)
+            };
+            barrier.frame_ready(tab.viewport_rev).map_err(exec_failed)?;
+
+            let live_tabs = state.list_snapshots();
+            let active_tab_id = state.active_tab_id(tab.window_id).or(Some(tab.tab_id));
+            let (layout_input, (win_w, win_h)) = state
+                .with_ui_state(|ui| {
+                    (
+                        ui.layout_input_with_tabs(&live_tabs, active_tab_id),
+                        ui.viewport(),
+                    )
+                })
+                .map_err(map_host_err)?;
+
+            let mut composited = composite_frame(&CompositorFrameInput {
+                width: win_w,
+                height: win_h,
+                layout_input: &layout_input,
+                web_panes: &web_panes,
+                overlays: &[],
+                frame_rev: tab.viewport_rev,
+            })
+            .map_err(exec_failed)?;
+
+            // Security invariant: always pass the FULL composited frame through
+            // mask_rgba_for_agent BEFORE any crop, downscale, digest, or PNG encode.
+            redacted += mask_rgba_for_agent(
+                composited.width,
+                composited.height,
+                &mut composited.rgba,
+                &[],
+            )
+            .map_err(exec_failed)?;
+            Ok((
+                composited.width,
+                composited.height,
+                composited.rgba,
+                redacted,
+            ))
+        }
+    }
+}
+
+async fn capture_masked_tab_rgba<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    max_width: u32,
+    max_height: u32,
+) -> Result<(u32, u32, Vec<u8>, usize), AxpError> {
+    let captured = state
+        .adapter()
+        .capture(tab.root_frame_id, max_width, max_height)
+        .await
+        .map_err(map_host_err)?;
+
+    let expected_bytes =
+        validate_canvas_budget(captured.width, captured.height).map_err(exec_failed)?;
+    if captured.rgba.len() as u64 != expected_bytes {
+        return Err(AxpError::ExecutionFailed {
+            reason: format!(
+                "capture buffer size mismatch: expected {expected_bytes} bytes, got {}",
+                captured.rgba.len()
+            ),
+        });
+    }
+
+    let sensitive_rects: Vec<SensitiveRect> = captured
+        .sensitive_rects
+        .iter()
+        .map(|r| SensitiveRect {
+            rect: DamageRect {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+            },
+            reason: SensitiveReason::HostPolicyRule,
+        })
+        .collect();
+    let mut rgba = captured.rgba;
+    let redacted_regions =
+        mask_rgba_for_agent(captured.width, captured.height, &mut rgba, &sensitive_rects)
+            .map_err(exec_failed)?;
+    Ok((captured.width, captured.height, rgba, redacted_regions))
 }
 
 fn store_capture_artifact<A: EngineAdapter + 'static>(
@@ -225,6 +320,16 @@ fn parse_capture_params(params: &Value) -> Result<CaptureParams, AxpError> {
             "fields `region` and `target_ref` are mutually exclusive",
         ));
     }
+    let target = match optional_str(params, "target")? {
+        None | Some("viewport") => RequestedCaptureTarget::Viewport,
+        Some("chrome") => RequestedCaptureTarget::Chrome,
+        Some("window") => RequestedCaptureTarget::Window,
+        Some(other) => {
+            return Err(invalid_params(format!(
+                "unsupported capture target `{other}`; expected viewport, chrome, or window"
+            )));
+        }
+    };
     Ok(CaptureParams {
         tab_id,
         expected_viewport_rev,
@@ -232,6 +337,7 @@ fn parse_capture_params(params: &Value) -> Result<CaptureParams, AxpError> {
         max_side,
         region,
         target_ref,
+        target,
     })
 }
 

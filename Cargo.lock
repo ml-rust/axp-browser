@@ -371,6 +371,7 @@ name = "axp-browser-host"
 version = "0.1.0"
 dependencies = [
  "axp-browser-ai",
+ "axp-browser-compositor",
  "axp-browser-ext",
  "axp-browser-ipc",
  "axp-browser-net",

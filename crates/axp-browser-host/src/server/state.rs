@@ -12,13 +12,13 @@ use axp_browser_proto::{
 use axp_browser_sandbox::SandboxReport;
 use axp_browser_store::{BrowserStore, UndoEntry};
 use axp_core::{ArtifactStore, HostStateStore};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use zeroize::Zeroize;
 
 use crate::activation::UserActivationState;
 use crate::adapter::EngineAdapter;
 use crate::cache::ObservationCache;
-use crate::commands::{BrowserCommandService, CommandIdempotencyStore};
+use crate::commands::{BrowserCommandService, CommandIdempotencyStore, PresentationMode};
 use crate::control::{ControlArbiter, TabInFlightTracker};
 use crate::error::HostError;
 use crate::frame_tree::{FrameEntry, FrameTree, RectF32};
@@ -32,6 +32,9 @@ use crate::security_policy::ChildProcessSecurityPolicy;
 use crate::server::refs::{encode_hex, validate_profile_id};
 use crate::server::subsystems::HostSubsystems;
 use crate::server::tab_snapshot::TabSnapshot;
+
+/// Maximum number of concurrent `browser.capture` operations allowed per host instance.
+pub(crate) const MAX_CONCURRENT_CAPTURES: usize = 4;
 
 /// Mutable server-side record for a single open browser tab.
 #[derive(Debug, Clone)]
@@ -103,6 +106,9 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     pub(super) approved_uploads: StdMutex<crate::server::approved_uploads::ApprovedUploadStore>,
     pub(crate) tab_history: StdMutex<crate::server::tab_history::TabHistoryStore>,
     ui_state: StdMutex<crate::server::ui_state::HostUiState>,
+    presentation_mode: StdMutex<PresentationMode>,
+    presentation_token: StdMutex<Option<String>>,
+    capture_semaphore: Arc<Semaphore>,
 }
 
 impl<A: EngineAdapter + 'static> BrowserServerState<A> {
@@ -197,6 +203,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             ),
             tab_history: StdMutex::new(crate::server::tab_history::TabHistoryStore::default()),
             ui_state: StdMutex::new(crate::server::ui_state::HostUiState::default()),
+            presentation_mode: StdMutex::new(PresentationMode::HeadlessVirtual),
+            presentation_token: StdMutex::new(None),
+            capture_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CAPTURES)),
         })
     }
 
@@ -214,6 +223,40 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             .ok()?
             .get(&window_id)
             .copied()
+    }
+
+    /// Return the current host [`PresentationMode`].
+    #[must_use]
+    pub fn presentation_mode(&self) -> PresentationMode {
+        self.presentation_mode
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or(PresentationMode::HeadlessVirtual)
+    }
+
+    /// Update the active [`PresentationMode`] and optional surface attach token.
+    pub(crate) fn set_presentation_state(
+        &self,
+        mode: PresentationMode,
+        token: Option<String>,
+    ) -> Result<(), HostError> {
+        let mut mode_guard = self
+            .presentation_mode
+            .lock()
+            .map_err(|_| HostError::Server("presentation_mode lock poisoned".to_owned()))?;
+        let mut token_guard = self
+            .presentation_token
+            .lock()
+            .map_err(|_| HostError::Server("presentation_token lock poisoned".to_owned()))?;
+        *mode_guard = mode;
+        *token_guard = token;
+        Ok(())
+    }
+
+    /// Borrow the concurrency limiter governing `browser.capture` executions.
+    #[must_use]
+    pub(crate) fn capture_semaphore(&self) -> &Arc<Semaphore> {
+        &self.capture_semaphore
     }
 
     /// Update the measured logical viewport dimensions and window attachment state.
@@ -458,34 +501,38 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             .lock()
             .map_err(|_| HostError::Server("security_policy lock poisoned".to_owned()))?;
 
-        frame_tree.upsert(
-            root_frame_id,
-            FrameEntry {
-                tab_id,
-                parent_frame_id: None,
-                renderer_pid: std::process::id(),
-                origin_id,
-                document_epoch,
-                surface_id: None,
-                parent_clip_rect: RectF32 {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1280.0,
-                    height: 720.0,
-                },
-                transform_2d: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                z_order: 0,
-                visible: true,
+        let entry = FrameEntry {
+            tab_id,
+            parent_frame_id: None,
+            renderer_pid: std::process::id(),
+            origin_id,
+            document_epoch,
+            surface_id: None,
+            parent_clip_rect: RectF32 {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0,
             },
-        );
+            transform_2d: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            z_order: 0,
+            visible: true,
+        };
+        frame_tree.upsert(root_frame_id, entry);
 
-        let outcome = pool.navigate_tab(
+        let mut outcome = pool.navigate_tab(
             tab_id,
             root_frame_id,
             key.clone(),
             &mut frame_tree,
             &mut openers,
         )?;
+        // `pool.navigate_tab` bumps `frame_tree`'s epoch on process swap, but the caller
+        // already supplies the authoritative epoch from `EngineAdapter::navigate`/`open_url`.
+        if outcome.document_epoch != document_epoch {
+            frame_tree.upsert(root_frame_id, entry);
+            outcome.document_epoch = document_epoch;
+        }
 
         if policy.site_instance(outcome.active_slot) != Some(&key) {
             policy.bind_process(outcome.active_slot, key);

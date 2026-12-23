@@ -80,9 +80,10 @@ pub use cli_bridge::{
     sync_status,
 };
 pub use commands::{
-    ActorContext, BrowserCommandService, COMMAND_IDEMPOTENCY_CAPACITY, CloseTabResult,
-    CommandIdempotencyStore, ExecOptions, NavCommandResult, OPERATION_REGISTRY, OperationSpec,
-    TabCommandResult, find_operation_spec,
+    ActorContext, AttachPresentationResult, BrowserCommandService, COMMAND_IDEMPOTENCY_CAPACITY,
+    CloseTabResult, CommandIdempotencyStore, DetachPresentationResult, ExecOptions,
+    NavCommandResult, OPERATION_REGISTRY, OperationSpec, PresentationMode, TabCommandResult,
+    find_operation_spec,
 };
 pub use compat_sidecar::{CompatSidecarAdapter, CompatSidecarConfig};
 pub use control::{
