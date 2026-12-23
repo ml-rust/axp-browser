@@ -571,9 +571,8 @@ dependencies = [
 
 [[package]]
 name = "axp-core"
-version = "0.11.0-beta.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f18c982a91f8cef2d18c62e1a72d34c4b990f5551eab781baccfb5126a2ff8b"
+version = "0.11.0"
+source = "git+https://github.com/ml-rust/axp.git?rev=8aa5b935f462aa035a087c2d3190e34afcd11f29#8aa5b935f462aa035a087c2d3190e34afcd11f29"
 dependencies = [
  "axp-proto",
  "axp-sandbox",
@@ -593,9 +592,8 @@ dependencies = [
 
 [[package]]
 name = "axp-proto"
-version = "1.0.0-beta.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7f0c79cc97d5603c7e0d693df11693773163933bb513dd304ce5b0ee2150343"
+version = "1.0.0"
+source = "git+https://github.com/ml-rust/axp.git?rev=8aa5b935f462aa035a087c2d3190e34afcd11f29#8aa5b935f462aa035a087c2d3190e34afcd11f29"
 dependencies = [
  "serde",
  "serde_json",
@@ -603,9 +601,8 @@ dependencies = [
 
 [[package]]
 name = "axp-sandbox"
-version = "0.11.0-beta.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8536df4723381c71f045f589cb260c2f19afdc125c03673ffcbbe42c7aff2b36"
+version = "0.11.0"
+source = "git+https://github.com/ml-rust/axp.git?rev=8aa5b935f462aa035a087c2d3190e34afcd11f29#8aa5b935f462aa035a087c2d3190e34afcd11f29"
 dependencies = [
  "axp-proto",
  "crc32fast",
@@ -623,9 +620,8 @@ dependencies = [
 
 [[package]]
 name = "axp-transport"
-version = "0.11.0-beta.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a0d7091018c6493460a280e36680be105bcb7271ef9bcbf59ffb0bce3f08af6"
+version = "0.11.0"
+source = "git+https://github.com/ml-rust/axp.git?rev=8aa5b935f462aa035a087c2d3190e34afcd11f29#8aa5b935f462aa035a087c2d3190e34afcd11f29"
 dependencies = [
  "async-stream",
  "axp-core",
@@ -1632,7 +1628,7 @@ dependencies = [
 [[package]]
 name = "ecmar"
 version = "0.1.0"
-source = "git+https://github.com/ml-rust/ecmar.git?rev=c600f25#c600f25331fc7c7d64198243bd9bb83181207cb5"
+source = "git+https://github.com/ml-rust/ecmar.git?rev=6c88438#6c88438d22b1e1ff09f27487b1fe649f3302208b"
 dependencies = [
  "cranelift-codegen 0.137.5",
  "cranelift-frontend 0.137.5",

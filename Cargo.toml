@@ -15,9 +15,9 @@ categories = ["web-programming", "development-tools", "api-bindings"]
 
 [workspace.dependencies]
 # AXP ecosystem (stable v1.0 contract, zero preview features in browser-proto)
-axp-core = { version = "0.11.0-beta.6", default-features = false }
-axp-proto = { version = "1.0.0-beta.6", default-features = false }
-axp-transport = { version = "0.11.0-beta.6", default-features = false }
+axp-core = { git = "https://github.com/ml-rust/axp.git", rev = "8aa5b935f462aa035a087c2d3190e34afcd11f29", default-features = false }
+axp-proto = { git = "https://github.com/ml-rust/axp.git", rev = "8aa5b935f462aa035a087c2d3190e34afcd11f29", default-features = false }
+axp-transport = { git = "https://github.com/ml-rust/axp.git", rev = "8aa5b935f462aa035a087c2d3190e34afcd11f29", default-features = false }
 
 # ml-rust ecosystem (pinned git commits for upstream integration testing prior to crates.io release)
 containr = { git = "https://github.com/ml-rust/containr.git", rev = "2fd9b83", default-features = false, features = ["mp4", "mkv", "hls", "dash"] }
@@ -26,7 +26,7 @@ voxr = { git = "https://github.com/ml-rust/voxr.git", rev = "c787e35", default-f
 sandboxr = { git = "https://github.com/ml-rust/sandboxr.git", rev = "efef8ca", default-features = false, features = ["all-os"] }
 rendr = { git = "https://github.com/ml-rust/rendr.git", rev = "f4fdcb4", default-features = false, features = ["wgpu"] }
 rtcr = { git = "https://github.com/ml-rust/rtcr.git", rev = "a816de7", default-features = false }
-ecmar = { git = "https://github.com/ml-rust/ecmar.git", rev = "c600f25", default-features = false, features = ["jit"] }
+ecmar = { git = "https://github.com/ml-rust/ecmar.git", rev = "6c88438", default-features = false, features = ["jit"] }
 
 # External dependencies
 accesskit = "0.25.2"
