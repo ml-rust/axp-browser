@@ -16,7 +16,7 @@ use crate::js::dom_extras::{
     evict_doc_dataset_proxies, evict_doc_media_queries, evict_doc_style_proxies,
     invalidate_computed_style_cache,
 };
-use crate::js::ecmar_rt::{evict_wrappers_where, get_prop, get_vm_data, js_undef, set_vm_data};
+use crate::js::ecmar_rt::{evict_wrappers_where, get_prop, get_vm_data, set_vm_data};
 use crate::js::events::remove_doc_listeners;
 use crate::js::fetch_api::cancel_doc_fetches;
 use crate::js::focus_forms::{
@@ -530,7 +530,9 @@ pub(crate) struct SavedWindowGlobals {
 fn restore_global(vm: &mut Vm, key: &str, prev: Option<JsValue>) {
     match prev {
         Some(val) => vm.set_global(key.to_owned(), val),
-        None if vm.get_global(key).is_some() => vm.set_global(key.to_owned(), js_undef()),
+        None if vm.get_global(key).is_some() => {
+            vm.remove_global(key);
+        }
         None => {}
     }
 }
