@@ -35,7 +35,7 @@ use crate::permissions::SitePermissionBroker;
 use crate::process_pool::{
     CoopCoepGroup, ProcessSwapOutcome, SiteInstanceKey, SiteProcessPool, origin_from_url,
 };
-use crate::profile_registry::{ProfileRegistry, create_dir_0700, default_transfer_root};
+use crate::profile_registry::{ProfileRegistry, TempDirGuard, create_dir_0700, open_transfer_root};
 use crate::receipts::ReceiptLedger;
 use crate::security_policy::ChildProcessSecurityPolicy;
 use crate::server::refs::{encode_hex, validate_profile_id};
@@ -127,6 +127,8 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     sandbox_report: Option<SandboxReport>,
     transfer_broker: Arc<Mutex<TransferBroker>>,
     upload_root: PathBuf,
+    /// Removes the transfer directory if this server made a temporary one.
+    _temp_transfers: Option<TempDirGuard>,
     pub(super) activation: StdMutex<UserActivationState>,
     pub(super) observation_cache: StdMutex<ObservationCache>,
     pub(super) frame_tree: StdMutex<FrameTree>,
@@ -204,13 +206,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         }
         let session_key = SessionKey::from_bytes(key_bytes);
         key_bytes.zeroize();
-        let transfer_dir = match options.transfer_root {
-            Some(root) => {
-                create_dir_0700(&root)?;
-                root
-            }
-            None => default_transfer_root()?,
-        };
+        let (transfer_dir, temp_transfers) = open_transfer_root(options.transfer_root)?;
         let upload_root = transfer_dir.join("uploads");
         create_dir_0700(&upload_root)?;
         let download_dir = transfer_dir.join("downloads");
@@ -245,6 +241,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             sandbox_report: options.sandbox_report,
             transfer_broker: Arc::new(Mutex::new(transfer_broker)),
             upload_root,
+            _temp_transfers: temp_transfers,
             activation: StdMutex::new(UserActivationState::new()),
             observation_cache: StdMutex::new(ObservationCache::new()),
             frame_tree: StdMutex::new(FrameTree::default()),

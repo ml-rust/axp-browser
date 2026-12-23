@@ -19,5 +19,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- `axp-browser serve` now stops cleanly on `SIGTERM`, as it does on Ctrl+C, and removes its temporary directories when it stops.
 - Raised minimum supported Rust version to `1.89`.
 - Rewrote project documentation for public readability and accurate CLI usage.

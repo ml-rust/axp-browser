@@ -18,7 +18,7 @@ use crate::adapter::EngineAdapter;
 use crate::error::HostError;
 use crate::server::provider::{BROWSER_CAPABILITIES, build_browser_provider};
 use crate::server::state::{BrowserServerOptions, BrowserServerState};
-use crate::server::state_provider::BrowserStateProvider;
+use crate::server::state_provider::RegisteredStateProvider;
 
 /// Least-privilege capability list granted by default to MCP edge auto-sessions.
 ///
@@ -60,7 +60,7 @@ pub fn build_browser_runtime_with_options<A: EngineAdapter + 'static>(
         .map_err(|err| HostError::Server(err.to_string()))?;
     runtime.state().register_provider(
         "browser",
-        Arc::new(BrowserStateProvider::new(Arc::clone(&state))),
+        Arc::new(RegisteredStateProvider(Arc::downgrade(&state))),
     );
     Ok((runtime, state))
 }

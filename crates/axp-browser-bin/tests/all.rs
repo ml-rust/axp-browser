@@ -433,6 +433,76 @@ async fn spawn_multiprocess_daemon() -> TestResult<(DaemonGuard, PathBuf)> {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+async fn serve_leaves_no_temporary_files_when_stopped_by_a_signal() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let page = "<!doctype html><p>open while the server stops</p>";
+    let (url, shutdown_tx, server_task) = spawn_html_server(page, "/stop").await?;
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    for (run, (signal, mode)) in [
+        ("-TERM", Some("--multiprocess")),
+        ("-INT", Some("--multiprocess")),
+        ("-TERM", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = std::env::temp_dir().join(format!("axp-stop-{nonce}-{run}"));
+        let temp = dir.join("tmp");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&temp)?;
+        let socket_path = dir.join("axp.sock");
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_axp-browser"))
+            .args(["serve", "--allow-loopback", "--unsafe-disable-grants"])
+            .args(mode)
+            .arg("--socket")
+            .arg(&socket_path)
+            .env("TMPDIR", &temp)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let mut guard = DaemonGuard { child, dir };
+        for _ in 0..200 {
+            if UnixStream::connect(&socket_path).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (sid, token) = open_v1_session(&socket_path).await?;
+        let args = json!({ "url": url });
+        let opened = run_cap_job(&socket_path, &sid, &token, "browser.open", args).await?;
+        assert_eq!(opened["status"], "exited", "browser.open failed: {opened}");
+        assert_ne!(std::fs::read_dir(&temp)?.count(), 0);
+
+        let pid = guard.child.id().to_string();
+        std::process::Command::new("kill")
+            .args([signal, &pid])
+            .status()?;
+        let mut stopped = None;
+        for _ in 0..400 {
+            stopped = guard.child.try_wait()?;
+            if stopped.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let status = stopped.ok_or("the server did not stop within 10 seconds")?;
+        let left: Vec<_> = std::fs::read_dir(&temp)?
+            .filter_map(|entry| Some(entry.ok()?.file_name()))
+            .collect();
+        assert!(left.is_empty(), "{signal} {mode:?} left {left:?}");
+        assert!(status.success(), "{signal} {mode:?} ended with {status}");
+    }
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 async fn serve_multiprocess_daemon_handles_full_axp_v1_sequence() -> TestResult {
     let html = r#"<!doctype html>
 <html>
