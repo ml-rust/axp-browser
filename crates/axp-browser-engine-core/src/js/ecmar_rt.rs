@@ -620,11 +620,18 @@ pub fn rejected_promise_reason(vm: &Vm, val: JsValue) -> Option<String> {
 pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmConfig {
     let watchdog_fn =
         watchdog.map(|timer| -> Box<dyn Fn() -> bool> { Box::new(move || timer.check().is_err()) });
-    let max_heap_bytes = if limits.max_loop_iterations > JsLimits::default().max_loop_iterations {
+    let is_page_vm = limits.max_loop_iterations > JsLimits::default().max_loop_iterations;
+    let max_heap_bytes = if is_page_vm {
         1024 * 1024 * 1024
     } else {
         64 * 1024 * 1024
     };
+    let max_jit_code_bytes = if is_page_vm {
+        192 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
+    let max_script_cache_bytes = is_page_vm.then_some(256 * 1024 * 1024);
     VmConfig {
         fuel: limits.max_loop_iterations,
         max_call_depth: limits.max_recursion_depth,
@@ -632,7 +639,8 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
         hot_threshold: 4_096,
         jit_loop_free_threshold: 16_384,
         sync_tier2_budget_ns_per_sec: 0,
-        max_jit_code_bytes: 64 * 1024 * 1024,
+        max_jit_code_bytes,
+        max_script_cache_bytes,
         watchdog: watchdog_fn,
         ..VmConfig::default()
     }
