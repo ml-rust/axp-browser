@@ -19,7 +19,7 @@ use crate::js::fetch_api::decode_data_url;
 use crate::js::http_cache::FetchCacheMode;
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::js::web_apis::{TimerEntry, push_host_timer};
-use crate::js::web_std::{deserialize_value, serialize_for_transfer};
+use crate::js::web_std::{deserialize_value, serialize_for_transfer_with_ports};
 
 use super::runtime::{
     MAX_WORKER_SCRIPT_BYTES, WorkerEventPayload, WorkerOutbox, build_worker_realm,
@@ -619,7 +619,7 @@ fn worker_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         .map(|d| Rc::clone(&d.inner))
         .ok_or_else(|| type_error("invalid Worker receiver"))?;
     let transfer = extract_transfer_arg(vm, arg(args, 1))?;
-    let msg = serialize_for_transfer(vm, arg(args, 0), transfer)?;
+    let msg = serialize_for_transfer_with_ports(vm, arg(args, 0), transfer)?.payload;
     let pending = {
         let Ok(mut inner) = inner_rc.try_borrow_mut() else {
             return Err(type_error("Worker re-entrancy error"));

@@ -116,9 +116,8 @@ impl EngineFrameTree {
     ) -> (u64, u32) {
         if let Some(&existing_frame_id) = self.by_parent_slot.get(&(parent_doc_id, iframe_slot))
             && let Some(node) = self.nodes.get(&existing_frame_id)
-            && let Some(doc_id) = node.doc_id
         {
-            return (existing_frame_id, doc_id);
+            return (existing_frame_id, node.doc_id.unwrap_or(iframe_slot));
         }
 
         let doc_id = if parent_doc_id.is_none() {
@@ -286,12 +285,20 @@ impl EngineFrameTree {
                 node.doc_id = None;
             }
         }
+        let mut by_parent_slot = HashMap::new();
+        for (&fid, node) in &nodes {
+            if let (Some(pid), Some(slot)) = (node.parent, node.iframe_slot)
+                && let Some(&parent_doc_id) = local_docs.get(&pid)
+            {
+                by_parent_slot.insert((parent_doc_id, slot), fid);
+            }
+        }
         Self {
             root_frame_id: self.root_frame_id,
             next_frame_id: self.next_frame_id,
             nodes,
             by_doc_id,
-            by_parent_slot: HashMap::new(),
+            by_parent_slot,
             next_nested_doc_id: self.next_nested_doc_id,
         }
     }

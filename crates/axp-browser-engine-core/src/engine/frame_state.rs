@@ -80,6 +80,7 @@ pub(super) struct FrameState {
     pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(super) frame_tree: EngineFrameTree,
     pub(super) agent_pool: super::agent_pool::AgentPool,
+    pub(super) port_table: super::port_table::MessagePortTable,
     pub(super) pending_iframes: HashMap<u32, PendingIframeLoad>,
     pub(super) initial_html: Option<String>,
     pub(super) replay_local_storage: Option<HashMap<String, String>>,
@@ -737,7 +738,11 @@ pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOut
     }
     apply_nav_outcome(frame, outcome);
     for &fid in &outcome.removed_frame_ids {
-        frame.agent_pool.detach_frame(fid);
+        if let Some(dropped_key) = frame.agent_pool.detach_frame(fid) {
+            frame
+                .port_table
+                .close_agent_ports(&super::port_table::PortOwner::ChildAgent(dropped_key));
+        }
     }
     frame
         .pending_cookie_writes

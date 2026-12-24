@@ -4,6 +4,7 @@ mod actions;
 mod actions_form;
 mod agent_nested;
 mod agent_pool;
+mod agent_ports;
 mod agent_routing;
 mod bench;
 mod bench_subresources;
@@ -21,6 +22,7 @@ mod input;
 mod ipc_loop;
 mod media_frames;
 mod navigation;
+mod port_table;
 mod renderer;
 mod repl;
 mod script_manifest;
@@ -33,5 +35,7 @@ pub(crate) use agent_pool::{
 pub use find_in_page::FindInPageResult;
 pub use frame_tree::{EngineFrameTree, FrameTreeNode, FrameTreeSnapshot};
 pub use ime::ImeTraceEvent;
+#[allow(unused_imports)]
+pub(crate) use port_table::{MessagePortTable, PortEntry, PortOwner, entangled_peer_id};
 pub use renderer::CoreRenderer;
 pub use repl::{ConsoleEvalResult, MAX_REPL_EXPR_BYTES, MAX_REPL_RESULT_BYTES};

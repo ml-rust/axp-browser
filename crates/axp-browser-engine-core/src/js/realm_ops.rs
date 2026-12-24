@@ -492,6 +492,53 @@ impl FrameJsRealm {
         }
     }
 
+    /// Deliver a cross-agent `MessagePort` message into the local port matching `port_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deliver_port_message(
+        &mut self,
+        dom: &mut SlabDom,
+        port_id: u64,
+        payload: &crate::js::web_std::SerializedValue,
+        transferred_port_ids: &[u64],
+        limits: JsLimits,
+        base_url: Option<&str>,
+        mut storage: Option<StoragePair<'_>>,
+        fetch_cache: &FetchCacheMap,
+    ) -> (JsRunOutcome, Option<CoreEngineError>) {
+        let watchdog = WatchdogTimer::new(limits);
+        let init_res = if self.realm.is_none() {
+            self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
+        } else {
+            self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)
+        };
+        if let Err(err) = init_res {
+            return (JsRunOutcome::default(), Some(err));
+        }
+        let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
+            self.restore_dom_and_storage(dom, &mut storage);
+            return (JsRunOutcome::default(), None);
+        };
+        let vm = realm.vm_mut();
+        crate::js::backend::configure_realm_limits(vm, limits);
+        let res = (|| -> Result<(), CoreEngineError> {
+            crate::js::web_std::deliver_remote_port_message(
+                vm,
+                port_id,
+                payload,
+                transferred_port_ids,
+            )
+            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            drain_mutation_observers(vm, Some(&watchdog))?;
+            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            Ok(())
+        })();
+        match self.take_turn_outcome(dom, &mut storage, 0, false) {
+            Ok(outcome) => (outcome, res.err()),
+            Err(err) => (JsRunOutcome::default(), Some(res.err().unwrap_or(err))),
+        }
+    }
+
     /// Fire the `load` event on the parent's `<iframe>` element at `(iframe_slot, generation)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fire_iframe_onload(

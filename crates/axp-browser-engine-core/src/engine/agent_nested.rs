@@ -132,7 +132,11 @@ pub(super) fn finalize_nested_agent_iframe(
     }
 
     if !opaque_origin && child_origin == top_origin {
-        frame.agent_pool.detach_frame(child_frame_id);
+        if let Some(dropped_key) = frame.agent_pool.detach_frame(child_frame_id) {
+            frame
+                .port_table
+                .close_agent_ports(&super::port_table::PortOwner::ChildAgent(dropped_key));
+        }
         frame
             .frame_tree
             .attach_local_doc(child_frame_id, local_doc_id);

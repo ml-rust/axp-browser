@@ -1,16 +1,20 @@
 //! Cross-origin agent routing, message delivery, ticking, and nested iframe discovery.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(super) use super::agent_nested::{
     collect_agent_iframe_hints, finalize_nested_agent_iframe, match_agent_iframe_slots,
 };
 use super::agent_pool::{AgentKey, CrossAgentMessage, HostedAgentDoc, OriginAgent};
+use super::agent_ports::{
+    complete_transferred_ports, deliver_port_message_to_owner, register_outbound_ports,
+};
 use super::bench_subresources::{restore_turn_state, take_turn_state};
 use super::frame_state::{
     FrameState, append_pending_fetch_hints, apply_turn_side_effects, normalized_origin,
 };
+use super::port_table::PortOwner;
 use crate::dom::{NodeKind, SlabDom};
 use crate::js::{
     ChildFrameDoc, FetchCacheMap, ImportMap, JsLimits, JsPendingFetch, JsRunOutcome, TurnState,
@@ -211,7 +215,11 @@ pub(super) fn finalize_cross_origin_iframe(
     );
 
     if !opaque_origin && child_origin == top_origin {
-        frame.agent_pool.detach_frame(child_frame_id);
+        if let Some(dropped_key) = frame.agent_pool.detach_frame(child_frame_id) {
+            frame
+                .port_table
+                .close_agent_ports(&PortOwner::ChildAgent(dropped_key));
+        }
         frame
             .frame_tree
             .attach_local_doc(child_frame_id, local_doc_id);
@@ -392,21 +400,35 @@ pub(super) fn drain_agent_messages(
                     {
                         continue;
                     }
+                    let sender_owner = frame
+                        .agent_pool
+                        .key_for_frame(source_frame_id)
+                        .cloned()
+                        .map_or(PortOwner::TopAgent, PortOwner::ChildAgent);
+                    for &pid in &port_ids {
+                        if pid != 0 {
+                            frame
+                                .port_table
+                                .ensure_registered(pid, sender_owner.clone());
+                            frame.port_table.begin_transfer(pid);
+                        }
+                    }
                     // Always stamp source origin from the engine's authoritative frame tree.
                     let auth_source_origin = frame
                         .frame_tree
                         .node(source_frame_id)
                         .map_or_else(|| "null".to_owned(), |n| n.origin.clone());
                     let target_key = frame.agent_pool.key_for_frame(target_frame_id).cloned();
-                    if let Some(key) = target_key {
+                    let child_origin = target_node.origin.clone();
+                    let child_url = target_node.url.clone();
+                    let (target_owner, forwarded) = if let Some(key) = target_key {
+                        let owner = PortOwner::ChildAgent(key.clone());
                         let parent_tree = frame.frame_tree.clone();
                         let child_limits = child_agent_limits(limits);
                         let module_sources = Arc::clone(&frame.module_sources);
                         let raf_mode = frame.js_raf_mode;
                         let farbling_seed = frame.js_farbling_seed;
-                        let child_origin = target_node.origin.clone();
-                        let child_url = target_node.url.clone();
-                        if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
+                        let forwarded = if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
                             let turn_state = take_agent_turn_state(agent, &parent_tree);
                             let (returned, outcome, err) = agent.actor.deliver_remote_message(
                                 turn_state,
@@ -415,7 +437,7 @@ pub(super) fn drain_agent_messages(
                                 auth_source_origin,
                                 target_origin,
                                 payload,
-                                port_ids,
+                                port_ids.clone(),
                                 child_limits,
                                 Some(child_url),
                                 Arc::clone(fetch_cache),
@@ -427,6 +449,11 @@ pub(super) fn drain_agent_messages(
                             if let Some(error) = err {
                                 frame.last_script_error = Some(error.to_string());
                             }
+                            let fwd = register_outbound_ports(
+                                &mut frame.port_table,
+                                &owner,
+                                &outcome.outbound_agent_messages,
+                            );
                             record_child_outcome(
                                 frame,
                                 &child_origin,
@@ -434,14 +461,19 @@ pub(super) fn drain_agent_messages(
                                 pending_fetch_meta,
                                 &mut queue,
                             );
-                        }
+                            fwd
+                        } else {
+                            HashSet::new()
+                        };
+                        (owner, forwarded)
                     } else if frame.js_actor.is_some() {
+                        let owner = PortOwner::TopAgent;
                         let url = frame.url.clone();
                         let raf_mode = frame.js_raf_mode;
                         let farbling_seed = frame.js_farbling_seed;
                         let module_sources = Arc::clone(&frame.module_sources);
                         let turn_state = take_turn_state(frame, local_storage);
-                        if let Some(actor) = frame.js_actor.as_mut() {
+                        let forwarded = if let Some(actor) = frame.js_actor.as_mut() {
                             let (returned, outcome, err) = actor.deliver_remote_message(
                                 turn_state,
                                 target_frame_id,
@@ -449,7 +481,7 @@ pub(super) fn drain_agent_messages(
                                 auth_source_origin,
                                 target_origin,
                                 payload,
-                                port_ids,
+                                port_ids.clone(),
                                 limits,
                                 Some(url),
                                 Arc::clone(fetch_cache),
@@ -462,9 +494,68 @@ pub(super) fn drain_agent_messages(
                                 frame.last_script_error = Some(error.to_string());
                             }
                             apply_turn_side_effects(frame, &outcome);
+                            let fwd = register_outbound_ports(
+                                &mut frame.port_table,
+                                &owner,
+                                &outcome.outbound_agent_messages,
+                            );
                             queue.extend(outcome.outbound_agent_messages.iter().cloned());
+                            fwd
                         } else {
                             restore_turn_state(frame, local_storage, turn_state);
+                            HashSet::new()
+                        };
+                        (owner, forwarded)
+                    } else {
+                        continue;
+                    };
+                    if !port_ids.is_empty() {
+                        complete_transferred_ports(
+                            frame,
+                            &port_ids,
+                            &target_owner,
+                            &forwarded,
+                            limits,
+                            fetch_cache,
+                            local_storage,
+                            pending_fetch_meta,
+                            &mut queue,
+                        );
+                    }
+                }
+                CrossAgentMessage::PortMessage {
+                    port_id,
+                    payload,
+                    transferred_port_ids,
+                } => {
+                    if let Some((target_owner, peer_id, msg_payload, msg_ports)) = frame
+                        .port_table
+                        .enqueue_for_peer(port_id, payload, transferred_port_ids)
+                    {
+                        let forwarded = deliver_port_message_to_owner(
+                            frame,
+                            &target_owner,
+                            peer_id,
+                            msg_payload,
+                            msg_ports.clone(),
+                            limits,
+                            fetch_cache,
+                            local_storage,
+                            pending_fetch_meta,
+                            &mut queue,
+                        );
+                        if !msg_ports.is_empty() {
+                            complete_transferred_ports(
+                                frame,
+                                &msg_ports,
+                                &target_owner,
+                                &forwarded,
+                                limits,
+                                fetch_cache,
+                                local_storage,
+                                pending_fetch_meta,
+                                &mut queue,
+                            );
                         }
                     }
                 }
@@ -528,8 +619,7 @@ pub(super) fn drain_agent_messages(
                         }
                     }
                 }
-                CrossAgentMessage::PortMessage { .. }
-                | CrossAgentMessage::Focus { .. }
+                CrossAgentMessage::Focus { .. }
                 | CrossAgentMessage::Blur { .. }
                 | CrossAgentMessage::Close { .. } => {}
             }

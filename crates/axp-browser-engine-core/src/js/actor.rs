@@ -120,6 +120,18 @@ pub(super) enum RealmCommand {
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
+    DeliverPortMessage {
+        state: TurnState,
+        port_id: u64,
+        payload: crate::js::web_std::SerializedValue,
+        transferred_port_ids: Vec<u64>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    },
     FireIframeOnload {
         state: TurnState,
         iframe_slot: u32,
@@ -196,6 +208,7 @@ impl RealmCommand {
             | Self::DispatchLifecycle { state, .. }
             | Self::RunChildIframe { state, .. }
             | Self::DeliverRemoteMessage { state, .. }
+            | Self::DeliverPortMessage { state, .. }
             | Self::FireIframeOnload { state, .. }
             | Self::TickFrame { state, .. }
             | Self::ClickSelector { state, .. }
@@ -330,7 +343,7 @@ impl JsRealmActor {
         reply
     }
 
-    fn send_or_run(&mut self, cmd: RealmCommand) -> TurnReply {
+    pub(super) fn send_or_run(&mut self, cmd: RealmCommand) -> TurnReply {
         if self.ensure_spawned().is_none() {
             return self.execute_local(cmd);
         }
@@ -596,70 +609,6 @@ impl JsRealmActor {
             fetch_cache,
             module_sources,
             import_map,
-            raf_mode,
-            farbling_seed,
-        });
-        (reply.state, reply.outcome, reply.error)
-    }
-
-    /// Deliver a cross-agent `MessageEvent` into `target_frame_id` inside this realm.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn deliver_remote_message(
-        &mut self,
-        state: TurnState,
-        target_frame_id: u64,
-        source_frame_id: u64,
-        source_origin: String,
-        target_origin: String,
-        payload: crate::js::web_std::SerializedValue,
-        port_ids: Vec<u64>,
-        limits: JsLimits,
-        base_url: Option<String>,
-        fetch_cache: Arc<FetchCacheMap>,
-        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
-        raf_mode: RafMode,
-        farbling_seed: Option<FarblingSeed>,
-    ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
-        let reply = self.send_or_run(RealmCommand::DeliverRemoteMessage {
-            state,
-            target_frame_id,
-            source_frame_id,
-            source_origin,
-            target_origin,
-            payload,
-            port_ids,
-            limits,
-            base_url,
-            fetch_cache,
-            module_sources,
-            raf_mode,
-            farbling_seed,
-        });
-        (reply.state, reply.outcome, reply.error)
-    }
-
-    /// Fire the `load` event on the parent's `<iframe>` element at `(iframe_slot, generation)`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn fire_iframe_onload(
-        &mut self,
-        state: TurnState,
-        iframe_slot: u32,
-        generation: u32,
-        limits: JsLimits,
-        base_url: Option<String>,
-        fetch_cache: Arc<FetchCacheMap>,
-        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
-        raf_mode: RafMode,
-        farbling_seed: Option<FarblingSeed>,
-    ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
-        let reply = self.send_or_run(RealmCommand::FireIframeOnload {
-            state,
-            iframe_slot,
-            generation,
-            limits,
-            base_url,
-            fetch_cache,
-            module_sources,
             raf_mode,
             farbling_seed,
         });

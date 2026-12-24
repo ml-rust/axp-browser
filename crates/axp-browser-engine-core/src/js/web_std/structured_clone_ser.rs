@@ -8,13 +8,21 @@ use crate::js::blob::BlobData;
 use crate::js::ecmar_rt::{arg, get_prop, js_str, js_undef};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 
-use super::channel::is_message_port;
+use super::channel::{is_message_port, prepare_port_for_cross_agent_transfer};
 use super::structured_clone::{
     BrandKind, SNode, SStr, SVal, SerializedValue, call_h, clone_err, detect_error_kind,
     ensure_helpers, inspect_brand, is_non_cloneable_global, parse_transfer_list, read_array_extras,
     read_own_enumerable_props, sstr_from_handle, sstr_from_key,
 };
 use super::structured_clone_direct::structured_clone_with_transfer;
+
+/// Serialized payload plus transferred `MessagePort` ids and any buffered messages drained
+/// from those ports in FIFO order.
+pub(crate) struct CrossAgentSerialized {
+    pub(crate) payload: SerializedValue,
+    pub(crate) port_ids: Vec<u64>,
+    pub(crate) buffered_port_messages: Vec<(u64, SerializedValue, Vec<u64>)>,
+}
 
 enum SerTarget {
     Root,
@@ -383,11 +391,29 @@ pub(crate) fn serialize_for_transfer(
     val: JsValue,
     transfer_val: JsValue,
 ) -> EcmaResult<SerializedValue> {
+    serialize_for_transfer_inner(vm, val, transfer_val, false).map(|s| s.payload)
+}
+
+/// Serialize `val` for cross-agent delivery, allowing and extracting transferred `MessagePort`s.
+pub(crate) fn serialize_for_transfer_with_ports(
+    vm: &mut Vm,
+    val: JsValue,
+    transfer_val: JsValue,
+) -> EcmaResult<CrossAgentSerialized> {
+    serialize_for_transfer_inner(vm, val, transfer_val, true)
+}
+
+fn serialize_for_transfer_inner(
+    vm: &mut Vm,
+    val: JsValue,
+    transfer_val: JsValue,
+    allow_ports: bool,
+) -> EcmaResult<CrossAgentSerialized> {
     let helpers = ensure_helpers(vm)?;
     let mark = save_gc_roots(vm);
     push_gc_root(vm, val);
     push_gc_root(vm, JsValue::from_handle(helpers));
-    let transfers = match parse_transfer_list(vm, helpers, transfer_val, false) {
+    let transfers = match parse_transfer_list(vm, helpers, transfer_val, allow_ports) {
         Ok(t) => t,
         Err(e) => {
             restore_gc_roots(vm, mark);
@@ -396,6 +422,9 @@ pub(crate) fn serialize_for_transfer(
     };
     for &th in &transfers.buffers {
         push_gc_root(vm, JsValue::from_handle(th));
+    }
+    for &ph in &transfers.ports {
+        push_gc_root(vm, JsValue::from_handle(ph));
     }
     let mut ser = Ser {
         helpers,
@@ -410,9 +439,22 @@ pub(crate) fn serialize_for_transfer(
     for th in transfers.buffers {
         vm.detach_array_buffer(JsValue::from_handle(th))?;
     }
-    Ok(SerializedValue {
-        root: ser.root,
-        nodes: ser.nodes,
+    let mut port_ids = Vec::with_capacity(transfers.ports.len());
+    let mut buffered_port_messages = Vec::new();
+    for ph in transfers.ports {
+        let (pid, mut buffered) = prepare_port_for_cross_agent_transfer(vm, ph)?;
+        if pid != 0 {
+            port_ids.push(pid);
+        }
+        buffered_port_messages.append(&mut buffered);
+    }
+    Ok(CrossAgentSerialized {
+        payload: SerializedValue {
+            root: ser.root,
+            nodes: ser.nodes,
+        },
+        port_ids,
+        buffered_port_messages,
     })
 }
 

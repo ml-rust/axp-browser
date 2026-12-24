@@ -9,7 +9,9 @@ use crate::js::dom_bridge::FetchCacheMap;
 use crate::js::modules::{ImportMap, ModuleFetchResponse};
 use crate::js::realm::FrameJsRealm;
 
-use super::actor::{RealmCommand, TurnReply, TurnState, WorkerMessage, empty_turn_state};
+use super::actor::{
+    JsRealmActor, RealmCommand, TurnReply, TurnState, WorkerMessage, empty_turn_state,
+};
 
 pub(super) fn run_guarded_turn(
     realm: &mut FrameJsRealm,
@@ -409,6 +411,32 @@ fn execute_bench_command(
             );
             (out, None, err)
         }),
+        RealmCommand::DeliverPortMessage {
+            state,
+            port_id,
+            payload,
+            transferred_port_ids,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => run_guarded_turn(realm, *epoch, state, |r, s| {
+            apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            let st = Some((&mut s.local_storage, &mut s.session_storage));
+            let (out, err) = r.deliver_port_message(
+                &mut s.dom,
+                port_id,
+                &payload,
+                &transferred_port_ids,
+                limits,
+                base_url.as_deref(),
+                st,
+                &fetch_cache,
+            );
+            (out, None, err)
+        }),
         RealmCommand::FireIframeOnload {
             state,
             iframe_slot,
@@ -581,5 +609,101 @@ pub(super) fn run_actor_loop(initial_epoch: u64, rx: std::sync::mpsc::Receiver<W
     while let Ok(msg) = rx.recv() {
         let reply = execute_command_on_realm(&mut realm, &mut epoch, msg.cmd);
         let _ = msg.reply.send(reply);
+    }
+}
+
+impl JsRealmActor {
+    /// Deliver a cross-agent `MessageEvent` into `target_frame_id` inside this realm.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deliver_remote_message(
+        &mut self,
+        state: TurnState,
+        target_frame_id: u64,
+        source_frame_id: u64,
+        source_origin: String,
+        target_origin: String,
+        payload: crate::js::web_std::SerializedValue,
+        port_ids: Vec<u64>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
+        let reply = self.send_or_run(RealmCommand::DeliverRemoteMessage {
+            state,
+            target_frame_id,
+            source_frame_id,
+            source_origin,
+            target_origin,
+            payload,
+            port_ids,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        });
+        (reply.state, reply.outcome, reply.error)
+    }
+
+    /// Deliver a cross-agent `MessagePort` message into the local port matching `port_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deliver_port_message(
+        &mut self,
+        state: TurnState,
+        port_id: u64,
+        payload: crate::js::web_std::SerializedValue,
+        transferred_port_ids: Vec<u64>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
+        let reply = self.send_or_run(RealmCommand::DeliverPortMessage {
+            state,
+            port_id,
+            payload,
+            transferred_port_ids,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        });
+        (reply.state, reply.outcome, reply.error)
+    }
+
+    /// Fire the `load` event on the parent's `<iframe>` element at `(iframe_slot, generation)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fire_iframe_onload(
+        &mut self,
+        state: TurnState,
+        iframe_slot: u32,
+        generation: u32,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
+        let reply = self.send_or_run(RealmCommand::FireIframeOnload {
+            state,
+            iframe_slot,
+            generation,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        });
+        (reply.state, reply.outcome, reply.error)
     }
 }

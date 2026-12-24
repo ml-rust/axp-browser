@@ -22,7 +22,7 @@ use crate::js::ecmar_rt::{
 use crate::js::iframe::get_or_create_child_window;
 use crate::js::iframe_nav::wrap_frame_window_proxy;
 use crate::js::location::{compute_next_href, validate_script_navigation_url};
-use crate::js::web_std::serialize_for_transfer;
+use crate::js::web_std::serialize_for_transfer_with_ports;
 
 const REMOTE_WINDOW_ALLOWLIST: &[&str] = &[
     "postMessage",
@@ -263,8 +263,16 @@ fn queue_cross_agent_post_message(
         let epoch = st.frame_tree.node(target_frame_id).map_or(0, |n| n.epoch);
         (src_fid, src_origin, epoch)
     })?;
-    let target_origin = parse_target_origin(vm, arg(args, 1), &source_origin)?;
-    let payload = serialize_for_transfer(vm, arg(args, 0), js_undef())?;
+    let second = arg(args, 1);
+    let target_origin = parse_target_origin(vm, second, &source_origin)?;
+    let transfer_val = if let Some(h) = second.as_handle()
+        && matches!(h.kind(), ecmar::HeapKind::Object | ecmar::HeapKind::Proxy)
+    {
+        vm.get_property(second, "transfer")?
+    } else {
+        arg(args, 2)
+    };
+    let ser = serialize_for_transfer_with_ports(vm, arg(args, 0), transfer_val)?;
     with_bridge(vm, |st| {
         st.outbound_agent_messages
             .push(CrossAgentMessage::PostMessage {
@@ -273,9 +281,17 @@ fn queue_cross_agent_post_message(
                 source_frame_id,
                 source_origin,
                 target_origin,
-                payload,
-                port_ids: Vec::new(),
+                payload: ser.payload,
+                port_ids: ser.port_ids,
             });
+        for (peer_id, buf_payload, buf_transferred) in ser.buffered_port_messages {
+            st.outbound_agent_messages
+                .push(CrossAgentMessage::PortMessage {
+                    port_id: peer_id,
+                    payload: buf_payload,
+                    transferred_port_ids: buf_transferred,
+                });
+        }
     })?;
     Ok(js_undef())
 }

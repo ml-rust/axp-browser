@@ -129,6 +129,7 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.child_frames = commit.built.child_frames;
     frame.frame_tree = commit.built.frame_tree;
     frame.agent_pool = super::agent_pool::AgentPool::new();
+    frame.port_table = super::port_table::MessagePortTable::new();
     frame.pending_iframes.clear();
     frame.initial_html = commit.initial_html;
     frame.replay_local_storage = commit.replay_local_storage;

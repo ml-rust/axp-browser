@@ -157,11 +157,9 @@ impl AgentPool {
     }
 
     /// Detach `frame_id` from its agent, dropping the [`OriginAgent`] (and stopping its thread)
-    /// when no documents remain attached to it.
-    pub(crate) fn detach_frame(&mut self, frame_id: u64) {
-        let Some(key) = self.frame_to_key.remove(&frame_id) else {
-            return;
-        };
+    /// when no documents remain attached to it. Returns the dropped [`AgentKey`], if any.
+    pub(crate) fn detach_frame(&mut self, frame_id: u64) -> Option<AgentKey> {
+        let key = self.frame_to_key.remove(&frame_id)?;
         let is_empty = if let Some(agent) = self.agents.get_mut(&key) {
             agent.docs.remove(&frame_id);
             agent.docs.is_empty()
@@ -170,7 +168,9 @@ impl AgentPool {
         };
         if is_empty {
             self.agents.remove(&key);
+            return Some(key);
         }
+        None
     }
 
     /// Mutably borrow the [`OriginAgent`] for `key`, if present.
