@@ -270,18 +270,14 @@ fn check_capture_policy<A: EngineAdapter + 'static>(
     tab: &TabRecord,
     tab_id: u64,
 ) -> Result<(), AxpError> {
+    let session_id = state.active_session_id();
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_CAPTURE)
+        .check_agent_capability(session_id, &tab.profile_id, BROWSER_CAPTURE)
         .map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_modality(
-            state.session_id(),
-            tab_id,
-            &tab.profile_id,
-            ModalityKind::Image,
-        )
+        .check_agent_modality(session_id, tab_id, &tab.profile_id, ModalityKind::Image)
         .map_err(map_host_err)
 }
 

@@ -48,7 +48,7 @@ async fn execute_ui_command<A: EngineAdapter + 'static>(
     dry_run: bool,
 ) -> Result<Value, AxpError> {
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = ExecOptions {
         dry_run,
@@ -136,7 +136,7 @@ async fn execute_direct_control_command<A: EngineAdapter + 'static>(
     dry_run: bool,
 ) -> Result<Option<Value>, AxpError> {
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = ExecOptions {
         dry_run,

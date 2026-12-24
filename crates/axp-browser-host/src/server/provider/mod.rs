@@ -19,6 +19,7 @@ mod priority1;
 mod priority1_schemas;
 pub(crate) mod query;
 mod schemas;
+mod session_scope;
 mod ui;
 mod ui_schemas;
 pub(crate) mod undo;
@@ -28,3 +29,6 @@ mod wave8_domains;
 pub use challenge::{detect_challenge_interstitial, detect_challenge_interstitial_multi};
 pub use dispatch::dispatch_browser_capability;
 pub use schemas::{BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider};
+pub(crate) use session_scope::{
+    SessionScopedBrowserProvider, TransportSessionTable, current_agent_session_id,
+};

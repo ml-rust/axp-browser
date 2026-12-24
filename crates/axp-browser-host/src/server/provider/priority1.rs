@@ -20,7 +20,7 @@ use crate::server::state::BrowserServerState;
 
 fn agent_actor<A: EngineAdapter + 'static>(state: &BrowserServerState<A>) -> ActorContext {
     ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     }
 }
 
@@ -30,7 +30,11 @@ fn check_cap<A: EngineAdapter + 'static>(
 ) -> Result<(), AxpError> {
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), state.default_profile_id(), capability)
+        .check_agent_capability(
+            state.active_session_id(),
+            state.default_profile_id(),
+            capability,
+        )
         .map_err(map_host_err)
 }
 

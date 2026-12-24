@@ -4725,6 +4725,263 @@ fn unit7_permissions_and_agent_grants() -> TestResult {
     Ok(())
 }
 
+async fn unix_rpc_with_bearer(
+    socket_path: &std::path::Path,
+    method: &str,
+    params: serde_json::Value,
+    bearer: Option<&str>,
+) -> TestResult<serde_json::Value> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+    let auth = bearer.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let resp_body = unix_http_exchange(socket_path, req.as_bytes()).await?;
+    Ok(serde_json::from_str(&resp_body)?)
+}
+
+async fn spawn_app_unix_server_with_options(
+    options: axp_browser_host::BrowserServerOptions,
+) -> TestResult<(
+    TestUnixServer,
+    std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+)> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{
+        build_browser_app_state_and_state_with_options, serve_browser_unix_with_shutdown,
+    };
+    use tokio::sync::oneshot;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("axp-browser-grant-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("axp.sock");
+
+    let adapter = Arc::new(InProcessTestAdapter::new());
+    let (app_state, state) =
+        build_browser_app_state_and_state_with_options(Arc::clone(&adapter), options)?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_path = socket_path.clone();
+    let task = tokio::spawn(async move {
+        serve_browser_unix_with_shutdown(&server_path, app_state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    for _ in 0..50 {
+        if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {
+            return Ok((
+                TestUnixServer {
+                    dir,
+                    socket_path,
+                    adapter,
+                    shutdown_tx,
+                    task,
+                },
+                state,
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Err("unix socket never became ready".into())
+}
+
+async fn open_cap_session(
+    socket_path: &std::path::Path,
+    cap: &str,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let resp = unix_rpc(
+        socket_path,
+        "session.open",
+        serde_json::json!({
+            "protocol_version": "1.0.0",
+            "sandbox_tier": "dev-none",
+            "capabilities": [format!("tool:{cap}")],
+        }),
+    )
+    .await?;
+    assert!(resp.get("error").is_none(), "session.open({cap}): {resp}");
+    let sid = resp["result"]["session_id"]
+        .as_str()
+        .ok_or("session_id")?
+        .to_owned();
+    let tok = resp["result"]["cap_token"]
+        .as_str()
+        .ok_or("cap_token")?
+        .to_owned();
+    Ok((sid, tok))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unit7_session_open_binds_grants_and_isolates_sessions() -> TestResult {
+    use axp_browser_host::BrowserServerOptions;
+    use axp_browser_proto::{BROWSER_DIAGNOSTICS, BROWSER_SETTINGS};
+    use serde_json::json;
+
+    let mut opts = BrowserServerOptions::insecure_for_tests();
+    opts.enforce_agent_grants = true;
+    let (server, state) = spawn_app_unix_server_with_options(opts).await?;
+
+    // Unseeded in-process session 1 must remain fail-closed.
+    assert!(
+        state
+            .subsystems()
+            .check_agent_capability(state.session_id(), "default", BROWSER_DIAGNOSTICS)
+            .is_err(),
+        "ungranted in-process session 1 must fail closed"
+    );
+
+    let (sid_a, tok_a) = open_cap_session(&server.socket_path, BROWSER_DIAGNOSTICS).await?;
+    let (sid_b, tok_b) = open_cap_session(&server.socket_path, BROWSER_SETTINGS).await?;
+
+    // (a) Granted capability succeeds via job.start with enforce_agent_grants = true.
+    let diag_ok = run_cap_job(
+        &server.socket_path,
+        &sid_a,
+        &tok_a,
+        BROWSER_DIAGNOSTICS,
+        json!({ "action": "summary" }),
+    )
+    .await?;
+    assert!(diag_ok.is_object(), "session A diagnostics: {diag_ok}");
+
+    let settings_ok = run_cap_job(
+        &server.socket_path,
+        &sid_b,
+        &tok_b,
+        BROWSER_SETTINGS,
+        json!({ "action": "get" }),
+    )
+    .await?;
+    assert!(settings_ok.is_object(), "session B settings: {settings_ok}");
+
+    // (b) & (c) Multi-session isolation: neither session can invoke the other's capability.
+    for (sid, tok, cap, params) in [
+        (&sid_a, &tok_a, BROWSER_SETTINGS, json!({ "action": "get" })),
+        (
+            &sid_b,
+            &tok_b,
+            BROWSER_DIAGNOSTICS,
+            json!({ "action": "summary" }),
+        ),
+    ] {
+        let denied = unix_rpc(
+            &server.socket_path,
+            "job.start",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "capability",
+                "name": cap,
+                "params": params,
+            }),
+        )
+        .await?;
+        assert!(
+            denied.get("error").is_some(),
+            "expected deny for {cap}: {denied}"
+        );
+    }
+
+    // In-process session 1 is still fail-closed after transport sessions ran.
+    assert!(
+        state
+            .subsystems()
+            .check_agent_capability(state.session_id(), "default", BROWSER_DIAGNOSTICS)
+            .is_err(),
+        "transport sync must not grant in-process session 1"
+    );
+
+    shutdown_test_unix_server(server).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unit7_mcp_edge_grants_enforce_default_and_deny_omitted() -> TestResult {
+    use axp_browser_host::{BrowserServerOptions, MCP_DEFAULT_BROWSER_CAPABILITIES};
+    use axp_browser_proto::{BROWSER_COOKIES, BROWSER_TABS, BROWSER_TRANSFER};
+    use serde_json::json;
+
+    let token = "test-mcp-bootstrap-secret-002";
+    let mut opts = BrowserServerOptions::insecure_for_tests();
+    opts.enforce_agent_grants = true;
+    opts.mcp_edge = true;
+    opts.mcp_bootstrap_token = Some(token.to_owned());
+    let (server, _state) = spawn_app_unix_server_with_options(opts).await?;
+
+    let mcp_caps: Vec<String> = MCP_DEFAULT_BROWSER_CAPABILITIES
+        .iter()
+        .map(|cap| format!("tool:{cap}"))
+        .collect();
+    let open = unix_rpc_with_bearer(
+        &server.socket_path,
+        "session.open",
+        json!({
+            "protocol_version": "1.0.0",
+            "sandbox_tier": "dev-none",
+            "capabilities": mcp_caps,
+        }),
+        Some(token),
+    )
+    .await?;
+    assert!(open.get("error").is_none(), "mcp session.open: {open}");
+    let sid = open["result"]["session_id"].as_str().ok_or("sid")?;
+    let cap_token = open["result"]["cap_token"].as_str().ok_or("cap_token")?;
+
+    // Default MCP capability executes via job.start.
+    let tabs_ok = run_cap_job(
+        &server.socket_path,
+        sid,
+        cap_token,
+        BROWSER_TABS,
+        json!({ "action": "list" }),
+    )
+    .await?;
+    assert!(
+        tabs_ok.is_object(),
+        "mcp default browser.tabs should succeed: {tabs_ok}"
+    );
+
+    // Omitted sensitive capabilities fail closed.
+    for omitted in [BROWSER_COOKIES, BROWSER_TRANSFER] {
+        let denied = unix_rpc_with_bearer(
+            &server.socket_path,
+            "job.start",
+            json!({
+                "session_id": sid,
+                "cap_token": cap_token,
+                "kind": "capability",
+                "name": omitted,
+                "params": { "action": "get", "url": "https://example.test/" },
+            }),
+            Some(token),
+        )
+        .await?;
+        assert!(
+            denied.get("error").is_some(),
+            "mcp session must be denied omitted capability {omitted}: {denied}"
+        );
+    }
+
+    shutdown_test_unix_server(server).await?;
+    Ok(())
+}
+
 #[test]
 fn unit7_vault_and_webauthn_validation() -> TestResult {
     use std::num::NonZeroU32;
@@ -7065,22 +7322,35 @@ async fn cookies_set_get_and_clear_origin_scoped() -> TestResult {
 #[tokio::test(flavor = "multi_thread")]
 async fn cookies_rejects_missing_grant_and_invalid_scheme() -> TestResult {
     use axp_browser_host::BrowserServerOptions;
+    use axp_browser_proto::BROWSER_DIAGNOSTICS;
     use serde_json::json;
 
-    let (srv, _state) =
+    let (srv, state) =
         spawn_test_unix_server_with_options(BrowserServerOptions::production()).await?;
-    let (sid, token) = open_v1_session(&srv.socket_path).await?;
-
-    let denied = run_cap_job(
+    // Unseeded in-process session 1 must stay fail-closed under production options.
+    assert!(
+        state
+            .subsystems()
+            .check_agent_capability(state.session_id(), "default", "browser.cookies")
+            .is_err(),
+        "ungranted in-process session 1 must fail closed"
+    );
+    // Transport session without tool:browser.cookies must be denied.
+    let (sid, token) = open_cap_session(&srv.socket_path, BROWSER_DIAGNOSTICS).await?;
+    let denied = unix_rpc(
         &srv.socket_path,
-        &sid,
-        &token,
-        "browser.cookies",
-        json!({ "action": "get", "url": "https://a.test/" }),
+        "job.start",
+        json!({
+            "session_id": sid,
+            "cap_token": token,
+            "kind": "capability",
+            "name": "browser.cookies",
+            "params": { "action": "get", "url": "https://a.test/" },
+        }),
     )
     .await?;
-    assert_eq!(
-        denied["status"], "failed",
+    assert!(
+        denied.get("error").is_some(),
         "expected grant denial: {denied}"
     );
     shutdown_test_unix_server(srv).await?;

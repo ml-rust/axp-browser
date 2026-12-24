@@ -16,7 +16,9 @@ use axp_transport::{AppState, ServerPolicy};
 
 use crate::adapter::EngineAdapter;
 use crate::error::HostError;
-use crate::server::provider::{BROWSER_CAPABILITIES, build_browser_provider};
+use crate::server::provider::{
+    BROWSER_CAPABILITIES, SessionScopedBrowserProvider, build_browser_provider,
+};
 use crate::server::state::{BrowserServerOptions, BrowserServerState};
 use crate::server::state_provider::BrowserStateProvider;
 
@@ -51,7 +53,11 @@ pub fn build_browser_runtime_with_options<A: EngineAdapter + 'static>(
     options: BrowserServerOptions,
 ) -> Result<(AxpRuntime, Arc<BrowserServerState<A>>), HostError> {
     let state = Arc::new(BrowserServerState::with_options(adapter, options)?);
-    let provider = Arc::new(build_browser_provider(Arc::clone(&state))?);
+    let inner_provider = build_browser_provider(Arc::clone(&state))?;
+    let provider = Arc::new(SessionScopedBrowserProvider::new(
+        inner_provider,
+        Arc::clone(&state),
+    ));
     let runtime = AxpRuntime::with_registry(ProviderRegistry::new())
         .with_artifacts(state.artifact_store().clone());
     state.set_state_store(runtime.state().clone());

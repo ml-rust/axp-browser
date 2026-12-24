@@ -433,7 +433,6 @@ async fn serve_in_process(
                 return Err(err.to_string());
             }
         };
-    seed_default_agent_grants(&server_state, &profile, mcp_edge);
     if let Err(err) = attach_credential_vault(&server_state, layout.as_ref(), &profile)
         .and_then(|()| attach_sync_engine(&server_state, layout.as_ref(), &profile))
     {
@@ -541,7 +540,6 @@ async fn serve_multiprocess(
     let (app_state, server_state) =
         build_browser_app_state_and_state_with_options(Arc::clone(&engine), server_options)
             .map_err(|err| err.to_string())?;
-    seed_default_agent_grants(&server_state, &profile, mcp_edge);
     attach_credential_vault(&server_state, layout.as_ref(), &profile)?;
     attach_sync_engine(&server_state, layout.as_ref(), &profile)?;
 
@@ -581,35 +579,6 @@ async fn serve_multiprocess(
     _mcp_bootstrap_token: Option<String>,
 ) -> Result<(), String> {
     Err("--multiprocess is only supported on Unix platforms".to_owned())
-}
-
-fn seed_default_agent_grants<A: axp_browser_host::EngineAdapter + 'static>(
-    server_state: &axp_browser_host::BrowserServerState<A>,
-    profile: &str,
-    mcp_edge: bool,
-) {
-    use axp_browser_proto::{ALL_BROWSER_CAPABILITIES, AgentGrantScope, ModalityKind};
-
-    if mcp_edge || !server_state.subsystems().enforce_agent_grants() {
-        return;
-    }
-    let mut scope = AgentGrantScope::default();
-    scope.allowed_profiles.insert(profile.to_owned());
-    for &capability in ALL_BROWSER_CAPABILITIES {
-        scope.capabilities.insert(capability.to_owned());
-    }
-    for modality in [
-        ModalityKind::Semantic,
-        ModalityKind::Image,
-        ModalityKind::Video,
-        ModalityKind::Audio,
-        ModalityKind::Events,
-    ] {
-        scope.modalities.insert(modality);
-    }
-    if let Ok(grants) = server_state.subsystems().agent_grants().lock() {
-        grants.grant_session(server_state.session_id(), scope);
-    }
 }
 
 fn attach_credential_vault<A: axp_browser_host::EngineAdapter + 'static>(

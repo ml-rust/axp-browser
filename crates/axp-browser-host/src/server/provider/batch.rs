@@ -102,7 +102,7 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
                     .await?;
                 state
                     .subsystems()
-                    .consume_agent_action(state.session_id())?;
+                    .consume_agent_action(state.active_session_id())?;
                 Ok(guard)
             }
         },
@@ -153,7 +153,7 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_BATCH)
+        .check_agent_capability(state.active_session_id(), &tab.profile_id, BROWSER_BATCH)
         .map_err(map_host_err)?;
     check_expected_revision(top_params, tab.mutation_seq)?;
     check_expected_revision(item, tab.mutation_seq)?;

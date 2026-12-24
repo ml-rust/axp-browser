@@ -25,7 +25,7 @@ pub(crate) async fn handle_navigate<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_NAVIGATE)
+        .check_agent_capability(state.active_session_id(), &tab.profile_id, BROWSER_NAVIGATE)
         .map_err(map_host_err)?;
     check_expected_revision(params, tab.mutation_seq)?;
 
@@ -49,7 +49,7 @@ pub(crate) async fn handle_navigate<A: EngineAdapter + 'static>(
         }
     };
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = ExecOptions {
         dry_run,
@@ -112,7 +112,11 @@ async fn handle_tabs_list<A: EngineAdapter + 'static>(
 ) -> Result<InProcessOutput, AxpError> {
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), state.default_profile_id(), BROWSER_TABS)
+        .check_agent_capability(
+            state.active_session_id(),
+            state.default_profile_id(),
+            BROWSER_TABS,
+        )
         .map_err(map_host_err)?;
 
     let snapshots = state.list_snapshots();
@@ -156,7 +160,7 @@ async fn handle_tabs_switch<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_TABS)
+        .check_agent_capability(state.active_session_id(), &tab.profile_id, BROWSER_TABS)
         .map_err(map_host_err)?;
     check_expected_revision(params, tab.mutation_seq)?;
     if dry_run {
@@ -168,7 +172,7 @@ async fn handle_tabs_switch<A: EngineAdapter + 'static>(
         }));
     }
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = ExecOptions {
         dry_run: false,
@@ -194,7 +198,7 @@ async fn handle_tabs_new<A: EngineAdapter + 'static>(
     let requested_profile = optional_str(params, "profile_id")?;
     let dry_run = optional_bool(params, "dry_run")?.unwrap_or(false);
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = ExecOptions {
         dry_run,
@@ -254,10 +258,10 @@ async fn handle_tabs_duplicate<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_TABS)
+        .check_agent_capability(state.active_session_id(), &tab.profile_id, BROWSER_TABS)
         .map_err(map_host_err)?;
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = tabs_exec_opts(params)?;
     let result = state
@@ -274,10 +278,14 @@ async fn handle_tabs_reopen<A: EngineAdapter + 'static>(
 ) -> Result<InProcessOutput, AxpError> {
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), state.default_profile_id(), BROWSER_TABS)
+        .check_agent_capability(
+            state.active_session_id(),
+            state.default_profile_id(),
+            BROWSER_TABS,
+        )
         .map_err(map_host_err)?;
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = tabs_exec_opts(params)?;
     let result = state
@@ -298,10 +306,10 @@ async fn handle_tabs_flag<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_TABS)
+        .check_agent_capability(state.active_session_id(), &tab.profile_id, BROWSER_TABS)
         .map_err(map_host_err)?;
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = tabs_exec_opts(params)?;
     let result = match (pinned, muted) {

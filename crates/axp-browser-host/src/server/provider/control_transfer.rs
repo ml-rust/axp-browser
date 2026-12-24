@@ -35,7 +35,7 @@ pub(crate) async fn handle_control<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_CONTROL)
+        .check_agent_capability(state.active_session_id(), &tab.profile_id, BROWSER_CONTROL)
         .map_err(map_host_err)?;
 
     if dry_run {
@@ -380,7 +380,7 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
     let profile_id = resolve_transfer_profile_id(state, params).await?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &profile_id, BROWSER_TRANSFER)
+        .check_agent_capability(state.active_session_id(), &profile_id, BROWSER_TRANSFER)
         .map_err(map_host_err)?;
     let (broker_lock, upload_root) = state
         .transfer_for_profile(&profile_id)

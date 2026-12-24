@@ -3,11 +3,43 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axp_browser_net::{IpFilterPolicy, NetworkClient, NetworkClientConfig};
 use axp_browser_sandbox::SandboxReport;
 use axp_browser_store::BrowserStore;
 
+use crate::downloads::{DownloadManager, DownloadManagerConfig, DownloadStore};
+use crate::error::HostError;
 use crate::profile_registry::ProfileRegistry;
 use crate::receipts::ReceiptLedger;
+
+pub(super) fn init_download_manager(
+    download_dir: PathBuf,
+    allow_loopback: bool,
+) -> Result<DownloadManager, HostError> {
+    let dl_store = DownloadStore::in_memory()?;
+    let ip_policy = if allow_loopback {
+        IpFilterPolicy::AllowLoopback
+    } else {
+        IpFilterPolicy::PublicOnly
+    };
+    let dl_client = Arc::new(
+        NetworkClient::new(NetworkClientConfig {
+            ip_policy,
+            ..NetworkClientConfig::default()
+        })
+        .map_err(|err| HostError::Server(format!("init download client: {err}")))?,
+    );
+    let (dl_event_tx, _dl_event_rx) = tokio::sync::mpsc::channel(64);
+    Ok(DownloadManager::new(
+        DownloadManagerConfig {
+            download_dir,
+            ..DownloadManagerConfig::default()
+        },
+        dl_store,
+        dl_client,
+        dl_event_tx,
+    ))
+}
 
 /// Opaque owned RAII token returned by [`CapturePermitGate::try_acquire_permit`].
 pub type CapturePermitToken = Box<dyn Send + Sync>;

@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use axp_browser_net::{
-    CookieJar, IpFilterPolicy, NetworkClient, NetworkClientConfig, TransferBroker, TransferLimits,
-};
+use axp_browser_net::{CookieJar, TransferBroker, TransferLimits};
 use axp_browser_proto::{
     BrowserSettings, DiscardBlockers, OpaqueRef, OpaqueRefPayload, SessionKey, TabLifecycleState,
 };
@@ -26,7 +24,7 @@ use crate::commands::{
 };
 use crate::control::{ControlArbiter, TabInFlightTracker};
 use crate::crash_store::CrashStore;
-use crate::downloads::{DownloadManager, DownloadManagerConfig, DownloadStore};
+use crate::downloads::DownloadManager;
 use crate::error::HostError;
 use crate::frame_tree::{FrameEntry, FrameTree, RectF32};
 use crate::geolocation::PermissionPromptCoordinator;
@@ -44,35 +42,6 @@ use crate::server::tab_snapshot::TabSnapshot;
 
 /// Maximum number of concurrent `browser.capture` operations allowed per host instance.
 pub(crate) const MAX_CONCURRENT_CAPTURES: usize = 4;
-
-fn init_download_manager(
-    download_dir: PathBuf,
-    allow_loopback: bool,
-) -> Result<DownloadManager, HostError> {
-    let dl_store = DownloadStore::in_memory()?;
-    let ip_policy = if allow_loopback {
-        IpFilterPolicy::AllowLoopback
-    } else {
-        IpFilterPolicy::PublicOnly
-    };
-    let dl_client = Arc::new(
-        NetworkClient::new(NetworkClientConfig {
-            ip_policy,
-            ..NetworkClientConfig::default()
-        })
-        .map_err(|err| HostError::Server(format!("init download client: {err}")))?,
-    );
-    let (dl_event_tx, _dl_event_rx) = tokio::sync::mpsc::channel(64);
-    Ok(DownloadManager::new(
-        DownloadManagerConfig {
-            download_dir,
-            ..DownloadManagerConfig::default()
-        },
-        dl_store,
-        dl_client,
-        dl_event_tx,
-    ))
-}
 
 /// Mutable server-side record for a single open browser tab.
 #[derive(Debug, Clone)]
@@ -113,6 +82,7 @@ pub struct TabRecord {
     pub muted: bool,
 }
 
+use crate::server::options::init_download_manager;
 pub(crate) use crate::server::options::{
     BrowserServerOptions, CapturePermitGate, CapturePermitToken,
 };
@@ -136,6 +106,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     subsystems: Arc<HostSubsystems>,
     session_key: SessionKey,
     session_id: u64,
+    pub(crate) transport_sessions: StdMutex<crate::server::provider::TransportSessionTable>,
     pub(crate) tabs: Mutex<HashMap<u64, TabRecord>>,
     pub(super) snapshots: StdMutex<HashMap<u64, TabSnapshot>>,
     pub(crate) active_tab_by_window: StdMutex<HashMap<u64, u64>>,
@@ -254,6 +225,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             subsystems,
             session_key,
             session_id: 1,
+            transport_sessions: StdMutex::default(),
             tabs: Mutex::new(HashMap::new()),
             snapshots: StdMutex::new(HashMap::new()),
             active_tab_by_window: StdMutex::new(HashMap::new()),
@@ -741,6 +713,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub const fn session_id(&self) -> u64 {
         self.session_id
+    }
+
+    /// Active invoking agent session ID, falling back to [`Self::session_id`].
+    #[must_use]
+    pub fn active_session_id(&self) -> u64 {
+        crate::server::provider::current_agent_session_id(self.session_id)
     }
 
     /// Borrow the ephemeral per-server HMAC signing key.
