@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_browser_host::{ChildRendererConfig, OopifProcessPoolBridge};
-use axp_browser_net::CookieJar;
+use axp_browser_net::{CookieJar, PartitionedStorage};
 
 const DEFAULT_OOPIF_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -60,6 +60,7 @@ fn resolve_renderer_child_binary_from(
 pub(crate) fn default_oopif_bridge(
     profile_id: &str,
     cookie_jar: Arc<Mutex<CookieJar>>,
+    web_storage: Option<Arc<PartitionedStorage>>,
     allow_loopback: bool,
     allow_degraded_sandbox: bool,
     proxy_url: Option<String>,
@@ -77,7 +78,10 @@ pub(crate) fn default_oopif_bridge(
         browser_headers,
     };
     Arc::new(OopifProcessPoolBridge::new(
-        profile_id, config, cookie_jar, None,
+        profile_id,
+        config,
+        cookie_jar,
+        web_storage,
     ))
 }
 

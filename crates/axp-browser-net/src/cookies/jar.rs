@@ -310,22 +310,70 @@ impl CookieJar {
         }
         let key = PartitionKey::new(profile_id, top_site, origin);
         let new_domain = normalized_opt_domain(cookie.domain.as_deref());
-        let blocks_existing_http_only = self.buckets.get(&key).is_some_and(|bucket| {
+        let matches_http_only = |bucket: &[Cookie], unpartitioned_only: bool| {
             bucket.iter().any(|item| {
                 item.http_only
+                    && (!unpartitioned_only || !item.partitioned)
                     && item.name == cookie.name
                     && normalized_opt_domain(item.domain.as_deref()) == new_domain
                     && item.path == cookie.path
             })
-        });
+        };
+        let mut blocks_existing_http_only = self
+            .buckets
+            .get(&key)
+            .is_some_and(|bucket| matches_http_only(bucket, false));
+        if !blocks_existing_http_only && schemeful_site(top_site) != schemeful_site(origin) {
+            let first_party_key = PartitionKey::new(profile_id, origin, origin);
+            blocks_existing_http_only = self
+                .buckets
+                .get(&first_party_key)
+                .is_some_and(|bucket| matches_http_only(bucket, true));
+        }
         if blocks_existing_http_only {
             return Err(invalid_cookie("script cannot overwrite an HttpOnly cookie"));
         }
         self.set_cookie(profile_id, top_site, origin, cookie)
     }
 
+    fn visible_cookies_for(&self, profile_id: &str, top_site: &str, origin: &str) -> Vec<&Cookie> {
+        let now = now_unix();
+        let exact_key = PartitionKey::new(profile_id, top_site, origin);
+        let mut visible: Vec<&Cookie> = self
+            .buckets
+            .get(&exact_key)
+            .map(|items| items.iter().filter(|c| !is_expired(c, now)).collect())
+            .unwrap_or_default();
+        if schemeful_site(top_site) != schemeful_site(origin) {
+            let first_party_key = PartitionKey::new(profile_id, origin, origin);
+            if first_party_key != exact_key
+                && let Some(items) = self.buckets.get(&first_party_key)
+            {
+                for cookie in items
+                    .iter()
+                    .filter(|c| !c.partitioned && !is_expired(c, now))
+                {
+                    let domain = normalized_opt_domain(cookie.domain.as_deref());
+                    let shadowed = visible.iter().any(|existing| {
+                        existing.name == cookie.name
+                            && normalized_opt_domain(existing.domain.as_deref()) == domain
+                            && existing.path == cookie.path
+                    });
+                    if !shadowed {
+                        visible.push(cookie);
+                    }
+                }
+            }
+        }
+        visible
+    }
+
     /// Return all non-expired, non-`HttpOnly` cookies visible to `document.cookie`
     /// for `(profile_id, top_site, origin)` as serialized attribute lines.
+    ///
+    /// Cross-site queries include unpartitioned cookies set during first-party visits
+    /// to `origin` when `ThirdPartyCookiePolicy` and `SameSite` permit them, and never
+    /// expose CHIPS `Partitioned` cookies from another top-level site.
     #[must_use]
     pub fn document_cookie_snapshot(
         &self,
@@ -333,9 +381,16 @@ impl CookieJar {
         top_site: &str,
         origin: &str,
     ) -> Vec<String> {
-        self.cookies_for(profile_id, top_site, origin)
+        let is_cross_site = schemeful_site(top_site) != schemeful_site(origin);
+        let is_https = origin.trim().to_ascii_lowercase().starts_with("https://");
+        self.visible_cookies_for(profile_id, top_site, origin)
             .into_iter()
-            .filter(|c| !c.http_only)
+            .filter(|c| {
+                !c.http_only
+                    && (!is_cross_site
+                        || (third_party_allows(self.third_party_policy, c)
+                            && same_site_allows(c.same_site, true, is_https, true)))
+            })
             .map(|c| {
                 let mut line = format!("{}={}; Path={}", c.name, c.value, c.path);
                 if let Some(ref d) = c.domain {
@@ -393,7 +448,7 @@ impl CookieJar {
     ) -> Option<String> {
         let is_cross_site = schemeful_site(top_site) != schemeful_site(origin);
         let mut matching: Vec<&Cookie> = self
-            .cookies_for(profile_id, top_site, origin)
+            .visible_cookies_for(profile_id, top_site, origin)
             .into_iter()
             .filter(|c| {
                 (!c.secure || is_https)
@@ -1453,6 +1508,108 @@ mod tests {
         let round_tripped = decode_cookie_bucket(encoded.as_bytes())?;
         assert_eq!(round_tripped.len(), 1);
         assert!(round_tripped[0].partitioned);
+        Ok(())
+    }
+
+    #[test]
+    fn unpartitioned_first_party_cookie_visible_cross_site_when_same_site_allows()
+    -> Result<(), NetError> {
+        let mut jar = CookieJar::new();
+        let mut strict = Cookie::new("strict", "1");
+        strict.same_site = SameSite::Strict;
+        let lax = Cookie::new("lax", "2");
+        let mut none_sec = Cookie::new("none", "3");
+        none_sec.same_site = SameSite::None;
+        none_sec.secure = true;
+        let mut chips = Cookie::new("chips", "4");
+        chips.same_site = SameSite::None;
+        chips.secure = true;
+        chips.partitioned = true;
+        let mut http_only = Cookie::new("ho", "secret");
+        http_only.http_only = true;
+        http_only.same_site = SameSite::Lax;
+
+        for cookie in [strict, lax, none_sec, chips, http_only] {
+            jar.set_cookie("p1", "https://b.example", "https://b.example", cookie)?;
+        }
+
+        // Cross-site HTTPS iframe on a.example sees Lax + None; Secure, not Strict or CHIPS.
+        let snap = jar.document_cookie_snapshot("p1", "https://a.example", "https://b.example");
+        assert!(snap.iter().any(|l| l.starts_with("lax=2;")));
+        assert!(snap.iter().any(|l| l.starts_with("none=3;")));
+        assert!(!snap.iter().any(|l| l.starts_with("strict=")));
+        assert!(!snap.iter().any(|l| l.starts_with("chips=")));
+        assert!(!snap.iter().any(|l| l.starts_with("ho=")));
+
+        assert_eq!(
+            jar.cookie_header_for_request(
+                "p1",
+                "https://a.example",
+                "https://b.example",
+                "/",
+                true,
+                true,
+            )
+            .as_deref(),
+            Some("lax=2; none=3; ho=secret")
+        );
+        assert_eq!(
+            jar.cookie_header_for_request(
+                "p1",
+                "https://a.example",
+                "https://b.example",
+                "/",
+                true,
+                false,
+            )
+            .as_deref(),
+            Some("none=3")
+        );
+
+        // Cross-site script cannot overwrite a first-party HttpOnly cookie.
+        assert!(
+            jar.set_cookie_from_script(
+                "p1",
+                "https://a.example",
+                "https://b.example",
+                Cookie::new("ho", "tampered"),
+            )
+            .is_err()
+        );
+
+        // ThirdPartyCookiePolicy::BlockAll hides unpartitioned first-party cookies cross-site.
+        let mut blocked =
+            CookieJar::new().with_third_party_policy(ThirdPartyCookiePolicy::BlockAll);
+        blocked.set_cookie(
+            "p1",
+            "https://b.example",
+            "https://b.example",
+            Cookie::new("lax", "2"),
+        )?;
+        assert!(
+            blocked
+                .document_cookie_snapshot("p1", "https://a.example", "https://b.example")
+                .is_empty()
+        );
+        assert_eq!(
+            blocked.cookie_header("p1", "https://a.example", "https://b.example", "/", true),
+            None
+        );
+
+        // ThirdPartyCookiePolicy::PartitionedOnly also hides unpartitioned cookies cross-site.
+        let mut part_only =
+            CookieJar::new().with_third_party_policy(ThirdPartyCookiePolicy::PartitionedOnly);
+        part_only.set_cookie(
+            "p1",
+            "https://b.example",
+            "https://b.example",
+            Cookie::new("lax", "2"),
+        )?;
+        assert!(
+            part_only
+                .document_cookie_snapshot("p1", "https://a.example", "https://b.example")
+                .is_empty()
+        );
         Ok(())
     }
 }

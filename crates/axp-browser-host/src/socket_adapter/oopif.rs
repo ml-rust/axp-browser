@@ -25,10 +25,11 @@ impl SocketPairAdapter {
         parent_length: u32,
         viewport_size: (u32, u32),
         referrer: &str,
+        top_url: &str,
         url: &str,
         html: &str,
     ) -> Result<(NavigatedState, Vec<WireCrossProcessMessage>), HostError> {
-        let local_storage_seed = self.load_local_storage_seed(url);
+        let local_storage_seed = self.load_child_frame_seed(top_url, url);
         let reply = self
             .call(HostToRenderer::OpenChildFrame {
                 tab_id,
@@ -52,6 +53,7 @@ impl SocketPairAdapter {
             _ => Vec::new(),
         };
         let navigated = expect_navigated(reply)?;
+        self.persist_child_frame_local_storage_writes(top_url, url, navigated.local_storage_writes);
         self.record_frame_nav(&navigated.state).await;
         Ok((navigated.state, outbound))
     }

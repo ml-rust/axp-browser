@@ -282,6 +282,7 @@ async fn capture_viewport_rgba(
                 let bridge = crate::oopif_setup::default_oopif_bridge(
                     "default",
                     cookie_jar,
+                    None,
                     allow_loopback,
                     allow_degraded_sandbox,
                     proxy.map(str::to_owned),

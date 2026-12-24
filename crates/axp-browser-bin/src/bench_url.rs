@@ -125,6 +125,7 @@ pub async fn bench_url_async(opts: BenchUrlOptions) -> Result<BenchUrlReport, St
                 let bridge = crate::oopif_setup::default_oopif_bridge(
                     "default",
                     cookie_jar,
+                    None,
                     opts.allow_loopback,
                     opts.allow_degraded_sandbox,
                     opts.proxy.clone(),

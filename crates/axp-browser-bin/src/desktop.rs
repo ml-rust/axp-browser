@@ -270,24 +270,49 @@ async fn init_desktop_session(
     allow_loopback: bool,
     allow_degraded_sandbox: bool,
 ) -> Result<DesktopSessionInit, String> {
+    let (profile_dir, settings) = desktop_downloads::load_desktop_profile_and_settings(profile_id);
+    let (cookie_jar, web_storage) = match profile_dir.as_deref() {
+        Some(dir) => {
+            let jar =
+                axp_browser_net::CookieJar::open_persistent(&dir.join("cookies.redb"), profile_id)
+                    .unwrap_or_else(|_| axp_browser_net::CookieJar::new());
+            let storage = axp_browser_net::PartitionedStorage::open(&dir.join("webstorage.redb"))
+                .ok()
+                .map(Arc::new);
+            (Arc::new(std::sync::Mutex::new(jar)), storage)
+        }
+        None => (
+            Arc::new(std::sync::Mutex::new(axp_browser_net::CookieJar::new())),
+            None,
+        ),
+    };
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
     let mut renderer_task = tokio::spawn(async move {
         let _ = renderer.serve_loop(renderer_tx, DESKTOP_BUILD_ID).await;
     });
 
-    let adapter_res = if allow_loopback {
-        SocketPairAdapter::connect_loopback(host_tx, DESKTOP_BUILD_ID).await
-    } else {
-        SocketPairAdapter::connect(host_tx, DESKTOP_BUILD_ID).await
-    };
+    let adapter_res = SocketPairAdapter::connect_with_cookie_jar_and_options(
+        host_tx,
+        DESKTOP_BUILD_ID,
+        allow_loopback,
+        Arc::clone(&cookie_jar),
+        None,
+        false,
+    )
+    .await;
     let adapter = match adapter_res {
         Ok(a) => {
+            let mut a = a.with_profile_id(profile_id);
+            if let Some(storage) = web_storage.clone() {
+                a = a.with_web_storage(storage);
+            }
             #[cfg(unix)]
             let a = {
                 let bridge = crate::oopif_setup::default_oopif_bridge(
                     profile_id,
-                    Arc::new(std::sync::Mutex::new(axp_browser_net::CookieJar::new())),
+                    cookie_jar,
+                    web_storage,
                     allow_loopback,
                     allow_degraded_sandbox,
                     None,
@@ -328,7 +353,6 @@ async fn init_desktop_session(
         shutdown_renderer(&mut renderer_task).await;
         return Err(err.to_string());
     }
-    let (profile_dir, settings) = desktop_downloads::load_desktop_profile_and_settings(profile_id);
     let downloads = match desktop_downloads::create_host_backed_downloads(
         state.download_manager(),
         allow_loopback,

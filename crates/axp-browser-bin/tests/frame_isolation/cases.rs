@@ -2114,3 +2114,232 @@ window.addEventListener('message', function(e) {{
         );
     }
 }
+
+#[cfg(unix)]
+async fn run_shared_profile_session(
+    cookies_path: &std::path::Path,
+    webstorage_path: &std::path::Path,
+    profile_id: &str,
+    visit_b_first: bool,
+    origin_a: &str,
+    port_b: u16,
+) -> String {
+    let jar = Arc::new(std::sync::Mutex::new(
+        axp_browser_net::CookieJar::open_persistent(cookies_path, profile_id)
+            .expect("open persistent cookie jar"),
+    ));
+    let web_storage = Arc::new(
+        axp_browser_net::PartitionedStorage::open(webstorage_path)
+            .expect("open persistent web storage"),
+    );
+    let (host_tx, renderer_tx) = FramedTransport::pair().expect("pair");
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let _ = renderer
+            .serve_loop(renderer_tx, "shared-profile-oopif-test")
+            .await;
+    });
+    let cfg = axp_browser_host::ChildRendererConfig {
+        binary: std::path::PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: false,
+        allow_degraded_sandbox: true,
+        allow_jit: true,
+        open_timeout: Duration::from_secs(15),
+        allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
+    };
+    let bridge = Arc::new(axp_browser_host::OopifProcessPoolBridge::new(
+        profile_id,
+        cfg,
+        Arc::clone(&jar),
+        Some(Arc::clone(&web_storage)),
+    ));
+    let adapter = Arc::new(
+        SocketPairAdapter::connect_with_cookie_jar_and_options(
+            host_tx,
+            "shared-profile-oopif-test",
+            true,
+            jar,
+            None,
+            false,
+        )
+        .await
+        .expect("connect")
+        .with_profile_id(profile_id)
+        .with_web_storage(web_storage)
+        .with_oopif_bridge(Arc::clone(&bridge)),
+    );
+    let state = Arc::new(
+        BrowserServerState::with_options(
+            adapter,
+            BrowserServerOptions {
+                default_profile_id: profile_id.to_owned(),
+                ..BrowserServerOptions::default()
+            },
+        )
+        .expect("state"),
+    );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let loop_task = spawn_headless_live_loop(Arc::clone(&state), shutdown_rx);
+
+    if visit_b_first {
+        let tab_b = state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                1,
+                Some(profile_id),
+                &format!("http://localhost:{port_b}/set_cookie.html"),
+                &ExecOptions::default(),
+            )
+            .await
+            .expect("create_tab site B");
+        let _ = state
+            .adapter()
+            .query_selector_text(tab_b.frame_id, "#set")
+            .await;
+        let _ = state
+            .commands()
+            .close_tab(&ActorContext::Human, tab_b.tab_id, &ExecOptions::default())
+            .await;
+    }
+
+    let tab_a = state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            1,
+            Some(profile_id),
+            &format!("{origin_a}/embed.html"),
+            &ExecOptions::default(),
+        )
+        .await
+        .expect("create_tab site A");
+    let fid = tab_a.frame_id;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut done_text = String::new();
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(q) = state.adapter().query_selector_text(fid, "#done").await
+            && q.found
+            && let Some(t) = q.text
+        {
+            done_text = t;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    bridge.terminate_all().await;
+    let _ = shutdown_tx.send(true);
+    let _ = loop_task.await;
+    renderer_task.abort();
+    drop(state);
+    drop(bridge);
+    done_text
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_shared_profile_cookie_and_storage_across_restart() {
+    let (_origin_b, port_b, srv_b) = spawn_http_router_headers(|path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        match p {
+            "/set_cookie.html" => (
+                "200 OK".to_owned(),
+                vec![
+                    ("Content-Type".to_owned(), "text/html".to_owned()),
+                    (
+                        "Set-Cookie".to_owned(),
+                        "from_top=yes; Path=/; SameSite=Lax".to_owned(),
+                    ),
+                ],
+                "<!doctype html><body><div id='set'>ok</div></body>".to_owned(),
+            ),
+            "/frame.html" => (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                r#"<!doctype html><body><script>
+var prev = localStorage.getItem('iframe_key');
+if (!prev) { localStorage.setItem('iframe_key', 'persisted_v1'); }
+var msg = 'cookie=' + document.cookie + '|prev=' + String(prev) + '|now=' + String(localStorage.getItem('iframe_key'));
+parent.postMessage(msg, '*');
+</script></body>"#
+                    .to_owned(),
+            ),
+            _ => ("404 Not Found".to_owned(), vec![], "nf".to_owned()),
+        }
+    })
+    .await;
+    let (origin_a, _port_a, srv_a) = spawn_http_router_headers(move |_path, _req| {
+        let body = format!(
+            r#"<!doctype html><body><iframe src="http://localhost:{port_b}/frame.html"></iframe><script>
+window.addEventListener('message', function(e) {{
+  var d = document.createElement('div');
+  d.id = 'done';
+  d.textContent = String(e.data);
+  document.body.appendChild(d);
+}});
+</script></body>"#
+        );
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let data_dir = std::env::temp_dir().join(format!(
+        "axp-shared-profile-oopif-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&data_dir).expect("create temp data_dir");
+    let cookies_path = data_dir.join("cookies.redb");
+    let webstorage_path = data_dir.join("webstorage.redb");
+
+    // Session 1: top-level visit to site B sets cookie, then site A embeds site B iframe.
+    let first = run_shared_profile_session(
+        &cookies_path,
+        &webstorage_path,
+        "p_shared",
+        true,
+        &origin_a,
+        port_b,
+    )
+    .await;
+    assert!(
+        first.contains("from_top=yes"),
+        "expected iframe to receive cookie from top-level site B visit, got: {first}"
+    );
+    assert!(
+        first.contains("now=persisted_v1"),
+        "expected iframe to write localStorage, got: {first}"
+    );
+
+    // Session 2 (restart): brand-new host/renderer/bridge from same profile stores.
+    let second = run_shared_profile_session(
+        &cookies_path,
+        &webstorage_path,
+        "p_shared",
+        false,
+        &origin_a,
+        port_b,
+    )
+    .await;
+    assert!(
+        second.contains("from_top=yes"),
+        "expected iframe cookie to survive restart, got: {second}"
+    );
+    assert!(
+        second.contains("prev=persisted_v1"),
+        "expected iframe localStorage to survive restart, got: {second}"
+    );
+
+    srv_a.abort();
+    srv_b.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

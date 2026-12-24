@@ -41,21 +41,47 @@ impl SocketPairAdapter {
     }
 
     pub(super) fn cookie_snapshot_lines(&self, url: &str) -> Option<Vec<String>> {
+        self.cookie_snapshot_lines_for_top(url, url)
+    }
+
+    pub(super) fn cookie_snapshot_lines_for_top(
+        &self,
+        top_url: &str,
+        url: &str,
+    ) -> Option<Vec<String>> {
         let jar = self.cookie_jar.as_ref()?;
+        let top_origin = format_origin(&parse_origin(top_url)?);
         let origin = format_origin(&parse_origin(url)?);
         let guard = jar
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(guard.document_cookie_snapshot(&self.profile_id, &origin, &origin))
+        Some(guard.document_cookie_snapshot(&self.profile_id, &top_origin, &origin))
     }
 
     pub(super) fn apply_script_cookie_writes(&self, writes: &[(String, String)]) {
+        self.apply_script_cookie_writes_with_top(None, writes);
+    }
+
+    pub(super) fn apply_script_cookie_writes_for_top(
+        &self,
+        top_url: &str,
+        writes: &[(String, String)],
+    ) {
+        self.apply_script_cookie_writes_with_top(Some(top_url), writes);
+    }
+
+    fn apply_script_cookie_writes_with_top(
+        &self,
+        top_url: Option<&str>,
+        writes: &[(String, String)],
+    ) {
         if writes.is_empty() {
             return;
         }
         let Some(jar) = self.cookie_jar.as_ref() else {
             return;
         };
+        let top_override = top_url.and_then(|u| parse_origin(u).as_ref().map(format_origin));
         let mut guard = jar
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -63,6 +89,7 @@ impl SocketPairAdapter {
             let Some(origin) = parse_origin(doc_url).as_ref().map(format_origin) else {
                 continue;
             };
+            let top_origin = top_override.as_deref().unwrap_or(&origin);
             let default_path = url::Url::parse(doc_url)
                 .ok()
                 .map(|u| {
@@ -80,7 +107,7 @@ impl SocketPairAdapter {
             if let Some(cookie) =
                 axp_browser_net::Cookie::parse_set_cookie_with_default_path(raw, &default_path)
             {
-                let _ = guard.set_cookie_from_script(&self.profile_id, &origin, &origin, cookie);
+                let _ = guard.set_cookie_from_script(&self.profile_id, top_origin, &origin, cookie);
             }
         }
     }
@@ -103,6 +130,85 @@ impl SocketPairAdapter {
             }
         }
         seed
+    }
+
+    pub(super) fn load_child_frame_seed(
+        &self,
+        top_url: &str,
+        child_url: &str,
+    ) -> Vec<(String, String)> {
+        let mut seed = self.load_child_local_storage_seed(top_url, child_url);
+        if let Some(lines) = self.cookie_snapshot_lines_for_top(top_url, child_url)
+            && !lines.is_empty()
+        {
+            seed.push(("\0axp_cookie_sync".to_owned(), "1".to_owned()));
+            for (idx, line) in lines.into_iter().enumerate() {
+                seed.push((format!("\0axp_cookie_in:{idx}"), line));
+            }
+        }
+        seed
+    }
+
+    pub(super) fn persist_child_frame_local_storage_writes(
+        &self,
+        top_url: &str,
+        child_url: &str,
+        writes: Vec<(String, Option<String>)>,
+    ) {
+        if writes.is_empty() {
+            return;
+        }
+        let mut cookie_writes = Vec::new();
+        let mut ls_writes = Vec::new();
+        for (key, value) in writes {
+            if key.starts_with("\0axp_cookie_w:") {
+                if let Some(payload) = value
+                    && let Some((doc_url, raw)) = payload.split_once('\t')
+                {
+                    cookie_writes.push((doc_url.to_owned(), raw.to_owned()));
+                }
+            } else {
+                ls_writes.push((key, value));
+            }
+        }
+        self.apply_script_cookie_writes_for_top(top_url, &cookie_writes);
+        if ls_writes.is_empty() {
+            return;
+        }
+        let Some(storage) = self.web_storage.as_deref() else {
+            return;
+        };
+        let Some(origin) = parse_origin(child_url).as_ref().map(format_origin) else {
+            return;
+        };
+        if origin == "null" {
+            return;
+        }
+        let top_site = self.partition_key(top_url);
+        let Ok(mut entries) = self.read_storage(storage, &top_site, &origin) else {
+            return;
+        };
+        for (key, value) in ls_writes.into_iter().take(MAX_LOCAL_STORAGE_WRITES) {
+            if let Some(val) = value {
+                entries.insert(key, val);
+            } else {
+                entries.remove(&key);
+            }
+        }
+        let ok = if entries.is_empty() {
+            storage
+                .remove(&top_site, &origin, LOCAL_STORAGE_KEY)
+                .is_ok()
+        } else {
+            serde_json::to_vec(&entries).is_ok_and(|b| {
+                storage
+                    .set(&top_site, &origin, LOCAL_STORAGE_KEY, &b)
+                    .is_ok()
+            })
+        };
+        if !ok {
+            self.storage_errors.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn load_child_local_storage_seed(

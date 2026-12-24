@@ -26,6 +26,7 @@ struct ChildPlacementCtx {
     profile_id: String,
     parent_binding: OopifFrameBinding,
     top_fid: u64,
+    top_url: String,
     top_site: String,
     top_origin: String,
     top_slot: Option<crate::process_pool::ProcessSlotId>,
@@ -411,6 +412,7 @@ impl OopifProcessPoolBridge {
             parent_binding,
             top_fid,
             top_site: schemeful_site(&top_url),
+            top_url,
             top_origin,
             top_slot,
             top_adapter,
@@ -462,6 +464,7 @@ impl OopifProcessPoolBridge {
                 1,
                 vp_size,
                 &filtered_ref,
+                &ctx.top_url,
                 child_url,
                 html,
             )

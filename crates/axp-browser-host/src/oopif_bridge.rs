@@ -657,10 +657,15 @@ impl OopifProcessPoolBridge {
         html: &str,
         parent_pid: u32,
     ) -> Result<(u64, u32, Vec<WireCrossProcessMessage>), HostError> {
-        let adapter_opt = {
+        let (adapter_opt, top_url) = {
             let mut state = self.state.lock().await;
+            let top_url = state
+                .parent_urls
+                .get(&parent_frame_id)
+                .cloned()
+                .unwrap_or_else(|| referrer.to_owned());
             if let Some(proc) = state.processes.get(&slot_id) {
-                Some((proc.adapter.clone(), proc.child.pid()))
+                (Some((proc.adapter.clone(), proc.child.pid())), top_url)
             } else {
                 let mut pid = state.alloc_synthetic_pid();
                 if pid == parent_pid {
@@ -682,6 +687,7 @@ impl OopifProcessPoolBridge {
                 parent_length,
                 viewport_size,
                 &filtered_referrer,
+                &top_url,
                 final_url,
                 html,
             )
