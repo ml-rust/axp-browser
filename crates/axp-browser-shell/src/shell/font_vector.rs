@@ -459,17 +459,40 @@ fn blit_premul_strip(
     }
 }
 
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let x = f32::from(v) / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let x = v.clamp(0.0, 1.0);
+    let s = if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 fn blend_premul_rgba_over(dst: &mut [u8], src: [u8; 4]) {
-    let sa = u32::from(src[3]);
+    let sa = src[3];
     if sa == 255 {
         dst.copy_from_slice(&src);
         return;
     }
-    let inv = 255 - sa;
-    dst[0] = (u32::from(src[0]) + (u32::from(dst[0]) * inv) / 255).min(255) as u8;
-    dst[1] = (u32::from(src[1]) + (u32::from(dst[1]) * inv) / 255).min(255) as u8;
-    dst[2] = (u32::from(src[2]) + (u32::from(dst[2]) * inv) / 255).min(255) as u8;
-    dst[3] = (sa + (u32::from(dst[3]) * inv) / 255).min(255) as u8;
+    let a = f32::from(sa) / 255.0;
+    let inv = 1.0 - a;
+    for ch in 0..3 {
+        let src_straight = ((f32::from(src[ch]) / a).round().clamp(0.0, 255.0)) as u8;
+        let sl = srgb_u8_to_linear(src_straight);
+        let dl = srgb_u8_to_linear(dst[ch]);
+        dst[ch] = linear_to_srgb_u8(sl * a + dl * inv);
+    }
+    dst[3] = (u32::from(sa) + (u32::from(dst[3]) * u32::from(255 - sa)) / 255).min(255) as u8;
 }
 
 fn blend_rgba_over(dst: &mut [u8], src: [u8; 4]) {

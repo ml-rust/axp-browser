@@ -466,7 +466,7 @@ fn draw_shortcut_row(
         .y
         .saturating_add(card.height.saturating_sub(chip_h) / 2);
     for token in row.subtitle.split_whitespace().rev() {
-        let chip_w = measure_text_styled(12.0, UiFont::MonoMedium, token).saturating_add(16);
+        let chip_w = measure_text_styled(12.0, UiFont::Mono, token).saturating_add(16);
         if rx < card.x.saturating_add(chip_w.saturating_add(160)) {
             break;
         }
@@ -488,15 +488,7 @@ fn draw_shortcut_row(
             p.fill_rounded_rect(chip, KBD_RADIUS, palette.raised);
             p.stroke_rounded_rect(chip, KBD_RADIUS, 1.0, palette.divider);
         }
-        emit_text_centered(
-            scene,
-            styled,
-            chip,
-            12.0,
-            UiFont::MonoMedium,
-            palette.text,
-            token,
-        );
+        emit_text_centered(scene, styled, chip, 12.0, UiFont::Mono, palette.text, token);
         rx = rx.saturating_sub(6);
     }
     let title_x = card.x.saturating_add(ROW_PAD_X + 30);

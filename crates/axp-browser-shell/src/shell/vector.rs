@@ -51,7 +51,6 @@ pub(crate) fn scale_rect(r: PixelRect, scale: f32) -> PixelRect {
 const SHADOW_RGB: [u8; 3] = [0x00, 0x09, 0x13];
 const VEIL_RGB: [u8; 3] = [0x09, 0x14, 0x1e];
 const VEIL_MAX_ALPHA: f32 = 0.36;
-const DEFAULT_SHADOW_MAX_ALPHA: u8 = 235;
 const PATH_TOLERANCE: f64 = 0.1;
 /// Cosine and sine of CSS `140deg` gradient axis `(sin(140°), -cos(140°))`.
 const GRAD_140_DX: f64 = 0.642_787_609_686_539_4;
@@ -77,20 +76,6 @@ const OVERLAY_KEY_SHADOW: ShadowLayer = ShadowLayer {
     blur: 6.0,
     peak_alpha: 16.0 / 255.0,
     max_alpha: 72,
-};
-
-const SOFT_AMBIENT_SHADOW: ShadowLayer = ShadowLayer {
-    y_offset: 4.0,
-    blur: 14.0,
-    peak_alpha: 0.08,
-    max_alpha: DEFAULT_SHADOW_MAX_ALPHA,
-};
-
-const SOFT_KEY_SHADOW: ShadowLayer = ShadowLayer {
-    y_offset: 1.0,
-    blur: 3.0,
-    peak_alpha: 0.04,
-    max_alpha: DEFAULT_SHADOW_MAX_ALPHA,
 };
 
 /// Offscreen `vello_cpu` vector painter that alpha-blends rendered chrome layers into RGBA8.
@@ -177,6 +162,43 @@ impl VectorPainter {
         self.has_ops = true;
     }
 
+    /// Fill an axis-aligned rectangle with independent corner radii `(tl, tr, br, bl)`.
+    pub(crate) fn fill_rounded_rect_radii(
+        &mut self,
+        rect: PixelRect,
+        radii: (f64, f64, f64, f64),
+        rgba: [u8; 4],
+    ) {
+        if rect.width == 0 || rect.height == 0 || rgba[3] == 0 {
+            return;
+        }
+        let Some(ctx) = self.ctx.as_mut() else {
+            return;
+        };
+        let x0 = f64::from(rect.x);
+        let y0 = f64::from(rect.y);
+        let w = f64::from(rect.width);
+        let h = f64::from(rect.height);
+        let max_r = (w * 0.5).min(h * 0.5);
+        let clamp = |r: f64| r.max(0.0).min(max_r);
+        let shape = RoundedRect::new(
+            x0,
+            y0,
+            x0 + w,
+            y0 + h,
+            (
+                clamp(radii.0),
+                clamp(radii.1),
+                clamp(radii.2),
+                clamp(radii.3),
+            ),
+        );
+        let path = shape.to_path(PATH_TOLERANCE);
+        ctx.set_paint(to_alpha_color(rgba));
+        ctx.fill_path(&path);
+        self.has_ops = true;
+    }
+
     /// Stroke the outline of an axis-aligned rounded rectangle.
     pub(crate) fn stroke_rounded_rect(
         &mut self,
@@ -252,12 +274,6 @@ impl VectorPainter {
     pub(crate) fn draw_shadow_stack(&mut self, rect: PixelRect, radius: f64, intensity: f32) {
         self.draw_shadow_layer(rect, radius, intensity, OVERLAY_AMBIENT_SHADOW);
         self.draw_shadow_layer(rect, radius, intensity, OVERLAY_KEY_SHADOW);
-    }
-
-    /// Paint a softer two-stop card/rail elevation shadow (`0 6px 18px` ambient + `0 1px 3px` key).
-    pub(crate) fn draw_soft_shadow(&mut self, rect: PixelRect, radius: f64, intensity: f32) {
-        self.draw_shadow_layer(rect, radius, intensity, SOFT_AMBIENT_SHADOW);
-        self.draw_shadow_layer(rect, radius, intensity, SOFT_KEY_SHADOW);
     }
 
     fn draw_shadow_layer(

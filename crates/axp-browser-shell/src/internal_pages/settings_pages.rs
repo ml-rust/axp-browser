@@ -23,9 +23,9 @@ use super::settings_specs::{
 use super::widgets::PageScene;
 
 const NAV_ITEM_H: u32 = 34;
-const PILL_H: u32 = 26;
-const PILL_PAD_X: u32 = 11;
-const PILL_GAP: u32 = 2;
+const SEG_H: u32 = 34;
+const SEG_PAD_X: u32 = 14;
+const SEG_RADIUS: f64 = 8.0;
 const RANGE_TRACK_W: u32 = 156;
 
 fn settings_route_icon(route_id: &str) -> UiIcon {
@@ -349,48 +349,54 @@ fn populate_select_control(
 ) {
     let text_y = vertical_center_text_y(row.y, ROW_H, 14.0, UiFont::Regular);
     let right_edge = row.x.saturating_add(row.width).saturating_sub(ROW_PAD_X);
-    let mut pills: Vec<(usize, &str, u32)> = Vec::with_capacity(options.len());
+    let mut segs: Vec<(usize, &str, u32)> = Vec::with_capacity(options.len());
     let mut total_w = 0u32;
+    let max_group_w = row.width.saturating_sub(180);
     for (idx, option) in options.iter().enumerate() {
-        let pw = measure_text_styled(12.5, UiFont::Medium, option)
-            .saturating_add(PILL_PAD_X.saturating_mul(2));
-        if total_w.saturating_add(pw) > row.width.saturating_sub(180) {
+        let sw = measure_text_styled(13.0, UiFont::Medium, option)
+            .saturating_add(SEG_PAD_X.saturating_mul(2));
+        if total_w.saturating_add(sw) > max_group_w {
             break;
         }
-        total_w = total_w.saturating_add(pw).saturating_add(PILL_GAP);
-        pills.push((idx, *option, pw));
+        total_w = total_w.saturating_add(sw);
+        segs.push((idx, *option, sw));
     }
-    let track_pad = 3u32;
-    let seg_w = total_w
-        .saturating_sub(PILL_GAP)
-        .saturating_add(track_pad * 2);
-    let track = PixelRect {
-        x: right_edge.saturating_sub(seg_w),
-        y: row
-            .y
-            .saturating_add(ROW_H.saturating_sub(PILL_H + track_pad * 2) / 2),
-        width: seg_w,
-        height: PILL_H + track_pad * 2,
+    let group = PixelRect {
+        x: right_edge.saturating_sub(total_w),
+        y: row.y.saturating_add(ROW_H.saturating_sub(SEG_H) / 2),
+        width: total_w,
+        height: SEG_H,
     };
     if let Some(p) = painter.as_deref_mut()
-        && !pills.is_empty()
+        && !segs.is_empty()
     {
-        p.fill_rounded_rect(track, 9.0, palette.raised);
-        p.stroke_rounded_rect(track, 9.0, 1.0, palette.divider);
+        p.fill_rounded_rect(group, SEG_RADIUS, palette.panel);
     }
-    let mut cx = track.x.saturating_add(track_pad);
-    for (idx, option, pw) in pills {
-        let pill = PixelRect {
+    let count = segs.len();
+    let mut cx = group.x;
+    for (pos, (idx, option, sw)) in segs.into_iter().enumerate() {
+        let seg = PixelRect {
             x: cx,
-            y: track.y.saturating_add(track_pad),
-            width: pw,
-            height: PILL_H,
+            y: group.y,
+            width: sw,
+            height: SEG_H,
         };
         let active = idx == selected;
-        if active && let Some(p) = painter.as_deref_mut() {
-            p.draw_soft_shadow(pill, 6.0, 0.25);
-            p.fill_rounded_rect(pill, 6.0, palette.panel);
-            p.stroke_rounded_rect(pill, 6.0, 1.0, palette.divider);
+        if let Some(p) = painter.as_deref_mut() {
+            if active {
+                let r_l = if pos == 0 { SEG_RADIUS } else { 0.0 };
+                let r_r = if pos + 1 == count { SEG_RADIUS } else { 0.0 };
+                p.fill_rounded_rect_radii(seg, (r_l, r_r, r_r, r_l), palette.raised);
+            }
+            if pos > 0 {
+                let div = PixelRect {
+                    x: seg.x,
+                    y: group.y,
+                    width: 1,
+                    height: SEG_H,
+                };
+                p.fill_rounded_rect(div, 0.0, palette.divider);
+            }
         }
         let color = if active {
             palette.text
@@ -398,17 +404,22 @@ fn populate_select_control(
             palette.text_muted
         };
         let font = if active {
-            UiFont::SemiBold
-        } else {
             UiFont::Medium
+        } else {
+            UiFont::Regular
         };
-        emit_text_centered(scene, styled, pill, 12.5, font, color, option);
+        emit_text_centered(scene, styled, seg, 13.0, font, color, option);
         if let Some(target) = hit_for_select(key, option) {
-            scene.hit(pill, target);
+            scene.hit(seg, target);
         }
-        cx = cx.saturating_add(pw.saturating_add(PILL_GAP));
+        cx = cx.saturating_add(sw);
     }
-    let label_w = track.x.saturating_sub(row.x.saturating_add(ROW_PAD_X + 12));
+    if let Some(p) = painter
+        && total_w > 0
+    {
+        p.stroke_rounded_rect(group, SEG_RADIUS, 1.0, palette.divider);
+    }
+    let label_w = group.x.saturating_sub(row.x.saturating_add(ROW_PAD_X + 12));
     emit_text(
         scene,
         styled,
