@@ -78,6 +78,8 @@ ALLOWED_WORKSPACE_DEPS: dict[str, set[str]] = {
         "axp-browser-media",
         "axp-browser-shell",
         "axp-browser-offscreen",
+        "axp-browser-compositor",
+        "axp-browser-ui",
     },
 }
 

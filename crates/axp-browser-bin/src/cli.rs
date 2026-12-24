@@ -17,6 +17,18 @@ pub enum ExtractFormat {
     Text,
 }
 
+/// Surface target for `axp-browser screenshot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ScreenshotTarget {
+    /// Capture only the webpage viewport surface.
+    #[default]
+    Viewport,
+    /// Capture only the composited browser chrome surface.
+    Chrome,
+    /// Capture the full composited browser window (chrome + webpage viewport).
+    Window,
+}
+
 /// Standalone AXP-native browser CLI.
 #[derive(Debug, Parser)]
 #[command(
@@ -191,6 +203,9 @@ pub enum Command {
     Screenshot {
         /// Target HTTP/HTTPS URL to capture.
         url: String,
+        /// Surface to capture (`viewport`, `chrome`, or `window`).
+        #[arg(long, value_enum, default_value_t = ScreenshotTarget::Viewport)]
+        target: ScreenshotTarget,
         /// Capture full-page extent (mutually exclusive with `--selector`).
         #[arg(long, conflicts_with = "selector")]
         full_page: bool,
@@ -470,6 +485,7 @@ fn dispatch_capture(command: Command) -> ExitCode {
         }
         Command::Screenshot {
             url,
+            target,
             full_page,
             selector,
             width,
@@ -480,6 +496,7 @@ fn dispatch_capture(command: Command) -> ExitCode {
             browser_headers,
         } => crate::screenshot::run_screenshot(
             url,
+            target,
             full_page,
             selector,
             width,
@@ -1034,6 +1051,7 @@ mod tests {
             shot.command,
             Command::Screenshot {
                 url: "http://127.0.0.1:8080/page".to_owned(),
+                target: ScreenshotTarget::Viewport,
                 full_page: true,
                 selector: None,
                 width: 800,
@@ -1085,6 +1103,44 @@ mod tests {
                 gui: false,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_screenshot_target_flag() -> Result<(), clap::Error> {
+        let chrome_shot = Cli::try_parse_from([
+            "axp-browser",
+            "screenshot",
+            "http://127.0.0.1:8080/page",
+            "--target",
+            "chrome",
+            "-o",
+            "/tmp/chrome.png",
+        ])?;
+        assert!(matches!(
+            chrome_shot.command,
+            Command::Screenshot {
+                target: ScreenshotTarget::Chrome,
+                ..
+            }
+        ));
+
+        let window_shot = Cli::try_parse_from([
+            "axp-browser",
+            "screenshot",
+            "http://127.0.0.1:8080/page",
+            "--target",
+            "window",
+            "-o",
+            "/tmp/window.png",
+        ])?;
+        assert!(matches!(
+            window_shot.command,
+            Command::Screenshot {
+                target: ScreenshotTarget::Window,
+                ..
+            }
+        ));
         Ok(())
     }
 

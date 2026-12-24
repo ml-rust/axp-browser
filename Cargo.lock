@@ -290,6 +290,7 @@ dependencies = [
 name = "axp-browser-bin"
 version = "0.1.0"
 dependencies = [
+ "axp-browser-compositor",
  "axp-browser-engine-core",
  "axp-browser-host",
  "axp-browser-ipc",
@@ -300,6 +301,7 @@ dependencies = [
  "axp-browser-proto",
  "axp-browser-sandbox",
  "axp-browser-shell",
+ "axp-browser-ui",
  "clap",
  "image",
  "serde",
