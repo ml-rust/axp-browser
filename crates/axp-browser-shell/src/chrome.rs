@@ -150,10 +150,7 @@ mod tests {
                 assert!(layout.top_tab_strip.is_some());
                 assert_eq!(layout.accent_rail.width, 0);
                 assert_eq!(layout.content.x, axp_browser_ui::CANVAS_INSET_PX);
-                assert_eq!(
-                    layout.content.y,
-                    layout.omnibox.y + layout.omnibox.height + axp_browser_ui::CANVAS_INSET_PX
-                );
+                assert_eq!(layout.content.y, layout.omnibox.y + layout.omnibox.height);
                 assert_eq!(
                     layout.content.width,
                     1024 - axp_browser_ui::CANVAS_INSET_PX * 2
@@ -287,7 +284,10 @@ mod tests {
 
         let (layout, rgba) =
             render_browser_frame(&state, 640, 400, Some((pane_w, pane_h, &pane))).expect("render");
-        assert_eq!(sample_pixel(&rgba, 640, 1, 10), [20, 180, 90, 255]);
+        assert_eq!(
+            sample_pixel(&rgba, 640, 1, 10),
+            crate::tokens::DARK_TOKENS.focus_ring
+        );
         let banner = layout.takeover_banner.expect("banner");
         assert_eq!(
             sample_pixel(&rgba, 640, banner.x + 2, banner.y + 2),

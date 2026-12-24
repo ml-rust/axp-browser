@@ -269,7 +269,7 @@ fn split_right_html(width: u32, height: u32, color_scheme: ColorScheme) -> Strin
     <h2>CI Invariant Checks</h2>
     <div class="tbl">
       <div class="thead"><div class="c-chk">Check</div><div class="c-met">Metric</div><div class="c-tgt">Target</div><div class="c-res">Result</div></div>
-      <div class="trow"><div class="c-chk">Chrome Height</div><div class="c-met">68 px</div><div class="c-tgt">&lt;= 96 px</div><div class="c-res ok">PASS</div></div>
+      <div class="trow"><div class="c-chk">Chrome Height</div><div class="c-met">56 px</div><div class="c-tgt">&lt;= 96 px</div><div class="c-res ok">PASS</div></div>
       <div class="trow"><div class="c-chk">Viewport Ratio</div><div class="c-met">0.765</div><div class="c-tgt">&gt;= 0.650</div><div class="c-res ok">PASS</div></div>
       <div class="trow"><div class="c-chk">WCAG Contrast</div><div class="c-met">10.9 : 1</div><div class="c-tgt">&gt;= 4.5 : 1</div><div class="c-res ok">PASS</div></div>
       <div class="trow"><div class="c-chk">Sibling Overlaps</div><div class="c-met">0</div><div class="c-tgt">0</div><div class="c-res ok">PASS</div></div>

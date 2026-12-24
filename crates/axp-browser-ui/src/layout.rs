@@ -4,12 +4,19 @@ pub use crate::layout_types::{
     ChromeHitTarget, ChromeLayout, DevToolsTab, LayoutInput, PixelRect, SidebarMode, TabLayoutItem,
 };
 
-const SIDEBAR_EXPANDED_WIDTH: u32 = 260;
-const SIDEBAR_COMPACT_WIDTH: u32 = 68;
-/// Inset in logical CSS pixels around the content canvas on all four sides.
+/// Expanded vertical sidebar width in logical CSS pixels on wide windows (`> 1050px`).
+pub const SIDEBAR_WIDE_PX: u32 = 232;
+/// Expanded vertical sidebar width in logical CSS pixels on medium windows (`<= 1050px`).
+pub const SIDEBAR_NARROW_PX: u32 = 195;
+/// Viewport width threshold (inclusive) at which the expanded sidebar narrows to [`SIDEBAR_NARROW_PX`].
+pub const SIDEBAR_BREAKPOINT_NARROW_PX: u32 = 1050;
+/// Collapsed icon-rail sidebar width in logical CSS pixels.
+pub const SIDEBAR_RAIL_PX: u32 = 60;
+/// Top toolbar and sidebar header row height in logical CSS pixels.
+pub const TOOLBAR_HEIGHT_PX: u32 = 56;
+/// Viewport inset in logical CSS pixels on left, right, and bottom (`margin: 0 8px 8px`).
 pub const CANVAS_INSET_PX: u32 = 8;
 
-const TOOLBAR_HEIGHT: u32 = 60;
 const TAB_STRIP_HEIGHT: u32 = 43;
 const MAX_VISIBLE_PROFILE_ROWS: usize = 8;
 
@@ -21,7 +28,13 @@ const TOOLBAR_BTN_GAP: u32 = 8;
 const TOOLBAR_BTN_PAD_X: u32 = 10;
 const LAYOUT_TOGGLE_W: u32 = 64;
 const ICON_BTN_W: u32 = 30;
-const BRAND_HEADER_H: u32 = 44;
+const SPACE_SWITCHER_H: u32 = 43;
+const SIDEBAR_TABLIST_TOP_GAP: u32 = 8;
+const SIDEBAR_FOOT_H: u32 = 40;
+const SIDEBAR_FOOT_RAIL_H: u32 = 142;
+const SIDEBAR_FOOT_GAP: u32 = 4;
+const PROFILE_SWITCHER_H: u32 = 43;
+const SPLIT_HANDLE_W: u32 = 8;
 const PROFILE_BUTTON_W: u32 = 148;
 const PROFILE_POPOVER_W: u32 = 240;
 const PROFILE_SEARCH_H: u32 = 34;
@@ -33,10 +46,104 @@ struct SidebarLayout {
     top_tab_strip: Option<PixelRect>,
     tab_rects: Vec<(u64, PixelRect)>,
     new_tab_button: PixelRect,
+    profile_button: Option<PixelRect>,
     col_x: u32,
     col_y: u32,
     col_w: u32,
     col_h: u32,
+}
+
+fn sidebar_pad_x(window_w: u32, expanded: bool) -> u32 {
+    if expanded && window_w > SIDEBAR_BREAKPOINT_NARROW_PX {
+        13
+    } else {
+        8
+    }
+}
+
+fn sidebar_pad_bottom(window_w: u32, expanded: bool) -> u32 {
+    if expanded && window_w > SIDEBAR_BREAKPOINT_NARROW_PX {
+        12
+    } else {
+        8
+    }
+}
+
+/// Compute the space-switcher pill rectangle immediately below the 56px sidebar header row.
+#[must_use]
+pub fn sidebar_space_switcher_rect(sidebar: PixelRect, window_w: u32) -> Option<PixelRect> {
+    let expanded = sidebar.width > SIDEBAR_RAIL_PX;
+    let pad_x = sidebar_pad_x(window_w, expanded).min(sidebar.width / 4);
+    let inner_w = sidebar.width.saturating_sub(pad_x.saturating_mul(2));
+    if inner_w == 0 || sidebar.height < TOOLBAR_HEIGHT_PX.saturating_add(SPACE_SWITCHER_H) {
+        return None;
+    }
+    Some(PixelRect {
+        x: sidebar.x.saturating_add(pad_x),
+        y: sidebar.y.saturating_add(TOOLBAR_HEIGHT_PX),
+        width: inner_w,
+        height: SPACE_SWITCHER_H,
+    })
+}
+
+/// Compute the 4-icon footer bar (`overview`, `bookmarks`, `downloads`, `settings`)
+/// positioned directly above the bottom profile switcher in a vertical sidebar.
+#[must_use]
+pub fn sidebar_foot_rect(sidebar: PixelRect, expanded: bool, window_w: u32) -> Option<PixelRect> {
+    let pad_x = sidebar_pad_x(window_w, expanded).min(sidebar.width / 4);
+    let pad_b = sidebar_pad_bottom(window_w, expanded);
+    let inner_w = sidebar.width.saturating_sub(pad_x.saturating_mul(2));
+    let foot_h = if expanded {
+        SIDEBAR_FOOT_H
+    } else {
+        SIDEBAR_FOOT_RAIL_H
+    };
+    let reserved_below = pad_b
+        .saturating_add(PROFILE_SWITCHER_H)
+        .saturating_add(SIDEBAR_FOOT_GAP);
+    let needed_h = TOOLBAR_HEIGHT_PX
+        .saturating_add(foot_h)
+        .saturating_add(reserved_below);
+    if inner_w == 0 || sidebar.height < needed_h {
+        return None;
+    }
+    let y = sidebar
+        .y
+        .saturating_add(sidebar.height)
+        .saturating_sub(reserved_below.saturating_add(foot_h));
+    Some(PixelRect {
+        x: sidebar.x.saturating_add(pad_x),
+        y,
+        width: inner_w,
+        height: foot_h,
+    })
+}
+
+/// Compute the draggable 8px split handle rectangle between the first two adjacent panes.
+#[must_use]
+pub fn split_handle_rect(panes: &[(u64, PixelRect)]) -> Option<PixelRect> {
+    if panes.len() < 2 {
+        return None;
+    }
+    let (_, first) = panes[0];
+    let (_, second) = panes[1];
+    let first_right = first.x.saturating_add(first.width);
+    if second.x < first_right {
+        return None;
+    }
+    let gap = second.x.saturating_sub(first_right);
+    let handle_w = SPLIT_HANDLE_W.min(gap.max(SPLIT_HANDLE_W));
+    let x = if gap >= SPLIT_HANDLE_W {
+        first_right.saturating_add((gap - SPLIT_HANDLE_W) / 2)
+    } else {
+        first_right.saturating_sub(SPLIT_HANDLE_W / 2)
+    };
+    Some(PixelRect {
+        x,
+        y: first.y.min(second.y),
+        width: handle_w,
+        height: first.height.max(second.height),
+    })
 }
 
 /// Compute non-overlapping chrome and pane rectangles for the given layout input and window size.
@@ -59,24 +166,28 @@ pub fn compute_chrome_layout(input: &LayoutInput, width: u32, height: u32) -> Ch
         top_tab_strip,
         tab_rects,
         new_tab_button,
+        profile_button: sidebar_profile_button,
         col_x,
         col_y,
         col_w,
         col_h,
     } = layout_sidebar_and_tabs(input.sidebar_mode, &input.tabs, rail_w, width, height);
 
-    let omnibox_h = TOOLBAR_HEIGHT.min(col_h);
+    let omnibox_h = TOOLBAR_HEIGHT_PX.min(col_h);
     let omnibox = PixelRect {
         x: col_x,
         y: col_y,
         width: col_w,
         height: omnibox_h,
     };
-    let (theme_button, settings_button, layout_toggle_button, profile_button) =
-        layout_toolbar_buttons(omnibox);
+    let reserve_toolbar_profile = sidebar_profile_button.is_none();
+    let (theme_button, settings_button, layout_toggle_button, toolbar_profile_button) =
+        layout_toolbar_buttons(omnibox, reserve_toolbar_profile);
+    let profile_button = sidebar_profile_button.unwrap_or(toolbar_profile_button);
+    let anchor_above = sidebar_profile_button.is_some();
     let home_button = layout_home_button(input.show_home_button, omnibox, theme_button);
     let (profile_switcher_popover, profile_switcher_rows) =
-        layout_profile_switcher(input, profile_button, width, height);
+        layout_profile_switcher(input, profile_button, anchor_above, width, height);
 
     let after_bar_y = col_y.saturating_add(omnibox_h);
     let after_bar_h = col_h.saturating_sub(omnibox_h);
@@ -84,11 +195,12 @@ pub fn compute_chrome_layout(input: &LayoutInput, width: u32, height: u32) -> Ch
     let (takeover_banner, next_y, rem_h) =
         layout_takeover_banner(active_agent, col_x, col_w, after_bar_y, after_bar_h);
 
+    // Match browser.css `.viewport { margin: 0 8px 8px; }`: 0px top directly below the 56px toolbar.
     let content = PixelRect {
         x: col_x.saturating_add(CANVAS_INSET_PX),
-        y: next_y.saturating_add(CANVAS_INSET_PX),
+        y: next_y,
         width: col_w.saturating_sub(CANVAS_INSET_PX.saturating_mul(2)),
-        height: rem_h.saturating_sub(CANVAS_INSET_PX.saturating_mul(2)),
+        height: rem_h.saturating_sub(CANVAS_INSET_PX),
     };
     let (devtools_dock, devtools_tab_rects) = layout_devtools_dock(input.devtools_open, content);
     let pane_content = if let Some(dock) = devtools_dock {
@@ -207,8 +319,11 @@ fn layout_devtools_dock(
     (Some(dock), tabs)
 }
 
-fn layout_toolbar_buttons(omnibox: PixelRect) -> (PixelRect, PixelRect, PixelRect, PixelRect) {
-    let pad_y = 12u32.min(omnibox.height / 4);
+fn layout_toolbar_buttons(
+    omnibox: PixelRect,
+    include_profile_button: bool,
+) -> (PixelRect, PixelRect, PixelRect, PixelRect) {
+    let pad_y = 11u32.min(omnibox.height / 4);
     let btn_h = omnibox.height.saturating_sub(pad_y.saturating_mul(2));
     let btn_y = omnibox.y.saturating_add(pad_y);
     let right_edge = omnibox
@@ -216,18 +331,24 @@ fn layout_toolbar_buttons(omnibox: PixelRect) -> (PixelRect, PixelRect, PixelRec
         .saturating_add(omnibox.width)
         .saturating_sub(TOOLBAR_BTN_PAD_X.min(omnibox.width / 4));
 
-    let max_profile_w = omnibox.width / 3;
-    let profile_w = PROFILE_BUTTON_W.min(max_profile_w);
-    let profile_x = right_edge.saturating_sub(profile_w);
-    let profile_button = PixelRect {
-        x: profile_x,
-        y: btn_y,
-        width: profile_w,
-        height: btn_h,
+    let (profile_button, toggle_right) = if include_profile_button {
+        let max_profile_w = omnibox.width / 3;
+        let profile_w = PROFILE_BUTTON_W.min(max_profile_w);
+        let profile_x = right_edge.saturating_sub(profile_w);
+        (
+            PixelRect {
+                x: profile_x,
+                y: btn_y,
+                width: profile_w,
+                height: btn_h,
+            },
+            profile_x.saturating_sub(TOOLBAR_BTN_GAP),
+        )
+    } else {
+        (PixelRect::ZERO, right_edge)
     };
 
-    let toggle_w = LAYOUT_TOGGLE_W.min(profile_x.saturating_sub(omnibox.x));
-    let toggle_right = profile_x.saturating_sub(TOOLBAR_BTN_GAP);
+    let toggle_w = LAYOUT_TOGGLE_W.min(toggle_right.saturating_sub(omnibox.x));
     let toggle_x = toggle_right.saturating_sub(toggle_w).max(omnibox.x);
     let layout_toggle_button = PixelRect {
         x: toggle_x,
@@ -276,6 +397,7 @@ fn layout_toolbar_buttons(omnibox: PixelRect) -> (PixelRect, PixelRect, PixelRec
 fn layout_profile_switcher(
     input: &LayoutInput,
     profile_button: PixelRect,
+    anchor_above: bool,
     window_w: u32,
     window_h: u32,
 ) -> (Option<PixelRect>, Vec<(String, PixelRect)>) {
@@ -289,16 +411,6 @@ fn layout_profile_switcher(
     let has_footer = total > MAX_VISIBLE_PROFILE_ROWS;
 
     let pop_w = PROFILE_POPOVER_W.min(window_w.saturating_sub(8).max(1));
-    let btn_right = profile_button.x.saturating_add(profile_button.width);
-    let pop_x = btn_right
-        .saturating_sub(pop_w)
-        .min(window_w.saturating_sub(pop_w));
-    let pop_y = profile_button
-        .y
-        .saturating_add(profile_button.height)
-        .saturating_add(6)
-        .min(window_h);
-
     let rows_h = u32::try_from(visible_count)
         .unwrap_or(0)
         .saturating_mul(PROFILE_ROW_H);
@@ -307,7 +419,25 @@ fn layout_profile_switcher(
         .saturating_add(rows_h)
         .saturating_add(footer_h)
         .saturating_add(8);
-    let pop_h = desired_h.min(window_h.saturating_sub(pop_y));
+
+    let (pop_x, pop_y, pop_h) = if anchor_above {
+        let px = profile_button.x.min(window_w.saturating_sub(pop_w));
+        let bottom = profile_button.y.saturating_sub(6);
+        let h = desired_h.min(bottom);
+        (px, bottom.saturating_sub(h), h)
+    } else {
+        let btn_right = profile_button.x.saturating_add(profile_button.width);
+        let px = btn_right
+            .saturating_sub(pop_w)
+            .min(window_w.saturating_sub(pop_w));
+        let py = profile_button
+            .y
+            .saturating_add(profile_button.height)
+            .saturating_add(6)
+            .min(window_h);
+        let h = desired_h.min(window_h.saturating_sub(py));
+        (px, py, h)
+    };
 
     let popover = PixelRect {
         x: pop_x,
@@ -363,6 +493,7 @@ fn layout_sidebar_and_tabs(
             top_tab_strip: None,
             tab_rects: Vec::new(),
             new_tab_button: PixelRect::ZERO,
+            profile_button: None,
             col_x: rail_w,
             col_y: 0,
             col_w: avail_w,
@@ -378,10 +509,15 @@ fn layout_vertical_sidebar(
     avail_w: u32,
     height: u32,
 ) -> SidebarLayout {
+    let window_w = rail_w.saturating_add(avail_w);
     let target = if expanded {
-        SIDEBAR_EXPANDED_WIDTH
+        if window_w <= SIDEBAR_BREAKPOINT_NARROW_PX {
+            SIDEBAR_NARROW_PX
+        } else {
+            SIDEBAR_WIDE_PX
+        }
     } else {
-        SIDEBAR_COMPACT_WIDTH
+        SIDEBAR_RAIL_PX
     };
     let sb_w = target.min(avail_w);
     let sidebar = PixelRect {
@@ -390,12 +526,50 @@ fn layout_vertical_sidebar(
         width: sb_w,
         height,
     };
-    let top_offset = if expanded { BRAND_HEADER_H } else { 8 };
-    let tab_rects = layout_vertical_tab_pills(sidebar, tabs, top_offset);
-    let new_tab_button = if expanded && sb_w >= 80 && height >= BRAND_HEADER_H {
+    let pad_x = sidebar_pad_x(window_w, expanded).min(sb_w / 4);
+    let pad_b = sidebar_pad_bottom(window_w, expanded);
+    let inner_w = sb_w.saturating_sub(pad_x.saturating_mul(2));
+
+    let min_profile_h = TOOLBAR_HEIGHT_PX
+        .saturating_add(PROFILE_SWITCHER_H)
+        .saturating_add(pad_b);
+    let profile_button = if inner_w > 0 && height >= min_profile_h {
+        Some(PixelRect {
+            x: sidebar.x.saturating_add(pad_x),
+            y: sidebar
+                .y
+                .saturating_add(height)
+                .saturating_sub(pad_b.saturating_add(PROFILE_SWITCHER_H)),
+            width: inner_w,
+            height: PROFILE_SWITCHER_H,
+        })
+    } else {
+        Some(PixelRect::ZERO)
+    };
+
+    let top_offset = if sidebar_space_switcher_rect(sidebar, window_w).is_some() {
+        TOOLBAR_HEIGHT_PX
+            .saturating_add(SPACE_SWITCHER_H)
+            .saturating_add(SIDEBAR_TABLIST_TOP_GAP)
+    } else {
+        TOOLBAR_HEIGHT_PX
+    };
+    let bottom_limit = if let Some(foot) = sidebar_foot_rect(sidebar, expanded, window_w) {
+        foot.y.saturating_sub(SIDEBAR_FOOT_GAP)
+    } else if let Some(prof) = profile_button.filter(|r| r.is_non_empty()) {
+        prof.y.saturating_sub(SIDEBAR_FOOT_GAP)
+    } else {
+        sidebar.y.saturating_add(height)
+    };
+
+    let tab_rects = layout_vertical_tab_pills(sidebar, tabs, top_offset, bottom_limit, pad_x);
+    let new_tab_button = if expanded && sb_w >= 80 && height >= TOOLBAR_HEIGHT_PX {
         PixelRect {
-            x: sidebar.x.saturating_add(sidebar.width).saturating_sub(36),
-            y: sidebar.y.saturating_add(8),
+            x: sidebar
+                .x
+                .saturating_add(sidebar.width)
+                .saturating_sub(pad_x.saturating_add(28)),
+            y: sidebar.y.saturating_add((TOOLBAR_HEIGHT_PX - 28) / 2),
             width: 28,
             height: 28,
         }
@@ -407,6 +581,7 @@ fn layout_vertical_sidebar(
         top_tab_strip: None,
         tab_rects,
         new_tab_button,
+        profile_button,
         col_x: rail_w.saturating_add(sb_w),
         col_y: 0,
         col_w: avail_w.saturating_sub(sb_w),
@@ -438,6 +613,7 @@ fn layout_top_tab_strip(tabs: &[TabLayoutItem], width: u32, height: u32) -> Side
         top_tab_strip: Some(strip),
         tab_rects,
         new_tab_button,
+        profile_button: None,
         col_x: 0,
         col_y: strip_h,
         col_w: width,
@@ -449,11 +625,12 @@ fn layout_vertical_tab_pills(
     sidebar: PixelRect,
     tabs: &[TabLayoutItem],
     top_offset: u32,
+    bottom_limit: u32,
+    pad: u32,
 ) -> Vec<(u64, PixelRect)> {
-    let pad = 6u32.min(sidebar.width / 4);
     let pill_w = sidebar.width.saturating_sub(pad.saturating_mul(2));
     let mut y = sidebar.y.saturating_add(top_offset);
-    let max_y = sidebar.y.saturating_add(sidebar.height);
+    let max_y = bottom_limit.min(sidebar.y.saturating_add(sidebar.height));
     let mut out = Vec::with_capacity(tabs.len());
     for tab in tabs {
         if pill_w == 0 || y >= max_y {
@@ -768,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_inset_applied_on_all_four_sides() {
+    fn viewport_inset_matches_browser_css() {
         let input = LayoutInput {
             window_id: 1,
             sidebar_mode: SidebarMode::VerticalExpanded,
@@ -788,11 +965,39 @@ mod tests {
         let next_y = layout.omnibox.y + layout.omnibox.height;
         let rem_h = 800 - next_y;
 
+        assert_eq!(SIDEBAR_WIDE_PX, 232);
+        assert_eq!(SIDEBAR_NARROW_PX, 195);
+        assert_eq!(SIDEBAR_RAIL_PX, 60);
+        assert_eq!(TOOLBAR_HEIGHT_PX, 56);
         assert_eq!(CANVAS_INSET_PX, 8);
+
+        assert_eq!(sidebar.width, SIDEBAR_WIDE_PX);
+        assert_eq!(layout.omnibox.height, TOOLBAR_HEIGHT_PX);
         assert_eq!(layout.content.x, col_x + CANVAS_INSET_PX);
-        assert_eq!(layout.content.y, next_y + CANVAS_INSET_PX);
+        assert_eq!(layout.content.y, next_y);
         assert_eq!(layout.content.width, col_w - CANVAS_INSET_PX * 2);
-        assert_eq!(layout.content.height, rem_h - CANVAS_INSET_PX * 2);
+        assert_eq!(layout.content.height, rem_h - CANVAS_INSET_PX);
+
+        // Single profile switcher sits at the bottom of the sidebar below foot bar and space switcher.
+        let space = sidebar_space_switcher_rect(sidebar, 1280).expect("space switcher");
+        let foot = sidebar_foot_rect(sidebar, true, 1280).expect("foot bar");
+        assert_eq!(space.y, TOOLBAR_HEIGHT_PX);
+        assert!(layout.profile_button.x >= sidebar.x);
+        assert!(layout.profile_button.x + layout.profile_button.width <= sidebar.x + sidebar.width);
+        assert!(foot.y + foot.height <= layout.profile_button.y);
+
+        // Narrow breakpoint <= 1050 narrows sidebar to 195px.
+        let narrow = compute_chrome_layout(&input, 1024, 768);
+        assert_eq!(
+            narrow.sidebar.expect("narrow sidebar").width,
+            SIDEBAR_NARROW_PX
+        );
+
+        // Compact rail uses 60px width.
+        let mut rail_input = input;
+        rail_input.sidebar_mode = SidebarMode::VerticalCompact;
+        let rail = compute_chrome_layout(&rail_input, 1280, 800);
+        assert_eq!(rail.sidebar.expect("rail sidebar").width, SIDEBAR_RAIL_PX);
     }
 
     #[test]

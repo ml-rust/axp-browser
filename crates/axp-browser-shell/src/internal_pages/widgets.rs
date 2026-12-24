@@ -6,7 +6,8 @@ use crate::chrome::PixelRect;
 use crate::chrome_font::GLYPH_H;
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, lerp_rgba};
-use crate::model::ShellState;
+use crate::model::{ShellState, ThemeMode};
+use crate::tokens::tokens_for_theme;
 
 use super::actions::InternalHitTarget;
 
@@ -347,6 +348,7 @@ pub(super) fn paint_option_card(
 }
 
 pub(super) fn dummy_palette() -> ChromePalette {
+    let t = tokens_for_theme(ThemeMode::Light);
     let z = [0, 0, 0, 255];
     ChromePalette {
         bg: z,
@@ -354,6 +356,10 @@ pub(super) fn dummy_palette() -> ChromePalette {
         omnibox_bg: z,
         input_bg: z,
         input_border: z,
+        raised: t.raised,
+        tint: t.tint,
+        on_accent: t.on_accent,
+        info: t.info,
         tab_bg: z,
         tab_active_bg: z,
         hover_bg: z,

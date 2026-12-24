@@ -1,16 +1,18 @@
 //! Overlay and DevTools dock painters for browser chrome.
 
-use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect};
+use crate::chrome::{ChromeLayout, PixelRect};
 use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
-use crate::chrome_icons::{ChromeIcon, draw_browsr_logo, draw_icon};
+use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{
     VectorPainter, clamp_scale_factor, fill_rect, scale_f64, scale_rect, scale_u32,
 };
 use crate::devtools::{DevToolsState, DevToolsTab};
 use crate::interaction::UiInteractionState;
-use crate::model::{ShellState, SidebarMode};
-use crate::tokens::{BANNER_RADIUS_PX, POPOVER_RADIUS_PX};
+use crate::model::ShellState;
+use crate::tokens::{
+    BANNER_RADIUS_PX, ICON_STROKE_PX, POPOVER_RADIUS_PX, RADIUS_CONTROL_PX, RADIUS_PANEL_PX,
+};
 
 pub(crate) const SEARCH_INPUT_RADIUS: f64 = 10.0;
 
@@ -112,48 +114,125 @@ fn draw_command_palette(
     accent: [u8; 4],
     s: f32,
 ) {
-    let w = 440u32.min(content.width.saturating_sub(16).max(1));
-    let h = 180u32.min(content.height.saturating_sub(16).max(1));
+    let entries = state.command_palette.matching_entries(state);
+    let visible_count = entries.len().min(6);
+    let (header_h, row_h, footer_h) = (44u32, 37u32, 26u32);
+    let desired_h = 16 + header_h + (visible_count as u32) * row_h + footer_h;
+    let pct_w = (content.width.saturating_mul(76) / 100).max(1);
+    let w = 680u32
+        .min(pct_w)
+        .min(content.width.saturating_sub(16).max(1));
+    let h = desired_h.min(content.height.saturating_sub(16).max(1));
     let card = PixelRect {
         x: content
             .x
             .saturating_add((content.width.saturating_sub(w)) / 2),
         y: content
             .y
-            .saturating_add(24.min(content.height.saturating_sub(h))),
+            .saturating_add(12.min(content.height.saturating_sub(h))),
         width: w,
         height: h,
     };
     let search = PixelRect {
-        x: card.x.saturating_add(12),
-        y: card.y.saturating_add(12),
-        width: card.width.saturating_sub(24),
-        height: 36u32.min(card.height.saturating_sub(24)),
+        x: card.x.saturating_add(8),
+        y: card.y.saturating_add(8),
+        width: card.width.saturating_sub(16),
+        height: header_h.min(card.height.saturating_sub(16)),
     };
+    let selected_idx = state
+        .command_palette
+        .selected_index
+        .min(visible_count.saturating_sub(1));
+    let panel_r = f64::from(RADIUS_PANEL_PX);
+    let row_r = f64::from(RADIUS_CONTROL_PX);
+
     let mut painter = VectorPainter::new(cw, ch);
     painter.set_scale(s);
-    painter.draw_shadow_stack(card, f64::from(POPOVER_RADIUS_PX), 1.0);
-    painter.fill_rounded_rect(card, f64::from(POPOVER_RADIUS_PX), palette.overlay_bg);
-    painter.stroke_rounded_rect(card, f64::from(POPOVER_RADIUS_PX), 1.25, accent);
-    painter.fill_rounded_rect(search, SEARCH_INPUT_RADIUS, palette.input_bg);
-    painter.stroke_rounded_rect(search, SEARCH_INPUT_RADIUS, 1.0, palette.input_border);
+    painter.draw_shadow_stack(card, panel_r, 1.0);
+    painter.fill_rounded_rect(card, panel_r, palette.overlay_bg);
+    painter.stroke_rounded_rect(card, panel_r, 1.25, accent);
     draw_icon(
         &mut painter,
         ChromeIcon::Search,
-        f64::from(search.x.saturating_add(16)),
+        f64::from(search.x.saturating_add(14)),
         f64::from(search.y) + f64::from(search.height) * 0.5,
-        14.0,
-        1.6,
+        16.0,
+        f64::from(ICON_STROKE_PX),
         palette.text_muted,
     );
+    let divider_y = search.y.saturating_add(search.height);
+    painter.fill_rounded_rect(
+        PixelRect {
+            x: search.x,
+            y: divider_y,
+            width: search.width,
+            height: 1,
+        },
+        0.0,
+        palette.divider,
+    );
+    for idx in 0..visible_count {
+        let ry = divider_y
+            .saturating_add(4)
+            .saturating_add((idx as u32) * row_h);
+        if ry.saturating_add(row_h) > card.y.saturating_add(card.height).saturating_sub(footer_h) {
+            break;
+        }
+        if idx == selected_idx {
+            painter.fill_rounded_rect(
+                PixelRect {
+                    x: card.x.saturating_add(8),
+                    y: ry,
+                    width: card.width.saturating_sub(16),
+                    height: row_h.saturating_sub(2),
+                },
+                row_r,
+                palette.tint,
+            );
+        }
+    }
     painter.render_into_rgba(buf, cw, ch);
+    draw_command_palette_labels(
+        buf,
+        cw,
+        ch,
+        card,
+        search,
+        divider_y,
+        row_h,
+        footer_h,
+        selected_idx,
+        &entries[..visible_count],
+        &state.command_palette.query,
+        palette,
+        accent,
+        s,
+    );
+}
 
-    let label = if state.command_palette.query.is_empty() {
-        "Search commands or tabs...".to_owned()
+#[allow(clippy::too_many_arguments)]
+fn draw_command_palette_labels(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    card: PixelRect,
+    search: PixelRect,
+    divider_y: u32,
+    row_h: u32,
+    footer_h: u32,
+    selected_idx: usize,
+    entries: &[crate::palette::PaletteEntry],
+    query: &str,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+    s: f32,
+) {
+    let label = if query.is_empty() {
+        "Search commands or tabs..."
     } else {
-        state.command_palette.query.clone()
+        query
     };
-    let color = if state.command_palette.query.is_empty() {
+    let color = if query.is_empty() {
         palette.text_muted
     } else {
         palette.text
@@ -170,7 +249,58 @@ fn draw_command_palette(
         scale_u32(search.width.saturating_sub(40), s),
         s,
         color,
-        &label,
+        label,
+    );
+    let bottom_limit = card.y.saturating_add(card.height).saturating_sub(footer_h);
+    for (idx, entry) in entries.iter().enumerate() {
+        let ry = divider_y
+            .saturating_add(4)
+            .saturating_add((idx as u32) * row_h);
+        if ry.saturating_add(row_h) > bottom_limit {
+            break;
+        }
+        let text_y = ry.saturating_add(row_h.saturating_sub(GLYPH_H) / 2);
+        let row_color = if idx == selected_idx {
+            accent
+        } else {
+            palette.text
+        };
+        draw_text_rgba_scaled(
+            buf,
+            cw,
+            ch,
+            scale_u32(card.x.saturating_add(18), s),
+            scale_u32(text_y, s),
+            scale_u32(card.width.saturating_sub(160), s),
+            s,
+            row_color,
+            &entry.label,
+        );
+        if !entry.detail.is_empty() && card.width >= 260 {
+            draw_text_rgba_scaled(
+                buf,
+                cw,
+                ch,
+                scale_u32(card.x.saturating_add(card.width).saturating_sub(136), s),
+                scale_u32(text_y, s),
+                scale_u32(118, s),
+                s,
+                palette.text_muted,
+                &entry.detail,
+            );
+        }
+    }
+    let fy = bottom_limit.saturating_add(footer_h.saturating_sub(GLYPH_H) / 2);
+    draw_text_rgba_scaled(
+        buf,
+        cw,
+        ch,
+        scale_u32(card.x.saturating_add(16), s),
+        scale_u32(fy, s),
+        scale_u32(card.width.saturating_sub(32), s),
+        s,
+        palette.text_muted,
+        "Up/Down Select · Enter Open · Esc Close",
     );
 }
 
@@ -384,100 +514,6 @@ fn draw_rounded_overlay_card(
         s,
         palette.text,
         title,
-    );
-}
-
-pub(crate) fn paint_brand_header_vector(
-    painter: &mut VectorPainter,
-    state: &ShellState,
-    layout: &ChromeLayout,
-    palette: &ChromePalette,
-    interaction: &UiInteractionState,
-    s: f32,
-) {
-    if state.sidebar_mode == SidebarMode::VerticalExpanded
-        && let Some(sb) = layout.sidebar
-        && sb.width >= 96
-        && sb.height >= 40
-    {
-        draw_browsr_logo(
-            painter,
-            scale_f64(f64::from(sb.x.saturating_add(22)), s),
-            scale_f64(f64::from(sb.y.saturating_add(22)), s),
-            scale_f64(24.0, s),
-        );
-    }
-    paint_icon_button_vector(
-        painter,
-        layout.new_tab_button,
-        ChromeHitTarget::NewTabButton,
-        ChromeIcon::NewTab,
-        palette,
-        interaction,
-        s,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_brand_header_label(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    state: &ShellState,
-    layout: &ChromeLayout,
-    palette: &ChromePalette,
-    s: f32,
-) {
-    if state.sidebar_mode == SidebarMode::VerticalExpanded
-        && let Some(sb) = layout.sidebar
-        && sb.width >= 120
-        && sb.height >= 40
-    {
-        draw_text_rgba_scaled(
-            buf,
-            cw,
-            ch,
-            scale_u32(sb.x.saturating_add(40), s),
-            scale_u32(sb.y.saturating_add(16), s),
-            scale_u32(sb.width.saturating_sub(82), s),
-            2.0 * s,
-            palette.text,
-            "Browsr",
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_icon_button_vector(
-    painter: &mut VectorPainter,
-    rect: PixelRect,
-    target: ChromeHitTarget,
-    icon: ChromeIcon,
-    palette: &ChromePalette,
-    interaction: &UiInteractionState,
-    s: f32,
-) {
-    if rect.width == 0 || rect.height == 0 {
-        return;
-    }
-    let bg = if interaction.is_pressed(&target) {
-        palette.press_bg
-    } else if interaction.is_hovered(&target) {
-        palette.hover_bg
-    } else {
-        palette.input_bg
-    };
-    let pr = scale_rect(rect, s);
-    painter.fill_rounded_rect(pr, scale_f64(8.0, s), bg);
-    painter.stroke_rounded_rect(pr, scale_f64(8.0, s), scale_f64(1.0, s), palette.divider);
-    draw_icon(
-        painter,
-        icon,
-        f64::from(pr.x) + f64::from(pr.width) * 0.5,
-        f64::from(pr.y) + f64::from(pr.height) * 0.5,
-        scale_f64(13.0, s),
-        scale_f64(1.5, s),
-        palette.text_muted,
     );
 }
 

@@ -177,19 +177,14 @@ fn check_layout_budget(
     let left_edge = layout
         .sidebar
         .map_or(layout.accent_rail.width, |sb| sb.x.saturating_add(sb.width));
-    let top_edge = layout.takeover_banner.map_or(
-        layout.omnibox.y.saturating_add(layout.omnibox.height),
-        |b| b.y.saturating_add(b.height),
-    );
     let left_inset = layout.content.x.saturating_sub(left_edge);
-    let top_inset = layout.content.y.saturating_sub(top_edge);
     let right_inset = layout
         .window_w
         .saturating_sub(layout.content.x.saturating_add(layout.content.width));
     let bottom_inset = layout
         .window_h
         .saturating_sub(layout.content.y.saturating_add(layout.content.height));
-    let min_inset = left_inset.min(top_inset).min(right_inset).min(bottom_inset);
+    let min_inset = left_inset.min(right_inset).min(bottom_inset);
     if min_inset < MIN_CANVAS_INSET_PX {
         return Err(ShellError::InvalidState(format!(
             "shot '{}' canvas inset {min_inset}px below min {MIN_CANVAS_INSET_PX}px",

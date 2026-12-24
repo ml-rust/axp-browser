@@ -4840,4 +4840,194 @@ rs.getReader().read().then(function() { window._hit('reader'); });
         .await;
         srv.abort();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_non_ascii_cookies_nameless_path_order_and_real_time_max_age() {
+        let (origin, _port, srv) = spawn_http_router_headers(|path, req| {
+            let p = path.split('?').next().unwrap_or("/");
+            let cookie_hdr = req
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("cookie")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap_or_else(|| "NONE".to_owned());
+            match p {
+                "/echo" => (
+                    "200 OK".to_owned(),
+                    vec![
+                        ("Content-Type".to_owned(), "text/plain".to_owned()),
+                        ("Cache-Control".to_owned(), "no-store".to_owned()),
+                    ],
+                    cookie_hdr,
+                ),
+                "/set-utf8" => (
+                    "200 OK".to_owned(),
+                    vec![
+                        ("Content-Type".to_owned(), "text/plain".to_owned()),
+                        ("Cache-Control".to_owned(), "no-store".to_owned()),
+                        ("Set-Cookie".to_owned(), "srv=café; Path=/".to_owned()),
+                    ],
+                    "ok".to_owned(),
+                ),
+                "/n_cookies.html" => (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                    r#"<!doctype html><body><script>
+(async () => {
+  document.cookie = 'dup=1; path=/';
+  document.cookie = 'dup=2; path=/n_cookies.html';
+  document.cookie = '=novalue; path=/';
+  document.cookie = 'g=é; path=/';
+  document.cookie = 'e=😀; path=/';
+  document.cookie = 'ttl=1; max-age=60; path=/';
+  var dc = document.cookie;
+  var dupOrder = dc.indexOf('dup=2') !== -1 && dc.indexOf('dup=1') !== -1 && dc.indexOf('dup=2') < dc.indexOf('dup=1');
+  var hasNoVal = dc.indexOf('novalue') !== -1 && dc.indexOf('=novalue') === -1;
+  var hasLatin = dc.indexOf('g=é') !== -1;
+  var hasTtl = dc.indexOf('ttl=1') !== -1;
+  await fetch('/set-utf8');
+  var echo = await (await fetch('/echo')).text();
+  var echoOk = echo.indexOf('novalue') !== -1 && echo.indexOf('g=é') !== -1 && echo.indexOf('e=😀') !== -1 && echo.indexOf('srv=café') !== -1;
+  var d = document.createElement('div');
+  d.id = 'done';
+  d.textContent = 'dup=' + dupOrder + '|noval=' + hasNoVal + '|latin=' + hasLatin + '|ttl=' + hasTtl + '|echo=' + echoOk;
+  document.body.appendChild(d);
+})().catch(e => {
+  var d = document.createElement('div'); d.id = 'done'; d.textContent = 'ERR:' + e; document.body.appendChild(d);
+});
+</script></body>"#.to_owned(),
+                ),
+                _ => (
+                    "404 Not Found".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    "nf".to_owned(),
+                ),
+            }
+        })
+        .await;
+        assert_both_modes(
+            &format!("{origin}/n_cookies.html"),
+            "dup=true|noval=true|latin=true|ttl=true|echo=true",
+            "item1-non-ascii-cookies",
+        )
+        .await;
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_inline_module_top_level_await_and_image_constructor() {
+        let (origin, _port, srv) = spawn_http_router_headers(|path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            match p {
+                "/n_mod_img.html" => (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                    r#"<!doctype html><body><script>
+(async () => {
+  var i1 = new Image(120, 80);
+  var i2 = new Image();
+  var imgOk = i1.tagName === 'IMG' && i1.width === 120 && i1.height === 80
+    && i2.width === 0 && i2.height === 0
+    && (i1 instanceof HTMLImageElement) && (i1 instanceof Image);
+  var modRes = await new Promise(r => {
+    window.__tlaDone = r;
+    var s = document.createElement('script');
+    s.type = 'module';
+    s.textContent = 'await 0; window.__tlaDone("ran");';
+    document.body.appendChild(s);
+    setTimeout(() => r('timeout'), 1500);
+  });
+  var d = document.createElement('div');
+  d.id = 'done';
+  d.textContent = 'img=' + (imgOk ? 'true' : JSON.stringify([i1.tagName, i1.width, i1.height, i2.width, i2.height, i1 instanceof HTMLImageElement, i1 instanceof Image])) + '|mod=' + modRes;
+  document.body.appendChild(d);
+})().catch(e => {
+  var d = document.createElement('div'); d.id = 'done'; d.textContent = 'ERR:' + e; document.body.appendChild(d);
+});
+</script></body>"#.to_owned(),
+                ),
+                _ => (
+                    "404 Not Found".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    "nf".to_owned(),
+                ),
+            }
+        })
+        .await;
+        assert_both_modes(
+            &format!("{origin}/n_mod_img.html"),
+            "img=true|mod=ran",
+            "item3-inline-module-and-image",
+        )
+        .await;
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_iframe_cleanup_history_and_inline_scripts_no_leak() {
+        let (origin, _port, srv) = spawn_http_router_headers(|path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            match p {
+                "/child.html" => (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                    r#"<!doctype html><body><script>
+history.pushState({ child: 1 }, '', '/child.html?step=1');
+var s = document.createElement('script');
+s.textContent = 'window.__childInline = 1;';
+document.body.appendChild(s);
+window.parent.postMessage('child-ready:' + (history.state && history.state.child), '*');
+</script></body>"#.to_owned(),
+                ),
+                "/n_mem.html" => (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                    r#"<!doctype html><body><script>
+history.replaceState({ parent: 99 }, '');
+(async () => {
+  var ok = 0;
+  for (var i = 0; i < 12; i++) {
+    await new Promise(resolve => {
+      var f = document.createElement('iframe');
+      function onMsg(ev) {
+        if (ev.data === 'child-ready:1') {
+          window.removeEventListener('message', onMsg);
+          f.remove();
+          ok++;
+          resolve();
+        }
+      }
+      window.addEventListener('message', onMsg);
+      f.src = '/child.html?i=' + i;
+      document.body.appendChild(f);
+    });
+  }
+  var d = document.createElement('div');
+  d.id = 'done';
+  d.textContent = 'cycles=' + ok + '|parentState=' + (history.state && history.state.parent);
+  document.body.appendChild(d);
+})().catch(e => {
+  var d = document.createElement('div'); d.id = 'done'; d.textContent = 'ERR:' + e; document.body.appendChild(d);
+});
+</script></body>"#.to_owned(),
+                ),
+                _ => (
+                    "404 Not Found".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    "nf".to_owned(),
+                ),
+            }
+        })
+        .await;
+        assert_both_modes(
+            &format!("{origin}/n_mem.html"),
+            "cycles=12|parentState=99",
+            "item2-iframe-cleanup-cycles",
+        )
+        .await;
+        srv.abort();
+    }
 }

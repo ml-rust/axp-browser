@@ -16,6 +16,7 @@ use crate::model::{
     SidebarMode, SplitNode, TabItem, ThemeMode, Workspace,
 };
 use crate::palette::CommandPalette;
+use crate::route_nav::RouteNavState;
 use crate::tokens::{ProfileSwitcherState, derive_initials, derive_tint_rgb};
 
 impl ShellState {
@@ -88,6 +89,8 @@ impl ShellState {
             report_site_category: BrokenSiteCategory::Layout,
             report_site_url: None,
             update_ready: None,
+            route_nav: RouteNavState::default(),
+            last_copied_url: None,
             host_backed: true,
             pending_control_commands: Vec::new(),
         };

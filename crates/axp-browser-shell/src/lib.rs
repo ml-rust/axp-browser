@@ -17,6 +17,7 @@ mod chrome_overlays;
 mod chrome_overlays_extra;
 mod chrome_paint;
 mod chrome_permissions;
+mod chrome_sidebar;
 mod chrome_toolbar;
 mod chrome_vector;
 mod context_menu;
@@ -35,10 +36,12 @@ mod model_sync;
 mod omnibox;
 mod palette;
 mod rendr_bridge;
+mod route_nav;
 mod screenshots;
 mod session_journal;
 mod sideband_bridge;
 mod svg_wgpu;
+mod text_input;
 mod tokens;
 mod webgl2_wgpu;
 mod window_manager;
@@ -53,6 +56,7 @@ pub use bookmarks::{
 pub use chrome::{
     ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout, hit_test_chrome,
 };
+pub use chrome_icons::ChromeIcon;
 pub use chrome_paint::{
     render_browser_frame, render_browser_frame_scaled, render_browser_frame_with_interaction,
 };
@@ -93,8 +97,13 @@ pub use model::{
     FindBarState, GlanceModal, OmniboxState, PaneRect, ProfileContainer, ProfileMeta, ShellState,
     SidebarMode, SplitAxis, SplitNode, TabItem, ThemeMode, Workspace,
 };
+pub use omnibox::{
+    DEFAULT_SEARCH_ENGINES, OmniMode, OmniSuggestion, OmniSuggestionKind, SearchEngine,
+    build_omni_suggestions, classify_omnibox_input,
+};
 pub use palette::{CommandPalette, PaletteEntry};
 pub use rendr_bridge::{ROOT_LAYER_ID, RendrShellCompositor, TOOLBAR_LAYER_ID, WEB_PANE_LAYER_ID};
+pub use route_nav::{RouteNavState, Scope};
 pub use screenshots::{
     FixtureKind, RenderedShot, ShotMetrics, ShowcaseShot, render_shot, render_shot_scaled,
     showcase_shots, verify_dual_theme_pair,
@@ -105,13 +114,16 @@ pub use svg_wgpu::{
     MAX_SVG_DIM, MAX_SVG_VERTICES, SVG_VERTEX_STRIDE, SVG_WGSL, SvgVertex, SvgWgpuPipeline,
     rasterize_svg_headless, tessellate_svg_display_list,
 };
+pub use text_input::{ClipboardBackend, MemoryClipboard, TextInputState, strip_url_credentials};
 pub use tokens::{
-    BANNER_RADIUS_PX, CANVAS_RADIUS_PX, DARK_TOKENS, LIGHT_TOKENS, MAX_VISIBLE_PROFILE_ROWS,
-    MOTION_MENU_MS, MOTION_PRESS_MS, MOTION_PROFILE_MS, MOTION_SHEET_MS, OMNIBOX_RADIUS_PX,
+    AccentPreset, BANNER_RADIUS_PX, CANVAS_RADIUS_PX, DARK_TOKENS, LIGHT_TOKENS,
+    MAX_VISIBLE_PROFILE_ROWS, MOTION_ENTER_MS, MOTION_EXIT_MS, MOTION_HOVER_MS, MOTION_MENU_MS,
+    MOTION_PRESS_MS, MOTION_PROFILE_MS, MOTION_SHEET_MS, MOTION_SPACE_MS, OMNIBOX_RADIUS_PX,
     PHONE_TOOLBAR_HEIGHT, POPOVER_RADIUS_PX, PROFILE_CARD_RADIUS_PX, ProfileSwitcherState,
-    SIDEBAR_COMPACT_WIDTH, SIDEBAR_EXPANDED_WIDTH, TAB_RADIUS_PX, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT,
-    ThemeTokens, derive_initials, derive_tint_rgb, ease_standard, profile_preset,
-    resolve_theme_mode, tokens_for_theme, wcag_contrast_ratio,
+    RADIUS_SMALL_PX, RADIUS_WINDOW_PX, SIDEBAR_COMPACT_WIDTH, SIDEBAR_EXPANDED_WIDTH,
+    TAB_RADIUS_PX, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, accent_tokens, derive_initials,
+    derive_tint_rgb, ease_standard, profile_preset, resolve_theme_mode, tokens_for_theme,
+    wcag_contrast_ratio,
 };
 pub use webgl2_wgpu::{
     MAX_GPU_TEXTURES, MAX_WEBGL2_INDICES, MAX_WEBGL2_VERTICES, WEBGL2_EXTENDED_WGSL,

@@ -115,6 +115,11 @@ impl PermissionQueue {
         prev_len.saturating_sub(self.prompts.len())
     }
 
+    /// Remove all queued prompts across all tabs.
+    pub fn clear(&mut self) {
+        self.prompts.clear();
+    }
+
     /// Return the frontmost queued prompt for `tab_id`, if any.
     #[must_use]
     pub fn active_for_tab(&self, tab_id: u64) -> Option<&PendingPermissionPrompt> {

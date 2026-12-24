@@ -7,9 +7,10 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use crate::app::ShellLaunchConfig;
 use crate::chrome::{ChromeHitTarget, ChromeLayout};
 use crate::context_menu::ContextMenuAction;
+use crate::devtools::DevToolsTab;
 use crate::file_dialog::{FileDialogFilter, FileDialogMode, FileDialogRequest};
 use crate::internal_pages::{handle_internal_key, open_or_focus_settings, toggle_theme_mode};
-use crate::model::{ShellState, SplitAxis};
+use crate::model::{ShellState, SidebarMode, SplitAxis};
 use crate::palette::execute_selected_palette_entry;
 
 impl std::fmt::Debug for ShellLaunchConfig {
@@ -52,25 +53,68 @@ impl Default for ShellLaunchConfig {
     }
 }
 
-/// Apply a primary-modifier keyboard shortcut (`Ctrl`/`Cmd`), returning `true` when handled.
+/// Apply a global shell keyboard shortcut (`Ctrl`/`Cmd`, `Alt+1..9`, `F12`), returning `true` when handled.
 pub(crate) fn apply_primary_shortcut(
     state: &mut ShellState,
     modifiers: ModifiersState,
     event: &KeyEvent,
 ) -> bool {
-    if event.state != ElementState::Pressed || event.repeat || modifiers.alt_key() {
+    if event.state != ElementState::Pressed || event.repeat {
         return false;
+    }
+    if matches!(event.logical_key, Key::Named(NamedKey::F12)) {
+        state.devtools.open = !state.devtools.open;
+        if state.devtools.open {
+            state.devtools.set_active_tab(DevToolsTab::Network);
+        }
+        state.custom_rule_editor_focused = false;
+        return true;
     }
     let primary = modifiers.control_key() || modifiers.super_key();
-    if !primary {
+    if modifiers.alt_key() && !primary && !modifiers.shift_key() {
+        if let Key::Character(ch) = &event.logical_key {
+            let bytes = ch.as_bytes();
+            if bytes.len() == 1 && (b'1'..=b'9').contains(&bytes[0]) {
+                let idx = usize::from(bytes[0] - b'1');
+                if state.switch_profile_index(idx) {
+                    state.custom_rule_editor_focused = false;
+                    return true;
+                }
+            }
+        }
         return false;
     }
-    let Key::Character(ref ch) = event.logical_key else {
+    if !primary || modifiers.alt_key() {
+        return false;
+    }
+    let Key::Character(ch) = &event.logical_key else {
         return false;
     };
     let handled = match ch.to_ascii_lowercase().as_str() {
         "a" if modifiers.shift_key() => {
             state.ai_drawer.toggle();
+            true
+        }
+        "s" if modifiers.shift_key() => {
+            state.sidebar_mode = match state.sidebar_mode {
+                SidebarMode::VerticalExpanded => SidebarMode::VerticalCompact,
+                SidebarMode::VerticalCompact => SidebarMode::VerticalExpanded,
+                SidebarMode::TopTabStrip | SidebarMode::AutoHide => SidebarMode::VerticalExpanded,
+            };
+            true
+        }
+        "p" if modifiers.shift_key() => {
+            state.toggle_profile_switcher();
+            true
+        }
+        "c" if modifiers.shift_key() => {
+            if let Some(tab) = state.active_tab() {
+                state.last_copied_url = Some(crate::text_input::strip_url_credentials(&tab.url));
+            }
+            true
+        }
+        "d" => {
+            state.toggle_pin_active_tab();
             true
         }
         "k" => {
@@ -79,6 +123,7 @@ pub(crate) fn apply_primary_shortcut(
         }
         "t" => {
             state.open_tab("New Tab", "about:blank");
+            state.omnibox.focused = true;
             true
         }
         "w" => {
@@ -88,7 +133,9 @@ pub(crate) fn apply_primary_shortcut(
             true
         }
         "f" => {
-            state.toggle_find_bar();
+            if !state.find_bar.open {
+                state.toggle_find_bar();
+            }
             true
         }
         "l" => {
@@ -109,6 +156,36 @@ pub(crate) fn apply_primary_shortcut(
         state.custom_rule_editor_focused = false;
     }
     handled
+}
+
+/// Layered `Escape` dismissal: `context_menu` -> `profile_switcher` -> `command_palette` -> `find_bar` -> `glance` -> `omnibox.focused`.
+pub(crate) fn apply_escape_dismiss(state: &mut ShellState) -> bool {
+    if state.context_menu.open {
+        state.context_menu.close();
+        return true;
+    }
+    if state.profile_switcher.open {
+        state.toggle_profile_switcher();
+        return true;
+    }
+    if state.command_palette.open {
+        state.command_palette.open = false;
+        state.command_palette.selected_index = 0;
+        return true;
+    }
+    if state.find_bar.open {
+        state.close_find_bar();
+        return true;
+    }
+    if state.glance.is_some() {
+        state.close_glance();
+        return true;
+    }
+    if state.omnibox.focused {
+        state.omnibox.focused = false;
+        return true;
+    }
+    false
 }
 
 /// Handle a key event while the command palette overlay is open.

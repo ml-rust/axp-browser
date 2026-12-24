@@ -166,9 +166,9 @@ fn chrome_render_and_tab_click_hit_testing() {
         render_browser_frame(&state, 960, 640, Some((pane_w, pane_h, &pane))).expect("render");
     assert_eq!(rgba.len(), 960 * 640 * 4);
 
-    // Accent rail pixel matches active profile accent color.
+    // Accent rail pixel matches the resolved theme focus_ring token.
     let rail_idx = (10 * 960 + 1) * 4;
-    assert_eq!(&rgba[rail_idx..rail_idx + 4], &[32, 164, 240, 255]);
+    assert_eq!(&rgba[rail_idx..rail_idx + 4], &DARK_TOKENS.focus_ring);
 
     // Composited web pane pixel inside content area matches pane source color.
     let pane_px_idx = ((layout.content.y + 10) * 960 + (layout.content.x + 10)) as usize * 4;

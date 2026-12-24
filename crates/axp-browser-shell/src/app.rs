@@ -21,7 +21,7 @@ use crate::app_events::{
 use crate::app_input::{
     ChromeClickOutcome, ContextMenuPointerOutcome, apply_chrome_left_click, apply_chrome_wheel,
     apply_command_palette_key, apply_context_menu_key, apply_context_menu_pointer,
-    apply_find_bar_key, apply_internal_editor_key, apply_primary_shortcut,
+    apply_escape_dismiss, apply_find_bar_key, apply_internal_editor_key, apply_primary_shortcut,
     apply_profile_switcher_key, is_new_window_shortcut, save_page_dialog_request,
     translate_page_key,
 };
@@ -72,6 +72,7 @@ pub struct ShellApp {
     last_upload_skipped: bool,
     interaction: UiInteractionState,
     system_dark: bool,
+    ime_preedit_active: bool,
     pending_inputs: Vec<ViewerInputEvent>,
     next_dialog_request_id: u64,
     init_error: Option<ShellError>,
@@ -125,6 +126,7 @@ impl ShellApp {
             last_upload_skipped: false,
             interaction,
             system_dark: true,
+            ime_preedit_active: false,
             pending_inputs: Vec::new(),
             next_dialog_request_id: 1,
             init_error: None,
@@ -262,6 +264,9 @@ impl ShellApp {
     }
 
     fn handle_key_event(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
+        if self.ime_preedit_active {
+            return;
+        }
         if is_new_window_shortcut(self.modifiers, event) {
             if self.secondary_windows.len() >= MAX_SECONDARY_WINDOWS {
                 self.init_error = Some(ShellError::WindowInit(format!(
@@ -289,6 +294,14 @@ impl ShellApp {
             return;
         }
         if event.state != ElementState::Pressed {
+            return;
+        }
+        if matches!(
+            event.logical_key,
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+        ) && apply_escape_dismiss(&mut self.state)
+        {
+            self.request_redraw_with_chrome();
             return;
         }
         if apply_context_menu_key(&mut self.state, event) {
@@ -528,6 +541,35 @@ impl ShellApp {
         self.redraw_or_exit(event_loop);
     }
 
+    fn handle_ime_commit(&mut self, text: String) {
+        self.ime_preedit_active = false;
+        if text.is_empty() {
+            return;
+        }
+        if self.state.command_palette.open {
+            self.state.command_palette.query.push_str(&text);
+            self.state.command_palette.selected_index = 0;
+            self.request_redraw_with_chrome();
+        } else if self.state.profile_switcher.open {
+            let mut q = self.state.profile_switcher.query.clone();
+            q.push_str(&text);
+            self.state.set_profile_switcher_query(q);
+            self.request_redraw_with_chrome();
+        } else if self.state.find_bar.open {
+            let mut q = self.state.find_bar.query.clone();
+            q.push_str(&text);
+            self.state.set_find_query(q);
+            self.request_redraw_with_chrome();
+        } else if self.state.omnibox.focused {
+            self.state.omnibox.text.push_str(&text);
+            self.request_redraw_with_chrome();
+        } else {
+            self.pending_inputs
+                .push(ViewerInputEvent::TextInput { text });
+            self.flush_inputs_to_sideband();
+        }
+    }
+
     fn redraw_or_exit(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(err) = self.composite_and_upload() {
             self.init_error = Some(err);
@@ -676,12 +718,14 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 self.handle_key_event(event_loop, &event);
                 self.flush_inputs_to_sideband();
             }
+            WindowEvent::Ime(Ime::Preedit(text, _)) => {
+                self.ime_preedit_active = !text.is_empty();
+            }
+            WindowEvent::Ime(Ime::Disabled) => {
+                self.ime_preedit_active = false;
+            }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                if !text.is_empty() {
-                    self.pending_inputs
-                        .push(ViewerInputEvent::TextInput { text });
-                    self.flush_inputs_to_sideband();
-                }
+                self.handle_ime_commit(text);
             }
             WindowEvent::RedrawRequested => {
                 let animating = self.interaction.step(Instant::now());

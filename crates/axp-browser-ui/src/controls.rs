@@ -481,7 +481,9 @@ fn push_toolbar_nodes(reg: &mut ControlRegistry, layout: &ChromeLayout, input: &
                 },
             );
         }
-        let parent_id = (spec.key != "new_tab_button").then(|| omnibox_parent.clone());
+        let in_sidebar = spec.key == "new_tab_button"
+            || (spec.key == "profile_button" && layout.sidebar.is_some());
+        let parent_id = (!in_sidebar).then(|| omnibox_parent.clone());
         push_toolbar_button(reg, input, parent_id, spec);
     }
 }
