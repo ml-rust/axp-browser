@@ -132,6 +132,9 @@ fn cleanup_child_frame_state_inner(vm: &mut Vm, doc_id: u32, keep_window_proxy: 
         state
             .element_namespaces
             .retain(|(d, _, _), _| *d != Some(doc_id));
+        if !keep_window_proxy {
+            let _ = state.frame_tree.remove_doc(doc_id);
+        }
     });
     let removed_window = if let Some(store) = child_window_store_mut(vm) {
         let win = store.windows.remove(&doc_id).map(|(_, h)| h);
@@ -233,7 +236,9 @@ pub(crate) fn cleanup_removed_iframes(
     for &(slot, generation) in iframes {
         let doc_id = match parent_doc_id {
             None => Some(slot),
-            Some(pid) => child_window_store_mut(vm).and_then(|s| s.nested_ids.remove(&(pid, slot))),
+            Some(pid) => with_bridge(vm, |s| s.frame_tree.doc_id_for_parent_slot(Some(pid), slot))
+                .ok()
+                .flatten(),
         };
         if let Some(id) = doc_id {
             queue.push((id, Some(generation)));
@@ -262,31 +267,33 @@ pub(crate) fn cleanup_removed_iframes(
         if !removed_frame && expected_gen.is_some() {
             continue;
         }
-        let nested_children = if let Some(store) = child_window_store_mut(vm) {
-            store.frame_origins.remove(&doc_id);
+        let mut nested_children: Vec<u32> = with_bridge(vm, |state| {
+            let Some(fid) = state.frame_tree.frame_id_for_doc(Some(doc_id)) else {
+                return Vec::new();
+            };
+            state
+                .frame_tree
+                .children_of(fid)
+                .iter()
+                .filter_map(|&cid| state.frame_tree.doc_id_for_frame(cid).flatten())
+                .collect()
+        })
+        .unwrap_or_default();
+        if let Some(store) = child_window_store_mut(vm) {
             store.onload_handlers.remove(&doc_id);
             store.onerror_handlers.remove(&doc_id);
             store.listeners.retain(|(d, _), _| *d != doc_id);
             store
                 .executed_script_counts
                 .retain(|(d, _), _| *d != doc_id);
-            store.nested_ids.retain(|(pid, _), _| *pid != doc_id);
             store.synthetic_doc_owners.remove(&doc_id);
-            let mut kids: Vec<u32> = store
-                .frame_origins
-                .iter()
-                .filter_map(|(&cid, &(p, _))| (p == Some(doc_id)).then_some(cid))
-                .collect();
-            kids.extend(
+            nested_children.extend(
                 store
                     .synthetic_doc_owners
                     .iter()
                     .filter_map(|(&sid, &owner)| (owner == Some(doc_id)).then_some(sid)),
             );
-            kids
-        } else {
-            Vec::new()
-        };
+        }
         cleanup_child_frame_state(vm, doc_id);
         for cid in nested_children {
             queue.push((cid, None));

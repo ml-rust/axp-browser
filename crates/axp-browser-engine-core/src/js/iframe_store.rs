@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Realm, Vm, VmConfig};
 
 use crate::dom::{SlabDom, parse_html_chunked};
-use crate::js::dom_bridge::DomBridgeState;
+use crate::js::dom_bridge::{DomBridgeState, with_bridge};
 use crate::js::ecmar_rt::{get_vm_data, set_vm_data, type_error};
 
 /// Minimal HTML document created synchronously for `about:blank` / src-less `<iframe>`s.
@@ -180,14 +180,8 @@ pub(crate) struct ChildWindowStore {
     pub(crate) onload_handlers: HashMap<u32, (u32, JsValue)>,
     pub(crate) onerror_handlers: HashMap<u32, (u32, JsValue)>,
     pub(crate) listeners: HashMap<(u32, u32), Vec<ChildListener>>,
-    /// Maps `(parent_doc_id, iframe_slot)` to a collision-free synthetic `doc_id`.
-    pub(crate) nested_ids: HashMap<(u32, u32), u32>,
-    /// Monotonic counter for allocating collision-free nested iframe `doc_id`s.
-    pub(crate) next_nested_id: u32,
     /// Maps synthetic `createHTMLDocument()` `doc_id`s to their creator's `active_doc`.
     pub(crate) synthetic_doc_owners: HashMap<u32, Option<u32>>,
-    /// Reverse map from `doc_id` to `(parent_doc_id, iframe_slot)`.
-    pub(crate) frame_origins: HashMap<u32, (Option<u32>, u32)>,
     /// Count of `<script>` elements already executed per `(doc_id, generation)` via `document.write`.
     pub(crate) executed_script_counts: HashMap<(u32, u32), usize>,
     /// Parent-VM globals written by each live child iframe (`doc_id -> { key -> original parent value }`),
@@ -233,31 +227,29 @@ pub(crate) fn resolve_child_doc_id(
     parent_doc_id: Option<u32>,
     iframe_slot: u32,
 ) -> u32 {
-    let Some(parent_id) = parent_doc_id else {
-        return iframe_slot;
-    };
-    let Some(store) = child_window_store_mut(vm) else {
-        return NESTED_DOC_ID_BASE | iframe_slot;
-    };
-    let doc_id = if let Some(&existing) = store.nested_ids.get(&(parent_id, iframe_slot)) {
-        existing
-    } else {
-        let next = NESTED_DOC_ID_BASE.wrapping_add(store.next_nested_id);
-        store.next_nested_id = store.next_nested_id.wrapping_add(1);
-        store.nested_ids.insert((parent_id, iframe_slot), next);
-        next
-    };
-    store
-        .frame_origins
-        .insert(doc_id, (Some(parent_id), iframe_slot));
-    doc_id
+    with_bridge(vm, |state| {
+        let name = state
+            .dom_for(parent_doc_id)
+            .and_then(|dom| dom.get(iframe_slot))
+            .and_then(|n| n.attr("name"))
+            .unwrap_or_default()
+            .to_owned();
+        let (_frame_id, doc_id) =
+            state
+                .frame_tree
+                .resolve_or_attach_child(parent_doc_id, iframe_slot, &name);
+        doc_id
+    })
+    .unwrap_or_else(|_| match parent_doc_id {
+        None => iframe_slot,
+        Some(_) => NESTED_DOC_ID_BASE | iframe_slot,
+    })
 }
 
 /// Look up `(parent_doc_id, iframe_slot)` for a previously resolved child `doc_id`.
 #[must_use]
 pub(crate) fn lookup_frame_origin(vm: &Vm, doc_id: u32) -> (Option<u32>, u32) {
-    child_window_store(vm)
-        .and_then(|store| store.frame_origins.get(&doc_id).copied())
+    with_bridge(vm, |state| state.frame_tree.lookup_parent_and_slot(doc_id))
         .unwrap_or((None, doc_id))
 }
 

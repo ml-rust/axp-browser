@@ -29,8 +29,9 @@ pub(crate) use crate::js::iframe_lifecycle::{
 use crate::js::iframe_nav::{build_child_location, reset_iframe_for_src, wrap_frame_window_proxy};
 pub(crate) use crate::js::iframe_store::{
     ABOUT_BLANK_HTML, ChildFrameDoc, ChildListener, ChildRealmStore, ChildWindowHandle,
-    DocumentHandle, child_window_store, child_window_store_mut, ensure_child_frame_doc,
-    ensure_child_window_store_root, lookup_frame_origin, resolve_child_doc_id, swap_active_doc,
+    DocumentHandle, NESTED_DOC_ID_BASE, child_window_store, child_window_store_mut,
+    ensure_child_frame_doc, ensure_child_window_store_root, lookup_frame_origin,
+    resolve_child_doc_id, swap_active_doc,
 };
 
 /// Parse `<iframe sandbox="...">` attribute into `(opaque_origin, allow_scripts)`.

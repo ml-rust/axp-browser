@@ -86,7 +86,7 @@ pub use ecmar_dom::{
     EcmarDomOutcome, MAX_DOM_MUTATIONS, MAX_TEXT_BYTES, execute_dom_script_with_ecmar,
 };
 pub use http_cache::FetchCacheMode;
-pub(crate) use iframe::{ChildFrameDoc, parse_iframe_sandbox_flags};
+pub(crate) use iframe::{ChildFrameDoc, NESTED_DOC_ID_BASE, parse_iframe_sandbox_flags};
 pub use isolated_world::{IsolatedWorldOutcome, execute_isolated_content_scripts};
 pub(crate) use module_imports::{parse_dynamic_module_imports, parse_static_module_imports};
 pub use modules::{

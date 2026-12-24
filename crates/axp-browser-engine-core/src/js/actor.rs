@@ -16,6 +16,7 @@ thread_local! {
 
 use super::actor_ops::execute_command_on_realm;
 use crate::dom::SlabDom;
+use crate::engine::EngineFrameTree;
 use crate::error::CoreEngineError;
 use crate::js::backend::{FarblingSeed, JsLimits, JsRunOutcome, RafMode};
 use crate::js::dom_bridge::FetchCacheMap;
@@ -31,6 +32,7 @@ pub(crate) struct TurnState {
     pub(crate) local_storage: HashMap<String, String>,
     pub(crate) session_storage: HashMap<String, String>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
+    pub(crate) frame_tree: EngineFrameTree,
 }
 
 pub(super) struct TurnReply {
@@ -184,6 +186,7 @@ pub(super) fn empty_turn_state() -> TurnState {
         local_storage: HashMap::new(),
         session_storage: HashMap::new(),
         child_frames: HashMap::new(),
+        frame_tree: EngineFrameTree::default(),
     }
 }
 

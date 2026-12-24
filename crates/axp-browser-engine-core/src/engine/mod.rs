@@ -11,6 +11,7 @@ mod ecmar_runner;
 mod find_in_page;
 mod frame_font;
 mod frame_state;
+mod frame_tree;
 mod iframe_ingest;
 mod ime;
 mod input;
@@ -23,6 +24,7 @@ mod script_manifest;
 mod subresource_ingest;
 
 pub use find_in_page::FindInPageResult;
+pub use frame_tree::{EngineFrameTree, FrameTreeNode, FrameTreeSnapshot};
 pub use ime::ImeTraceEvent;
 pub use renderer::CoreRenderer;
 pub use repl::{ConsoleEvalResult, MAX_REPL_EXPR_BYTES, MAX_REPL_RESULT_BYTES};

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use ecmar::{Realm, Vm};
 
 use crate::dom::SlabDom;
+use crate::engine::EngineFrameTree;
 use crate::error::CoreEngineError;
 use crate::js::backend::{
     FarblingSeed, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogTimer,
@@ -42,6 +43,7 @@ pub struct FrameJsRealm {
     pub(super) module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     pub(super) import_map: Arc<ImportMap>,
     pub(super) pending_child_frames: Option<HashMap<u32, ChildFrameDoc>>,
+    pub(super) pending_frame_tree: Option<EngineFrameTree>,
     raf_mode: RafMode,
     /// Deterministic `(profile_id, eTLD+1)` noise seed ready for canvas/audio/font farbling consumers.
     farbling_seed: Option<FarblingSeed>,
@@ -83,6 +85,7 @@ impl FrameJsRealm {
             module_sources: Arc::new(HashMap::new()),
             import_map: Arc::new(ImportMap::new()),
             pending_child_frames: None,
+            pending_frame_tree: None,
             raf_mode: RafMode::default(),
             farbling_seed: None,
             origin_url: None,
@@ -142,6 +145,7 @@ impl FrameJsRealm {
         self.module_sources = Arc::new(HashMap::new());
         self.import_map = Arc::new(ImportMap::new());
         self.pending_child_frames = None;
+        self.pending_frame_tree = None;
         self.origin_url = None;
         self.pushed_url = None;
         self.document_epoch = new_epoch;
@@ -477,6 +481,9 @@ impl FrameJsRealm {
         if let Some(cf) = self.pending_child_frames.take() {
             bridge.child_frames = cf;
         }
+        if let Some(ft) = self.pending_frame_tree.take() {
+            bridge.frame_tree = ft;
+        }
         let shared = Rc::new(RefCell::new(bridge));
         let loader = ImportMapModuleLoader::new(base_url.map(str::to_owned));
         if !self.import_map.is_empty() {
@@ -550,6 +557,9 @@ impl FrameJsRealm {
         }
         if let Some(cf) = self.pending_child_frames.take() {
             guard.child_frames = cf;
+        }
+        if let Some(ft) = self.pending_frame_tree.take() {
+            guard.frame_tree = ft;
         }
         guard.active_doc = None;
         drop(guard);
@@ -640,6 +650,7 @@ impl FrameJsRealm {
         })?;
         *dom = std::mem::take(&mut guard.dom);
         self.pending_child_frames = Some(std::mem::take(&mut guard.child_frames));
+        self.pending_frame_tree = Some(std::mem::take(&mut guard.frame_tree));
         guard.active_doc = None;
         if let Some((local, session)) = storage.as_mut() {
             let (l, s) = guard.sync_top_storage_out();

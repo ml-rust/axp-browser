@@ -49,8 +49,8 @@ pub use dom::{
     parse_html_chunked, utf8_to_utf16_offset, utf16_to_utf8_offset,
 };
 pub use engine::{
-    ConsoleEvalResult, CoreRenderer, FindInPageResult, ImeTraceEvent, MAX_REPL_EXPR_BYTES,
-    MAX_REPL_RESULT_BYTES,
+    ConsoleEvalResult, CoreRenderer, EngineFrameTree, FindInPageResult, FrameTreeNode,
+    FrameTreeSnapshot, ImeTraceEvent, MAX_REPL_EXPR_BYTES, MAX_REPL_RESULT_BYTES,
 };
 pub use error::CoreEngineError;
 pub use font_face::{

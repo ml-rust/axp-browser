@@ -9,7 +9,10 @@ use axp_browser_ipc::{
 use url::Url;
 
 use super::bench::PendingScriptEntry;
-use super::bench_subresources::{apply_nav_outcome, is_modulepreload_rel, is_stylesheet_rel};
+use super::bench_subresources::{
+    apply_nav_outcome, is_modulepreload_rel, is_stylesheet_rel, restore_turn_state,
+};
+use super::frame_tree::EngineFrameTree;
 pub(super) use super::ime::ImeTraceEvent;
 use super::subresource_ingest::resolve_url_against_base;
 use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_styles_with_state};
@@ -77,6 +80,7 @@ pub(super) struct FrameState {
     pub(super) pending_cookie_writes: Vec<(String, String)>,
     pub(super) pending_cookie_sync: Option<Vec<String>>,
     pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
+    pub(super) frame_tree: EngineFrameTree,
     pub(super) pending_iframes: HashMap<u32, PendingIframeLoad>,
     pub(super) initial_html: Option<String>,
     pub(super) replay_local_storage: Option<HashMap<String, String>>,
@@ -206,11 +210,25 @@ pub(super) struct BuiltDocumentState {
     pub(super) canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     pub(super) pending_navigation: Option<(String, bool)>,
     pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
+    pub(super) frame_tree: EngineFrameTree,
     pub(super) js_actor: Option<JsRealmActor>,
     pub(super) pending_cookie_writes: Vec<(String, String)>,
 }
 
 #[allow(clippy::too_many_arguments)]
+fn take_frame_turn(
+    frame: &mut FrameState,
+    local_storage: &mut HashMap<String, String>,
+) -> TurnState {
+    TurnState {
+        dom: std::mem::take(&mut frame.dom),
+        local_storage: std::mem::take(local_storage),
+        session_storage: std::mem::take(&mut frame.session_storage),
+        child_frames: std::mem::take(&mut frame.child_frames),
+        frame_tree: std::mem::take(&mut frame.frame_tree),
+    }
+}
+
 pub(super) fn build_document_state(
     url: &str,
     mut dom: SlabDom,
@@ -225,13 +243,14 @@ pub(super) fn build_document_state(
     let has_scripts =
         !defer_scripts && (!collect_script_items(&dom).is_empty() || has_body_onload_attr(&dom));
     let script_start = std::time::Instant::now();
-    let (outcome, last_script_error, child_frames, js_actor) = if has_scripts {
+    let (outcome, last_script_error, child_frames, frame_tree, js_actor) = if has_scripts {
         let mut actor = JsRealmActor::new(document_epoch);
         let turn_state = TurnState {
             dom: std::mem::take(&mut dom),
             local_storage: std::mem::take(local_storage),
             session_storage: std::mem::take(session_storage),
             child_frames: HashMap::new(),
+            frame_tree: EngineFrameTree::new(0, url),
         };
         let (returned, outcome, err) = actor.eval_document_scripts(
             turn_state,
@@ -251,10 +270,12 @@ pub(super) fn build_document_state(
             outcome,
             err.map(|e| e.to_string()),
             returned.child_frames,
+            returned.frame_tree,
             Some(actor),
         )
     } else {
-        (JsRunOutcome::default(), None, HashMap::new(), None)
+        let tree = EngineFrameTree::new(0, url);
+        (JsRunOutcome::default(), None, HashMap::new(), tree, None)
     };
     let script_us = if has_scripts {
         elapsed_us(script_start)
@@ -285,6 +306,7 @@ pub(super) fn build_document_state(
             .pending_navigation_url
             .map(|u| (u, outcome.pending_navigation_replace)),
         child_frames,
+        frame_tree,
         js_actor,
         pending_cookie_writes: outcome.cookie_writes,
     }
@@ -559,53 +581,46 @@ pub(super) fn replay_document_scripts(
     fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) {
-    let mut dom = parse_html_chunked(html);
+    let dom = parse_html_chunked(html);
     if let Some(saved_local) = frame.replay_local_storage.take() {
         *local_storage = saved_local;
     }
     if let Some(saved_session) = frame.replay_session_storage.take() {
         frame.session_storage = saved_session;
     }
-    let (outcome, err, next_actor) =
-        if !collect_script_items(&dom).is_empty() || has_body_onload_attr(&dom) {
-            let mut actor = JsRealmActor::new(frame.document_epoch);
-            let turn_state = TurnState {
-                dom,
-                local_storage: std::mem::take(local_storage),
-                session_storage: std::mem::take(&mut frame.session_storage),
-                child_frames: std::mem::take(&mut frame.child_frames),
-            };
-            let limits = JsLimits {
-                allow_jit: frame.allow_jit,
-                ..JsLimits::default()
-            };
-            let (returned, outcome, err) = actor.eval_document_scripts(
-                turn_state,
-                limits,
-                Some(frame.url.clone()),
-                Some(0),
-                false,
-                Arc::clone(fetch_cache),
-                Arc::clone(&frame.module_sources),
-                frame.js_raf_mode,
-                frame.js_farbling_seed,
-            );
-            dom = returned.dom;
-            *local_storage = returned.local_storage;
-            frame.session_storage = returned.session_storage;
-            frame.child_frames = returned.child_frames;
-            (outcome, err, Some(actor))
-        } else {
-            (JsRunOutcome::default(), None, None)
+    if !collect_script_items(&dom).is_empty() || has_body_onload_attr(&dom) {
+        let mut actor = JsRealmActor::new(frame.document_epoch);
+        frame.dom = dom;
+        let turn_state = take_frame_turn(frame, local_storage);
+        let limits = JsLimits {
+            allow_jit: frame.allow_jit,
+            ..JsLimits::default()
         };
-    frame.js_actor = next_actor;
-    if let Some((x, y)) = outcome.scroll_to {
-        (frame.viewport.scroll_x, frame.viewport.scroll_y) = (x.max(0.0), y.max(0.0));
+        let (returned, outcome, err) = actor.eval_document_scripts(
+            turn_state,
+            limits,
+            Some(frame.url.clone()),
+            Some(0),
+            false,
+            Arc::clone(fetch_cache),
+            Arc::clone(&frame.module_sources),
+            frame.js_raf_mode,
+            frame.js_farbling_seed,
+        );
+        restore_turn_state(frame, local_storage, returned);
+        frame.js_actor = Some(actor);
+        if let Some((x, y)) = outcome.scroll_to {
+            (frame.viewport.scroll_x, frame.viewport.scroll_y) = (x.max(0.0), y.max(0.0));
+        }
+        apply_nav_outcome(frame, &outcome);
+        frame.last_script_error = err.map(|e| e.to_string());
+        frame.canvas_frames = outcome.canvas_frames;
+    } else {
+        frame.js_actor = None;
+        frame.last_script_error = None;
+        frame.canvas_frames.clear();
+        frame.dom = dom;
     }
-    apply_nav_outcome(frame, &outcome);
-    frame.last_script_error = err.map(|e| e.to_string());
-    frame.canvas_frames = outcome.canvas_frames;
-    frame.dom = dom;
     (frame.styles_dirty, frame.layout_dirty) = (true, true);
     frame.ensure_layout_fresh();
     frame.mutation_seq = frame.mutation_seq.saturating_add(1);
@@ -624,12 +639,7 @@ pub(super) fn apply_script_to_frame(
     let farbling_seed = frame.js_farbling_seed;
     let module_sources = Arc::clone(&frame.module_sources);
     let import_map = Arc::clone(&frame.import_map);
-    let turn_state = TurnState {
-        dom: std::mem::take(&mut frame.dom),
-        local_storage: std::mem::take(local_storage),
-        session_storage: std::mem::take(&mut frame.session_storage),
-        child_frames: std::mem::take(&mut frame.child_frames),
-    };
+    let turn_state = take_frame_turn(frame, local_storage);
     let actor = frame
         .js_actor
         .get_or_insert_with(|| JsRealmActor::new(epoch));
@@ -648,10 +658,7 @@ pub(super) fn apply_script_to_frame(
         raf_mode,
         farbling_seed,
     );
-    frame.dom = returned.dom;
-    *local_storage = returned.local_storage;
-    frame.session_storage = returned.session_storage;
-    frame.child_frames = returned.child_frames;
+    restore_turn_state(frame, local_storage, returned);
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -695,21 +702,20 @@ pub(super) fn dispatch_dom_event_to_frame(
     fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) -> bool {
-    let Some(actor) = frame.js_actor.as_mut() else {
+    if frame.js_actor.is_none() {
         return false;
-    };
+    }
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
-    let turn_state = TurnState {
-        dom: std::mem::take(&mut frame.dom),
-        local_storage: std::mem::take(local_storage),
-        session_storage: std::mem::take(&mut frame.session_storage),
-        child_frames: std::mem::take(&mut frame.child_frames),
-    };
+    let turn_state = take_frame_turn(frame, local_storage);
     let limits = JsLimits {
         allow_jit: frame.allow_jit,
         ..JsLimits::default()
+    };
+    let Some(actor) = frame.js_actor.as_mut() else {
+        restore_turn_state(frame, local_storage, turn_state);
+        return false;
     };
     let (returned, result) = actor.dispatch_dom_event(
         turn_state,
@@ -725,10 +731,7 @@ pub(super) fn dispatch_dom_event_to_frame(
         raf_mode,
         farbling_seed,
     );
-    frame.dom = returned.dom;
-    *local_storage = returned.local_storage;
-    frame.session_storage = returned.session_storage;
-    frame.child_frames = returned.child_frames;
+    restore_turn_state(frame, local_storage, returned);
     match result {
         Ok(outcome) => {
             apply_turn_side_effects(frame, &outcome);

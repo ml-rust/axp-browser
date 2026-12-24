@@ -41,6 +41,7 @@ pub(super) fn take_turn_state(
         local_storage: ls,
         session_storage: std::mem::take(&mut frame.session_storage),
         child_frames: std::mem::take(&mut frame.child_frames),
+        frame_tree: std::mem::take(&mut frame.frame_tree),
     }
 }
 
@@ -54,11 +55,13 @@ pub(super) fn restore_turn_state(
         *local_storage,
         frame.session_storage,
         frame.child_frames,
+        frame.frame_tree,
     ) = (
         returned.dom,
         returned.local_storage,
         returned.session_storage,
         returned.child_frames,
+        returned.frame_tree,
     );
 }
 

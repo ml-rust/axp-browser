@@ -539,6 +539,7 @@ impl CoreRenderer {
                 local_storage: std::mem::take(local_storage),
                 session_storage: std::mem::take(&mut frame.session_storage),
                 child_frames: std::mem::take(&mut frame.child_frames),
+                frame_tree: std::mem::take(&mut frame.frame_tree),
             };
             let actor = frame
                 .js_actor
@@ -565,6 +566,7 @@ impl CoreRenderer {
             *local_storage = returned.local_storage;
             frame.session_storage = returned.session_storage;
             frame.child_frames = returned.child_frames;
+            frame.frame_tree = returned.frame_tree;
             if let Some(error) = err {
                 frame.last_script_error = Some(error.to_string());
             }

@@ -24,9 +24,13 @@ pub(super) fn run_guarded_turn(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(state) = state_slot.as_mut() {
             realm.pending_child_frames = Some(std::mem::take(&mut state.child_frames));
+            realm.pending_frame_tree = Some(std::mem::take(&mut state.frame_tree));
             let res = f(realm, state);
             if let Some(cf) = realm.pending_child_frames.take() {
                 state.child_frames = cf;
+            }
+            if let Some(ft) = realm.pending_frame_tree.take() {
+                state.frame_tree = ft;
             }
             res
         } else {

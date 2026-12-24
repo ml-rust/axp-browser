@@ -11,6 +11,7 @@ use ecmar::{EcmaError, EcmaResult, Handle, JsValue, Vm};
 
 use crate::css::selector_list_matches;
 use crate::dom::{NodeKind, SlabDom};
+use crate::engine::EngineFrameTree;
 use crate::js::backend::{JsFetchResponse, JsLimits};
 use crate::js::crypto::install_crypto_api;
 pub(crate) use crate::js::dom_bridge_doc::{
@@ -104,6 +105,7 @@ pub(crate) struct DomBridgeState {
     pub(crate) cookies_by_host: HashMap<(String, String), Vec<super::dom_bridge_doc::DocCookie>>,
     pub(crate) pending_cookie_writes: Vec<(String, String)>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
+    pub(crate) frame_tree: EngineFrameTree,
     pub(crate) dom_indices: HashMap<Option<u32>, DomLookupIndex>,
     pub(crate) element_namespaces: HashMap<(Option<u32>, u32, u32), Option<String>>,
     pub(crate) active_doc: Option<u32>,
@@ -126,6 +128,7 @@ impl DomBridgeState {
         let mut local_storage_by_origin = HashMap::new();
         let mut session_storage_by_origin = HashMap::new();
         let top_origin = super::dom_bridge_doc::origin_from_url_str(base_url.as_deref());
+        let frame_tree = EngineFrameTree::new(0, base_url.as_deref().unwrap_or(""));
         let mut cookies_by_host = HashMap::new();
         super::dom_bridge_doc::sync_cookies_from_local_storage_map(
             base_url.as_deref(),
@@ -157,6 +160,7 @@ impl DomBridgeState {
             cookies_by_host,
             pending_cookie_writes: Vec::new(),
             child_frames: HashMap::new(),
+            frame_tree,
             dom_indices: HashMap::new(),
             element_namespaces: HashMap::new(),
             active_doc: None,
