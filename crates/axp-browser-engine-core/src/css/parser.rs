@@ -281,10 +281,22 @@ pub(super) fn parse_declaration_list(css: &str) -> Vec<Declaration> {
         let raw_val = parser.slice_from(val_start);
         let (cleaned, important) = strip_important(raw_val.trim_end_matches(';').trim());
         if !cleaned.is_empty() {
+            let has_var = super::custom_props::contains_var_call(cleaned);
+            let normalized_value = if has_var || property.starts_with("--") {
+                String::new()
+            } else if cleaned.contains("env(") || cleaned.contains("ENV(") {
+                resolve_env_references(cleaned, SafeAreaInsets::default())
+                    .trim()
+                    .to_ascii_lowercase()
+            } else {
+                cleaned.trim().to_ascii_lowercase()
+            };
             decls.push(Declaration {
                 property,
                 value: cleaned.to_owned(),
+                normalized_value,
                 important,
+                has_var,
             });
         }
     }
@@ -321,21 +333,29 @@ pub(super) fn apply_declaration(
     property: &str,
     value: &str,
 ) {
-    let env_resolved: Cow<'_, str> = if value.contains("env(") || value.contains("ENV(") {
+    let env_resolved = if value.contains("env(") || value.contains("ENV(") {
         Cow::Owned(resolve_env_references(value, SafeAreaInsets::default()))
     } else {
         Cow::Borrowed(value)
     };
     let trimmed = env_resolved.trim();
-    let v: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(trimmed.to_ascii_lowercase())
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        apply_declaration_normalized(style, flags, property, &trimmed.to_ascii_lowercase());
     } else {
-        Cow::Borrowed(trimmed)
-    };
+        apply_declaration_normalized(style, flags, property, trimmed);
+    }
+}
+
+pub(super) fn apply_declaration_normalized(
+    style: &mut ComputedStyle,
+    flags: &mut InheritedFlags,
+    property: &str,
+    v: &str,
+) {
     match property {
-        "display" => style.display = parse_display(&v, style.display),
+        "display" => style.display = parse_display(v, style.display),
         "visibility" => {
-            style.visibility = match v.as_ref() {
+            style.visibility = match v {
                 "hidden" | "collapse" => Visibility::Hidden,
                 _ => Visibility::Visible,
             };
@@ -348,14 +368,8 @@ pub(super) fn apply_declaration(
                 style.opacity = num.clamp(0.0, 1.0);
             }
         }
-        "position" => style.position = parse_position(&v, style.position),
-        "z-index" => {
-            style.z_index = if v == "auto" {
-                None
-            } else {
-                v.parse::<i32>().ok()
-            }
-        }
+        "position" => style.position = parse_position(v, style.position),
+        "z-index" => style.z_index = (v != "auto").then(|| v.parse::<i32>().ok()).flatten(),
         "pointer-events" => {
             style.pointer_events_none = v == "none";
             flags.pointer_events_set = true;
@@ -363,20 +377,20 @@ pub(super) fn apply_declaration(
         "overflow" | "overflow-x" | "overflow-y" => {
             style.overflow_hidden = v.contains("hidden") || v.contains("clip");
         }
-        "width" => style.width = clamp_non_negative_length(parse_length(&v)),
-        "height" => style.height = clamp_non_negative_length(parse_length(&v)),
-        "top" => style.top = parse_length(&v),
-        "left" => style.left = parse_length(&v),
-        "margin" => style.margin = parse_box_edges(&v),
-        "margin-top" => style.margin.top = parse_px(&v),
-        "margin-right" => style.margin.right = parse_px(&v),
-        "margin-bottom" => style.margin.bottom = parse_px(&v),
-        "margin-left" => style.margin.left = parse_px(&v),
-        "padding" => style.padding = clamp_non_negative_edges(parse_box_edges(&v)),
-        "padding-top" => style.padding.top = parse_px(&v).max(0.0),
-        "padding-right" => style.padding.right = parse_px(&v).max(0.0),
-        "padding-bottom" => style.padding.bottom = parse_px(&v).max(0.0),
-        "padding-left" => style.padding.left = parse_px(&v).max(0.0),
+        "width" => style.width = clamp_non_negative_length(parse_length(v)),
+        "height" => style.height = clamp_non_negative_length(parse_length(v)),
+        "top" => style.top = parse_length(v),
+        "left" => style.left = parse_length(v),
+        "margin" => style.margin = parse_box_edges(v),
+        "margin-top" => style.margin.top = parse_px(v),
+        "margin-right" => style.margin.right = parse_px(v),
+        "margin-bottom" => style.margin.bottom = parse_px(v),
+        "margin-left" => style.margin.left = parse_px(v),
+        "padding" => style.padding = clamp_non_negative_edges(parse_box_edges(v)),
+        "padding-top" => style.padding.top = parse_px(v).max(0.0),
+        "padding-right" => style.padding.right = parse_px(v).max(0.0),
+        "padding-bottom" => style.padding.bottom = parse_px(v).max(0.0),
+        "padding-left" => style.padding.left = parse_px(v).max(0.0),
         "background"
         | "background-image"
         | "background-color"
@@ -388,25 +402,25 @@ pub(super) fn apply_declaration(
         | "border-bottom-right-radius"
         | "border-bottom-left-radius"
         | "box-shadow"
-        | "border" => apply_decoration_declaration(style, property, &v),
+        | "border" => apply_decoration_declaration(style, property, v),
         "color" => {
-            style.color = parse_color(&v);
+            style.color = parse_color(v);
             flags.color_set = true;
         }
         "font-size" => {
-            let px = parse_px(&v);
+            let px = parse_px(v);
             if px > 0.0 {
                 style.font_size = px;
                 flags.font_size_set = true;
             }
         }
         "white-space" | "float" | "text-transform" | "cursor" | "-webkit-text-security" => {
-            apply_text_presentation_decl(style, flags, property, &v);
+            apply_text_presentation_decl(style, flags, property, v);
         }
         "isolation" => style.isolation_isolate = v == "isolate",
         "transform" => {
             style.has_transform = v != "none";
-            style.transform = parse_transform(&v, parse_px);
+            style.transform = parse_transform(v, parse_px);
         }
         "filter" => style.has_filter = v != "none",
         "clip-path" => style.has_clip_path = v != "none",
@@ -414,7 +428,7 @@ pub(super) fn apply_declaration(
             style.contain_paint =
                 v.contains("paint") || v.contains("strict") || v.contains("content");
         }
-        _ => apply_flex_grid_declaration(style, property, &v),
+        _ => apply_flex_grid_declaration(style, property, v),
     }
 }
 

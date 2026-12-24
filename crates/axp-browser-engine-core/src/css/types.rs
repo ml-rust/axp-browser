@@ -772,7 +772,9 @@ pub(super) struct InheritedFlags {
 pub(super) struct Declaration {
     pub(super) property: String,
     pub(super) value: String,
+    pub(super) normalized_value: String,
     pub(super) important: bool,
+    pub(super) has_var: bool,
 }
 
 #[derive(Debug, Clone)]
