@@ -3,6 +3,7 @@
 mod render;
 mod scenes;
 mod scenes_extended;
+mod scenes_surfaces;
 mod spec;
 
 pub use render::{render_shot, render_shot_scaled, verify_dual_theme_pair};

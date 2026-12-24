@@ -1,7 +1,13 @@
 //! Profile switcher popover painter extracted from `chrome_overlays`.
 
 use crate::model::{ProfileMeta, ShellState};
+use crate::omnibox::{
+    DEFAULT_SEARCH_ENGINES, OmniSuggestion, OmniSuggestionKind, build_omni_suggestions,
+};
 use crate::shell::font_bitmap::{GLYPH_H, draw_text_rgba_scaled};
+use crate::shell::font_vector::{
+    UiFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
+};
 use crate::shell::icons::{UiIcon, draw_icon};
 use crate::shell::layout::{PixelRect, ShellHitTarget, ShellLayout};
 use crate::shell::overlays::{OverlayPaintCtx, SEARCH_INPUT_RADIUS};
@@ -11,6 +17,199 @@ use crate::tokens::{MAX_VISIBLE_PROFILE_ROWS, POPOVER_RADIUS_PX, PROFILE_CARD_RA
 
 const PROFILE_SEARCH_H: u32 = 34;
 const PROFILE_FOOTER_H: u32 = 26;
+
+fn collect_omnibox_suggestions(state: &ShellState) -> Vec<OmniSuggestion> {
+    let open_tabs: Vec<_> = state
+        .active_workspace()
+        .map(|ws| {
+            ws.tabs
+                .iter()
+                .map(|t| (t.tab_id, t.title.clone(), t.url.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let bookmarks: Vec<_> = state
+        .bookmarks
+        .iter()
+        .map(|b| (b.title.clone(), b.url.clone()))
+        .collect();
+    let history: Vec<_> = state
+        .history
+        .iter()
+        .map(|h| (h.title.clone(), h.url.clone()))
+        .collect();
+    let engine_idx = match state.settings.search_engine {
+        axp_browser_proto::SearchEngine::Google => 1,
+        axp_browser_proto::SearchEngine::Brave => 2,
+        _ => 0,
+    };
+    build_omni_suggestions(
+        &state.omnibox.text,
+        &open_tabs,
+        &bookmarks,
+        &history,
+        &DEFAULT_SEARCH_ENGINES[engine_idx],
+    )
+}
+
+pub(crate) fn draw_omnibox_dropdown(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    ctx: &OverlayPaintCtx<'_>,
+    s: f32,
+) {
+    let suggestions = collect_omnibox_suggestions(ctx.state);
+    if suggestions.is_empty() {
+        return;
+    }
+    let anchor = if ctx.omnibox_rect.is_non_empty() {
+        ctx.omnibox_rect
+    } else {
+        ctx.layout.omnibox
+    };
+    if !anchor.is_non_empty() {
+        return;
+    }
+    let visible = &suggestions[..suggestions.len().min(6)];
+    let (pad, row_h, radius) = (6u32, 38u32, 14.0f64);
+    let card = PixelRect {
+        x: anchor.x,
+        y: anchor.y.saturating_add(anchor.height).saturating_add(6),
+        width: anchor.width,
+        height: pad
+            .saturating_mul(2)
+            .saturating_add((visible.len() as u32).saturating_mul(row_h)),
+    };
+    let mut painter = VectorPainter::new(cw, ch);
+    painter.set_scale(s);
+    painter.draw_shadow_stack(card, radius, 1.0);
+    painter.fill_rounded_rect(card, radius, ctx.palette.panel);
+    painter.stroke_rounded_rect(card, radius, 1.0, ctx.palette.divider);
+    for (idx, item) in visible.iter().enumerate() {
+        let ry = card
+            .y
+            .saturating_add(pad)
+            .saturating_add((idx as u32) * row_h);
+        if idx == 0 {
+            let pill = PixelRect {
+                x: card.x.saturating_add(pad),
+                y: ry.saturating_add(1),
+                width: card.width.saturating_sub(pad.saturating_mul(2)),
+                height: row_h.saturating_sub(2),
+            };
+            painter.fill_rounded_rect(pill, 9.0, ctx.palette.tint);
+        }
+        let icon = match item.kind {
+            OmniSuggestionKind::Bookmark => UiIcon::Star,
+            OmniSuggestionKind::History => UiIcon::Clock,
+            OmniSuggestionKind::SearchEngine => UiIcon::Search,
+            OmniSuggestionKind::TypedUrl
+            | OmniSuggestionKind::OpenTab
+            | OmniSuggestionKind::Command => UiIcon::Globe,
+        };
+        let icon_color = if idx == 0 {
+            ctx.accent
+        } else {
+            ctx.palette.text_muted
+        };
+        draw_icon(
+            &mut painter,
+            icon,
+            f64::from(card.x.saturating_add(pad).saturating_add(18)),
+            f64::from(ry) + f64::from(row_h) * 0.5,
+            16.0,
+            1.6,
+            icon_color,
+        );
+    }
+    painter.render_into_rgba(buf, cw, ch);
+    draw_omnibox_dropdown_labels(
+        buf,
+        cw,
+        ch,
+        card,
+        pad,
+        row_h,
+        visible,
+        ctx.palette,
+        ctx.accent,
+        s,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_omnibox_dropdown_labels(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    card: PixelRect,
+    pad: u32,
+    row_h: u32,
+    visible: &[OmniSuggestion],
+    palette: &ShellPalette,
+    accent: [u8; 4],
+    s: f32,
+) {
+    let title_px = 13.0 * s;
+    let url_px = 12.0 * s;
+    let left_x = card.x.saturating_add(pad).saturating_add(36);
+    let inner_right = card
+        .x
+        .saturating_add(card.width)
+        .saturating_sub(pad.saturating_add(12));
+    for (idx, item) in visible.iter().enumerate() {
+        let ry = card
+            .y
+            .saturating_add(pad)
+            .saturating_add((idx as u32) * row_h);
+        let ry_phys = scale_u32(ry, s);
+        let rh_phys = scale_u32(row_h, s);
+        let display_url = item
+            .target
+            .strip_prefix("https://")
+            .or_else(|| item.target.strip_prefix("http://"))
+            .unwrap_or(&item.target);
+        let avail_w = inner_right.saturating_sub(left_x);
+        let url_w = if !display_url.is_empty() && display_url != item.label && avail_w > 220 {
+            let max_url_phys = scale_u32(avail_w.saturating_mul(42) / 100, s);
+            let measured =
+                measure_text_styled(url_px, UiFont::Regular, display_url).min(max_url_phys);
+            let ux = scale_u32(inner_right, s).saturating_sub(measured);
+            let uy = vertical_center_text_y(ry_phys, rh_phys, url_px, UiFont::Regular);
+            draw_text_styled(
+                buf,
+                cw,
+                ch,
+                ux,
+                uy,
+                measured,
+                url_px,
+                UiFont::Regular,
+                palette.text_muted,
+                display_url,
+            );
+            (measured as f32 / s).ceil() as u32 + 12
+        } else {
+            0
+        };
+        let title_w = avail_w.saturating_sub(url_w);
+        let title_y = vertical_center_text_y(ry_phys, rh_phys, title_px, UiFont::Regular);
+        let title_color = if idx == 0 { accent } else { palette.text };
+        draw_text_styled(
+            buf,
+            cw,
+            ch,
+            scale_u32(left_x, s),
+            title_y,
+            scale_u32(title_w, s),
+            title_px,
+            UiFont::Regular,
+            title_color,
+            &item.label,
+        );
+    }
+}
 
 pub(crate) fn draw_profile_switcher_popover(
     buf: &mut [u8],

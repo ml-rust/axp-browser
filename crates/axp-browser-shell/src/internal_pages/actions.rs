@@ -209,7 +209,8 @@ pub fn is_internal_url(url: &str) -> bool {
     let Some(route_id) = url.strip_prefix("browsr://") else {
         return false;
     };
-    LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id)
+    route_id == "home"
+        || LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id)
         || SETTINGS_ROUTES.iter().any(|(id, _)| *id == route_id)
         || exception_spec(route_id).is_some()
         || ONBOARDING_ROUTES.contains(&route_id)

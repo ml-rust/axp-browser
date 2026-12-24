@@ -151,22 +151,36 @@ pub enum PermissionBarHitTarget {
     Block,
 }
 
-/// Compute the bounding rectangle of the permission infobar anchored at `top_y`.
+/// Compute the bounding rectangle of the permission infobar anchored inside `content`.
 #[must_use]
-pub fn permission_infobar_rect(width: u32, top_y: f32) -> PixelRect {
-    let margin = 12_u32;
-    let bar_w = width.saturating_sub(margin * 2);
+pub fn permission_infobar_rect_in_content(content: PixelRect, top_y: f32) -> PixelRect {
+    let margin = 8_u32;
+    let bar_w = content.width.saturating_sub(margin * 2);
     let y = if top_y.is_finite() && top_y >= 0.0 {
         top_y as u32
     } else {
         0
     };
     PixelRect {
-        x: margin,
+        x: content.x.saturating_add(margin),
         y: y.saturating_add(6),
         width: bar_w,
         height: PERMISSION_BAR_H,
     }
+}
+
+/// Compute the bounding rectangle of the permission infobar anchored at `top_y`.
+#[must_use]
+pub fn permission_infobar_rect(width: u32, top_y: f32) -> PixelRect {
+    permission_infobar_rect_in_content(
+        PixelRect {
+            x: 0,
+            y: 0,
+            width,
+            height: 0,
+        },
+        top_y,
+    )
 }
 
 fn permission_button_rects(bar: PixelRect) -> (PixelRect, PixelRect, PixelRect) {
@@ -228,10 +242,11 @@ pub fn hit_test_permission_infobar(
 }
 
 /// Paint the vector chrome for the active tab's permission infobar.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_permission_infobar(
     painter: &mut VectorPainter,
     state: &ShellState,
-    width: u32,
+    content: PixelRect,
     top_y: f32,
     palette: &ShellPalette,
     accent: [u8; 4],
@@ -243,7 +258,7 @@ pub(crate) fn paint_permission_infobar(
     let Some(prompt) = state.permissions.active_for_tab(tab_id) else {
         return;
     };
-    let bar = permission_infobar_rect(width, top_y);
+    let bar = permission_infobar_rect_in_content(content, top_y);
     if bar.width == 0 {
         return;
     }
@@ -280,7 +295,7 @@ pub(crate) fn paint_permission_infobar_labels(
     buf: &mut [u8],
     width: u32,
     height: u32,
-    logical_w: u32,
+    content: PixelRect,
     state: &ShellState,
     top_y: f32,
     palette: &ShellPalette,
@@ -293,7 +308,7 @@ pub(crate) fn paint_permission_infobar_labels(
     let Some(prompt) = state.permissions.active_for_tab(tab_id) else {
         return;
     };
-    let bar = permission_infobar_rect(logical_w, top_y);
+    let bar = permission_infobar_rect_in_content(content, top_y);
     if bar.width == 0 {
         return;
     }
@@ -315,7 +330,7 @@ pub(crate) fn paint_permission_infobar_labels(
     let allow_ready = PermissionQueue::can_accept_allow(prompt, now_ms);
     let btn_y = allow.y + (allow.height.saturating_sub(GLYPH_H)) / 2;
     let allow_fg = if allow_ready {
-        [255, 255, 255, 255]
+        palette.on_accent
     } else {
         palette.text_muted
     };
@@ -546,6 +561,7 @@ pub(crate) fn draw_permission_and_status_bars(
     buf: &mut [u8],
     width: u32,
     height: u32,
+    content: PixelRect,
     state: &ShellState,
     top_y: f32,
     palette: &ShellPalette,
@@ -564,20 +580,12 @@ pub(crate) fn draw_permission_and_status_bars(
     let now_ms = monotonic_now_ms();
     let mut bar_vec = VectorPainter::new(width, height);
     bar_vec.set_scale(s);
-    paint_permission_infobar(
-        &mut bar_vec,
-        state,
-        logical_w,
-        top_y,
-        palette,
-        accent,
-        now_ms,
-    );
+    paint_permission_infobar(&mut bar_vec, state, content, top_y, palette, accent, now_ms);
     let banner_y = if has_perm { top_y + 42.0 } else { top_y };
     paint_status_banners(&mut bar_vec, state, logical_w, banner_y, palette, accent);
     bar_vec.render_into_rgba(buf, width, height);
     paint_permission_infobar_labels(
-        buf, width, height, logical_w, state, top_y, palette, now_ms, s,
+        buf, width, height, content, state, top_y, palette, now_ms, s,
     );
     paint_status_banner_labels(buf, width, height, state, banner_y, palette, s);
 }
@@ -620,10 +628,16 @@ pub(crate) fn take_permission_bar_click(
 }
 
 /// Return a monotonic timestamp in milliseconds relative to process initialization.
+///
+/// Offset by [`PERMISSION_ALLOW_GUARD_MS`] so prompts explicitly constructed with
+/// `shown_at_ms = 0` (such as deterministic screenshot scenes) render enabled while
+/// live prompts enqueued with `monotonic_now_ms()` keep the full clickjacking guard.
 #[must_use]
 pub fn monotonic_now_ms() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
+    u64::try_from(START.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(PERMISSION_ALLOW_GUARD_MS)
 }
 
 #[cfg(test)]

@@ -67,11 +67,12 @@ const OFFLINE_TABS: &[(u64, &str, &str)] = &[
     (2, "Offline", OFFLINE_URL),
 ];
 
-/// Return the twelve extended Phase 2–4 dual-theme screenshot definitions.
+/// Return the twenty extended dual-theme screenshot definitions.
 #[must_use]
 pub fn extended_page_shots() -> Vec<ShowcaseShot> {
     let mut shots = library_and_settings_shots();
     shots.extend(overlay_and_tool_shots());
+    shots.extend(super::scenes_surfaces::surface_shots());
     shots
 }
 

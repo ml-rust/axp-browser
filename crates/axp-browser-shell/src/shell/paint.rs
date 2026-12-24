@@ -170,21 +170,28 @@ pub fn render_browser_frame_scaled(
     };
     fill_rect(&mut buf, phys_width, phys_height, full, palette.bg);
 
-    let overlay_ctx = OverlayPaintCtx {
+    let mut overlay_ctx = OverlayPaintCtx {
         state,
         layout: &layout,
         palette: &palette,
         accent,
         interaction,
         scale: s,
+        omnibox_rect: PixelRect::ZERO,
     };
-    paint_chrome_vector_pass(&mut buf, phys_width, phys_height, &overlay_ctx);
+    overlay_ctx.omnibox_rect =
+        paint_chrome_vector_pass(&mut buf, phys_width, phys_height, &overlay_ctx);
     paint_content_and_overlays(&mut buf, phys_width, phys_height, &overlay_ctx, web_pane);
 
     Ok((layout, buf))
 }
 
-fn paint_chrome_vector_pass(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayPaintCtx<'_>) {
+fn paint_chrome_vector_pass(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    ctx: &OverlayPaintCtx<'_>,
+) -> PixelRect {
     let s = ctx.scale;
     let mut chrome_vec = VectorPainter::new(phys_w, phys_h);
     paint_chrome_containers(buf, phys_w, phys_h, ctx.layout, ctx.palette, s);
@@ -255,6 +262,7 @@ fn paint_chrome_vector_pass(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &Over
     if let Some(banner) = ctx.layout.takeover_banner {
         draw_takeover_banner_labels(buf, phys_w, phys_h, banner, ctx.palette, ctx.accent, s);
     }
+    omnibox_inner
 }
 
 fn paint_content_and_overlays(
@@ -313,10 +321,28 @@ fn paint_content_and_overlays(
         ctx.accent,
         s,
     );
+    let bar_area = match layout.sidebar {
+        Some(sb) => {
+            let x = sb.x.saturating_add(sb.width);
+            PixelRect {
+                x,
+                y: layout.content.y,
+                width: layout.window_w.saturating_sub(x),
+                height: layout.content.height,
+            }
+        }
+        None => PixelRect {
+            x: 0,
+            y: layout.content.y,
+            width: layout.window_w,
+            height: layout.content.height,
+        },
+    };
     crate::shell::permissions::draw_permission_and_status_bars(
         buf,
         phys_w,
         phys_h,
+        bar_area,
         ctx.state,
         layout.content.y as f32,
         palette,
@@ -413,7 +439,16 @@ fn popover_anchor_for_menu(active_id: &str, layout: &ShellLayout) -> (PixelRect,
             };
             (anchor, layout.sidebar.is_some(), false)
         }
-        "space" | "move" | "folder-menu" | "tab-menu" | "tab-hover" => {
+        "space" => {
+            let anchor = layout
+                .sidebar
+                .and_then(|sb| axp_browser_ui::sidebar_space_switcher_rect(sb, layout.window_w))
+                .or(sidebar_header)
+                .or_else(|| non_empty(layout.new_tab_button).then_some(layout.new_tab_button))
+                .unwrap_or(right_toolbar_btn);
+            (anchor, false, false)
+        }
+        "move" | "folder-menu" | "tab-menu" | "tab-hover" => {
             let anchor = sidebar_header
                 .or_else(|| non_empty(layout.new_tab_button).then_some(layout.new_tab_button))
                 .unwrap_or(right_toolbar_btn);

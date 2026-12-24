@@ -2,6 +2,7 @@
 
 mod actions;
 mod diagnostics_pages;
+mod home_page;
 mod legacy_settings;
 mod library_data;
 mod library_pages;

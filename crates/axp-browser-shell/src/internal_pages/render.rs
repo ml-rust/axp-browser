@@ -10,6 +10,7 @@ use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::{VectorPainter, clamp_scale_factor, fill_rect, scale_rect, scale_u32};
 
+use super::home_page::build_home_page_styled;
 use super::legacy_settings::{RAIL_W, build_settings_scene_styled};
 use super::library_pages::{LIBRARY_ROUTES, build_library_page_styled};
 use super::manager_ui::{StyledLabel, push_styled};
@@ -104,7 +105,11 @@ fn dispatch_internal_route(
         }
     } else {
         let route_id = url.strip_prefix("browsr://")?;
-        if ONBOARDING_ROUTES.contains(&route_id) {
+        if route_id == "home" {
+            let (sc, st) = build_home_page_styled(content_rect, palette, Some(painter), accent);
+            scene = sc;
+            styled = st;
+        } else if ONBOARDING_ROUTES.contains(&route_id) {
             paint_onboarding_card(
                 painter,
                 route_id,

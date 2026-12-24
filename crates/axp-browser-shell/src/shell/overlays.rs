@@ -11,6 +11,7 @@ use crate::shell::font_bitmap::{GLYPH_H, draw_text_rgba_scaled};
 use crate::shell::font_vector::{UiFont, draw_text_styled};
 use crate::shell::icons::{UiIcon, draw_icon};
 use crate::shell::layout::{PixelRect, ShellLayout};
+use crate::shell::overlays_extra::draw_omnibox_dropdown;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::{VectorPainter, clamp_scale_factor, fill_rect, scale_rect, scale_u32};
 use crate::tokens::{ICON_STROKE_PX, POPOVER_RADIUS_PX, RADIUS_CONTROL_PX, RADIUS_PANEL_PX};
@@ -25,6 +26,7 @@ pub(crate) struct OverlayPaintCtx<'a> {
     pub(crate) accent: [u8; 4],
     pub(crate) interaction: &'a UiInteractionState,
     pub(crate) scale: f32,
+    pub(crate) omnibox_rect: PixelRect,
 }
 
 pub(crate) fn draw_overlays(buf: &mut [u8], cw: u32, ch: u32, ctx: &OverlayPaintCtx<'_>) {
@@ -55,6 +57,9 @@ pub(crate) fn draw_overlays(buf: &mut [u8], cw: u32, ch: u32, ctx: &OverlayPaint
             accent,
             s,
         );
+    }
+    if state.omnibox.focused && !state.command_palette.open {
+        draw_omnibox_dropdown(buf, cw, ch, ctx, s);
     }
     if state.command_palette.open {
         draw_command_palette(buf, cw, ch, c, state, palette, accent, s);
@@ -117,7 +122,7 @@ fn draw_command_palette(
 ) {
     let entries = state.command_palette.matching_entries(state);
     let visible_count = entries.len().min(6);
-    let (header_h, row_h, footer_h) = (44u32, 37u32, 26u32);
+    let (header_h, row_h, footer_h) = (44u32, 37u32, 36u32);
     let desired_h = 16 + header_h + (visible_count as u32) * row_h + footer_h;
     let pct_w = (content.width.saturating_mul(76) / 100).max(1);
     let w = 680u32
@@ -291,7 +296,7 @@ fn draw_command_palette_labels(
             );
         }
     }
-    let fy = bottom_limit.saturating_add(footer_h.saturating_sub(GLYPH_H) / 2);
+    let fy = bottom_limit.saturating_add(footer_h.saturating_sub(10).saturating_sub(GLYPH_H) / 2);
     draw_text_rgba_scaled(
         buf,
         cw,
