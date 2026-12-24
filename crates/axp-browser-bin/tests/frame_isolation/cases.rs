@@ -1826,3 +1826,128 @@ setTimeout(function() {{
     srv_a.abort();
     srv_b.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_oopif_spawn_failure_shows_error_doc_and_never_runs_in_parent() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let child_script_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&child_script_hits);
+    let (_origin_b, port_b, srv_b) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/ran" {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                "ok".to_owned(),
+            )
+        } else {
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                "<!doctype html><body><script>fetch('/ran');parent.postMessage('LEAKED','*');</script></body>".to_owned(),
+            )
+        }
+    })
+    .await;
+    let (origin_a, _port_a, srv_a) = spawn_http_router_headers(move |_path, _req| {
+        let body = format!(
+            r#"<!doctype html><body><iframe src="http://localhost:{port_b}/child.html"></iframe><script>
+var got = 'none';
+window.addEventListener('message', function(e) {{ got = String(e.data); }});
+setTimeout(function() {{
+  var d = document.createElement('div'); d.id = 'done';
+  d.textContent = 'parent_alive=true|got=' + got;
+  document.body.appendChild(d);
+}}, 250);
+</script></body>"#
+        );
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    let (host_tx, renderer_tx) = FramedTransport::pair().expect("pair");
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let _ = renderer
+            .serve_loop(renderer_tx, "oopif-fail-closed-test")
+            .await;
+    });
+    let broken_cfg = axp_browser_host::ChildRendererConfig {
+        binary: std::path::PathBuf::from("/nonexistent/axp-browser-cannot-start"),
+        sandbox: false,
+        allow_degraded_sandbox: true,
+        allow_jit: true,
+        open_timeout: Duration::from_secs(5),
+        allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
+    };
+    let bridge = Arc::new(axp_browser_host::OopifProcessPoolBridge::new(
+        "default",
+        broken_cfg,
+        Arc::new(std::sync::Mutex::new(axp_browser_net::CookieJar::new())),
+        None,
+    ));
+    let adapter = Arc::new(
+        SocketPairAdapter::connect_loopback(host_tx, "oopif-fail-closed-test")
+            .await
+            .expect("connect")
+            .with_oopif_bridge(bridge),
+    );
+    let state = Arc::new(
+        BrowserServerState::with_options(adapter, BrowserServerOptions::default()).expect("state"),
+    );
+    let created = state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            1,
+            None,
+            &format!("{origin_a}/top.html"),
+            &ExecOptions::default(),
+        )
+        .await
+        .expect("create_tab");
+    let fid = created.frame_id;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let loop_task = spawn_headless_live_loop(Arc::clone(&state), shutdown_rx);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut done_text = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(q) = state.adapter().query_selector_text(fid, "#done").await
+            && q.found
+        {
+            done_text = q.text;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let matches = state
+        .adapter()
+        .find(fid, "Site process crashed", 10)
+        .await
+        .expect("find error doc");
+
+    let _ = shutdown_tx.send(true);
+    let _ = loop_task.await;
+    renderer_task.abort();
+    srv_a.abort();
+    srv_b.abort();
+
+    assert_eq!(done_text.as_deref(), Some("parent_alive=true|got=none"));
+    assert_eq!(
+        child_script_hits.load(Ordering::SeqCst),
+        0,
+        "cross-site iframe script must NEVER execute in the parent process when spawn fails"
+    );
+    assert!(
+        !matches.is_empty(),
+        "expected crashed/failed error document in iframe slot"
+    );
+}

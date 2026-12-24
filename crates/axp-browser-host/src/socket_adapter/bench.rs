@@ -557,6 +557,7 @@ impl SocketPairAdapter {
                     let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
                     let mut h = build_subresource_headers(item, frame_id);
                     h.push(("content-type".to_owned(), "text/html".to_owned()));
+                    h.push(("x-axp-replace-crashed".to_owned(), "1".to_owned()));
                     let body = crate::oopif_bridge::CRASHED_SITE_ERROR_HTML.as_bytes();
                     let _ = self.push_subresource_with_headers(sid, 200, h, body).await;
                     return true;

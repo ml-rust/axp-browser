@@ -277,17 +277,16 @@ async fn init_desktop_session(
     let adapter = match adapter_res {
         Ok(a) => {
             #[cfg(unix)]
-            let a = if let Some(bridge) = crate::oopif_setup::default_oopif_bridge(
-                profile_id,
-                Arc::new(std::sync::Mutex::new(axp_browser_net::CookieJar::new())),
-                allow_loopback,
-                false,
-                None,
-                false,
-            ) {
+            let a = {
+                let bridge = crate::oopif_setup::default_oopif_bridge(
+                    profile_id,
+                    Arc::new(std::sync::Mutex::new(axp_browser_net::CookieJar::new())),
+                    allow_loopback,
+                    false,
+                    None,
+                    false,
+                );
                 a.with_oopif_bridge(bridge)
-            } else {
-                a
             };
             Arc::new(a)
         }

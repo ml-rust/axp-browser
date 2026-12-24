@@ -119,19 +119,17 @@ pub async fn bench_url_async(opts: BenchUrlOptions) -> Result<BenchUrlReport, St
     let adapter = match adapter_res {
         Ok(adapter) => {
             #[cfg(unix)]
-            if let Some(bridge) = crate::oopif_setup::default_oopif_bridge(
-                "default",
-                cookie_jar,
-                opts.allow_loopback,
-                false,
-                opts.proxy.clone(),
-                opts.browser_headers,
-            ) {
+            let adapter = {
+                let bridge = crate::oopif_setup::default_oopif_bridge(
+                    "default",
+                    cookie_jar,
+                    opts.allow_loopback,
+                    false,
+                    opts.proxy.clone(),
+                    opts.browser_headers,
+                );
                 adapter.with_oopif_bridge(bridge)
-            } else {
-                adapter
-            }
-            #[cfg(not(unix))]
+            };
             adapter
         }
         Err(err) => {

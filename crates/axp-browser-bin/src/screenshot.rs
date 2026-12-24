@@ -258,19 +258,17 @@ async fn capture_viewport_rgba(
     let adapter = match adapter_res {
         Ok(adapter) => {
             #[cfg(unix)]
-            if let Some(bridge) = crate::oopif_setup::default_oopif_bridge(
-                "default",
-                cookie_jar,
-                allow_loopback,
-                false,
-                proxy.map(str::to_owned),
-                browser_headers,
-            ) {
+            let adapter = {
+                let bridge = crate::oopif_setup::default_oopif_bridge(
+                    "default",
+                    cookie_jar,
+                    allow_loopback,
+                    false,
+                    proxy.map(str::to_owned),
+                    browser_headers,
+                );
                 adapter.with_oopif_bridge(bridge)
-            } else {
-                adapter
-            }
-            #[cfg(not(unix))]
+            };
             adapter
         }
         Err(err) => {
