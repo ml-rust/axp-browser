@@ -76,6 +76,7 @@ impl SubresourceBuffer {
             credits: MAX_SUBRESOURCE_CREDITS,
             local_storage_writes: Vec::new(),
             child_storage_writes: Vec::new(),
+            outbound_cross_process_messages: Vec::new(),
         }
     }
 
@@ -147,6 +148,7 @@ impl SubresourceBuffer {
             credits: if eof { 0 } else { 1 },
             local_storage_writes: Vec::new(),
             child_storage_writes: Vec::new(),
+            outbound_cross_process_messages: Vec::new(),
         }
     }
 

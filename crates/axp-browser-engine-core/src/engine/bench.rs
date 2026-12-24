@@ -219,6 +219,8 @@ impl CoreRenderer {
         let cancelled_fetch_ids = std::mem::take(&mut frame.pending_cancelled_fetch_ids);
         let cookie_writes = std::mem::take(&mut frame.pending_cookie_writes);
         let child_storage_writes = std::mem::take(&mut frame.pending_child_storage_writes);
+        let outbound_cross_process_messages =
+            std::mem::take(&mut frame.pending_cross_process_messages);
         let mutation_seq = frame.mutation_seq;
         let last_script_error = frame.last_script_error.clone();
         let default_origin = normalized_origin(&frame.url);
@@ -236,6 +238,7 @@ impl CoreRenderer {
             cancelled_fetch_ids,
             cookie_writes,
             child_storage_writes,
+            outbound_cross_process_messages,
         })
     }
 

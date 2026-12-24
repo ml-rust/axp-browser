@@ -50,6 +50,8 @@ pub struct TickFrameOutcome {
     pub cookie_writes: Vec<(String, String)>,
     /// Bounded child-origin `localStorage` write diffs `(origin, key, value)` from isolated agents.
     pub child_storage_writes: Vec<(String, String, Option<String>)>,
+    /// Outbound cross-process messages emitted during this tick.
+    pub outbound_cross_process_messages: Vec<axp_browser_ipc::WireCrossProcessMessage>,
 }
 
 /// Result returned by [`SocketPairAdapter::click_selector`].
@@ -123,14 +125,13 @@ impl SocketPairAdapter {
         self.tick_frame_with_raf(frame_id, advance_ms, true).await
     }
 
-    /// Advance a frame's event loop, draining due timers and optionally one `rAF` wave when `run_raf` is `true`.
-    pub async fn tick_frame_with_raf(
+    /// Advance a frame's event loop on its own renderer process without recursing into OOPIF children.
+    pub(crate) async fn tick_frame_single_process(
         &self,
         frame_id: u64,
         advance_ms: u64,
         run_raf: bool,
     ) -> Result<TickFrameOutcome, HostError> {
-        self.reap_crashed_oopif_children(frame_id).await;
         let reply = self
             .call(HostToRenderer::TickFrame {
                 frame_id,
@@ -152,6 +153,7 @@ impl SocketPairAdapter {
                 cancelled_fetch_ids,
                 cookie_writes,
                 child_storage_writes,
+                outbound_cross_process_messages,
             } => {
                 self.apply_script_cookie_writes(&cookie_writes);
                 if !child_storage_writes.is_empty() {
@@ -176,10 +178,39 @@ impl SocketPairAdapter {
                     cancelled_fetch_ids,
                     cookie_writes,
                     child_storage_writes,
+                    outbound_cross_process_messages,
                 })
             }
             other => Err(unexpected_or_error(other, "TickFrameResult")),
         }
+    }
+
+    /// Advance a frame's event loop, draining due timers and optionally one `rAF` wave when `run_raf` is `true`.
+    pub async fn tick_frame_with_raf(
+        &self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
+    ) -> Result<TickFrameOutcome, HostError> {
+        self.reap_crashed_oopif_children(frame_id).await;
+        let out = self
+            .tick_frame_single_process(frame_id, advance_ms, run_raf)
+            .await?;
+        if let Some(bridge) = self.oopif_bridge.as_ref() {
+            bridge.register_parent_adapter(frame_id, self.clone()).await;
+            if !out.outbound_cross_process_messages.is_empty() {
+                bridge
+                    .route_cross_process_messages(
+                        frame_id,
+                        out.outbound_cross_process_messages.clone(),
+                    )
+                    .await;
+            }
+            bridge
+                .tick_children_and_route(frame_id, advance_ms, run_raf)
+                .await;
+        }
+        Ok(out)
     }
 
     /// Click the first element matching CSS `selector` in `frame_id`.
@@ -501,25 +532,51 @@ impl SocketPairAdapter {
         self.record_committed_frame_origin(frame_id, &child_url)
             .await;
         if let Some(bridge) = self.oopif_bridge.as_ref() {
+            bridge.register_parent_adapter(frame_id, self.clone()).await;
             let tab_id = self.frame_tab_id(frame_id).await;
             let html = std::str::from_utf8(&item.body).unwrap_or("");
-            if Box::pin(bridge.route_and_commit_child(
+            let iframe_slot = item.iframe_slot.unwrap_or(0);
+            match Box::pin(bridge.route_and_commit_child(
                 tab_id,
                 frame_id,
+                iframe_slot,
+                item.iframe_size,
                 base_url,
                 &item.raw_url,
                 &child_url,
                 html,
             ))
             .await
-            .is_err()
             {
-                let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-                let mut h = build_subresource_headers(item, frame_id);
-                h.push(("content-type".to_owned(), "text/html".to_owned()));
-                let body = crate::oopif_bridge::CRASHED_SITE_ERROR_HTML.as_bytes();
-                let _ = self.push_subresource_with_headers(sid, 200, h, body).await;
-                return true;
+                Ok(Some(binding)) => {
+                    // Single execution: send only a lightweight placeholder to the parent renderer.
+                    let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                    let mut h = build_subresource_headers(item, frame_id);
+                    h.push(("content-type".to_owned(), "text/html".to_owned()));
+                    h.push((
+                        "x-axp-oopif-frame-id".to_owned(),
+                        binding.child_frame_id.to_string(),
+                    ));
+                    h.push(("x-axp-oopif-origin".to_owned(), binding.origin.clone()));
+                    h.push((
+                        "x-axp-oopif-slot".to_owned(),
+                        binding.iframe_slot.to_string(),
+                    ));
+                    let placeholder = b"<!doctype html><body></body>";
+                    let _ = self
+                        .push_subresource_with_headers(sid, 200, h, placeholder)
+                        .await;
+                    return true;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                    let mut h = build_subresource_headers(item, frame_id);
+                    h.push(("content-type".to_owned(), "text/html".to_owned()));
+                    let body = crate::oopif_bridge::CRASHED_SITE_ERROR_HTML.as_bytes();
+                    let _ = self.push_subresource_with_headers(sid, 200, h, body).await;
+                    return true;
+                }
             }
         }
         let child_seed = self.load_child_local_storage_seed(base_url, &child_url);

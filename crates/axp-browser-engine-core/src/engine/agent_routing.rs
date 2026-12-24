@@ -549,6 +549,9 @@ pub(super) fn drain_agent_messages(
         hops = hops.saturating_add(1);
         let batch = std::mem::take(&mut queue);
         for msg in batch {
+            if super::oopif_routing::maybe_queue_remote_cross_agent_msg(frame, &msg) {
+                continue;
+            }
             match msg {
                 pm @ CrossAgentMessage::PostMessage { .. } => handle_post_message_msg(
                     frame,

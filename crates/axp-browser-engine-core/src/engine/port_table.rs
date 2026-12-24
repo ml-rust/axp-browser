@@ -170,7 +170,6 @@ impl MessagePortTable {
     }
 
     /// Return the current owner of `port_id`, if registered.
-    #[cfg(test)]
     pub(crate) fn owner_of(&self, port_id: u64) -> Option<&PortOwner> {
         self.entries.get(&port_id).map(|e| &e.owner)
     }

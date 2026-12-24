@@ -460,6 +460,49 @@ impl CoreRenderer {
             );
             return Vec::new();
         }
+        if let Some(oopif_fid) = completed.headers.iter().find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("x-axp-oopif-frame-id")
+                .then(|| v.trim().parse::<u64>().ok())
+                .flatten()
+        }) {
+            let oopif_origin = completed
+                .headers
+                .iter()
+                .find_map(|(k, v)| {
+                    k.eq_ignore_ascii_case("x-axp-oopif-origin")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap_or_else(|| normalized_origin(&effective_base_url));
+            let oopif_slot = completed
+                .headers
+                .iter()
+                .find_map(|(k, v)| {
+                    k.eq_ignore_ascii_case("x-axp-oopif-slot")
+                        .then(|| v.trim().parse::<u32>().ok())
+                        .flatten()
+                })
+                .or_else(|| matching_slots.first().map(|s| s.0));
+            if let Some(iframe_slot) = oopif_slot {
+                let name = frame
+                    .dom
+                    .get(iframe_slot)
+                    .and_then(|n| n.attr("name"))
+                    .unwrap_or("")
+                    .to_owned();
+                let parent_fid = frame.frame_tree.current_doc_frame_id();
+                frame.child_frames.remove(&iframe_slot);
+                frame.pending_iframes.remove(&iframe_slot);
+                frame.frame_tree.attach_remote_child_frame(
+                    parent_fid,
+                    oopif_fid,
+                    iframe_slot,
+                    &name,
+                    &effective_base_url,
+                    &oopif_origin,
+                );
+            }
+            return Vec::new();
+        }
         let effective_no_frag = strip_url_fragment(&effective_base_url);
         super::iframe_ingest::register_matching_iframe_slots(
             frame,

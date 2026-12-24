@@ -111,13 +111,29 @@ pub async fn bench_url_async(opts: BenchUrlOptions) -> Result<BenchUrlReport, St
         host_tx,
         BENCH_URL_BUILD_ID,
         opts.allow_loopback,
-        cookie_jar,
+        Arc::clone(&cookie_jar),
         opts.proxy.as_deref(),
         opts.browser_headers,
     )
     .await;
     let adapter = match adapter_res {
-        Ok(adapter) => adapter,
+        Ok(adapter) => {
+            #[cfg(unix)]
+            if let Some(bridge) = crate::oopif_setup::default_oopif_bridge(
+                "default",
+                cookie_jar,
+                opts.allow_loopback,
+                false,
+                opts.proxy.clone(),
+                opts.browser_headers,
+            ) {
+                adapter.with_oopif_bridge(bridge)
+            } else {
+                adapter
+            }
+            #[cfg(not(unix))]
+            adapter
+        }
         Err(err) => {
             shutdown_renderer(&mut renderer_task).await;
             return Err(err.to_string());
@@ -126,6 +142,9 @@ pub async fn bench_url_async(opts: BenchUrlOptions) -> Result<BenchUrlReport, St
 
     let result = drive_bench_session(&adapter, &opts, started, deadline).await;
     let _ = adapter.close(BENCH_TAB_ID).await;
+    if let Some(bridge) = adapter.oopif_bridge() {
+        bridge.terminate_all().await;
+    }
     shutdown_renderer(&mut renderer_task).await;
     result
 }

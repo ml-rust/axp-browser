@@ -21,6 +21,7 @@ mod ext_cli;
 mod extract;
 #[cfg(feature = "media")]
 mod media_cli;
+mod oopif_setup;
 mod panic_hook;
 mod profile_storage;
 mod renderer_child;

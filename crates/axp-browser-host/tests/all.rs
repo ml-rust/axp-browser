@@ -2368,6 +2368,7 @@ async fn socketpair_push_subresource_streams_headers_and_chunks() -> TestResult 
             credits: 4,
             local_storage_writes: Vec::new(),
             child_storage_writes: Vec::new(),
+            outbound_cross_process_messages: Vec::new(),
         };
         while let Ok(req) = renderer_tx.recv_request().await {
             let reply = match req.command {

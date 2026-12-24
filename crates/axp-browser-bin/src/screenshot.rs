@@ -250,13 +250,29 @@ async fn capture_viewport_rgba(
         host_tx,
         SCREENSHOT_BUILD_ID,
         allow_loopback,
-        cookie_jar,
+        Arc::clone(&cookie_jar),
         proxy,
         browser_headers,
     )
     .await;
     let adapter = match adapter_res {
-        Ok(adapter) => adapter,
+        Ok(adapter) => {
+            #[cfg(unix)]
+            if let Some(bridge) = crate::oopif_setup::default_oopif_bridge(
+                "default",
+                cookie_jar,
+                allow_loopback,
+                false,
+                proxy.map(str::to_owned),
+                browser_headers,
+            ) {
+                adapter.with_oopif_bridge(bridge)
+            } else {
+                adapter
+            }
+            #[cfg(not(unix))]
+            adapter
+        }
         Err(err) => {
             shutdown_renderer(&mut renderer_task).await;
             return Err(err.to_string());

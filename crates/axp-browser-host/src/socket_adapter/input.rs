@@ -14,19 +14,25 @@ impl SocketPairAdapter {
         frame_id: u64,
         event: WireInputEvent,
     ) -> Result<InputResult, HostError> {
-        match self
-            .call(HostToRenderer::InputEvent { frame_id, event })
-            .await?
+        if let Some(bridge) = self.oopif_bridge.as_ref()
+            && let Some((px, py)) = pointer_coords(&event)
+            && let Ok(rects) = self.query_oopif_rects(frame_id).await
+            && let Some(hit) = rects.into_iter().rev().find(|r| {
+                px >= r.x
+                    && py >= r.y
+                    && px < r.x.saturating_add(r.width)
+                    && py < r.y.saturating_add(r.height)
+            })
         {
-            RendererToHost::InputOutcome(outcome) => Ok(InputResult {
-                applied: outcome.applied,
-                navigate_url: outcome.navigate_url,
-                navigate_replace: outcome.navigate_replace,
-                mutation_seq: outcome.mutation_seq,
-                cursor: outcome.cursor,
-            }),
-            other => Err(unexpected_or_error(other, "InputOutcome")),
+            let translated = translate_pointer(&event, hit.x, hit.y);
+            if let Ok(Some(outcome)) = bridge
+                .send_input_to_child(hit.child_frame_id, translated)
+                .await
+            {
+                return Ok(outcome);
+            }
         }
+        self.send_input_single_process(frame_id, event).await
     }
 
     pub(super) async fn query_devtools_rpc(
@@ -67,5 +73,36 @@ impl SocketPairAdapter {
             RendererToHost::CosmeticRulesAck { rule_count, .. } => Ok(rule_count),
             other => Err(unexpected_or_error(other, "CosmeticRulesAck")),
         }
+    }
+}
+
+fn pointer_coords(event: &WireInputEvent) -> Option<(u32, u32)> {
+    match *event {
+        WireInputEvent::PointerDown { x, y, .. }
+        | WireInputEvent::PointerUp { x, y, .. }
+        | WireInputEvent::PointerMove { x, y } => Some((x, y)),
+        WireInputEvent::KeyDown { .. }
+        | WireInputEvent::TextInput { .. }
+        | WireInputEvent::Wheel { .. } => None,
+    }
+}
+
+fn translate_pointer(event: &WireInputEvent, origin_x: u32, origin_y: u32) -> WireInputEvent {
+    match event.clone() {
+        WireInputEvent::PointerDown { x, y, button } => WireInputEvent::PointerDown {
+            x: x.saturating_sub(origin_x),
+            y: y.saturating_sub(origin_y),
+            button,
+        },
+        WireInputEvent::PointerUp { x, y, button } => WireInputEvent::PointerUp {
+            x: x.saturating_sub(origin_x),
+            y: y.saturating_sub(origin_y),
+            button,
+        },
+        WireInputEvent::PointerMove { x, y } => WireInputEvent::PointerMove {
+            x: x.saturating_sub(origin_x),
+            y: y.saturating_sub(origin_y),
+        },
+        other => other,
     }
 }

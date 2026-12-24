@@ -11,6 +11,7 @@ mod inherit;
 mod input_wire;
 mod limits;
 mod messages;
+mod messages_oopif;
 mod messages_permissions;
 mod patch_limits;
 #[cfg(unix)]
@@ -56,6 +57,9 @@ pub use messages::{
     MAX_SUBRESOURCE_HINTS, MAX_UPLOAD_FILE_BYTES, NO_PARENT_SLOT, RendererToHost, WireActionOp,
     WireDialogEvent, WireDialogKind, WireGeometryScrollDelta, WireNodeEntry, WireNodeRef,
     WireObservation, WireProjectionPatch, WireRect, WireRequest, WireResponse, WireSubresourceHint,
+};
+pub use messages_oopif::{
+    ArchivedWireCrossProcessMessage, ArchivedWireOopifRect, WireCrossProcessMessage, WireOopifRect,
 };
 pub use messages_permissions::{
     ArchivedWireCredentialsMode, ArchivedWireGeolocationResult, ArchivedWirePermissionDecision,

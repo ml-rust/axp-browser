@@ -361,6 +361,8 @@ pub(crate) struct FetchedSubresource {
     pub(crate) body_hash: Option<String>,
     pub(crate) credentials: Option<axp_browser_ipc::WireCredentialsMode>,
     pub(crate) timed_out: bool,
+    pub(crate) iframe_slot: Option<u32>,
+    pub(crate) iframe_size: Option<(u32, u32)>,
 }
 
 pub(crate) fn failed_fetch_subresource(
@@ -386,6 +388,8 @@ pub(crate) fn failed_fetch_subresource(
         body_hash,
         credentials: Some(credentials),
         timed_out,
+        iframe_slot: None,
+        iframe_size: None,
     }
 }
 
@@ -421,6 +425,8 @@ fn failed_typed_subresource(
         body_hash: None,
         credentials: None,
         timed_out: false,
+        iframe_slot: None,
+        iframe_size: None,
     }
 }
 

@@ -370,7 +370,19 @@ async fn connect_in_process_adapter(
         }
         None => SocketPairAdapter::connect(host_tx, SERVE_BUILD_ID).await,
     };
-    res.map_err(|err| err.to_string())
+    let mut adapter = res.map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    if let Some(bridge) = crate::oopif_setup::default_oopif_bridge(
+        "default",
+        Arc::new(std::sync::Mutex::new(CookieJar::new())),
+        allow_loopback,
+        false,
+        proxy.map(str::to_owned),
+        browser_headers,
+    ) {
+        adapter = adapter.with_oopif_bridge(bridge);
+    }
+    Ok(adapter)
 }
 
 #[allow(clippy::too_many_arguments)]

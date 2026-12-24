@@ -212,11 +212,13 @@ where
         paint_ctx,
         &resolve_font,
     );
+    let oopif_rects = super::oopif_routing::collect_oopif_rects(frame);
     Ok(axp_browser_ipc::RendererToHost::CaptureFrame {
         width,
         height,
         rgba: raster.rgba,
         sensitive_rects,
+        oopif_rects,
     })
 }
 

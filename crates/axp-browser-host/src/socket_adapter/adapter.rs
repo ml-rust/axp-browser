@@ -720,14 +720,38 @@ impl EngineAdapter for SocketPairAdapter {
             RendererToHost::CaptureFrame {
                 width,
                 height,
-                rgba,
+                mut rgba,
                 sensitive_rects,
-            } => Ok(CaptureResult {
-                width,
-                height,
-                rgba,
-                sensitive_rects,
-            }),
+                oopif_rects,
+            } => {
+                if !oopif_rects.is_empty()
+                    && let Some(bridge) = self.oopif_bridge.as_ref()
+                {
+                    for rect in oopif_rects {
+                        if let Ok(Some(child)) = bridge
+                            .capture_child(rect.child_frame_id, rect.width, rect.height)
+                            .await
+                        {
+                            super::oopif::blit_rgba_rect(
+                                &mut rgba,
+                                width,
+                                height,
+                                rect.x,
+                                rect.y,
+                                &child.rgba,
+                                child.width,
+                                child.height,
+                            );
+                        }
+                    }
+                }
+                Ok(CaptureResult {
+                    width,
+                    height,
+                    rgba,
+                    sensitive_rects,
+                })
+            }
             other => Err(unexpected_or_error(other, "CaptureFrame")),
         }
     }
@@ -867,6 +891,7 @@ mod tests {
                         url: url.clone(),
                         subresources,
                         local_storage_writes: Vec::new(),
+                        outbound_cross_process_messages: Vec::new(),
                     }
                 }
                 HostToRenderer::SubresourceHeaders { stream_id, .. } => {
@@ -877,6 +902,7 @@ mod tests {
                             credits: 1,
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
                         }
                     } else {
                         RendererToHost::SubresourceCancel { stream_id }
@@ -889,6 +915,7 @@ mod tests {
                             credits: 1,
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
                         }
                     } else {
                         RendererToHost::SubresourceCancel { stream_id }
@@ -1078,6 +1105,7 @@ mod tests {
                         url,
                         subresources: Vec::new(),
                         local_storage_writes: scripted_writes.pop_front().unwrap_or_default(),
+                        outbound_cross_process_messages: Vec::new(),
                     }
                 }
                 HostToRenderer::Navigate {
@@ -1096,6 +1124,7 @@ mod tests {
                         url,
                         subresources: Vec::new(),
                         local_storage_writes: scripted_writes.pop_front().unwrap_or_default(),
+                        outbound_cross_process_messages: Vec::new(),
                     }
                 }
                 _ => RendererToHost::Error {
@@ -1449,6 +1478,7 @@ mod tests {
                             credits: 0,
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
                         }
                     }
                     _ => RendererToHost::Error {
@@ -1527,6 +1557,7 @@ mod tests {
                             url,
                             subresources,
                             local_storage_writes,
+                            outbound_cross_process_messages: Vec::new(),
                         }
                     }
                     HostToRenderer::SubresourceHeaders { stream_id, .. } => {
@@ -1535,6 +1566,7 @@ mod tests {
                             credits: 1,
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
                         }
                     }
                     HostToRenderer::SubresourceChunk { stream_id, eof, .. } => {
@@ -1551,6 +1583,7 @@ mod tests {
                             credits: 1,
                             local_storage_writes,
                             child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
                         }
                     }
                     _ => RendererToHost::Error {
@@ -1705,6 +1738,7 @@ mod tests {
                         url,
                         subresources: Vec::new(),
                         local_storage_writes: Vec::new(),
+                        outbound_cross_process_messages: Vec::new(),
                     },
                     HostToRenderer::SubresourceHeaders {
                         stream_id,
@@ -1722,6 +1756,7 @@ mod tests {
                             credits: 4,
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
                         }
                     }
                     HostToRenderer::SubresourceChunk { stream_id, .. } => {
@@ -1730,6 +1765,7 @@ mod tests {
                             credits: 4,
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
                         }
                     }
                     _ => RendererToHost::Error {
@@ -1769,6 +1805,8 @@ mod tests {
             timeout_ms: None,
             revalidation_etag: None,
             request_origin,
+            iframe_slot: None,
+            iframe_size: None,
         }
     }
 

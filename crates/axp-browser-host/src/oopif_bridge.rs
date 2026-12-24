@@ -4,9 +4,10 @@
 //! [`SiteProcessPool`] and [`FrameTree`], keeping cross-origin same-site children in the
 //! parent's renderer process (where per-origin agents isolate them).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use axp_browser_ipc::WireCrossProcessMessage;
 use axp_browser_net::{CookieJar, PartitionedStorage};
 use tokio::sync::Mutex;
 
@@ -55,6 +56,8 @@ pub enum OopifRouteDecision {
 pub struct OopifFrameBinding {
     /// Host frame ID of the parent document hosting the `<iframe>` slot.
     pub parent_frame_id: u64,
+    /// DOM element slot index of the `<iframe>` inside the parent document.
+    pub iframe_slot: u32,
     /// Host-allocated OOPIF frame ID registered in [`FrameTree`] and [`SiteProcessPool`].
     pub child_frame_id: u64,
     /// Renderer-local frame ID inside the child site process (`0` in unit-only mode).
@@ -80,6 +83,8 @@ pub struct OopifFrameBinding {
 pub struct CrashedOopifSlot {
     /// Parent frame ID containing the `<iframe>` slot.
     pub parent_frame_id: u64,
+    /// DOM element slot index of the crashed `<iframe>`.
+    pub iframe_slot: u32,
     /// Original `src` URL used to address the `<iframe>` slot in the parent.
     pub raw_url: String,
     /// Final URL of the crashed child document.
@@ -90,21 +95,26 @@ pub struct CrashedOopifSlot {
     pub crashed_pid: u32,
 }
 
-struct LiveSiteProcess {
-    adapter: SocketPairAdapter,
-    child: ChildRendererHandle,
+pub(super) struct LiveSiteProcess {
+    pub(super) adapter: SocketPairAdapter,
+    pub(super) child: ChildRendererHandle,
 }
 
-struct BridgeState {
+pub(super) struct BridgeState {
     profile_id: String,
     pool: SiteProcessPool,
     frame_tree: FrameTree,
     policy: ChildProcessSecurityPolicy,
-    processes: HashMap<ProcessSlotId, LiveSiteProcess>,
+    pub(super) processes: HashMap<ProcessSlotId, LiveSiteProcess>,
     slot_origins: HashMap<ProcessSlotId, HashSet<String>>,
-    bindings: HashMap<u64, OopifFrameBinding>,
-    parent_url_to_child: HashMap<(u64, String), u64>,
+    pub(super) bindings: HashMap<u64, OopifFrameBinding>,
+    parent_slot_to_child: HashMap<(u64, u32), u64>,
     parent_slots: HashMap<u64, ProcessSlotId>,
+    pub(super) parent_adapters: HashMap<u64, SocketPairAdapter>,
+    pub(super) parent_origins: HashMap<u64, String>,
+    pub(super) port_owners: HashMap<u64, u64>,
+    pub(super) port_in_transit: HashSet<u64>,
+    pub(super) port_queues: HashMap<u64, VecDeque<(String, Vec<u64>)>>,
     next_child_frame_id: u64,
     next_synthetic_pid: u32,
 }
@@ -119,8 +129,13 @@ impl BridgeState {
             processes: HashMap::new(),
             slot_origins: HashMap::new(),
             bindings: HashMap::new(),
-            parent_url_to_child: HashMap::new(),
+            parent_slot_to_child: HashMap::new(),
             parent_slots: HashMap::new(),
+            parent_adapters: HashMap::new(),
+            parent_origins: HashMap::new(),
+            port_owners: HashMap::new(),
+            port_in_transit: HashSet::new(),
+            port_queues: HashMap::new(),
             next_child_frame_id: FIRST_OOPIF_FRAME_ID,
             next_synthetic_pid: 50_000,
         }
@@ -185,6 +200,7 @@ impl BridgeState {
                 self.frame_tree.remove(binding.child_frame_id);
                 affected.push(CrashedOopifSlot {
                     parent_frame_id: binding.parent_frame_id,
+                    iframe_slot: binding.iframe_slot,
                     raw_url: binding.raw_url.clone(),
                     final_url: binding.final_url.clone(),
                     child_frame_id: binding.child_frame_id,
@@ -206,7 +222,7 @@ pub struct OopifProcessPoolBridge {
     config: Option<ChildRendererConfig>,
     cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
     web_storage: Option<Arc<PartitionedStorage>>,
-    state: Mutex<BridgeState>,
+    pub(super) state: Mutex<BridgeState>,
 }
 
 /// Build the IPC response headers used to render [`CRASHED_SITE_ERROR_HTML`] into `slot`.
@@ -219,6 +235,7 @@ pub(crate) fn crashed_doc_headers(slot: &CrashedOopifSlot) -> Vec<(String, Strin
             "x-axp-frame-id".to_owned(),
             slot.parent_frame_id.to_string(),
         ),
+        ("x-axp-oopif-slot".to_owned(), slot.iframe_slot.to_string()),
         ("x-axp-replace-crashed".to_owned(), "1".to_owned()),
         ("content-type".to_owned(), "text/html".to_owned()),
     ]
@@ -341,9 +358,10 @@ impl OopifProcessPoolBridge {
             .slot_origins
             .entry(slot_id)
             .or_default()
-            .insert(origin);
+            .insert(origin.clone());
         let _ = state.policy.bind_frame(slot_id, parent_frame_id);
         state.parent_slots.insert(parent_frame_id, slot_id);
+        state.parent_origins.insert(parent_frame_id, origin);
         if state.frame_tree.get(parent_frame_id).is_none() {
             state.frame_tree.upsert(
                 parent_frame_id,
@@ -353,15 +371,18 @@ impl OopifProcessPoolBridge {
         Ok(slot_id)
     }
 
-    /// Route a child `<iframe>` document.
+    /// Route a child `<iframe>` document strictly by `(parent_frame_id, iframe_slot)`.
     ///
     /// Returns `Ok(None)` for same-site (including cross-origin same-site) or opaque
     /// documents so they stay inside the parent renderer process. Returns `Ok(Some(binding))`
     /// when the child is cross-site and has been attached to a per-site process slot.
+    #[allow(clippy::too_many_arguments)]
     pub async fn route_and_commit_child(
         &self,
         tab_id: u64,
         parent_frame_id: u64,
+        iframe_slot: u32,
+        iframe_size: Option<(u32, u32)>,
         parent_url: &str,
         raw_url: &str,
         final_url: &str,
@@ -374,7 +395,7 @@ impl OopifProcessPoolBridge {
             return Ok(None);
         };
 
-        let (slot_id, child_frame_id, need_spawn, parent_pid) = {
+        let (slot_id, child_frame_id, need_spawn, parent_pid, parent_length) = {
             let mut state = self.state.lock().await;
             let parent_entry_exists = state.frame_tree.get(parent_frame_id).is_some();
             if !parent_entry_exists {
@@ -389,8 +410,8 @@ impl OopifProcessPoolBridge {
                 .map_or(0, |e| e.renderer_pid);
             let slot_id = state.pool.allocate_or_reuse(key.clone())?;
             let child_frame_id = state
-                .parent_url_to_child
-                .get(&(parent_frame_id, raw_url.to_owned()))
+                .parent_slot_to_child
+                .get(&(parent_frame_id, iframe_slot))
                 .copied()
                 .filter(|id| state.bindings.get(id).is_some_and(|b| !b.crashed))
                 .unwrap_or_else(|| state.alloc_child_frame_id());
@@ -399,8 +420,20 @@ impl OopifProcessPoolBridge {
                 state.policy.bind_process(slot_id, key.clone());
             }
             state.policy.bind_frame(slot_id, child_frame_id)?;
+            let parent_length = state
+                .bindings
+                .values()
+                .filter(|b| b.parent_frame_id == parent_frame_id && !b.crashed)
+                .count()
+                .max(1) as u32;
             let need_spawn = self.config.is_some() && !state.processes.contains_key(&slot_id);
-            (slot_id, child_frame_id, need_spawn, parent_pid)
+            (
+                slot_id,
+                child_frame_id,
+                need_spawn,
+                parent_pid,
+                parent_length,
+            )
         };
 
         if need_spawn && let Some(cfg) = self.config.clone() {
@@ -418,12 +451,24 @@ impl OopifProcessPoolBridge {
                 .or_insert(LiveSiteProcess { adapter, child });
         }
 
-        let (remote_frame_id, renderer_pid) = self
-            .commit_in_child_process(slot_id, tab_id, final_url, html, parent_pid)
+        let (vp_w, vp_h) = iframe_size.unwrap_or((300, 150));
+        let (remote_frame_id, renderer_pid, child_outbound) = self
+            .commit_in_child_process(
+                slot_id,
+                tab_id,
+                child_frame_id,
+                parent_frame_id,
+                parent_length,
+                (vp_w, vp_h),
+                parent_url,
+                final_url,
+                html,
+                parent_pid,
+            )
             .await?;
 
         let origin = origin_from_url(final_url);
-        let binding = {
+        let (binding, sibling_updates) = {
             let mut state = self.state.lock().await;
             state
                 .slot_origins
@@ -442,6 +487,7 @@ impl OopifProcessPoolBridge {
             )?;
             let binding = OopifFrameBinding {
                 parent_frame_id,
+                iframe_slot,
                 child_frame_id,
                 remote_frame_id,
                 slot_id,
@@ -453,22 +499,51 @@ impl OopifProcessPoolBridge {
                 crashed: false,
             };
             state
-                .parent_url_to_child
-                .insert((parent_frame_id, raw_url.to_owned()), child_frame_id);
+                .parent_slot_to_child
+                .insert((parent_frame_id, iframe_slot), child_frame_id);
             state.bindings.insert(child_frame_id, binding.clone());
-            binding
+            let new_len = state
+                .bindings
+                .values()
+                .filter(|b| b.parent_frame_id == parent_frame_id && !b.crashed)
+                .count() as u32;
+            let updates: Vec<WireCrossProcessMessage> = state
+                .bindings
+                .values()
+                .filter(|b| b.parent_frame_id == parent_frame_id && !b.crashed)
+                .map(|b| WireCrossProcessMessage::TreeChanged {
+                    target_frame_id: b.child_frame_id,
+                    parent_length: new_len,
+                })
+                .collect();
+            (binding, updates)
         };
+        let mut to_route = sibling_updates;
+        to_route.extend(child_outbound);
+        to_route.push(WireCrossProcessMessage::FrameLoaded {
+            parent_frame_id,
+            child_frame_id,
+            iframe_slot,
+        });
+        self.route_cross_process_messages(child_frame_id, to_route)
+            .await;
         Ok(Some(binding))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_in_child_process(
         &self,
         slot_id: ProcessSlotId,
         tab_id: u64,
+        child_frame_id: u64,
+        parent_frame_id: u64,
+        parent_length: u32,
+        viewport_size: (u32, u32),
+        referrer: &str,
         final_url: &str,
         html: &str,
         parent_pid: u32,
-    ) -> Result<(u64, u32), HostError> {
+    ) -> Result<(u64, u32, Vec<WireCrossProcessMessage>), HostError> {
         let adapter_opt = {
             let mut state = self.state.lock().await;
             if let Some(proc) = state.processes.get(&slot_id) {
@@ -478,17 +553,27 @@ impl OopifProcessPoolBridge {
                 if pid == parent_pid {
                     pid = pid.saturating_add(1);
                 }
-                return Ok((0, pid));
+                return Ok((0, pid, Vec::new()));
             }
         };
         let Some((adapter, pid)) = adapter_opt else {
             return Err(HostError::TransportClosed);
         };
         match adapter
-            .open_url_with_html_direct(tab_id, final_url, html)
+            .open_url_with_html_direct(
+                tab_id,
+                child_frame_id,
+                parent_frame_id,
+                parent_frame_id,
+                parent_length,
+                viewport_size,
+                referrer,
+                final_url,
+                html,
+            )
             .await
         {
-            Ok(nav) => Ok((nav.frame_id, pid)),
+            Ok((nav, outbound)) => Ok((nav.frame_id, pid, outbound)),
             Err(err) => {
                 let mut state = self.state.lock().await;
                 let _ = state.reclaim_crashed_slot(slot_id);
@@ -595,8 +680,13 @@ impl OopifProcessPoolBridge {
             let mut state = self.state.lock().await;
             state.slot_origins.clear();
             state.bindings.clear();
-            state.parent_url_to_child.clear();
+            state.parent_slot_to_child.clear();
             state.parent_slots.clear();
+            state.parent_adapters.clear();
+            state.parent_origins.clear();
+            state.port_owners.clear();
+            state.port_in_transit.clear();
+            state.port_queues.clear();
             state.pool = SiteProcessPool::new();
             state.frame_tree = FrameTree::default();
             state.policy = ChildProcessSecurityPolicy::new();
@@ -648,6 +738,8 @@ mod tests {
             .route_and_commit_child(
                 1,
                 10,
+                1,
+                Some((300, 150)),
                 "https://app.example.com/top",
                 "https://cdn.example.com/frame",
                 "https://cdn.example.com/frame",
@@ -663,6 +755,8 @@ mod tests {
             .route_and_commit_child(
                 1,
                 10,
+                2,
+                Some((320, 240)),
                 "https://app.example.com/top",
                 "https://other.test/frame",
                 "https://other.test/frame",

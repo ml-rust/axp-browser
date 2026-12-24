@@ -38,7 +38,7 @@ pub(super) type PendingFetchMeta = (crate::js::FetchCacheMode, Vec<(String, Stri
 pub struct CoreRenderer {
     pub(super) frames: HashMap<u64, FrameState>,
     next_frame_id: u64,
-    next_origin_id: u64,
+    pub(super) next_origin_id: u64,
     pub(super) last_active_frame_id: Option<u64>,
     pub(super) live_control_generation: u64,
     pub(super) subresources: SubresourceBuffer,
@@ -386,6 +386,7 @@ impl CoreRenderer {
             pending_cancelled_fetch_ids: Vec::new(),
             pending_cookie_writes: Vec::new(),
             pending_child_storage_writes: Vec::new(),
+            pending_cross_process_messages: Vec::new(),
             pending_cookie_sync: None,
             child_frames: prep.built.child_frames,
             frame_tree: prep.built.frame_tree,
@@ -415,6 +416,7 @@ impl CoreRenderer {
             url: url.to_owned(),
             subresources: prep.subresources,
             local_storage_writes: prep.local_storage_writes,
+            outbound_cross_process_messages: Vec::new(),
         })
     }
 
@@ -508,6 +510,7 @@ impl CoreRenderer {
             url: frame_url,
             subresources: prep.subresources,
             local_storage_writes: prep.local_storage_writes,
+            outbound_cross_process_messages: Vec::new(),
         })
     }
 
@@ -572,6 +575,22 @@ impl CoreRenderer {
             ));
         }
         let mut all_subresources = discover_subresource_hints(&built.dom, max_hints);
+        for hint in &mut all_subresources {
+            if let Some(slot_idx) = hint.iframe_slot
+                && let Some(box_) = built
+                    .layout
+                    .boxes()
+                    .iter()
+                    .find(|b| b.slot_index == slot_idx)
+            {
+                let content =
+                    super::iframe_paint::iframe_content_box(box_, built.styles.get(&slot_idx));
+                if content.width >= 1.0 && content.height >= 1.0 {
+                    hint.iframe_size =
+                        Some((content.width.round() as u32, content.height.round() as u32));
+                }
+            }
+        }
         append_module_url_hints(&mut all_subresources, url, &manifest.module_urls, max_hints);
         append_pending_fetch_hints(&mut all_subresources, &built.pending_fetches);
         let default_origin = normalized_origin(url);
@@ -744,15 +763,23 @@ impl CoreRenderer {
     ) -> RendererToHost {
         let mut reply = self.subresources.append_chunk(stream_id, seq, bytes, eof);
         if eof && let Some(completed) = self.subresources.take_completed(stream_id) {
+            let fid_opt =
+                super::frame_state::target_frame_id(&completed.headers, self.last_active_frame_id);
             let (writes, child_writes) = self.ingest_completed_subresource(completed);
+            let xproc = fid_opt
+                .and_then(|fid| self.frames.get_mut(&fid))
+                .map(|f| std::mem::take(&mut f.pending_cross_process_messages))
+                .unwrap_or_default();
             if let RendererToHost::SubresourceAck {
                 ref mut local_storage_writes,
                 ref mut child_storage_writes,
+                ref mut outbound_cross_process_messages,
                 ..
             } = reply
             {
                 *local_storage_writes = writes;
                 *child_storage_writes = child_writes;
+                *outbound_cross_process_messages = xproc;
             }
         }
         reply
@@ -1636,6 +1663,8 @@ mod tests {
                 request_id: subresources[0].request_id,
                 revalidation_etag: None,
                 request_origin: subresources[0].request_origin.clone(),
+                iframe_slot: None,
+                iframe_size: None,
             }
         );
         let status_slot = renderer
@@ -1810,6 +1839,8 @@ mod tests {
                 request_id: subresources[0].request_id,
                 revalidation_etag: None,
                 request_origin: subresources[0].request_origin.clone(),
+                iframe_slot: None,
+                iframe_size: None,
             }
         );
     }
@@ -2470,6 +2501,7 @@ mod tests {
                 credits: 0,
                 local_storage_writes: vec![("async_token".to_owned(), Some("TOK-W15".to_owned()))],
                 child_storage_writes: Vec::new(),
+                outbound_cross_process_messages: Vec::new(),
             }
         );
 

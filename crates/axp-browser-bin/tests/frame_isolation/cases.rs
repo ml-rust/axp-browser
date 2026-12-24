@@ -901,14 +901,19 @@ onmessage=function(e){if(e.data&&e.data.ping!==undefined){e.source.postMessage({
 var raf=0;requestAnimationFrame(function(){raf++});
 fetch('/cookie').then(r=>r.text()).catch(e=>'ERR'+e).then(t=>{got.push('fetch='+t.slice(0,40));setTimeout(()=>{got.push('raf='+raf);got.push('w='+innerWidth);parent.postMessage({ready:id,got:got.join('; ')},'*')},50)});
 </script>"#;
-    let (origin_b, _pb, srv_b) = spawn_http_router_headers(move |path, _req| {
+    let child_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let child_hits_srv = Arc::clone(&child_hits);
+    let (_origin_b, port_b, srv_b) = spawn_http_router_headers(move |path, _req| {
         let p = path.split('?').next().unwrap_or("/");
         match p {
-            "/t_child.html" => (
-                "200 OK".to_owned(),
-                vec![("Content-Type".to_owned(), "text/html".to_owned())],
-                child_html.to_owned(),
-            ),
+            "/t_child.html" => {
+                child_hits_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                    child_html.to_owned(),
+                )
+            }
             "/cookie" => (
                 "200 OK".to_owned(),
                 vec![("Content-Type".to_owned(), "text/plain".to_owned())],
@@ -918,7 +923,7 @@ fetch('/cookie').then(r=>r.text()).catch(e=>'ERR'+e).then(t=>{got.push('fetch='+
         }
     })
     .await;
-    let ob = origin_b.clone();
+    let ob = format!("http://localhost:{port_b}");
     let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |path, _req| {
         let p = path.split('?').next().unwrap_or("/");
         if p == "/t_site.html" {
@@ -997,6 +1002,10 @@ o.push('loads='+loads+' leaked='+typeof leaked+','+typeof leaked2+','+[].push2+'
     })
     .await;
 
+    assert!(
+        (4..=6).contains(&child_hits.load(std::sync::atomic::Ordering::Relaxed)),
+        "expected 4-6 child document fetches across bench-url and serve (single execution per iframe, never 12)"
+    );
     srv_a.abort();
     srv_b.abort();
 }
@@ -1249,4 +1258,132 @@ setTimeout(function(){
             .is_some_and(|e| e.to_ascii_lowercase().contains("memory")),
         "expected OOM to be reported in live-loop last_script_error, got: {live_err:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_t_paint_oopif_two_processes() {
+    use axp_browser_host::{OopifProcessPoolBridge, spawn_renderer_child};
+    use axp_browser_net::CookieJar;
+
+    let box_page = |color: &str| {
+        format!(
+            "<!doctype html><body style=\"margin:0;background:{color}\"><div style=\"width:100%;height:100%;background:{color}\"></div></body>"
+        )
+    };
+    let box_red = box_page("#c00");
+    let box_blue = box_page("#00c");
+    let box_mag = box_page("#c0c");
+
+    let (_origin_b, port_b, srv_b) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        let body = if path.contains("blue") {
+            box_blue.clone()
+        } else {
+            box_red.clone()
+        };
+        if p == "/t_box.html" {
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                body,
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+
+    let (origin_a, _port_a, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/t_box.html" {
+            return (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                box_mag.clone(),
+            );
+        }
+        if p == "/t_paint.html" {
+            let body = format!(
+                r#"<!doctype html><body style="margin:0;background:#fff"><div style="width:200px;height:40px;background:#0a0"></div><iframe src="http://localhost:{port_b}/t_box.html?red" style="display:block;border:0;width:200px;height:60px"></iframe><iframe src="http://localhost:{port_b}/t_box.html?blue" style="display:block;border:0;width:200px;height:60px"></iframe><iframe src="/t_box.html?mag" style="display:block;border:0;width:200px;height:60px"></iframe></body>"#
+            );
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                body,
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+
+    let config = test_child_renderer_config();
+    let cookie_jar = Arc::new(std::sync::Mutex::new(CookieJar::new()));
+    let bridge = Arc::new(OopifProcessPoolBridge::new(
+        "default",
+        config.clone(),
+        cookie_jar,
+        None,
+    ));
+    let (adapter, mut parent_child) = spawn_renderer_child(&config)
+        .await
+        .expect("spawn parent renderer-child");
+    let adapter = adapter.with_oopif_bridge(Arc::clone(&bridge));
+    let parent_pid = parent_child.pid();
+
+    let nav = adapter
+        .open_url(1, &format!("{origin_a}/t_paint.html"))
+        .await
+        .expect("open t_paint.html");
+    let fid = nav.frame_id;
+    let _ = adapter.drain_subresources(fid, Vec::new()).await;
+    let _ = adapter.tick_frame(fid, 50).await;
+
+    let bindings = bridge.child_bindings_for_parent(fid).await;
+    assert_eq!(bindings.len(), 2, "expected 2 cross-site OOPIF bindings");
+    assert!(
+        bindings.iter().all(|b| b.renderer_pid != parent_pid),
+        "both cross-site iframes must run in a child OS PID"
+    );
+    assert_eq!(
+        bindings[0].renderer_pid, bindings[1].renderer_pid,
+        "same-site cross-origin child iframes share one site process"
+    );
+
+    let frame = adapter.capture(fid, 1280, 720).await.expect("capture");
+    let w = frame.width as usize;
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let idx = (y * w + x) * 4;
+        [
+            frame.rgba[idx],
+            frame.rgba[idx + 1],
+            frame.rgba[idx + 2],
+            frame.rgba[idx + 3],
+        ]
+    };
+    let green = px(50, 20);
+    assert!(
+        green[1] > 120 && green[0] < 40 && green[2] < 40,
+        "expected #0a0 band at (50,20), got {green:?}"
+    );
+    let red = px(50, 70);
+    assert!(
+        red[0] > 150 && red[1] < 40 && red[2] < 40,
+        "expected #c00 OOPIF band at (50,70), got {red:?}"
+    );
+    let blue = px(50, 130);
+    assert!(
+        blue[2] > 150 && blue[0] < 40 && blue[1] < 40,
+        "expected #00c OOPIF band at (50,130), got {blue:?}"
+    );
+    let mag = px(50, 190);
+    assert!(
+        mag[0] > 150 && mag[2] > 150 && mag[1] < 40,
+        "expected #c0c same-origin band at (50,190), got {mag:?}"
+    );
+
+    bridge.terminate_all().await;
+    let _ = parent_child.kill_now();
+    srv_a.abort();
+    srv_b.abort();
 }

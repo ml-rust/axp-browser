@@ -13,6 +13,7 @@ mod structured_clone;
 mod structured_clone_de;
 mod structured_clone_direct;
 mod structured_clone_ser;
+mod structured_clone_wire;
 mod url;
 mod webgl2;
 mod webgl2_ext;

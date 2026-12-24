@@ -7,6 +7,7 @@ use crate::codec::{
 };
 use crate::error::IpcError;
 use crate::input_wire::{WireInputEvent, WireInputOutcome};
+use crate::messages_oopif::{WireCrossProcessMessage, WireOopifRect};
 use crate::messages_permissions::{
     WireCredentialsMode, WireGeolocationResult, WirePermissionDecision, WirePermissionKind,
     WireSubresourceKind,
@@ -60,6 +61,10 @@ pub struct WireSubresourceHint {
     /// Optional requesting document origin (e.g. for cross-origin iframes) used for CORS
     /// `Origin` header and `Access-Control-Allow-Origin` checks.
     pub request_origin: Option<String>,
+    /// Optional owning `<iframe>` DOM slot index in the requesting document for `Document` hints.
+    pub iframe_slot: Option<u32>,
+    /// Optional content-box `(width, height)` viewport size in CSS pixels for `Document` hints.
+    pub iframe_size: Option<(u32, u32)>,
 }
 
 impl WireSubresourceHint {
@@ -77,6 +82,8 @@ impl WireSubresourceHint {
             request_id: None,
             revalidation_etag: None,
             request_origin: None,
+            iframe_slot: None,
+            iframe_size: None,
         }
     }
 }
@@ -207,6 +214,43 @@ pub enum HostToRenderer {
         html: Option<String>,
         /// Initial `localStorage` key/value pairs seeded for the target origin.
         local_storage_seed: Vec<(String, String)>,
+    },
+    /// Open a cross-site child `<iframe>` document in a dedicated site renderer process.
+    OpenChildFrame {
+        /// Host-assigned tab identifier.
+        tab_id: u64,
+        /// Host-assigned OOPIF child frame identifier.
+        child_frame_id: u64,
+        /// Host-assigned parent frame identifier.
+        parent_frame_id: u64,
+        /// Host-assigned top-level frame identifier.
+        top_frame_id: u64,
+        /// Current `parent.length` count.
+        parent_length: u32,
+        /// Content-box viewport width in CSS pixels.
+        viewport_width: u32,
+        /// Content-box viewport height in CSS pixels.
+        viewport_height: u32,
+        /// Policy-filtered referrer URL.
+        referrer: String,
+        /// Target URL string.
+        url: String,
+        /// Pre-fetched HTML payload for the child document.
+        html: String,
+        /// Initial `localStorage` key/value pairs seeded for the child origin.
+        local_storage_seed: Vec<(String, String)>,
+    },
+    /// Deliver a host-routed cross-process message to a frame in this renderer.
+    DeliverCrossProcessMessage {
+        /// Destination frame identifier hosted by this renderer.
+        frame_id: u64,
+        /// Routed cross-process message payload.
+        message: WireCrossProcessMessage,
+    },
+    /// Query layout-resolved rectangles for remote OOPIF child iframes in `frame_id`.
+    QueryOopifRects {
+        /// Parent frame identifier.
+        frame_id: u64,
     },
     /// Navigate an existing frame to a new URL.
     Navigate {
@@ -545,6 +589,8 @@ pub enum RendererToHost {
         /// Bounded list of `localStorage` mutations (`Some(value)` set, `None` remove)
         /// recorded during navigation, capped at `MAX_LOCAL_STORAGE_WRITES`.
         local_storage_writes: Vec<(String, Option<String>)>,
+        /// Outbound cross-process messages emitted during navigation.
+        outbound_cross_process_messages: Vec<WireCrossProcessMessage>,
     },
     /// Current renderer watermark snapshot.
     Watermark {
@@ -616,6 +662,15 @@ pub enum RendererToHost {
         rgba: Vec<u8>,
         /// Layout-resolved sensitive pixel regions requiring redaction for agents.
         sensitive_rects: Vec<WireRect>,
+        /// Layout-resolved rectangles of remote OOPIF child iframes to composite.
+        oopif_rects: Vec<WireOopifRect>,
+    },
+    /// Result of `QueryOopifRects`.
+    OopifRects {
+        /// Parent frame identifier queried.
+        frame_id: u64,
+        /// Layout-resolved rectangles of remote OOPIF child iframes.
+        rects: Vec<WireOopifRect>,
     },
     /// Result of `QueryDevTools` serialized as JSON.
     DevToolsSnapshot {
@@ -668,6 +723,8 @@ pub enum RendererToHost {
         local_storage_writes: Vec<(String, Option<String>)>,
         /// Bounded child-origin `localStorage` write diffs `(origin, key, value)` from isolated agents.
         child_storage_writes: Vec<(String, String, Option<String>)>,
+        /// Outbound cross-process messages emitted while ingesting the subresource.
+        outbound_cross_process_messages: Vec<WireCrossProcessMessage>,
     },
     /// Typed renderer-side error reply.
     Error {
@@ -707,6 +764,8 @@ pub enum RendererToHost {
         cookie_writes: Vec<(String, String)>,
         /// Bounded child-origin `localStorage` write diffs `(origin, key, value)` from isolated agents.
         child_storage_writes: Vec<(String, String, Option<String>)>,
+        /// Outbound cross-process messages emitted during this tick.
+        outbound_cross_process_messages: Vec<WireCrossProcessMessage>,
     },
     /// Result of `ClickSelector`.
     ClickSelectorResult {
@@ -811,6 +870,7 @@ mod tests {
                     ),
                 ],
                 local_storage_writes: Vec::new(),
+                outbound_cross_process_messages: Vec::new(),
             },
         };
 
@@ -834,6 +894,7 @@ mod tests {
                 url: "https://example.test/empty".to_string(),
                 subresources: Vec::new(),
                 local_storage_writes: Vec::new(),
+                outbound_cross_process_messages: Vec::new(),
             },
         };
 
@@ -860,6 +921,7 @@ mod tests {
                     "/api/part",
                 )],
                 local_storage_writes: Vec::new(),
+                outbound_cross_process_messages: Vec::new(),
             },
         };
 
@@ -895,8 +957,11 @@ mod tests {
                     request_id: Some(1),
                     revalidation_etag: None,
                     request_origin: None,
+                    iframe_slot: None,
+                    iframe_size: None,
                 }],
                 local_storage_writes: Vec::new(),
+                outbound_cross_process_messages: Vec::new(),
             },
         };
 
@@ -930,6 +995,8 @@ mod tests {
                         request_id: Some(2),
                         revalidation_etag: None,
                         request_origin: None,
+                        iframe_slot: None,
+                        iframe_size: None,
                     },
                     WireSubresourceHint {
                         kind: WireSubresourceKind::Fetch,
@@ -942,6 +1009,8 @@ mod tests {
                         request_id: Some(3),
                         revalidation_etag: None,
                         request_origin: None,
+                        iframe_slot: None,
+                        iframe_size: None,
                     },
                     WireSubresourceHint {
                         kind: WireSubresourceKind::Fetch,
@@ -954,9 +1023,12 @@ mod tests {
                         request_id: Some(4),
                         revalidation_etag: None,
                         request_origin: None,
+                        iframe_slot: None,
+                        iframe_size: None,
                     },
                 ],
                 local_storage_writes: Vec::new(),
+                outbound_cross_process_messages: Vec::new(),
             },
         };
 
@@ -1047,6 +1119,7 @@ mod tests {
                     ("theme".to_owned(), Some("light".to_owned())),
                     ("obsolete".to_owned(), None),
                 ],
+                outbound_cross_process_messages: Vec::new(),
             },
         };
 
@@ -1074,6 +1147,7 @@ mod tests {
                     "k".to_owned(),
                     Some("v".to_owned()),
                 )],
+                outbound_cross_process_messages: Vec::new(),
             },
         };
 

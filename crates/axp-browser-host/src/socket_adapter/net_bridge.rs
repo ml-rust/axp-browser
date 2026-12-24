@@ -522,6 +522,8 @@ async fn fetch_single_subresource(
         return fail(false);
     };
     let req_origin = hint.request_origin.take();
+    let iframe_slot = hint.iframe_slot;
+    let iframe_size = hint.iframe_size;
     let is_doc_sandboxed =
         kind == WireSubresourceKind::Document && req_origin.as_deref() == Some("null");
     let Ok(effective_origin) =
@@ -581,7 +583,7 @@ async fn fetch_single_subresource(
     if !is_fetch && !(200..300).contains(&status) {
         return non_ok_subresource_outcome(is_script, is_image, raw_url, status);
     }
-    Some(finish_fetched_subresource(
+    let mut fetched = finish_fetched_subresource(
         request_id,
         kind,
         raw_url,
@@ -596,7 +598,10 @@ async fn fetch_single_subresource(
         credentials,
         is_cross_origin,
         include_credentials,
-    ))
+    );
+    fetched.iframe_slot = iframe_slot;
+    fetched.iframe_size = iframe_size;
+    Some(fetched)
 }
 
 fn non_ok_subresource_outcome(
@@ -655,6 +660,8 @@ fn finish_fetched_subresource(
         body_hash,
         credentials: is_fetch.then_some(credentials),
         timed_out: false,
+        iframe_slot: None,
+        iframe_size: None,
     }
 }
 
@@ -891,6 +898,8 @@ mod tests {
             timed_out: false,
             request_id: None,
             cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let headers = build_subresource_headers(&item, 42);
         assert!(headers.contains(&("x-axp-kind".to_owned(), "fetch".to_owned())));
@@ -920,6 +929,8 @@ mod tests {
             timed_out: false,
             request_id: None,
             cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let post_headers = build_subresource_headers(&post_item, 7);
         assert!(post_headers.contains(&("x-axp-method".to_owned(), "POST".to_owned())));
@@ -940,6 +951,8 @@ mod tests {
             timed_out: false,
             request_id: None,
             cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let img_headers = build_subresource_headers(&img_item, 7);
         assert!(!img_headers.iter().any(|(k, _)| k == "x-axp-method"));
@@ -967,6 +980,8 @@ mod tests {
             timed_out: false,
             request_id: None,
             cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let post_headers = build_subresource_headers(&post_item, 3);
         assert!(
@@ -988,6 +1003,8 @@ mod tests {
             timed_out: false,
             request_id: None,
             cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let empty_headers = build_subresource_headers(&empty_post_item, 3);
         assert!(!empty_headers.iter().any(|(k, _)| k == "x-axp-body-hash"));
@@ -1007,6 +1024,8 @@ mod tests {
             timed_out: false,
             request_id: None,
             cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let get_headers = build_subresource_headers(&get_item, 3);
         assert!(!get_headers.iter().any(|(k, _)| k == "x-axp-body-hash"));
@@ -1381,6 +1400,8 @@ mod tests {
             request_id: None,
             revalidation_etag: None,
             request_origin: None,
+            iframe_slot: None,
+            iframe_size: None,
         }];
 
         let (fetched, failures) =
@@ -1478,6 +1499,8 @@ mod tests {
                 request_id: None,
                 revalidation_etag: None,
                 request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
             WireSubresourceHint::get(WireSubresourceKind::Image, "/logo.png"),
             WireSubresourceHint::get(WireSubresourceKind::Fetch, "javascript:void(0)"),
@@ -1526,6 +1549,8 @@ mod tests {
                 request_id: None,
                 revalidation_etag: None,
                 request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
             WireSubresourceHint::get(WireSubresourceKind::Fetch, "https://example.com/get"),
             WireSubresourceHint::get(WireSubresourceKind::Image, "https://example.com/img.png"),
@@ -1566,6 +1591,7 @@ mod tests {
                 credits: 3,
                 local_storage_writes: writes.clone(),
                 child_storage_writes: Vec::new(),
+                outbound_cross_process_messages: Vec::new(),
             },
             7,
         )
@@ -1580,6 +1606,7 @@ mod tests {
                 credits: 1,
                 local_storage_writes: Vec::new(),
                 child_storage_writes: Vec::new(),
+                outbound_cross_process_messages: Vec::new(),
             },
             7,
         );
@@ -1720,6 +1747,8 @@ mod tests {
                 request_id: None,
                 revalidation_etag: None,
                 request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
             WireSubresourceHint {
                 kind: WireSubresourceKind::Fetch,
@@ -1732,6 +1761,8 @@ mod tests {
                 request_id: None,
                 revalidation_etag: None,
                 request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
         ];
 
@@ -1782,6 +1813,8 @@ mod tests {
             request_id: None,
             revalidation_etag: None,
             request_origin: None,
+            iframe_slot: None,
+            iframe_size: None,
         }];
 
         let (fetched, failures) =
@@ -1923,6 +1956,8 @@ mod tests {
                 request_id: None,
                 revalidation_etag: None,
                 request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
             WireSubresourceHint {
                 kind: WireSubresourceKind::Fetch,
@@ -1935,6 +1970,8 @@ mod tests {
                 request_id: None,
                 revalidation_etag: None,
                 request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
         ];
         let (fetched, failures) = fetch_page_subresources(
@@ -1987,6 +2024,8 @@ mod tests {
             request_id: None,
             revalidation_etag: None,
             request_origin: None,
+            iframe_slot: None,
+            iframe_size: None,
         }];
         let (fetched, failures) = fetch_page_subresources(
             &client,
@@ -2132,6 +2171,8 @@ mod tests {
                 request_id: None,
                 revalidation_etag: None,
                 request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
             WireSubresourceHint {
                 kind: WireSubresourceKind::Fetch,
@@ -2144,6 +2185,8 @@ mod tests {
                 request_id: None,
                 revalidation_etag: None,
                 request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
         ];
         let (fetched, failures) = fetch_page_subresources(
@@ -2354,6 +2397,8 @@ mod tests {
             timeout_ms: None,
             revalidation_etag: None,
             request_origin: Some("null".to_owned()),
+            iframe_slot: None,
+            iframe_size: None,
         };
 
         let _failures = super::fetch_page_subresources_streaming(

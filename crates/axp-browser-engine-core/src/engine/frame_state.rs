@@ -79,6 +79,7 @@ pub(super) struct FrameState {
     pub(super) pending_cancelled_fetch_ids: Vec<u64>,
     pub(super) pending_cookie_writes: Vec<(String, String)>,
     pub(super) pending_child_storage_writes: Vec<(String, String, Option<String>)>,
+    pub(super) pending_cross_process_messages: Vec<axp_browser_ipc::WireCrossProcessMessage>,
     pub(super) pending_cookie_sync: Option<Vec<String>>,
     pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(super) frame_tree: EngineFrameTree,
@@ -111,6 +112,7 @@ impl FrameState {
         self.completed_script_slots.clear();
         self.pending_cancelled_fetch_ids.clear();
         self.pending_cookie_writes.clear();
+        self.pending_cross_process_messages.clear();
         self.pending_cookie_sync = None;
         self.focused_frame_id = None;
         self.last_pointer_xy = None;
@@ -341,17 +343,24 @@ pub(super) fn discover_subresource_hints(
         if trimmed.is_empty() || is_data_url(trimmed) {
             continue;
         }
-        if hints
-            .iter()
-            .any(|hint| hint.kind == kind && hint.raw_url == trimmed)
+        let is_document = kind == WireSubresourceKind::Document;
+        if !is_document
+            && hints
+                .iter()
+                .any(|hint| hint.kind == kind && hint.raw_url == trimmed)
         {
             continue;
         }
         let mut hint = WireSubresourceHint::get(kind, trimmed.to_owned());
-        if kind == WireSubresourceKind::Document
-            && crate::js::parse_iframe_sandbox_flags(slot.attr("sandbox")).0
-        {
-            hint.request_origin = Some("null".to_owned());
+        if is_document {
+            hint.iframe_slot = Some(slot.slot_index);
+            hint.iframe_size = Some(super::iframe_paint::iframe_attr_viewport_size(
+                dom,
+                slot.slot_index,
+            ));
+            if crate::js::parse_iframe_sandbox_flags(slot.attr("sandbox")).0 {
+                hint.request_origin = Some("null".to_owned());
+            }
         }
         hints.push(hint);
         if hints.len() >= max_hints {
@@ -404,6 +413,8 @@ pub(super) fn append_pending_fetch_hints(
             request_id: Some(pf.request_id),
             revalidation_etag: pf.revalidation_etag.clone(),
             request_origin: pf.request_origin.clone(),
+            iframe_slot: None,
+            iframe_size: None,
         });
     }
 }

@@ -25,6 +25,7 @@ mod live_loop;
 mod multi_process_adapter;
 mod oopif;
 mod oopif_bridge;
+mod oopif_bridge_routing;
 mod os_keyring;
 mod permissions;
 mod process_pool;

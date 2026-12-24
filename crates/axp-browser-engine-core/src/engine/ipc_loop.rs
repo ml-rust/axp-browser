@@ -88,6 +88,35 @@ impl CoreRenderer {
                 html,
                 local_storage_seed,
             } => self.open_url(tab_id, &url, html.as_deref(), local_storage_seed),
+            HostToRenderer::OpenChildFrame {
+                tab_id,
+                child_frame_id,
+                parent_frame_id,
+                top_frame_id,
+                parent_length,
+                viewport_width,
+                viewport_height,
+                referrer,
+                url,
+                html,
+                local_storage_seed,
+            } => self.open_child_frame(super::oopif_routing::OpenChildFrameArgs {
+                tab_id,
+                child_frame_id,
+                parent_frame_id,
+                top_frame_id,
+                parent_length,
+                viewport_width,
+                viewport_height,
+                referrer,
+                url,
+                html,
+                local_storage_seed,
+            }),
+            HostToRenderer::DeliverCrossProcessMessage { frame_id, message } => {
+                self.deliver_cross_process_message(frame_id, message)
+            }
+            HostToRenderer::QueryOopifRects { frame_id } => self.query_oopif_rects(frame_id),
             HostToRenderer::Navigate {
                 tab_id,
                 frame_id,

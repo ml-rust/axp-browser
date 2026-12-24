@@ -22,6 +22,7 @@ pub(crate) fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
         url: nav.url,
         subresources: Vec::new(),
         local_storage_writes: Vec::new(),
+        outbound_cross_process_messages: Vec::new(),
     }
 }
 
@@ -35,6 +36,7 @@ pub(crate) fn expect_navigated(reply: RendererToHost) -> Result<NavigatedReply, 
             url,
             subresources,
             local_storage_writes,
+            ..
         } => Ok(NavigatedReply {
             state: NavigatedState {
                 tab_id,
@@ -91,6 +93,7 @@ pub(crate) fn check_subresource_ack(
             credits,
             local_storage_writes,
             child_storage_writes,
+            ..
         } if ack_id == stream_id => Ok((credits, local_storage_writes, child_storage_writes)),
         RendererToHost::SubresourceAck {
             stream_id: ack_id, ..
@@ -268,6 +271,7 @@ fn dispatch_bench_or_stream(command: HostToRenderer) -> Result<RendererToHost, H
             cancelled_fetch_ids: Vec::new(),
             cookie_writes: Vec::new(),
             child_storage_writes: Vec::new(),
+            outbound_cross_process_messages: Vec::new(),
         }),
         HostToRenderer::ClickSelector { .. } => Ok(RendererToHost::ClickSelectorResult {
             clicked: false,
@@ -328,6 +332,7 @@ async fn dispatch_capture<A: EngineAdapter>(
             height: frame.height,
             rgba: frame.rgba,
             sensitive_rects: frame.sensitive_rects,
+            oopif_rects: Vec::new(),
         })
 }
 

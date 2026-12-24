@@ -190,6 +190,7 @@ fn prune_stale_iframe_seen_urls(frame: &mut FrameState) {
     let child_frames = &frame.child_frames;
     let pending_iframes = &frame.pending_iframes;
     let agent_pool = &frame.agent_pool;
+    let frame_tree = &frame.frame_tree;
     frame.seen_subresource_urls.retain(|key| {
         let Some((slot, generation)) = parse_iframe_seen_key(key) else {
             return true;
@@ -202,6 +203,7 @@ fn prune_stale_iframe_seen_urls(frame: &mut FrameState) {
                 .get(&slot)
                 .is_some_and(|p| p.generation == generation)
             || agent_pool.is_slot_loaded(slot, generation, url_part)
+            || frame_tree.remote_child_for_slot(slot).is_some()
             || dom.get_checked(slot, generation).is_some_and(|n| {
                 n.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")) && dom.is_connected(slot)
             })
@@ -514,14 +516,30 @@ fn queue_dynamic_iframe_hint(
         c.generation == generation && c.loaded && strip_url_fragment(&c.url) == no_frag
     }) || frame
         .agent_pool
-        .is_slot_loaded(slot_index, generation, no_frag);
+        .is_slot_loaded(slot_index, generation, no_frag)
+        || frame
+            .frame_tree
+            .remote_child_for_slot(slot_index)
+            .and_then(|fid| frame.frame_tree.node(fid))
+            .is_some_and(|n| strip_url_fragment(&n.url) == no_frag);
     let pending = frame.pending_iframes.get(&slot_index).is_some_and(|p| {
         p.generation == generation && strip_url_fragment(&p.resolved_url) == no_frag
     });
-    let queued = has_document_hint(&frame.pending_tick_subresources, &frame.url, src, resolved)
-        || has_document_hint(newly_found, &frame.url, src, resolved);
+    let queued = has_document_hint(
+        &frame.pending_tick_subresources,
+        &frame.url,
+        src,
+        resolved,
+        Some(slot_index),
+    ) || has_document_hint(newly_found, &frame.url, src, resolved, Some(slot_index));
     if !loaded && !pending && !queued && frame.seen_subresource_urls.insert(key) {
         let mut hint = WireSubresourceHint::get(WireSubresourceKind::Document, src.to_owned());
+        hint.iframe_slot = Some(slot_index);
+        frame.styles_dirty = true;
+        frame.layout_dirty = true;
+        hint.iframe_size = Some(super::iframe_paint::compute_iframe_viewport_size(
+            frame, slot_index,
+        ));
         if sandbox_opaque {
             hint.request_origin = Some("null".to_owned());
         }
@@ -732,13 +750,19 @@ fn has_document_hint(
     base_url: &str,
     src: &str,
     resolved: &str,
+    iframe_slot: Option<u32>,
 ) -> bool {
     let target = strip_url_fragment(resolved);
     let src_no_frag = strip_url_fragment(src);
     hints.iter().any(|h| {
-        h.kind == WireSubresourceKind::Document
-            && (strip_url_fragment(&h.raw_url) == src_no_frag
-                || strip_url_fragment(&resolve_url_against_base(base_url, &h.raw_url)) == target)
+        if h.kind != WireSubresourceKind::Document {
+            return false;
+        }
+        if let (Some(want), Some(have)) = (iframe_slot, h.iframe_slot) {
+            return want == have;
+        }
+        strip_url_fragment(&h.raw_url) == src_no_frag
+            || strip_url_fragment(&resolve_url_against_base(base_url, &h.raw_url)) == target
     })
 }
 
