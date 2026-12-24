@@ -456,6 +456,16 @@ pub(crate) fn pending_timer_count(vm: &Vm) -> u32 {
         .map_or(0, |s| u32::try_from(s.entries.len()).unwrap_or(u32::MAX))
 }
 
+/// Return milliseconds until the earliest queued timer fires, or `None` if no timers are queued.
+pub(crate) fn next_timer_due_ms(vm: &Vm) -> Option<u64> {
+    let root = get_vm_data::<TimerStoreRoot>(vm)?;
+    vm.host_data::<TimerStore>(root.0)?
+        .entries
+        .iter()
+        .map(|e| e.delay_ms)
+        .min()
+}
+
 fn max_timer_drains(vm: &mut Vm) -> Result<usize, CoreEngineError> {
     with_bridge(vm, |s| s.limits.max_timer_drains)
         .map_err(|e| CoreEngineError::Script(e.to_string()))

@@ -22,12 +22,11 @@ use crate::js::{
 pub(super) const MAX_MODULE_GRAPH_SCRIPTS: usize = 256;
 
 use super::bench_subresources::{
-    append_missing_module_hints, discover_dynamic_dom_subresources, find_selector_text,
-    is_modulepreload_rel, push_inline_data_script,
+    discover_dynamic_dom_subresources, find_selector_text, is_modulepreload_rel,
+    push_inline_data_script, record_turn_subresource_hints,
 };
 use super::frame_state::{
-    FetchCacheMap, FrameState, append_pending_fetch_hints, apply_turn_side_effects,
-    diff_local_storage, normalized_origin,
+    FetchCacheMap, FrameState, apply_turn_side_effects, diff_local_storage, normalized_origin,
 };
 use super::renderer::CoreRenderer;
 use super::subresource_ingest::resolve_url_against_base;
@@ -317,10 +316,21 @@ impl CoreRenderer {
     }
 
     /// Advance a frame's event loop, draining due timers and one `rAF` wave.
+    #[cfg(test)]
     pub(super) fn tick_frame(
         &mut self,
         frame_id: u64,
         advance_ms: u64,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        self.tick_frame_with_raf(frame_id, advance_ms, true)
+    }
+
+    /// Advance a frame's event loop, draining due timers and optionally one `rAF` wave.
+    pub(super) fn tick_frame_with_raf(
+        &mut self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
     ) -> Result<RendererToHost, CoreEngineError> {
         let limits = self.active_js_limits();
         let max_hints = self.max_subresource_hints();
@@ -329,7 +339,7 @@ impl CoreRenderer {
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
 
-        let (pending_timers, pending_raf, pending_fetches, missing_modules) =
+        let (pending_timers, pending_raf, next_due_ms, pending_fetches, missing_modules) =
             if frame.js_actor.is_some() {
                 let origin = normalized_origin(&frame.url);
                 let local_storage = self.local_storage_by_origin.entry(origin).or_default();
@@ -343,6 +353,7 @@ impl CoreRenderer {
                     Some(actor) => actor.tick_frame(
                         turn_state,
                         advance_ms,
+                        run_raf,
                         limits,
                         Some(url),
                         fetch_cache,
@@ -360,24 +371,31 @@ impl CoreRenderer {
                 (
                     tick.pending_timers,
                     tick.pending_raf,
+                    tick.next_due_ms,
                     tick.outcome.pending_fetches,
                     tick.outcome.missing_module_urls,
                 )
             } else {
-                (0, 0, Vec::new(), Vec::new())
+                (0, 0, None, Vec::new(), Vec::new())
             };
 
-        append_missing_module_hints(frame, &missing_modules, max_hints);
+        super::bench_subresources::append_missing_module_hints(frame, &missing_modules, max_hints);
         discover_dynamic_dom_subresources(frame, max_hints);
         let mut pending_subresources = std::mem::take(&mut frame.pending_tick_subresources);
         pending_subresources.truncate(max_hints);
-        append_pending_fetch_hints(&mut pending_subresources, &pending_fetches, max_hints);
-        let (navigate_url, navigate_replace) = take_pending_nav(frame, advance_ms > 0);
+        super::frame_state::append_pending_fetch_hints(
+            &mut pending_subresources,
+            &pending_fetches,
+            max_hints,
+        );
+        let (navigate_url, navigate_replace) = take_pending_nav(frame, true);
         Ok(RendererToHost::TickFrameResult {
             frame_id,
             pending_subresources,
             pending_timers,
             pending_raf,
+            mutation_seq: frame.mutation_seq,
+            next_due_ms,
             last_script_error: frame.last_script_error.clone(),
             navigate_url,
             navigate_replace,
@@ -396,6 +414,7 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        frame.pending_navigation = None;
         let origin = normalized_origin(&frame.url);
         let local_storage = self.local_storage_by_origin.entry(origin).or_default();
         let turn_state = take_turn_state(frame, local_storage);
@@ -422,14 +441,8 @@ impl CoreRenderer {
         if let Some(error) = err {
             frame.last_script_error = Some(error.to_string());
         }
-        apply_turn_side_effects(frame, &outcome);
-        append_missing_module_hints(frame, &outcome.missing_module_urls, max_hints);
+        finish_turn_outcome(frame, &outcome, max_hints);
         discover_dynamic_dom_subresources(frame, max_hints);
-        append_pending_fetch_hints(
-            &mut frame.pending_tick_subresources,
-            &outcome.pending_fetches,
-            max_hints,
-        );
         let (navigate_url, navigate_replace) = take_pending_nav(frame, true);
         Ok(RendererToHost::ClickSelectorResult {
             clicked,
@@ -751,14 +764,20 @@ fn restore_turn_state(
     local_storage: &mut HashMap<String, String>,
     returned: TurnState,
 ) {
-    frame.dom = returned.dom;
-    *local_storage = returned.local_storage;
-    frame.session_storage = returned.session_storage;
-    frame.child_frames = returned.child_frames;
+    (
+        frame.dom,
+        *local_storage,
+        frame.session_storage,
+        frame.child_frames,
+    ) = (
+        returned.dom,
+        returned.local_storage,
+        returned.session_storage,
+        returned.child_frames,
+    );
 }
 
 const MAX_QUERY_TEXT_CACHE_ENTRIES: usize = 64;
-
 struct QueryTextCacheEntry {
     frame_addr: usize,
     document_epoch: u64,
@@ -766,22 +785,14 @@ struct QueryTextCacheEntry {
     found: bool,
     text: Option<String>,
 }
-
 thread_local! {
-    static QUERY_TEXT_CACHE: RefCell<HashMap<(u64, String), QueryTextCacheEntry>> =
-        RefCell::new(HashMap::new());
+    static QUERY_TEXT_CACHE: RefCell<HashMap<(u64, String), QueryTextCacheEntry>> = RefCell::new(HashMap::new());
 }
-
 fn finish_turn_outcome(
     frame: &mut FrameState,
     outcome: &crate::js::JsRunOutcome,
     max_hints: usize,
 ) {
     apply_turn_side_effects(frame, outcome);
-    append_missing_module_hints(frame, &outcome.missing_module_urls, max_hints);
-    append_pending_fetch_hints(
-        &mut frame.pending_tick_subresources,
-        &outcome.pending_fetches,
-        max_hints,
-    );
+    record_turn_subresource_hints(frame, outcome, max_hints);
 }

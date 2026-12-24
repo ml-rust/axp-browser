@@ -250,6 +250,8 @@ fn dispatch_bench_or_stream(command: HostToRenderer) -> Result<RendererToHost, H
             pending_subresources: Vec::new(),
             pending_timers: 0,
             pending_raf: 0,
+            mutation_seq: 0,
+            next_due_ms: None,
             last_script_error: None,
             navigate_url: None,
             navigate_replace: false,
@@ -320,5 +322,56 @@ pub(crate) fn map_ipc(err: IpcError) -> HostError {
     match err {
         IpcError::TransportClosed => HostError::TransportClosed,
         other => HostError::Ipc(other.to_string()),
+    }
+}
+
+/// Child-side IPC loop serving `WireRequest` messages via `adapter`.
+pub async fn serve_renderer_loop<A: EngineAdapter>(
+    mut transport: axp_browser_ipc::FramedTransport,
+    adapter: A,
+) -> Result<(), HostError> {
+    loop {
+        let request = match transport.recv_request().await {
+            Ok(req) => req,
+            Err(IpcError::TransportClosed) => return Ok(()),
+            Err(err) => return Err(map_ipc(err)),
+        };
+        let response = axp_browser_ipc::WireResponse {
+            request_id: request.request_id,
+            reply: dispatch_command(&adapter, request.command).await,
+        };
+        if let Err(err) = transport.send_response(&response).await {
+            if matches!(err, IpcError::TransportClosed) {
+                return Ok(());
+            }
+            return Err(map_ipc(err));
+        }
+    }
+}
+
+pub(super) async fn run_mux_reader(
+    mut reader: axp_browser_ipc::FramedReader,
+    pending: std::sync::Arc<tokio::sync::Mutex<super::adapter::PendingState>>,
+) {
+    let err = loop {
+        match reader.recv_response().await {
+            Ok(resp) => {
+                if let Some(tx) = pending.lock().await.waiters.remove(&resp.request_id) {
+                    let _ = tx.send(Ok(resp.reply));
+                }
+            }
+            Err(err) => break err,
+        }
+    };
+    let is_closed = matches!(err, IpcError::TransportClosed);
+    let msg = err.to_string();
+    let mut guard = pending.lock().await;
+    guard.closed = Some(msg.clone());
+    for (_, tx) in guard.waiters.drain() {
+        let _ = tx.send(Err(if is_closed {
+            HostError::TransportClosed
+        } else {
+            HostError::Ipc(msg.clone())
+        }));
     }
 }

@@ -442,6 +442,8 @@ async fn serve_in_process(
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let live_loop =
+        axp_browser_host::spawn_headless_live_loop(Arc::clone(&server_state), shutdown_rx.clone());
     let sideband = match start_sideband_server(
         sideband_socket.as_deref(),
         server_state,
@@ -449,6 +451,8 @@ async fn serve_in_process(
     ) {
         Ok(handle) => handle,
         Err(err) => {
+            let _ = shutdown_tx.send(true);
+            let _ = live_loop.await;
             renderer_task.abort();
             let _ = renderer_task.await;
             return Err(err);
@@ -458,6 +462,7 @@ async fn serve_in_process(
     eprintln!("axp-browser serving AXP 1.0 on {}", socket_path.display());
     let serve_result = serve_browser_unix_with_shutdown(&socket_path, app_state, shutdown).await;
     let _ = shutdown_tx.send(true);
+    let _ = live_loop.await;
     stop_sideband_server(sideband).await;
 
     if tokio::time::timeout(RENDERER_SHUTDOWN_TIMEOUT, &mut renderer_task)
@@ -544,6 +549,8 @@ async fn serve_multiprocess(
     attach_sync_engine(&server_state, layout.as_ref(), &profile)?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let live_loop =
+        axp_browser_host::spawn_headless_live_loop(Arc::clone(&server_state), shutdown_rx.clone());
     let sideband = start_sideband_server(
         sideband_socket.as_deref(),
         server_state,
@@ -556,6 +563,7 @@ async fn serve_multiprocess(
     );
     let serve_result = serve_browser_unix_with_shutdown(&socket_path, app_state, shutdown).await;
     let _ = shutdown_tx.send(true);
+    let _ = live_loop.await;
     stop_sideband_server(sideband).await;
     drop(engine);
     serve_result.map_err(|err| err.to_string())

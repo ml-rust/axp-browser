@@ -1,7 +1,10 @@
 //! Desktop shell control dispatch, viewer input forwarding, and frame capture helpers.
 
+use std::sync::Arc;
+
 use axp_browser_host::{
-    ActorContext, BrowserServerState, EngineAdapter, ExecOptions, SocketPairAdapter,
+    ActorContext, BrowserServerState, EngineAdapter, ExecOptions, HistoryNavKind, LiveTabScheduler,
+    SocketPairAdapter,
 };
 use axp_browser_ipc::WireInputEvent;
 use axp_browser_present::{DamageRect, SidebandFrameMeta, ViewerInputEvent};
@@ -13,12 +16,14 @@ use crate::desktop_permissions;
 use crate::desktop_transport::DesktopSidebandSession;
 
 /// Borrowed context for handling a single [`ShellControlCommand`] in the desktop host loop.
-pub(crate) struct DesktopControlCtx<'a> {
+pub(crate) struct DesktopControlCtx<'a, A: EngineAdapter + 'static = SocketPairAdapter> {
     pub(crate) profile_id: &'a str,
     pub(crate) server: &'a mut DesktopSidebandSession,
-    pub(crate) state: &'a BrowserServerState<SocketPairAdapter>,
+    pub(crate) state: &'a Arc<BrowserServerState<A>>,
+    pub(crate) scheduler: &'a mut LiveTabScheduler<A>,
     pub(crate) downloads: &'a DesktopDownloads,
     pub(crate) apply_update_on_restart: &'a mut bool,
+    pub(crate) devtools_open: &'a mut bool,
     pub(crate) size: (u32, u32),
     pub(crate) frame_seq: &'a mut u64,
 }
@@ -39,13 +44,14 @@ fn viewer_to_wire_input(event: ViewerInputEvent) -> Option<WireInputEvent> {
     }
 }
 
-async fn push_frame_for(
+async fn push_frame_for<A: EngineAdapter + 'static>(
     server: &mut DesktopSidebandSession,
-    state: &BrowserServerState<SocketPairAdapter>,
+    state: &BrowserServerState<A>,
     frame_id: u64,
     url: &str,
     size: (u32, u32),
     frame_seq: &mut u64,
+    include_devtools: bool,
 ) -> Result<(), String> {
     *frame_seq = frame_seq.saturating_add(1);
     send_captured_frame(
@@ -56,103 +62,88 @@ async fn push_frame_for(
         size.0,
         size.1,
         *frame_seq,
+        include_devtools,
     )
     .await
 }
 
-async fn navigate_and_push_frame_mode(
+/// Forward a viewer input event to the active tab without blocking on network navigation.
+///
+/// Returns `Ok(Some((tab_id, url, replace)))` when the input triggered a link/script navigation
+/// that the caller should spawn asynchronously via [`LiveTabScheduler::spawn_user_navigation`].
+pub(crate) async fn handle_viewer_input<A: EngineAdapter + 'static>(
     server: &mut DesktopSidebandSession,
-    state: &BrowserServerState<SocketPairAdapter>,
-    tab_id: u64,
-    url: &str,
-    replace: bool,
-    size: (u32, u32),
-    frame_seq: &mut u64,
-) -> Result<bool, String> {
-    let nav_res = if replace {
-        state
-            .commands()
-            .navigate_replace(&ActorContext::Human, tab_id, url, &ExecOptions::default())
-            .await
-    } else {
-        state
-            .commands()
-            .navigate(&ActorContext::Human, tab_id, url, &ExecOptions::default())
-            .await
-    };
-    let nav = match nav_res {
-        Ok(nav) => nav,
-        Err(err) => {
-            eprintln!("axp-browser desktop: navigate({url}) failed: {err}");
-            return Ok(false);
-        }
-    };
-    push_frame_for(server, state, nav.frame_id, &nav.url, size, frame_seq).await?;
-    Ok(true)
-}
-
-async fn navigate_and_push_frame(
-    server: &mut DesktopSidebandSession,
-    state: &BrowserServerState<SocketPairAdapter>,
-    tab_id: u64,
-    url: &str,
-    size: (u32, u32),
-    frame_seq: &mut u64,
-) -> Result<bool, String> {
-    navigate_and_push_frame_mode(server, state, tab_id, url, false, size, frame_seq).await
-}
-
-/// Forward a viewer input event to the active tab and push an updated frame if needed.
-pub(crate) async fn handle_viewer_input(
-    server: &mut DesktopSidebandSession,
-    state: &BrowserServerState<SocketPairAdapter>,
+    state: &BrowserServerState<A>,
     event: ViewerInputEvent,
     size: (u32, u32),
     frame_seq: &mut u64,
-) -> Result<(), String> {
+    include_devtools: bool,
+) -> Result<Option<(u64, String, bool)>, String> {
     if matches!(
         event,
         ViewerInputEvent::AckFrame { .. } | ViewerInputEvent::PointerMove { .. }
     ) {
-        return Ok(());
+        return Ok(None);
     }
     let Some(wire_event) = viewer_to_wire_input(event) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some((tab_id, frame_id, url)) = active_tab_frame(state).await else {
-        return Ok(());
+        return Ok(None);
     };
-    let outcome = match state.commands().send_human_input(tab_id, wire_event).await {
+    let outcome = match state
+        .commands()
+        .send_input_no_nav(&ActorContext::Human, tab_id, wire_event)
+        .await
+    {
         Ok(outcome) => outcome,
         Err(err) => {
-            eprintln!("axp-browser desktop: send_human_input failed: {err}");
-            return Ok(());
+            eprintln!("axp-browser desktop: send_input_no_nav failed: {err}");
+            return Ok(None);
         }
     };
     if let Some(target_url) = outcome.navigate_url {
-        let _ = navigate_and_push_frame_mode(
-            server,
-            state,
-            tab_id,
-            &target_url,
-            outcome.navigate_replace,
-            size,
-            frame_seq,
-        )
-        .await?;
-        return Ok(());
+        return Ok(Some((tab_id, target_url, outcome.navigate_replace)));
     }
     if outcome.applied {
-        push_frame_for(server, state, frame_id, &url, size, frame_seq).await?;
+        let (fid, next_url) = active_tab_frame(state)
+            .await
+            .map_or((frame_id, url), |(_, f, u)| (f, u));
+        push_frame_for(
+            server,
+            state,
+            fid,
+            &next_url,
+            size,
+            frame_seq,
+            include_devtools,
+        )
+        .await?;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Dispatch a privileged desktop control command to downloads, crashes, permissions, or tabs.
-pub(crate) async fn handle_desktop_control(
+pub(crate) async fn handle_desktop_control<A: EngineAdapter + 'static>(
     command: ShellControlCommand,
-    ctx: DesktopControlCtx<'_>,
+    ctx: DesktopControlCtx<'_, A>,
 ) -> Result<(), String> {
+    if let ShellControlCommand::SetDevToolsOpen { open } = command {
+        *ctx.devtools_open = open;
+        if open && let Some((_, fid, url)) = active_tab_frame(ctx.state).await {
+            push_frame_for(
+                ctx.server,
+                ctx.state,
+                fid,
+                &url,
+                ctx.size,
+                ctx.frame_seq,
+                true,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
     if desktop_downloads::handle_download_control(&command, &ctx.downloads.manager).await {
         return Ok(());
     }
@@ -170,68 +161,57 @@ pub(crate) async fn handle_desktop_control(
     handle_tab_control(command, ctx).await
 }
 
-async fn handle_navigation_control(
+fn handle_navigation_control<A: EngineAdapter + 'static>(
     command: ShellControlCommand,
-    ctx: &mut DesktopControlCtx<'_>,
-    opts: &ExecOptions,
-) -> Result<Option<(u64, String)>, String> {
+    ctx: &mut DesktopControlCtx<'_, A>,
+) {
     match command {
         ShellControlCommand::Navigate { tab_id, url } => {
-            if desktop_downloads::check_http_download_intercept(ctx.downloads, &url)
-                .await
-                .is_some()
-            {
-                return Ok(None);
-            }
             ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
-            let _ = navigate_and_push_frame(
-                ctx.server,
-                ctx.state,
-                tab_id,
-                &url,
-                ctx.size,
-                ctx.frame_seq,
-            )
-            .await?;
-            Ok(None)
+            let state = Arc::clone(ctx.state);
+            let probe = ctx.downloads.probe_handle();
+            ctx.scheduler.spawn_navigation_future(tab_id, async move {
+                if desktop_downloads::check_http_download_intercept_probe(&probe, &url)
+                    .await
+                    .is_some()
+                {
+                    return None;
+                }
+                match state
+                    .commands()
+                    .navigate(&ActorContext::Human, tab_id, &url, &ExecOptions::default())
+                    .await
+                {
+                    Ok(nav) => Some(nav),
+                    Err(err) => {
+                        eprintln!("axp-browser desktop: navigate({url}) failed: {err}");
+                        None
+                    }
+                }
+            });
         }
         ShellControlCommand::Back { tab_id } => {
             ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
-            Ok(ctx
-                .state
-                .commands()
-                .go_back(&ActorContext::Human, tab_id, opts)
-                .await
-                .ok()
-                .map(|n| (n.frame_id, n.url)))
+            ctx.scheduler
+                .spawn_history_navigation(tab_id, HistoryNavKind::Back);
         }
         ShellControlCommand::Forward { tab_id } => {
             ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
-            Ok(ctx
-                .state
-                .commands()
-                .go_forward(&ActorContext::Human, tab_id, opts)
-                .await
-                .ok()
-                .map(|n| (n.frame_id, n.url)))
+            ctx.scheduler
+                .spawn_history_navigation(tab_id, HistoryNavKind::Forward);
         }
         ShellControlCommand::Reload { tab_id } => {
             ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
-            Ok(ctx
-                .state
-                .commands()
-                .reload(&ActorContext::Human, tab_id, opts)
-                .await
-                .ok()
-                .map(|n| (n.frame_id, n.url)))
+            ctx.scheduler
+                .spawn_history_navigation(tab_id, HistoryNavKind::Reload);
         }
-        _ => Ok(None),
+        _ => {}
     }
 }
 
-async fn handle_tab_lifecycle_control(
+async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
     command: ShellControlCommand,
-    ctx: &DesktopControlCtx<'_>,
+    ctx: &mut DesktopControlCtx<'_, A>,
     opts: &ExecOptions,
 ) -> Option<(u64, String)> {
     match command {
@@ -251,6 +231,7 @@ async fn handle_tab_lifecycle_control(
                 .map(|t| (t.frame_id, t.url))
         }
         ShellControlCommand::CloseTab { tab_id } => {
+            ctx.scheduler.cancel_tab_navigation(tab_id);
             ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
             let closed = ctx
                 .state
@@ -276,8 +257,8 @@ async fn handle_tab_lifecycle_control(
     }
 }
 
-async fn apply_control_command(
-    state: &BrowserServerState<SocketPairAdapter>,
+async fn apply_control_command<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
     command: ShellControlCommand,
 ) {
     let (tab_id, res) = match command {
@@ -313,9 +294,9 @@ async fn apply_control_command(
     }
 }
 
-async fn handle_tab_control(
+async fn handle_tab_control<A: EngineAdapter + 'static>(
     command: ShellControlCommand,
-    mut ctx: DesktopControlCtx<'_>,
+    mut ctx: DesktopControlCtx<'_, A>,
 ) -> Result<(), String> {
     let opts = ExecOptions::default();
     let frame = match &command {
@@ -323,12 +304,13 @@ async fn handle_tab_control(
         | ShellControlCommand::Back { .. }
         | ShellControlCommand::Forward { .. }
         | ShellControlCommand::Reload { .. } => {
-            handle_navigation_control(command, &mut ctx, &opts).await?
+            handle_navigation_control(command, &mut ctx);
+            None
         }
         ShellControlCommand::CreateTab { .. }
         | ShellControlCommand::CloseTab { .. }
         | ShellControlCommand::ActivateTab { .. } => {
-            handle_tab_lifecycle_control(command, &ctx, &opts).await
+            handle_tab_lifecycle_control(command, &mut ctx, &opts).await
         }
         ShellControlCommand::ApplyUpdateOnRestart => {
             *ctx.apply_update_on_restart = true;
@@ -340,51 +322,72 @@ async fn handle_tab_control(
         }
     };
     if let Some((fid, url)) = frame {
-        push_frame_for(ctx.server, ctx.state, fid, &url, ctx.size, ctx.frame_seq).await?;
+        push_frame_for(
+            ctx.server,
+            ctx.state,
+            fid,
+            &url,
+            ctx.size,
+            ctx.frame_seq,
+            *ctx.devtools_open,
+        )
+        .await?;
     }
     Ok(())
 }
 
-/// Capture an RGBA frame and live DevTools snapshot from the adapter and send it to the viewer.
-pub(crate) async fn send_captured_frame(
+/// Capture an RGBA frame (and DevTools snapshot only when `include_devtools` is true)
+/// and send it to the viewer. Logs and ignores adapter capture failures so a single
+/// failed frame never ends the desktop session.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_captured_frame<A: EngineAdapter + 'static>(
     server: &mut DesktopSidebandSession,
-    adapter: &SocketPairAdapter,
+    adapter: &A,
     frame_id: u64,
     url: &str,
     width: u32,
     height: u32,
     frame_seq: u64,
+    include_devtools: bool,
 ) -> Result<(), String> {
     let start = std::time::Instant::now();
-    let capture = adapter
-        .capture(frame_id, width, height)
-        .await
-        .map_err(|err| format!("frame capture failed: {err}"))?;
-    let paint_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
-    let mut devtools = match adapter.query_devtools(frame_id).await {
-        Ok(snap) => snap,
+    let capture = match adapter.capture(frame_id, width, height).await {
+        Ok(capture) => capture,
         Err(err) => {
-            eprintln!("axp-browser desktop: query_devtools({frame_id}) failed: {err}");
-            DevToolsSnapshot {
-                url: url.to_owned(),
-                title: url.to_owned(),
-                perf: DevToolsPerfMetrics::default(),
-                ..DevToolsSnapshot::default()
-            }
+            eprintln!("axp-browser desktop: frame capture({frame_id}) failed: {err}");
+            return Ok(());
         }
     };
-    if devtools.url.is_empty() {
-        devtools.url = url.to_owned();
-    }
-    if devtools.title.is_empty() {
-        devtools.title = url.to_owned();
-    }
-    devtools.perf.paint_us = paint_us;
-    devtools.perf.frame_bytes = capture.rgba.len() as u64;
-    devtools.push_axp_summary(format!(
-        "frame={frame_id} seq={frame_seq} {}x{}",
-        capture.width, capture.height
-    ));
+    let paint_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
+    let devtools = if include_devtools {
+        let mut snap = match adapter.query_devtools(frame_id).await {
+            Ok(snap) => snap,
+            Err(err) => {
+                eprintln!("axp-browser desktop: query_devtools({frame_id}) failed: {err}");
+                DevToolsSnapshot {
+                    url: url.to_owned(),
+                    title: url.to_owned(),
+                    perf: DevToolsPerfMetrics::default(),
+                    ..DevToolsSnapshot::default()
+                }
+            }
+        };
+        if snap.url.is_empty() {
+            snap.url = url.to_owned();
+        }
+        if snap.title.is_empty() {
+            snap.title = url.to_owned();
+        }
+        snap.perf.paint_us = paint_us;
+        snap.perf.frame_bytes = capture.rgba.len() as u64;
+        snap.push_axp_summary(format!(
+            "frame={frame_id} seq={frame_seq} {}x{}",
+            capture.width, capture.height
+        ));
+        Some(snap.capped())
+    } else {
+        None
+    };
     let meta = SidebandFrameMeta {
         frame_id: frame_seq,
         viewport_revision: frame_seq,
@@ -397,7 +400,7 @@ pub(crate) async fn send_captured_frame(
             height: capture.height,
         },
         byte_len: capture.rgba.len() as u64,
-        devtools: Some(devtools.capped()),
+        devtools,
     };
     server.send_frame(&meta, &capture.rgba).await
 }

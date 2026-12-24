@@ -338,12 +338,14 @@ pub enum HostToRenderer {
         /// `true` to enable expanded benchmark JS and subresource limits.
         enabled: bool,
     },
-    /// Advance a frame's event loop, draining due timers and one animation frame wave.
+    /// Advance a frame's event loop, draining due timers and optionally one animation frame wave.
     TickFrame {
         /// Target frame identifier.
         frame_id: u64,
         /// Virtual time advance in milliseconds for due timers.
         advance_ms: u64,
+        /// When `true`, drain one `requestAnimationFrame` wave if any callbacks are queued.
+        run_raf: bool,
     },
     /// Click the first element matching a CSS selector in a frame.
     ClickSelector {
@@ -690,6 +692,10 @@ pub enum RendererToHost {
         pending_timers: u32,
         /// Number of `requestAnimationFrame` callbacks still queued after this tick.
         pending_raf: u32,
+        /// Renderer DOM/layout mutation sequence after this tick.
+        mutation_seq: u64,
+        /// Milliseconds until the next due timer (`Some(0)` if animation frames are queued, `None` when idle).
+        next_due_ms: Option<u64>,
         /// Most recent JavaScript error recorded on the frame, if any.
         last_script_error: Option<String>,
         /// Optional script-initiated navigation URL (`http`/`https`) requested during this or an earlier turn.

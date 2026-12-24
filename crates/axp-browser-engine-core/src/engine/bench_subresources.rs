@@ -454,6 +454,19 @@ pub(super) fn find_selector_text(
     (false, None)
 }
 
+pub(super) fn record_turn_subresource_hints(
+    frame: &mut FrameState,
+    outcome: &crate::js::JsRunOutcome,
+    max_hints: usize,
+) {
+    append_missing_module_hints(frame, &outcome.missing_module_urls, max_hints);
+    super::frame_state::append_pending_fetch_hints(
+        &mut frame.pending_tick_subresources,
+        &outcome.pending_fetches,
+        max_hints,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use axp_browser_ipc::{RendererToHost, WireSubresourceKind};

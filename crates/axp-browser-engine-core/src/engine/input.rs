@@ -197,6 +197,7 @@ fn handle_pointer_up(
     let mut focus_changed = false;
     let mut navigate_url = None;
     let mut navigate_replace = false;
+    frame.pending_navigation = None;
 
     if let Some(editable_idx) = find_editable_ancestor(&frame.dom, up_slot)
         && let Some(slot) = frame.dom.get(editable_idx)
@@ -511,6 +512,7 @@ fn handle_enter(
             if !is_input {
                 return unchanged_outcome(frame);
             }
+            frame.pending_navigation = None;
             let _ = dispatch_dom_event_to_frame(
                 frame,
                 slot_index,

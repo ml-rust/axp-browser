@@ -88,10 +88,14 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
-        frame
-            .pending_fetch_urls
-            .remove(&(meta.method, meta.url, meta.body_hash, meta.credentials));
-        if frame.pending_fetch_urls.is_empty()
+        let was_initial_pending = frame.pending_fetch_urls.remove(&(
+            meta.method,
+            meta.url,
+            meta.body_hash,
+            meta.credentials,
+        ));
+        if was_initial_pending
+            && frame.pending_fetch_urls.is_empty()
             && let Some(html) = frame.initial_html.take()
         {
             let origin = normalized_origin(&frame.url);

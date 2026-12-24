@@ -21,7 +21,8 @@ use crate::js::observer::drain_mutation_observers;
 use crate::js::realm::FrameJsRealm;
 use crate::js::runtime::drain_all_microtasks_watched;
 use crate::js::web_apis::{
-    dispatch_document_load_event, drain_due_timers, find_first_matching, pending_timer_count,
+    dispatch_document_load_event, drain_due_timers, find_first_matching, next_timer_due_ms,
+    pending_timer_count,
 };
 use crate::js::web_std::{drain_one_raf_wave, pending_raf_count};
 
@@ -31,16 +32,42 @@ pub(crate) struct TickOutcome {
     pub(crate) outcome: JsRunOutcome,
     pub(crate) pending_timers: u32,
     pub(crate) pending_raf: u32,
+    pub(crate) next_due_ms: Option<u64>,
 }
 
 impl FrameJsRealm {
     /// Advance due timers by `advance_ms`, fire one `requestAnimationFrame` wave with
     /// monotonic elapsed timestamp, and drain microtasks and mutation observers.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tick_frame(
         &mut self,
         dom: &mut SlabDom,
         advance_ms: u64,
+        limits: JsLimits,
+        base_url: Option<&str>,
+        storage: Option<StoragePair<'_>>,
+        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+    ) -> (TickOutcome, Option<CoreEngineError>) {
+        self.tick_frame_with_raf(
+            dom,
+            advance_ms,
+            true,
+            limits,
+            base_url,
+            storage,
+            fetch_cache,
+        )
+    }
+
+    /// Advance due timers by `advance_ms`, optionally fire one `requestAnimationFrame` wave
+    /// when `run_raf` is `true`, and drain microtasks and mutation observers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tick_frame_with_raf(
+        &mut self,
+        dom: &mut SlabDom,
+        advance_ms: u64,
+        run_raf: bool,
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
@@ -75,11 +102,13 @@ impl FrameJsRealm {
                 .map_err(|e| CoreEngineError::Script(e.to_string()))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             drain_mutation_observers(vm, Some(&watchdog))?;
-            let ts_ms = with_bridge(vm, |state| state.elapsed_ms()).unwrap_or(0.0);
-            drain_one_raf_wave(vm, ts_ms, Some(&watchdog))?;
-            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
-            drain_mutation_observers(vm, Some(&watchdog))?;
-            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            if run_raf {
+                let ts_ms = with_bridge(vm, |state| state.elapsed_ms()).unwrap_or(0.0);
+                drain_one_raf_wave(vm, ts_ms, Some(&watchdog))?;
+                drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+                drain_mutation_observers(vm, Some(&watchdog))?;
+                drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+            }
             if let Some(reason) = vm.take_unhandled_rejections().into_iter().next() {
                 return Err(CoreEngineError::Script(format!(
                     "UnhandledPromiseRejection: {reason}"
@@ -89,12 +118,14 @@ impl FrameJsRealm {
         })();
         let pending_timers = pending_timer_count(vm);
         let pending_raf = pending_raf_count(vm);
+        let next_due_ms = next_timer_due_ms(vm);
         match self.take_turn_outcome_no_canvas(dom, &mut storage, 0, false) {
             Ok(outcome) => (
                 TickOutcome {
                     outcome,
                     pending_timers,
                     pending_raf,
+                    next_due_ms,
                 },
                 turn_res.err(),
             ),
@@ -103,6 +134,7 @@ impl FrameJsRealm {
                     outcome: JsRunOutcome::default(),
                     pending_timers,
                     pending_raf,
+                    next_due_ms,
                 },
                 Some(turn_res.err().unwrap_or(err)),
             ),

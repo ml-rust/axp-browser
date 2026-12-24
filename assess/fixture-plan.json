@@ -164,5 +164,46 @@
         "action": "reset"
       }
     }
+  },
+  "long_running": {
+    "capability": "browser.diagnostics",
+    "params": {
+      "action": "monitor",
+      "duration_ms": 5000
+    },
+    "deadline_ms": 5000
+  },
+  "approval": {
+    "capability": "browser.ai",
+    "params": {
+      "action": "stage_approval",
+      "summary": "Approve AI action staging probe",
+      "requested_action": "browser.settings.set",
+      "wait_for_decision": true
+    },
+    "target_state_uri": "state://browser/ai",
+    "deadline_ms": 5000,
+    "cleanup": {
+      "capability": "browser.ai",
+      "params": {
+        "action": "clear_approvals"
+      }
+    }
+  },
+  "opaque_handle": {
+    "inspect_uri": "state://browser/ui",
+    "act_capability": "browser.ui.chrome_control_invoke",
+    "handle_param_name": "control_id",
+    "replace_view_capability": "browser.open",
+    "replace_view_params": {
+      "url": "about:blank"
+    },
+    "deadline_ms": 5000,
+    "cleanup": {
+      "capability": "browser.tabs",
+      "params": {
+        "action": "close_extra"
+      }
+    }
   }
 }

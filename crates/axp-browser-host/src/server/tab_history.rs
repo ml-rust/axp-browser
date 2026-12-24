@@ -1,6 +1,9 @@
 //! Bounded per-tab session history and active-tab tracking for the host server.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use tokio::sync::Notify;
 
 /// Maximum number of history entries retained per tab.
 pub const MAX_TAB_HISTORY: usize = 64;
@@ -22,6 +25,7 @@ pub struct HistoryState {
 struct TabHistory {
     entries: Vec<String>,
     index: usize,
+    script_redirects: usize,
 }
 
 impl TabHistory {
@@ -37,13 +41,29 @@ impl TabHistory {
 }
 
 /// Host-owned store mapping open tab IDs to bounded session history stacks.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct TabHistoryStore {
     stacks: HashMap<u64, TabHistory>,
     active_tab_id: Option<u64>,
+    live_wake: Arc<Notify>,
+}
+
+impl Default for TabHistoryStore {
+    fn default() -> Self {
+        Self {
+            stacks: HashMap::new(),
+            active_tab_id: None,
+            live_wake: Arc::new(Notify::new()),
+        }
+    }
 }
 
 impl TabHistoryStore {
+    /// Return the shared wakeup handle notified whenever tabs are opened, navigated, or interacted with.
+    pub(crate) fn live_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.live_wake)
+    }
+
     /// Initialize a newly opened tab's history at `url` and mark it active.
     pub(crate) fn init_tab(&mut self, tab_id: u64, url: String) {
         self.stacks.insert(
@@ -51,9 +71,11 @@ impl TabHistoryStore {
             TabHistory {
                 entries: vec![url],
                 index: 0,
+                script_redirects: 0,
             },
         );
         self.active_tab_id = Some(tab_id);
+        self.live_wake.notify_one();
     }
 
     /// Push a new navigation URL, truncating any forward tail and capping length.
@@ -64,6 +86,7 @@ impl TabHistoryStore {
                 TabHistory {
                     entries: vec![url],
                     index: 0,
+                    script_redirects: 0,
                 },
             );
             return HistoryState {
@@ -93,6 +116,28 @@ impl TabHistoryStore {
         } else {
             self.push(tab_id, url)
         }
+    }
+
+    /// Attempt to consume one script-redirect slot for `tab_id` up to `limit`.
+    ///
+    /// Returns `true` when allowed (and increments the counter), or `false` when the cap is reached.
+    pub(crate) fn try_consume_script_redirect(&mut self, tab_id: u64, limit: usize) -> bool {
+        let Some(stack) = self.stacks.get_mut(&tab_id) else {
+            return false;
+        };
+        if stack.script_redirects >= limit {
+            return false;
+        }
+        stack.script_redirects = stack.script_redirects.saturating_add(1);
+        true
+    }
+
+    /// Reset the consecutive script-redirect counter for `tab_id` after real user input.
+    pub(crate) fn reset_script_redirects(&mut self, tab_id: u64) {
+        if let Some(stack) = self.stacks.get_mut(&tab_id) {
+            stack.script_redirects = 0;
+        }
+        self.live_wake.notify_one();
     }
 
     /// Peek the previous history entry without mutating the active cursor.

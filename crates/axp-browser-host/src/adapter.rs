@@ -102,6 +102,29 @@ pub struct InputResult {
     pub cursor: u64,
 }
 
+/// Result returned by `EngineAdapter::tick_frame`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameTickResult {
+    /// Target frame identifier.
+    pub frame_id: u64,
+    /// Newly discovered subresources (dynamic scripts, module imports, fetches).
+    pub pending_subresources: Vec<axp_browser_ipc::WireSubresourceHint>,
+    /// Number of timers still queued after this tick.
+    pub pending_timers: u32,
+    /// Number of `requestAnimationFrame` callbacks still queued after this tick.
+    pub pending_raf: u32,
+    /// Renderer DOM/layout mutation sequence after this tick.
+    pub mutation_seq: u64,
+    /// Milliseconds until the next due timer (`Some(0)` if animation frames are queued, `None` when idle).
+    pub next_due_ms: Option<u64>,
+    /// Most recent JavaScript error recorded on the frame, if any.
+    pub last_script_error: Option<String>,
+    /// Optional script-initiated navigation URL (`http`/`https`).
+    pub navigate_url: Option<String>,
+    /// `true` when the script navigation came from `location.replace(...)`.
+    pub navigate_replace: bool,
+}
+
 /// Captured RGBA8 frame pixels returned by `EngineAdapter::capture`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureResult {
@@ -222,6 +245,41 @@ pub trait EngineAdapter: Send + Sync {
 
     /// Close `tab_id` and drop its associated frames.
     fn close(&self, tab_id: u64) -> impl Future<Output = Result<(), HostError>> + Send;
+
+    /// Advance `frame_id`'s event loop by `advance_ms`, optionally draining one `rAF` wave when `run_raf` is `true`.
+    fn tick_frame(
+        &self,
+        frame_id: u64,
+        _advance_ms: u64,
+        _run_raf: bool,
+    ) -> impl Future<Output = Result<FrameTickResult, HostError>> + Send {
+        async move {
+            Ok(FrameTickResult {
+                frame_id,
+                ..FrameTickResult::default()
+            })
+        }
+    }
+
+    /// Fetch and push a single batch of subresource hints for `frame_id` without ticking the event loop.
+    fn fetch_and_push_subresources(
+        &self,
+        _frame_id: u64,
+        _hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> impl Future<Output = Result<u64, HostError>> + Send {
+        async move { Ok(0) }
+    }
+
+    /// Fetch and push newly discovered subresources for `frame_id`.
+    ///
+    /// Returns `(pushed_count, optional_script_navigation)`.
+    fn drain_frame_subresources(
+        &self,
+        _frame_id: u64,
+        _initial_hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> impl Future<Output = Result<(u64, Option<(String, bool)>), HostError>> + Send {
+        async move { Ok((0, None)) }
+    }
 }
 
 #[derive(Debug, Clone)]

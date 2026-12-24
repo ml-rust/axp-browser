@@ -133,8 +133,7 @@ pub(crate) fn global_fetch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         return Ok(promise);
     }
 
-    let (cached, is_bench, resolved_url) = with_bridge(vm, |state| {
-        let is_bench = state.limits.hard_turn_ceiling_ms > 10_000;
+    let (cached, resolved_url) = with_bridge(vm, |state| {
         let resolved_url = state
             .base_url
             .as_deref()
@@ -149,7 +148,7 @@ pub(crate) fn global_fetch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
             credentials,
             timeout_ms,
         );
-        (cached, is_bench, resolved_url)
+        (cached, resolved_url)
     })?;
     match cached {
         Some(resp) if resp.timed_out => {
@@ -164,7 +163,7 @@ pub(crate) fn global_fetch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
             let obj = build_fetch_response_object(resp, vm)?;
             make_resolved_promise(vm, JsValue::from_handle(obj))
         }
-        None if is_bench => record_pending_fetch_promise(
+        None => record_pending_fetch_promise(
             vm,
             resolved_url,
             raw_url,
@@ -174,7 +173,6 @@ pub(crate) fn global_fetch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
             body_bytes,
             timeout_ms,
         ),
-        None => reject_type_error("fetch target not prefetched", vm),
     }
 }
 

@@ -32,9 +32,13 @@ pub(crate) fn validate_navigation_url_scheme(
     let parsed = url::Url::parse(url_str).map_err(|err| {
         HostError::InvalidParams(format!("invalid navigation URL `{display_url}`: {err}"))
     })?;
-    if !matches!(parsed.scheme(), "http" | "https" | "about") {
+    let is_data_html = parsed.scheme() == "data"
+        && url_str
+            .get(..15)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:text/html,"));
+    if !matches!(parsed.scheme(), "http" | "https" | "about") && !is_data_html {
         return Err(HostError::InvalidParams(format!(
-            "unsupported navigation scheme `{}`; expected http, https, or about",
+            "unsupported navigation scheme `{}`; expected http, https, about, or data:text/html,",
             parsed.scheme()
         )));
     }
@@ -127,7 +131,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             });
         }
 
-        let outcome = self
+        let mut outcome = self
             .open_and_commit_tab(
                 window_id,
                 &plan.target_profile_id,
@@ -135,6 +139,13 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
                 plan.backend,
             )
             .await?;
+        if let Some(redirected) =
+            Box::pin(self.drain_load_script_navigations(actor, outcome.command.tab_id)).await
+        {
+            outcome.command.frame_id = redirected.frame_id;
+            outcome.command.document_epoch = redirected.document_epoch;
+            outcome.command.url = redirected.url;
+        }
         self.record_idempotency(opts, digest, &outcome.command)?;
         Ok(outcome)
     }

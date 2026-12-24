@@ -8,6 +8,23 @@ use axp_browser_net::{IpFilterPolicy, NetworkClient, NetworkClientConfig, Networ
 use axp_browser_proto::{BrowserSettings, HostEvent, ShellControlCommand};
 use tokio::sync::{Mutex, mpsc};
 
+/// Cloneable handle for running download-interception HEAD probes on background tasks.
+#[derive(Clone)]
+pub(crate) struct DesktopDownloadProbe {
+    pub(crate) manager: Arc<Mutex<DownloadManager>>,
+    pub(crate) client: Arc<NetworkClient>,
+}
+
+impl DesktopDownloads {
+    /// Clone the sendable handles needed for background download-interception probes.
+    pub(crate) fn probe_handle(&self) -> DesktopDownloadProbe {
+        DesktopDownloadProbe {
+            manager: Arc::clone(&self.manager),
+            client: Arc::clone(&self.client),
+        }
+    }
+}
+
 /// Active host-backed download manager handle and outbound host-event stream for a desktop session.
 pub struct DesktopDownloads {
     /// Authoritative host download manager handling lifecycle commands.
@@ -276,21 +293,18 @@ pub(crate) fn spawn_desktop_update_checker(
 
 /// Probe an `http://` or `https://` navigation URL with a lightweight `HEAD` request and start a
 /// download if the response headers indicate an attachment or non-renderable file.
-pub(crate) async fn check_http_download_intercept(
-    downloads: &DesktopDownloads,
+pub(crate) async fn check_http_download_intercept_probe(
+    probe: &DesktopDownloadProbe,
     url: &str,
 ) -> Option<u64> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return None;
     }
     let req = NetworkRequest::head(url);
-    let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        downloads.client.send(req),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(2), probe.client.send(req))
+        .await
+        .ok()?
+        .ok()?;
     if !(200..300).contains(&resp.status) {
         return None;
     }
@@ -304,7 +318,26 @@ pub(crate) async fn check_http_download_intercept(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         .map(|(_, v)| v.as_str());
-    maybe_intercept_navigation_download(downloads, url, content_disposition, content_type).await
+    if !axp_browser_net::should_trigger_download(content_disposition, content_type) {
+        return None;
+    }
+    match probe.manager.lock().await.start_download(url, None).await {
+        Ok(id) => Some(id),
+        Err(err) => {
+            eprintln!("axp-browser desktop: navigation download start({url}) failed: {err}");
+            None
+        }
+    }
+}
+
+/// Probe an `http://` or `https://` navigation URL with a lightweight `HEAD` request and start a
+/// download if the response headers indicate an attachment or non-renderable file.
+#[cfg(test)]
+pub(crate) async fn check_http_download_intercept(
+    downloads: &DesktopDownloads,
+    url: &str,
+) -> Option<u64> {
+    check_http_download_intercept_probe(&downloads.probe_handle(), url).await
 }
 
 #[cfg(test)]

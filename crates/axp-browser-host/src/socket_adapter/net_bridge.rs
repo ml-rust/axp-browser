@@ -128,11 +128,13 @@ pub(crate) async fn fetch_document_html(
     fetch_https: bool,
     profile_id: &str,
 ) -> Result<Option<FetchedDocument>, HostError> {
-    if url.eq_ignore_ascii_case("about:blank") {
+    if let Some((html, final_url)) =
+        super::url_util::decode_inline_html_url(url, MAX_IPC_HTML_BYTES).map_err(net_err)?
+    {
         return Ok(Some(FetchedDocument {
-            html: "<!doctype html><html><body></body></html>".to_owned(),
+            html,
             status: 200,
-            final_url: "about:blank".to_owned(),
+            final_url,
         }));
     }
     if !should_fetch_url(url, fetch_https) {

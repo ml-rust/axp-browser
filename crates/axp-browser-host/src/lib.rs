@@ -20,6 +20,7 @@ mod geolocation;
 mod har;
 mod lifecycle;
 mod link_router;
+mod live_loop;
 #[cfg(unix)]
 mod multi_process_adapter;
 mod oopif;
@@ -49,8 +50,8 @@ mod webauthn;
 
 pub use activation::{TRANSIENT_ACTIVATION_WINDOW, UserActivationState};
 pub use adapter::{
-    ActRequest, ActionResult, CaptureResult, EngineAdapter, InProcessTestAdapter, InputResult,
-    NavigatedState, SettledState, WatermarkState,
+    ActRequest, ActionResult, CaptureResult, EngineAdapter, FrameTickResult, InProcessTestAdapter,
+    InputResult, NavigatedState, SettledState, WatermarkState,
 };
 pub use axp_browser_store::{BrowserStore, StoredTabRecord, UndoEntry};
 pub use backend_router::{
@@ -115,6 +116,10 @@ pub use lifecycle::{DemotionOutcome, TabLifecycleController, WakeOutcome};
 pub use link_router::{
     HostPattern, LinkRouteRule, LinkRouter, RouteDecision, RouteSource,
     apply_cross_profile_isolation,
+};
+pub use live_loop::{
+    BACKGROUND_TAB_INTERVAL_MS, FOREGROUND_RAF_INTERVAL_MS, HistoryNavKind, LiveBgEvent,
+    LiveTabScheduler, TabFrameUpdate, spawn_headless_live_loop,
 };
 #[cfg(unix)]
 pub use multi_process_adapter::MultiProcessEngine;

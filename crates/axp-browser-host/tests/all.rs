@@ -5546,6 +5546,7 @@ impl EngineAdapter for EchoInputAdapter {
         Ok(axp_browser_host::InputResult {
             applied: true,
             navigate_url: nav,
+            navigate_replace: false,
             mutation_seq: 42,
             cursor: 9,
         })
@@ -8218,6 +8219,99 @@ async fn durable_store_undo_and_artifact_persistence() -> Result<(), Box<dyn std
         .get(&meta.id)
         .ok_or("artifact missing after reopen")?;
     assert_eq!(loaded.data.as_ref(), png_bytes);
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_store_hydrates_open_tabs_and_excludes_closed_on_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStore, ControlArbiter, TabInFlightTracker,
+        TabRecord,
+    };
+    use axp_browser_proto::{DiscardBlockers, TabLifecycleState};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_root = std::env::temp_dir().join(format!(
+        "axp-browser-host-hydrate-{}-{nanos}",
+        std::process::id()
+    ));
+    let db_path = tmp_root.join("session.redb");
+
+    let store = Arc::new(BrowserStore::open(&db_path)?);
+    let state1 = BrowserServerState::with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions {
+            durable_store: Some(Arc::clone(&store)),
+            ..BrowserServerOptions::insecure_for_tests()
+        },
+    )?;
+
+    let make_tab = |tab_id: u64, url: &str, profile_id: &str, mutation_seq: u64| TabRecord {
+        tab_id,
+        window_id: 1,
+        profile_id: profile_id.to_owned(),
+        root_frame_id: tab_id,
+        origin_id: 0,
+        document_epoch: 1,
+        url: url.to_owned(),
+        mutation_seq,
+        cursor: 0,
+        viewport_rev: 0,
+        arbiter: ControlArbiter::default(),
+        in_flight: Arc::new(StdMutex::new(TabInFlightTracker::default())),
+        surface_token: None,
+        lifecycle_state: TabLifecycleState::Active,
+        discard_blockers: DiscardBlockers::default(),
+        pinned: false,
+        muted: false,
+    };
+
+    let open_tab_id = state1.alloc_tab_id();
+    let closed_tab_id = state1.alloc_tab_id();
+    state1
+        .upsert_tab(make_tab(
+            open_tab_id,
+            "https://example.test/open",
+            "default",
+            7,
+        ))
+        .await;
+    state1
+        .upsert_tab(make_tab(
+            closed_tab_id,
+            "https://example.test/closed",
+            "default",
+            9,
+        ))
+        .await;
+    assert!(state1.remove_tab(closed_tab_id).await);
+    drop(state1);
+
+    let state2 = BrowserServerState::with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions {
+            durable_store: Some(Arc::clone(&store)),
+            ..BrowserServerOptions::insecure_for_tests()
+        },
+    )?;
+
+    let snaps = state2.list_snapshots();
+    assert_eq!(snaps.len(), 1, "only open tab should hydrate: {snaps:?}");
+    let hydrated = &snaps[0];
+    assert_eq!(hydrated.tab_id, open_tab_id);
+    assert_eq!(hydrated.url, "https://example.test/open");
+    assert_eq!(hydrated.profile_id, "default");
+    assert_eq!(hydrated.mutation_seq, 7);
+    assert_eq!(state2.active_tab_id(1), Some(open_tab_id));
+    assert!(state2.alloc_tab_id() > open_tab_id);
 
     let _ = std::fs::remove_dir_all(&tmp_root);
     Ok(())

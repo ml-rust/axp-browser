@@ -23,6 +23,58 @@ pub(crate) fn is_data_url(raw_url: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
 }
 
+pub(crate) fn is_data_html_url(url: &str) -> bool {
+    url.get(..15)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:text/html,"))
+}
+
+pub(crate) fn decode_inline_html_url(
+    url: &str,
+    max_bytes: usize,
+) -> Result<Option<(String, String)>, String> {
+    if url.eq_ignore_ascii_case("about:blank") {
+        return Ok(Some((
+            "<!doctype html><html><body></body></html>".to_owned(),
+            "about:blank".to_owned(),
+        )));
+    }
+    if !is_data_html_url(url) {
+        return Ok(None);
+    }
+    let bytes = &url.as_bytes()[15..];
+    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            let cur = bytes[i];
+            i += 1;
+            cur
+        };
+        if out.len() >= max_bytes {
+            return Err("data:text/html document exceeds max IPC HTML size".to_owned());
+        }
+        out.push(b);
+    }
+    String::from_utf8(out)
+        .map(|html| Some((html, url.to_owned())))
+        .map_err(|e| format!("invalid UTF-8 in data:text/html URL: {e}"))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub(crate) fn parse_origin(raw_url: &str) -> Option<OriginTuple> {
     let (scheme, rest) = raw_url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();

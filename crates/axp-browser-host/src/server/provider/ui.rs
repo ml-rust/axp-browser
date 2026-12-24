@@ -31,6 +31,15 @@ fn surface_matches(node: &ControlNode, surface_filter: Option<&str>) -> bool {
     }
 }
 
+fn effective_home_url(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("browsr://") {
+        "about:blank"
+    } else {
+        trimmed
+    }
+}
+
 fn validate_surface_filter(surface: Option<&str>) -> Result<(), AxpError> {
     if let Some(s) = surface
         && !matches!(s, "chrome" | "web" | "app")
@@ -58,7 +67,7 @@ async fn execute_ui_command<A: EngineAdapter + 'static>(
     match command {
         UiCommand::TabsCreate => {
             let home_url = state
-                .with_ui_state(|ui| ui.home_url().to_owned())
+                .with_ui_state(|ui| effective_home_url(ui.home_url()).to_owned())
                 .map_err(map_host_err)?;
             let res = state
                 .commands()
@@ -97,7 +106,7 @@ async fn execute_ui_command<A: EngineAdapter + 'static>(
                 .active_tab_id(DEFAULT_WINDOW_ID)
                 .ok_or_else(|| invalid_params("no active tab to navigate home"))?;
             let home_url = state
-                .with_ui_state(|ui| ui.home_url().to_owned())
+                .with_ui_state(|ui| effective_home_url(ui.home_url()).to_owned())
                 .map_err(map_host_err)?;
             let res = state
                 .commands()
@@ -210,21 +219,30 @@ pub(crate) async fn handle_chrome_controls_list<A: EngineAdapter + 'static>(
     let role_filter = optional_str(params, "role")?;
     let live_tabs = state.list_snapshots();
     let active_tab_id = state.active_tab_id(DEFAULT_WINDOW_ID);
-    let (revision, controls) = state
+    let (revision, view_epoch, controls) = state
         .with_ui_state(|ui| {
             let registry = ui.controls_with_tabs(&live_tabs, active_tab_id);
-            let filtered: Vec<ControlNode> = registry
+            let filtered: Vec<Value> = registry
                 .nodes()
                 .iter()
                 .filter(|node| surface_matches(node, surface_filter))
                 .filter(|node| role_filter.is_none_or(|role| node.role == role))
-                .cloned()
+                .map(|node| {
+                    let handle = ui.format_handle(&node.id);
+                    let mut obj = serde_json::to_value(node).unwrap_or_else(|_| json!({}));
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("id".to_owned(), Value::String(handle.clone()));
+                        map.insert("handle".to_owned(), Value::String(handle));
+                    }
+                    obj
+                })
                 .collect();
-            (ui.revision(), filtered)
+            (ui.revision(), ui.view_epoch(), filtered)
         })
         .map_err(map_host_err)?;
     InProcessOutput::json(&json!({
         "revision": revision,
+        "view_epoch": view_epoch,
         "count": controls.len(),
         "controls": controls,
     }))
@@ -248,9 +266,10 @@ pub(crate) async fn handle_chrome_control_invoke<A: EngineAdapter + 'static>(
     let (direct_cmd, ui_cmd) = state
         .with_ui_state(
             |ui| -> Result<(Option<String>, Option<UiCommand>), AxpError> {
+                let raw_id = ui.resolve_handle(control_id).map_err(invalid_params)?;
                 let registry = ui.controls_with_tabs(&live_tabs, active_tab_id);
                 let node = registry
-                    .find_by_id(control_id)
+                    .find_by_id(raw_id)
                     .ok_or_else(|| invalid_params(format!("unknown control_id `{control_id}`")))?;
                 let direct = node
                     .command

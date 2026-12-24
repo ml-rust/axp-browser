@@ -31,6 +31,10 @@ pub struct TickFrameOutcome {
     pub pending_timers: u32,
     /// Number of `requestAnimationFrame` callbacks still queued after this tick.
     pub pending_raf: u32,
+    /// Renderer DOM/layout mutation sequence after this tick.
+    pub mutation_seq: u64,
+    /// Milliseconds until the next due timer (`Some(0)` if animation frames are queued, `None` when idle).
+    pub next_due_ms: Option<u64>,
     /// Most recent JavaScript error recorded on the frame, if any.
     pub last_script_error: Option<String>,
     /// Optional script-initiated navigation URL (`http`/`https`) requested during this or an earlier turn.
@@ -107,10 +111,21 @@ impl SocketPairAdapter {
         frame_id: u64,
         advance_ms: u64,
     ) -> Result<TickFrameOutcome, HostError> {
+        self.tick_frame_with_raf(frame_id, advance_ms, true).await
+    }
+
+    /// Advance a frame's event loop, draining due timers and optionally one `rAF` wave when `run_raf` is `true`.
+    pub async fn tick_frame_with_raf(
+        &self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
+    ) -> Result<TickFrameOutcome, HostError> {
         let reply = self
             .call(HostToRenderer::TickFrame {
                 frame_id,
                 advance_ms,
+                run_raf,
             })
             .await?;
         match reply {
@@ -119,6 +134,8 @@ impl SocketPairAdapter {
                 pending_subresources,
                 pending_timers,
                 pending_raf,
+                mutation_seq,
+                next_due_ms,
                 last_script_error,
                 navigate_url,
                 navigate_replace,
@@ -127,6 +144,8 @@ impl SocketPairAdapter {
                 pending_subresources,
                 pending_timers,
                 pending_raf,
+                mutation_seq,
+                next_due_ms,
                 last_script_error,
                 navigate_url,
                 navigate_replace,
@@ -183,24 +202,113 @@ impl SocketPairAdapter {
         }
     }
 
+    /// Open `url` with pre-supplied `html` directly in the renderer (bypassing the initial fetch).
+    pub async fn open_url_with_html(
+        &self,
+        tab_id: u64,
+        url: &str,
+        html: &str,
+    ) -> Result<crate::adapter::NavigatedState, HostError> {
+        let local_storage_seed = self.load_local_storage_seed(url);
+        let reply = self
+            .call(HostToRenderer::OpenUrl {
+                tab_id,
+                url: url.to_owned(),
+                html: Some(html.to_owned()),
+                local_storage_seed,
+            })
+            .await?;
+        self.finish_navigation(reply).await
+    }
+
+    pub(super) async fn tick_frame_adapter_result(
+        &self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
+    ) -> Result<crate::adapter::FrameTickResult, HostError> {
+        let out = self
+            .tick_frame_with_raf(frame_id, advance_ms, run_raf)
+            .await?;
+        Ok(crate::adapter::FrameTickResult {
+            frame_id: out.frame_id,
+            pending_subresources: out.pending_subresources,
+            pending_timers: out.pending_timers,
+            pending_raf: out.pending_raf,
+            mutation_seq: out.mutation_seq,
+            next_due_ms: out.next_due_ms,
+            last_script_error: out.last_script_error,
+            navigate_url: out.navigate_url,
+            navigate_replace: out.navigate_replace,
+        })
+    }
+
+    /// Fetch and push a single batch of subresources for `frame_id` without ticking the event loop.
+    pub async fn fetch_and_push_subresources_batch(
+        &self,
+        frame_id: u64,
+        hints: Vec<WireSubresourceHint>,
+    ) -> Result<u64, HostError> {
+        if hints.is_empty() {
+            return Ok(0);
+        }
+        let base_url = self.frame_url(frame_id).await.unwrap_or_default();
+        let Ok(client) = &self.net_client else {
+            return Ok(0);
+        };
+        let max_bytes = self.max_subresource_bytes();
+        let (fetched, fetch_failures) = fetch_page_subresources_with_limit(
+            client,
+            &base_url,
+            hints,
+            self.fetch_https,
+            &self.profile_id,
+            max_bytes,
+        )
+        .await;
+        self.subresource_errors
+            .fetch_add(fetch_failures, Ordering::Relaxed);
+        let mut total_pushed = 0u64;
+        for item in fetched {
+            let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+            let headers = build_subresource_headers(&item, frame_id);
+            match self
+                .push_subresource_with_headers(stream_id, item.status, headers, &item.body)
+                .await
+            {
+                Ok(writes) => {
+                    total_pushed = total_pushed.saturating_add(1);
+                    self.persist_local_storage_writes(&base_url, writes);
+                }
+                Err(_) => {
+                    self.subresource_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(total_pushed)
+    }
+
     /// Repeatedly fetch and push subresources until no new `pending_subresources`
     /// are discovered or [`MAX_SUBRESOURCE_ROUNDS`] rounds complete.
     ///
-    /// Returns the total number of subresources fetched and pushed across all rounds.
-    pub async fn drain_subresources(
+    /// Returns `(pushed_count, optional_script_navigation)` so any script-initiated
+    /// navigation discovered during subresource draining is preserved for the caller.
+    pub async fn drain_subresources_or_nav(
         &self,
         frame_id: u64,
         initial_hints: Vec<WireSubresourceHint>,
-    ) -> Result<u64, HostError> {
+    ) -> Result<(u64, Option<(String, bool)>), HostError> {
         let base_url = self.frame_url(frame_id).await.unwrap_or_default();
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut queue = initial_hints;
         let mut total_pushed = 0u64;
+        let mut pending_nav: Option<(String, bool)> = None;
 
         for _ in 0..MAX_SUBRESOURCE_ROUNDS {
             if queue.is_empty() {
                 let tick = self.tick_frame(frame_id, 0).await?;
-                if tick.navigate_url.is_some() {
+                if let Some(url) = tick.navigate_url {
+                    pending_nav = Some((url, tick.navigate_replace));
                     break;
                 }
                 queue = tick.pending_subresources;
@@ -257,7 +365,8 @@ impl SocketPairAdapter {
                 }
             }
             let tick = self.tick_frame(frame_id, 0).await?;
-            if tick.navigate_url.is_some() {
+            if let Some(url) = tick.navigate_url {
+                pending_nav = Some((url, tick.navigate_replace));
                 break;
             }
             queue.extend(tick.pending_subresources);
@@ -265,6 +374,21 @@ impl SocketPairAdapter {
                 break;
             }
         }
-        Ok(total_pushed)
+        Ok((total_pushed, pending_nav))
+    }
+
+    /// Repeatedly fetch and push subresources until no new `pending_subresources`
+    /// are discovered or [`MAX_SUBRESOURCE_ROUNDS`] rounds complete.
+    ///
+    /// Returns the total number of subresources fetched and pushed across all rounds.
+    pub async fn drain_subresources(
+        &self,
+        frame_id: u64,
+        initial_hints: Vec<WireSubresourceHint>,
+    ) -> Result<u64, HostError> {
+        let (pushed, _) = self
+            .drain_subresources_or_nav(frame_id, initial_hints)
+            .await?;
+        Ok(pushed)
     }
 }

@@ -630,7 +630,8 @@ fn register_tabs<A: EngineAdapter + 'static>(
                     "pin",
                     "unpin",
                     "mute",
-                    "unmute"
+                    "unmute",
+                    "close_extra"
                 ]
             },
             "tab_id": { "type": "integer", "minimum": 1 },

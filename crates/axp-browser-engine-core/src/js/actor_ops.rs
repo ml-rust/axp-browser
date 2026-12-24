@@ -58,6 +58,7 @@ pub(super) fn run_guarded_turn(
         eval_value,
         pending_timers: 0,
         pending_raf: 0,
+        next_due_ms: None,
         clicked: false,
         error,
     }
@@ -196,6 +197,7 @@ fn run_reset_epoch(realm: &mut FrameJsRealm, epoch: &mut u64, new_epoch: u64) ->
         eval_value: None,
         pending_timers: 0,
         pending_raf: 0,
+        next_due_ms: None,
         clicked: false,
         error: None,
     }
@@ -380,6 +382,7 @@ fn execute_tick_or_click_command(
         RealmCommand::TickFrame {
             state,
             advance_ms,
+            run_raf,
             limits,
             base_url,
             fetch_cache,
@@ -387,13 +390,14 @@ fn execute_tick_or_click_command(
             raf_mode,
             farbling_seed,
         } => {
-            let (mut timers, mut raf) = (0u32, 0u32);
+            let (mut timers, mut raf, mut next_due_ms) = (0u32, 0u32, None);
             let mut reply = run_guarded_turn(realm, *epoch, state, |r, s| {
                 apply_turn_config(r, raf_mode, module_sources, farbling_seed);
                 let st = Some((&mut s.local_storage, &mut s.session_storage));
-                let (tick, err) = r.tick_frame(
+                let (tick, err) = r.tick_frame_with_raf(
                     &mut s.dom,
                     advance_ms,
+                    run_raf,
                     limits,
                     base_url.as_deref(),
                     st,
@@ -401,10 +405,12 @@ fn execute_tick_or_click_command(
                 );
                 timers = tick.pending_timers;
                 raf = tick.pending_raf;
+                next_due_ms = tick.next_due_ms;
                 (tick.outcome, None, err)
             });
             reply.pending_timers = timers;
             reply.pending_raf = raf;
+            reply.next_due_ms = next_due_ms;
             reply
         }
         RealmCommand::ClickSelector {
@@ -475,6 +481,7 @@ fn execute_control_command(
         eval_value: None,
         pending_timers: 0,
         pending_raf: 0,
+        next_due_ms: None,
         clicked: false,
         error: None,
     }

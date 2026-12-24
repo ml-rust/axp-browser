@@ -417,9 +417,15 @@ impl ShellApp {
             self.last_pointer_phys.0 as f32,
             self.last_pointer_phys.1 as f32,
         );
+        let was_devtools_open = self.state.devtools.open;
         match apply_context_menu_pointer(&mut self.state, cx, cy, is_right_press, is_left_press) {
             ContextMenuPointerOutcome::Ignored => {}
             ContextMenuPointerOutcome::Redraw => {
+                if self.state.devtools.open != was_devtools_open {
+                    self.send_control_command(ShellControlCommand::SetDevToolsOpen {
+                        open: self.state.devtools.open,
+                    });
+                }
                 self.request_redraw_with_chrome();
                 return;
             }

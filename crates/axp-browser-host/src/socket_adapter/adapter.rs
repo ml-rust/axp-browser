@@ -5,9 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use axp_browser_ipc::{
-    FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError,
-    MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost, WireNodeRef,
-    WireObservation, WireRequest, WireResponse,
+    FramedTransport, FramedWriter, HostToRenderer, MAX_LOCAL_STORAGE_WRITES,
+    MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost, WireNodeRef, WireObservation, WireRequest,
 };
 use axp_browser_net::{CookieJar, NetworkClient, PartitionedStorage};
 use tokio::sync::{Mutex, oneshot};
@@ -18,9 +17,7 @@ use super::net_bridge::{
     execute_host_post, fetch_document_html, fetch_page_subresources_with_limit, parse_origin,
     require_network_client, should_fetch_url,
 };
-use super::wire_codec::{
-    check_subresource_ack, dispatch_command, expect_navigated, map_ipc, unexpected_or_error,
-};
+use super::wire_codec::{check_subresource_ack, expect_navigated, map_ipc, unexpected_or_error};
 use crate::adapter::{
     ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, SettledState,
     WatermarkState,
@@ -30,9 +27,9 @@ use crate::error::HostError;
 use crate::validity::NodeValidityTable;
 
 #[derive(Debug, Default)]
-struct PendingState {
-    closed: Option<String>,
-    waiters: HashMap<u64, oneshot::Sender<Result<RendererToHost, HostError>>>,
+pub(super) struct PendingState {
+    pub(super) closed: Option<String>,
+    pub(super) waiters: HashMap<u64, oneshot::Sender<Result<RendererToHost, HostError>>>,
 }
 
 struct PendingGuard {
@@ -373,7 +370,10 @@ impl SocketPairAdapter {
     }
 
     async fn fetch_html_for_url(&self, url: &str) -> Result<(String, Option<String>), HostError> {
-        if !url.eq_ignore_ascii_case("about:blank") && !should_fetch_url(url, self.fetch_https) {
+        if !url.eq_ignore_ascii_case("about:blank")
+            && !super::url_util::is_data_html_url(url)
+            && !should_fetch_url(url, self.fetch_https)
+        {
             self.last_http_status.store(0, Ordering::Relaxed);
             return Ok((url.to_owned(), None));
         }
@@ -484,7 +484,10 @@ impl SocketPairAdapter {
         check_same_origin_post(frame_id, origin, url)
     }
 
-    async fn finish_navigation(&self, reply: RendererToHost) -> Result<NavigatedState, HostError> {
+    pub(super) async fn finish_navigation(
+        &self,
+        reply: RendererToHost,
+    ) -> Result<NavigatedState, HostError> {
         let navigated = expect_navigated(reply)?;
         let nav = navigated.state;
         let mut subresources = navigated.subresources;
@@ -744,58 +747,38 @@ impl EngineAdapter for SocketPairAdapter {
             other => Err(unexpected_or_error(other, "Closed")),
         }
     }
-}
 
-/// Child-side IPC loop serving `WireRequest` messages via `adapter`.
-pub async fn serve_renderer_loop<A: EngineAdapter>(
-    mut transport: FramedTransport,
-    adapter: A,
-) -> Result<(), HostError> {
-    loop {
-        let request = match transport.recv_request().await {
-            Ok(req) => req,
-            Err(IpcError::TransportClosed) => return Ok(()),
-            Err(err) => return Err(map_ipc(err)),
-        };
-        let response = WireResponse {
-            request_id: request.request_id,
-            reply: dispatch_command(&adapter, request.command).await,
-        };
-        if let Err(err) = transport.send_response(&response).await {
-            if matches!(err, IpcError::TransportClosed) {
-                return Ok(());
-            }
-            return Err(map_ipc(err));
-        }
+    async fn tick_frame(
+        &self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
+    ) -> Result<crate::adapter::FrameTickResult, HostError> {
+        self.tick_frame_adapter_result(frame_id, advance_ms, run_raf)
+            .await
+    }
+
+    async fn fetch_and_push_subresources(
+        &self,
+        frame_id: u64,
+        hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> Result<u64, HostError> {
+        self.fetch_and_push_subresources_batch(frame_id, hints)
+            .await
+    }
+
+    async fn drain_frame_subresources(
+        &self,
+        frame_id: u64,
+        initial_hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> Result<(u64, Option<(String, bool)>), HostError> {
+        self.drain_subresources_or_nav(frame_id, initial_hints)
+            .await
     }
 }
 
-async fn run_mux_reader(mut reader: FramedReader, pending: Arc<Mutex<PendingState>>) {
-    loop {
-        match reader.recv_response().await {
-            Ok(response) => {
-                if let Some(tx) = pending.lock().await.waiters.remove(&response.request_id) {
-                    let _ = tx.send(Ok(response.reply));
-                }
-            }
-            Err(err) => {
-                let is_closed = matches!(err, IpcError::TransportClosed);
-                let err_msg = err.to_string();
-                let mut pending = pending.lock().await;
-                pending.closed = Some(err_msg.clone());
-                for (_, tx) in pending.waiters.drain() {
-                    let mapped = if is_closed {
-                        HostError::TransportClosed
-                    } else {
-                        HostError::Ipc(err_msg.clone())
-                    };
-                    let _ = tx.send(Err(mapped));
-                }
-                return;
-            }
-        }
-    }
-}
+use super::wire_codec::run_mux_reader;
+pub use super::wire_codec::serve_renderer_loop;
 
 #[cfg(test)]
 mod tests {

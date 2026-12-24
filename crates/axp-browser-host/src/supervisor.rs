@@ -368,6 +368,41 @@ impl EngineAdapter for SupervisedRenderer {
         let result = adapter.close(tab_id).await;
         self.record_if_transport_error(call_gen, result).await
     }
+
+    async fn tick_frame(
+        &self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
+    ) -> Result<crate::adapter::FrameTickResult, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result =
+            EngineAdapter::tick_frame(adapter.as_ref(), frame_id, advance_ms, run_raf).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn fetch_and_push_subresources(
+        &self,
+        frame_id: u64,
+        hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> Result<u64, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result =
+            EngineAdapter::fetch_and_push_subresources(adapter.as_ref(), frame_id, hints).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn drain_frame_subresources(
+        &self,
+        frame_id: u64,
+        initial_hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> Result<(u64, Option<(String, bool)>), HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result =
+            EngineAdapter::drain_frame_subresources(adapter.as_ref(), frame_id, initial_hints)
+                .await;
+        self.record_if_transport_error(call_gen, result).await
+    }
 }
 
 fn record_crash(state: &mut SupervisedState) {

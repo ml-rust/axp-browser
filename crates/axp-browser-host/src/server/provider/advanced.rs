@@ -1,10 +1,12 @@
 //! Thin AXP handlers for Priority 2-4 read-only advanced domains (`frames`, `devtools`,
 //! `diagnostics`, `extensions`), delegating to [`BrowserServerState::commands`].
 
+use std::time::Duration;
+
 use axp_browser_proto::{
     BROWSER_DEVTOOLS, BROWSER_DIAGNOSTICS, BROWSER_EXTENSIONS, BROWSER_FRAMES,
 };
-use axp_core::{Error as AxpError, InProcessOutput};
+use axp_core::{Error as AxpError, InProcessOutput, InvocationContext};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
@@ -98,33 +100,39 @@ pub(crate) async fn handle_devtools<A: EngineAdapter + 'static>(
     }
 }
 
-/// Handle `browser.diagnostics` (`processes`, `summary`).
+/// Handle `browser.diagnostics` (`processes`, `summary`, `monitor`).
 pub(crate) async fn handle_diagnostics<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
+    ctx: InvocationContext,
 ) -> Result<InProcessOutput, AxpError> {
     enum DiagnosticsAction {
         Summary,
         Processes,
+        Monitor,
     }
 
     check_cap(state, BROWSER_DIAGNOSTICS)?;
     let action = match optional_str(params, "action")?.unwrap_or("summary") {
         "summary" => DiagnosticsAction::Summary,
         "processes" => DiagnosticsAction::Processes,
+        "monitor" => DiagnosticsAction::Monitor,
         other => {
             return Err(invalid_params(format!(
                 "unsupported browser.diagnostics action `{other}`"
             )));
         }
     };
+    if matches!(action, DiagnosticsAction::Monitor) {
+        return handle_diagnostics_monitor(state, params, ctx).await;
+    }
     let summary = state
         .commands()
         .diagnostics_summary()
         .await
         .map_err(map_host_err)?;
     match action {
-        DiagnosticsAction::Summary => InProcessOutput::json(&summary),
+        DiagnosticsAction::Summary | DiagnosticsAction::Monitor => InProcessOutput::json(&summary),
         DiagnosticsAction::Processes => {
             let tabs: Vec<Value> = state
                 .list_snapshots()
@@ -149,6 +157,60 @@ pub(crate) async fn handle_diagnostics<A: EngineAdapter + 'static>(
             }))
         }
     }
+}
+
+async fn handle_diagnostics_monitor<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    params: &Value,
+    ctx: InvocationContext,
+) -> Result<InProcessOutput, AxpError> {
+    let duration_ms = optional_u64(params, "duration_ms")?
+        .unwrap_or(2_000)
+        .clamp(50, 30_000);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_millis(duration_ms);
+    let mut rx = state.subscribe_state_events();
+    let mut observed_events: Vec<Value> = Vec::new();
+    let mut lagged_events: u64 = 0;
+
+    loop {
+        if ctx.cancel_token.is_cancelled() {
+            return Err(AxpError::JobCancelled);
+        }
+        tokio::select! {
+            biased;
+            () = ctx.cancel_token.cancelled() => return Err(AxpError::JobCancelled),
+            () = tokio::time::sleep_until(deadline) => break,
+            recv = rx.recv() => match recv {
+                Ok(event) => {
+                    if observed_events.len() < 128 {
+                        observed_events.push(json!({
+                            "uri": event.uri,
+                            "revision": event.revision,
+                        }));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    lagged_events = lagged_events.saturating_add(skipped);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+
+    let summary = state
+        .commands()
+        .diagnostics_summary()
+        .await
+        .map_err(map_host_err)?;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(duration_ms);
+    InProcessOutput::json(&json!({
+        "monitored_ms": elapsed_ms,
+        "event_count": observed_events.len(),
+        "lagged_events": lagged_events,
+        "observed_events": observed_events,
+        "summary": summary,
+    }))
 }
 
 /// Handle `browser.extensions` (`list`).

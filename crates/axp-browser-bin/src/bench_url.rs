@@ -174,31 +174,39 @@ async fn follow_script_navigation(
     target_url: &str,
     st: &mut BenchState,
 ) -> Result<bool, String> {
-    if st.script_navigations >= MAX_SCRIPT_NAVIGATIONS {
-        return Ok(false);
-    }
-    let is_http = target_url
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        || target_url
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
-    if !is_http {
-        return Ok(false);
-    }
-    st.script_navigations = st.script_navigations.saturating_add(1);
-    match adapter.navigate(BENCH_TAB_ID, *frame_id, target_url).await {
-        Ok(nav) => {
-            *frame_id = nav.frame_id;
-            *current_url = nav.url;
-            adapter
-                .drain_subresources(*frame_id, Vec::new())
-                .await
-                .map_err(|err| err.to_string())?;
-            Ok(true)
+    let mut next_url = Some(target_url.to_owned());
+    let mut navigated = false;
+    while let Some(url) = next_url.take() {
+        if st.script_navigations >= MAX_SCRIPT_NAVIGATIONS {
+            break;
         }
-        Err(_) => Ok(false),
+        let is_http = url
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || url
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        if !is_http {
+            break;
+        }
+        st.script_navigations = st.script_navigations.saturating_add(1);
+        match adapter.navigate(BENCH_TAB_ID, *frame_id, &url).await {
+            Ok(nav) => {
+                *frame_id = nav.frame_id;
+                *current_url = nav.url;
+                navigated = true;
+                let (_, chained_nav) = adapter
+                    .drain_subresources_or_nav(*frame_id, Vec::new())
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if let Some((chained_url, _)) = chained_nav {
+                    next_url = Some(chained_url);
+                }
+            }
+            Err(_) => break,
+        }
     }
+    Ok(navigated)
 }
 
 async fn step_tick(
@@ -223,10 +231,14 @@ async fn step_tick(
         return Ok(());
     }
     if !tick.pending_subresources.is_empty() {
-        adapter
-            .drain_subresources(*frame_id, tick.pending_subresources)
+        let (_, nav) = adapter
+            .drain_subresources_or_nav(*frame_id, tick.pending_subresources)
             .await
             .map_err(|err| err.to_string())?;
+        if let Some((target_url, _)) = nav {
+            let _ =
+                follow_script_navigation(adapter, frame_id, current_url, &target_url, st).await?;
+        }
     }
     Ok(())
 }
@@ -247,12 +259,22 @@ async fn drive_bench_session(
         .map_err(|err| err.to_string())?;
     let mut frame_id = nav.frame_id;
     let mut current_url = nav.url;
-    adapter
-        .drain_subresources(frame_id, Vec::new())
+    let mut st = BenchState::new(started, deadline);
+    let (_, load_nav) = adapter
+        .drain_subresources_or_nav(frame_id, Vec::new())
         .await
         .map_err(|err| err.to_string())?;
+    if let Some((target_url, _)) = load_nav {
+        let _ = follow_script_navigation(
+            adapter,
+            &mut frame_id,
+            &mut current_url,
+            &target_url,
+            &mut st,
+        )
+        .await?;
+    }
 
-    let mut st = BenchState::new(started, deadline);
     step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
     if let Some(ref click_sel) = opts.click
         && !wait_and_click(adapter, &mut frame_id, &mut current_url, click_sel, &mut st).await?

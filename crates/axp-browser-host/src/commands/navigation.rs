@@ -13,6 +13,26 @@ use crate::server::provider::observe_cache::invalidate_tab_cache;
 use crate::server::state::TabRecord;
 use crate::server::tab_history::HistoryState;
 
+/// Maximum consecutive script-initiated redirects allowed per tab without user input.
+pub const MAX_SCRIPT_REDIRECTS: usize = 20;
+
+/// Outcome returned by [`BrowserCommandService::tick_tab_turn`].
+#[derive(Debug, Clone)]
+pub struct TabTickOutcome {
+    /// Timers still pending in the tab after this turn.
+    pub pending_timers: u32,
+    /// `requestAnimationFrame` callbacks still pending after this turn.
+    pub pending_raf: u32,
+    /// Renderer DOM/layout mutation sequence after this turn.
+    pub mutation_seq: u64,
+    /// Milliseconds until the next due timer (`Some(0)` if animation frames are queued, `None` when idle).
+    pub next_due_ms: Option<u64>,
+    /// Committed navigation result if this turn triggered a script redirect.
+    pub navigated: Option<NavCommandResult>,
+    /// `true` when the tab still has due/pending timers, animation frames, or just navigated.
+    pub has_pending_work: bool,
+}
+
 pub(crate) enum NavKind<'u> {
     Push(&'u str),
     Replace(&'u str),
@@ -107,7 +127,184 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         Ok(out.command)
     }
 
+    /// Advance `tab_id`'s event loop by `advance_ms`, drain subresources, and follow any
+    /// script-initiated navigation within [`MAX_SCRIPT_REDIRECTS`].
+    pub async fn tick_tab_turn(
+        &self,
+        actor: &ActorContext,
+        tab_id: u64,
+        advance_ms: u64,
+    ) -> Result<TabTickOutcome, HostError> {
+        let tab = self.state.get_tab(tab_id).await?;
+        let tick = self
+            .state
+            .adapter()
+            .tick_frame(tab.root_frame_id, advance_ms, true)
+            .await?;
+        let mut pending_nav = tick.navigate_url.map(|u| (u, tick.navigate_replace));
+        if pending_nav.is_none()
+            && !tick.pending_subresources.is_empty()
+            && let Ok((_, sub_nav)) = self
+                .state
+                .adapter()
+                .drain_frame_subresources(tab.root_frame_id, tick.pending_subresources)
+                .await
+        {
+            pending_nav = sub_nav;
+        }
+        let navigated = if let Some((url, replace)) = pending_nav {
+            let allowed =
+                self.state.tab_history.lock().ok().is_some_and(|mut h| {
+                    h.try_consume_script_redirect(tab_id, MAX_SCRIPT_REDIRECTS)
+                });
+            if allowed {
+                let kind = if replace {
+                    NavKind::Replace(&url)
+                } else {
+                    NavKind::Push(&url)
+                };
+                match self
+                    .execute_navigation_once(actor, tab_id, kind, &ExecOptions::default())
+                    .await
+                {
+                    Ok(out) => {
+                        let chained = self.drain_load_script_navigations(actor, tab_id).await;
+                        Some(chained.unwrap_or(out.command))
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let has_pending_work =
+            tick.pending_timers > 0 || tick.pending_raf > 0 || navigated.is_some();
+        Ok(TabTickOutcome {
+            pending_timers: tick.pending_timers,
+            pending_raf: tick.pending_raf,
+            mutation_seq: tick.mutation_seq,
+            next_due_ms: tick.next_due_ms,
+            navigated,
+            has_pending_work,
+        })
+    }
+
+    /// Return the live-tab scheduler wakeup handle notified on tab lifecycle/navigation/input events.
+    pub(crate) fn live_wake_handle(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        self.state.tab_history.lock().ok().map(|h| h.live_wake())
+    }
+
+    /// Execute a script-initiated navigation only if `tab_id` is still on `(expected_frame_id, expected_epoch)`.
+    ///
+    /// Runs under `actor` (`ActorContext::System` for background ticks) so it never steals control
+    /// from an active human or agent owner. Drops the request if the tab closed or already navigated.
+    pub(crate) async fn navigate_script_if_current(
+        &self,
+        actor: &ActorContext,
+        tab_id: u64,
+        expected_frame_id: u64,
+        expected_epoch: u64,
+        url: &str,
+        replace: bool,
+    ) -> Result<Option<NavCommandResult>, HostError> {
+        let tab = match self.state.get_tab(tab_id).await {
+            Ok(t) => t,
+            Err(_) => return Ok(None),
+        };
+        if tab.root_frame_id != expected_frame_id || tab.document_epoch != expected_epoch {
+            return Ok(None);
+        }
+        let kind = if replace {
+            NavKind::Replace(url)
+        } else {
+            NavKind::Push(url)
+        };
+        let out = self
+            .execute_navigation_once(actor, tab_id, kind, &ExecOptions::default())
+            .await?;
+        Ok(Some(out.command))
+    }
+
+    /// Immediately follow any script-initiated navigation queued during initial page load,
+    /// capped at [`MAX_SCRIPT_REDIRECTS`] per tab.
+    pub(crate) async fn drain_load_script_navigations(
+        &self,
+        actor: &ActorContext,
+        tab_id: u64,
+    ) -> Option<NavCommandResult> {
+        let mut last_nav = None;
+        loop {
+            let Ok(tab) = self.state.get_tab(tab_id).await else {
+                break;
+            };
+            let Ok(tick) = self
+                .state
+                .adapter()
+                .tick_frame(tab.root_frame_id, 0, false)
+                .await
+            else {
+                break;
+            };
+            let mut pending_nav = tick.navigate_url.map(|u| (u, tick.navigate_replace));
+            if pending_nav.is_none()
+                && !tick.pending_subresources.is_empty()
+                && let Ok((_, sub_nav)) = self
+                    .state
+                    .adapter()
+                    .drain_frame_subresources(tab.root_frame_id, tick.pending_subresources)
+                    .await
+            {
+                pending_nav = sub_nav;
+            }
+            let Some((url, replace)) = pending_nav else {
+                break;
+            };
+            let allowed =
+                self.state.tab_history.lock().ok().is_some_and(|mut h| {
+                    h.try_consume_script_redirect(tab_id, MAX_SCRIPT_REDIRECTS)
+                });
+            if !allowed {
+                break;
+            }
+            let kind = if replace {
+                NavKind::Replace(&url)
+            } else {
+                NavKind::Push(&url)
+            };
+            match self
+                .execute_navigation_once(actor, tab_id, kind, &ExecOptions::default())
+                .await
+            {
+                Ok(out) => last_nav = Some(out.command),
+                Err(_) => break,
+            }
+        }
+        last_nav
+    }
+
     pub(crate) async fn execute_navigation(
+        &self,
+        actor: &ActorContext,
+        tab_id: u64,
+        kind: NavKind<'_>,
+        opts: &ExecOptions,
+    ) -> Result<NavDetailedOutcome, HostError> {
+        let mut out = self
+            .execute_navigation_once(actor, tab_id, kind, opts)
+            .await?;
+        if !out.command.dry_run
+            && let Some(redirected) =
+                Box::pin(self.drain_load_script_navigations(actor, tab_id)).await
+        {
+            out.command = redirected;
+            out.history = self.history_state(tab_id);
+        }
+        Ok(out)
+    }
+
+    async fn execute_navigation_once(
         &self,
         actor: &ActorContext,
         tab_id: u64,

@@ -543,6 +543,44 @@ impl EngineAdapter for MultiProcessEngine {
         renderer.query_devtools(route.child_frame_id).await
     }
 
+    async fn tick_frame(
+        &self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
+    ) -> Result<crate::adapter::FrameTickResult, HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        let mut out =
+            EngineAdapter::tick_frame(renderer.as_ref(), route.child_frame_id, advance_ms, run_raf)
+                .await?;
+        out.frame_id = frame_id;
+        Ok(out)
+    }
+
+    async fn fetch_and_push_subresources(
+        &self,
+        frame_id: u64,
+        hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> Result<u64, HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        EngineAdapter::fetch_and_push_subresources(renderer.as_ref(), route.child_frame_id, hints)
+            .await
+    }
+
+    async fn drain_frame_subresources(
+        &self,
+        frame_id: u64,
+        initial_hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> Result<(u64, Option<(String, bool)>), HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        EngineAdapter::drain_frame_subresources(
+            renderer.as_ref(),
+            route.child_frame_id,
+            initial_hints,
+        )
+        .await
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         let (targets, idle_renderers) = {
             let mut state = self.state.lock().await;

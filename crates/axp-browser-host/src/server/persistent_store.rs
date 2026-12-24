@@ -360,7 +360,7 @@ impl PersistentStoreHandle {
             .list_settings()
             .unwrap_or_default()
             .into_iter()
-            .filter(|s| s.key.starts_with("ai."))
+            .filter(|s| s.key.starts_with("ai.") && s.key != "ai.approval_queue")
             .map(|s| json!({ "key": s.key, "value": redact_ai_secrets(s.value) }))
             .collect();
         let approval_queue = self
@@ -370,7 +370,6 @@ impl PersistentStoreHandle {
             .flatten()
             .map_or_else(|| json!([]), |s| redact_ai_secrets(s.value));
         json!({
-            "revision": self.revision(),
             "settings": settings,
             "approval_queue": approval_queue,
         })

@@ -62,7 +62,7 @@ const QUARANTINED_CAPABILITIES: [&str; 4] = [
     "browser.devtools.debugger_pause",
 ];
 
-const QUARANTINED_STATE_URIS: [&str; 11] = [
+const QUARANTINED_STATE_URIS: [&str; 10] = [
     "state://browser/tabs_meta",
     "state://browser/search_engines",
     "state://browser/devtools",
@@ -72,7 +72,6 @@ const QUARANTINED_STATE_URIS: [&str; 11] = [
     "state://browser/reading_list",
     "state://browser/privacy",
     "state://browser/auth",
-    "state://browser/ai",
     "state://browser/lifecycle",
 ];
 

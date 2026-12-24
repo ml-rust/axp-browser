@@ -33,6 +33,11 @@ pub enum ShellControlCommand {
         /// Optional platform activation token for window raising.
         activation_token: Option<String>,
     },
+    /// Inform the desktop host whether the shell DevTools panel is currently open.
+    SetDevToolsOpen {
+        /// `true` when DevTools is open and live snapshots should be queried on frame capture.
+        open: bool,
+    },
     /// Grant an agent capability for a session (privileged shell only).
     GrantAgent {
         /// Target session identifier.
@@ -220,6 +225,7 @@ impl ShellControlCommand {
             Self::DeleteCrashReport { .. } => "DeleteCrashReport",
             Self::ClearCrashReports => "ClearCrashReports",
             Self::ApplyUpdateOnRestart => "ApplyUpdateOnRestart",
+            Self::SetDevToolsOpen { .. } => "SetDevToolsOpen",
         }
     }
 }

@@ -39,6 +39,7 @@ pub(super) struct TurnReply {
     pub(super) eval_value: Option<String>,
     pub(super) pending_timers: u32,
     pub(super) pending_raf: u32,
+    pub(super) next_due_ms: Option<u64>,
     pub(super) clicked: bool,
     pub(super) error: Option<CoreEngineError>,
 }
@@ -104,6 +105,7 @@ pub(super) enum RealmCommand {
     TickFrame {
         state: TurnState,
         advance_ms: u64,
+        run_raf: bool,
         limits: JsLimits,
         base_url: Option<String>,
         fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
@@ -280,6 +282,7 @@ impl JsRealmActor {
                     eval_value: None,
                     pending_timers: 0,
                     pending_raf: 0,
+                    next_due_ms: None,
                     clicked: false,
                     error: Some(CoreEngineError::Script(
                         "thread-local JS realm already borrowed".to_owned(),
@@ -316,6 +319,7 @@ impl JsRealmActor {
                 eval_value: None,
                 pending_timers: 0,
                 pending_raf: 0,
+                next_due_ms: None,
                 clicked: false,
                 error: Some(CoreEngineError::Script(
                     "JS realm actor thread stopped unexpectedly".to_owned(),
@@ -332,6 +336,7 @@ impl JsRealmActor {
                     eval_value: None,
                     pending_timers: 0,
                     pending_raf: 0,
+                    next_due_ms: None,
                     clicked: false,
                     error: Some(CoreEngineError::Script(
                         "JS realm actor disconnected before replying".to_owned(),
@@ -563,12 +568,13 @@ impl JsRealmActor {
         (reply.state, reply.outcome, reply.error)
     }
 
-    /// Advance due timers by `advance_ms` and fire one `requestAnimationFrame` wave.
+    /// Advance due timers by `advance_ms` and optionally fire one `requestAnimationFrame` wave.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tick_frame(
         &mut self,
         state: TurnState,
         advance_ms: u64,
+        run_raf: bool,
         limits: JsLimits,
         base_url: Option<String>,
         fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
@@ -579,6 +585,7 @@ impl JsRealmActor {
         let reply = self.send_or_run(RealmCommand::TickFrame {
             state,
             advance_ms,
+            run_raf,
             limits,
             base_url,
             fetch_cache,
@@ -592,6 +599,7 @@ impl JsRealmActor {
                 outcome: reply.outcome,
                 pending_timers: reply.pending_timers,
                 pending_raf: reply.pending_raf,
+                next_due_ms: reply.next_due_ms,
             },
             reply.error,
         )

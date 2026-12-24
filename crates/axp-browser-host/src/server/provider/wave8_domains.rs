@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use axp_browser_proto::{BROWSER_AI, BROWSER_PROMPTS, BROWSER_RECOVERY, BROWSER_SYNC};
-use axp_core::{Error as AxpError, InProcessOutput, InProcessProviderBuilder};
-use axp_proto::CapabilityAnnotations;
+use axp_core::{Error as AxpError, InProcessOutput, InProcessProviderBuilder, JobEmitter};
+use axp_proto::{ApprovalDecision, CapabilityAnnotations};
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
@@ -17,12 +17,6 @@ use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u32, optional_u64, require_str,
 };
 use crate::server::state::BrowserServerState;
-
-fn read_only_ann() -> CapabilityAnnotations {
-    CapabilityAnnotations::new()
-        .with_read_only(true)
-        .with_idempotent(true)
-}
 
 fn mutating_ann() -> CapabilityAnnotations {
     CapabilityAnnotations::new()
@@ -80,7 +74,7 @@ pub(super) async fn dispatch_wave8_capability<A: EngineAdapter + 'static>(
     match capability {
         BROWSER_PROMPTS => Some(handle_prompts(state, params).await),
         BROWSER_SYNC => Some(handle_sync(state, params).await),
-        BROWSER_AI => Some(handle_ai(state, params).await),
+        BROWSER_AI => Some(handle_ai(state, params, None).await),
         BROWSER_RECOVERY => Some(handle_recovery(state, params).await),
         _ => None,
     }
@@ -156,25 +150,32 @@ fn register_ai<A: EngineAdapter + 'static>(
     let schema = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["status", "summarize_text"] },
+            "action": { "type": "string", "enum": ["status", "summarize_text", "stage_approval", "approve", "reject", "clear_approvals"] },
             "text": { "type": "string", "minLength": 1 },
             "origin": { "type": "string" },
             "title": { "type": "string" },
-            "max_tokens": { "type": "integer", "minimum": 1, "maximum": 4096 }
+            "max_tokens": { "type": "integer", "minimum": 1, "maximum": 4096 },
+            "approval_id": { "type": "string", "minLength": 1 },
+            "summary": { "type": "string", "minLength": 1 },
+            "requested_action": { "type": "string" },
+            "wait_for_decision": { "type": "boolean" },
+            "dry_run": { "type": "boolean" },
+            "expected_revision": { "type": "integer", "minimum": 0 },
+            "idempotency_key": { "type": "string", "minLength": 1 }
         },
         "required": ["action"],
         "additionalProperties": false
     });
     builder.capability_with_meta(
         BROWSER_AI,
-        "Inspect AI router mode or summarize untrusted text under policy.",
-        "browser.ai(action, text?, origin?, title?, max_tokens?): object",
+        "Inspect AI router mode, summarize untrusted text, or manage AI approval queue.",
+        "browser.ai(action, text?, origin?, title?, max_tokens?, approval_id?, summary?, requested_action?, wait_for_decision?, dry_run?, expected_revision?, idempotency_key?): object",
         schema,
         None,
-        Some(read_only_ann()),
-        move |params, _ctx| {
+        Some(mutating_ann()),
+        move |params, ctx| {
             let state = Arc::clone(&state);
-            Box::pin(async move { handle_ai(&state, params).await })
+            Box::pin(async move { handle_ai(&state, params, ctx.emitter).await })
         },
     )
 }
@@ -186,7 +187,11 @@ fn register_recovery<A: EngineAdapter + 'static>(
     let schema = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["list_crashes", "inspect_receipts", "clear_crashes"] },
+            "action": { "type": "string", "enum": ["list_crashes", "inspect_receipts", "record_crash", "clear_crashes"] },
+            "report_id": { "type": "string", "minLength": 1 },
+            "kind": { "type": "string", "enum": ["host_panic", "renderer_exit", "renderer_task_panic", "renderer_hang", "ipc_protocol_error"] },
+            "message": { "type": "string", "minLength": 1 },
+            "url": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" },
             "expected_revision": { "type": "integer", "minimum": 0 },
             "idempotency_key": { "type": "string", "minLength": 1 }
@@ -298,6 +303,7 @@ async fn handle_sync<A: EngineAdapter + 'static>(
 async fn handle_ai<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
+    emitter: Option<JobEmitter>,
 ) -> Result<InProcessOutput, AxpError> {
     check_cap(state, BROWSER_AI)?;
     let action = require_str(params, "action")?;
@@ -318,6 +324,51 @@ async fn handle_ai<A: EngineAdapter + 'static>(
                 .map_err(map_host_err)?;
             serde_json::to_value(summary).map_err(|err| invalid_params(err.to_string()))?
         }
+        "stage_approval" => {
+            let summary = require_str(params, "summary")?;
+            let requested_action = optional_str(params, "requested_action")?;
+            let wait_for_decision = optional_bool(params, "wait_for_decision")?.unwrap_or(false);
+            if wait_for_decision && let Some(emitter) = emitter {
+                let resp = emitter
+                    .request_approval(
+                        summary,
+                        requested_action.unwrap_or("ai.stage_approval"),
+                        None,
+                    )
+                    .await
+                    .map_err(|err| AxpError::ExecutionFailed {
+                        reason: err.to_string(),
+                    })?;
+                if !matches!(resp.decision, ApprovalDecision::Approve) {
+                    return InProcessOutput::json(&json!({
+                        "status": "rejected",
+                        "summary": summary,
+                        "applied": false
+                    }));
+                }
+            }
+            svc.ai_stage_approval(
+                summary,
+                requested_action,
+                &agent_actor(state),
+                &exec_opts(params)?,
+            )
+            .map_err(map_host_err)?
+        }
+        "approve" | "reject" => {
+            let approval_id = require_str(params, "approval_id")?;
+            let approve = action == "approve";
+            svc.ai_respond_approval(
+                approval_id,
+                approve,
+                &agent_actor(state),
+                &exec_opts(params)?,
+            )
+            .map_err(map_host_err)?
+        }
+        "clear_approvals" => svc
+            .ai_clear_approvals(&agent_actor(state), &exec_opts(params)?)
+            .map_err(map_host_err)?,
         other => return Err(invalid_params(format!("unknown ai action `{other}`"))),
     };
     InProcessOutput::json(&payload)
@@ -338,6 +389,34 @@ async fn handle_recovery<A: EngineAdapter + 'static>(
         "inspect_receipts" => {
             let inspection = svc.inspect_receipts().map_err(map_host_err)?;
             serde_json::to_value(inspection).map_err(|err| invalid_params(err.to_string()))?
+        }
+        "record_crash" => {
+            let kind = match optional_str(params, "kind")?.unwrap_or("renderer_exit") {
+                "host_panic" => axp_browser_proto::CrashKind::HostPanic,
+                "renderer_exit" => axp_browser_proto::CrashKind::RendererExit {
+                    exit_code: Some(1),
+                    signal: None,
+                },
+                "renderer_task_panic" => axp_browser_proto::CrashKind::RendererTaskPanic,
+                "renderer_hang" => axp_browser_proto::CrashKind::RendererHang {
+                    unresponsive_ms: 5_000,
+                },
+                "ipc_protocol_error" => axp_browser_proto::CrashKind::IpcProtocolError,
+                other => {
+                    return Err(invalid_params(format!("unknown crash kind `{other}`")));
+                }
+            };
+            let message = optional_str(params, "message")?.unwrap_or("recorded crash report");
+            let report = svc
+                .record_crash(
+                    optional_str(params, "report_id")?,
+                    kind,
+                    message,
+                    optional_str(params, "url")?,
+                    &exec_opts(params)?,
+                )
+                .map_err(map_host_err)?;
+            serde_json::to_value(report).map_err(|err| invalid_params(err.to_string()))?
         }
         "clear_crashes" => {
             let result = svc

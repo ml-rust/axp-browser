@@ -203,6 +203,10 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             options.durable_store.clone(),
         )?;
         let initial_rev = persistent_store.revision();
+        let hydrated = crate::server::state_tabs::hydrate_durable_tabs(
+            options.durable_store.as_deref(),
+            initial_rev,
+        );
         let downloads = init_download_manager(download_dir, options.allow_loopback_downloads)?;
         let permissions = SitePermissionBroker::in_memory()?;
         let mut windows = HashMap::new();
@@ -226,9 +230,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             session_key,
             session_id: 1,
             transport_sessions: StdMutex::default(),
-            tabs: Mutex::new(HashMap::new()),
-            snapshots: StdMutex::new(HashMap::new()),
-            active_tab_by_window: StdMutex::new(HashMap::new()),
+            tabs: Mutex::new(hydrated.tabs),
+            snapshots: StdMutex::new(hydrated.snapshots),
+            active_tab_by_window: StdMutex::new(hydrated.active_tab_by_window),
             windows: StdMutex::new(windows),
             next_window_id: AtomicU64::new(DEFAULT_WINDOW_ID + 1),
             closed_tabs: StdMutex::new(VecDeque::new()),
@@ -240,7 +244,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             permission_prompts: Arc::new(PermissionPromptCoordinator::new()),
             crash_store: Arc::new(CrashStore::new(crashes_dir)),
             command_idempotency: StdMutex::new(CommandIdempotencyStore::default()),
-            next_tab_id: AtomicU64::new(1),
+            next_tab_id: AtomicU64::new(hydrated.next_tab_id),
             rev: AtomicU64::new(initial_rev.max(1)),
             domain_revs: crate::server::domain_revs::DomainRevTracker::with_baseline(initial_rev),
             state_store: StdMutex::new(None),
