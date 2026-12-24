@@ -251,10 +251,14 @@ fn dispatch_bench_or_stream(command: HostToRenderer) -> Result<RendererToHost, H
             pending_timers: 0,
             pending_raf: 0,
             last_script_error: None,
+            navigate_url: None,
+            navigate_replace: false,
         }),
         HostToRenderer::ClickSelector { .. } => Ok(RendererToHost::ClickSelectorResult {
             clicked: false,
             last_script_error: None,
+            navigate_url: None,
+            navigate_replace: false,
         }),
         HostToRenderer::QuerySelectorText { .. } => Ok(RendererToHost::QuerySelectorTextResult {
             found: false,
@@ -288,6 +292,7 @@ async fn dispatch_input<A: EngineAdapter>(
         RendererToHost::InputOutcome(axp_browser_ipc::WireInputOutcome {
             applied: o.applied,
             navigate_url: o.navigate_url,
+            navigate_replace: o.navigate_replace,
             mutation_seq: o.mutation_seq,
             cursor: o.cursor,
         })

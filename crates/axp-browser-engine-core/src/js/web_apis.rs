@@ -16,8 +16,9 @@ pub(crate) use crate::js::class_list::element_get_class_list;
 use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_f64, arg_str, define_method, define_readonly_prop,
-    dom_exception, get_prop, get_vm_data, js_num, js_str, js_undef, make_dom_exception_obj,
-    populate_dom_exception_obj, range_error, set_prop, set_vm_data, type_error,
+    get_prop, get_vm_data, js_num, js_str, js_undef, make_dom_exception_obj,
+    populate_dom_exception_obj, range_error, set_prop, set_vm_data, throw_dom_exception,
+    type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::fetch_api::global_fetch;
@@ -319,7 +320,7 @@ pub(crate) fn document_query_selector_all(
         })?
     } else {
         let list = parse_selector_cached(&selector)
-            .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+            .map_err(|()| throw_dom_exception(vm, "SyntaxError", "invalid selector"))?;
         with_doc_dom(vm, doc_id, |state| {
             if let Some(Some(indexed)) = state.with_dom_index_if_ready(doc_id, |dom, index| {
                 query_list_indexed(dom, index, &list, None, doc_id, MAX_QUERY_RESULTS)
@@ -369,7 +370,9 @@ pub(crate) fn element_remove_attribute(
         }
         Ok(None)
     })?;
-    if let Some(attr_name) = outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))? {
+    if let Some(attr_name) =
+        outcome.map_err(|msg| throw_dom_exception(vm, "HierarchyRequestError", msg))?
+    {
         record_attribute_mutation(vm, handle, &attr_name);
     }
     Ok(js_undef())

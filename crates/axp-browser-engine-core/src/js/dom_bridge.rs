@@ -29,9 +29,9 @@ use crate::js::dom_extras::{
 };
 use crate::js::ecmar_rt::{
     alloc_object, arg_str, cache_wrapper, define_accessor, define_method, define_readonly_prop,
-    define_stateless_method, dom_exception, evict_wrappers, get_cached_wrapper, get_vm_data,
+    define_stateless_method, evict_wrappers, get_cached_wrapper, get_vm_data,
     install_host_data_object, js_bool, js_num, js_str, js_undef, range_error, set_prop,
-    set_vm_data,
+    set_vm_data, throw_dom_exception,
 };
 use crate::js::element::{ElementHandle, install_dom_prototypes, make_element_object};
 use crate::js::events::{ListenerStore, document_create_event, install_event_constructors};
@@ -40,8 +40,8 @@ use crate::js::iframe::{
 };
 use crate::js::location::{
     document_get_base_uri, document_get_default_view, document_get_location,
-    document_get_ready_state, install_dom_parser_api, install_post_message_queue,
-    window_post_message,
+    document_get_ready_state, document_set_location, install_dom_parser_api,
+    install_post_message_queue, window_post_message,
 };
 use crate::js::media_mse::install_blob_api;
 use crate::js::observer::{
@@ -438,7 +438,7 @@ pub(crate) fn wrap_global_window_proxy(vm: &mut Vm, window_obj: Handle) -> EcmaR
             let key = arg_str(vm, args, 1);
             let val = args.get(2).copied().unwrap_or_else(js_undef);
             vm.set_property(target, &key, val)?;
-            if !key.starts_with("__axp_") {
+            if key != "location" && !key.starts_with("__axp_") {
                 vm.set_global(key, val);
             }
             Ok(js_bool(true))
@@ -507,40 +507,47 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
     }
 
     type DocGetter = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let getters: [(&str, DocGetter); 8] = [
-        ("head", document_get_head),
+    for (name, getter) in [
+        ("head", document_get_head as DocGetter),
         ("body", document_get_body),
         ("activeElement", document_get_body),
         ("documentElement", document_get_document_element),
         ("readyState", document_get_ready_state),
         ("baseURI", document_get_base_uri),
+        ("URL", document_get_base_uri),
+        ("documentURI", document_get_base_uri),
         ("defaultView", document_get_default_view),
-        ("location", document_get_location),
-    ];
-    for (name, getter) in getters {
+    ] {
         define_accessor(vm, doc_obj, name, Some(Box::new(getter)), None)?;
     }
-    define_accessor(
-        vm,
-        doc_obj,
-        "title",
-        Some(Box::new(document_get_title)),
-        Some(Box::new(document_set_title)),
-    )?;
+    for (name, getter, setter) in [
+        (
+            "location",
+            document_get_location as DocGetter,
+            document_set_location as DocGetter,
+        ),
+        ("title", document_get_title, document_set_title),
+    ] {
+        define_accessor(
+            vm,
+            doc_obj,
+            name,
+            Some(Box::new(getter)),
+            Some(Box::new(setter)),
+        )?;
+    }
     Ok(doc_obj)
 }
 
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
+    use crate::js::{dom_extras as ex, dom_ranges as dr, focus_forms as ff};
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
     let methods: [(&str, DocMethod); 29] = [
         ("appendChild", crate::js::element::element_append_child),
-        (
-            "insertBefore",
-            crate::js::dom_ranges::element_insert_before_impl,
-        ),
-        ("removeChild", crate::js::dom_extras::element_remove_child),
-        ("replaceChild", crate::js::dom_extras::el_replace_child),
-        ("hasChildNodes", crate::js::dom_extras::node_has_child_nodes),
+        ("insertBefore", dr::element_insert_before_impl),
+        ("removeChild", ex::element_remove_child),
+        ("replaceChild", ex::el_replace_child),
+        ("hasChildNodes", ex::node_has_child_nodes),
         ("getElementById", document_get_element_by_id),
         ("getElementsByTagName", document_get_elements_by_tag_name),
         (
@@ -557,13 +564,10 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("createComment", |vm, t, a| create_data_node(vm, t, a, true)),
         ("createEvent", document_create_event),
         ("createDocumentFragment", document_create_document_fragment),
-        ("importNode", crate::js::dom_ranges::document_import_node),
+        ("importNode", dr::document_import_node),
         ("createRange", document_create_range),
         ("createTreeWalker", document_create_tree_walker),
-        (
-            "createNodeIterator",
-            crate::js::focus_forms::document_create_node_iterator,
-        ),
+        ("createNodeIterator", ff::document_create_node_iterator),
         ("getSelection", document_get_selection),
         ("hasFocus", |_, _, _| Ok(JsValue::from_bool(true))),
         ("elementFromPoint", document_element_from_point),
@@ -690,7 +694,7 @@ fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         find_simple_in_doc(vm, doc_id, simple)?
     } else {
         let list = parse_selector_cached(&selector)
-            .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+            .map_err(|()| throw_dom_exception(vm, "SyntaxError", "invalid selector"))?;
         with_doc_dom(vm, doc_id, |state| {
             if let Some(Some(indexed)) = state.with_dom_index_if_ready(doc_id, |dom, index| {
                 query_list_indexed(dom, index, &list, None, doc_id, 1)
@@ -780,14 +784,11 @@ pub(crate) fn find_body_slot_fast(dom: &SlabDom) -> Option<u32> {
 }
 
 pub(crate) fn find_title_slot_fast(dom: &SlabDom) -> Option<u32> {
+    let is_title =
+        |s: &crate::dom::NodeSlot| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("title"));
     find_head_slot_fast(dom)
-        .and_then(|head| find_child_tag(dom, head, "title"))
-        .or_else(|| {
-            find_first_matching(dom, |s| {
-                s.tag().is_some_and(|t| t.eq_ignore_ascii_case("title"))
-            })
-            .map(|h| h.slot)
-        })
+        .and_then(|h| find_child_tag(dom, h, "title"))
+        .or_else(|| find_first_matching(dom, is_title).map(|h| h.slot))
 }
 
 fn document_get_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

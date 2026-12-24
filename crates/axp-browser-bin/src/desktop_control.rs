@@ -60,19 +60,27 @@ async fn push_frame_for(
     .await
 }
 
-async fn navigate_and_push_frame(
+async fn navigate_and_push_frame_mode(
     server: &mut DesktopSidebandSession,
     state: &BrowserServerState<SocketPairAdapter>,
     tab_id: u64,
     url: &str,
+    replace: bool,
     size: (u32, u32),
     frame_seq: &mut u64,
 ) -> Result<bool, String> {
-    let nav = match state
-        .commands()
-        .navigate(&ActorContext::Human, tab_id, url, &ExecOptions::default())
-        .await
-    {
+    let nav_res = if replace {
+        state
+            .commands()
+            .navigate_replace(&ActorContext::Human, tab_id, url, &ExecOptions::default())
+            .await
+    } else {
+        state
+            .commands()
+            .navigate(&ActorContext::Human, tab_id, url, &ExecOptions::default())
+            .await
+    };
+    let nav = match nav_res {
         Ok(nav) => nav,
         Err(err) => {
             eprintln!("axp-browser desktop: navigate({url}) failed: {err}");
@@ -81,6 +89,17 @@ async fn navigate_and_push_frame(
     };
     push_frame_for(server, state, nav.frame_id, &nav.url, size, frame_seq).await?;
     Ok(true)
+}
+
+async fn navigate_and_push_frame(
+    server: &mut DesktopSidebandSession,
+    state: &BrowserServerState<SocketPairAdapter>,
+    tab_id: u64,
+    url: &str,
+    size: (u32, u32),
+    frame_seq: &mut u64,
+) -> Result<bool, String> {
+    navigate_and_push_frame_mode(server, state, tab_id, url, false, size, frame_seq).await
 }
 
 /// Forward a viewer input event to the active tab and push an updated frame if needed.
@@ -111,8 +130,16 @@ pub(crate) async fn handle_viewer_input(
         }
     };
     if let Some(target_url) = outcome.navigate_url {
-        let _ =
-            navigate_and_push_frame(server, state, tab_id, &target_url, size, frame_seq).await?;
+        let _ = navigate_and_push_frame_mode(
+            server,
+            state,
+            tab_id,
+            &target_url,
+            outcome.navigate_replace,
+            size,
+            frame_seq,
+        )
+        .await?;
         return Ok(());
     }
     if outcome.applied {

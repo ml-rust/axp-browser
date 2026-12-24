@@ -5,9 +5,9 @@ use url::Url;
 
 use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
-    dom_exception, get_prop, get_vm_data_mut, js_null, js_num, js_str, js_undef, range_error,
-    set_prop, set_vm_data, type_error,
+    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
+    get_vm_data_mut, js_null, js_num, js_str, js_undef, range_error, set_prop, set_vm_data,
+    throw_dom_exception, type_error,
 };
 use crate::js::location::update_document_url;
 
@@ -131,11 +131,17 @@ fn history_get_state(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResu
 fn is_same_origin(a: &Url, b: &Url) -> bool {
     matches!(a.scheme(), "http" | "https")
         && a.scheme() == b.scheme()
+        && a.username() == b.username()
+        && a.password() == b.password()
         && a.host_str() == b.host_str()
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-fn resolve_same_origin_url(raw_url: &str, base_url: Option<&str>) -> EcmaResult<String> {
+fn resolve_same_origin_url(
+    vm: &mut Vm,
+    raw_url: &str,
+    base_url: Option<&str>,
+) -> EcmaResult<String> {
     check_string_limit(raw_url, MAX_HISTORY_URL_BYTES, "history URL")?;
     let trimmed = raw_url.trim_matches(|ch: char| ch.is_ascii_control() || ch == ' ');
     if trimmed.starts_with("//")
@@ -143,26 +149,30 @@ fn resolve_same_origin_url(raw_url: &str, base_url: Option<&str>) -> EcmaResult<
         || trimmed.starts_with("/\\")
         || trimmed.starts_with("\\/")
     {
-        return Err(dom_exception(
+        return Err(throw_dom_exception(
+            vm,
             "SecurityError",
             "protocol-relative history URL rejected",
         ));
     }
     if let Ok(parsed) = Url::parse(trimmed) {
         if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(dom_exception(
+            return Err(throw_dom_exception(
+                vm,
                 "SecurityError",
                 "unsupported scheme in history URL",
             ));
         }
         let Some(base_parsed) = base_url.and_then(|b| Url::parse(b).ok()) else {
-            return Err(dom_exception(
+            return Err(throw_dom_exception(
+                vm,
                 "SecurityError",
                 "cross-origin absolute history URL rejected",
             ));
         };
         if !is_same_origin(&parsed, &base_parsed) {
-            return Err(dom_exception(
+            return Err(throw_dom_exception(
+                vm,
                 "SecurityError",
                 "cross-origin absolute history URL rejected",
             ));
@@ -172,17 +182,19 @@ fn resolve_same_origin_url(raw_url: &str, base_url: Option<&str>) -> EcmaResult<
         return Ok(resolved);
     }
     if trimmed.contains("://") {
-        return Err(dom_exception(
+        return Err(throw_dom_exception(
+            vm,
             "SecurityError",
             "invalid absolute history URL rejected",
         ));
     }
     if let Some(base_parsed) = base_url.and_then(|b| Url::parse(b).ok()) {
-        let joined = base_parsed
-            .join(trimmed)
-            .map_err(|_| dom_exception("SecurityError", "invalid relative history URL"))?;
+        let joined = base_parsed.join(trimmed).map_err(|_| {
+            throw_dom_exception(vm, "SecurityError", "invalid relative history URL")
+        })?;
         if !is_same_origin(&joined, &base_parsed) {
-            return Err(dom_exception(
+            return Err(throw_dom_exception(
+                vm,
                 "SecurityError",
                 "cross-origin history URL rejected",
             ));
@@ -192,7 +204,8 @@ fn resolve_same_origin_url(raw_url: &str, base_url: Option<&str>) -> EcmaResult<
         return Ok(resolved);
     }
     if trimmed.contains(':') || trimmed.contains('\\') {
-        return Err(dom_exception(
+        return Err(throw_dom_exception(
+            vm,
             "SecurityError",
             "unsupported history URL syntax rejected",
         ));
@@ -213,7 +226,7 @@ fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaRes
         if raw_url.is_empty() {
             fallback_url
         } else {
-            resolve_same_origin_url(&raw_url, Some(fallback_url.as_str()))?
+            resolve_same_origin_url(vm, &raw_url, Some(fallback_url.as_str()))?
         }
     } else {
         fallback_url
@@ -262,7 +275,8 @@ fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaRes
         }
     })?;
     if !update_document_url(vm, resolved)? {
-        return Err(dom_exception(
+        return Err(throw_dom_exception(
+            vm,
             "SecurityError",
             "cross-origin history URL rejected",
         ));

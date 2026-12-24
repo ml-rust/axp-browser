@@ -22,7 +22,10 @@ use crate::js::iframe_lifecycle::{
     eval_child_script_in_context, is_callable, report_child_script_error, resolve_child_script_src,
     restore_window_globals, swap_window_globals,
 };
-use crate::js::location::{compute_next_hash, compute_next_href, compute_next_search};
+use crate::js::location::{
+    compute_next_hash, compute_next_href, compute_next_search, is_hash_only_change,
+    validate_script_navigation_url,
+};
 
 /// Build a child iframe's `location` JS object bound to `(doc_id, iframe_slot, generation)`.
 pub(crate) fn build_child_location(
@@ -42,48 +45,30 @@ pub(crate) fn build_child_location(
             parent_doc_id,
         },
     )?;
-    type Getter = Box<dyn FnMut(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
-    let ro: [(&str, Getter); 6] = [
-        (
-            "protocol",
-            Box::new(|vm, t, _| child_loc_part(vm, t, |p| format!("{}:", p.scheme()))),
-        ),
-        (
-            "host",
-            Box::new(|vm, t, _| {
-                child_loc_part(vm, t, |p| {
-                    p.host_str().map_or_else(String::new, |h| {
-                        p.port()
-                            .map_or_else(|| h.to_owned(), |pt| format!("{h}:{pt}"))
-                    })
-                })
-            }),
-        ),
-        (
-            "hostname",
-            Box::new(|vm, t, _| {
-                child_loc_part(vm, t, |p| p.host_str().unwrap_or_default().to_owned())
-            }),
-        ),
-        (
-            "port",
-            Box::new(|vm, t, _| {
-                child_loc_part(vm, t, |p| {
-                    p.port().map(|v| v.to_string()).unwrap_or_default()
-                })
-            }),
-        ),
-        (
-            "pathname",
-            Box::new(|vm, t, _| child_loc_part(vm, t, |p| p.path().to_owned())),
-        ),
-        (
-            "origin",
-            Box::new(|vm, t, _| child_loc_part(vm, t, |p| p.origin().ascii_serialization())),
-        ),
+    type UrlPartFn = fn(Url) -> String;
+    let ro: [(&str, UrlPartFn); 6] = [
+        ("protocol", |p| format!("{}:", p.scheme())),
+        ("host", |p| {
+            p.host_str().map_or_else(String::new, |h| {
+                p.port()
+                    .map_or_else(|| h.to_owned(), |pt| format!("{h}:{pt}"))
+            })
+        }),
+        ("hostname", |p| p.host_str().unwrap_or_default().to_owned()),
+        ("port", |p| {
+            p.port().map(|v| v.to_string()).unwrap_or_default()
+        }),
+        ("pathname", |p| p.path().to_owned()),
+        ("origin", |p| p.origin().ascii_serialization()),
     ];
-    for (name, g) in ro {
-        define_accessor(vm, loc, name, Some(g), None)?;
+    for (name, extract) in ro {
+        define_accessor(
+            vm,
+            loc,
+            name,
+            Some(Box::new(move |vm, t, _| child_loc_part(vm, t, extract))),
+            None,
+        )?;
     }
     attach_child_location_accessors(vm, loc)?;
     Ok(loc)
@@ -110,11 +95,11 @@ fn attach_child_location_accessors(vm: &mut Vm, loc: Handle) -> EcmaResult<()> {
             })
         })),
         Some(Box::new(|vm, t, a| {
-            write_child_loc_url(
-                vm,
-                t,
-                compute_next_search(&read_child_loc_url(vm, t), &arg_str(vm, a, 0)),
-            );
+            let cur = read_child_loc_url(vm, t);
+            let next = compute_next_search(&cur, &arg_str(vm, a, 0));
+            if let Some(valid) = validate_script_navigation_url(&cur, &next) {
+                crate::js::iframe::navigate_child_iframe(vm, t, &valid)?;
+            }
             Ok(JsValue::undefined())
         })),
     )?;
@@ -155,7 +140,11 @@ fn read_child_loc_url(vm: &Vm, this: JsValue) -> String {
     get_this_data::<ChildWindowHandle>(vm, this)
         .and_then(|h| {
             with_bridge(vm, |st| {
-                st.child_frames.get(&h.doc_id).map(|c| c.url.clone())
+                let cur = st.child_frames.get(&h.doc_id).map(|c| c.url.clone());
+                match cur {
+                    Some(u) if !u.is_empty() && u != "about:blank" => Some(u),
+                    _ => st.base_url.clone(),
+                }
             })
             .ok()
             .flatten()
@@ -189,10 +178,19 @@ fn child_loc_href(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<J
     js_str(vm, &s)
 }
 
-fn child_loc_set_href(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn child_loc_set_href(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let raw = arg_str(vm, args, 0);
-    let next = compute_next_href(&read_child_loc_url(vm, this), raw);
-    write_child_loc_url(vm, this, next);
+    let current = read_child_loc_url(vm, this);
+    let next = compute_next_href(&current, raw.clone());
+    if is_hash_only_change(&current, &next) {
+        write_child_loc_url(vm, this, next);
+    } else if let Some(valid) = validate_script_navigation_url(&current, &raw) {
+        crate::js::iframe::navigate_child_iframe(vm, this, &valid)?;
+    }
     Ok(JsValue::undefined())
 }
 

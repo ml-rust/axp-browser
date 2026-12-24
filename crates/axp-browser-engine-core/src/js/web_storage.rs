@@ -10,8 +10,8 @@ use crate::js::dom_bridge::{
 };
 use crate::js::ecmar_rt::{
     alloc_object, arg_f64, arg_str, define_accessor, define_method, define_readonly_prop,
-    dom_exception, get_this_data, install_host_data_object, js_null, js_num, js_str, js_undef,
-    set_prop, type_error,
+    get_this_data, install_host_data_object, js_null, js_num, js_str, js_undef, set_prop,
+    throw_dom_exception, type_error,
 };
 
 const MAX_STORAGE_KEYS: usize = 256;
@@ -139,7 +139,8 @@ fn storage_set_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         Some((true, old, url))
     })?;
     let Some((changed, old, url)) = outcome else {
-        return Err(dom_exception(
+        return Err(throw_dom_exception(
+            vm,
             "QuotaExceededError",
             "storage key limit exceeded",
         ));

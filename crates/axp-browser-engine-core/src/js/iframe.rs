@@ -93,7 +93,7 @@ pub(crate) fn document_element_handle(vm: &Vm, this: JsValue) -> Option<ElementH
 }
 
 /// Native object data attached to every child `window` and `location` object.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChildWindowHandle {
     pub(crate) iframe_slot: u32,
     pub(crate) generation: u32,
@@ -559,7 +559,16 @@ pub(crate) fn get_or_create_child_window(
     set_prop(vm, win_obj, "parent", parent_proxy)?;
     set_prop(vm, win_obj, "top", top_proxy)?;
     set_prop(vm, win_obj, "document", JsValue::from_handle(doc_obj))?;
-    set_prop(vm, win_obj, "location", JsValue::from_handle(location_obj))?;
+    let loc_val = JsValue::from_handle(location_obj);
+    define_accessor(
+        vm,
+        win_obj,
+        "location",
+        Some(Box::new(move |_vm, _this, _args| Ok(loc_val))),
+        Some(Box::new(move |vm, _this, args| {
+            crate::js::iframe_nav::child_loc_set_href(vm, loc_val, args)
+        })),
+    )?;
     set_prop(vm, win_obj, "frameElement", JsValue::from_handle(frame_el))?;
 
     if let Some(store) = child_window_store_mut(vm) {
@@ -708,4 +717,21 @@ pub(crate) fn element_set_iframe_srcdoc(
         store.executed_script_counts.remove(&(doc_id, h.generation));
     }
     Ok(JsValue::undefined())
+}
+
+/// Update a child `<iframe>`'s `src` attribute and reset its document for navigation.
+pub(crate) fn navigate_child_iframe(vm: &mut Vm, this: JsValue, valid_url: &str) -> EcmaResult<()> {
+    let Some(h) = get_this_data::<ChildWindowHandle>(vm, this).copied() else {
+        return Ok(());
+    };
+    let _ = with_target_dom_mut(vm, h.parent_doc_id, |dom, mutated, _, _| {
+        if let Some(n) = dom.get_mut(h.iframe_slot)
+            && n.generation == h.generation
+        {
+            n.set_attr("src", valid_url.to_owned());
+            *mutated = true;
+        }
+    });
+    reset_iframe_for_src(vm, h.doc_id, h.generation, valid_url)?;
+    Ok(())
 }

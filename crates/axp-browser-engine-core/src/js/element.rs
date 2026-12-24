@@ -16,8 +16,8 @@ pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_appen
 use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object_with_proto, arg_bool, arg_f64, arg_str, define_accessor,
-    define_stateless_accessor, define_stateless_method, dom_exception, get_this_data, get_vm_data,
-    js_bool, js_num, js_str, set_prop, set_vm_data, type_error,
+    define_stateless_accessor, define_stateless_method, get_this_data, get_vm_data, js_bool,
+    js_num, js_str, set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::events::{
     dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
@@ -611,7 +611,7 @@ pub(crate) fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
         Ok((handle, parent_handle, has_frames))
     })?;
     let (handle, parent_handle, has_child_frames) =
-        outcome.map_err(|msg| dom_exception("HierarchyRequestError", msg))?;
+        outcome.map_err(|msg| throw_dom_exception(vm, "HierarchyRequestError", msg))?;
     if let Some(parent) = parent_handle {
         if has_child_frames {
             crate::js::iframe_globals::cleanup_iframes_in_subtree(
@@ -641,11 +641,12 @@ fn element_click(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     dispatch_event_on_handle(handle, "click", vm)
 }
 
-fn parse_element_selector(vm: &Vm, args: &[JsValue]) -> EcmaResult<crate::css::SelectorList> {
+fn parse_element_selector(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<crate::css::SelectorList> {
     let selector = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
-    parse_selector_cached(&selector).map_err(|()| dom_exception("SyntaxError", "invalid selector"))
+    parse_selector_cached(&selector)
+        .map_err(|()| throw_dom_exception(vm, "SyntaxError", "invalid selector"))
 }
 
 fn element_matches(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

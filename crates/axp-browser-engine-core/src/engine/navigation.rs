@@ -51,6 +51,7 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
         frame.reset_js_realm();
     }
     frame.js_actor = commit.built.js_actor;
+    frame.pending_navigation = commit.built.pending_navigation;
     frame.cosmetic_selectors.clear();
     frame.url = commit.url.to_owned();
     frame.mutation_seq = 1;

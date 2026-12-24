@@ -21,6 +21,7 @@ impl SocketPairAdapter {
             RendererToHost::InputOutcome(outcome) => Ok(InputResult {
                 applied: outcome.applied,
                 navigate_url: outcome.navigate_url,
+                navigate_replace: outcome.navigate_replace,
                 mutation_seq: outcome.mutation_seq,
                 cursor: outcome.cursor,
             }),

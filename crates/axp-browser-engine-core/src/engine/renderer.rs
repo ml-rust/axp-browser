@@ -372,6 +372,7 @@ impl CoreRenderer {
             js_actor: prep.built.js_actor,
             allow_jit: self.allow_jit,
             pending_dialogs: Vec::new(),
+            pending_navigation: prep.built.pending_navigation,
             cosmetic_selectors: Vec::new(),
         };
         self.frames.insert(frame_id, frame);

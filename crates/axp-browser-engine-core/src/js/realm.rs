@@ -598,10 +598,14 @@ impl FrameJsRealm {
             .as_mut()
             .map(|r| crate::js::focus_forms::drain_vm_dialogs(r.vm_mut()))
             .unwrap_or_default();
-        let pending_navigation_url = self
+        let pending_navigation = self
             .realm
             .as_mut()
-            .and_then(|r| crate::js::location::take_pending_navigation_url(r.vm_mut()));
+            .and_then(|r| crate::js::location::take_pending_navigation(r.vm_mut()));
+        let (pending_navigation_url, pending_navigation_replace) = match pending_navigation {
+            Some((url, replace)) => (Some(url), replace),
+            None => (None, false),
+        };
         let missing_module_urls = self
             .module_loader
             .as_ref()
@@ -637,6 +641,7 @@ impl FrameJsRealm {
             scroll_to: guard.scroll_to.take(),
             last_url,
             pending_navigation_url,
+            pending_navigation_replace,
             history_entries: std::mem::take(&mut guard.history_entries),
             submitted_forms: std::mem::take(&mut guard.submitted_forms),
             pending_fetches: std::mem::take(&mut guard.pending_fetches),

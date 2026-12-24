@@ -69,28 +69,67 @@ pub(crate) fn install_location_api(vm: &mut Vm, window_obj: Handle) -> EcmaResul
     define_method(vm, loc, "reload", Box::new(location_reload))?;
 
     let val = JsValue::from_handle(loc);
-    set_prop(vm, window_obj, "location", val)?;
+    set_vm_data(vm, MainLocationObj(loc));
+    define_accessor(
+        vm,
+        window_obj,
+        "location",
+        Some(Box::new(window_get_location)),
+        Some(Box::new(window_set_location)),
+    )?;
     vm.set_global("location", val);
     Ok(())
 }
 
-#[derive(Default)]
-struct PendingNavigationUrl(Option<String>);
+#[derive(Debug, Clone, Copy)]
+struct MainLocationObj(Handle);
 
-/// Drain any script-requested navigation URL recorded in `vm` during the current turn.
-pub(crate) fn take_pending_navigation_url(vm: &mut Vm) -> Option<String> {
+fn window_get_location(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(val) = vm.get_global("location")
+        && val.as_handle().is_some()
+    {
+        return Ok(val);
+    }
+    Ok(get_vm_data::<MainLocationObj>(vm).map_or_else(js_undef, |loc| JsValue::from_handle(loc.0)))
+}
+
+fn window_set_location(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    location_set_href(vm, this, args)
+}
+
+#[derive(Default)]
+struct PendingNavigationUrl(Option<(String, bool)>);
+
+/// Drain any script-requested navigation `(url, replace)` recorded in `vm` during the current turn.
+pub(crate) fn take_pending_navigation(vm: &mut Vm) -> Option<(String, bool)> {
     get_vm_data_mut::<PendingNavigationUrl>(vm).and_then(|p| p.0.take())
 }
 
-fn record_pending_navigation(vm: &mut Vm, url: String) {
+fn record_pending_navigation(vm: &mut Vm, url: String, replace: bool) {
     if let Some(slot) = get_vm_data_mut::<PendingNavigationUrl>(vm) {
-        slot.0 = Some(url);
+        slot.0 = Some((url, replace));
     } else {
-        set_vm_data(vm, PendingNavigationUrl(Some(url)));
+        set_vm_data(vm, PendingNavigationUrl(Some((url, replace))));
     }
 }
 
-/// Return whether `next` stays on the same origin as `current` for a same-document URL update.
+/// Validate and resolve a script-initiated navigation URL (`http`/`https` only).
+///
+/// Rejects `file:`, `javascript:`, `data:`, `blob:`, and any non-`http`/`https` scheme.
+pub(crate) fn validate_script_navigation_url(current: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = if let Ok(base) = Url::parse(current) {
+        base.join(trimmed).ok()?
+    } else {
+        Url::parse(trimmed).ok()?
+    };
+    matches!(resolved.scheme(), "http" | "https").then(|| resolved.to_string())
+}
+
+/// Return whether `next` stays on the same origin (and userinfo) as `current` for a same-document URL update.
 pub(crate) fn is_same_origin_document_url(current: &str, next: &str) -> bool {
     if current.is_empty() {
         return Url::parse(next).is_err() && !next.starts_with("//") && !next.contains("://");
@@ -99,8 +138,12 @@ pub(crate) fn is_same_origin_document_url(current: &str, next: &str) -> bool {
         (Ok(cur), Ok(nxt)) => {
             if cur.origin().is_tuple() {
                 cur.origin() == nxt.origin()
+                    && cur.username() == nxt.username()
+                    && cur.password() == nxt.password()
             } else {
                 cur.scheme() == nxt.scheme()
+                    && cur.username() == nxt.username()
+                    && cur.password() == nxt.password()
                     && cur.host_str() == nxt.host_str()
                     && cur.port_or_known_default() == nxt.port_or_known_default()
                     && cur.path() == nxt.path()
@@ -112,7 +155,7 @@ pub(crate) fn is_same_origin_document_url(current: &str, next: &str) -> bool {
     }
 }
 
-fn is_hash_only_change(current: &str, next: &str) -> bool {
+pub(crate) fn is_hash_only_change(current: &str, next: &str) -> bool {
     if !is_same_origin_document_url(current, next) {
         return false;
     }
@@ -218,24 +261,30 @@ pub(crate) fn compute_next_hash(current: &str, raw: &str) -> String {
     }
 }
 
-fn location_set_href(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let raw = arg_str(vm, args, 0);
+fn apply_location_navigation(vm: &mut Vm, raw: String, replace: bool) -> EcmaResult<JsValue> {
     let current = current_url_string(vm)?;
-    let next = compute_next_href(&current, raw);
+    let next = compute_next_href(&current, raw.clone());
     if is_hash_only_change(&current, &next) {
         let _ = update_document_url(vm, next)?;
-    } else {
-        record_pending_navigation(vm, next);
+    } else if let Some(valid) = validate_script_navigation_url(&current, &raw) {
+        record_pending_navigation(vm, valid, replace);
     }
     Ok(js_undef())
 }
 
-fn location_assign(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    location_set_href(vm, this, args)
+fn location_set_href(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let raw = arg_str(vm, args, 0);
+    apply_location_navigation(vm, raw, false)
 }
 
-fn location_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    location_set_href(vm, this, args)
+fn location_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let raw = arg_str(vm, args, 0);
+    apply_location_navigation(vm, raw, false)
+}
+
+fn location_replace(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let raw = arg_str(vm, args, 0);
+    apply_location_navigation(vm, raw, true)
 }
 
 fn location_reload(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -246,7 +295,9 @@ fn location_set_search(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     let raw = arg_str(vm, args, 0);
     let current = current_url_string(vm)?;
     let next = compute_next_search(&current, &raw);
-    record_pending_navigation(vm, next);
+    if let Some(valid) = validate_script_navigation_url(&current, &next) {
+        record_pending_navigation(vm, valid, false);
+    }
     Ok(js_undef())
 }
 
@@ -267,13 +318,23 @@ pub(crate) fn document_get_ready_state(
     js_str(vm, "complete")
 }
 
-/// Property getter for `document.baseURI`.
+/// Property getter for `document.URL`, `document.documentURI`, and `document.baseURI`.
 pub(crate) fn document_get_base_uri(
     vm: &mut Vm,
-    _this: JsValue,
+    this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let url = current_url_string(vm)?;
+    let url = if let Some(doc_id) = read_doc_id(vm, this) {
+        with_bridge(vm, |state| {
+            state
+                .child_frames
+                .get(&doc_id)
+                .map(|c| c.url.clone())
+                .unwrap_or_else(|| "about:blank".to_owned())
+        })?
+    } else {
+        current_url_string(vm)?
+    };
     js_str(vm, &url)
 }
 
@@ -298,7 +359,23 @@ pub(crate) fn document_get_location(
     if let Some(win_handle) = child_win {
         return get_prop(vm, win_handle, "location");
     }
-    Ok(vm.get_global("location").unwrap_or_else(JsValue::undefined))
+    window_get_location(vm, this, &[])
+}
+
+/// Property setter for `document.location = url`.
+pub(crate) fn document_set_location(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let child_win = read_doc_id(vm, this).and_then(|doc_id| {
+        child_window_store(vm).and_then(|store| store.windows.get(&doc_id).map(|(_, w)| *w))
+    });
+    if let Some(win_handle) = child_win {
+        let loc = get_prop(vm, win_handle, "location")?;
+        return crate::js::iframe_nav::child_loc_set_href(vm, loc, args);
+    }
+    location_set_href(vm, this, args)
 }
 
 /// Register the global `DOMParser` constructor on `window` and global scope.
@@ -750,6 +827,161 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "https://site-a.example/page#sec1 ; https://site-a.example/pushed?ok=1#sec2"
+        );
+    }
+
+    #[test]
+    fn script_navigation_rejects_disallowed_schemes_and_last_request_wins() {
+        let mut dom = parse_html_chunked(r#"<html><body></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let base = Some("https://site-a.example/page");
+        // file: and javascript: are ignored; last valid http/https wins with replace flag.
+        let outcome = realm
+            .eval_script(
+                &mut dom,
+                r#"
+                    location.href = 'file:///etc/passwd';
+                    location.assign('javascript:alert(1)');
+                "#,
+                JsLimits::default(),
+                base,
+                None,
+                &cache,
+            )
+            .expect("eval disallowed schemes");
+        assert_eq!(outcome.pending_navigation_url, None);
+        assert!(!outcome.pending_navigation_replace);
+
+        let outcome2 = realm
+            .eval_script(
+                &mut dom,
+                r#"
+                    location.href = '/first';
+                    location.assign('/second');
+                    location.replace('/final?ok=1');
+                "#,
+                JsLimits::default(),
+                base,
+                None,
+                &cache,
+            )
+            .expect("eval multiple requests");
+        assert_eq!(
+            outcome2.pending_navigation_url.as_deref(),
+            Some("https://site-a.example/final?ok=1")
+        );
+        assert!(outcome2.pending_navigation_replace);
+    }
+
+    #[test]
+    fn window_and_document_location_assignment_navigates_without_replacing_object() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let base = Some("https://site-a.example/start");
+        let outcome = realm
+            .eval_script(
+                &mut dom,
+                r#"
+                    window.location = '/from-window';
+                    var afterWin = typeof window.location + '|' + window.location.origin;
+                    document.location = '/from-doc';
+                    var afterDoc = typeof document.location + '|' + document.location.origin;
+                    document.getElementById('out').textContent = afterWin + ' ; ' + afterDoc;
+                "#,
+                JsLimits::default(),
+                base,
+                None,
+                &cache,
+            )
+            .expect("eval window/document.location assignment");
+        assert_eq!(
+            outcome.pending_navigation_url.as_deref(),
+            Some("https://site-a.example/from-doc")
+        );
+        assert!(!outcome.pending_navigation_replace);
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "object|https://site-a.example ; object|https://site-a.example"
+        );
+    }
+
+    #[test]
+    fn push_state_throws_real_dom_exception_and_rejects_userinfo_and_exposes_document_url() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let base = Some("https://site-a.example/start");
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                    var errs = [];
+                    for (var u of ['https://other.example/x', 'https://u:p@site-a.example/x', 'file:///etc/passwd', 'javascript:1']) {
+                        try {
+                            history.pushState(null, '', u);
+                            errs.push('accepted');
+                        } catch (e) {
+                            errs.push(e.name + ':' + (e.message.length > 0) + ':' + (e instanceof DOMException));
+                        }
+                    }
+                    history.replaceState(null, '', '/updated?a=1');
+                    var urlsOk = (document.URL === location.href) && (document.documentURI === location.href)
+                        && (document.URL === 'https://site-a.example/updated?a=1');
+                    document.getElementById('out').textContent = errs.join('|') + ' ; ' + urlsOk;
+                "#,
+                JsLimits::default(),
+                base,
+                None,
+                &cache,
+            )
+            .expect("eval DOMException + userinfo + document.URL");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "SecurityError:true:true|SecurityError:true:true|SecurityError:true:true|SecurityError:true:true ; true"
+        );
+    }
+
+    #[test]
+    fn iframe_location_navigation_moves_only_that_iframe() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><iframe id="f" src="https://site-a.example/child1"></iframe></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let base = Some("https://site-a.example/parent");
+        let outcome = realm
+            .eval_script(
+                &mut dom,
+                r#"
+                    var f = document.getElementById('f');
+                    f.contentWindow.location = '/child2';
+                "#,
+                JsLimits::default(),
+                base,
+                None,
+                &cache,
+            )
+            .expect("eval iframe location navigation");
+        // Parent must NOT navigate.
+        assert_eq!(outcome.pending_navigation_url, None);
+        let f_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("f"))
+            .expect("#f");
+        assert_eq!(
+            f_slot.attr("src"),
+            Some("https://site-a.example/child2"),
+            "iframe src must be updated to target URL"
         );
     }
 }

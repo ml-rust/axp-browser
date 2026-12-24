@@ -10,13 +10,12 @@ use axp_browser_ipc::{
 use url::Url;
 
 use super::bench::PendingScriptEntry;
-use super::bench_subresources::{is_modulepreload_rel, is_stylesheet_rel};
+use super::bench_subresources::{apply_nav_outcome, is_modulepreload_rel, is_stylesheet_rel};
 pub(super) use super::ime::ImeTraceEvent;
 use super::subresource_ingest::resolve_url_against_base;
 use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_styles_with_state};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
-use crate::js::location::is_same_origin_document_url;
 use crate::js::{
     ChildFrameDoc, FarblingSeed, ImportMap, IsolatedWorldOutcome, JsFetchResponse, JsLimits,
     JsPendingFetch, JsRealmActor, JsRunOutcome, ModuleFetchResponse, RafMode, TurnState,
@@ -86,6 +85,7 @@ pub(super) struct FrameState {
     pub(super) js_actor: Option<JsRealmActor>,
     pub(super) allow_jit: bool,
     pub(super) pending_dialogs: Vec<axp_browser_ipc::WireDialogEvent>,
+    pub(super) pending_navigation: Option<(String, bool)>,
     pub(super) cosmetic_selectors: Vec<String>,
 }
 
@@ -97,6 +97,7 @@ impl FrameState {
         }
         self.video_frames.clear();
         self.canvas_frames.clear();
+        self.pending_navigation = None;
     }
 
     pub(super) fn interaction_state(&self) -> InteractionState {
@@ -193,6 +194,7 @@ pub(super) struct BuiltDocumentState {
     pub(super) pending_fetches: Vec<JsPendingFetch>,
     pub(super) missing_module_urls: Vec<String>,
     pub(super) canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
+    pub(super) pending_navigation: Option<(String, bool)>,
     pub(super) js_actor: Option<JsRealmActor>,
 }
 
@@ -262,6 +264,9 @@ pub(super) fn build_document_state(
         pending_fetches: outcome.pending_fetches,
         missing_module_urls: outcome.missing_module_urls,
         canvas_frames: outcome.canvas_frames,
+        pending_navigation: outcome
+            .pending_navigation_url
+            .map(|u| (u, outcome.pending_navigation_replace)),
         js_actor,
     }
 }
@@ -612,7 +617,7 @@ pub(super) fn replay_document_scripts(
     if let Some((x, y)) = outcome.scroll_to {
         (frame.viewport.scroll_x, frame.viewport.scroll_y) = (x.max(0.0), y.max(0.0));
     }
-    apply_same_origin_url(&mut frame.url, outcome.last_url.as_deref());
+    apply_nav_outcome(frame, &outcome);
     frame.last_script_error = err.map(|e| e.to_string());
     frame.canvas_frames = outcome.canvas_frames;
     frame.dom = dom;
@@ -755,14 +760,6 @@ fn elapsed_us(start: std::time::Instant) -> u32 {
     u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX)
 }
 const MAX_CONSOLE_LOGS: usize = 256;
-fn apply_same_origin_url(frame_url: &mut String, last_url: Option<&str>) {
-    if let Some(url) = last_url
-        && !url.is_empty()
-        && is_same_origin_document_url(frame_url, url)
-    {
-        *frame_url = url.to_owned();
-    }
-}
 fn extend_capped<T: Clone>(dst: &mut Vec<T>, src: &[T], cap: usize) {
     dst.extend(src.iter().cloned());
     if let Some(over) = dst.len().checked_sub(cap) {
@@ -770,10 +767,11 @@ fn extend_capped<T: Clone>(dst: &mut Vec<T>, src: &[T], cap: usize) {
     }
 }
 pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOutcome) {
+    use crate::js::focus_forms::MAX_DIALOG_EVENTS;
     extend_capped(
         &mut frame.pending_dialogs,
         &outcome.dialogs,
-        crate::js::focus_forms::MAX_DIALOG_EVENTS,
+        MAX_DIALOG_EVENTS,
     );
     extend_capped(
         &mut frame.console_logs,
@@ -783,7 +781,7 @@ pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOut
     if let Some((x, y)) = outcome.scroll_to {
         (frame.viewport.scroll_x, frame.viewport.scroll_y) = (x.max(0.0), y.max(0.0));
     }
-    apply_same_origin_url(&mut frame.url, outcome.last_url.as_deref());
+    apply_nav_outcome(frame, outcome);
     let canvas_changed =
         !outcome.canvas_frames.is_empty() && frame.canvas_frames != outcome.canvas_frames;
     if canvas_changed {

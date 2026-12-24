@@ -5645,6 +5645,7 @@ impl axp_browser_host::EngineAdapter for RecordingViewerAdapter {
         Ok(axp_browser_host::InputResult {
             applied: true,
             navigate_url: None,
+            navigate_replace: false,
             mutation_seq: 1,
             cursor: 1,
         })

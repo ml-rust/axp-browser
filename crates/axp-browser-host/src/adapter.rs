@@ -92,8 +92,10 @@ pub struct ActionResult {
 pub struct InputResult {
     /// `true` when the input changed DOM, focus, scroll, or requested navigation.
     pub applied: bool,
-    /// Optional resolved URL when the input activated a link or submitted a GET form.
+    /// Optional resolved URL when the input activated a link, submitted a GET form, or triggered script navigation.
     pub navigate_url: Option<String>,
+    /// `true` when the navigation came from `location.replace(...)` (adds no history entry).
+    pub navigate_replace: bool,
     /// Renderer mutation sequence after handling the event.
     pub mutation_seq: u64,
     /// Renderer projection cursor after handling the event.
@@ -571,6 +573,7 @@ impl EngineAdapter for InProcessTestAdapter {
         Ok(InputResult {
             applied: false,
             navigate_url: None,
+            navigate_replace: false,
             mutation_seq: frame.mutation_seq,
             cursor: frame.cursor,
         })

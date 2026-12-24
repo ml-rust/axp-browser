@@ -82,6 +82,19 @@ impl TabHistoryStore {
         stack.state()
     }
 
+    /// Replace the current history entry URL without pushing a new entry (`location.replace`).
+    pub(crate) fn replace_current(&mut self, tab_id: u64, url: String) -> HistoryState {
+        let Some(stack) = self.stacks.get_mut(&tab_id) else {
+            return self.push(tab_id, url);
+        };
+        if let Some(slot) = stack.entries.get_mut(stack.index) {
+            *slot = url;
+            stack.state()
+        } else {
+            self.push(tab_id, url)
+        }
+    }
+
     /// Peek the previous history entry without mutating the active cursor.
     pub(crate) fn peek_back(&self, tab_id: u64) -> Option<(usize, String)> {
         let stack = self.stacks.get(&tab_id)?;
@@ -231,5 +244,17 @@ mod tests {
         assert_eq!(store.active_tab_id(), Some(2));
         store.remove_tab(2);
         assert_eq!(store.active_tab_id(), None);
+    }
+
+    #[test]
+    fn replace_current_updates_url_without_adding_history_entry() {
+        let mut store = TabHistoryStore::default();
+        store.init_tab(1, "https://a.test/start".to_owned());
+        let st = store.replace_current(1, "https://a.test/replaced".to_owned());
+        assert_eq!(st.len, 1);
+        assert_eq!(st.index, 0);
+        assert!(!st.can_go_back);
+        assert!(!st.can_go_forward);
+        assert_eq!(store.current(1).as_deref(), Some("https://a.test/replaced"));
     }
 }

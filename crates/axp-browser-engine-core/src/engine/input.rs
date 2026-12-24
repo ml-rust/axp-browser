@@ -53,6 +53,7 @@ fn unchanged_outcome(frame: &FrameState) -> WireInputOutcome {
     WireInputOutcome {
         applied: false,
         navigate_url: None,
+        navigate_replace: false,
         mutation_seq: frame.mutation_seq,
         cursor: frame.cursor,
     }
@@ -100,6 +101,7 @@ fn handle_pointer_move(frame: &mut FrameState, x: u32, y: u32) -> WireInputOutco
     WireInputOutcome {
         applied: true,
         navigate_url: None,
+        navigate_replace: false,
         mutation_seq: frame.mutation_seq,
         cursor: frame.cursor,
     }
@@ -135,6 +137,7 @@ fn handle_pointer_down(frame: &mut FrameState, x: u32, y: u32, button: u8) -> Wi
             WireInputOutcome {
                 applied: true,
                 navigate_url: None,
+                navigate_replace: false,
                 mutation_seq: frame.mutation_seq,
                 cursor: frame.cursor,
             }
@@ -148,6 +151,7 @@ fn handle_pointer_down(frame: &mut FrameState, x: u32, y: u32, button: u8) -> Wi
             WireInputOutcome {
                 applied: changed,
                 navigate_url: None,
+                navigate_replace: false,
                 mutation_seq: frame.mutation_seq,
                 cursor: frame.cursor,
             }
@@ -192,6 +196,7 @@ fn handle_pointer_up(
     let mut applied = false;
     let mut focus_changed = false;
     let mut navigate_url = None;
+    let mut navigate_replace = false;
 
     if let Some(editable_idx) = find_editable_ancestor(&frame.dom, up_slot)
         && let Some(slot) = frame.dom.get(editable_idx)
@@ -238,11 +243,16 @@ fn handle_pointer_up(
     {
         navigate_url = Some(resolved);
         applied = true;
+    } else if let Some((url, replace)) = frame.pending_navigation.take() {
+        navigate_url = Some(url);
+        navigate_replace = replace;
+        applied = true;
     }
 
     WireInputOutcome {
         applied,
         navigate_url,
+        navigate_replace,
         mutation_seq: frame.mutation_seq,
         cursor: frame.cursor,
     }
@@ -283,6 +293,7 @@ fn handle_wheel(frame: &mut FrameState, dx: f32, dy: f32) -> WireInputOutcome {
     WireInputOutcome {
         applied: true,
         navigate_url: None,
+        navigate_replace: false,
         mutation_seq: frame.mutation_seq,
         cursor: frame.cursor,
     }
@@ -347,6 +358,7 @@ fn handle_text_input(
     WireInputOutcome {
         applied: true,
         navigate_url: None,
+        navigate_replace: false,
         mutation_seq: frame.mutation_seq,
         cursor: frame.cursor,
     }
@@ -377,6 +389,7 @@ fn handle_key_down(
             return WireInputOutcome {
                 applied: true,
                 navigate_url: None,
+                navigate_replace: false,
                 mutation_seq: frame.mutation_seq,
                 cursor: frame.cursor,
             };
@@ -452,6 +465,7 @@ fn handle_backspace(
     WireInputOutcome {
         applied: changed,
         navigate_url: None,
+        navigate_replace: false,
         mutation_seq: frame.mutation_seq,
         cursor: frame.cursor,
     }
@@ -483,6 +497,7 @@ fn handle_enter(
             WireInputOutcome {
                 applied: true,
                 navigate_url: None,
+                navigate_replace: false,
                 mutation_seq: frame.mutation_seq,
                 cursor: frame.cursor,
             }
@@ -507,10 +522,18 @@ fn handle_enter(
                 fetch_cache,
                 local_storage,
             );
-            let navigate_url = resolve_get_form_action(frame, slot_index);
+            let (navigate_url, navigate_replace) = match resolve_get_form_action(frame, slot_index)
+            {
+                Some(url) => (Some(url), false),
+                None => frame
+                    .pending_navigation
+                    .take()
+                    .map_or((None, false), |(u, r)| (Some(u), r)),
+            };
             WireInputOutcome {
                 applied: navigate_url.is_some(),
                 navigate_url,
+                navigate_replace,
                 mutation_seq: frame.mutation_seq,
                 cursor: frame.cursor,
             }
@@ -543,6 +566,7 @@ fn handle_tab(frame: &mut FrameState) -> WireInputOutcome {
     WireInputOutcome {
         applied: changed,
         navigate_url: None,
+        navigate_replace: false,
         mutation_seq: frame.mutation_seq,
         cursor: frame.cursor,
     }

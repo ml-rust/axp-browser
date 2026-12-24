@@ -164,6 +164,8 @@ pub struct JsRunOutcome {
     pub last_url: Option<String>,
     /// Navigation URL requested by script via `location.href`, `assign()`, `replace()`, or `location.search`.
     pub pending_navigation_url: Option<String>,
+    /// `true` when `pending_navigation_url` came from `location.replace(...)` (adds no history entry).
+    pub pending_navigation_replace: bool,
     /// Ordered history URLs recorded via `history.pushState` / `history.replaceState`.
     pub history_entries: Vec<String>,
     /// Form ids (or `slot:<n>`) submitted via `form.submit()`.

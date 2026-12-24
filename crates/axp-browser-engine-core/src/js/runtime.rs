@@ -330,7 +330,7 @@ fn run_script_items_with_partial(
 
     let canvas_frames = crate::js::web_std::snapshot_canvas_frames(realm.vm_mut());
     let dialogs = crate::js::focus_forms::drain_vm_dialogs(realm.vm_mut());
-    let pending_navigation_url = crate::js::location::take_pending_navigation_url(realm.vm_mut());
+    let pending_navigation = crate::js::location::take_pending_navigation(realm.vm_mut());
     let missing_module_urls = loader.take_missing_module_urls();
 
     // Drop the realm before extracting the DOM so no Rc clones remain in host state.
@@ -345,7 +345,7 @@ fn run_script_items_with_partial(
         &watchdog,
         canvas_frames,
         dialogs,
-        pending_navigation_url,
+        pending_navigation,
         missing_module_urls,
     )
 }
@@ -360,9 +360,13 @@ fn extract_script_outcome(
     watchdog: &WatchdogTimer,
     canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     dialogs: Vec<axp_browser_ipc::WireDialogEvent>,
-    pending_navigation_url: Option<String>,
+    pending_navigation: Option<(String, bool)>,
     missing_module_urls: Vec<String>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
+    let (pending_navigation_url, pending_navigation_replace) = match pending_navigation {
+        Some((url, replace)) => (Some(url), replace),
+        None => (None, false),
+    };
     match shared.try_borrow_mut() {
         Ok(mut guard) => {
             *dom = std::mem::take(&mut guard.dom);
@@ -377,6 +381,7 @@ fn extract_script_outcome(
                 scroll_to: guard.scroll_to,
                 last_url: guard.last_url.take(),
                 pending_navigation_url,
+                pending_navigation_replace,
                 history_entries: std::mem::take(&mut guard.history_entries),
                 submitted_forms: std::mem::take(&mut guard.submitted_forms),
                 pending_fetches: std::mem::take(&mut guard.pending_fetches),

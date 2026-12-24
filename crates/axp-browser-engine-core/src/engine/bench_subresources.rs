@@ -415,6 +415,45 @@ fn collect_inline_script_module_hints(
     }
 }
 
+pub(super) fn apply_nav_outcome(frame: &mut FrameState, outcome: &crate::js::JsRunOutcome) {
+    if let Some(url) = outcome.last_url.as_deref()
+        && !url.is_empty()
+        && crate::js::location::is_same_origin_document_url(&frame.url, url)
+    {
+        frame.url = url.to_owned();
+    }
+    if let Some(ref url) = outcome.pending_navigation_url {
+        frame.pending_navigation = Some((url.clone(), outcome.pending_navigation_replace));
+    }
+}
+
+pub(super) fn find_selector_text(
+    dom: &crate::dom::SlabDom,
+    list: &crate::css::SelectorList,
+) -> (bool, Option<String>) {
+    let mut stack = vec![dom.document_slot()];
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= 65_536 {
+            break;
+        }
+        let Some(slot) = dom.get(idx) else {
+            continue;
+        };
+        visited = visited.saturating_add(1);
+        if matches!(slot.kind, crate::dom::NodeKind::Element { .. })
+            && crate::css::selector_list_matches(dom, slot.slot_index, list)
+        {
+            return (
+                true,
+                Some(dom.text_content(slot.slot_index).trim().to_owned()),
+            );
+        }
+        stack.extend(slot.children.iter().rev().copied());
+    }
+    (false, None)
+}
+
 #[cfg(test)]
 mod tests {
     use axp_browser_ipc::{RendererToHost, WireSubresourceKind};

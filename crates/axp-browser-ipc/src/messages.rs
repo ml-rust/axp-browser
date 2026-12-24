@@ -692,6 +692,10 @@ pub enum RendererToHost {
         pending_raf: u32,
         /// Most recent JavaScript error recorded on the frame, if any.
         last_script_error: Option<String>,
+        /// Optional script-initiated navigation URL (`http`/`https`) requested during this or an earlier turn.
+        navigate_url: Option<String>,
+        /// `true` when the script navigation came from `location.replace(...)`.
+        navigate_replace: bool,
     },
     /// Result of `ClickSelector`.
     ClickSelectorResult {
@@ -699,6 +703,10 @@ pub enum RendererToHost {
         clicked: bool,
         /// Most recent JavaScript error recorded on the frame, if any.
         last_script_error: Option<String>,
+        /// Optional script-initiated navigation URL (`http`/`https`) requested by the click handler.
+        navigate_url: Option<String>,
+        /// `true` when the script navigation came from `location.replace(...)`.
+        navigate_replace: bool,
     },
     /// Result of `QuerySelectorText`.
     QuerySelectorTextResult {

@@ -10,7 +10,6 @@ use axp_browser_ipc::{
     WireSubresourceKind,
 };
 
-use crate::css::selector_list_matches;
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::js::parse_selector_cached;
@@ -23,8 +22,8 @@ use crate::js::{
 pub(super) const MAX_MODULE_GRAPH_SCRIPTS: usize = 256;
 
 use super::bench_subresources::{
-    append_missing_module_hints, discover_dynamic_dom_subresources, is_modulepreload_rel,
-    push_inline_data_script,
+    append_missing_module_hints, discover_dynamic_dom_subresources, find_selector_text,
+    is_modulepreload_rel, push_inline_data_script,
 };
 use super::frame_state::{
     FetchCacheMap, FrameState, append_pending_fetch_hints, apply_turn_side_effects,
@@ -373,13 +372,15 @@ impl CoreRenderer {
         let mut pending_subresources = std::mem::take(&mut frame.pending_tick_subresources);
         pending_subresources.truncate(max_hints);
         append_pending_fetch_hints(&mut pending_subresources, &pending_fetches, max_hints);
-
+        let (navigate_url, navigate_replace) = take_pending_nav(frame, advance_ms > 0);
         Ok(RendererToHost::TickFrameResult {
             frame_id,
             pending_subresources,
             pending_timers,
             pending_raf,
             last_script_error: frame.last_script_error.clone(),
+            navigate_url,
+            navigate_replace,
         })
     }
 
@@ -429,9 +430,12 @@ impl CoreRenderer {
             &outcome.pending_fetches,
             max_hints,
         );
+        let (navigate_url, navigate_replace) = take_pending_nav(frame, true);
         Ok(RendererToHost::ClickSelectorResult {
             clicked,
             last_script_error: frame.last_script_error.clone(),
+            navigate_url,
+            navigate_replace,
         })
     }
 
@@ -721,6 +725,15 @@ fn dispatch_lifecycle_step(
     finish_turn_outcome(frame, &outcome, max_hints);
 }
 
+fn take_pending_nav(frame: &mut FrameState, consume: bool) -> (Option<String>, bool) {
+    let nav = if consume {
+        frame.pending_navigation.take()
+    } else {
+        frame.pending_navigation.clone()
+    };
+    nav.map_or((None, false), |(u, r)| (Some(u), r))
+}
+
 fn take_turn_state(
     frame: &mut FrameState,
     local_storage: &mut HashMap<String, String>,
@@ -757,30 +770,6 @@ struct QueryTextCacheEntry {
 thread_local! {
     static QUERY_TEXT_CACHE: RefCell<HashMap<(u64, String), QueryTextCacheEntry>> =
         RefCell::new(HashMap::new());
-}
-
-fn find_selector_text(dom: &SlabDom, list: &crate::css::SelectorList) -> (bool, Option<String>) {
-    let mut stack = vec![dom.document_slot()];
-    let mut visited = 0usize;
-    while let Some(idx) = stack.pop() {
-        if visited >= 65_536 {
-            break;
-        }
-        let Some(slot) = dom.get(idx) else {
-            continue;
-        };
-        visited = visited.saturating_add(1);
-        if matches!(slot.kind, NodeKind::Element { .. })
-            && selector_list_matches(dom, slot.slot_index, list)
-        {
-            let text = dom.text_content(slot.slot_index).trim().to_owned();
-            return (true, Some(text));
-        }
-        for &child in slot.children.iter().rev() {
-            stack.push(child);
-        }
-    }
-    (false, None)
 }
 
 fn finish_turn_outcome(

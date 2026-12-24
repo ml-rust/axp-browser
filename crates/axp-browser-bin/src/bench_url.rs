@@ -14,6 +14,7 @@ const BENCH_URL_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION
 const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const BENCH_TAB_ID: u64 = 1;
 const TICK_ADVANCE_MS: u64 = 16;
+const MAX_SCRIPT_NAVIGATIONS: usize = 20;
 
 /// JSON report emitted by `axp-browser bench-url`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -136,6 +137,7 @@ struct BenchState {
     last_script_error: Option<String>,
     pending_timers: u32,
     pending_raf: u32,
+    script_navigations: usize,
 }
 
 impl BenchState {
@@ -147,6 +149,7 @@ impl BenchState {
             last_script_error: None,
             pending_timers: 0,
             pending_raf: 0,
+            script_navigations: 0,
         }
     }
 
@@ -164,13 +167,48 @@ impl BenchState {
     }
 }
 
+async fn follow_script_navigation(
+    adapter: &SocketPairAdapter,
+    frame_id: &mut u64,
+    current_url: &mut String,
+    target_url: &str,
+    st: &mut BenchState,
+) -> Result<bool, String> {
+    if st.script_navigations >= MAX_SCRIPT_NAVIGATIONS {
+        return Ok(false);
+    }
+    let is_http = target_url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || target_url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if !is_http {
+        return Ok(false);
+    }
+    st.script_navigations = st.script_navigations.saturating_add(1);
+    match adapter.navigate(BENCH_TAB_ID, *frame_id, target_url).await {
+        Ok(nav) => {
+            *frame_id = nav.frame_id;
+            *current_url = nav.url;
+            adapter
+                .drain_subresources(*frame_id, Vec::new())
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(true)
+        }
+        Err(_) => Ok(false),
+    }
+}
+
 async fn step_tick(
     adapter: &SocketPairAdapter,
-    frame_id: u64,
+    frame_id: &mut u64,
+    current_url: &mut String,
     st: &mut BenchState,
 ) -> Result<(), String> {
     let tick = adapter
-        .tick_frame(frame_id, TICK_ADVANCE_MS)
+        .tick_frame(*frame_id, TICK_ADVANCE_MS)
         .await
         .map_err(|err| err.to_string())?;
     st.ticks = st.ticks.saturating_add(1);
@@ -179,9 +217,14 @@ async fn step_tick(
     if st.last_script_error.is_none() && tick.last_script_error.is_some() {
         st.last_script_error = tick.last_script_error;
     }
+    if let Some(target_url) = tick.navigate_url
+        && follow_script_navigation(adapter, frame_id, current_url, &target_url, st).await?
+    {
+        return Ok(());
+    }
     if !tick.pending_subresources.is_empty() {
         adapter
-            .drain_subresources(frame_id, tick.pending_subresources)
+            .drain_subresources(*frame_id, tick.pending_subresources)
             .await
             .map_err(|err| err.to_string())?;
     }
@@ -202,50 +245,56 @@ async fn drive_bench_session(
         .open_url(BENCH_TAB_ID, &opts.url)
         .await
         .map_err(|err| err.to_string())?;
-    let frame_id = nav.frame_id;
+    let mut frame_id = nav.frame_id;
+    let mut current_url = nav.url;
     adapter
         .drain_subresources(frame_id, Vec::new())
         .await
         .map_err(|err| err.to_string())?;
 
     let mut st = BenchState::new(started, deadline);
-    step_tick(adapter, frame_id, &mut st).await?;
+    step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
     if let Some(ref click_sel) = opts.click
-        && !wait_and_click(adapter, frame_id, click_sel, &mut st).await?
+        && !wait_and_click(adapter, &mut frame_id, &mut current_url, click_sel, &mut st).await?
     {
-        return Ok(st.report(&opts.url, "timeout", None));
+        return Ok(st.report(&current_url, "timeout", None));
     }
 
     let Some(ref wait_sel) = opts.wait_for else {
-        step_tick(adapter, frame_id, &mut st).await?;
-        return Ok(st.report(&opts.url, "ok", None));
+        step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
+        return Ok(st.report(&current_url, "ok", None));
     };
 
     loop {
         if let Some(text) = check_wait_selector(adapter, frame_id, wait_sel, opts.numeric).await? {
-            return Ok(st.report(&opts.url, "ok", Some(text)));
+            return Ok(st.report(&current_url, "ok", Some(text)));
         }
         if Instant::now() >= st.deadline {
-            return Ok(st.report(&opts.url, "timeout", None));
+            return Ok(st.report(&current_url, "timeout", None));
         }
-        step_tick(adapter, frame_id, &mut st).await?;
+        step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
         tokio::task::yield_now().await;
     }
 }
 
 async fn wait_and_click(
     adapter: &SocketPairAdapter,
-    frame_id: u64,
+    frame_id: &mut u64,
+    current_url: &mut String,
     selector: &str,
     st: &mut BenchState,
 ) -> Result<bool, String> {
     loop {
         let click = adapter
-            .click_selector(frame_id, selector)
+            .click_selector(*frame_id, selector)
             .await
             .map_err(|err| err.to_string())?;
         if st.last_script_error.is_none() && click.last_script_error.is_some() {
             st.last_script_error = click.last_script_error;
+        }
+        if let Some(target_url) = click.navigate_url {
+            let _ =
+                follow_script_navigation(adapter, frame_id, current_url, &target_url, st).await?;
         }
         if click.clicked {
             return Ok(true);
@@ -253,7 +302,7 @@ async fn wait_and_click(
         if Instant::now() >= st.deadline {
             return Ok(false);
         }
-        step_tick(adapter, frame_id, st).await?;
+        step_tick(adapter, frame_id, current_url, st).await?;
         tokio::task::yield_now().await;
     }
 }
@@ -294,5 +343,123 @@ async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {
     {
         task.abort();
         let _ = task.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{BenchUrlOptions, MAX_SCRIPT_NAVIGATIONS, bench_url_async};
+
+    async fn serve_routes(
+        routes: Arc<Vec<(&'static str, &'static str)>>,
+        hits: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = Arc::clone(&routes);
+                let hits = Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    let body = routes
+                        .iter()
+                        .find(|(p, _)| *p == path)
+                        .map_or("<html><body>404</body></html>", |(_, b)| *b);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), task)
+    }
+
+    #[tokio::test]
+    async fn bench_url_follows_script_navigation_and_caps_redirect_loops() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let routes = Arc::new(vec![
+            (
+                "/start",
+                r#"<!doctype html><html><body><script>location.href = "/target"; setTimeout(function(){ var d = document.createElement("div"); d.id = "done"; d.textContent = "never"; document.body.appendChild(d); }, 1500);</script></body></html>"#,
+            ),
+            (
+                "/target",
+                r#"<!doctype html><html><body><div id="done">navigated</div></body></html>"#,
+            ),
+            (
+                "/loop-a",
+                r#"<!doctype html><html><body><script>location.href = "/loop-b"; setTimeout(function(){ var d = document.createElement("div"); d.id = "done"; d.textContent = "stopped-a"; document.body.appendChild(d); }, 100);</script></body></html>"#,
+            ),
+            (
+                "/loop-b",
+                r#"<!doctype html><html><body><script>location.href = "/loop-a"; setTimeout(function(){ var d = document.createElement("div"); d.id = "done"; d.textContent = "stopped-b"; document.body.appendChild(d); }, 100);</script></body></html>"#,
+            ),
+        ]);
+        let (base, server) = serve_routes(routes, Arc::clone(&hits)).await;
+
+        let report = bench_url_async(BenchUrlOptions {
+            url: format!("{base}/start"),
+            click: None,
+            wait_for: Some("#done".to_owned()),
+            numeric: false,
+            timeout_secs: 10,
+            allow_loopback: true,
+            proxy: None,
+            browser_headers: false,
+        })
+        .await
+        .expect("bench_url start");
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.result.as_deref(), Some("navigated"));
+
+        hits.store(0, Ordering::Relaxed);
+        let loop_report = bench_url_async(BenchUrlOptions {
+            url: format!("{base}/loop-a"),
+            click: None,
+            wait_for: Some("#done".to_owned()),
+            numeric: false,
+            timeout_secs: 10,
+            allow_loopback: true,
+            proxy: None,
+            browser_headers: false,
+        })
+        .await
+        .expect("bench_url redirect loop");
+        assert_eq!(loop_report.status, "ok");
+        assert!(
+            matches!(
+                loop_report.result.as_deref(),
+                Some("stopped-a" | "stopped-b")
+            ),
+            "redirect loop must stop and settle, got {:?}",
+            loop_report.result
+        );
+        let total_hits = hits.load(Ordering::Relaxed);
+        assert!(
+            total_hits <= MAX_SCRIPT_NAVIGATIONS + 2,
+            "redirect loop must be capped at {MAX_SCRIPT_NAVIGATIONS}, got {total_hits} hits"
+        );
+        server.abort();
     }
 }

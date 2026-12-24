@@ -15,6 +15,7 @@ use crate::server::tab_history::HistoryState;
 
 pub(crate) enum NavKind<'u> {
     Push(&'u str),
+    Replace(&'u str),
     Back,
     Forward,
     Reload,
@@ -22,6 +23,7 @@ pub(crate) enum NavKind<'u> {
 
 enum ResolvedTarget {
     Push(String),
+    Replace(String),
     Step(usize, String),
     Reload(String),
 }
@@ -48,6 +50,20 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
     ) -> Result<NavCommandResult, HostError> {
         let out = self
             .execute_navigation(actor, tab_id, NavKind::Push(url), opts)
+            .await?;
+        Ok(out.command)
+    }
+
+    /// Navigate `tab_id` to `url` and replace the current session history entry (`location.replace`).
+    pub async fn navigate_replace(
+        &self,
+        actor: &ActorContext,
+        tab_id: u64,
+        url: &str,
+        opts: &ExecOptions,
+    ) -> Result<NavCommandResult, HostError> {
+        let out = self
+            .execute_navigation(actor, tab_id, NavKind::Replace(url), opts)
             .await?;
         Ok(out.command)
     }
@@ -104,11 +120,13 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         let resolved = self.resolve_nav_target(&tab, &kind)?;
         let target_url = match &resolved {
             ResolvedTarget::Push(url)
+            | ResolvedTarget::Replace(url)
             | ResolvedTarget::Step(_, url)
             | ResolvedTarget::Reload(url) => url.as_str(),
         };
         let command_name = match kind {
             NavKind::Push(_) => "nav.navigate",
+            NavKind::Replace(_) => "nav.replace",
             NavKind::Back => "nav.back",
             NavKind::Forward => "nav.forward",
             NavKind::Reload => "nav.reload",
@@ -155,6 +173,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         let tab_id = tab.tab_id;
         let target_url = match resolved {
             ResolvedTarget::Push(url)
+            | ResolvedTarget::Replace(url)
             | ResolvedTarget::Step(_, url)
             | ResolvedTarget::Reload(url) => url.as_str(),
         };
@@ -250,6 +269,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
     ) -> Result<ResolvedTarget, HostError> {
         match kind {
             NavKind::Push(url) => Ok(ResolvedTarget::Push(self.prepare_url(tab, url)?)),
+            NavKind::Replace(url) => Ok(ResolvedTarget::Replace(self.prepare_url(tab, url)?)),
             NavKind::Back => {
                 let entry = self
                     .state
@@ -304,6 +324,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         };
         match target {
             ResolvedTarget::Push(_) => history.push(tab_id, final_url.to_owned()),
+            ResolvedTarget::Replace(_) => history.replace_current(tab_id, final_url.to_owned()),
             ResolvedTarget::Step(idx, _) => history.commit_index(tab_id, *idx),
             ResolvedTarget::Reload(_) => history.state(tab_id),
         }

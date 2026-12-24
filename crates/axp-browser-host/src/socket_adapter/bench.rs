@@ -33,6 +33,10 @@ pub struct TickFrameOutcome {
     pub pending_raf: u32,
     /// Most recent JavaScript error recorded on the frame, if any.
     pub last_script_error: Option<String>,
+    /// Optional script-initiated navigation URL (`http`/`https`) requested during this or an earlier turn.
+    pub navigate_url: Option<String>,
+    /// `true` when the script navigation came from `location.replace(...)`.
+    pub navigate_replace: bool,
 }
 
 /// Result returned by [`SocketPairAdapter::click_selector`].
@@ -42,6 +46,10 @@ pub struct ClickSelectorOutcome {
     pub clicked: bool,
     /// Most recent JavaScript error recorded on the frame, if any.
     pub last_script_error: Option<String>,
+    /// Optional script-initiated navigation URL (`http`/`https`) requested by the click handler.
+    pub navigate_url: Option<String>,
+    /// `true` when the script navigation came from `location.replace(...)`.
+    pub navigate_replace: bool,
 }
 
 /// Result returned by [`SocketPairAdapter::query_selector_text`].
@@ -112,12 +120,16 @@ impl SocketPairAdapter {
                 pending_timers,
                 pending_raf,
                 last_script_error,
+                navigate_url,
+                navigate_replace,
             } => Ok(TickFrameOutcome {
                 frame_id,
                 pending_subresources,
                 pending_timers,
                 pending_raf,
                 last_script_error,
+                navigate_url,
+                navigate_replace,
             }),
             other => Err(unexpected_or_error(other, "TickFrameResult")),
         }
@@ -139,9 +151,13 @@ impl SocketPairAdapter {
             RendererToHost::ClickSelectorResult {
                 clicked,
                 last_script_error,
+                navigate_url,
+                navigate_replace,
             } => Ok(ClickSelectorOutcome {
                 clicked,
                 last_script_error,
+                navigate_url,
+                navigate_replace,
             }),
             other => Err(unexpected_or_error(other, "ClickSelectorResult")),
         }
@@ -184,6 +200,9 @@ impl SocketPairAdapter {
         for _ in 0..MAX_SUBRESOURCE_ROUNDS {
             if queue.is_empty() {
                 let tick = self.tick_frame(frame_id, 0).await?;
+                if tick.navigate_url.is_some() {
+                    break;
+                }
                 queue = tick.pending_subresources;
             }
             let max_hints = self.max_subresource_hints();
@@ -238,6 +257,9 @@ impl SocketPairAdapter {
                 }
             }
             let tick = self.tick_frame(frame_id, 0).await?;
+            if tick.navigate_url.is_some() {
+                break;
+            }
             queue.extend(tick.pending_subresources);
             if queue.is_empty() {
                 break;
