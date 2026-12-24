@@ -414,6 +414,57 @@
           "op": "unchanged_from_before"
         }
       ]
+    },
+    {
+      "id": "tabs-new-dry-run",
+      "capability": "browser.tabs",
+      "operation": "new",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "new",
+        "url": "https://example.org/",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "permissions-revoke-dry-run",
+      "capability": "browser.permissions",
+      "operation": "revoke",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "revoke",
+        "origin": "https://example.org",
+        "permission": "geolocation",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/permissions"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/permissions",
+          "op": "unchanged_from_before"
+        }
+      ]
     }
   ]
 }

@@ -30,6 +30,13 @@ Enforced automatically by `scripts/check-hygiene.sh`. Never break these layer bo
 | `axp-browser-client` | `axp-browser-proto` | Leaf SDK crate; zero engine, host, net, sandbox, IPC, projection, or present deps |
 | `axp-browser-bin` | Any library crate | Leaf binary only; no library crate may depend on it |
 
+## ANAS 0.3.0 Engineering Standard
+
+- Follow [ANAS Draft 0.3.0](https://github.com/axp-foundation/axp-native/blob/main/spec/anas/ANAS.md#163-mandatory-instructions-for-developers-and-coding-agents) (§16.3 mandatory instructions) and enforce [§16.2 Pull Request Checklist](https://github.com/axp-foundation/axp-native/blob/main/spec/anas/ANAS.md#162-pull-request-checklist-mandatory) in reviews and CI.
+- Trace every user action to one authoritative owner, its state consumers, and an independent verification consumer before editing; never report success from a shadow store (`ANAS-04.01`, `ANAS-04.03`, `ANAS-05.04`, `ANAS-16.05`).
+- Run acceptance against the compiled release binary with production grants and isolation active (never mock adapters, synthetic artifacts, or `--unsafe-disable-grants`); fault-injection tests must inject defective components into the real execution path (`ANAS-19.08`..`19.10`).
+- Keep root `axp.toml`, compact `coverage/*.toml`, and a real side-effect-free conformance tool (`ANAS-21.01`, `ANAS-21.02`, `ANAS-21.05`); give self-audit booleans zero credit and keep missing proof unverified (`ANAS-20.02`, `ANAS-20.04`).
+
 ## Safety & Error Discipline
 
 - `unsafe_code = "deny"` applies workspace-wide. `#[allow(unsafe_code)]` is allowed ONLY inside `crates/axp-browser-ipc` and `crates/axp-browser-sandbox`. Every `unsafe` block requires a `// SAFETY:` comment.

@@ -115,10 +115,13 @@ pub fn build_browser_app_state_and_state_with_options<A: EngineAdapter + 'static
     } else {
         BROWSER_CAPABILITIES
     };
-    let default_caps: Vec<axp_proto::Capability> = cap_names
+    let mut default_caps: Vec<axp_proto::Capability> = cap_names
         .iter()
         .map(|cap| axp_proto::Capability(format!("tool:{cap}")))
         .collect();
+    if !mcp_edge {
+        default_caps.push(axp_proto::Capability("artifact.read(*)".to_owned()));
+    }
     let mut policy = ServerPolicy::default()
         .with_min_protocol_version(axp_proto::PROTOCOL_VERSION)
         .with_allow_dev_none(allow_dev_none)

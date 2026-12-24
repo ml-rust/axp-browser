@@ -8,6 +8,7 @@ Proposals and changes are weighed against four principles:
 
 - **Security first:** Preserve process isolation, least-privilege sandboxing, and strict trust boundaries between the host and untrusted web content.
 - **Honest guarantees:** State clearly what works today and what remains on the roadmap. Never claim unverified behavior.
+- **ANAS 0.3.0 compliance:** Follow the [AXP Native Application Standard (ANAS 0.3.0 §16.3)](https://github.com/axp-foundation/axp-native/blob/main/spec/anas/ANAS.md#163-mandatory-instructions-for-developers-and-coding-agents) and verify changes against the [§16.2 pull request checklist](https://github.com/axp-foundation/axp-native/blob/main/spec/anas/ANAS.md#162-pull-request-checklist-mandatory) before opening a PR.
 - **Clean boundaries:** Keep semantic projection independent of engine, paint, network, and IPC details. Keep unsafe code strictly confined to low-level OS and wire boundaries.
 - **Minimal complexity:** Prefer small, focused modules over monolithic files.
 
