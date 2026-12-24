@@ -348,6 +348,59 @@ impl PermissionPromptCoordinator {
         Ok(true)
     }
 
+    /// Enqueue a pending permission prompt record without granting any permission.
+    ///
+    /// If `request_id` is `None`, a CSPRNG identifier is minted. Rejects empty or
+    /// oversized caller-supplied identifiers and duplicate active IDs.
+    pub fn enqueue_prompt(
+        &self,
+        request_id: Option<&str>,
+        req: PermissionRequestParams,
+    ) -> Result<PendingPermissionSummary, HostError> {
+        let id = match request_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.len() > 128 {
+                    return Err(HostError::InvalidParams(
+                        "permission prompt `request_id` must be 1..=128 characters".to_owned(),
+                    ));
+                }
+                trimmed.to_owned()
+            }
+            None => mint_request_id()?,
+        };
+        let (resp_tx, _resp_rx) = oneshot::channel();
+        let summary = PendingPermissionSummary {
+            request_id: id.clone(),
+            tab_id: req.tab_id,
+            profile_id: req.profile_id.clone(),
+            top_site: req.top_site.clone(),
+            origin: req.origin.clone(),
+            kind: req.kind,
+        };
+        let mut guard = self
+            .pending
+            .lock()
+            .map_err(|_| HostError::Server("permission coordinator lock poisoned".to_owned()))?;
+        if guard.contains_key(&id) {
+            return Err(HostError::InvalidParams(format!(
+                "permission prompt `{id}` is already pending"
+            )));
+        }
+        guard.insert(
+            id,
+            PendingPermission {
+                tab_id: req.tab_id,
+                profile_id: req.profile_id,
+                top_site: req.top_site,
+                origin: req.origin,
+                kind: req.kind,
+                sender: resp_tx,
+            },
+        );
+        Ok(summary)
+    }
+
     /// Dismiss an in-flight permission prompt without persisting a broker decision.
     ///
     /// Returns `Ok(false)` when no matching in-flight request exists.

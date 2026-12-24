@@ -19,6 +19,12 @@ pub(crate) struct DomainRevTracker {
     baseline: u64,
     revs: Mutex<BTreeMap<String, u64>>,
     presence_updated_at_millis: AtomicU64,
+    transfers_total_count: AtomicU64,
+    transfers_committed_count: AtomicU64,
+    transfers_staged_count: AtomicU64,
+    transfers_cancelled_count: AtomicU64,
+    prompts_resolved_count: AtomicU64,
+    recovery_clear_count: AtomicU64,
 }
 
 impl Default for DomainRevTracker {
@@ -35,6 +41,12 @@ impl DomainRevTracker {
             baseline,
             revs: Mutex::new(BTreeMap::new()),
             presence_updated_at_millis: AtomicU64::new(now_millis()),
+            transfers_total_count: AtomicU64::new(0),
+            transfers_committed_count: AtomicU64::new(0),
+            transfers_staged_count: AtomicU64::new(0),
+            transfers_cancelled_count: AtomicU64::new(0),
+            prompts_resolved_count: AtomicU64::new(0),
+            recovery_clear_count: AtomicU64::new(0),
         }
     }
 
@@ -64,6 +76,59 @@ impl DomainRevTracker {
             .ok()
             .and_then(|guard| guard.get(uri).copied())
             .unwrap_or(self.baseline)
+    }
+
+    /// Increment committed transfer counters.
+    pub(crate) fn record_transfer_committed(&self) {
+        self.transfers_total_count.fetch_add(1, Ordering::AcqRel);
+        self.transfers_committed_count
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Increment staged/checked-upload transfer counters.
+    pub(crate) fn record_transfer_upload_checked(&self) {
+        self.transfers_total_count.fetch_add(1, Ordering::AcqRel);
+        self.transfers_staged_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Increment cancelled transfer counters.
+    pub(crate) fn record_transfer_cancelled(&self) {
+        self.transfers_total_count.fetch_add(1, Ordering::AcqRel);
+        self.transfers_cancelled_count
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Return `(total, committed, staged, cancelled)` transfer counts.
+    #[must_use]
+    pub(crate) fn transfer_counts(&self) -> (u64, u64, u64, u64) {
+        (
+            self.transfers_total_count.load(Ordering::Acquire),
+            self.transfers_committed_count.load(Ordering::Acquire),
+            self.transfers_staged_count.load(Ordering::Acquire),
+            self.transfers_cancelled_count.load(Ordering::Acquire),
+        )
+    }
+
+    /// Increment the resolved permission prompt counter.
+    pub(crate) fn record_prompt_resolved(&self) {
+        self.prompts_resolved_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Return the number of permission prompts resolved on this host.
+    #[must_use]
+    pub(crate) fn prompts_resolved_count(&self) -> u64 {
+        self.prompts_resolved_count.load(Ordering::Acquire)
+    }
+
+    /// Increment the crash-recovery clear counter.
+    pub(crate) fn record_recovery_clear(&self) {
+        self.recovery_clear_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Return the number of `clear_crashes` operations executed on this host.
+    #[must_use]
+    pub(crate) fn recovery_clear_count(&self) -> u64 {
+        self.recovery_clear_count.load(Ordering::Acquire)
     }
 }
 

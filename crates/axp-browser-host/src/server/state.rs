@@ -150,7 +150,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     pub(crate) command_idempotency: StdMutex<CommandIdempotencyStore>,
     next_tab_id: AtomicU64,
     rev: AtomicU64,
-    pub(super) domain_revs: crate::server::domain_revs::DomainRevTracker,
+    pub(crate) domain_revs: crate::server::domain_revs::DomainRevTracker,
     pub(super) state_store: StdMutex<Option<HostStateStore>>,
     pub(super) durable_store: Option<Arc<BrowserStore>>,
     persistent_store: crate::server::persistent_store::PersistentStoreHandle,

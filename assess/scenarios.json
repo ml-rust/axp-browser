@@ -826,30 +826,28 @@
       ]
     },
     {
-      "id": "transfer-stage-dry-run",
+      "id": "transfer-stage-normal",
       "capability": "browser.transfer",
       "operation": "stage_and_commit",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
         "action": "stage_and_commit",
-        "transfer_id": "dry-run-xfer-1",
+        "transfer_id": "scenario-xfer-1",
         "filename": "probe.txt",
-        "data": "dry-run",
-        "dry_run": true
+        "data": "hello-transfer"
       },
       "expect_status": "exited",
       "observe_state_uris": [
-        "state://browser/downloads"
+        "state://browser/transfers"
       ],
       "unaffected_state_uris": [
-        "state://browser/downloads",
         "state://browser/settings"
       ],
       "predicates": [
         {
-          "uri": "state://browser/downloads",
-          "op": "unchanged_from_before"
+          "uri": "state://browser/transfers",
+          "pointer": "/committed_count",
+          "op": "changed_from_before"
         }
       ]
     },
@@ -1093,82 +1091,125 @@
       ]
     },
     {
-      "id": "credentials-save-dry-run",
+      "id": "credentials-save-normal",
       "capability": "browser.credentials",
       "operation": "save_credential",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
         "action": "save_credential",
         "origin": "https://example.org",
-        "id": "cred-dry-run",
+        "id": "cred-scenario-1",
         "username": "probe-user",
-        "password": "dry-run-password",
-        "dry_run": true
+        "password": "scenario-password"
       },
       "expect_status": "exited",
       "observe_state_uris": [
-        "state://browser/session"
+        "state://browser/credentials"
       ],
       "unaffected_state_uris": [
-        "state://browser/session",
         "state://browser/settings"
       ],
       "predicates": [
         {
-          "uri": "state://browser/session",
-          "op": "unchanged_from_before"
+          "uri": "state://browser/credentials",
+          "pointer": "/total_count",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "prompts-deny-dry-run",
+      "id": "prompts-queue-normal",
       "capability": "browser.prompts",
-      "operation": "deny",
-      "variant": "dry_run",
-      "dry_run": true,
+      "operation": "queue",
+      "variant": "normal",
       "params": {
-        "action": "deny",
-        "request_id": "dry-run-prompt-1",
-        "dry_run": true
+        "action": "queue",
+        "request_id": "scenario-prompt-1",
+        "origin": "https://example.org",
+        "kind": "geolocation"
       },
       "expect_status": "exited",
       "observe_state_uris": [
-        "state://browser/permissions"
+        "state://browser/prompts"
       ],
       "unaffected_state_uris": [
-        "state://browser/permissions",
         "state://browser/settings"
       ],
       "predicates": [
         {
-          "uri": "state://browser/permissions",
-          "op": "unchanged_from_before"
+          "uri": "state://browser/prompts",
+          "pointer": "/pending_count",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "recovery-clear-crashes-dry-run",
+      "id": "prompts-dismiss-normal",
+      "capability": "browser.prompts",
+      "operation": "dismiss",
+      "variant": "normal",
+      "params": {
+        "action": "dismiss",
+        "request_id": "scenario-prompt-1"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/prompts"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/prompts",
+          "pointer": "/resolved_count",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "sync-push-normal",
+      "capability": "browser.sync",
+      "operation": "push",
+      "variant": "normal",
+      "params": {
+        "action": "push"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/sync"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/sync",
+          "pointer": "/local_seq",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "recovery-clear-crashes-normal",
       "capability": "browser.recovery",
       "operation": "clear_crashes",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
-        "action": "clear_crashes",
-        "dry_run": true
+        "action": "clear_crashes"
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/recovery"
       ],
       "unaffected_state_uris": [
-        "state://browser/recovery",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/recovery",
-          "op": "unchanged_from_before"
+          "pointer": "/clear_count",
+          "op": "changed_from_before"
         }
       ]
     },

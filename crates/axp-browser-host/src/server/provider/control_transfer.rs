@@ -23,6 +23,7 @@ use crate::server::provider::schemas::{
 };
 use crate::server::refs::mint_surface_token;
 use crate::server::state::BrowserServerState;
+use crate::server::state_provider::TRANSFERS_URI;
 
 pub(crate) async fn handle_control<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
@@ -418,6 +419,9 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
                 return Err(map_net_err(err));
             }
             let receipt = broker.finish_download(transfer_id).map_err(map_net_err)?;
+            state.domain_revs.record_transfer_committed();
+            let rev = state.next_rev();
+            state.notify_state_changed(TRANSFERS_URI, rev);
             InProcessOutput::json(&json!({
                 "transfer_id": receipt.transfer_id,
                 "filename": receipt.filename,
@@ -427,7 +431,7 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
                 "profile_id": profile_id,
             }))
         }
-        "cancel" => handle_transfer_cancel(&broker_lock, params, &profile_id, dry_run).await,
+        "cancel" => handle_transfer_cancel(state, &broker_lock, params, &profile_id, dry_run).await,
         "check_upload" => {
             if params.get("base_dir").is_some_and(|v| !v.is_null()) {
                 return Err(invalid_params(
@@ -449,6 +453,9 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
                 }));
             }
             state.store_approved_upload(&profile_id, &receipt.transfer_id, &receipt.filename, file);
+            state.domain_revs.record_transfer_upload_checked();
+            let rev = state.next_rev();
+            state.notify_state_changed(TRANSFERS_URI, rev);
             InProcessOutput::json(&json!({
                 "transfer_id": receipt.transfer_id,
                 "filename": receipt.filename,
@@ -463,7 +470,8 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
     }
 }
 
-async fn handle_transfer_cancel(
+async fn handle_transfer_cancel<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
     broker_lock: &Arc<Mutex<TransferBroker>>,
     params: &Value,
     profile_id: &str,
@@ -484,6 +492,9 @@ async fn handle_transfer_cancel(
         Ok(()) | Err(NetError::TransferNotFound { .. }) => {}
         Err(err) => return Err(map_net_err(err)),
     }
+    state.domain_revs.record_transfer_cancelled();
+    let rev = state.next_rev();
+    state.notify_state_changed(TRANSFERS_URI, rev);
     InProcessOutput::json(&json!({
         "transfer_id": transfer_id,
         "cancelled": true,

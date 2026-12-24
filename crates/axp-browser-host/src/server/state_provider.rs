@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
 use crate::commands::{
-    COOKIES_URI, DiagnosticsSummary, RECOVERY_URI, SYNC_URI, TAB_GROUPS_URI, WORKSPACES_URI,
-    presentation_mode_label,
+    COOKIES_URI, CREDENTIALS_URI, DiagnosticsSummary, PROMPTS_URI, RECOVERY_URI, SYNC_URI,
+    TAB_GROUPS_URI, WORKSPACES_URI, presentation_mode_label,
 };
 use crate::error::HostError;
 use crate::frame_tree::FrameEntry;
@@ -35,6 +35,7 @@ pub(crate) const SETTINGS_URI: &str = "state://browser/settings";
 const FRAMES_URI: &str = "state://browser/frames";
 const DIAGNOSTICS_URI: &str = "state://browser/diagnostics";
 const EXTENSIONS_URI: &str = "state://browser/extensions";
+pub(crate) const TRANSFERS_URI: &str = "state://browser/transfers";
 pub(super) const TABS_URI_PREFIX: &str = "state://browser/tabs/";
 pub(super) const TAB_LEAVES: [&str; 5] = ["summary", "rev", "metrics", "console", "network"];
 
@@ -94,6 +95,9 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
             TAB_GROUPS_URI,
             WORKSPACES_URI,
             COOKIES_URI,
+            TRANSFERS_URI,
+            CREDENTIALS_URI,
+            PROMPTS_URI,
             SYNC_URI,
             RECOVERY_URI,
         ] {
@@ -377,12 +381,38 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 let status = self.state.commands().sync_status().ok()?;
                 serde_json::to_value(status).ok()
             }
+            TRANSFERS_URI => {
+                let (total_count, committed_count, staged_count, cancelled_count) =
+                    self.state.domain_revs.transfer_counts();
+                Some(json!({
+                    "total_count": total_count,
+                    "committed_count": committed_count,
+                    "staged_count": staged_count,
+                    "cancelled_count": cancelled_count,
+                }))
+            }
+            CREDENTIALS_URI => {
+                let accounts = self.state.commands().list_credentials(None).ok()?;
+                Some(json!({
+                    "accounts": accounts,
+                    "total_count": accounts.len(),
+                }))
+            }
+            PROMPTS_URI => {
+                let prompts = self.state.commands().list_permission_prompts().ok()?;
+                Some(json!({
+                    "prompts": prompts,
+                    "pending_count": prompts.len(),
+                    "resolved_count": self.state.domain_revs.prompts_resolved_count(),
+                }))
+            }
             RECOVERY_URI => {
                 let crashes = self.state.commands().list_crashes().ok()?;
                 let receipts = self.state.commands().inspect_receipts().ok()?;
                 Some(json!({
                     "crashes": crashes,
                     "crash_count": crashes.len(),
+                    "clear_count": self.state.domain_revs.recovery_clear_count(),
                     "receipts": receipts,
                 }))
             }

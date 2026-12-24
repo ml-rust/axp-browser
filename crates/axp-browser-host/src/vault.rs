@@ -201,6 +201,33 @@ impl CredentialVault {
         Ok(ids)
     }
 
+    /// List `(profile_id, origin, entry_id)` metadata without decrypting any secrets.
+    pub fn list_all_entry_meta(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<Vec<(String, String, String)>, HostError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|err| HostError::Storage(format!("begin vault read txn: {err}")))?;
+        let table = read_txn
+            .open_table(VAULT_TABLE)
+            .map_err(|err| HostError::Storage(format!("open vault table: {err}")))?;
+        let mut out = Vec::new();
+        for entry in table
+            .iter()
+            .map_err(|err| HostError::Storage(format!("iterate vault entries: {err}")))?
+        {
+            let (key, _) =
+                entry.map_err(|err| HostError::Storage(format!("read vault entry key: {err}")))?;
+            let (p, o, id) = key.value();
+            if profile_id.is_none_or(|filter| filter == p) {
+                out.push((p.to_owned(), o.to_owned(), id.to_owned()));
+            }
+        }
+        Ok(out)
+    }
+
     /// Delete a single credential entry. Returns `true` if the entry existed.
     pub fn delete(
         &self,

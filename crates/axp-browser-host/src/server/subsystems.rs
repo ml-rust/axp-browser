@@ -11,7 +11,7 @@ use axp_browser_ext::ExtensionBroker;
 #[cfg(feature = "ai")]
 use axp_browser_proto::AiMode;
 #[cfg(feature = "sync")]
-use axp_browser_sync::{LocalDirBackend, MasterSyncKey, SYNC_KEY_LEN, SyncEngine};
+use axp_browser_sync::{LocalDirBackend, MasterSyncKey, SYNC_KEY_LEN, SyncEngine, SyncMode};
 use zeroize::Zeroizing;
 
 use crate::backend_router::EngineBackendRouter;
@@ -238,6 +238,28 @@ impl HostSubsystems {
             .map_err(|_| HostError::Server("sync lock poisoned".to_owned()))?;
         *guard = engine;
         Ok(())
+    }
+
+    /// Initialize and attach a local-directory [`SyncEngine`] using the keyring sync root key.
+    #[cfg(feature = "sync")]
+    pub fn attach_local_dir_sync(
+        &self,
+        sync_dir: &Path,
+        profile_id: &str,
+        device_id: &str,
+    ) -> Result<(), HostError> {
+        let master_key = self.load_or_create_sync_root_key(profile_id)?;
+        let backend = LocalDirBackend::new(sync_dir)
+            .map_err(|err| HostError::Storage(format!("open local sync dir: {err}")))?;
+        let engine = SyncEngine::new(
+            SyncMode::Enabled,
+            &master_key,
+            profile_id,
+            device_id,
+            backend,
+        )
+        .map_err(|err| HostError::Server(format!("init sync engine: {err}")))?;
+        self.set_sync_engine(Some(engine))
     }
 
     /// Replace the active [`EngineBackendRouter`].

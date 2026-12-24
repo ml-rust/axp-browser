@@ -17,6 +17,7 @@ use crate::error::HostError;
 use crate::profile_registry::validate_profile_id_or_ephemeral;
 
 pub(crate) const COOKIES_URI: &str = "state://browser/cookies";
+pub(crate) const CREDENTIALS_URI: &str = "state://browser/credentials";
 const HISTORY_URI: &str = "state://browser/history";
 const SESSION_URI: &str = "state://browser/session";
 
@@ -150,7 +151,7 @@ fn normalize_http_origin(raw: &str) -> Result<String, HostError> {
 }
 
 impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
-    fn resolve_profile(&self, profile_id: Option<&str>) -> Result<String, HostError> {
+    pub(super) fn resolve_profile(&self, profile_id: Option<&str>) -> Result<String, HostError> {
         let profile = profile_id
             .unwrap_or_else(|| self.state.default_profile_id())
             .to_owned();
@@ -361,6 +362,27 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         })
     }
 
+    /// List non-secret credential metadata across origins without decrypting passwords.
+    pub fn list_credentials(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<Vec<CredentialAccountMeta>, HostError> {
+        let vault = self
+            .state
+            .subsystems()
+            .vault()?
+            .ok_or_else(|| HostError::Unauthorized("credential vault is locked".to_owned()))?;
+        let rows = vault.list_all_entry_meta(profile_id)?;
+        Ok(rows
+            .into_iter()
+            .map(|(profile_id, origin, id)| CredentialAccountMeta {
+                id,
+                origin,
+                profile_id,
+            })
+            .collect())
+    }
+
     /// List credential metadata from [`crate::CredentialVault`] without decrypting secrets.
     pub fn list_credential_accounts(
         &self,
@@ -433,6 +455,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             .ok_or_else(|| HostError::Unauthorized("credential vault is locked".to_owned()))?;
         vault.put(&profile, &norm_origin, entry_id, username, password)?;
         let rev = self.state.next_rev();
+        self.state.notify_state_changed(CREDENTIALS_URI, rev);
         self.state.notify_state_changed(SESSION_URI, rev);
         self.record_idempotency(opts, digest, &meta)?;
         Ok(meta)
@@ -474,6 +497,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         let deleted = vault.delete(&profile, &norm_origin, entry_id)?;
         let revision = if deleted {
             let rev = self.state.next_rev();
+            self.state.notify_state_changed(CREDENTIALS_URI, rev);
             self.state.notify_state_changed(SESSION_URI, rev);
             rev
         } else {

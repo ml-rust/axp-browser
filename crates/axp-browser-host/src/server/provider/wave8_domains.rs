@@ -89,8 +89,12 @@ fn register_prompts<A: EngineAdapter + 'static>(
     let schema = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["list", "allow", "allow_once", "deny", "dismiss"] },
+            "action": { "type": "string", "enum": ["list", "queue", "allow", "allow_once", "deny", "dismiss"] },
             "request_id": { "type": "string", "minLength": 1 },
+            "origin": { "type": "string", "minLength": 1 },
+            "kind": { "type": "string", "enum": ["camera", "microphone", "notifications", "java_script", "clipboard_read", "clipboard_write", "geolocation", "autoplay", "web_authn", "local_network"] },
+            "tab_id": { "type": "integer", "minimum": 1 },
+            "profile_id": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" },
             "expected_revision": { "type": "integer", "minimum": 0 },
             "idempotency_key": { "type": "string", "minLength": 1 }
@@ -100,8 +104,8 @@ fn register_prompts<A: EngineAdapter + 'static>(
     });
     builder.capability_with_meta(
         BROWSER_PROMPTS,
-        "List, allow, deny, or dismiss in-flight human permission prompts.",
-        "browser.prompts(action, request_id?, dry_run?, expected_revision?, idempotency_key?): object",
+        "List, queue, allow, deny, or dismiss in-flight human permission prompts.",
+        "browser.prompts(action, request_id?, origin?, kind?, tab_id?, profile_id?, dry_run?, expected_revision?, idempotency_key?): object",
         schema,
         None,
         Some(mutating_ann()),
@@ -211,6 +215,29 @@ async fn handle_prompts<A: EngineAdapter + 'static>(
         "list" => {
             let prompts = svc.list_permission_prompts().map_err(map_host_err)?;
             json!({ "prompts": prompts, "total_count": prompts.len() })
+        }
+        "queue" => {
+            let origin = require_str(params, "origin")?;
+            let request_id = optional_str(params, "request_id")?;
+            let tab_id = optional_u64(params, "tab_id")?.unwrap_or(1);
+            let profile_id = optional_str(params, "profile_id")?;
+            let kind = match optional_str(params, "kind")? {
+                Some(raw) => serde_json::from_value(json!(raw)).map_err(|err| {
+                    invalid_params(format!("invalid permission kind `{raw}`: {err}"))
+                })?,
+                None => axp_browser_proto::PermissionKind::Geolocation,
+            };
+            let summary = svc
+                .queue_permission_prompt(
+                    request_id,
+                    tab_id,
+                    profile_id,
+                    origin,
+                    kind,
+                    &exec_opts(params)?,
+                )
+                .map_err(map_host_err)?;
+            serde_json::to_value(summary).map_err(|err| invalid_params(err.to_string()))?
         }
         "allow" | "allow_once" | "deny" | "dismiss" => {
             let request_id = require_str(params, "request_id")?;

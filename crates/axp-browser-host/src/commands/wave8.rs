@@ -13,6 +13,8 @@ use crate::commands::envelope::{ActorContext, BrowserCommandService, ExecOptions
 use crate::error::HostError;
 use crate::geolocation::PendingPermissionSummary;
 
+/// Canonical state URI exposing live permission prompt queue and resolution counts.
+pub(crate) const PROMPTS_URI: &str = "state://browser/prompts";
 /// Canonical state URI exposing live sync engine status.
 pub(crate) const SYNC_URI: &str = "state://browser/sync";
 /// Canonical state URI exposing live crash store and action receipt recovery status.
@@ -166,6 +168,34 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
         self.state.permission_prompts().list_pending()
     }
 
+    /// Enqueue a pending permission prompt without granting any permission.
+    pub fn queue_permission_prompt(
+        &self,
+        request_id: Option<&str>,
+        tab_id: u64,
+        profile_id: Option<&str>,
+        origin: &str,
+        kind: axp_browser_proto::PermissionKind,
+        opts: &ExecOptions,
+    ) -> Result<PendingPermissionSummary, HostError> {
+        self.check_expected_revision(opts)?;
+        let profile = self.resolve_profile(profile_id)?;
+        let summary = self.state.permission_prompts().enqueue_prompt(
+            request_id,
+            crate::geolocation::PermissionRequestParams {
+                tab_id,
+                profile_id: profile,
+                top_site: origin.to_owned(),
+                origin: origin.to_owned(),
+                kind,
+                is_agent_controlled: false,
+            },
+        )?;
+        let rev = self.state.next_rev();
+        self.state.notify_state_changed(PROMPTS_URI, rev);
+        Ok(summary)
+    }
+
     /// Resolve or dismiss an in-flight human-plane permission prompt.
     ///
     /// Non-human actors (including [`ActorContext::Agent`]) cannot approve prompts
@@ -226,7 +256,10 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
                 .respond_once(request_id, is_allow)?
         };
         let revision = if resolved {
-            self.state.next_rev()
+            self.state.domain_revs.record_prompt_resolved();
+            let rev = self.state.next_rev();
+            self.state.notify_state_changed(PROMPTS_URI, rev);
+            rev
         } else {
             self.state.revision()
         };
@@ -330,14 +363,16 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
             let segment = engine
                 .push_delta(unix_now_ms())
                 .map_err(|err| HostError::Server(err.to_string()))?;
+            let rev = self.state.next_rev();
             let result = SyncPushResult {
                 segment_seq: segment.segment_seq,
                 profile_id: segment.profile_id,
                 device_id: segment.device_id,
-                revision: self.state.next_rev(),
+                revision: rev,
                 dry_run: false,
             };
             drop(guard);
+            self.state.notify_state_changed(SYNC_URI, rev);
             self.record_idempotency(opts, digest, &result)?;
             Ok(result)
         }
@@ -386,12 +421,14 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
                 .map_err(|err| HostError::Server(err.to_string()))?;
             let local_seq = engine.checkpoint().local_seq;
             drop(guard);
+            let rev = self.state.next_rev();
             let result = SyncPullResult {
                 merged_segments,
                 local_seq,
-                revision: self.state.next_rev(),
+                revision: rev,
                 dry_run: false,
             };
+            self.state.notify_state_changed(SYNC_URI, rev);
             self.record_idempotency(opts, digest, &result)?;
             Ok(result)
         }
@@ -531,9 +568,12 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
         }
         let existing = self.state.crash_store().list()?;
         self.state.crash_store().clear()?;
+        self.state.domain_revs.record_recovery_clear();
+        let rev = self.state.next_rev();
+        self.state.notify_state_changed(RECOVERY_URI, rev);
         let result = ClearCrashesResult {
             cleared_count: existing.len(),
-            revision: self.state.next_rev(),
+            revision: rev,
             dry_run: false,
         };
         self.record_idempotency(opts, digest, &result)?;

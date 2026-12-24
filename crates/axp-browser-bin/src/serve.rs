@@ -434,7 +434,9 @@ async fn serve_in_process(
             }
         };
     seed_default_agent_grants(&server_state, &profile, mcp_edge);
-    if let Err(err) = attach_credential_vault(&server_state, layout.as_ref(), &profile) {
+    if let Err(err) = attach_credential_vault(&server_state, layout.as_ref(), &profile)
+        .and_then(|()| attach_sync_engine(&server_state, layout.as_ref(), &profile))
+    {
         renderer_task.abort();
         let _ = renderer_task.await;
         return Err(err);
@@ -541,6 +543,7 @@ async fn serve_multiprocess(
             .map_err(|err| err.to_string())?;
     seed_default_agent_grants(&server_state, &profile, mcp_edge);
     attach_credential_vault(&server_state, layout.as_ref(), &profile)?;
+    attach_sync_engine(&server_state, layout.as_ref(), &profile)?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let sideband = start_sideband_server(
@@ -623,6 +626,31 @@ fn attach_credential_vault<A: axp_browser_host::EngineAdapter + 'static>(
         .subsystems()
         .set_vault(Some(vault))
         .map_err(|err| format!("failed to attach credential vault: {err}"))
+}
+
+#[cfg(feature = "sync")]
+fn attach_sync_engine<A: axp_browser_host::EngineAdapter + 'static>(
+    server_state: &axp_browser_host::BrowserServerState<A>,
+    layout: Option<&ProfileStorageLayout>,
+    profile: &str,
+) -> Result<(), String> {
+    let Some(profile_layout) = layout else {
+        return Ok(());
+    };
+    let sync_dir = profile_layout.profile_dir.join("sync-local");
+    server_state
+        .subsystems()
+        .attach_local_dir_sync(&sync_dir, profile, "host")
+        .map_err(|err| format!("failed to attach local-dir sync engine: {err}"))
+}
+
+#[cfg(not(feature = "sync"))]
+fn attach_sync_engine<A: axp_browser_host::EngineAdapter + 'static>(
+    _server_state: &axp_browser_host::BrowserServerState<A>,
+    _layout: Option<&ProfileStorageLayout>,
+    _profile: &str,
+) -> Result<(), String> {
+    Ok(())
 }
 
 async fn wait_for_shutdown(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {

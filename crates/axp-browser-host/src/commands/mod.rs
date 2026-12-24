@@ -34,7 +34,7 @@ pub use idempotency::{COMMAND_IDEMPOTENCY_CAPACITY, CommandIdempotencyStore};
 pub(crate) use navigation::NavKind;
 pub use permissions::PermissionSummary;
 pub use presentation::{AttachPresentationResult, DetachPresentationResult, PresentationMode};
-pub(crate) use privacy_creds::COOKIES_URI;
+pub(crate) use privacy_creds::{COOKIES_URI, CREDENTIALS_URI};
 pub use profiles::ProfileSummary;
 pub use registry::{
     AuthorityKind, ExposureClass, OPERATION_REGISTRY, OperationSpec, find_operation_spec,
@@ -45,5 +45,5 @@ pub use wave8::{
     AiStatusSummary, AiSummaryResult, ClearCrashesResult, PromptResolution, PromptResponseResult,
     ReceiptsInspection, SyncPullResult, SyncPushResult, SyncStatusSummary,
 };
-pub(crate) use wave8::{RECOVERY_URI, SYNC_URI};
+pub(crate) use wave8::{PROMPTS_URI, RECOVERY_URI, SYNC_URI};
 pub use windows::{CloseWindowResult, DEFAULT_WINDOW_ID, WindowRecord};
