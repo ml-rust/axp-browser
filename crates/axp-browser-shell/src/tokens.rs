@@ -119,6 +119,24 @@ pub struct ThemeTokens {
     pub hover: [u8; 4],
     /// Content canvas and input field background.
     pub canvas: [u8; 4],
+    /// Translucent elevated surface background for floating cards and popovers.
+    pub surface_elevated: [u8; 4],
+    /// Subtle hairline border and divider stroke.
+    pub border_hairline: [u8; 4],
+    /// Top-edge inner specular highlight for elevated chrome surfaces.
+    pub inner_highlight: [u8; 4],
+    /// High-contrast keyboard focus ring accent color.
+    pub focus_ring: [u8; 4],
+    /// Low-opacity accent tint used for subtle selected and focus fills.
+    pub accent_subtle: [u8; 4],
+    /// Backdrop scrim drawn behind modal dialogs and sheets.
+    pub scrim: [u8; 4],
+    /// Semantic error and destructive action foreground color.
+    pub danger: [u8; 4],
+    /// Semantic warning foreground color.
+    pub warning: [u8; 4],
+    /// Semantic success foreground color.
+    pub success: [u8; 4],
 }
 
 /// Exact light theme tokens from `Tokens.json`.
@@ -130,6 +148,15 @@ pub const LIGHT_TOKENS: ThemeTokens = ThemeTokens {
     separator: [0xd2, 0xdd, 0xdf, 0xff],
     hover: [0xda, 0xe5, 0xe7, 0xff],
     canvas: [0xfb, 0xfc, 0xfc, 0xff],
+    surface_elevated: [0xff, 0xff, 0xff, 0xf0],
+    border_hairline: [0x14, 0x2c, 0x32, 0x1a],
+    inner_highlight: [0xff, 0xff, 0xff, 0xbf],
+    focus_ring: [0x0f, 0x6b, 0x75, 0xff],
+    accent_subtle: [0x0f, 0x6b, 0x75, 0x1f],
+    scrim: [0x0f, 0x17, 0x1c, 0x2e],
+    danger: [0xc4, 0x2b, 0x1c, 0xff],
+    warning: [0x9a, 0x67, 0x00, 0xff],
+    success: [0x1a, 0x7f, 0x37, 0xff],
 };
 
 /// Exact dark theme tokens from `Tokens.json`.
@@ -141,6 +168,15 @@ pub const DARK_TOKENS: ThemeTokens = ThemeTokens {
     separator: [0x35, 0x42, 0x4c, 0xff],
     hover: [0x2a, 0x35, 0x3e, 0xff],
     canvas: [0x1b, 0x23, 0x2a, 0xff],
+    surface_elevated: [0x1e, 0x26, 0x2d, 0xf0],
+    border_hairline: [0xf2, 0xf5, 0xf6, 0x18],
+    inner_highlight: [0xff, 0xff, 0xff, 0x12],
+    focus_ring: [0x4f, 0xd1, 0xde, 0xff],
+    accent_subtle: [0x4f, 0xd1, 0xde, 0x24],
+    scrim: [0x00, 0x00, 0x00, 0x52],
+    danger: [0xff, 0x7b, 0x72, 0xff],
+    warning: [0xe3, 0xb3, 0x41, 0xff],
+    success: [0x3f, 0xb9, 0x50, 0xff],
 };
 
 /// Resolve the semantic [`ThemeTokens`] palette for a [`ThemeMode`].
@@ -150,6 +186,51 @@ pub fn tokens_for_theme(theme: ThemeMode) -> ThemeTokens {
         ThemeMode::Light => LIGHT_TOKENS,
         ThemeMode::Dark | ThemeMode::System => DARK_TOKENS,
     }
+}
+
+fn srgb_to_linear(channel: f64) -> f64 {
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(rgb: [f64; 3]) -> f64 {
+    0.2126 * srgb_to_linear(rgb[0])
+        + 0.7152 * srgb_to_linear(rgb[1])
+        + 0.0722 * srgb_to_linear(rgb[2])
+}
+
+/// Compute the WCAG 2.1 contrast ratio between foreground `fg` and opaque background `bg`.
+///
+/// When `fg[3] < 255`, `fg` is alpha-composited over `bg` in sRGB before luminance is computed.
+#[must_use]
+pub fn wcag_contrast_ratio(fg: [u8; 4], bg: [u8; 4]) -> f64 {
+    let bg_rgb = [
+        f64::from(bg[0]) / 255.0,
+        f64::from(bg[1]) / 255.0,
+        f64::from(bg[2]) / 255.0,
+    ];
+    let fg_rgb = if fg[3] < 255 {
+        let a = f64::from(fg[3]) / 255.0;
+        let inv = 1.0 - a;
+        [
+            (f64::from(fg[0]) / 255.0) * a + bg_rgb[0] * inv,
+            (f64::from(fg[1]) / 255.0) * a + bg_rgb[1] * inv,
+            (f64::from(fg[2]) / 255.0) * a + bg_rgb[2] * inv,
+        ]
+    } else {
+        [
+            f64::from(fg[0]) / 255.0,
+            f64::from(fg[1]) / 255.0,
+            f64::from(fg[2]) / 255.0,
+        ]
+    };
+    let l1 = relative_luminance(fg_rgb);
+    let l2 = relative_luminance(bg_rgb);
+    let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (lighter + 0.05) / (darker + 0.05)
 }
 
 /// Derive 1-2 uppercase initials from a profile display name.
@@ -230,4 +311,41 @@ pub struct ProfileSwitcherState {
     pub query: String,
     /// Zero-based index of the first visible profile row.
     pub scroll_offset: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DARK_TOKENS, LIGHT_TOKENS, ThemeTokens, wcag_contrast_ratio};
+
+    fn assert_palette_contrast(label: &str, tokens: ThemeTokens) {
+        let ink_65 = [tokens.ink[0], tokens.ink[1], tokens.ink[2], 166];
+        let cases = [
+            ("ink vs canvas", tokens.ink, tokens.canvas, 7.0),
+            ("ink vs panel", tokens.ink, tokens.panel, 7.0),
+            ("secondary vs panel", tokens.secondary, tokens.panel, 4.5),
+            ("secondary vs shell", tokens.secondary, tokens.shell, 4.5),
+            ("ink@65% vs panel", ink_65, tokens.panel, 4.5),
+            ("focus_ring vs panel", tokens.focus_ring, tokens.panel, 3.0),
+            ("danger vs panel", tokens.danger, tokens.panel, 4.5),
+            ("warning vs panel", tokens.warning, tokens.panel, 4.5),
+            ("success vs panel", tokens.success, tokens.panel, 4.5),
+        ];
+        for (name, fg, bg, min_ratio) in cases {
+            let ratio = wcag_contrast_ratio(fg, bg);
+            assert!(
+                ratio >= min_ratio,
+                "{label}: {name} contrast {ratio:.2} < {min_ratio:.1}"
+            );
+        }
+    }
+
+    #[test]
+    fn light_tokens_meet_wcag_contrast_thresholds() {
+        assert_palette_contrast("LIGHT_TOKENS", LIGHT_TOKENS);
+    }
+
+    #[test]
+    fn dark_tokens_meet_wcag_contrast_thresholds() {
+        assert_palette_contrast("DARK_TOKENS", DARK_TOKENS);
+    }
 }
