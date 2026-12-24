@@ -1566,9 +1566,6 @@ async fn frame_isolation_u_n_a_in_b_in_a_across_site_processes() {
 }
 
 async fn run_u_n_a_in_b_in_a() {
-    use axp_browser_host::{OopifProcessPoolBridge, spawn_renderer_child};
-    use axp_browser_net::CookieJar;
-
     let u_n_html = r#"<!doctype html><title>TOP</title><body><script>
 var topv='T';localStorage.setItem('k','TOPLS');var o=[];function D(x){if(document.getElementById('done'))return;var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p)}
 onmessage=function(e){o.push(e.origin+' '+e.data);if(o.length>=3)setTimeout(()=>D(o.join('\n')),200)};var f=document.createElement('iframe');f.src='http://localhost:{PORT_B}/u_n2.html';document.body.appendChild(f);setTimeout(()=>D('TIMEOUT\n'+o.join('\n')),6000);
@@ -1646,6 +1643,18 @@ var r='IN top.title='+t(()=>top.document.title)+' topv='+t(()=>top.topv)+' paren
     ))
     .await;
 
+    let res = check_u_n_a_in_b_in_a_process_placement(&origin_a).await;
+    assert!(res.is_ok(), "process placement check failed: {res:?}");
+    srv_a.abort();
+    srv_b.abort();
+}
+
+async fn check_u_n_a_in_b_in_a_process_placement(
+    origin_a: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axp_browser_host::{OopifProcessPoolBridge, spawn_renderer_child};
+    use axp_browser_net::CookieJar;
+
     // Verify process placement directly with a real multi-process OopifProcessPoolBridge:
     // u_n2.html runs in a separate localhost PID; u_n3.html runs in TOP's 127.0.0.1 PID.
     let config = test_child_renderer_config();
@@ -1656,14 +1665,12 @@ var r='IN top.title='+t(()=>top.document.title)+' topv='+t(()=>top.topv)+' paren
         cookie_jar,
         None,
     ));
-    let (adapter, mut parent_child) = spawn_renderer_child(&config)
-        .await
-        .expect("spawn parent renderer-child");
+    let (adapter, mut parent_child) = spawn_renderer_child(&config).await?;
     let adapter = adapter.with_oopif_bridge(Arc::clone(&bridge));
     let parent_pid = parent_child.pid();
 
     let top_url = format!("{origin_a}/u_n.html");
-    let nav = adapter.open_url(1, &top_url).await.expect("open u_n.html");
+    let nav = adapter.open_url(1, &top_url).await?;
     let fid = nav.frame_id;
     let _ = bridge
         .register_parent_frame(1, fid, &top_url, parent_pid)
@@ -1691,8 +1698,7 @@ var r='IN top.title='+t(()=>top.document.title)+' topv='+t(()=>top.topv)+' paren
 
     bridge.terminate_all().await;
     let _ = parent_child.kill_now();
-    srv_a.abort();
-    srv_b.abort();
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1830,8 +1836,12 @@ setTimeout(function() {{
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn frame_isolation_oopif_spawn_failure_shows_error_doc_and_never_runs_in_parent() {
+async fn spawn_oopif_fail_closed_servers() -> (
+    Arc<std::sync::atomic::AtomicUsize>,
+    String,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let child_script_hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = Arc::clone(&child_script_hits);
@@ -1872,6 +1882,14 @@ setTimeout(function() {{
         )
     })
     .await;
+    (child_script_hits, origin_a, srv_a, srv_b)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_oopif_spawn_failure_shows_error_doc_and_never_runs_in_parent() {
+    use std::sync::atomic::Ordering;
+    let (child_script_hits, origin_a, srv_a, srv_b) = spawn_oopif_fail_closed_servers().await;
 
     let (host_tx, renderer_tx) = FramedTransport::pair().expect("pair");
     let mut renderer = CoreRenderer::new();
@@ -1964,8 +1982,45 @@ fn proc_status_value(status: &str, key: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn frame_isolation_sandboxed_site_process_proc_status_layers() {
+type ProcSecurityLayers = (String, String, String, String, Vec<(&'static str, bool)>);
+
+#[cfg(target_os = "linux")]
+fn read_proc_security_layers(child_pid: u32) -> Result<ProcSecurityLayers, std::io::Error> {
+    let status = std::fs::read_to_string(format!("/proc/{child_pid}/status"))?;
+    let no_new_privs = proc_status_value(&status, "NoNewPrivs").unwrap_or_default();
+    let seccomp = proc_status_value(&status, "Seccomp").unwrap_or_default();
+    let seccomp_filters = proc_status_value(&status, "Seccomp_filters").unwrap_or_default();
+    let cap_prm = proc_status_value(&status, "CapPrm").unwrap_or_default();
+    let cap_eff = proc_status_value(&status, "CapEff").unwrap_or_default();
+    let uid = proc_status_value(&status, "Uid").unwrap_or_default();
+    let gid = proc_status_value(&status, "Gid").unwrap_or_default();
+
+    eprintln!("=== /proc/{child_pid}/status security layers ===");
+    eprintln!("NoNewPrivs: {no_new_privs}");
+    eprintln!("Seccomp: {seccomp}");
+    eprintln!("Seccomp_filters: {seccomp_filters}");
+    eprintln!("CapPrm: {cap_prm}");
+    eprintln!("CapEff: {cap_eff}");
+    eprintln!("Uid: {uid}");
+    eprintln!("Gid: {gid}");
+
+    let mut ns_diffs = Vec::new();
+    for ns in ["user", "mnt", "net"] {
+        let parent_ns = std::fs::read_link(format!("/proc/self/ns/{ns}")).ok();
+        let child_ns = std::fs::read_link(format!("/proc/{child_pid}/ns/{ns}")).ok();
+        let differs = parent_ns.is_some() && child_ns.is_some() && parent_ns != child_ns;
+        eprintln!("ns/{ns}: parent={parent_ns:?} child={child_ns:?} differs={differs}");
+        ns_diffs.push((ns, differs));
+    }
+    Ok((no_new_privs, seccomp, seccomp_filters, cap_eff, ns_diffs))
+}
+
+#[cfg(target_os = "linux")]
+async fn spawn_sandbox_layers_servers() -> (
+    String,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+) {
     let (_origin_b, port_b, srv_b) = spawn_http_router_headers(move |_path, _req| {
         (
             "200 OK".to_owned(),
@@ -1992,6 +2047,13 @@ window.addEventListener('message', function(e) {{
         )
     })
     .await;
+    (origin_a, srv_a, srv_b)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn frame_isolation_sandboxed_site_process_proc_status_layers() {
+    let (origin_a, srv_a, srv_b) = spawn_sandbox_layers_servers().await;
 
     let (host_tx, renderer_tx) = FramedTransport::pair().expect("pair");
     let mut renderer = CoreRenderer::new();
@@ -2063,33 +2125,8 @@ window.addEventListener('message', function(e) {{
         "child must be a separate process"
     );
 
-    let status = std::fs::read_to_string(format!("/proc/{child_pid}/status"))
-        .unwrap_or_else(|e| panic!("failed to read /proc/{child_pid}/status: {e}"));
-    let no_new_privs = proc_status_value(&status, "NoNewPrivs").unwrap_or_default();
-    let seccomp = proc_status_value(&status, "Seccomp").unwrap_or_default();
-    let seccomp_filters = proc_status_value(&status, "Seccomp_filters").unwrap_or_default();
-    let cap_prm = proc_status_value(&status, "CapPrm").unwrap_or_default();
-    let cap_eff = proc_status_value(&status, "CapEff").unwrap_or_default();
-    let uid = proc_status_value(&status, "Uid").unwrap_or_default();
-    let gid = proc_status_value(&status, "Gid").unwrap_or_default();
-
-    eprintln!("=== /proc/{child_pid}/status security layers ===");
-    eprintln!("NoNewPrivs: {no_new_privs}");
-    eprintln!("Seccomp: {seccomp}");
-    eprintln!("Seccomp_filters: {seccomp_filters}");
-    eprintln!("CapPrm: {cap_prm}");
-    eprintln!("CapEff: {cap_eff}");
-    eprintln!("Uid: {uid}");
-    eprintln!("Gid: {gid}");
-
-    let mut ns_diffs = Vec::new();
-    for ns in ["user", "mnt", "net"] {
-        let parent_ns = std::fs::read_link(format!("/proc/self/ns/{ns}")).ok();
-        let child_ns = std::fs::read_link(format!("/proc/{child_pid}/ns/{ns}")).ok();
-        let differs = parent_ns.is_some() && child_ns.is_some() && parent_ns != child_ns;
-        eprintln!("ns/{ns}: parent={parent_ns:?} child={child_ns:?} differs={differs}");
-        ns_diffs.push((ns, differs));
-    }
+    let (no_new_privs, seccomp, seccomp_filters, cap_eff, ns_diffs) =
+        read_proc_security_layers(child_pid).expect("read /proc status");
 
     bridge.terminate_all().await;
     let _ = shutdown_tx.send(true);
@@ -2116,23 +2153,23 @@ window.addEventListener('message', function(e) {{
 }
 
 #[cfg(unix)]
-async fn run_shared_profile_session(
+async fn build_shared_profile_state(
     cookies_path: &std::path::Path,
     webstorage_path: &std::path::Path,
     profile_id: &str,
-    visit_b_first: bool,
-    origin_a: &str,
-    port_b: u16,
-) -> String {
+) -> Result<
+    (
+        Arc<BrowserServerState<SocketPairAdapter>>,
+        Arc<axp_browser_host::OopifProcessPoolBridge>,
+        tokio::task::JoinHandle<()>,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let jar = Arc::new(std::sync::Mutex::new(
-        axp_browser_net::CookieJar::open_persistent(cookies_path, profile_id)
-            .expect("open persistent cookie jar"),
+        axp_browser_net::CookieJar::open_persistent(cookies_path, profile_id)?,
     ));
-    let web_storage = Arc::new(
-        axp_browser_net::PartitionedStorage::open(webstorage_path)
-            .expect("open persistent web storage"),
-    );
-    let (host_tx, renderer_tx) = FramedTransport::pair().expect("pair");
+    let web_storage = Arc::new(axp_browser_net::PartitionedStorage::open(webstorage_path)?);
+    let (host_tx, renderer_tx) = FramedTransport::pair()?;
     let mut renderer = CoreRenderer::new();
     let renderer_task = tokio::spawn(async move {
         let _ = renderer
@@ -2164,22 +2201,32 @@ async fn run_shared_profile_session(
             None,
             false,
         )
-        .await
-        .expect("connect")
+        .await?
         .with_profile_id(profile_id)
         .with_web_storage(web_storage)
         .with_oopif_bridge(Arc::clone(&bridge)),
     );
-    let state = Arc::new(
-        BrowserServerState::with_options(
-            adapter,
-            BrowserServerOptions {
-                default_profile_id: profile_id.to_owned(),
-                ..BrowserServerOptions::default()
-            },
-        )
-        .expect("state"),
-    );
+    let state = Arc::new(BrowserServerState::with_options(
+        adapter,
+        BrowserServerOptions {
+            default_profile_id: profile_id.to_owned(),
+            ..BrowserServerOptions::default()
+        },
+    )?);
+    Ok((state, bridge, renderer_task))
+}
+
+#[cfg(unix)]
+async fn run_shared_profile_session(
+    cookies_path: &std::path::Path,
+    webstorage_path: &std::path::Path,
+    profile_id: &str,
+    visit_b_first: bool,
+    origin_a: &str,
+    port_b: u16,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let (state, bridge, renderer_task) =
+        build_shared_profile_state(cookies_path, webstorage_path, profile_id).await?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let loop_task = spawn_headless_live_loop(Arc::clone(&state), shutdown_rx);
 
@@ -2193,8 +2240,7 @@ async fn run_shared_profile_session(
                 &format!("http://localhost:{port_b}/set_cookie.html"),
                 &ExecOptions::default(),
             )
-            .await
-            .expect("create_tab site B");
+            .await?;
         let _ = state
             .adapter()
             .query_selector_text(tab_b.frame_id, "#set")
@@ -2214,8 +2260,7 @@ async fn run_shared_profile_session(
             &format!("{origin_a}/embed.html"),
             &ExecOptions::default(),
         )
-        .await
-        .expect("create_tab site A");
+        .await?;
     let fid = tab_a.frame_id;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut done_text = String::new();
@@ -2236,7 +2281,7 @@ async fn run_shared_profile_session(
     renderer_task.abort();
     drop(state);
     drop(bridge);
-    done_text
+    Ok(done_text)
 }
 
 #[cfg(unix)]
@@ -2310,7 +2355,8 @@ window.addEventListener('message', function(e) {{
         &origin_a,
         port_b,
     )
-    .await;
+    .await
+    .expect("session 1");
     assert!(
         first.contains("from_top=yes"),
         "expected iframe to receive cookie from top-level site B visit, got: {first}"
@@ -2329,7 +2375,8 @@ window.addEventListener('message', function(e) {{
         &origin_a,
         port_b,
     )
-    .await;
+    .await
+    .expect("session 2");
     assert!(
         second.contains("from_top=yes"),
         "expected iframe cookie to survive restart, got: {second}"

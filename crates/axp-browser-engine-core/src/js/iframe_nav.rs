@@ -432,6 +432,34 @@ fn wrap_frame_fn_proxy(
     ))?))
 }
 
+fn frame_proxy_cross_origin_get(
+    vm: &mut Vm,
+    data: FrameProxyTarget,
+    target: JsValue,
+    key_val: JsValue,
+    key: &str,
+    receiver: JsValue,
+) -> EcmaResult<JsValue> {
+    if crate::js::cross_origin::is_cross_origin_silent_key(vm, key_val, key) {
+        return Ok(js_undef());
+    }
+    if !crate::js::cross_origin::is_allowed_cross_origin_window_key(vm, data.target_doc_id, key) {
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            data.target_doc_id,
+            key,
+        ));
+    }
+    let target_h = target.as_handle().unwrap_or(data.target_win);
+    crate::js::cross_origin::cross_origin_window_get_value(
+        vm,
+        data.target_doc_id,
+        target_h,
+        receiver,
+        key,
+    )
+}
+
 fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(data) = get_this_data::<FrameProxyTarget>(vm, this).copied() else {
         return Ok(js_undef());
@@ -440,28 +468,7 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let key = arg_str(vm, args, 1);
     let target = resolve_live_target_win(vm, data, arg(args, 0));
     if crate::js::cross_origin::is_cross_origin_target(vm, data.target_doc_id) {
-        if crate::js::cross_origin::is_cross_origin_silent_key(vm, key_val, &key) {
-            return Ok(js_undef());
-        }
-        if !crate::js::cross_origin::is_allowed_cross_origin_window_key(
-            vm,
-            data.target_doc_id,
-            &key,
-        ) {
-            return Err(crate::js::cross_origin::throw_cross_origin_security_error(
-                vm,
-                data.target_doc_id,
-                &key,
-            ));
-        }
-        let target_h = target.as_handle().unwrap_or(data.target_win);
-        return crate::js::cross_origin::cross_origin_window_get_value(
-            vm,
-            data.target_doc_id,
-            target_h,
-            arg(args, 2),
-            &key,
-        );
+        return frame_proxy_cross_origin_get(vm, data, target, key_val, &key, arg(args, 2));
     }
     if matches!(key.as_str(), "window" | "self" | "globalThis" | "frames") {
         let receiver = arg(args, 2);

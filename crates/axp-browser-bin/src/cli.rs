@@ -493,31 +493,6 @@ fn dispatch_capture(command: Command) -> ExitCode {
                 use_browser_headers,
             )
         }
-        Command::Screenshot {
-            url,
-            target,
-            full_page,
-            selector,
-            width,
-            height,
-            output,
-            allow_loopback,
-            allow_degraded_sandbox,
-            proxy,
-            browser_headers,
-        } => crate::screenshot::run_screenshot(
-            url,
-            target,
-            full_page,
-            selector,
-            width,
-            height,
-            output,
-            allow_loopback,
-            allow_degraded_sandbox,
-            proxy,
-            browser_headers,
-        ),
         Command::Attach {
             session,
             socket,
@@ -559,6 +534,38 @@ fn dispatch_capture(command: Command) -> ExitCode {
             send_key,
             send_text,
             click,
+        ),
+        Command::Screenshot { .. } | Command::BenchUrl { .. } => dispatch_render_cmd(command),
+        other => dispatch_media(other),
+    }
+}
+
+fn dispatch_render_cmd(command: Command) -> ExitCode {
+    match command {
+        Command::Screenshot {
+            url,
+            target,
+            full_page,
+            selector,
+            width,
+            height,
+            output,
+            allow_loopback,
+            allow_degraded_sandbox,
+            proxy,
+            browser_headers,
+        } => crate::screenshot::run_screenshot(
+            url,
+            target,
+            full_page,
+            selector,
+            width,
+            height,
+            output,
+            allow_loopback,
+            allow_degraded_sandbox,
+            proxy,
+            browser_headers,
         ),
         Command::BenchUrl {
             url,

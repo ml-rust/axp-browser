@@ -21,7 +21,8 @@ use super::frame_state::{
 use super::port_table::PortOwner;
 use crate::dom::SlabDom;
 use crate::js::{
-    ChildFrameDoc, FetchCacheMap, ImportMap, JsLimits, JsPendingFetch, JsRunOutcome, TurnState,
+    ChildFrameDoc, FetchCacheMap, ImportMap, JsLimits, JsPendingFetch, JsRunOutcome,
+    SerializedValue, TurnState,
 };
 
 const MAX_AGENT_MESSAGE_HOPS: usize = 16;
@@ -531,48 +532,19 @@ pub(super) fn drain_agent_messages(
                     payload,
                     transferred_port_ids,
                     transferred_port_peers,
-                } => {
-                    if let Some((
-                        target_owner,
-                        resolved_peer_id,
-                        msg_payload,
-                        msg_ports,
-                        msg_peers,
-                    )) = frame.port_table.enqueue_for_peer(
-                        port_id,
-                        peer_id,
-                        payload,
-                        transferred_port_ids,
-                        transferred_port_peers,
-                    ) {
-                        let forwarded = deliver_port_message_to_owner(
-                            frame,
-                            &target_owner,
-                            resolved_peer_id,
-                            msg_payload,
-                            msg_ports.clone(),
-                            msg_peers,
-                            limits,
-                            fetch_cache,
-                            local_storage,
-                            pending_fetch_meta,
-                            &mut queue,
-                        );
-                        if !msg_ports.is_empty() {
-                            complete_transferred_ports(
-                                frame,
-                                &msg_ports,
-                                &target_owner,
-                                &forwarded,
-                                limits,
-                                fetch_cache,
-                                local_storage,
-                                pending_fetch_meta,
-                                &mut queue,
-                            );
-                        }
-                    }
-                }
+                } => handle_port_message_msg(
+                    frame,
+                    port_id,
+                    peer_id,
+                    payload,
+                    transferred_port_ids,
+                    transferred_port_peers,
+                    limits,
+                    fetch_cache,
+                    local_storage,
+                    pending_fetch_meta,
+                    &mut queue,
+                ),
                 CrossAgentMessage::Navigate {
                     target_frame_id,
                     url,
@@ -604,6 +576,59 @@ pub(super) fn drain_agent_messages(
         }
     }
     storage_store.insert(top_key, std::mem::take(local_storage));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_port_message_msg(
+    frame: &mut FrameState,
+    port_id: u64,
+    peer_id: u64,
+    payload: SerializedValue,
+    transferred_port_ids: Vec<u64>,
+    transferred_port_peers: Vec<u64>,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage: &mut HashMap<String, String>,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+    queue: &mut Vec<CrossAgentMessage>,
+) {
+    let Some((target_owner, resolved_peer_id, msg_payload, msg_ports, msg_peers)) =
+        frame.port_table.enqueue_for_peer(
+            port_id,
+            peer_id,
+            payload,
+            transferred_port_ids,
+            transferred_port_peers,
+        )
+    else {
+        return;
+    };
+    let forwarded = deliver_port_message_to_owner(
+        frame,
+        &target_owner,
+        resolved_peer_id,
+        msg_payload,
+        msg_ports.clone(),
+        msg_peers,
+        limits,
+        fetch_cache,
+        local_storage,
+        pending_fetch_meta,
+        queue,
+    );
+    if !msg_ports.is_empty() {
+        complete_transferred_ports(
+            frame,
+            &msg_ports,
+            &target_owner,
+            &forwarded,
+            limits,
+            fetch_cache,
+            local_storage,
+            pending_fetch_meta,
+            queue,
+        );
+    }
 }
 
 fn handle_navigate_msg(

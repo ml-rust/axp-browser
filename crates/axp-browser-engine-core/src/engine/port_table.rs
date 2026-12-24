@@ -8,6 +8,9 @@ use crate::js::SerializedValue;
 /// Queued port message awaiting delivery after transfer completes.
 pub(crate) type QueuedPortMessage = (SerializedValue, Vec<u64>, Vec<u64>);
 
+/// Routed port message ready for delivery to its entangled peer owner.
+pub(crate) type RoutedPortMessage = (PortOwner, u64, SerializedValue, Vec<u64>, Vec<u64>);
+
 /// Agent currently owning a transferred or registered `MessagePort`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum PortOwner {
@@ -133,7 +136,7 @@ impl MessagePortTable {
         payload: SerializedValue,
         transferred_port_ids: Vec<u64>,
         transferred_port_peers: Vec<u64>,
-    ) -> Option<(PortOwner, u64, SerializedValue, Vec<u64>, Vec<u64>)> {
+    ) -> Option<RoutedPortMessage> {
         let peer_id = self
             .entries
             .get(&sender_port_id)

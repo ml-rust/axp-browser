@@ -178,6 +178,14 @@ pub(super) fn collect_oopif_rects(frame: &FrameState) -> Vec<WireOopifRect> {
 }
 
 impl CoreRenderer {
+    fn is_same_origin_grandchild(&self, child_frame_id: u64, top_frame_id: u64, url: &str) -> bool {
+        child_frame_id != top_frame_id
+            && self
+                .frames
+                .get(&top_frame_id)
+                .is_some_and(|top| normalized_origin(&top.url) == normalized_origin(url))
+    }
+
     /// Open a cross-site child `<iframe>` document with exact host-supplied frame tree,
     /// viewport size, and policy-filtered referrer from its first script turn.
     pub(super) fn open_child_frame(
@@ -197,12 +205,7 @@ impl CoreRenderer {
             html,
             local_storage_seed,
         } = args;
-        let same_origin_top = child_frame_id != top_frame_id
-            && self
-                .frames
-                .get(&top_frame_id)
-                .is_some_and(|top| normalized_origin(&top.url) == normalized_origin(&url));
-        if same_origin_top {
+        if self.is_same_origin_grandchild(child_frame_id, top_frame_id, &url) {
             return self.open_same_origin_grandchild_in_top(
                 tab_id,
                 child_frame_id,
@@ -275,6 +278,28 @@ impl CoreRenderer {
             init,
             self.allow_jit,
         );
+        self.insert_and_finish_child_frame(
+            tab_id,
+            child_frame_id,
+            origin_id,
+            url,
+            frame,
+            subresources,
+            local_storage_writes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_and_finish_child_frame(
+        &mut self,
+        tab_id: u64,
+        child_frame_id: u64,
+        origin_id: u64,
+        url: String,
+        frame: FrameState,
+        subresources: Vec<axp_browser_ipc::WireSubresourceHint>,
+        local_storage_writes: Vec<(String, Option<String>)>,
+    ) -> Result<RendererToHost, CoreEngineError> {
         self.frames.insert(child_frame_id, frame);
         self.last_active_frame_id = Some(child_frame_id);
         let outbound = self

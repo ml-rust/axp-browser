@@ -1153,6 +1153,6 @@ mod tests {
             state.process_queued_counts.get(&parent1_slot).copied(),
             Some(MAX_QUEUED_MESSAGES_PER_PROCESS)
         );
-        assert!(state.port_queues.get(&p2).is_none());
+        assert!(!state.port_queues.contains_key(&p2));
     }
 }
