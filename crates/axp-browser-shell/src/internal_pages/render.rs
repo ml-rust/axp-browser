@@ -16,6 +16,7 @@ use crate::model::ShellState;
 use super::actions::InternalHitTarget;
 use super::library_pages::{LIBRARY_ROUTES, build_library_page_scene};
 use super::managers::build_manager_scene;
+use super::onboarding::{ONBOARDING_ROUTES, build_onboarding_scene, paint_onboarding_card};
 use super::privacy_panel::build_privacy_panel;
 use super::settings_pages::build_settings_route_scene;
 use super::settings_specs::SETTINGS_ROUTES;
@@ -85,6 +86,16 @@ pub(crate) fn render_internal_page(
             scene = build_settings_route_scene(route_id, state, "", 0, content_rect, palette);
         } else if LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id) {
             scene = build_library_page_scene(route_id, state, "", 0, content_rect, palette);
+        } else if ONBOARDING_ROUTES.contains(&route_id) {
+            paint_onboarding_card(
+                &mut painter,
+                route_id,
+                &state.onboarding,
+                content_rect,
+                palette,
+                accent,
+            );
+            scene = build_onboarding_scene(route_id, &state.onboarding, content_rect, palette);
         } else {
             return;
         }

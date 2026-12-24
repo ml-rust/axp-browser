@@ -24,7 +24,10 @@ mod context_menu;
 mod control;
 mod daily_data;
 mod devtools;
+mod dialog_specs;
+mod dialogs;
 mod error;
+mod exceptions;
 mod file_dialog;
 mod gpu;
 mod gpu_video;
@@ -77,7 +80,15 @@ pub use control::{
 };
 pub use daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry};
 pub use devtools::{DevToolsState, DevToolsTab};
+pub use dialogs::{
+    DIALOG_IDS, DialogFieldKind, DialogFieldSpec, DialogOutcome, DialogSafety, DialogSpec,
+    ModalDialogState, dialog_spec,
+};
 pub use error::ShellError;
+pub use exceptions::{
+    EXCEPTION_ROUTES, ExceptionSpec, TOAST_DEFAULT_MS, TOAST_UNDO_MS, ToastItem, ToastKind,
+    ToastQueue, exception_spec,
+};
 pub use file_dialog::{
     FileDialogBackend, FileDialogFilter, FileDialogMode, FileDialogRequest, MockFileDialogBackend,
     OsFileDialogBackend, spawn_file_dialog,
@@ -92,10 +103,11 @@ pub use gpu_video::{
 };
 pub use interaction::UiInteractionState;
 pub use internal_pages::{
-    InternalHitTarget, LIBRARY_ROUTES, LibraryRow, SETTINGS_ROUTES, SYNC_SETTINGS_URL,
-    SettingControl, SettingsSection, SettingsSectionSpec, SyncBackendOption, SyncSettingsUiState,
-    VirtualSlice, apply_internal_action, apply_settings_change, build_library_rows,
-    compute_virtual_slice, handle_internal_key, hit_test_internal_page, is_internal_url,
+    InternalHitTarget, LIBRARY_ROUTES, LibraryRow, ONBOARDING_ROUTES, OnboardingState,
+    OnboardingStepSpec, SETTINGS_ROUTES, SYNC_SETTINGS_URL, SettingControl, SettingsSection,
+    SettingsSectionSpec, SyncBackendOption, SyncSettingsUiState, VirtualSlice,
+    apply_internal_action, apply_settings_change, build_library_rows, compute_virtual_slice,
+    handle_internal_key, hit_test_internal_page, is_internal_url, onboarding_step,
     settings_section_spec,
 };
 pub use model::{

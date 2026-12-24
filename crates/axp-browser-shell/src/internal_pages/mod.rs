@@ -4,6 +4,7 @@ mod actions;
 mod diagnostics_pages;
 mod library_pages;
 mod managers;
+mod onboarding;
 mod privacy_panel;
 mod render;
 mod settings_pages;
@@ -20,6 +21,7 @@ pub(crate) use actions::{open_or_focus_settings, toggle_theme_mode};
 pub use library_pages::{
     LIBRARY_ROUTES, LibraryRow, VirtualSlice, build_library_rows, compute_virtual_slice,
 };
+pub use onboarding::{ONBOARDING_ROUTES, OnboardingState, OnboardingStepSpec, onboarding_step};
 pub(crate) use render::render_internal_page;
 pub use settings_specs::{
     SETTINGS_ROUTES, SettingControl, SettingsSectionSpec, apply_settings_change,

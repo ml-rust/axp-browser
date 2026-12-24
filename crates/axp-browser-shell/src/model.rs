@@ -404,6 +404,12 @@ pub struct ShellState {
     pub context_menu: ContextMenuState,
     /// Active popover menu and nested submenu stack.
     pub popovers: crate::popovers::PopoverStack,
+    /// Active modal dialog overlay state.
+    pub modal_dialog: crate::dialogs::ModalDialogState,
+    /// Floating toast notification FIFO queue.
+    pub toasts: crate::exceptions::ToastQueue,
+    /// Eight-step first-launch onboarding selections state.
+    pub onboarding: crate::internal_pages::OnboardingState,
     /// Pending human permission prompt queue across tabs.
     pub permissions: PermissionQueue,
     /// Most recent blocked autoplay notification `(tab_id, top_site, origin)`.
@@ -502,6 +508,9 @@ impl ShellState {
             sync_ui: SyncSettingsUiState::default(),
             context_menu: ContextMenuState::default(),
             popovers: crate::popovers::PopoverStack::new(),
+            modal_dialog: crate::dialogs::ModalDialogState::new(),
+            toasts: crate::exceptions::ToastQueue::new(),
+            onboarding: crate::internal_pages::OnboardingState::default(),
             permissions: PermissionQueue::new(),
             autoplay_blocked: None,
             stored_permissions: Vec::new(),
@@ -683,6 +692,8 @@ impl ShellState {
             }
             self.context_menu.close();
             self.popovers.dismiss_all();
+            self.modal_dialog.close();
+            self.toasts.dismiss();
             self.command_palette.open = false;
             self.command_palette.query.clear();
             self.command_palette.selected_index = 0;

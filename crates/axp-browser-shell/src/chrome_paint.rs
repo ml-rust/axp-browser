@@ -338,6 +338,7 @@ fn paint_content_and_overlays(
         s,
     );
     paint_active_popover(buf, phys_w, phys_h, ctx);
+    paint_modal_and_toast(buf, phys_w, phys_h, ctx);
 }
 
 fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayPaintCtx<'_>) {
@@ -374,6 +375,37 @@ fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayP
             ctx.scale,
             &spec,
             ctx.state.popovers.selected_idx(),
+            ctx.palette,
+        );
+    }
+}
+
+fn paint_modal_and_toast(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayPaintCtx<'_>) {
+    let viewport = PixelRect {
+        x: 0,
+        y: 0,
+        width: ctx.layout.window_w,
+        height: ctx.layout.window_h,
+    };
+    if ctx.state.modal_dialog.is_open() {
+        crate::dialogs::paint_modal_dialog(
+            buf,
+            phys_w,
+            phys_h,
+            viewport,
+            ctx.scale,
+            &ctx.state.modal_dialog,
+            ctx.palette,
+        );
+    }
+    if let Some(toast) = ctx.state.toasts.active() {
+        crate::exceptions::paint_toast(
+            buf,
+            phys_w,
+            phys_h,
+            viewport,
+            ctx.scale,
+            toast,
             ctx.palette,
         );
     }
