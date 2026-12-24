@@ -4,6 +4,7 @@ mod actions;
 mod actions_form;
 mod bench;
 mod bench_subresources;
+mod bench_subresources_dynamic;
 mod cosmetic;
 mod devtools;
 mod ecmar_runner;

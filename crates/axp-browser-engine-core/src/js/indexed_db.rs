@@ -13,8 +13,9 @@ use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_f64, arg_str, define_accessor, define_method,
     define_readonly_prop, dom_exception, get_prop, get_this_data, get_vm_data, get_vm_data_mut,
     install_host_data_object, js_null, js_num, js_str, js_undef, range_error, set_prop,
-    set_vm_data, type_error,
+    set_vm_data, throw_dom_exception, type_error,
 };
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 const MAX_DATABASES: usize = 32;
 const MAX_STORES_PER_DB: usize = 64;
@@ -37,12 +38,27 @@ struct DatabaseState {
 
 #[derive(Default)]
 struct IndexedDbStore {
-    dbs: BTreeMap<String, Rc<RefCell<DatabaseState>>>,
+    dbs: BTreeMap<(String, String), Rc<RefCell<DatabaseState>>>,
     total_bytes: usize,
+}
+
+fn require_idb_origin(vm: &mut Vm) -> EcmaResult<String> {
+    let (opaque, origin) = with_bridge(vm, |state| {
+        (state.active_doc_is_opaque(), state.active_document_origin())
+    })?;
+    if opaque {
+        return Err(throw_dom_exception(
+            vm,
+            "SecurityError",
+            "Access to indexedDB is denied for an opaque-origin document.",
+        ));
+    }
+    Ok(origin)
 }
 
 #[derive(Clone)]
 struct PendingIdbResolution {
+    doc_id: Option<u32>,
     request: Handle,
     result: JsValue,
     error: JsValue,
@@ -168,6 +184,7 @@ fn build_request_object(vm: &mut Vm) -> EcmaResult<Handle> {
 
 fn invoke_handler(
     vm: &mut Vm,
+    doc_id: Option<u32>,
     request: Handle,
     handler_prop: &str,
     event_type: &str,
@@ -180,7 +197,9 @@ fn invoke_handler(
     let ev_type = js_str(vm, event_type)?;
     define_readonly_prop(vm, ev, "type", ev_type)?;
     define_readonly_prop(vm, ev, "target", JsValue::from_handle(request))?;
-    let _ = vm.call_value(
+    let _ = call_in_doc(
+        vm,
+        doc_id,
         handler,
         JsValue::from_handle(request),
         &[JsValue::from_handle(ev)],
@@ -196,9 +215,11 @@ fn schedule_request_resolution(
     is_upgrade: bool,
     is_error: bool,
 ) -> EcmaResult<()> {
+    let doc_id = active_doc_id(vm);
     let root = ensure_idb_queue(vm)?;
     if let Some(queue) = vm.host_data_mut::<IdbCallbackQueue>(root) {
         queue.entries.push(PendingIdbResolution {
+            doc_id,
             request,
             result,
             error,
@@ -231,13 +252,19 @@ fn fire_next_idb_callback(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> Ecm
     set_prop(vm, item.request, "error", item.error)?;
     set_prop(vm, item.request, "readyState", done)?;
     if item.is_error {
-        invoke_handler(vm, item.request, "onerror", "error")?;
+        invoke_handler(vm, item.doc_id, item.request, "onerror", "error")?;
         return Ok(js_undef());
     }
     if item.is_upgrade {
-        invoke_handler(vm, item.request, "onupgradeneeded", "upgradeneeded")?;
+        invoke_handler(
+            vm,
+            item.doc_id,
+            item.request,
+            "onupgradeneeded",
+            "upgradeneeded",
+        )?;
     }
-    invoke_handler(vm, item.request, "onsuccess", "success")?;
+    invoke_handler(vm, item.doc_id, item.request, "onsuccess", "success")?;
     Ok(js_undef())
 }
 
@@ -282,6 +309,7 @@ fn build_db_object(vm: &mut Vm, db: Rc<RefCell<DatabaseState>>) -> EcmaResult<Ha
 }
 
 fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let origin = require_idb_origin(vm)?;
     let name = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "indexedDB name")?;
@@ -295,10 +323,11 @@ fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         num.trunc() as u64
     };
 
+    let db_key = (origin, name.clone());
     let (db_rc, is_upgrade) = {
         let store = get_vm_data_mut::<IndexedDbStore>(vm)
             .ok_or_else(|| type_error("indexedDB store missing"))?;
-        if let Some(existing) = store.dbs.get(&name).cloned() {
+        if let Some(existing) = store.dbs.get(&db_key).cloned() {
             let mut guard = existing
                 .try_borrow_mut()
                 .map_err(|_| type_error("indexedDB re-entrancy error"))?;
@@ -313,11 +342,11 @@ fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 return Err(range_error("maximum indexedDB databases exceeded"));
             }
             let created = Rc::new(RefCell::new(DatabaseState {
-                name: name.clone(),
+                name,
                 version: requested_version,
                 stores: BTreeMap::new(),
             }));
-            store.dbs.insert(name, Rc::clone(&created));
+            store.dbs.insert(db_key, Rc::clone(&created));
             (created, true)
         }
     };
@@ -336,10 +365,11 @@ fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn idb_delete_database(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let origin = require_idb_origin(vm)?;
     let name = arg_str(vm, args, 0);
     let mut removed_bytes = 0usize;
     if let Some(store) = get_vm_data_mut::<IndexedDbStore>(vm)
-        && let Some(removed_db) = store.dbs.remove(&name)
+        && let Some(removed_db) = store.dbs.remove(&(origin, name))
         && let Ok(guard) = removed_db.try_borrow()
     {
         for os in guard.stores.values() {

@@ -545,8 +545,8 @@ impl FrameJsRealm {
         guard.submitted_forms.clear();
         guard.pending_fetches.clear();
         if let Some((local, session)) = storage.as_mut() {
-            guard.local_storage = std::mem::take(*local);
-            guard.session_storage = std::mem::take(*session);
+            let (l, s) = (std::mem::take(*local), std::mem::take(*session));
+            guard.sync_top_storage_in(l, s);
         }
         if let Some(cf) = self.pending_child_frames.take() {
             guard.child_frames = cf;
@@ -642,8 +642,9 @@ impl FrameJsRealm {
         self.pending_child_frames = Some(std::mem::take(&mut guard.child_frames));
         guard.active_doc = None;
         if let Some((local, session)) = storage.as_mut() {
-            **local = std::mem::take(&mut guard.local_storage);
-            **session = std::mem::take(&mut guard.session_storage);
+            let (l, s) = guard.sync_top_storage_out();
+            **local = l;
+            **session = s;
         }
         let last_url = guard.last_url.take().filter(|url| {
             self.origin_url
@@ -666,6 +667,7 @@ impl FrameJsRealm {
             pending_fetches: std::mem::take(&mut guard.pending_fetches),
             settled_fetch_ids: std::mem::take(&mut guard.settled_fetch_ids),
             cancelled_fetch_ids: std::mem::take(&mut guard.cancelled_fetch_ids),
+            cookie_writes: std::mem::take(&mut guard.pending_cookie_writes),
             missing_module_urls,
             default_prevented,
             canvas_frames,
@@ -692,8 +694,9 @@ fn restore_from_bridge(
         *dom = std::mem::take(&mut guard.dom);
         guard.active_doc = None;
         if let Some((local, session)) = storage.as_mut() {
-            **local = std::mem::take(&mut guard.local_storage);
-            **session = std::mem::take(&mut guard.session_storage);
+            let (l, s) = guard.sync_top_storage_out();
+            **local = l;
+            **session = s;
         }
     }
 }

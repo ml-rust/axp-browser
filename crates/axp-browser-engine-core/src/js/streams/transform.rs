@@ -9,6 +9,7 @@ use crate::js::ecmar_rt::{
     install_host_data_object, js_undef, type_error,
 };
 use crate::js::fetch_response::alloc_uint8_array;
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 use super::helpers::{bind_receiver, extract_bytes_opt, read_opt_fn};
 use super::readable::{
@@ -21,6 +22,7 @@ const MAX_CODEC_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DEFLATE_BLOCK_SIZE: usize = 65_535;
 
 struct TransformSinkData {
+    doc_id: Option<u32>,
     readable: Rc<RefCell<ReadableInner>>,
     ctrl: Handle,
     transform_fn: Option<JsValue>,
@@ -41,6 +43,7 @@ pub(super) fn transform_stream_ctor(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    let doc_id = active_doc_id(vm);
     let transformer = arg(args, 0).as_handle();
     let readable_state = Rc::new(RefCell::new(ReadableInner::default()));
     let ctrl = build_readable_controller(vm, Rc::clone(&readable_state))?;
@@ -53,6 +56,7 @@ pub(super) fn transform_stream_ctor(
         vm,
         proto,
         TransformSinkData {
+            doc_id,
             readable: readable_state,
             ctrl,
             transform_fn,
@@ -60,13 +64,19 @@ pub(super) fn transform_stream_ctor(
         },
     )?;
     let write_host_fn = vm.alloc_host_method(Box::new(|vm, this, args| {
-        let (r, c, f) = {
+        let (d_id, r, c, f) = {
             let d = get_this_data::<TransformSinkData>(vm, this)
                 .ok_or_else(|| type_error("invalid sink"))?;
-            (Rc::clone(&d.readable), d.ctrl, d.transform_fn)
+            (d.doc_id, Rc::clone(&d.readable), d.ctrl, d.transform_fn)
         };
         if let Some(tf) = f {
-            let _ = vm.call_value(tf, js_undef(), &[arg(args, 0), JsValue::from_handle(c)])?;
+            let _ = call_in_doc(
+                vm,
+                d_id,
+                tf,
+                js_undef(),
+                &[arg(args, 0), JsValue::from_handle(c)],
+            )?;
         } else {
             enqueue_into_inner(vm, &r, arg(args, 0))?;
         }
@@ -74,13 +84,13 @@ pub(super) fn transform_stream_ctor(
     }))?;
     let write_fn = bind_receiver(vm, write_host_fn, sink)?;
     let close_host_fn = vm.alloc_host_method(Box::new(|vm, this, _| {
-        let (r, c, f) = {
+        let (d_id, r, c, f) = {
             let d = get_this_data::<TransformSinkData>(vm, this)
                 .ok_or_else(|| type_error("invalid sink"))?;
-            (Rc::clone(&d.readable), d.ctrl, d.flush_fn)
+            (d.doc_id, Rc::clone(&d.readable), d.ctrl, d.flush_fn)
         };
         if let Some(ff) = f {
-            let _ = vm.call_value(ff, js_undef(), &[JsValue::from_handle(c)])?;
+            let _ = call_in_doc(vm, d_id, ff, js_undef(), &[JsValue::from_handle(c)])?;
         }
         close_readable_inner(vm, &r)?;
         Ok(js_undef())
@@ -89,6 +99,7 @@ pub(super) fn transform_stream_ctor(
     let writable = build_writable_obj(
         vm,
         Rc::new(RefCell::new(WritableInner {
+            doc_id,
             locked: false,
             closed: false,
             aborted: false,
@@ -104,7 +115,13 @@ pub(super) fn transform_stream_ctor(
         })),
     )?;
     if let Some(start_fn) = read_opt_fn(vm, transformer, "start") {
-        let _ = vm.call_value(start_fn, arg(args, 0), &[JsValue::from_handle(ctrl)])?;
+        let _ = call_in_doc(
+            vm,
+            doc_id,
+            start_fn,
+            arg(args, 0),
+            &[JsValue::from_handle(ctrl)],
+        )?;
     }
     let obj = alloc_object(vm)?;
     define_readonly_prop(vm, obj, "readable", JsValue::from_handle(readable))?;
@@ -218,6 +235,7 @@ fn build_codec_stream(vm: &mut Vm, fmt_str: &str, compress: bool) -> EcmaResult<
     let writable = build_writable_obj(
         vm,
         Rc::new(RefCell::new(WritableInner {
+            doc_id: active_doc_id(vm),
             locked: false,
             closed: false,
             aborted: false,

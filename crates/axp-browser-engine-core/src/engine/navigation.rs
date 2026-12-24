@@ -89,6 +89,8 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.completed_script_slots.clear();
     frame.pending_tick_subresources = commit.overflow_subresources;
     frame.pending_cancelled_fetch_ids.clear();
+    frame.pending_cookie_writes.clear();
+    frame.pending_cookie_sync = None;
     frame.child_frames = commit.built.child_frames;
     frame.pending_iframes.clear();
     frame.initial_html = commit.initial_html;

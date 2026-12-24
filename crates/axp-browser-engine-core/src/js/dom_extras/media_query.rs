@@ -11,6 +11,7 @@ use crate::js::ecmar_rt::{
     get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_null,
     js_str, js_undef, set_prop, set_vm_data,
 };
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 pub(super) const DEFAULT_VIEWPORT_WIDTH: f64 = 1280.0;
 pub(super) const DEFAULT_VIEWPORT_HEIGHT: f64 = 720.0;
@@ -204,7 +205,14 @@ pub(crate) fn set_viewport_media(
     notify_media_query_changes(vm)
 }
 
-type MediaQueryChange = (u64, String, bool, Vec<JsValue>, Option<JsValue>);
+type MediaQueryChange = (
+    u64,
+    Option<u32>,
+    String,
+    bool,
+    Vec<JsValue>,
+    Option<JsValue>,
+);
 
 /// Re-evaluate all registered `MediaQueryList` objects and dispatch `change` events on flips.
 pub(crate) fn notify_media_query_changes(vm: &mut Vm) -> EcmaResult<()> {
@@ -222,6 +230,7 @@ pub(crate) fn notify_media_query_changes(vm: &mut Vm) -> EcmaResult<()> {
                 entry.matches = now;
                 changed.push((
                     entry.id,
+                    entry.doc_id,
                     entry.media.clone(),
                     now,
                     entry.listeners.clone(),
@@ -235,10 +244,10 @@ pub(crate) fn notify_media_query_changes(vm: &mut Vm) -> EcmaResult<()> {
         && let Some(roots) = vm.host_data::<MqlGcRoots>(root_handle)
     {
         for item in &mut changed {
-            item.4 = roots.objects.get(&item.0).copied();
+            item.5 = roots.objects.get(&item.0).copied();
         }
     }
-    for (_id, media, matches, listeners, mql_opt) in changed {
+    for (_id, doc_id, media, matches, listeners, mql_opt) in changed {
         let ev = alloc_object(vm)?;
         let type_val = js_str(vm, "change")?;
         let media_val = js_str(vm, &media)?;
@@ -253,12 +262,12 @@ pub(crate) fn notify_media_query_changes(vm: &mut Vm) -> EcmaResult<()> {
                 && let Ok(onchange) = get_prop(vm, mql_h, "onchange")
                 && is_callable(onchange)
             {
-                let _ = vm.call_value(onchange, this_val, &[JsValue::from_handle(ev)])?;
+                let _ = call_in_doc(vm, doc_id, onchange, this_val, &[JsValue::from_handle(ev)])?;
             }
         }
         for cb in listeners {
             if is_callable(cb) {
-                let _ = vm.call_value(cb, this_val, &[JsValue::from_handle(ev)])?;
+                let _ = call_in_doc(vm, doc_id, cb, this_val, &[JsValue::from_handle(ev)])?;
             }
         }
     }
@@ -365,9 +374,7 @@ pub(super) fn window_match_media(
         env.color_scheme,
     );
     let root = ensure_mql_gc_root(vm)?;
-    let active_doc = crate::js::dom_bridge::with_bridge(vm, |s| s.active_doc)
-        .ok()
-        .flatten();
+    let active_doc = active_doc_id(vm);
     let id = match get_vm_data_mut::<MediaQueryStore>(vm) {
         Some(store) => {
             let id = store.next_id;

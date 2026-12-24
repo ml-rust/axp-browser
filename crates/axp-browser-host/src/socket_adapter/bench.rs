@@ -46,6 +46,8 @@ pub struct TickFrameOutcome {
     pub navigate_replace: bool,
     /// Unique request IDs of in-flight fetches or XHRs aborted during this tick.
     pub cancelled_fetch_ids: Vec<u64>,
+    /// Pending `document.cookie` writes `(document_url, raw_assignment)` recorded during this tick.
+    pub cookie_writes: Vec<(String, String)>,
 }
 
 /// Result returned by [`SocketPairAdapter::click_selector`].
@@ -145,18 +147,23 @@ impl SocketPairAdapter {
                 navigate_url,
                 navigate_replace,
                 cancelled_fetch_ids,
-            } => Ok(TickFrameOutcome {
-                frame_id,
-                pending_subresources,
-                pending_timers,
-                pending_raf,
-                mutation_seq,
-                next_due_ms,
-                last_script_error,
-                navigate_url,
-                navigate_replace,
-                cancelled_fetch_ids,
-            }),
+                cookie_writes,
+            } => {
+                self.apply_script_cookie_writes(&cookie_writes);
+                Ok(TickFrameOutcome {
+                    frame_id,
+                    pending_subresources,
+                    pending_timers,
+                    pending_raf,
+                    mutation_seq,
+                    next_due_ms,
+                    last_script_error,
+                    navigate_url,
+                    navigate_replace,
+                    cancelled_fetch_ids,
+                    cookie_writes,
+                })
+            }
             other => Err(unexpected_or_error(other, "TickFrameResult")),
         }
     }
@@ -478,7 +485,13 @@ impl SocketPairAdapter {
             }
         }
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let headers = build_subresource_headers(item, frame_id);
+        let mut headers = build_subresource_headers(item, frame_id);
+        if let Some(lines) = self.cookie_snapshot_lines(base_url) {
+            headers.push(("x-axp-cookie-sync".to_owned(), "1".to_owned()));
+            for line in lines {
+                headers.push(("x-axp-cookie".to_owned(), line));
+            }
+        }
         match self
             .push_subresource_with_headers(stream_id, item.status, headers, &item.body)
             .await

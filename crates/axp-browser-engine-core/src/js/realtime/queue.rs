@@ -12,6 +12,7 @@ use crate::js::ecmar_rt::{
     js_bool, js_num, js_str, js_undef, range_error, set_prop, set_vm_data, throw_dom_exception,
     type_error,
 };
+use crate::js::iframe_lifecycle::call_in_doc;
 
 use super::event_source::{
     ES_CLOSED, ES_CONNECTING, ES_OPEN, EventSourceData, deliver_sse_event, deliver_sse_opened,
@@ -262,7 +263,7 @@ pub(super) fn origin_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
-fn deliver_error(vm: &mut Vm, id: u64, is_ws: bool, message: String) -> EcmaResult<()> {
+pub(super) fn deliver_error(vm: &mut Vm, id: u64, is_ws: bool, message: String) -> EcmaResult<()> {
     let Some(h) = lookup_handle(vm, id, is_ws) else {
         return Ok(());
     };
@@ -320,17 +321,22 @@ pub(super) fn fire_event(
     event_obj: Handle,
     listeners: &[SimpleListener],
 ) -> EcmaResult<()> {
+    let doc_id = vm
+        .host_data::<WebSocketData>(target)
+        .map(|d| d.doc_id)
+        .or_else(|| vm.host_data::<EventSourceData>(target).map(|d| d.doc_id))
+        .flatten();
     let ev_val = JsValue::from_handle(event_obj);
     let target_val = JsValue::from_handle(target);
     let prop_name = format!("on{event_type}");
     if let Ok(handler) = vm.get_property(target_val, &prop_name)
         && is_callable(vm, handler)
     {
-        let _ = vm.call_value(handler, target_val, &[ev_val])?;
+        let _ = call_in_doc(vm, doc_id, handler, target_val, &[ev_val])?;
     }
     for l in listeners {
         if l.event_type == event_type && is_callable(vm, l.callback) {
-            let _ = vm.call_value(l.callback, target_val, &[ev_val])?;
+            let _ = call_in_doc(vm, doc_id, l.callback, target_val, &[ev_val])?;
         }
     }
     Ok(())

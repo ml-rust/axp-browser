@@ -161,3 +161,46 @@ fn strip_css_important(value: &str) -> &str {
     }
     trimmed
 }
+
+#[cfg(target_os = "linux")]
+pub(super) fn find_font_in_slab<'a>(
+    slab: &'a axp_browser_ipc::SharedFontSlab,
+    family_list: &str,
+    weight: u16,
+    italic: bool,
+) -> Option<&'a [u8]> {
+    use crate::fonts::canonical_generic_orlo_family;
+    let normalized_weight = if weight >= 600 { 700 } else { 400 };
+    for raw_candidate in family_list.split(',') {
+        let trimmed = raw_candidate.trim();
+        let candidate = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(trimmed)
+            .trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Some(bytes) = slab.find_font(candidate, weight, italic) {
+            return Some(bytes);
+        }
+        if let Some(mapped) = canonical_generic_orlo_family(candidate)
+            && let Some(bytes) = slab
+                .find_font(mapped, weight, italic)
+                .or_else(|| slab.find_font(mapped, normalized_weight, italic))
+                .or_else(|| {
+                    italic
+                        .then(|| slab.find_font(mapped, normalized_weight, false))
+                        .flatten()
+                })
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}

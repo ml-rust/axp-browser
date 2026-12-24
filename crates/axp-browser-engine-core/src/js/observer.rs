@@ -23,6 +23,7 @@ use crate::js::element::{
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{with_doc_dom, with_target_dom};
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 pub(crate) use crate::js::observer_proto::{
     element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
     element_get_tag_name, element_set_id, element_submit,
@@ -221,6 +222,7 @@ pub(crate) fn measure_element_box(vm: &Vm, handle: &ElementHandle) -> (f64, f64)
 }
 
 struct ResizeObsState {
+    doc_id: Option<u32>,
     callback: JsValue,
     targets: std::cell::RefCell<Vec<ElementHandle>>,
 }
@@ -293,19 +295,25 @@ fn deliver_next_resize_observer(
     let mark = save_gc_roots(vm);
     push_gc_root(vm, observer);
     let res = (|| -> EcmaResult<()> {
-        let cb = {
+        let (doc_id, cb) = {
             let Some(st) = get_this_data::<ResizeObsState>(vm, observer) else {
                 return Ok(());
             };
             if !st.targets.borrow().contains(&target) {
                 return Ok(());
             }
-            st.callback
+            (st.doc_id, st.callback)
         };
         push_gc_root(vm, cb);
         let entry = build_resize_entry(vm, target)?;
         let arr = alloc_array(vm, vec![entry])?;
-        let _ = vm.call_value(cb, observer, &[JsValue::from_handle(arr), observer])?;
+        let _ = call_in_doc(
+            vm,
+            doc_id,
+            cb,
+            observer,
+            &[JsValue::from_handle(arr), observer],
+        )?;
         Ok(())
     })();
     restore_gc_roots(vm, mark);
@@ -319,6 +327,7 @@ fn resize_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
         return Err(type_error("ResizeObserver requires a callable callback"));
     }
     let st = ResizeObsState {
+        doc_id: active_doc_id(vm),
         callback: cb,
         targets: std::cell::RefCell::new(Vec::new()),
     };
@@ -691,9 +700,9 @@ pub(crate) fn drain_mutation_observers(
                 return Ok(());
             };
             let records = std::mem::take(&mut entry.records);
-            (entry.id, entry.callback, records)
+            (entry.id, entry.owner_doc_id, entry.callback, records)
         };
-        let (observer_id, callback, records) = pending;
+        let (observer_id, owner_doc_id, callback, records) = pending;
         let mark = save_gc_roots(vm);
         push_gc_root(vm, callback);
         let res = (|| -> Result<(), CoreEngineError> {
@@ -705,8 +714,14 @@ pub(crate) fn drain_mutation_observers(
                     .map_err(|e| CoreEngineError::Script(e.to_string()))?,
             );
             push_gc_root(vm, observer_val);
-            vm.call_value(callback, js_undef(), &[records_val, observer_val])
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            let _ = call_in_doc(
+                vm,
+                owner_doc_id,
+                callback,
+                js_undef(),
+                &[records_val, observer_val],
+            )
+            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
             Ok(())
         })();
         restore_gc_roots(vm, mark);

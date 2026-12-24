@@ -10,11 +10,13 @@ use crate::js::ecmar_rt::{
     range_error, set_prop, throw_dom_exception,
 };
 use crate::js::fetch_response::{alloc_array_buffer, alloc_uint8_array};
+use crate::js::iframe_lifecycle::active_doc_id;
+use crate::js::web_apis::{TimerEntry, push_host_timer};
 
 use super::queue::{
     MAX_REALTIME_SESSIONS, RealtimeCommand, SimpleListener, attach_event_target_methods,
-    fire_event, lookup_handle, make_basic_event, make_message_event, origin_of, queue_mut,
-    remove_handle, validate_url,
+    deliver_error, fire_event, lookup_handle, make_basic_event, make_message_event, origin_of,
+    queue_mut, remove_handle, validate_url,
 };
 
 pub(super) const WS_CONNECTING: i32 = 0;
@@ -27,6 +29,7 @@ const MAX_WS_CLOSE_REASON_BYTES: usize = 123;
 
 pub(super) struct WebSocketData {
     id: u64,
+    pub(super) doc_id: Option<u32>,
     url: String,
     protocol: String,
     extensions: String,
@@ -192,8 +195,10 @@ pub(super) fn web_socket_ctor(
         }
         q.alloc_id()
     };
+    let doc_id = active_doc_id(vm);
     let data = WebSocketData {
         id,
+        doc_id,
         url: url.clone(),
         protocol: String::new(),
         extensions: String::new(),
@@ -217,6 +222,34 @@ pub(super) fn web_socket_ctor(
     let q = queue_mut(vm)?;
     q.ws_handles.insert(id, obj);
     q.push_command(RealtimeCommand::WsOpen { id, url, protocols })?;
+    if let Ok((timer_id, max_timers)) = crate::js::dom_bridge::with_bridge(vm, |state| {
+        let next = state.next_timer_id;
+        state.next_timer_id = state.next_timer_id.saturating_add(1);
+        (next, state.limits.max_timers)
+    }) {
+        let cb = vm.alloc_host_fn(Box::new(move |vm, _args| {
+            let still_connecting = lookup_handle(vm, id, true)
+                .and_then(|h| vm.host_data::<WebSocketData>(h))
+                .is_some_and(|d| d.ready_state == WS_CONNECTING);
+            if still_connecting {
+                let _ = deliver_error(vm, id, true, "WebSocket connection failed".to_owned());
+                let _ = deliver_ws_closed(vm, id, 1006, String::new(), false);
+            }
+            Ok(js_undef())
+        }))?;
+        let _ = push_host_timer(
+            vm,
+            TimerEntry {
+                id: timer_id,
+                delay_ms: 50,
+                interval_ms: None,
+                nesting_level: 0,
+                doc_id,
+                callback: cb,
+            },
+            max_timers,
+        );
+    }
     Ok(JsValue::from_handle(obj))
 }
 

@@ -14,18 +14,21 @@ use crate::error::CoreEngineError;
 use crate::js::backend::WatchdogTimer;
 pub(crate) use crate::js::class_list::element_get_class_list;
 use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
+use crate::js::dom_exception::install_dom_exception;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_f64, arg_str, define_method, define_readonly_prop,
-    get_prop, get_vm_data, js_num, js_str, js_undef, make_dom_exception_obj,
-    populate_dom_exception_obj, range_error, set_prop, set_vm_data, throw_dom_exception,
-    type_error,
+    get_prop, get_vm_data, js_num, js_str, js_undef, range_error, set_prop, set_vm_data,
+    throw_dom_exception, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::fetch_api::global_fetch;
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::history::install_history_api;
 use crate::js::iframe::{read_doc_id, with_doc_dom};
-use crate::js::iframe_lifecycle::with_child_frame_globals;
+use crate::js::iframe_lifecycle::{
+    call_in_doc, dispatch_window_event_for_doc, drain_unhandled_rejections,
+    with_child_frame_globals,
+};
 use crate::js::location::install_location_api;
 use crate::js::observer::{drain_mutation_observers, record_attribute_mutation};
 use crate::js::performance::install_performance_api;
@@ -102,6 +105,7 @@ impl TimerEntry {
 #[derive(Default)]
 pub(crate) struct TimerStore {
     pub(crate) entries: Vec<TimerEntry>,
+    pub(crate) sources: HashMap<u64, String>,
     pub(crate) nesting_level: u32,
 }
 
@@ -224,7 +228,7 @@ pub(crate) fn dispatch_document_load_event(vm: &mut Vm) -> EcmaResult<()> {
         .and_then(|win_h| get_prop(vm, win_h, "onload").ok())
         .filter(|&val| is_callable(vm, val));
     if let Some(handler) = win_onload {
-        let _ = vm.call_value(handler, window_val, &[event_val])?;
+        let _ = call_in_doc(vm, None, handler, window_val, &[event_val])?;
     } else {
         let onload_src = with_doc_dom(vm, None, |state| {
             find_first_matching(&state.dom, |slot| {
@@ -371,20 +375,21 @@ pub(crate) fn element_remove_attribute(
         if handle.slot == state.dom.document_slot() {
             return Err("cannot remove attribute on document node");
         }
-        let has_attr = state
+        let old_val = state
             .dom
             .get_checked(handle.slot, handle.generation)
-            .is_some_and(|n| n.attr(&name).is_some());
-        if has_attr
+            .and_then(|n| n.attr(&name))
+            .map(str::to_owned);
+        if let Some(prev) = old_val
             && let Some(node) = state.dom.get_mut(handle.slot)
             && node.remove_attr(&name)
         {
             state.dom_mutated = true;
-            return Ok(Some(name.into_owned()));
+            return Ok(Some((name.into_owned(), prev)));
         }
         Ok(None)
     })?;
-    if let Some(attr_name) =
+    if let Some((attr_name, _prev_val)) =
         outcome.map_err(|msg| throw_dom_exception(vm, "HierarchyRequestError", msg))?
     {
         record_attribute_mutation(vm, handle, &attr_name);
@@ -398,10 +403,19 @@ fn schedule_timer(
     repeating: bool,
     label: &'static str,
 ) -> EcmaResult<JsValue> {
-    let callback = arg(args, 0);
-    if !is_callable(vm, callback) {
-        return Err(type_error(&format!("{label} requires a callable")));
-    }
+    let raw_arg = arg(args, 0);
+    let (callback, source) = if is_callable(vm, raw_arg) {
+        (raw_arg, None)
+    } else if vm.heap.as_str(raw_arg).is_some() {
+        let code = arg_str(vm, args, 0);
+        let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+        check_string_limit(&code, max_bytes, "timer source")?;
+        (js_undef(), Some(code))
+    } else {
+        return Err(type_error(&format!(
+            "{label} requires a callable or string"
+        )));
+    };
     let raw_delay = arg_f64(vm, args, 1).unwrap_or(0.0);
     let delay_ms = if raw_delay.is_finite() && raw_delay > 0.0 {
         (raw_delay as u64).min(MAX_TIMER_DELAY_MS)
@@ -423,6 +437,9 @@ fn schedule_timer(
     } else {
         delay_ms
     };
+    if let Some(code) = source {
+        store.sources.insert(id, code);
+    }
     store.entries.push(TimerEntry {
         id,
         delay_ms,
@@ -450,6 +467,7 @@ fn global_clear_timeout(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     let target_id = raw_id as u64;
     if let Ok(store) = timer_store_mut(vm) {
         store.entries.retain(|entry| entry.id != target_id);
+        store.sources.remove(&target_id);
     }
     Ok(js_undef())
 }
@@ -459,7 +477,14 @@ pub(crate) fn cancel_doc_timers(vm: &mut Vm, doc_id: u32) {
     if let Some(root) = get_vm_data::<TimerStoreRoot>(vm).map(|r| r.0)
         && let Some(store) = vm.host_data_mut::<TimerStore>(root)
     {
-        store.entries.retain(|e| e.doc_id != Some(doc_id));
+        let sources = &mut store.sources;
+        store.entries.retain(|e| {
+            let keep = e.doc_id != Some(doc_id);
+            if !keep {
+                sources.remove(&e.id);
+            }
+            keep
+        });
     }
 }
 
@@ -489,6 +514,49 @@ fn check_watchdog(wd: Option<&WatchdogTimer>) -> Result<(), CoreEngineError> {
     wd.map_or(Ok(()), WatchdogTimer::check)
 }
 
+fn report_timer_error(vm: &mut Vm, doc_id: Option<u32>, err_msg: &str) {
+    let _ = with_child_frame_globals(vm, doc_id, |vm| {
+        let ev = alloc_object(vm)?;
+        let ev_type = js_str(vm, "error")?;
+        let msg_val = js_str(vm, err_msg)?;
+        let url_str = with_bridge(vm, |s| s.active_document_url().unwrap_or("").to_owned())
+            .unwrap_or_default();
+        let url_val = js_str(vm, &url_str)?;
+        let win_val = vm.get_global("window").unwrap_or_else(js_undef);
+        define_readonly_prop(vm, ev, "type", ev_type)?;
+        define_readonly_prop(vm, ev, "target", win_val)?;
+        define_readonly_prop(vm, ev, "message", msg_val)?;
+        define_readonly_prop(vm, ev, "filename", url_val)?;
+        define_readonly_prop(vm, ev, "lineno", js_num(0.0))?;
+        define_readonly_prop(vm, ev, "colno", js_num(0.0))?;
+        define_readonly_prop(vm, ev, "error", msg_val)?;
+        set_prop(
+            vm,
+            ev,
+            "defaultPrevented",
+            crate::js::ecmar_rt::js_bool(false),
+        )?;
+        let ev_ref = ev;
+        define_method(
+            vm,
+            ev,
+            "preventDefault",
+            Box::new(move |vm, _this, _args| {
+                let _ = set_prop(
+                    vm,
+                    ev_ref,
+                    "defaultPrevented",
+                    crate::js::ecmar_rt::js_bool(true),
+                );
+                Ok(js_undef())
+            }),
+        )?;
+        let ev_val = JsValue::from_handle(ev);
+        let _ = dispatch_window_event_for_doc(vm, doc_id, "error", ev_val);
+        Ok(())
+    });
+}
+
 fn invoke_timer_callback(
     vm: &mut Vm,
     entry: &TimerEntry,
@@ -496,17 +564,31 @@ fn invoke_timer_callback(
 ) -> Result<(), CoreEngineError> {
     let mark = save_gc_roots(vm);
     push_gc_root(vm, entry.callback);
+    let source = timer_store_mut(vm).ok().and_then(|s| {
+        if entry.interval_ms.is_some() {
+            s.sources.get(&entry.id).cloned()
+        } else {
+            s.sources.remove(&entry.id)
+        }
+    });
     let prev = timer_store_mut(vm).map_or(0, |s| {
         std::mem::replace(&mut s.nesting_level, entry.nesting_level)
     });
     let res = with_child_frame_globals(vm, entry.doc_id, |vm| {
-        vm.call_value(entry.callback, js_undef(), &[])
-    })
-    .map_err(|e| CoreEngineError::Script(e.to_string()));
+        if let Some(ref code) = source {
+            vm.eval_source(code)
+        } else {
+            vm.call_value(entry.callback, js_undef(), &[])
+        }
+    });
     if let Ok(store) = timer_store_mut(vm) {
         store.nesting_level = prev;
     }
-    let call_res = res.and_then(|_| drain_mutation_observers(vm, watchdog));
+    if let Err(err) = res {
+        report_timer_error(vm, entry.doc_id, &err.to_string());
+    }
+    drain_unhandled_rejections(vm, entry.doc_id);
+    let call_res = drain_mutation_observers(vm, watchdog);
     restore_gc_roots(vm, mark);
     call_res
 }
@@ -636,109 +718,6 @@ pub(crate) fn drain_timers(
         invoke_timer_callback(vm, &entry, watchdog)?;
     }
     Ok(())
-}
-
-pub(crate) const DOM_EXCEPTION_CODES: &[(&str, f64)] = &[
-    ("INDEX_SIZE_ERR", 1.0),
-    ("DOMSTRING_SIZE_ERR", 2.0),
-    ("HIERARCHY_REQUEST_ERR", 3.0),
-    ("WRONG_DOCUMENT_ERR", 4.0),
-    ("INVALID_CHARACTER_ERR", 5.0),
-    ("NO_DATA_ALLOWED_ERR", 6.0),
-    ("NO_MODIFICATION_ALLOWED_ERR", 7.0),
-    ("NOT_FOUND_ERR", 8.0),
-    ("NOT_SUPPORTED_ERR", 9.0),
-    ("INUSE_ATTRIBUTE_ERR", 10.0),
-    ("INVALID_STATE_ERR", 11.0),
-    ("SYNTAX_ERR", 12.0),
-    ("INVALID_MODIFICATION_ERR", 13.0),
-    ("NAMESPACE_ERR", 14.0),
-    ("INVALID_ACCESS_ERR", 15.0),
-    ("VALIDATION_ERR", 16.0),
-    ("TYPE_MISMATCH_ERR", 17.0),
-    ("SECURITY_ERR", 18.0),
-    ("NETWORK_ERR", 19.0),
-    ("ABORT_ERR", 20.0),
-    ("URL_MISMATCH_ERR", 21.0),
-    ("QUOTA_EXCEEDED_ERR", 22.0),
-    ("TIMEOUT_ERR", 23.0),
-    ("INVALID_NODE_TYPE_ERR", 24.0),
-    ("DATA_CLONE_ERR", 25.0),
-];
-
-/// Map a standard `DOMException` error name to its legacy numeric `.code`.
-#[must_use]
-pub(crate) fn dom_exception_code(name: &str) -> u16 {
-    match name {
-        "IndexSizeError" => 1,
-        "HierarchyRequestError" => 3,
-        "WrongDocumentError" => 4,
-        "InvalidCharacterError" => 5,
-        "NoModificationAllowedError" => 7,
-        "NotFoundError" => 8,
-        "NotSupportedError" => 9,
-        "InUseAttributeError" => 10,
-        "InvalidStateError" => 11,
-        "SyntaxError" => 12,
-        "InvalidModificationError" => 13,
-        "NamespaceError" => 14,
-        "InvalidAccessError" => 15,
-        "TypeMismatchError" => 17,
-        "SecurityError" => 18,
-        "NetworkError" => 19,
-        "AbortError" => 20,
-        "URLMismatchError" => 21,
-        "QuotaExceededError" => 22,
-        "TimeoutError" => 23,
-        "InvalidNodeTypeError" => 24,
-        "DataCloneError" => 25,
-        _ => 0,
-    }
-}
-
-fn install_dom_exception(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
-    let (ctor_h, proto) = vm.create_constructor(Box::new(dom_exception_ctor))?;
-    if let Some(err_proto) = vm
-        .get_global("Error")
-        .and_then(|v| vm.get_property(v, "prototype").ok())
-        .and_then(|p| p.as_handle())
-        .filter(|h| h.kind() == ecmar::HeapKind::Object)
-        && let Some(mut o) = vm.heap.obj_mut(proto)
-    {
-        o.set_proto(Some(err_proto));
-    }
-    for &(k, v) in DOM_EXCEPTION_CODES {
-        define_readonly_prop(vm, ctor_h, k, js_num(v))?;
-        define_readonly_prop(vm, proto, k, js_num(v))?;
-    }
-    vm.set_host_state(crate::js::ecmar_rt::DomExceptionProto(proto));
-    let ctor = JsValue::from_handle(ctor_h);
-    let _ = vm.set_property(ctor, "prototype", JsValue::from_handle(proto));
-    set_prop(vm, window_obj, "DOMException", ctor)?;
-    vm.set_global("DOMException", ctor);
-    Ok(())
-}
-
-fn dom_exception_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let read_opt = |idx: usize, fallback: &str, label: &str| -> EcmaResult<String> {
-        if arg(args, idx).is_undefined() {
-            return Ok(fallback.to_owned());
-        }
-        let s = arg_str(vm, args, idx);
-        check_string_limit(&s, max_bytes, label)?;
-        Ok(s)
-    };
-    let message = read_opt(0, "", "DOMException message")?;
-    let name = read_opt(1, "Error", "DOMException name")?;
-    if let Some(obj) = this
-        .as_handle()
-        .filter(|h| h.kind() == ecmar::HeapKind::Object)
-    {
-        populate_dom_exception_obj(vm, obj, &name, &message)
-    } else {
-        make_dom_exception_obj(vm, &name, &message)
-    }
 }
 
 #[cfg(test)]

@@ -157,6 +157,7 @@ pub(crate) fn build_fetch_response_object(
     define_readonly_prop(vm, obj, "status", js_num(f64::from(status)))?;
     define_readonly_prop(vm, obj, "url", url_val)?;
     define_readonly_prop(vm, obj, "headers", JsValue::from_handle(headers_obj))?;
+    define_accessor(vm, obj, "body", Some(Box::new(fetch_response_body)), None)?;
     define_accessor(
         vm,
         obj,
@@ -249,6 +250,16 @@ fn consume_response_body(vm: &Vm, this: JsValue) -> EcmaResult<Option<Vec<u8>>> 
     }
     data.body_used.set(true);
     Ok(Some((*data.body_bytes).clone()))
+}
+
+fn fetch_response_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let bytes = {
+        let data = get_this_data::<FetchResponseData>(vm, this)
+            .ok_or_else(|| type_error("invalid Response receiver"))?;
+        (*data.body_bytes).clone()
+    };
+    let stream = crate::js::streams::make_byte_readable_stream(vm, bytes)?;
+    Ok(JsValue::from_handle(stream))
 }
 
 fn fetch_response_body_used(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

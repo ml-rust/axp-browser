@@ -4,6 +4,10 @@ use std::any::Any;
 
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
+use super::element_select::{
+    element_get_options, element_get_selected_index, element_set_selected_index, get_bool_attr,
+    set_bool_attr,
+};
 use crate::css::selector_list_matches;
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::js::backend::JsLimits;
@@ -15,9 +19,9 @@ use crate::js::dom_extras::{attach_extra_element_apis, node_normalize};
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
 use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object_with_proto, arg_bool, arg_f64, arg_str, define_accessor,
+    alloc_array, alloc_object_with_proto, arg_bool, arg_str, define_accessor,
     define_stateless_accessor, define_stateless_method, get_this_data, get_vm_data, js_bool,
-    js_num, js_str, set_prop, set_vm_data, throw_dom_exception, type_error,
+    js_str, set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::events::{
     dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
@@ -473,20 +477,30 @@ fn element_set_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             let Some(node) = dom.get_mut(handle.slot) else {
                 return EcmaResult::Ok(None);
             };
-            node.set_attr(&name, value.into_owned());
+            let old_val = node.attr(&name).map(str::to_owned);
+            let new_val = value.into_owned();
+            node.set_attr(&name, new_val.clone());
             *mutated = true;
-            EcmaResult::Ok(Some(handle))
+            EcmaResult::Ok(Some((handle, old_val, new_val)))
         })??;
-        h.filter(|_| has_active_attribute_observer(vm))
-            .map(|h| (h, name.into_owned()))
+        h.map(|(h, old_val, new_val)| (h, name.into_owned(), old_val, new_val))
     };
-    if let Some((handle, attr_name)) = changed {
-        record_attribute_mutation(vm, handle, &attr_name);
+    if let Some((handle, attr_name, old_val, new_val)) = changed {
+        if has_active_attribute_observer(vm) {
+            record_attribute_mutation(vm, handle.clone(), &attr_name);
+        }
+        crate::js::dom_constructors::notify_custom_element_attribute_changed(
+            vm,
+            &handle,
+            &attr_name,
+            old_val.as_deref(),
+            Some(&new_val),
+        )?;
     }
     Ok(JsValue::undefined())
 }
 
-fn set_presence_attr(node: &mut NodeSlot, attr: &str, on: bool) -> bool {
+pub(super) fn set_presence_attr(node: &mut NodeSlot, attr: &str, on: bool) -> bool {
     if on && node.attr(attr).is_none() {
         node.set_attr(attr, String::new());
         true
@@ -683,11 +697,15 @@ fn element_closest(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     )
 }
 
-fn has_tag(node: &NodeSlot, tag: &str) -> bool {
+pub(super) fn has_tag(node: &NodeSlot, tag: &str) -> bool {
     node.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag))
 }
 
-fn collect_select_options(dom: &SlabDom, root: u32, doc_id: Option<u32>) -> Vec<ElementHandle> {
+pub(super) fn collect_select_options(
+    dom: &SlabDom,
+    root: u32,
+    doc_id: Option<u32>,
+) -> Vec<ElementHandle> {
     let mut out = Vec::new();
     let Some(start) = dom.get(root) else {
         return out;
@@ -705,92 +723,4 @@ fn collect_select_options(dom: &SlabDom, root: u32, doc_id: Option<u32>) -> Vec<
         stack.extend(node.children.iter().rev().copied());
     }
     out
-}
-
-fn select_state(vm: &mut Vm, this: JsValue) -> EcmaResult<Option<(Vec<ElementHandle>, i32)>> {
-    with_live_node(vm, this, |dom, handle, node| {
-        if !has_tag(node, "select") {
-            return None;
-        }
-        let multiple = node.attr("multiple").is_some();
-        let opts = collect_select_options(dom, handle.slot, handle.doc_id);
-        let sel = if opts.is_empty() {
-            -1
-        } else {
-            opts.iter()
-                .position(|h| {
-                    dom.get_checked(h.slot, h.generation)
-                        .is_some_and(|n| n.attr("selected").is_some())
-                })
-                .and_then(|i| i32::try_from(i).ok())
-                .unwrap_or(if multiple { -1 } else { 0 })
-        };
-        Some((opts, sel))
-    })
-}
-
-fn element_get_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some((opts, sel)) = select_state(vm, this)? else {
-        return Ok(JsValue::undefined());
-    };
-    let vals = opts
-        .into_iter()
-        .map(|h| Ok(JsValue::from_handle(make_element_object(h, vm)?)))
-        .collect::<EcmaResult<Vec<_>>>()?;
-    let arr = alloc_array(vm, vals)?;
-    set_prop(vm, arr, "selectedIndex", js_num(f64::from(sel)))?;
-    Ok(JsValue::from_handle(arr))
-}
-
-fn element_get_selected_index(vm: &mut Vm, this: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
-    Ok(select_state(vm, this)?.map_or_else(JsValue::undefined, |(_, i)| js_num(f64::from(i))))
-}
-
-fn element_set_selected_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let raw = arg_f64(vm, args, 0).unwrap_or(-1.0);
-    let target = (raw.is_finite() && raw >= 0.0).then_some(raw.trunc() as usize);
-    with_live_node_mut(vm, this, |dom, mutated, _, _, handle| {
-        if !dom
-            .get_checked(handle.slot, handle.generation)
-            .is_some_and(|n| has_tag(n, "select"))
-        {
-            return;
-        }
-        for (i, h) in collect_select_options(dom, handle.slot, handle.doc_id)
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(node) = dom.get_mut(h.slot).filter(|n| n.generation == h.generation) {
-                set_presence_attr(node, "selected", target == Some(i));
-            }
-        }
-        *mutated = true;
-    })?;
-    Ok(JsValue::undefined())
-}
-
-fn get_bool_attr(vm: &mut Vm, this: JsValue, tag: &str, attr: &str) -> EcmaResult<JsValue> {
-    let val = with_live_node(vm, this, |_, _, n| {
-        has_tag(n, tag) && n.attr(attr).is_some()
-    })?;
-    Ok(js_bool(val))
-}
-
-fn set_bool_attr(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-    tag: &str,
-    attr: &str,
-) -> EcmaResult<JsValue> {
-    let on = arg_bool(vm, args, 0);
-    with_live_node_mut(vm, this, |dom, mutated, _, _, h| {
-        let change = dom
-            .get(h.slot)
-            .is_some_and(|n| has_tag(n, tag) && n.attr(attr).is_some() != on);
-        if change && let Some(n) = dom.get_mut(h.slot) {
-            *mutated |= set_presence_attr(n, attr, on);
-        }
-    })?;
-    Ok(JsValue::undefined())
 }

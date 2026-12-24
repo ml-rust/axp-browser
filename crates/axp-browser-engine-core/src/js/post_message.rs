@@ -7,8 +7,8 @@ use url::Url;
 
 use crate::js::dom_bridge::{dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, define_readonly_prop, get_prop, get_vm_data, js_null, js_str, js_undef,
-    set_vm_data, throw_dom_exception,
+    alloc_array, alloc_object, arg, define_readonly_prop, get_prop, get_vm_data, js_null, js_str,
+    js_undef, set_vm_data, throw_dom_exception,
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::child_window_store;
@@ -23,6 +23,7 @@ enum PostMessageTargetOrigin {
 
 struct PostMessageEntry {
     data: JsValue,
+    ports: Vec<Handle>,
     sender_origin: String,
     sender_doc: Option<(u32, u32)>,
     target_origin: PostMessageTargetOrigin,
@@ -47,6 +48,9 @@ impl HostData for PostMessageQueue {
         for entry in &self.entries {
             visitor(entry.data);
             visitor(entry.target_win);
+            for &port in &entry.ports {
+                visitor(JsValue::from_handle(port));
+            }
         }
     }
 }
@@ -220,6 +224,9 @@ fn deliver_next_post_message(
     let mark = save_gc_roots(vm);
     push_gc_root(vm, entry.data);
     push_gc_root(vm, entry.target_win);
+    for &port in &entry.ports {
+        push_gc_root(vm, JsValue::from_handle(port));
+    }
     let res = (|| -> EcmaResult<JsValue> {
         let raw_target = unwrap_window_proxy(vm, entry.target_win);
         let target_child = raw_target
@@ -253,6 +260,15 @@ fn deliver_next_post_message(
             target_child.is_some(),
         )?;
         push_gc_root(vm, source);
+        let ports_arr = alloc_array(
+            vm,
+            entry
+                .ports
+                .iter()
+                .copied()
+                .map(JsValue::from_handle)
+                .collect(),
+        )?;
         let ev = alloc_object(vm)?;
         let ev_val = JsValue::from_handle(ev);
         push_gc_root(vm, ev_val);
@@ -262,6 +278,7 @@ fn deliver_next_post_message(
         define_readonly_prop(vm, ev, "data", entry.data)?;
         define_readonly_prop(vm, ev, "origin", origin_val)?;
         define_readonly_prop(vm, ev, "source", source)?;
+        define_readonly_prop(vm, ev, "ports", JsValue::from_handle(ports_arr))?;
         match target_child {
             Some((doc_id, generation)) => {
                 let _ = crate::js::iframe_lifecycle::with_child_frame_globals(
@@ -307,7 +324,8 @@ pub(crate) fn window_post_message(
     } else {
         arg(args, 2)
     };
-    let data = crate::js::web_std::structured_clone_with_transfer(vm, arg(args, 0), transfer_val)?;
+    let (data, ports) =
+        crate::js::web_std::structured_clone_with_ports(vm, arg(args, 0), transfer_val)?;
     let target_win = if this.as_handle().is_some() {
         this
     } else {
@@ -317,6 +335,7 @@ pub(crate) fn window_post_message(
     if let Some(store) = vm.host_data_mut::<PostMessageQueue>(root) {
         store.entries.push(PostMessageEntry {
             data,
+            ports,
             sender_origin,
             sender_doc,
             target_origin,

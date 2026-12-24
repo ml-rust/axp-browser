@@ -56,12 +56,12 @@ pub use messages::{
     MAX_SUBRESOURCE_HINTS, MAX_UPLOAD_FILE_BYTES, NO_PARENT_SLOT, RendererToHost, WireActionOp,
     WireDialogEvent, WireDialogKind, WireGeometryScrollDelta, WireNodeEntry, WireNodeRef,
     WireObservation, WireProjectionPatch, WireRect, WireRequest, WireResponse, WireSubresourceHint,
-    fnv1a_64_hex,
 };
 pub use messages_permissions::{
     ArchivedWireCredentialsMode, ArchivedWireGeolocationResult, ArchivedWirePermissionDecision,
     ArchivedWirePermissionKind, ArchivedWireSubresourceKind, WireCredentialsMode,
     WireGeolocationResult, WirePermissionDecision, WirePermissionKind, WireSubresourceKind,
+    fnv1a_64_hex,
 };
 pub use patch_limits::check_patch_limits;
 #[cfg(unix)]

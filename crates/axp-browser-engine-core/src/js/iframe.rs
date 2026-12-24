@@ -349,14 +349,39 @@ fn install_child_window_members(
     )
 }
 
+fn require_same_origin_child_win(
+    vm: &mut Vm,
+    this: JsValue,
+    prop: &str,
+) -> EcmaResult<ChildWindowHandle> {
+    if let Some(target_doc_id) = crate::js::iframe_nav::is_cross_origin_frame_proxy(vm, this) {
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            target_doc_id,
+            prop,
+        ));
+    }
+    let Some(h) = get_this_data::<ChildWindowHandle>(vm, this).copied() else {
+        return Err(type_error("Illegal invocation"));
+    };
+    if crate::js::cross_origin::is_cross_origin_target(vm, Some(h.doc_id)) {
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            Some(h.doc_id),
+            prop,
+        ));
+    }
+    Ok(h)
+}
+
 fn child_window_get_location(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    Ok(get_this_data::<ChildWindowHandle>(vm, this)
-        .and_then(|h| h.location)
-        .map_or_else(js_undef, JsValue::from_handle))
+    let h = require_same_origin_child_win(vm, this, "location")?;
+    Ok(h.location.map_or_else(js_undef, JsValue::from_handle))
 }
 
 fn child_window_set_location(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(loc) = get_this_data::<ChildWindowHandle>(vm, this).and_then(|h| h.location) {
+    let h = require_same_origin_child_win(vm, this, "location")?;
+    if let Some(loc) = h.location {
         return crate::js::iframe_nav::child_loc_set_href(vm, JsValue::from_handle(loc), args);
     }
     Ok(js_undef())
@@ -367,9 +392,7 @@ fn child_window_get_frame_element(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let Some(h) = get_this_data::<ChildWindowHandle>(vm, this).copied() else {
-        return Ok(js_null());
-    };
+    let h = require_same_origin_child_win(vm, this, "frameElement")?;
     let same_origin = with_bridge(vm, |st| {
         st.is_same_origin_docs(Some(h.doc_id), h.parent_doc_id)
     })?;
@@ -519,7 +542,7 @@ pub(crate) fn element_set_iframe_srcdoc(
                 .and_then(|n| n.attr("sandbox")),
         )
     })?;
-    crate::js::iframe_globals::cleanup_child_frame_state(vm, doc_id);
+    crate::js::iframe_globals::cleanup_child_frame_state_for_nav(vm, doc_id);
     with_bridge(vm, |st| {
         let parent_url = st.document_base_url_for(h.doc_id).map(str::to_owned);
         let _ = ensure_child_frame_doc(st, doc_id, h.generation);

@@ -9,6 +9,10 @@ mod channel;
 mod collections;
 mod eme;
 mod helpers;
+mod structured_clone;
+mod structured_clone_de;
+mod structured_clone_direct;
+mod structured_clone_ser;
 mod url;
 mod webgl2;
 mod webgl2_ext;
@@ -19,8 +23,11 @@ pub(crate) use abort_sched::{
     drain_microtasks, drain_one_raf_wave, pending_raf_count, read_abort_signal_id,
 };
 pub(crate) use canvas::{element_get_context, evict_doc_canvas_contexts, snapshot_canvas_frames};
-pub(crate) use channel::structured_clone_with_transfer;
 pub(crate) use collections::extract_headers_entries;
 pub(crate) use eme::is_media_keys_object;
 pub(crate) use helpers::{install_web_std_apis, is_callable};
+pub(crate) use structured_clone::SerializedValue;
+pub(crate) use structured_clone_de::deserialize_value;
+pub(crate) use structured_clone_direct::structured_clone_with_ports;
+pub(crate) use structured_clone_ser::serialize_for_transfer;
 pub(crate) use webgl2::webgl_context_dimensions;

@@ -90,7 +90,20 @@ pub(crate) fn restore_child_owned_globals(vm: &mut Vm, doc_id: u32) {
 
 /// Evict wrappers, timers, rAF/microtasks, DOM listeners, custom elements, and cached
 /// window/document objects belonging to child iframe `doc_id`, and restore pristine prototypes.
+///
+/// Removes the cached `WindowProxy` entry so torn-down or replaced `<iframe>` elements do not
+/// leak their proxy handles.
 pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
+    cleanup_child_frame_state_inner(vm, doc_id, false);
+}
+
+/// Evict child iframe execution state across a navigation (`src`, `srcdoc`, or `location`) while
+/// preserving the `WindowProxy` identity in `store.window_proxies` per the HTML standard.
+pub(crate) fn cleanup_child_frame_state_for_nav(vm: &mut Vm, doc_id: u32) {
+    cleanup_child_frame_state_inner(vm, doc_id, true);
+}
+
+fn cleanup_child_frame_state_inner(vm: &mut Vm, doc_id: u32, keep_window_proxy: bool) {
     restore_child_owned_globals(vm, doc_id);
     evict_wrappers_where(vm, |(d, _, _)| *d == Some(doc_id));
     evict_doc_class_lists(vm, doc_id);
@@ -120,7 +133,11 @@ pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
     });
     let removed_window = if let Some(store) = child_window_store_mut(vm) {
         let win = store.windows.remove(&doc_id).map(|(_, h)| h);
-        let proxy = store.window_proxies.remove(&doc_id).map(|(_, h)| h);
+        let proxy = if keep_window_proxy {
+            None
+        } else {
+            store.window_proxies.remove(&doc_id).map(|(_, h)| h)
+        };
         store.documents.remove(&doc_id);
         proxy.or(win)
     } else {
@@ -645,7 +662,10 @@ pub(crate) fn enter_child_frame_globals(
 ) -> EcmaResult<(Handle, Handle, SavedWindowGlobals)> {
     let child_win = get_or_create_child_window(vm, doc_id, generation)?;
     let child_doc = get_or_create_child_document(vm, doc_id, generation)?;
-    let child_loc = get_prop(vm, child_win, "location")?;
+    let child_loc = vm
+        .host_data::<crate::js::iframe::ChildWindowHandle>(child_win)
+        .and_then(|h| h.location)
+        .map_or_else(JsValue::undefined, JsValue::from_handle);
     let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(doc_id))?;
     let saved = swap_window_globals(
         vm,

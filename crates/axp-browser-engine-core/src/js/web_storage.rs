@@ -74,9 +74,10 @@ fn storage_map_mut<'a>(
     state: &'a mut DomBridgeState,
     kind: &StorageKind,
 ) -> &'a mut HashMap<String, String> {
+    let origin = state.active_document_origin();
     match kind {
-        StorageKind::Local => &mut state.local_storage,
-        StorageKind::Session => &mut state.session_storage,
+        StorageKind::Local => state.local_storage_by_origin.entry(origin).or_default(),
+        StorageKind::Session => state.session_storage_by_origin.entry(origin).or_default(),
     }
 }
 

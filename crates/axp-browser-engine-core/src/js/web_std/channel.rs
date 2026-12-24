@@ -1,33 +1,39 @@
-//! `MessageChannel`, `MessagePort`, and bounded `structuredClone` for `ecmar`.
+//! `MessageChannel` and `MessagePort` for `ecmar`.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use ecmar::heap::CellRef;
-use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
+use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, define_accessor, define_method, define_readonly_prop, get_prop,
+    alloc_array, alloc_object, arg, define_accessor, define_method, define_readonly_prop,
     get_this_data, get_this_data_mut, get_vm_data, install_host_data_object, js_null, js_str,
-    js_undef, range_error, set_prop, set_vm_data, throw_dom_exception, type_error,
+    js_undef, range_error, set_vm_data, type_error,
 };
 use crate::js::gc_roots::{push_gc_root, push_gc_roots, restore_gc_roots, save_gc_roots};
+use crate::js::iframe_lifecycle::with_child_frame_globals;
 
 use super::abort_sched::enqueue_microtask;
-use super::helpers::{
-    alloc_array_buffer, alloc_typed_array, is_array, is_callable, object_own_keys, read_str_arg,
-    register_ctor,
-};
+use super::helpers::{is_callable, read_str_arg, register_ctor};
+pub(super) use super::structured_clone_direct::structured_clone_with_ports;
+pub(super) use super::structured_clone_ser::global_structured_clone;
 
 const MAX_PORT_QUEUE: usize = 4096;
 const MAX_PORT_LISTENERS: usize = 256;
 const MESSAGE_PORT_QUEUE_GLOBAL: &str = "__axp_message_port_queue";
 
+struct PortMsgEntry {
+    peer: Handle,
+    data: JsValue,
+    ports: Vec<Handle>,
+}
+
 #[derive(Default)]
 struct MessagePortQueue {
-    entries: Vec<(Handle, JsValue)>,
+    entries: Vec<PortMsgEntry>,
+    helpers_root: Option<Handle>,
 }
 
 impl HostData for MessagePortQueue {
@@ -40,15 +46,24 @@ impl HostData for MessagePortQueue {
     }
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &(port, val) in &self.entries {
-            visitor(JsValue::from_handle(port));
-            visitor(val);
+        for entry in &self.entries {
+            visitor(JsValue::from_handle(entry.peer));
+            visitor(entry.data);
+            for &p in &entry.ports {
+                visitor(JsValue::from_handle(p));
+            }
+        }
+        if let Some(h) = self.helpers_root {
+            visitor(JsValue::from_handle(h));
         }
     }
 }
 
 #[derive(Clone, Copy)]
 struct MessagePortQueueRoot(Handle);
+
+#[derive(Clone, Copy)]
+struct MessagePortProto(Handle);
 
 fn ensure_message_port_queue(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = get_vm_data::<MessagePortQueueRoot>(vm).copied() {
@@ -61,12 +76,32 @@ fn ensure_message_port_queue(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(holder)
 }
 
+/// Root the internal structured-clone helpers handle inside the VM's port queue
+/// without exposing any global binding on `globalThis`.
+pub(super) fn root_clone_helpers(vm: &mut Vm, helpers: Handle) -> bool {
+    let Some(root) = get_vm_data::<MessagePortQueueRoot>(vm).copied() else {
+        return false;
+    };
+    let Some(q) = vm.host_data_mut::<MessagePortQueue>(root.0) else {
+        return false;
+    };
+    q.helpers_root = Some(helpers);
+    true
+}
+
+#[derive(Clone, Copy)]
+struct PortListener {
+    callback: JsValue,
+    doc_id: Option<u32>,
+}
+
 #[derive(Default)]
 struct MessagePortInner {
     peer: Option<Handle>,
     closed: Cell<bool>,
-    onmessage: Option<JsValue>,
-    listeners: Vec<JsValue>,
+    detached: Cell<bool>,
+    onmessage: Option<PortListener>,
+    listeners: Vec<PortListener>,
 }
 
 #[derive(Clone, Default)]
@@ -89,24 +124,87 @@ impl HostData for MessagePortData {
                 visitor(JsValue::from_handle(peer));
             }
             if let Some(onmessage) = inner.onmessage {
-                visitor(onmessage);
+                visitor(onmessage.callback);
             }
-            for &listener in &inner.listeners {
-                visitor(listener);
+            for listener in &inner.listeners {
+                visitor(listener.callback);
             }
         }
     }
 }
 
-/// Register the global `MessageChannel` constructor and delivery queue.
+/// Return `true` if `h` is a `MessagePort` object.
+pub(super) fn is_message_port(vm: &Vm, h: Handle) -> bool {
+    vm.host_data::<MessagePortData>(h).is_some()
+}
+
+/// Return `true` if `MessagePort` `h` has already been detached or closed.
+pub(super) fn is_port_detached(vm: &Vm, h: Handle) -> bool {
+    vm.host_data::<MessagePortData>(h)
+        .and_then(|d| d.inner.try_borrow().ok())
+        .is_some_and(|inner| inner.detached.get())
+}
+
+/// Allocate a fresh, unentangled `MessagePort` object (used during transfer).
+pub(super) fn alloc_message_port(vm: &mut Vm) -> EcmaResult<Handle> {
+    build_message_port(vm)
+}
+
+/// Move `src`'s peer link and queued messages to `dst` and neuter `src`.
+pub(super) fn complete_port_transfer(vm: &mut Vm, src: Handle, dst: Handle) {
+    let peer = vm.host_data::<MessagePortData>(src).and_then(|d| {
+        let mut inner = d.inner.try_borrow_mut().ok()?;
+        let peer = inner.peer.take();
+        inner.closed.set(true);
+        inner.detached.set(true);
+        inner.onmessage = None;
+        inner.listeners.clear();
+        peer
+    });
+    if let Some(d_dst) = vm.host_data::<MessagePortData>(dst)
+        && let Ok(mut inner) = d_dst.inner.try_borrow_mut()
+    {
+        inner.peer = peer;
+    }
+    if let Some(peer_h) = peer
+        && let Some(d_peer) = vm.host_data::<MessagePortData>(peer_h)
+        && let Ok(mut inner) = d_peer.inner.try_borrow_mut()
+        && inner.peer == Some(src)
+    {
+        inner.peer = Some(dst);
+    }
+    if let Some(root) = get_vm_data::<MessagePortQueueRoot>(vm).copied()
+        && let Some(q) = vm.host_data_mut::<MessagePortQueue>(root.0)
+    {
+        for entry in &mut q.entries {
+            if entry.peer == src {
+                entry.peer = dst;
+            }
+        }
+    }
+}
+
+/// Register the global `MessagePort` and `MessageChannel` constructors and delivery queue.
 pub(crate) fn install_message_channel(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let _ = ensure_message_port_queue(vm)?;
+    let (_port_ctor, port_proto) = register_ctor(
+        vm,
+        window,
+        "MessagePort",
+        Box::new(|_vm, _this, _args| Err(type_error("Illegal constructor"))),
+    )?;
+    set_vm_data(vm, MessagePortProto(port_proto));
     let _ = register_ctor(vm, window, "MessageChannel", Box::new(message_channel_ctor))?;
+    // Pre-capture pristine builtins before any page script executes.
+    let _ = super::structured_clone::ensure_helpers(vm)?;
     Ok(())
 }
 
 fn build_message_port(vm: &mut Vm) -> EcmaResult<Handle> {
-    let obj = install_host_data_object(vm, vm.object_proto(), MessagePortData::default())?;
+    let proto = get_vm_data::<MessagePortProto>(vm)
+        .map(|p| p.0)
+        .or_else(|| vm.object_proto());
+    let obj = install_host_data_object(vm, proto, MessagePortData::default())?;
     define_accessor(
         vm,
         obj,
@@ -142,14 +240,18 @@ fn message_channel_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaR
 
 fn port_get_onmessage(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let cb = get_this_data::<MessagePortData>(vm, this)
-        .and_then(|d| d.inner.try_borrow().ok()?.onmessage)
+        .and_then(|d| d.inner.try_borrow().ok()?.onmessage.map(|l| l.callback))
         .unwrap_or_else(js_null);
     Ok(cb)
 }
 
 fn port_set_onmessage(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let raw = arg(args, 0);
-    let cb = is_callable(vm, raw).then_some(raw);
+    let doc_id = with_bridge(vm, |s| s.active_doc).ok().flatten();
+    let cb = is_callable(vm, raw).then_some(PortListener {
+        callback: raw,
+        doc_id,
+    });
     if let Some(d) = get_this_data_mut::<MessagePortData>(vm, this)
         && let Ok(mut inner) = d.inner.try_borrow_mut()
     {
@@ -179,13 +281,17 @@ fn port_add_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     if !is_callable(vm, cb) {
         return Ok(js_undef());
     }
+    let doc_id = with_bridge(vm, |s| s.active_doc).ok().flatten();
     let full = if let Some(d) = get_this_data_mut::<MessagePortData>(vm, this)
         && let Ok(mut inner) = d.inner.try_borrow_mut()
     {
         if inner.listeners.len() >= MAX_PORT_LISTENERS {
             true
         } else {
-            inner.listeners.push(cb);
+            inner.listeners.push(PortListener {
+                callback: cb,
+                doc_id,
+            });
             false
         }
     } else {
@@ -205,7 +311,7 @@ fn port_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     let Some(peer) = peer else {
         return Ok(js_undef());
     };
-    let cloned = structured_clone_with_transfer(vm, arg(args, 0), arg(args, 1))?;
+    let (cloned, ports) = structured_clone_with_ports(vm, arg(args, 0), arg(args, 1))?;
     let root = ensure_message_port_queue(vm)?;
     let Some(q) = vm.host_data_mut::<MessagePortQueue>(root) else {
         return Ok(js_undef());
@@ -213,7 +319,11 @@ fn port_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     if q.entries.len() >= MAX_PORT_QUEUE {
         return Err(range_error("MessagePort queue limit exceeded"));
     }
-    q.entries.push((peer, cloned));
+    q.entries.push(PortMsgEntry {
+        peer,
+        data: cloned,
+        ports,
+    });
     let cb = vm.alloc_host_method(Box::new(deliver_port_msg))?;
     enqueue_microtask(vm, cb)?;
     Ok(js_undef())
@@ -230,14 +340,17 @@ fn deliver_port_msg(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResul
                 Some(q.entries.remove(0))
             }
         });
-    let Some((peer, data)) = next else {
+    let Some(entry) = next else {
         return Ok(js_undef());
     };
     let mark = save_gc_roots(vm);
-    let peer_val = JsValue::from_handle(peer);
+    let peer_val = JsValue::from_handle(entry.peer);
     push_gc_root(vm, peer_val);
-    push_gc_root(vm, data);
-    let res = deliver_port_msg_inner(vm, peer, peer_val, data);
+    push_gc_root(vm, entry.data);
+    for &p in &entry.ports {
+        push_gc_root(vm, JsValue::from_handle(p));
+    }
+    let res = deliver_port_msg_inner(vm, entry.peer, peer_val, entry.data, &entry.ports);
     restore_gc_roots(vm, mark);
     res
 }
@@ -247,6 +360,7 @@ fn deliver_port_msg_inner(
     peer: Handle,
     peer_val: JsValue,
     data: JsValue,
+    ports: &[Handle],
 ) -> EcmaResult<JsValue> {
     let Some((closed, cbs)) = vm.host_data::<MessagePortData>(peer).and_then(|d| {
         let inner = d.inner.try_borrow().ok()?;
@@ -261,7 +375,12 @@ fn deliver_port_msg_inner(
     if closed || cbs.is_empty() {
         return Ok(js_undef());
     }
-    push_gc_roots(vm, &cbs);
+    let cb_vals: Vec<JsValue> = cbs.iter().map(|l| l.callback).collect();
+    push_gc_roots(vm, &cb_vals);
+    let ports_arr = alloc_array(
+        vm,
+        ports.iter().copied().map(JsValue::from_handle).collect(),
+    )?;
     let ev = alloc_object(vm)?;
     let ev_val = JsValue::from_handle(ev);
     push_gc_root(vm, ev_val);
@@ -269,224 +388,13 @@ fn deliver_port_msg_inner(
     define_readonly_prop(vm, ev, "type", msg_type)?;
     define_readonly_prop(vm, ev, "data", data)?;
     define_readonly_prop(vm, ev, "target", peer_val)?;
-    for cb in cbs {
-        if is_callable(vm, cb) {
-            let _ = vm.call_value(cb, peer_val, &[ev_val])?;
+    define_readonly_prop(vm, ev, "ports", JsValue::from_handle(ports_arr))?;
+    for listener in cbs {
+        if is_callable(vm, listener.callback) {
+            let _ = with_child_frame_globals(vm, listener.doc_id, |vm| {
+                vm.call_value(listener.callback, peer_val, &[ev_val])
+            })?;
         }
     }
     Ok(js_undef())
-}
-
-fn data_clone_error(vm: &mut Vm, msg: &str) -> ecmar::EcmaError {
-    throw_dom_exception(vm, "DataCloneError", msg)
-}
-
-fn parse_transfer_list(vm: &mut Vm, transfer_val: JsValue) -> EcmaResult<Vec<Handle>> {
-    if transfer_val.is_nullish() {
-        return Ok(Vec::new());
-    }
-    let Some(h) = transfer_val.as_handle() else {
-        return Err(type_error(
-            "Transfer list must be an array of transferables.",
-        ));
-    };
-    let items: Vec<JsValue> = if let Some(arr) = vm.heap.array(h) {
-        arr.to_vec()
-    } else {
-        return Err(type_error(
-            "Transfer list must be an array of transferables.",
-        ));
-    };
-    let mut seen = HashSet::with_capacity(items.len());
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(th) = item.as_handle() else {
-            return Err(data_clone_error(vm, "Value could not be transferred."));
-        };
-        let Some(ab) = vm.heap.array_buffer(th) else {
-            return Err(data_clone_error(
-                vm,
-                "Object in transfer list is not transferable.",
-            ));
-        };
-        if ab.detached {
-            return Err(data_clone_error(
-                vm,
-                "ArrayBuffer in transfer list is already detached.",
-            ));
-        }
-        if !seen.insert(th) {
-            return Err(data_clone_error(
-                vm,
-                "Duplicate transferable in transfer list.",
-            ));
-        }
-        out.push(th);
-    }
-    Ok(out)
-}
-
-fn clone_array_buffer(
-    vm: &mut Vm,
-    handle: Handle,
-    transfer_set: &HashSet<Handle>,
-    memo: &mut HashMap<Handle, JsValue>,
-) -> EcmaResult<JsValue> {
-    if let Some(&existing) = memo.get(&handle) {
-        return Ok(existing);
-    }
-    let detached = vm.heap.array_buffer(handle).is_some_and(|ab| ab.detached);
-    if detached {
-        return Err(data_clone_error(vm, "Cannot clone a detached ArrayBuffer."));
-    }
-    let bytes = vm
-        .heap
-        .array_buffer(handle)
-        .map(|ab| ab.data.clone())
-        .unwrap_or_default();
-    if transfer_set.contains(&handle) {
-        vm.detach_array_buffer(JsValue::from_handle(handle))?;
-    }
-    let cloned = JsValue::from_handle(alloc_array_buffer(vm, bytes)?);
-    memo.insert(handle, cloned);
-    Ok(cloned)
-}
-
-fn structured_clone_inner(
-    vm: &mut Vm,
-    val: JsValue,
-    depth: usize,
-    transfer_set: &HashSet<Handle>,
-    memo: &mut HashMap<Handle, JsValue>,
-) -> EcmaResult<JsValue> {
-    if depth > 64 {
-        return Err(data_clone_error(
-            vm,
-            "Maximum structured clone depth exceeded.",
-        ));
-    }
-    let Some(handle) = val.as_handle() else {
-        return Ok(val);
-    };
-    if let Some(&existing) = memo.get(&handle) {
-        return Ok(existing);
-    }
-    match handle.kind() {
-        HeapKind::String | HeapKind::BigInt => return Ok(val),
-        HeapKind::Symbol => return Err(data_clone_error(vm, "Symbol could not be cloned.")),
-        HeapKind::Function
-        | HeapKind::NativeFn
-        | HeapKind::Generator
-        | HeapKind::Promise
-        | HeapKind::Proxy
-        | HeapKind::WeakMap
-        | HeapKind::WeakSet
-        | HeapKind::WeakRef => {
-            return Err(data_clone_error(vm, "Value could not be cloned."));
-        }
-        _ => {}
-    }
-    if vm.heap.array_buffer(handle).is_some() {
-        return clone_array_buffer(vm, handle, transfer_set, memo);
-    }
-    if let Some((kind, buf_handle, byte_offset, length)) = vm
-        .heap
-        .typed_array(handle)
-        .map(|ta| (ta.kind, ta.buffer, ta.byte_offset, ta.length))
-    {
-        let cloned_buf_val = clone_array_buffer(vm, buf_handle, transfer_set, memo)?;
-        let byte_len = length.saturating_mul(kind.byte_width());
-        let slice = cloned_buf_val
-            .as_handle()
-            .and_then(|bh| vm.heap.buffer_bytes(bh))
-            .and_then(|d| d.get(byte_offset..byte_offset.saturating_add(byte_len)))
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default();
-        let out = JsValue::from_handle(alloc_typed_array(vm, kind, slice)?);
-        memo.insert(handle, out);
-        return Ok(out);
-    }
-    if let Some(CellRef::Object(_)) = vm.heap.cell(handle)
-        && vm
-            .host_data::<crate::js::element::ElementHandle>(handle)
-            .is_some()
-    {
-        return Err(data_clone_error(vm, "DOM Node could not be cloned."));
-    }
-    if is_array(vm, handle) {
-        let items: Vec<JsValue> = vm
-            .heap
-            .array(handle)
-            .map(|arr| arr.to_vec())
-            .unwrap_or_default();
-        let out_arr = alloc_array(vm, Vec::new())?;
-        let out_val = JsValue::from_handle(out_arr);
-        memo.insert(handle, out_val);
-        let mark = save_gc_roots(vm);
-        push_gc_root(vm, out_val);
-        push_gc_roots(vm, &items);
-        let res = (|| -> EcmaResult<()> {
-            for (idx, item) in items.into_iter().enumerate() {
-                let cloned = structured_clone_inner(vm, item, depth + 1, transfer_set, memo)?;
-                set_prop(vm, out_arr, &idx.to_string(), cloned)?;
-            }
-            Ok(())
-        })();
-        restore_gc_roots(vm, mark);
-        res?;
-        return Ok(out_val);
-    }
-    if vm.heap.obj(handle).is_some() {
-        let keys = object_own_keys(vm, handle);
-        let out = alloc_object(vm)?;
-        let out_val = JsValue::from_handle(out);
-        memo.insert(handle, out_val);
-        let mark = save_gc_roots(vm);
-        push_gc_root(vm, out_val);
-        let res = (|| -> EcmaResult<()> {
-            for key in keys {
-                let v = get_prop(vm, handle, &key)?;
-                let cloned = structured_clone_inner(vm, v, depth + 1, transfer_set, memo)?;
-                set_prop(vm, out, &key, cloned)?;
-            }
-            Ok(())
-        })();
-        restore_gc_roots(vm, mark);
-        res?;
-        return Ok(out_val);
-    }
-    Err(data_clone_error(vm, "Object could not be cloned."))
-}
-
-/// Perform HTML structured clone of `val`, applying `transfer_val` (if provided).
-pub(crate) fn structured_clone_with_transfer(
-    vm: &mut Vm,
-    val: JsValue,
-    transfer_val: JsValue,
-) -> EcmaResult<JsValue> {
-    let transfers = parse_transfer_list(vm, transfer_val)?;
-    let transfer_set: HashSet<Handle> = transfers.iter().copied().collect();
-    let mut memo = HashMap::new();
-    let cloned = structured_clone_inner(vm, val, 0, &transfer_set, &mut memo)?;
-    for th in transfers {
-        if !memo.contains_key(&th) {
-            let _ = vm.detach_array_buffer(JsValue::from_handle(th));
-        }
-    }
-    Ok(cloned)
-}
-
-pub(super) fn global_structured_clone(
-    vm: &mut Vm,
-    _this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let transfer = if let Some(opt_h) = arg(args, 1).as_handle()
-        && matches!(opt_h.kind(), HeapKind::Object | HeapKind::Proxy)
-    {
-        get_prop(vm, opt_h, "transfer")?
-    } else {
-        js_undef()
-    };
-    structured_clone_with_transfer(vm, arg(args, 0), transfer)
 }

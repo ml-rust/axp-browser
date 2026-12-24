@@ -15,6 +15,7 @@ use crate::js::ecmar_rt::{
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::events::{add_handle_listener, remove_handle_listener};
 use crate::js::iframe::{read_doc_id, record_child_listener, with_doc_dom};
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 const LIFECYCLE_ROOTS_GLOBAL: &str = "__axp_lifecycle_roots";
 
@@ -27,6 +28,7 @@ enum LifecycleTarget {
 #[derive(Clone)]
 struct LifecycleListenerEntry {
     id: u64,
+    doc_id: Option<u32>,
     target: LifecycleTarget,
     event_type: String,
     callback: JsValue,
@@ -502,6 +504,7 @@ fn add_lifecycle_listener(
     if !is_callable(callback) {
         return Err(type_error("addEventListener requires a callable listener"));
     }
+    let doc_id = active_doc_id(vm);
     let root = ensure_lifecycle_gc_root(vm)?;
     let store = get_vm_data_mut::<LifecycleListenerStore>(vm)
         .ok_or_else(|| type_error("lifecycle listener store not initialized"))?;
@@ -512,6 +515,7 @@ fn add_lifecycle_listener(
     store.next_id = id;
     store.entries.push(LifecycleListenerEntry {
         id,
+        doc_id,
         target,
         event_type,
         callback,
@@ -544,7 +548,7 @@ fn dispatch_to_target(
     custom_event: Option<JsValue>,
 ) -> EcmaResult<()> {
     let normalized = event_name.to_ascii_lowercase();
-    let listeners: Vec<JsValue> = {
+    let listeners: Vec<(Option<u32>, JsValue)> = {
         let Some(store) = get_vm_data::<LifecycleListenerStore>(vm) else {
             return Ok(());
         };
@@ -552,7 +556,7 @@ fn dispatch_to_target(
             .entries
             .iter()
             .filter(|entry| entry.target == target && entry.event_type == normalized)
-            .map(|entry| entry.callback)
+            .map(|entry| (entry.doc_id, entry.callback))
             .collect()
     };
     let prop_name = match target {
@@ -601,14 +605,15 @@ fn dispatch_to_target(
     };
 
     let mut call_result = Ok(());
-    if let Some(handler) = on_handler
-        && let Err(err) = vm.call_value(handler, target_obj, &[event_obj])
-    {
-        call_result = Err(err);
+    if let Some(handler) = on_handler {
+        let active_doc = active_doc_id(vm);
+        if let Err(err) = call_in_doc(vm, active_doc, handler, target_obj, &[event_obj]) {
+            call_result = Err(err);
+        }
     }
     if call_result.is_ok() {
-        for listener in listeners {
-            if let Err(err) = vm.call_value(listener, target_obj, &[event_obj]) {
+        for (doc_id, listener) in listeners {
+            if let Err(err) = call_in_doc(vm, doc_id, listener, target_obj, &[event_obj]) {
                 call_result = Err(err);
                 break;
             }

@@ -156,6 +156,7 @@ pub(crate) fn drain_all_microtasks_watched(
     }
     vm.drain_microtasks()
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    crate::js::iframe_lifecycle::drain_unhandled_rejections(vm, None);
     Ok(())
 }
 
@@ -371,8 +372,9 @@ fn extract_script_outcome(
         Ok(mut guard) => {
             *dom = std::mem::take(&mut guard.dom);
             if let Some((local, session)) = storage {
-                *local = std::mem::take(&mut guard.local_storage);
-                *session = std::mem::take(&mut guard.session_storage);
+                let (l, s) = guard.sync_top_storage_out();
+                *local = l;
+                *session = s;
             }
             let outcome = JsRunOutcome {
                 scripts_executed,
@@ -391,6 +393,7 @@ fn extract_script_outcome(
                 default_prevented: false,
                 canvas_frames,
                 dialogs,
+                cookie_writes: std::mem::take(&mut guard.pending_cookie_writes),
             };
             let err = eval_res.err().or_else(|| watchdog.check().err());
             (outcome, err)

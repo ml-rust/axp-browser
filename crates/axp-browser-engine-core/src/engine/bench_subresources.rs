@@ -23,9 +23,22 @@ pub(super) fn take_turn_state(
     frame: &mut FrameState,
     local_storage: &mut HashMap<String, String>,
 ) -> TurnState {
+    let mut ls = std::mem::take(local_storage);
+    if let Some(lines) = frame.pending_cookie_sync.take() {
+        ls.insert(
+            crate::js::dom_bridge_doc::COOKIE_SYNC_KEY.to_owned(),
+            "1".to_owned(),
+        );
+        for (idx, line) in lines.into_iter().enumerate() {
+            ls.insert(
+                format!("{}{idx}", crate::js::dom_bridge_doc::COOKIE_IN_PREFIX),
+                line,
+            );
+        }
+    }
     TurnState {
         dom: std::mem::take(&mut frame.dom),
-        local_storage: std::mem::take(local_storage),
+        local_storage: ls,
         session_storage: std::mem::take(&mut frame.session_storage),
         child_frames: std::mem::take(&mut frame.child_frames),
     }
@@ -299,38 +312,43 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
         }
         let is_script = tag.eq_ignore_ascii_case("script");
         let is_iframe = tag.eq_ignore_ascii_case("iframe");
+        if tag.eq_ignore_ascii_case("img") {
+            if let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty())
+                && !should_skip_subresource_src(src, false)
+            {
+                let (slot_index, generation, src_owned) =
+                    (slot.slot_index, slot.generation, src.to_owned());
+                queue_dynamic_img_hint(frame, slot_index, generation, src_owned, &mut newly_found);
+            }
+            continue;
+        }
         if (!is_script && !is_iframe) || (is_script && slot.attr("nomodule").is_some()) {
             continue;
         }
         if is_iframe && let Some(srcdoc) = slot.attr("srcdoc") {
             let (slot_index, generation) = (slot.slot_index, slot.generation);
-            let sandbox_attr = slot.attr("sandbox").map(str::to_owned);
-            let srcdoc_owned = srcdoc.to_owned();
+            let (sb, sd) = (slot.attr("sandbox").map(str::to_owned), srcdoc.to_owned());
             queue_dynamic_srcdoc_iframe(
                 frame,
                 slot_index,
                 generation,
-                &srcdoc_owned,
-                sandbox_attr.as_deref(),
+                &sd,
+                sb.as_deref(),
                 max_hints,
             );
             continue;
         }
         let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
             if is_script {
-                let slot_index = slot.slot_index;
-                let generation = slot.generation;
-                let raw_type = slot.attr("type").map(str::trim).unwrap_or("");
-                let is_importmap = raw_type.eq_ignore_ascii_case("importmap");
-                if is_importmap || raw_type.eq_ignore_ascii_case("module") {
-                    collect_inline_script_module_hints(
-                        frame,
-                        slot_index,
-                        generation,
-                        is_importmap,
-                        &mut newly_found,
-                    );
-                }
+                let (slot_index, generation) = (slot.slot_index, slot.generation);
+                let raw_type = slot.attr("type").map(str::trim).unwrap_or("").to_owned();
+                maybe_queue_inline_script_module(
+                    frame,
+                    slot_index,
+                    generation,
+                    &raw_type,
+                    &mut newly_found,
+                );
             }
             continue;
         };
@@ -353,6 +371,44 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
     }
     collect_nested_iframe_hints(frame, &mut newly_found);
     commit_dynamic_subresource_hints(frame, newly_found, max_hints, scan_epoch);
+}
+
+fn maybe_queue_inline_script_module(
+    frame: &mut FrameState,
+    slot_index: u32,
+    generation: u32,
+    raw_type: &str,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    let is_importmap = raw_type.eq_ignore_ascii_case("importmap");
+    if is_importmap || raw_type.eq_ignore_ascii_case("module") {
+        collect_inline_script_module_hints(
+            frame,
+            slot_index,
+            generation,
+            is_importmap,
+            newly_found,
+        );
+    }
+}
+
+fn queue_dynamic_img_hint(
+    frame: &mut FrameState,
+    slot_index: u32,
+    generation: u32,
+    src_owned: String,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    let resolved = resolve_url_against_base(&frame.url, &src_owned);
+    if frame
+        .seen_subresource_urls
+        .insert(format!("img:{slot_index}:{generation}:{resolved}"))
+    {
+        newly_found.push(WireSubresourceHint::get(
+            WireSubresourceKind::Image,
+            src_owned,
+        ));
+    }
 }
 
 fn queue_dynamic_src_hint(
@@ -676,8 +732,9 @@ pub(super) fn subresource_url_header(headers: &[(String, String)]) -> Option<Str
     })
 }
 
-pub(super) fn find_matching_dynamic_script_slots(
+pub(super) fn find_matching_dynamic_tag_slots(
     frame: &FrameState,
+    tag_name: &str,
     raw_url: &str,
 ) -> Vec<(u32, u32)> {
     let resolved = super::subresource_ingest::resolve_url_against_base(&frame.url, raw_url);
@@ -685,7 +742,7 @@ pub(super) fn find_matching_dynamic_script_slots(
         .dom
         .iter_slots()
         .filter_map(|slot| {
-            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
+            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag_name))
                 || !frame.dom.is_connected(slot.slot_index)
                 || frame
                     .completed_script_slots
@@ -700,73 +757,6 @@ pub(super) fn find_matching_dynamic_script_slots(
                 .then_some((slot.slot_index, slot.generation))
         })
         .collect()
-}
-
-pub(super) type PendingFetchMetaMap =
-    std::collections::HashMap<u64, (crate::js::FetchCacheMode, Vec<(String, String)>, String)>;
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn dispatch_dynamic_script_event_on_frame(
-    frame: &mut FrameState,
-    raw_url: &str,
-    event_type: &str,
-    limits: crate::js::JsLimits,
-    fetch_cache: &std::sync::Arc<crate::js::FetchCacheMap>,
-    local_storage: &mut std::collections::HashMap<String, String>,
-    origin: &str,
-    pending_fetch_meta: &mut PendingFetchMetaMap,
-) {
-    let script_slots = find_matching_dynamic_script_slots(frame, raw_url);
-    if script_slots.is_empty() || frame.js_actor.is_none() {
-        return;
-    }
-    for &pair in &script_slots {
-        frame.completed_script_slots.insert(pair);
-    }
-    let frame_url = frame.url.clone();
-    let raf_mode = frame.js_raf_mode;
-    let farbling_seed = frame.js_farbling_seed;
-    for (slot_idx, slot_gen) in script_slots {
-        let turn_state = take_turn_state(frame, local_storage);
-        let (returned, dispatch_res) = match frame.js_actor.as_mut() {
-            Some(actor) => actor.dispatch_dom_event(
-                turn_state,
-                slot_idx,
-                slot_gen,
-                event_type.to_owned(),
-                false,
-                false,
-                None,
-                limits,
-                Some(frame_url.clone()),
-                std::sync::Arc::clone(fetch_cache),
-                raf_mode,
-                farbling_seed,
-            ),
-            None => (turn_state, Ok(crate::js::JsRunOutcome::default())),
-        };
-        restore_turn_state(frame, local_storage, returned);
-        match dispatch_res {
-            Ok(outcome) => {
-                super::frame_state::apply_turn_side_effects(frame, &outcome);
-                super::frame_state::append_pending_fetch_hints(
-                    &mut frame.pending_tick_subresources,
-                    &outcome.pending_fetches,
-                );
-                for pf in &outcome.pending_fetches {
-                    let req_origin = pf
-                        .request_origin
-                        .clone()
-                        .unwrap_or_else(|| origin.to_owned());
-                    pending_fetch_meta.insert(
-                        pf.request_id,
-                        (pf.cache_mode, pf.headers.clone(), req_origin),
-                    );
-                }
-            }
-            Err(error) => frame.last_script_error = Some(error.to_string()),
-        }
-    }
 }
 
 fn has_document_hint(
