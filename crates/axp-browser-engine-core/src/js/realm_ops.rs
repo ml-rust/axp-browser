@@ -594,7 +594,11 @@ impl FrameJsRealm {
                 ecmar::JsValue::from_handle(el),
             );
             if let Some(store) = crate::js::iframe::child_window_store(vm)
-                && let Some((g, cb)) = store.onload_handlers.get(&doc_id).copied()
+                && let Some((g, cb)) = store
+                    .onload_handlers
+                    .get(&doc_id)
+                    .or_else(|| store.onload_handlers.get(&iframe_slot))
+                    .copied()
                 && g == generation
                 && crate::js::iframe_lifecycle::is_callable(cb)
             {

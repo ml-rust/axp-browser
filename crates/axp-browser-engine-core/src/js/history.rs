@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use url::Url;
 
-use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
     get_vm_data_mut, js_num, js_str, js_undef, range_error, set_prop, set_vm_data,
@@ -315,7 +315,12 @@ fn navigate_history_delta(vm: &mut Vm, delta: isize) -> EcmaResult<JsValue> {
     let ev_type = js_str(vm, "popstate")?;
     define_readonly_prop(vm, event_obj, "type", ev_type)?;
     define_readonly_prop(vm, event_obj, "state", state_val)?;
-    dispatch_window_event_obj(vm, "popstate", JsValue::from_handle(event_obj))?;
+    crate::js::iframe_lifecycle::dispatch_window_event_for_doc(
+        vm,
+        doc_id,
+        "popstate",
+        JsValue::from_handle(event_obj),
+    )?;
     Ok(js_undef())
 }
 

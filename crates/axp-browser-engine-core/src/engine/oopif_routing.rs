@@ -189,8 +189,7 @@ impl CoreRenderer {
             html,
             local_storage_seed,
         } = args;
-        let vp_w = viewport_width.max(1);
-        let vp_h = viewport_height.max(1);
+        let (vp_w, vp_h) = (viewport_width.max(1), viewport_height.max(1));
         let viewport = Viewport {
             width: vp_w as f32,
             height: vp_h as f32,
@@ -219,136 +218,38 @@ impl CoreRenderer {
             (vp_w, vp_h),
             &referrer,
         );
-        let has_scripts = !collect_script_items(&dom).is_empty();
-        let mut js_actor = None;
-        let mut last_script_error = None;
-        let mut console_logs = Vec::new();
-        let mut pending_cookie_writes = Vec::new();
-        let mut pending_navigation = None;
-        let mut pending_cross_process_messages = Vec::new();
-        let mut canvas_frames = HashMap::new();
-        let mut child_frames = HashMap::new();
-        if has_scripts {
-            let mut actor = JsRealmActor::new(1);
-            let turn_state = TurnState {
-                dom: std::mem::take(&mut dom),
-                local_storage: std::mem::take(local_storage),
-                session_storage: std::mem::take(&mut session_storage),
-                child_frames: HashMap::new(),
-                frame_tree: std::mem::take(&mut frame_tree),
-            };
-            let (returned, outcome, err) = actor.eval_document_scripts(
-                turn_state,
-                limits,
-                Some(url.clone()),
-                Some(0),
-                false,
-                Arc::clone(&self.fetch_cache),
-                Arc::new(HashMap::new()),
-                limits.raf_mode,
-                None,
-            );
-            dom = returned.dom;
-            *local_storage = returned.local_storage;
-            session_storage = returned.session_storage;
-            child_frames = returned.child_frames;
-            frame_tree = returned.frame_tree;
-            canvas_frames = outcome.canvas_frames;
-            console_logs = outcome.console_logs;
-            pending_cookie_writes = outcome.cookie_writes;
-            super::frame_state::append_pending_fetch_hints(
-                &mut all_hints,
-                &outcome.pending_fetches,
-            );
-            if let Some(nav_url) = outcome.pending_navigation_url {
-                pending_navigation = Some((nav_url, outcome.pending_navigation_replace));
-            }
-            for msg in &outcome.outbound_agent_messages {
-                pending_cross_process_messages.push(cross_agent_to_wire(msg));
-            }
-            if let Some(e) = err {
-                last_script_error = Some(e.to_string());
-            }
-            js_actor = Some(actor);
-        }
-        let local_storage_writes = diff_local_storage(&before_ls, local_storage);
-        let styles = compute_styles_with_state(
-            &dom,
-            &MediaEnv {
-                viewport_width: vp_w as f32,
-                viewport_height: vp_h as f32,
-                ..MediaEnv::default()
-            },
-            &[],
-            &crate::css::InteractionState::default(),
+        let init = run_child_initial_scripts(
+            &mut dom,
+            local_storage,
+            &mut session_storage,
+            &mut frame_tree,
+            &url,
+            limits,
+            &self.fetch_cache,
+            &mut all_hints,
         );
-        let layout = compute_layout(&dom, &styles, viewport);
+        let local_storage_writes = diff_local_storage(&before_ls, local_storage);
+        let (styles, layout) = compute_child_styles_and_layout(&dom, viewport, vp_w, vp_h);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let origin_id = self.next_origin_id;
-        let frame = FrameState {
+        let frame = build_child_frame_state(
             tab_id,
-            frame_id: child_frame_id,
+            child_frame_id,
             origin_id,
-            document_epoch: 1,
-            url: url.clone(),
-            mutation_seq: 1,
-            cursor: 1,
+            url.clone(),
             dom,
             styles,
             layout,
-            styles_dirty: false,
-            layout_dirty: false,
             viewport,
-            ime_events: Vec::new(),
-            ime_seq: 0,
-            ime_cancelled: false,
-            focused_slot: None,
-            focused_frame_id: None,
-            last_pointer_xy: None,
-            hovered_slot: None,
-            pointer_down_slot: None,
-            video_frames: HashMap::new(),
-            canvas_frames,
-            last_script_error,
-            console_logs,
-            layout_us: 0,
-            paint_us: 0,
-            script_us: 0,
-            last_frame_bytes: 0,
+            manifest,
             pending_fetch_urls,
-            module_sources: Arc::new(HashMap::new()),
-            module_script_urls: manifest.module_urls,
-            pending_script_urls: manifest.external_urls,
-            pending_script_order: manifest.entries,
-            script_sources: HashMap::new(),
-            import_map: Arc::new(manifest.import_map),
-            lifecycle_dispatched: !manifest.has_external,
             seen_subresource_urls,
-            completed_script_slots: std::collections::HashSet::new(),
-            pending_tick_subresources: all_hints,
-            pending_cancelled_fetch_ids: Vec::new(),
-            pending_cookie_writes,
-            pending_child_storage_writes: Vec::new(),
-            pending_cross_process_messages,
-            pending_cookie_sync: None,
-            child_frames,
+            all_hints,
             frame_tree,
-            agent_pool: super::agent_pool::AgentPool::new(),
-            port_table: super::port_table::MessagePortTable::new(),
-            pending_iframes: HashMap::new(),
-            initial_html: None,
-            replay_local_storage: None,
-            replay_session_storage: None,
             session_storage,
-            js_raf_mode: RafMode::default(),
-            js_farbling_seed: None,
-            js_epoch: 1,
-            js_actor,
-            allow_jit: self.allow_jit,
-            pending_dialogs: Vec::new(),
-            pending_navigation,
-            cosmetic_selectors: Vec::new(),
-        };
+            init,
+            self.allow_jit,
+        );
         self.frames.insert(child_frame_id, frame);
         self.last_active_frame_id = Some(child_frame_id);
         let outbound = self
@@ -430,73 +331,30 @@ impl CoreRenderer {
                 port_id,
                 payload_json,
                 transferred_port_ids,
-            } => {
-                let payload = SerializedValue::from_wire_json(&payload_json)
-                    .unwrap_or_else(SerializedValue::null);
-                let url = frame.url.clone();
-                let raf_mode = frame.js_raf_mode;
-                let farbling_seed = frame.js_farbling_seed;
-                let module_sources = Arc::clone(&frame.module_sources);
-                let turn_state = take_turn_state(frame, local_storage);
-                if let Some(actor) = frame.js_actor.as_mut() {
-                    let (returned, outcome, err) = actor.deliver_port_message(
-                        turn_state,
-                        port_id,
-                        payload,
-                        transferred_port_ids,
-                        limits,
-                        Some(url),
-                        fetch_cache,
-                        module_sources,
-                        raf_mode,
-                        farbling_seed,
-                    );
-                    restore_turn_state(frame, local_storage, returned);
-                    if let Some(error) = err {
-                        frame.last_script_error = Some(error.to_string());
-                    }
-                    apply_turn_side_effects(frame, &outcome);
-                    outbound.extend(outcome.outbound_agent_messages);
-                } else {
-                    restore_turn_state(frame, local_storage, turn_state);
-                }
-            }
+            } => deliver_remote_port_message(
+                frame,
+                local_storage,
+                port_id,
+                &payload_json,
+                transferred_port_ids,
+                limits,
+                fetch_cache,
+                &mut outbound,
+            ),
             WireCrossProcessMessage::FrameLoaded {
                 parent_frame_id,
                 iframe_slot,
                 ..
-            } => {
-                let local_parent = frame.frame_tree.current_doc_frame_id();
-                if parent_frame_id == frame_id || parent_frame_id == local_parent {
-                    let generation = frame.dom.get(iframe_slot).map_or(0, |n| n.generation);
-                    let url = frame.url.clone();
-                    let raf_mode = frame.js_raf_mode;
-                    let farbling_seed = frame.js_farbling_seed;
-                    let module_sources = Arc::clone(&frame.module_sources);
-                    let turn_state = take_turn_state(frame, local_storage);
-                    if let Some(actor) = frame.js_actor.as_mut() {
-                        let (returned, outcome, err) = actor.fire_iframe_onload(
-                            turn_state,
-                            iframe_slot,
-                            generation,
-                            limits,
-                            Some(url),
-                            fetch_cache,
-                            module_sources,
-                            raf_mode,
-                            farbling_seed,
-                        );
-                        restore_turn_state(frame, local_storage, returned);
-                        if let Some(error) = err {
-                            frame.last_script_error = Some(error.to_string());
-                        }
-                        apply_turn_side_effects(frame, &outcome);
-                        outbound.extend(outcome.outbound_agent_messages);
-                    } else {
-                        restore_turn_state(frame, local_storage, turn_state);
-                    }
-                }
-            }
+            } => deliver_remote_frame_loaded(
+                frame,
+                local_storage,
+                frame_id,
+                parent_frame_id,
+                iframe_slot,
+                limits,
+                fetch_cache,
+                &mut outbound,
+            ),
             WireCrossProcessMessage::Navigate { url, replace, .. } => {
                 frame.pending_navigation = Some((url, replace));
             }
@@ -512,34 +370,35 @@ impl CoreRenderer {
                 target_frame_id,
                 width,
                 height,
-            } => {
-                let w = width.max(1);
-                let h = height.max(1);
-                frame.frame_tree.set_viewport_size(target_frame_id, (w, h));
-                frame.viewport.width = w as f32;
-                frame.viewport.height = h as f32;
-                frame.styles_dirty = true;
-                frame.layout_dirty = true;
-            }
+            } => apply_remote_resize(frame, target_frame_id, width, height),
             WireCrossProcessMessage::Focus { .. }
             | WireCrossProcessMessage::Blur { .. }
             | WireCrossProcessMessage::Close { .. } => {}
         }
+        self.drain_remote_outbound(frame_id, &mut outbound, limits);
+        Ok(RendererToHost::ControlGenAck {
+            control_generation: self.live_control_generation,
+        })
+    }
+
+    fn drain_remote_outbound(
+        &mut self,
+        frame_id: u64,
+        outbound: &mut Vec<CrossAgentMessage>,
+        limits: JsLimits,
+    ) {
         if !outbound.is_empty()
             && let Some(frame) = self.frames.get_mut(&frame_id)
         {
             super::agent_routing::drain_agent_messages(
                 frame,
-                &mut outbound,
+                outbound,
                 limits,
                 &self.fetch_cache,
                 &mut self.local_storage_by_origin,
                 &mut self.pending_fetch_meta,
             );
         }
-        Ok(RendererToHost::ControlGenAck {
-            control_generation: self.live_control_generation,
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -591,5 +450,281 @@ impl CoreRenderer {
         } else {
             restore_turn_state(frame, local_storage, turn_state);
         }
+    }
+}
+
+struct ChildInitialScriptsResult {
+    js_actor: Option<JsRealmActor>,
+    last_script_error: Option<String>,
+    console_logs: Vec<String>,
+    pending_cookie_writes: Vec<(String, String)>,
+    pending_navigation: Option<(String, bool)>,
+    pending_cross_process_messages: Vec<WireCrossProcessMessage>,
+    canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
+    child_frames: HashMap<u32, crate::js::ChildFrameDoc>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_child_initial_scripts(
+    dom: &mut crate::dom::SlabDom,
+    local_storage: &mut HashMap<String, String>,
+    session_storage: &mut HashMap<String, String>,
+    frame_tree: &mut EngineFrameTree,
+    url: &str,
+    limits: JsLimits,
+    fetch_cache: &Arc<super::frame_state::FetchCacheMap>,
+    all_hints: &mut Vec<axp_browser_ipc::WireSubresourceHint>,
+) -> ChildInitialScriptsResult {
+    if collect_script_items(dom).is_empty() {
+        return ChildInitialScriptsResult {
+            js_actor: None,
+            last_script_error: None,
+            console_logs: Vec::new(),
+            pending_cookie_writes: Vec::new(),
+            pending_navigation: None,
+            pending_cross_process_messages: Vec::new(),
+            canvas_frames: HashMap::new(),
+            child_frames: HashMap::new(),
+        };
+    }
+    let mut actor = JsRealmActor::new(1);
+    let turn_state = TurnState {
+        dom: std::mem::take(dom),
+        local_storage: std::mem::take(local_storage),
+        session_storage: std::mem::take(session_storage),
+        child_frames: HashMap::new(),
+        frame_tree: std::mem::take(frame_tree),
+    };
+    let (returned, outcome, err) = actor.eval_document_scripts(
+        turn_state,
+        limits,
+        Some(url.to_owned()),
+        Some(0),
+        false,
+        Arc::clone(fetch_cache),
+        Arc::new(HashMap::new()),
+        limits.raf_mode,
+        None,
+    );
+    *dom = returned.dom;
+    *local_storage = returned.local_storage;
+    *session_storage = returned.session_storage;
+    *frame_tree = returned.frame_tree;
+    super::frame_state::append_pending_fetch_hints(all_hints, &outcome.pending_fetches);
+    let pending_navigation = outcome
+        .pending_navigation_url
+        .map(|nav_url| (nav_url, outcome.pending_navigation_replace));
+    let pending_cross_process_messages = outcome
+        .outbound_agent_messages
+        .iter()
+        .map(cross_agent_to_wire)
+        .collect();
+    ChildInitialScriptsResult {
+        js_actor: Some(actor),
+        last_script_error: err.map(|e| e.to_string()),
+        console_logs: outcome.console_logs,
+        pending_cookie_writes: outcome.cookie_writes,
+        pending_navigation,
+        pending_cross_process_messages,
+        canvas_frames: outcome.canvas_frames,
+        child_frames: returned.child_frames,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_remote_port_message(
+    frame: &mut FrameState,
+    local_storage: &mut HashMap<String, String>,
+    port_id: u64,
+    payload_json: &str,
+    transferred_port_ids: Vec<u64>,
+    limits: JsLimits,
+    fetch_cache: Arc<super::frame_state::FetchCacheMap>,
+    outbound: &mut Vec<CrossAgentMessage>,
+) {
+    let payload =
+        SerializedValue::from_wire_json(payload_json).unwrap_or_else(SerializedValue::null);
+    let url = frame.url.clone();
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let module_sources = Arc::clone(&frame.module_sources);
+    let turn_state = take_turn_state(frame, local_storage);
+    if let Some(actor) = frame.js_actor.as_mut() {
+        let (returned, outcome, err) = actor.deliver_port_message(
+            turn_state,
+            port_id,
+            payload,
+            transferred_port_ids,
+            limits,
+            Some(url),
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        );
+        restore_turn_state(frame, local_storage, returned);
+        if let Some(error) = err {
+            frame.last_script_error = Some(error.to_string());
+        }
+        apply_turn_side_effects(frame, &outcome);
+        outbound.extend(outcome.outbound_agent_messages);
+    } else {
+        restore_turn_state(frame, local_storage, turn_state);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_remote_frame_loaded(
+    frame: &mut FrameState,
+    local_storage: &mut HashMap<String, String>,
+    frame_id: u64,
+    parent_frame_id: u64,
+    iframe_slot: u32,
+    limits: JsLimits,
+    fetch_cache: Arc<super::frame_state::FetchCacheMap>,
+    outbound: &mut Vec<CrossAgentMessage>,
+) {
+    let local_parent = frame.frame_tree.current_doc_frame_id();
+    if parent_frame_id != frame_id && parent_frame_id != local_parent {
+        return;
+    }
+    let generation = frame.dom.get(iframe_slot).map_or(0, |n| n.generation);
+    let url = frame.url.clone();
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let module_sources = Arc::clone(&frame.module_sources);
+    let turn_state = take_turn_state(frame, local_storage);
+    if let Some(actor) = frame.js_actor.as_mut() {
+        let (returned, outcome, err) = actor.fire_iframe_onload(
+            turn_state,
+            iframe_slot,
+            generation,
+            limits,
+            Some(url),
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        );
+        restore_turn_state(frame, local_storage, returned);
+        if let Some(error) = err {
+            frame.last_script_error = Some(error.to_string());
+        }
+        apply_turn_side_effects(frame, &outcome);
+        outbound.extend(outcome.outbound_agent_messages);
+    } else {
+        restore_turn_state(frame, local_storage, turn_state);
+    }
+}
+
+fn apply_remote_resize(frame: &mut FrameState, target_frame_id: u64, width: u32, height: u32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    frame.frame_tree.set_viewport_size(target_frame_id, (w, h));
+    frame.viewport.width = w as f32;
+    frame.viewport.height = h as f32;
+    frame.styles_dirty = true;
+    frame.layout_dirty = true;
+}
+
+fn compute_child_styles_and_layout(
+    dom: &crate::dom::SlabDom,
+    viewport: Viewport,
+    vp_w: u32,
+    vp_h: u32,
+) -> (crate::css::StyleMap, crate::layout::LayoutTree) {
+    let env = MediaEnv {
+        viewport_width: vp_w as f32,
+        viewport_height: vp_h as f32,
+        ..MediaEnv::default()
+    };
+    let styles =
+        compute_styles_with_state(dom, &env, &[], &crate::css::InteractionState::default());
+    let layout = compute_layout(dom, &styles, viewport);
+    (styles, layout)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_child_frame_state(
+    tab_id: u64,
+    frame_id: u64,
+    origin_id: u64,
+    url: String,
+    dom: crate::dom::SlabDom,
+    styles: crate::css::StyleMap,
+    layout: crate::layout::LayoutTree,
+    viewport: Viewport,
+    manifest: super::bench::ScriptManifest,
+    pending_fetch_urls: std::collections::HashSet<(String, String, String, String)>,
+    seen_subresource_urls: std::collections::HashSet<String>,
+    pending_tick_subresources: Vec<axp_browser_ipc::WireSubresourceHint>,
+    frame_tree: EngineFrameTree,
+    session_storage: HashMap<String, String>,
+    init: ChildInitialScriptsResult,
+    allow_jit: bool,
+) -> FrameState {
+    FrameState {
+        tab_id,
+        frame_id,
+        origin_id,
+        document_epoch: 1,
+        url,
+        mutation_seq: 1,
+        cursor: 1,
+        dom,
+        styles,
+        layout,
+        styles_dirty: false,
+        layout_dirty: false,
+        viewport,
+        ime_events: Vec::new(),
+        ime_seq: 0,
+        ime_cancelled: false,
+        focused_slot: None,
+        focused_frame_id: None,
+        last_pointer_xy: None,
+        hovered_slot: None,
+        pointer_down_slot: None,
+        video_frames: HashMap::new(),
+        canvas_frames: init.canvas_frames,
+        last_script_error: init.last_script_error,
+        console_logs: init.console_logs,
+        layout_us: 0,
+        paint_us: 0,
+        script_us: 0,
+        last_frame_bytes: 0,
+        pending_fetch_urls,
+        module_sources: Arc::new(HashMap::new()),
+        module_script_urls: manifest.module_urls,
+        pending_script_urls: manifest.external_urls,
+        pending_script_order: manifest.entries,
+        script_sources: HashMap::new(),
+        import_map: Arc::new(manifest.import_map),
+        lifecycle_dispatched: !manifest.has_external,
+        seen_subresource_urls,
+        completed_script_slots: std::collections::HashSet::new(),
+        pending_tick_subresources,
+        pending_cancelled_fetch_ids: Vec::new(),
+        pending_cookie_writes: init.pending_cookie_writes,
+        pending_child_storage_writes: Vec::new(),
+        pending_cross_process_messages: init.pending_cross_process_messages,
+        pending_cookie_sync: None,
+        child_frames: init.child_frames,
+        frame_tree,
+        agent_pool: super::agent_pool::AgentPool::new(),
+        port_table: super::port_table::MessagePortTable::new(),
+        pending_iframes: HashMap::new(),
+        initial_html: None,
+        replay_local_storage: None,
+        replay_session_storage: None,
+        session_storage,
+        js_raf_mode: RafMode::default(),
+        js_farbling_seed: None,
+        js_epoch: 1,
+        js_actor: init.js_actor,
+        allow_jit,
+        pending_dialogs: Vec::new(),
+        pending_navigation: init.pending_navigation,
+        cosmetic_selectors: Vec::new(),
     }
 }

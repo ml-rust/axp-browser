@@ -502,9 +502,11 @@ async fn fetch_single_subresource(
 ) -> Option<FetchedSubresource> {
     let (kind, request_id, credentials) = (hint.kind, hint.request_id, hint.credentials);
     let raw_url = std::mem::take(&mut hint.raw_url);
-    let is_fetch = kind == WireSubresourceKind::Fetch;
-    let is_script = kind == WireSubresourceKind::Script;
-    let is_image = kind == WireSubresourceKind::Image;
+    let (is_fetch, is_script, is_image) = (
+        kind == WireSubresourceKind::Fetch,
+        kind == WireSubresourceKind::Script,
+        kind == WireSubresourceKind::Image,
+    );
     let method_str = normalized_fetch_method(hint.method.as_deref());
     let body_hash = fetch_body_hash(kind, hint.body.as_deref());
     let fail = |to| {
@@ -521,9 +523,11 @@ async fn fetch_single_subresource(
     let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
         return fail(false);
     };
-    let req_origin = hint.request_origin.take();
-    let iframe_slot = hint.iframe_slot;
-    let iframe_size = hint.iframe_size;
+    let (req_origin, iframe_slot, iframe_size) = (
+        hint.request_origin.take(),
+        hint.iframe_slot,
+        hint.iframe_size,
+    );
     let is_doc_sandboxed =
         kind == WireSubresourceKind::Document && req_origin.as_deref() == Some("null");
     let Ok(effective_origin) =
@@ -535,23 +539,20 @@ async fn fetch_single_subresource(
     let is_cross_origin =
         effective_origin == Some("null") || target_origin.as_deref() != effective_origin;
     let include_credentials = credentials == WireCredentialsMode::Include;
-    if is_fetch
-        && is_cross_origin
-        && let Err(to) = run_cors_preflight(
-            &ctx,
-            effective_origin,
-            &resolved,
-            &method_str,
-            &hint,
-            max_body_bytes,
-        )
-        .await
+    if let Err(to) = maybe_preflight(
+        is_fetch && is_cross_origin,
+        &ctx,
+        effective_origin,
+        &resolved,
+        &method_str,
+        &hint,
+        max_body_bytes,
+    )
+    .await
     {
         return fail(to);
     }
-    let use_dedup =
-        !is_fetch && method == Method::GET && hint.headers.is_empty() && hint.body.is_none();
-    let request = build_subresource_network_request(
+    let (status, content_type, headers, body, final_url) = match send_fetched_subresource(
         &ctx,
         method,
         &resolved,
@@ -561,13 +562,6 @@ async fn fetch_single_subresource(
         is_cross_origin,
         is_doc_sandboxed,
         effective_origin,
-    );
-    let (status, content_type, headers, body, final_url) = match send_subresource_request(
-        &ctx,
-        request,
-        &resolved,
-        use_dedup,
-        hint.timeout_ms,
     )
     .await
     {
@@ -599,9 +593,60 @@ async fn fetch_single_subresource(
         is_cross_origin,
         include_credentials,
     );
-    fetched.iframe_slot = iframe_slot;
-    fetched.iframe_size = iframe_size;
+    (fetched.iframe_slot, fetched.iframe_size) = (iframe_slot, iframe_size);
     Some(fetched)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_fetched_subresource(
+    ctx: &FetchCtx,
+    method: Method,
+    resolved: &str,
+    hint: &mut WireSubresourceHint,
+    max_body_bytes: usize,
+    is_fetch: bool,
+    is_cross_origin: bool,
+    is_doc_sandboxed: bool,
+    effective_origin: Option<&str>,
+) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>, String), bool> {
+    let use_dedup =
+        !is_fetch && method == Method::GET && hint.headers.is_empty() && hint.body.is_none();
+    let timeout_ms = hint.timeout_ms;
+    let request = build_subresource_network_request(
+        ctx,
+        method,
+        resolved,
+        hint,
+        max_body_bytes,
+        is_fetch,
+        is_cross_origin,
+        is_doc_sandboxed,
+        effective_origin,
+    );
+    send_subresource_request(ctx, request, resolved, use_dedup, timeout_ms).await
+}
+
+async fn maybe_preflight(
+    needed: bool,
+    ctx: &FetchCtx,
+    effective_origin: Option<&str>,
+    resolved: &str,
+    method_str: &str,
+    hint: &WireSubresourceHint,
+    max_body_bytes: usize,
+) -> Result<(), bool> {
+    if !needed {
+        return Ok(());
+    }
+    run_cors_preflight(
+        ctx,
+        effective_origin,
+        resolved,
+        method_str,
+        hint,
+        max_body_bytes,
+    )
+    .await
 }
 
 fn non_ok_subresource_outcome(

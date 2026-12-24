@@ -105,14 +105,7 @@ impl OopifProcessPoolBridge {
                 ..
             } => {
                 for &pid in &port_ids {
-                    if pid != 0 {
-                        state.port_owners.entry(pid).or_insert(sender_fid);
-                        state
-                            .port_owners
-                            .entry(entangled_peer(pid))
-                            .or_insert(sender_fid);
-                        state.port_in_transit.insert(pid);
-                    }
+                    mark_port_in_transit(&mut state, pid, sender_fid);
                 }
                 let (adapter, remote_fid) = state.adapter_for_frame(target_frame_id)?;
                 Some((
@@ -136,14 +129,7 @@ impl OopifProcessPoolBridge {
             } => {
                 let peer_id = entangled_peer(port_id);
                 for &pid in &transferred_port_ids {
-                    if pid != 0 {
-                        state.port_owners.entry(pid).or_insert(sender_fid);
-                        state
-                            .port_owners
-                            .entry(entangled_peer(pid))
-                            .or_insert(sender_fid);
-                        state.port_in_transit.insert(pid);
-                    }
+                    mark_port_in_transit(&mut state, pid, sender_fid);
                 }
                 if state.port_in_transit.contains(&peer_id) {
                     state
@@ -167,42 +153,15 @@ impl OopifProcessPoolBridge {
                 ))
             }
             WireCrossProcessMessage::FrameLoaded {
-                parent_frame_id,
-                child_frame_id,
-                iframe_slot,
+                parent_frame_id, ..
             } => {
                 let (adapter, remote_fid) = state.adapter_for_frame(parent_frame_id)?;
-                Some((
-                    adapter,
-                    remote_fid,
-                    WireCrossProcessMessage::FrameLoaded {
-                        parent_frame_id,
-                        child_frame_id,
-                        iframe_slot,
-                    },
-                    Vec::new(),
-                ))
+                Some((adapter, remote_fid, msg, Vec::new()))
             }
             WireCrossProcessMessage::Navigate {
-                target_frame_id,
-                url,
-                replace,
-                source_frame_id,
-            } => {
-                let (adapter, remote_fid) = state.adapter_for_frame(target_frame_id)?;
-                Some((
-                    adapter,
-                    remote_fid,
-                    WireCrossProcessMessage::Navigate {
-                        target_frame_id,
-                        url,
-                        replace,
-                        source_frame_id,
-                    },
-                    Vec::new(),
-                ))
+                target_frame_id, ..
             }
-            WireCrossProcessMessage::Focus { target_frame_id }
+            | WireCrossProcessMessage::Focus { target_frame_id }
             | WireCrossProcessMessage::Blur { target_frame_id }
             | WireCrossProcessMessage::Close { target_frame_id }
             | WireCrossProcessMessage::TreeChanged {
@@ -347,5 +306,16 @@ impl OopifProcessPoolBridge {
             .send_input_single_process(target.1, event)
             .await
             .map(Some)
+    }
+}
+
+fn mark_port_in_transit(state: &mut BridgeState, pid: u64, sender_fid: u64) {
+    if pid != 0 {
+        state.port_owners.entry(pid).or_insert(sender_fid);
+        state
+            .port_owners
+            .entry(entangled_peer(pid))
+            .or_insert(sender_fid);
+        state.port_in_transit.insert(pid);
     }
 }

@@ -76,6 +76,25 @@ pub(super) fn populate_static_srcdoc_children(
     }
 }
 
+/// Populate `iframe_size` hints from computed layout boxes and styles.
+pub(super) fn apply_layout_iframe_sizes(
+    all_subresources: &mut [axp_browser_ipc::WireSubresourceHint],
+    layout: &LayoutTree,
+    styles: &StyleMap,
+) {
+    for hint in all_subresources {
+        if let Some(slot_idx) = hint.iframe_slot
+            && let Some(box_) = layout.boxes().iter().find(|b| b.slot_index == slot_idx)
+        {
+            let content = iframe_content_box(box_, styles.get(&slot_idx));
+            if content.width >= 1.0 && content.height >= 1.0 {
+                hint.iframe_size =
+                    Some((content.width.round() as u32, content.height.round() as u32));
+            }
+        }
+    }
+}
+
 /// Compute the inner content rectangle of an `<iframe>` box after subtracting border and padding.
 #[must_use]
 pub(super) fn iframe_content_box(box_: &LayoutBox, style: Option<&ComputedStyle>) -> Rect {

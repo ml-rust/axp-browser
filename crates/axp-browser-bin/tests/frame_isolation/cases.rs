@@ -891,6 +891,7 @@ async fn kill_and_verify_child_crash(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn frame_isolation_t_site_multiple_same_other_origin_iframes() {
     let child_html = r#"<!doctype html><title>C</title><body><i id=c>child</i><script>
 var id=location.search.slice(1),got=[],n=0;function R(k,f){var r;try{r=f()}catch(e){r=e.name}got.push(k+'='+r)}
@@ -1011,6 +1012,7 @@ o.push('loads='+loads+' leaked='+typeof leaked+','+typeof leaked2+','+[].push2+'
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn frame_isolation_t_solo_viewport_referrer_and_match_media() {
     let child_html = r#"<!doctype html><title>C2</title><body><script>
 var C_g=[];function C_R(k,f){var r;try{r=f()}catch(e){r=e.name}C_g.push(k+'='+r)}
@@ -1134,6 +1136,7 @@ function fin(){clearInterval(iv);D(P_o.join('\n')+'\npongs='+P_pong.join()+' por
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn frame_isolation_t_heap_256m_and_oom_script_error() {
     let heap_html = r#"<!doctype html><body><script>
 function D(x){var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p)}
@@ -1261,6 +1264,7 @@ setTimeout(function(){
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn frame_isolation_t_paint_oopif_two_processes() {
     use axp_browser_host::{OopifProcessPoolBridge, spawn_renderer_child};
     use axp_browser_net::CookieJar;
@@ -1384,6 +1388,100 @@ async fn frame_isolation_t_paint_oopif_two_processes() {
 
     bridge.terminate_all().await;
     let _ = parent_child.kill_now();
+    srv_a.abort();
+    srv_b.abort();
+}
+
+const CHILD_EVENTS_HTML: &str = r#"<!doctype html><title>CT</title><body><i id=x>child</i><script>
+var o=[];
+function probe(){var r=[];
+ [['pdoc',()=>parent.document.getElementById('secret').textContent],['doc',()=>document.title],['sv',()=>typeof secretVar=='undefined'?'-':secretVar],['ls',()=>localStorage.getItem('k')],['org',()=>location.port],['self',()=>window===self&&globalThis===window]].forEach(([n,f])=>{var v;try{v=f();}catch(e){v='!'+e.name.slice(0,3);}r.push(n+':'+v);});return r.join(' ');}
+var base=probe();o.push('BASE '+base);
+var seen={};function P(n){var p=probe();seen[n]=1;if(p!==base)o.push('DIFF '+n+' -> '+p);}
+var want=[];function W(n,f){want.push(n);try{f(()=>P(n));}catch(e){o.push('SETUP '+n+' '+e);}}
+W('new_img_onerror',g=>{var i=new Image();i.onerror=g;i.src='/nope';});
+W('dom_img_onerror',g=>{var i=document.createElement('img');i.onerror=g;i.onload=g;i.src='/nope';document.body.appendChild(i);});
+W('script_onload',g=>{var s=document.createElement('script');s.onload=g;s.src='/ok.js';document.body.appendChild(s);});
+W('script_onerror',g=>{var s=document.createElement('script');s.onerror=g;s.src='/missing.js';document.body.appendChild(s);});
+W('popstate',g=>{addEventListener('popstate',g);history.pushState({a:1},'','#s1');setTimeout(()=>history.back(),20);});
+W('grandchild_srcdoc_onload',g=>{var f=document.createElement('iframe');f.onload=g;f.srcdoc='<b>x</b>';document.body.appendChild(f);});
+W('grandchild_srcdoc_listener',g=>{var f=document.createElement('iframe');f.addEventListener('load',g);f.srcdoc='<b>y</b>';document.body.appendChild(f);});
+W('grandchild_src_onload',g=>{var f=document.createElement('iframe');f.onload=g;f.src='/ok.html';document.body.appendChild(f);});
+setTimeout(function(){want.forEach(n=>{if(!seen[n])o.push('NOTRUN '+n);});parent.postMessage('ALL '+o.join('\n'),'*');},1200);
+</script></body>"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_cross_origin_child_img_script_popstate_nested_iframe_events() {
+    let (_origin_b, pb, srv_b) = spawn_http_router_headers(|path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        match p {
+            "/events_child.html" => (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                CHILD_EVENTS_HTML.to_owned(),
+            ),
+            "/ok.js" => (
+                "200 OK".to_owned(),
+                vec![(
+                    "Content-Type".to_owned(),
+                    "application/javascript".to_owned(),
+                )],
+                "window.__okJs = 1;".to_owned(),
+            ),
+            "/ok.html" => (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                "<!doctype html><body>grandchild ok</body>".to_owned(),
+            ),
+            _ => ("404 Not Found".to_owned(), vec![], "nf".to_owned()),
+        }
+    })
+    .await;
+    let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        let child_origin = if p == "/same_site.html" {
+            format!("http://127.0.0.1:{pb}")
+        } else if p == "/cross_site.html" {
+            format!("http://localhost:{pb}")
+        } else {
+            return ("404 Not Found".to_owned(), vec![], "nf".to_owned());
+        };
+        let body = format!(
+            r#"<!doctype html><title>PT</title><body><b id=secret>PRIVATE</b><script>
+var secretVar='SV';localStorage.setItem('k','LS');window.name='PNAME';history.replaceState({{s:'PSTATE'}},'');
+function d(x){{if(document.getElementById('done'))return;var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p);}}
+window.onmessage=function(e){{if(typeof e.data=='string'&&e.data.indexOf('ALL')==0)d(e.data);}};
+setTimeout(function(){{d('TIMEOUT');}},5000);
+var f=document.createElement('iframe');f.src='{child_origin}/events_child.html';document.body.appendChild(f);
+</script></body>"#
+        );
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    for page in ["same_site.html", "cross_site.html"] {
+        assert_both_modes_check(&format!("{origin_a}/{page}"), 10, |mode, out| {
+            assert!(!out.contains("TIMEOUT"), "{page} {mode}: timed out:\n{out}");
+            assert!(
+                !out.contains("DIFF "),
+                "{page} {mode}: unexpected DIFF:\n{out}"
+            );
+            assert!(
+                !out.contains("NOTRUN "),
+                "{page} {mode}: NOTRUN events:\n{out}"
+            );
+            assert!(
+                !out.contains("SETUP "),
+                "{page} {mode}: SETUP error:\n{out}"
+            );
+        })
+        .await;
+    }
+
     srv_a.abort();
     srv_b.abort();
 }

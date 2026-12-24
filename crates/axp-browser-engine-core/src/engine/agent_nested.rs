@@ -15,7 +15,34 @@ use super::subresource_ingest::{resolve_url_against_base, strip_url_fragment};
 use crate::dom::SlabDom;
 use crate::js::{ChildFrameDoc, FetchCacheMap, ImportMap, JsLimits};
 
-/// Match connected `<iframe src>` elements hosted inside any [`OriginAgent`] document.
+/// Pending dynamic `<iframe srcdoc="...">` discovered inside a cross-origin agent document.
+pub(super) type PendingAgentSrcdoc = (u64, u32, u32, String, String, String, Option<String>);
+
+fn collect_manifest_inline_scripts(
+    child_dom: &SlabDom,
+    iframe_url: &str,
+    allow_scripts: bool,
+) -> (Vec<String>, Vec<(String, String)>, ImportMap) {
+    let manifest = if allow_scripts {
+        super::bench::collect_ordered_scripts(child_dom, iframe_url)
+    } else {
+        super::bench::ScriptManifest::default()
+    };
+    let mut classic_scripts = Vec::new();
+    let mut module_entries = Vec::new();
+    for entry in &manifest.entries {
+        match entry {
+            super::bench::PendingScriptEntry::InlineClassic(src) => {
+                classic_scripts.push(src.clone());
+            }
+            super::bench::PendingScriptEntry::InlineModule(src) => {
+                module_entries.push((iframe_url.to_owned(), src.clone()));
+            }
+            _ => {}
+        }
+    }
+    (classic_scripts, module_entries, manifest.import_map)
+}
 pub(super) fn match_agent_iframe_slots(
     pool: &mut AgentPool,
     resolved_no_frag: &str,
@@ -121,37 +148,23 @@ pub(super) fn finalize_nested_agent_iframe(
         frame.frame_tree.set_referrer(child_frame_id, &referrer);
     }
     let top_origin = normalized_origin(&frame.url);
-    let manifest = if allow_scripts {
-        super::bench::collect_ordered_scripts(&child_dom, iframe_url)
-    } else {
-        super::bench::ScriptManifest::default()
-    };
-    let mut classic_scripts = Vec::new();
-    let mut module_entries = Vec::new();
-    for entry in &manifest.entries {
-        match entry {
-            super::bench::PendingScriptEntry::InlineClassic(src) => {
-                classic_scripts.push(src.clone());
-            }
-            super::bench::PendingScriptEntry::InlineModule(src) => {
-                module_entries.push((iframe_url.to_owned(), src.clone()));
-            }
-            _ => {}
-        }
-    }
+    let (classic_scripts, module_entries, import_map) =
+        collect_manifest_inline_scripts(&child_dom, iframe_url, allow_scripts);
 
     if !opaque_origin && child_origin == top_origin {
         finalize_same_origin_grandchild(
             frame,
+            parent_frame_id,
             child_frame_id,
             local_doc_id,
+            iframe_slot,
             generation,
             iframe_url,
             child_dom,
             allow_scripts,
             classic_scripts,
             module_entries,
-            manifest.import_map,
+            import_map,
             limits,
             fetch_cache,
             storage_store,
@@ -162,6 +175,7 @@ pub(super) fn finalize_nested_agent_iframe(
 
     finalize_cross_origin_grandchild(
         frame,
+        parent_frame_id,
         child_frame_id,
         local_doc_id,
         iframe_slot,
@@ -174,7 +188,7 @@ pub(super) fn finalize_nested_agent_iframe(
         child_dom,
         classic_scripts,
         module_entries,
-        manifest.import_map,
+        import_map,
         limits,
         fetch_cache,
         storage_store,
@@ -185,8 +199,10 @@ pub(super) fn finalize_nested_agent_iframe(
 #[allow(clippy::too_many_arguments)]
 fn finalize_same_origin_grandchild(
     frame: &mut FrameState,
+    parent_frame_id: u64,
     child_frame_id: u64,
     local_doc_id: u32,
+    iframe_slot: u32,
     generation: u32,
     iframe_url: &str,
     child_dom: SlabDom,
@@ -259,6 +275,12 @@ fn finalize_same_origin_grandchild(
         }
         storage_store.insert(top_key, local_storage);
     }
+    outbound.push(super::agent_pool::CrossAgentMessage::FrameLoaded {
+        parent_frame_id,
+        child_frame_id,
+        iframe_slot,
+        generation,
+    });
     drain_agent_messages(
         frame,
         &mut outbound,
@@ -272,6 +294,7 @@ fn finalize_same_origin_grandchild(
 #[allow(clippy::too_many_arguments)]
 fn finalize_cross_origin_grandchild(
     frame: &mut FrameState,
+    parent_frame_id: u64,
     child_frame_id: u64,
     local_doc_id: u32,
     iframe_slot: u32,
@@ -290,6 +313,7 @@ fn finalize_cross_origin_grandchild(
     storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
     pending_fetch_meta: &mut PendingFetchMetaMap,
 ) {
+    let parent_key = frame.agent_pool.key_for_frame(parent_frame_id).cloned();
     frame.frame_tree.detach_local_doc(child_frame_id);
     let key = if opaque_origin {
         AgentKey::Opaque(child_frame_id)
@@ -348,6 +372,14 @@ fn finalize_cross_origin_grandchild(
             pending_fetch_meta,
             &mut outbound,
         );
+    }
+    if !allow_scripts || spawned_new || parent_key.as_ref() != Some(&key) {
+        outbound.push(super::agent_pool::CrossAgentMessage::FrameLoaded {
+            parent_frame_id,
+            child_frame_id,
+            iframe_slot,
+            generation,
+        });
     }
     drain_agent_messages(
         frame,
@@ -418,37 +450,69 @@ pub(super) fn collect_nested_iframe_hints(
     }
 }
 
-/// Discover `<iframe src>` subresource hints inside hosted cross-origin agent documents.
+/// Compute `(doc_count, digest)` for [`AgentPool`] documents so dynamic subresource
+/// scanning detects mutations inside cross-origin agent documents (including detached `new Image()`).
+pub(super) fn agent_pool_scan_digest(pool: &mut AgentPool) -> (usize, u64) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut doc_count = 0usize;
+    let mut digest = 0u64;
+    for (_key, agent) in pool.iter_mut() {
+        for doc in agent.docs.values() {
+            doc_count = doc_count.saturating_add(1);
+            let mut h = DefaultHasher::new();
+            (
+                doc.frame_id,
+                doc.generation,
+                doc.dom.mutation_epoch(),
+                doc.url.as_str(),
+            )
+                .hash(&mut h);
+            digest = digest.wrapping_add(h.finish());
+        }
+    }
+    (doc_count, digest)
+}
+
+/// Discover `<iframe src>`, `<iframe srcdoc>`, `<script src>`, and `<img src>` (including
+/// detached `new Image()` elements) inside hosted cross-origin agent documents.
 pub(super) fn collect_agent_iframe_hints(
     pool: &mut AgentPool,
     parent_url: &str,
     seen_subresource_urls: &mut HashSet<String>,
     pending_tick_subresources: &[WireSubresourceHint],
     newly_found: &mut Vec<WireSubresourceHint>,
-) {
-    let mut nested = Vec::new();
+) -> Vec<PendingAgentSrcdoc> {
+    let mut nested_docs = Vec::new();
+    let mut nested_srcdocs = Vec::new();
+    let mut agent_scripts = Vec::new();
+    let mut agent_images = Vec::new();
     for (_key, agent) in pool.iter_mut() {
         for doc in agent.docs.values() {
-            for slot in doc.dom.iter_slots() {
-                if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe"))
-                    || !doc.dom.is_connected(slot.slot_index)
-                {
-                    continue;
-                }
-                let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                if src.get(..5).is_some_and(|p| {
-                    p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("blob:")
-                }) || src.eq_ignore_ascii_case("about:blank")
-                {
-                    continue;
-                }
-                nested.push(resolve_url_against_base(&doc.url, src));
-            }
+            collect_doc_subresource_hints(
+                doc,
+                seen_subresource_urls,
+                &mut agent_images,
+                &mut agent_scripts,
+                &mut nested_srcdocs,
+                &mut nested_docs,
+            );
         }
     }
-    for resolved in nested {
+    for (key, resolved, origin) in agent_images {
+        if seen_subresource_urls.insert(key) {
+            let mut hint = WireSubresourceHint::get(WireSubresourceKind::Image, resolved);
+            hint.request_origin = Some(origin);
+            newly_found.push(hint);
+        }
+    }
+    for (key, resolved, origin) in agent_scripts {
+        if seen_subresource_urls.insert(key) {
+            let mut hint = WireSubresourceHint::get(WireSubresourceKind::Script, resolved);
+            hint.request_origin = Some(origin);
+            newly_found.push(hint);
+        }
+    }
+    for (resolved, origin) in nested_docs {
         let no_frag = strip_url_fragment(&resolved);
         let key = format!("iframe-agent:{no_frag}");
         let queued = pending_tick_subresources.iter().any(|h| {
@@ -459,10 +523,262 @@ pub(super) fn collect_agent_iframe_hints(
                 && strip_url_fragment(&resolve_url_against_base(parent_url, &h.raw_url)) == no_frag
         });
         if !queued && seen_subresource_urls.insert(key) {
-            newly_found.push(WireSubresourceHint::get(
-                WireSubresourceKind::Document,
-                resolved,
-            ));
+            let mut hint = WireSubresourceHint::get(WireSubresourceKind::Document, resolved);
+            hint.request_origin = Some(origin);
+            newly_found.push(hint);
         }
+    }
+    nested_srcdocs
+}
+
+fn collect_doc_subresource_hints(
+    doc: &HostedAgentDoc,
+    seen_subresource_urls: &HashSet<String>,
+    agent_images: &mut Vec<(String, String, String)>,
+    agent_scripts: &mut Vec<(String, String, String)>,
+    nested_srcdocs: &mut Vec<PendingAgentSrcdoc>,
+    nested_docs: &mut Vec<(String, String)>,
+) {
+    for slot in doc.dom.iter_slots() {
+        let Some(tag) = slot.tag() else {
+            continue;
+        };
+        if tag.eq_ignore_ascii_case("img") {
+            if let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty())
+                && !is_inline_data_or_blob(src, false)
+            {
+                let resolved = resolve_url_against_base(&doc.url, src);
+                let key = format!(
+                    "agent-img:{}:{}:{}:{resolved}",
+                    doc.frame_id, slot.slot_index, slot.generation
+                );
+                agent_images.push((key, resolved, doc.origin.clone()));
+            }
+            continue;
+        }
+        if !doc.dom.is_connected(slot.slot_index) {
+            continue;
+        }
+        if tag.eq_ignore_ascii_case("script") && slot.attr("nomodule").is_none() {
+            if let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty())
+                && !is_inline_data_or_blob(src, false)
+            {
+                let resolved = resolve_url_against_base(&doc.url, src);
+                let key = format!(
+                    "agent-script:{}:{}:{}:{resolved}",
+                    doc.frame_id, slot.slot_index, slot.generation
+                );
+                agent_scripts.push((key, resolved, doc.origin.clone()));
+            }
+            continue;
+        }
+        if !tag.eq_ignore_ascii_case("iframe") {
+            continue;
+        }
+        if let Some(srcdoc) = slot.attr("srcdoc") {
+            let key = format!(
+                "agent-srcdoc:{}:{}:{}:{}",
+                doc.frame_id,
+                slot.slot_index,
+                slot.generation,
+                srcdoc.len()
+            );
+            if !seen_subresource_urls.contains(&key) {
+                nested_srcdocs.push((
+                    doc.frame_id,
+                    slot.slot_index,
+                    slot.generation,
+                    doc.url.clone(),
+                    doc.origin.clone(),
+                    srcdoc.to_owned(),
+                    slot.attr("sandbox").map(str::to_owned),
+                ));
+            }
+            continue;
+        }
+        let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if is_inline_data_or_blob(src, true) || src.eq_ignore_ascii_case("about:blank") {
+            continue;
+        }
+        nested_docs.push((resolve_url_against_base(&doc.url, src), doc.origin.clone()));
+    }
+}
+
+fn is_inline_data_or_blob(src: &str, skip_blob: bool) -> bool {
+    let is_data = src
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
+    let is_blob = skip_blob
+        && src
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("blob:"));
+    is_data || is_blob
+}
+
+/// Finalize dynamic `<iframe srcdoc="...">` grandchildren inside cross-origin [`OriginAgent`] docs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_agent_srcdoc_iframes(
+    frame: &mut FrameState,
+    srcdocs: Vec<PendingAgentSrcdoc>,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+) {
+    for (parent_frame_id, iframe_slot, generation, base_url, parent_origin, srcdoc, sandbox_attr) in
+        srcdocs
+    {
+        let key = format!(
+            "agent-srcdoc:{parent_frame_id}:{iframe_slot}:{generation}:{}",
+            srcdoc.len()
+        );
+        if !frame.seen_subresource_urls.insert(key) {
+            continue;
+        }
+        let (opaque_origin, allow_scripts) =
+            crate::js::parse_iframe_sandbox_flags(sandbox_attr.as_deref());
+        let child_dom = crate::dom::parse_html_chunked(&srcdoc);
+        let has_scripts = allow_scripts
+            && (!crate::js::collect_script_items(&child_dom).is_empty()
+                || crate::js::has_body_onload_attr(&child_dom));
+        let (child_frame_id, local_doc_id) =
+            frame
+                .frame_tree
+                .attach_child_under_frame(parent_frame_id, iframe_slot, "");
+        let child_origin = if opaque_origin {
+            "null".to_owned()
+        } else {
+            parent_origin.clone()
+        };
+        let epoch = frame.frame_tree.update_navigation(
+            child_frame_id,
+            "about:srcdoc",
+            &child_origin,
+            opaque_origin,
+            allow_scripts,
+        );
+        if !has_scripts || !allow_scripts {
+            let mut outbound = vec![super::agent_pool::CrossAgentMessage::FrameLoaded {
+                parent_frame_id,
+                child_frame_id,
+                iframe_slot,
+                generation,
+            }];
+            drain_agent_messages(
+                frame,
+                &mut outbound,
+                limits,
+                fetch_cache,
+                storage_store,
+                pending_fetch_meta,
+            );
+            continue;
+        }
+        let manifest = super::bench::collect_ordered_scripts(&child_dom, &base_url);
+        let mut classic_scripts = Vec::new();
+        let mut module_entries = Vec::new();
+        for entry in &manifest.entries {
+            match entry {
+                super::bench::PendingScriptEntry::InlineClassic(src) => {
+                    classic_scripts.push(src.clone());
+                }
+                super::bench::PendingScriptEntry::InlineModule(src) => {
+                    module_entries.push(("about:srcdoc".to_owned(), src.clone()));
+                }
+                _ => {}
+            }
+        }
+        finalize_cross_origin_grandchild(
+            frame,
+            parent_frame_id,
+            child_frame_id,
+            local_doc_id,
+            iframe_slot,
+            generation,
+            "about:srcdoc",
+            &child_origin,
+            opaque_origin,
+            allow_scripts,
+            epoch,
+            child_dom,
+            classic_scripts,
+            module_entries,
+            manifest.import_map,
+            limits,
+            fetch_cache,
+            storage_store,
+            pending_fetch_meta,
+        );
+    }
+}
+
+/// Fire the `load` event on a nested `<iframe>` hosted inside a cross-origin [`OriginAgent`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fire_agent_frame_loaded(
+    frame: &mut FrameState,
+    parent_frame_id: u64,
+    iframe_slot: u32,
+    generation: u32,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+    queue: &mut Vec<super::agent_pool::CrossAgentMessage>,
+) {
+    let Some(key) = frame.agent_pool.key_for_frame(parent_frame_id).cloned() else {
+        return;
+    };
+    let parent_tree = frame.frame_tree.clone();
+    let child_limits = super::agent_routing::child_agent_limits(limits);
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let module_sources = Arc::clone(&frame.module_sources);
+    let mut outcome_opt = None;
+    if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
+        let Some((url, origin, opaque)) = agent
+            .docs
+            .get(&parent_frame_id)
+            .map(|d| (d.url.clone(), d.origin.clone(), d.opaque_origin))
+        else {
+            return;
+        };
+        let before_ls = agent.local_storage.clone();
+        let turn_state = super::agent_routing::take_agent_turn_state(agent, &parent_tree);
+        let (returned, outcome, err) = agent.actor.fire_iframe_onload(
+            turn_state,
+            iframe_slot,
+            generation,
+            child_limits,
+            Some(url),
+            Arc::clone(fetch_cache),
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        );
+        super::agent_routing::restore_agent_turn_state(agent, returned);
+        let after_ls = agent.local_storage.clone();
+        if let Some(error) = err {
+            frame.last_script_error = Some(error.to_string());
+        }
+        outcome_opt = Some((origin, opaque, outcome, before_ls, after_ls));
+    }
+    if let Some((origin, opaque, outcome, before_ls, after_ls)) = outcome_opt {
+        super::agent_routing::sync_agent_local_storage(
+            frame,
+            &origin,
+            opaque,
+            &before_ls,
+            &after_ls,
+            storage_store,
+        );
+        super::agent_routing::record_child_outcome(
+            frame,
+            &origin,
+            &outcome,
+            pending_fetch_meta,
+            queue,
+        );
     }
 }

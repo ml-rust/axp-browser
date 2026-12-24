@@ -1524,8 +1524,33 @@ mod tests {
         let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
         let adapter = SocketPairAdapter::for_loopback(host_transport).with_web_storage(storage);
 
-        let child_task = tokio::spawn(async move {
-            let mut child = child_transport;
+        let child_task = spawn_subresource_ack_child(child_transport);
+
+        let _ = adapter.open_url(1, &url).await.expect("first open_url");
+        let _ = adapter.open_url(2, &url).await.expect("second open_url");
+        assert_eq!(adapter.subresource_error_count(), 0);
+        assert_eq!(adapter.storage_error_count(), 0);
+
+        drop(adapter);
+        let seeds = child_task.await.expect("child task joins");
+        server.abort();
+        let _ = std::fs::remove_file(&db_path);
+
+        assert_eq!(seeds.len(), 2);
+        assert!(seeds[0].is_empty());
+        assert_eq!(
+            seeds[1],
+            vec![
+                ("from_fetch".to_owned(), "ok".to_owned()),
+                ("initial".to_owned(), "2".to_owned()),
+            ]
+        );
+    }
+
+    fn spawn_subresource_ack_child(
+        mut child: FramedTransport,
+    ) -> tokio::task::JoinHandle<Vec<Vec<(String, String)>>> {
+        tokio::spawn(async move {
             let mut received_seeds = Vec::new();
             let mut nav_count = 0usize;
             while let Ok(req) = child.recv_request().await {
@@ -1570,7 +1595,7 @@ mod tests {
                         }
                     }
                     HostToRenderer::SubresourceChunk { stream_id, eof, .. } => {
-                        let local_storage_writes = if eof {
+                        let writes = if eof {
                             vec![
                                 ("from_fetch".to_owned(), Some("ok".to_owned())),
                                 ("initial".to_owned(), Some("2".to_owned())),
@@ -1581,7 +1606,7 @@ mod tests {
                         RendererToHost::SubresourceAck {
                             stream_id,
                             credits: 1,
-                            local_storage_writes,
+                            local_storage_writes: writes,
                             child_storage_writes: Vec::new(),
                             outbound_cross_process_messages: Vec::new(),
                         }
@@ -1591,36 +1616,19 @@ mod tests {
                         message: "unexpected command".to_owned(),
                     },
                 };
-                let resp = WireResponse {
-                    request_id: req.request_id,
-                    reply,
-                };
-                if child.send_response(&resp).await.is_err() {
+                if child
+                    .send_response(&WireResponse {
+                        request_id: req.request_id,
+                        reply,
+                    })
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
             received_seeds
-        });
-
-        let _ = adapter.open_url(1, &url).await.expect("first open_url");
-        let _ = adapter.open_url(2, &url).await.expect("second open_url");
-        assert_eq!(adapter.subresource_error_count(), 0);
-        assert_eq!(adapter.storage_error_count(), 0);
-
-        drop(adapter);
-        let seeds = child_task.await.expect("child task joins");
-        server.abort();
-        let _ = std::fs::remove_file(&db_path);
-
-        assert_eq!(seeds.len(), 2);
-        assert!(seeds[0].is_empty());
-        assert_eq!(
-            seeds[1],
-            vec![
-                ("from_fetch".to_owned(), "ok".to_owned()),
-                ("initial".to_owned(), "2".to_owned()),
-            ]
-        );
+        })
     }
 
     #[tokio::test]

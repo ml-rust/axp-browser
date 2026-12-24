@@ -296,10 +296,11 @@ impl EngineFrameTree {
         let origin = origin_from_url_str((!url.is_empty()).then_some(url));
         let mut nodes = HashMap::new();
         let mut by_doc_id = HashMap::new();
-        let mut top_children = Vec::new();
-        if top_frame_id != parent_frame_id {
-            top_children.push(parent_frame_id);
-        }
+        let top_children = if top_frame_id != parent_frame_id {
+            vec![parent_frame_id]
+        } else {
+            Vec::new()
+        };
         let mut parent_children = Vec::with_capacity(parent_length.max(1) as usize);
         parent_children.push(child_frame_id);
         for idx in 1..parent_length {
@@ -311,66 +312,28 @@ impl EngineFrameTree {
                 parent_children.push(sibling_id);
                 nodes.insert(
                     sibling_id,
-                    FrameTreeNode {
-                        frame_id: sibling_id,
-                        doc_id: None,
-                        parent: Some(parent_frame_id),
-                        iframe_slot: None,
-                        children: Vec::new(),
-                        name: String::new(),
-                        url: String::new(),
-                        origin: "null".to_owned(),
-                        opaque_origin: true,
-                        allow_scripts: false,
-                        epoch: 1,
-                        closed: false,
-                        viewport_size: (300, 150),
-                        referrer: String::new(),
-                        remote_process: true,
-                    },
+                    Self::remote_placeholder_node(
+                        sibling_id,
+                        Some(parent_frame_id),
+                        Vec::new(),
+                        (300, 150),
+                    ),
                 );
             }
         }
         nodes.insert(
             parent_frame_id,
-            FrameTreeNode {
-                frame_id: parent_frame_id,
-                doc_id: None,
-                parent: (top_frame_id != parent_frame_id).then_some(top_frame_id),
-                iframe_slot: None,
-                children: parent_children,
-                name: String::new(),
-                url: String::new(),
-                origin: "null".to_owned(),
-                opaque_origin: true,
-                allow_scripts: false,
-                epoch: 1,
-                closed: false,
-                viewport_size: (1280, 720),
-                referrer: String::new(),
-                remote_process: true,
-            },
+            Self::remote_placeholder_node(
+                parent_frame_id,
+                (top_frame_id != parent_frame_id).then_some(top_frame_id),
+                parent_children,
+                (1280, 720),
+            ),
         );
         if top_frame_id != parent_frame_id {
             nodes.insert(
                 top_frame_id,
-                FrameTreeNode {
-                    frame_id: top_frame_id,
-                    doc_id: None,
-                    parent: None,
-                    iframe_slot: None,
-                    children: top_children,
-                    name: String::new(),
-                    url: String::new(),
-                    origin: "null".to_owned(),
-                    opaque_origin: true,
-                    allow_scripts: false,
-                    epoch: 1,
-                    closed: false,
-                    viewport_size: (1280, 720),
-                    referrer: String::new(),
-                    remote_process: true,
-                },
+                Self::remote_placeholder_node(top_frame_id, None, top_children, (1280, 720)),
             );
         }
         nodes.insert(
@@ -401,6 +364,31 @@ impl EngineFrameTree {
             by_doc_id,
             by_parent_slot: HashMap::new(),
             next_nested_doc_id: 0,
+        }
+    }
+
+    fn remote_placeholder_node(
+        frame_id: u64,
+        parent: Option<u64>,
+        children: Vec<u64>,
+        viewport_size: (u32, u32),
+    ) -> FrameTreeNode {
+        FrameTreeNode {
+            frame_id,
+            doc_id: None,
+            parent,
+            iframe_slot: None,
+            children,
+            name: String::new(),
+            url: String::new(),
+            origin: "null".to_owned(),
+            opaque_origin: true,
+            allow_scripts: false,
+            epoch: 1,
+            closed: false,
+            viewport_size,
+            referrer: String::new(),
+            remote_process: true,
         }
     }
 

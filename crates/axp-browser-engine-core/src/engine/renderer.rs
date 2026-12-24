@@ -575,22 +575,11 @@ impl CoreRenderer {
             ));
         }
         let mut all_subresources = discover_subresource_hints(&built.dom, max_hints);
-        for hint in &mut all_subresources {
-            if let Some(slot_idx) = hint.iframe_slot
-                && let Some(box_) = built
-                    .layout
-                    .boxes()
-                    .iter()
-                    .find(|b| b.slot_index == slot_idx)
-            {
-                let content =
-                    super::iframe_paint::iframe_content_box(box_, built.styles.get(&slot_idx));
-                if content.width >= 1.0 && content.height >= 1.0 {
-                    hint.iframe_size =
-                        Some((content.width.round() as u32, content.height.round() as u32));
-                }
-            }
-        }
+        super::iframe_paint::apply_layout_iframe_sizes(
+            &mut all_subresources,
+            &built.layout,
+            &built.styles,
+        );
         append_module_url_hints(&mut all_subresources, url, &manifest.module_urls, max_hints);
         append_pending_fetch_hints(&mut all_subresources, &built.pending_fetches);
         let default_origin = normalized_origin(url);
@@ -1704,7 +1693,6 @@ mod tests {
             bytes: body,
             eof: true,
         });
-
         let updated_slot = renderer
             .dom(frame_id)
             .expect("dom after fetch ingest")
@@ -1712,13 +1700,8 @@ mod tests {
             .find(|slot| slot.attr("id") == Some("status"))
             .expect("updated status slot")
             .slot_index;
-        assert_eq!(
-            renderer
-                .dom(frame_id)
-                .expect("dom after fetch ingest")
-                .text_content(updated_slot),
-            "loaded"
-        );
+        let dom_after = renderer.dom(frame_id).expect("dom after fetch ingest");
+        assert_eq!(dom_after.text_content(updated_slot), "loaded");
         let RendererToHost::Watermark {
             mutation_seq,
             cursor,
@@ -1727,8 +1710,7 @@ mod tests {
         else {
             panic!("expected Watermark");
         };
-        assert_eq!(mutation_seq, 2);
-        assert_eq!(cursor, 2);
+        assert_eq!((mutation_seq, cursor), (2, 2));
     }
 
     #[cfg(target_os = "linux")]

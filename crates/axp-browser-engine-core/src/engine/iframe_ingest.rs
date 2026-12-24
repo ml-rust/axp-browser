@@ -431,3 +431,108 @@ pub(super) fn eval_dynamic_module_script(
     );
     err.map_or(Ok(()), Err)
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_same_origin_iframe_turn(
+    frame: &mut FrameState,
+    local_storage: &mut std::collections::HashMap<String, String>,
+    iframe_slot: u32,
+    generation: u32,
+    mut classic_scripts: Vec<String>,
+    module_entries: Vec<(String, String)>,
+    limits: crate::js::JsLimits,
+    fetch_cache: &Arc<crate::js::FetchCacheMap>,
+    import_map: Arc<crate::js::ImportMap>,
+) -> crate::js::JsRunOutcome {
+    let epoch = frame.document_epoch;
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let module_sources = Arc::clone(&frame.module_sources);
+    let turn_state = crate::js::TurnState {
+        dom: std::mem::take(&mut frame.dom),
+        local_storage: std::mem::take(local_storage),
+        session_storage: std::mem::take(&mut frame.session_storage),
+        child_frames: std::mem::take(&mut frame.child_frames),
+        frame_tree: std::mem::take(&mut frame.frame_tree),
+    };
+    let actor = frame
+        .js_actor
+        .get_or_insert_with(|| crate::js::JsRealmActor::new(epoch));
+    if classic_scripts.len() > 1 {
+        classic_scripts = vec![classic_scripts.join("\n;\n")];
+    }
+    let (returned, outcome, err) = actor.run_child_iframe(
+        turn_state,
+        iframe_slot,
+        generation,
+        classic_scripts,
+        module_entries,
+        limits,
+        Some(frame.url.clone()),
+        Arc::clone(fetch_cache),
+        module_sources,
+        import_map,
+        raf_mode,
+        farbling_seed,
+    );
+    frame.dom = returned.dom;
+    *local_storage = returned.local_storage;
+    frame.session_storage = returned.session_storage;
+    frame.child_frames = returned.child_frames;
+    frame.frame_tree = returned.frame_tree;
+    if let Some(error) = err {
+        frame.last_script_error = Some(error.to_string());
+    }
+    super::frame_state::apply_turn_side_effects(frame, &outcome);
+    super::frame_state::append_pending_fetch_hints(
+        &mut frame.pending_tick_subresources,
+        &outcome.pending_fetches,
+    );
+    outcome
+}
+
+pub(super) fn register_ingested_script_source(
+    frame: &mut FrameState,
+    raw_url: &str,
+    source: &str,
+    allow_origin: Option<String>,
+    max_hints: usize,
+) -> (bool, bool, bool) {
+    let resolved = resolve_url_against_base(&frame.url, raw_url);
+    let is_dom_mod = super::frame_state::is_module_script_url(&frame.dom, &frame.url, raw_url)
+        || super::frame_state::is_module_script_url(&frame.dom, &frame.url, &resolved);
+    let is_mod = is_dom_mod
+        || frame.module_script_urls.contains(&resolved)
+        || (frame.pending_script_urls.contains(&resolved)
+            && !super::bench::is_tracked_script_url(frame, raw_url));
+    let module_sources = Arc::make_mut(&mut frame.module_sources);
+    module_sources.insert(
+        resolved.clone(),
+        crate::js::ModuleFetchResponse {
+            source: source.to_owned(),
+            allow_origin: allow_origin.clone(),
+        },
+    );
+    module_sources.insert(
+        raw_url.to_owned(),
+        crate::js::ModuleFetchResponse {
+            source: source.to_owned(),
+            allow_origin,
+        },
+    );
+    frame
+        .script_sources
+        .insert(resolved.clone(), source.to_owned());
+    frame
+        .script_sources
+        .insert(raw_url.to_owned(), source.to_owned());
+    let tracked = super::bench::is_tracked_script_url(frame, raw_url)
+        || frame.pending_script_urls.contains(&resolved);
+    frame.pending_script_urls.remove(&resolved);
+    frame.pending_script_urls.remove(raw_url);
+    let iframe_tracked = mark_iframe_script_completed(frame, &resolved, raw_url, source, max_hints);
+    if is_mod {
+        super::bench::queue_module_static_imports(frame, &resolved, source, max_hints);
+    }
+    (is_dom_mod, is_mod, tracked || iframe_tracked)
+}

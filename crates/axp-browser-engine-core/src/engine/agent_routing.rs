@@ -4,9 +4,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) use super::agent_nested::{
-    collect_agent_iframe_hints, finalize_nested_agent_iframe, match_agent_iframe_slots,
+    agent_pool_scan_digest, collect_agent_iframe_hints, finalize_agent_srcdoc_iframes,
+    finalize_nested_agent_iframe, match_agent_iframe_slots,
 };
-use super::agent_pool::{AgentKey, CrossAgentMessage, HostedAgentDoc, OriginAgent};
+use super::agent_pool::{
+    AgentKey, CrossAgentMessage, OriginAgent, build_hosted_agent_doc, error_document_dom,
+};
 use super::agent_ports::{
     complete_transferred_ports, deliver_port_message_to_owner, handle_post_message_msg,
 };
@@ -16,7 +19,7 @@ use super::frame_state::{
     normalized_origin, schemeful_site,
 };
 use super::port_table::PortOwner;
-use crate::dom::{NodeKind, SlabDom};
+use crate::dom::SlabDom;
 use crate::js::{
     ChildFrameDoc, FetchCacheMap, ImportMap, JsLimits, JsPendingFetch, JsRunOutcome, TurnState,
 };
@@ -130,17 +133,6 @@ fn is_javascript_url(url: &str) -> bool {
     url.trim_start()
         .get(..11)
         .is_some_and(|p| p.eq_ignore_ascii_case("javascript:"))
-}
-
-fn error_document_dom(message: &str) -> SlabDom {
-    let mut dom = SlabDom::new();
-    let tag = "body".to_owned();
-    let body = dom.alloc_slot(NodeKind::Element { tag }, Vec::new());
-    let text = dom.alloc_slot(NodeKind::Text(message.to_owned()), Vec::new());
-    dom.append_child(body, text);
-    let root = dom.document_slot();
-    dom.append_child(root, body);
-    dom
 }
 
 pub(super) fn record_child_outcome(
@@ -299,7 +291,11 @@ fn resolve_iframe_nav_target(
     allow_scripts: bool,
 ) -> Option<(u64, u32, String, u64)> {
     let top_origin = normalized_origin(&frame.url);
-    let child_origin = child_origin_for(iframe_url, opaque_origin);
+    let child_origin = if !opaque_origin && iframe_url == "about:srcdoc" {
+        top_origin.clone()
+    } else {
+        child_origin_for(iframe_url, opaque_origin)
+    };
     let name = frame
         .dom
         .get(iframe_slot)
@@ -447,40 +443,6 @@ pub(super) fn finalize_cross_origin_iframe(
     Some(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_hosted_agent_doc(
-    frame_id: u64,
-    local_doc_id: u32,
-    iframe_slot: u32,
-    generation: u32,
-    url: &str,
-    origin: &str,
-    opaque_origin: bool,
-    allow_scripts: bool,
-    epoch: u64,
-    dom: SlabDom,
-    import_map: &Arc<ImportMap>,
-) -> HostedAgentDoc {
-    HostedAgentDoc {
-        frame_id,
-        doc_id: Some(local_doc_id),
-        iframe_slot,
-        generation,
-        url: url.to_owned(),
-        origin: origin.to_owned(),
-        opaque_origin,
-        allow_scripts,
-        epoch,
-        dom,
-        scroll_x: 0.0,
-        scroll_y: 0.0,
-        session_storage: HashMap::new(),
-        pending_cookie_writes: Vec::new(),
-        module_sources: Arc::new(HashMap::new()),
-        import_map: Arc::clone(import_map),
-    }
-}
-
 fn seed_child_agent_storage(
     frame: &mut FrameState,
     key: &AgentKey,
@@ -619,6 +581,8 @@ pub(super) fn drain_agent_messages(
                     limits,
                     fetch_cache,
                     local_storage,
+                    storage_store,
+                    pending_fetch_meta,
                     &mut queue,
                 ),
                 CrossAgentMessage::Focus { .. }
@@ -662,9 +626,25 @@ fn handle_frame_loaded_msg(
     limits: JsLimits,
     fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
+    storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
     queue: &mut Vec<CrossAgentMessage>,
 ) {
-    if parent_frame_id != frame.frame_tree.root_frame_id() || frame.js_actor.is_none() {
+    if parent_frame_id != frame.frame_tree.root_frame_id() {
+        super::agent_nested::fire_agent_frame_loaded(
+            frame,
+            parent_frame_id,
+            iframe_slot,
+            generation,
+            limits,
+            fetch_cache,
+            storage_store,
+            pending_fetch_meta,
+            queue,
+        );
+        return;
+    }
+    if frame.js_actor.is_none() {
         return;
     }
     let url = frame.url.clone();

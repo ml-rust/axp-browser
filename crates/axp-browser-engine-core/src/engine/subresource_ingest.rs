@@ -7,18 +7,21 @@ use url::Url;
 
 use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::parse_html_chunked;
-use crate::js::{JsFetchResponse, JsRealmActor, ModuleFetchResponse, TurnState};
+use crate::js::JsFetchResponse;
 use crate::layout::compute_layout;
 use crate::subresource::CompletedSubresource;
 
-use super::bench::{is_tracked_script_url, queue_module_static_imports};
+use super::bench::is_tracked_script_url;
 use super::frame_state::{
-    SubresourceKind, append_external_stylesheet, append_pending_fetch_hints, apply_script_to_frame,
-    apply_turn_side_effects, classify_subresource, diff_local_storage, is_module_script_url,
-    normalized_origin, parse_fetch_subresource_meta, replay_document_scripts, target_frame_id,
+    SubresourceKind, append_external_stylesheet, apply_script_to_frame, classify_subresource,
+    diff_local_storage, normalized_origin, parse_fetch_subresource_meta, replay_document_scripts,
+    target_frame_id,
 };
 pub(super) use super::iframe_ingest::collect_iframe_missing_scripts;
-use super::iframe_ingest::{collect_iframe_scripts, mark_iframe_script_completed};
+use super::iframe_ingest::{
+    collect_iframe_scripts, mark_iframe_script_completed, register_ingested_script_source,
+    run_same_origin_iframe_turn,
+};
 use super::renderer::CoreRenderer;
 
 type SubresourceWrites = (
@@ -215,13 +218,14 @@ impl CoreRenderer {
                 .image_cache
                 .insert_or_decode(key, &completed.body)
                 .is_ok();
-        if !decoded_ok {
-            let limits = self.active_js_limits();
-            if let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id)
-                && let Some(raw_url) =
-                    super::bench_subresources::subresource_url_header(&completed.headers)
-                && let Some(frame) = self.frames.get_mut(&frame_id)
-            {
+        let ev = if decoded_ok { "load" } else { "error" };
+        let limits = self.active_js_limits();
+        if let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id)
+            && let Some(raw_url) =
+                super::bench_subresources::subresource_url_header(&completed.headers)
+            && let Some(frame) = self.frames.get_mut(&frame_id)
+        {
+            if !decoded_ok {
                 let ls_key = (
                     super::frame_state::schemeful_site(&frame.url),
                     normalized_origin(&frame.url),
@@ -231,7 +235,7 @@ impl CoreRenderer {
                 super::bench_subresources_dynamic::dispatch_dynamic_image_event_on_frame(
                     frame,
                     &raw_url,
-                    "error",
+                    ev,
                     limits,
                     &self.fetch_cache,
                     local_storage,
@@ -239,6 +243,15 @@ impl CoreRenderer {
                     &mut self.pending_fetch_meta,
                 );
             }
+            super::bench_subresources_dynamic::dispatch_dynamic_image_event_on_agents(
+                frame,
+                &raw_url,
+                ev,
+                limits,
+                &self.fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
+            );
         }
     }
 
@@ -287,6 +300,16 @@ impl CoreRenderer {
                 frame.pending_script_urls.remove(&resolved);
                 frame.pending_script_urls.remove(raw_url);
                 let _ = mark_iframe_script_completed(frame, &resolved, raw_url, "", max_hints);
+                let _ = super::bench_subresources_dynamic::ingest_agent_script_subresource(
+                    frame,
+                    raw_url,
+                    "error",
+                    None,
+                    limits,
+                    &self.fetch_cache,
+                    &mut self.local_storage_by_origin,
+                    &mut self.pending_fetch_meta,
+                );
             }
             self.dispatch_dynamic_script_event(frame_id, raw_url, "error", limits);
         }
@@ -340,6 +363,20 @@ impl CoreRenderer {
                 self.dispatch_dynamic_script_event(frame_id, raw_url, "load", limits);
             }
             return writes;
+        }
+        if let Some(ref raw_url) = url_opt
+            && super::bench_subresources_dynamic::ingest_agent_script_subresource(
+                frame,
+                raw_url,
+                "load",
+                Some(source),
+                limits,
+                &self.fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
+            )
+        {
+            return Vec::new();
         }
         let ls_key = (
             super::frame_state::schemeful_site(&frame.url),
@@ -465,42 +502,13 @@ impl CoreRenderer {
                 .then(|| v.trim().parse::<u64>().ok())
                 .flatten()
         }) {
-            let oopif_origin = completed
-                .headers
-                .iter()
-                .find_map(|(k, v)| {
-                    k.eq_ignore_ascii_case("x-axp-oopif-origin")
-                        .then(|| v.trim().to_owned())
-                })
-                .unwrap_or_else(|| normalized_origin(&effective_base_url));
-            let oopif_slot = completed
-                .headers
-                .iter()
-                .find_map(|(k, v)| {
-                    k.eq_ignore_ascii_case("x-axp-oopif-slot")
-                        .then(|| v.trim().parse::<u32>().ok())
-                        .flatten()
-                })
-                .or_else(|| matching_slots.first().map(|s| s.0));
-            if let Some(iframe_slot) = oopif_slot {
-                let name = frame
-                    .dom
-                    .get(iframe_slot)
-                    .and_then(|n| n.attr("name"))
-                    .unwrap_or("")
-                    .to_owned();
-                let parent_fid = frame.frame_tree.current_doc_frame_id();
-                frame.child_frames.remove(&iframe_slot);
-                frame.pending_iframes.remove(&iframe_slot);
-                frame.frame_tree.attach_remote_child_frame(
-                    parent_fid,
-                    oopif_fid,
-                    iframe_slot,
-                    &name,
-                    &effective_base_url,
-                    &oopif_origin,
-                );
-            }
+            attach_oopif_remote_child(
+                frame,
+                &completed.headers,
+                &matching_slots,
+                oopif_fid,
+                &effective_base_url,
+            );
             return Vec::new();
         }
         let effective_no_frag = strip_url_fragment(&effective_base_url);
@@ -708,65 +716,6 @@ impl CoreRenderer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_same_origin_iframe_turn(
-    frame: &mut super::frame_state::FrameState,
-    local_storage: &mut std::collections::HashMap<String, String>,
-    iframe_slot: u32,
-    generation: u32,
-    mut classic_scripts: Vec<String>,
-    module_entries: Vec<(String, String)>,
-    limits: crate::js::JsLimits,
-    fetch_cache: &Arc<crate::js::FetchCacheMap>,
-    import_map: Arc<crate::js::ImportMap>,
-) -> crate::js::JsRunOutcome {
-    let epoch = frame.document_epoch;
-    let raf_mode = frame.js_raf_mode;
-    let farbling_seed = frame.js_farbling_seed;
-    let module_sources = Arc::clone(&frame.module_sources);
-    let turn_state = TurnState {
-        dom: std::mem::take(&mut frame.dom),
-        local_storage: std::mem::take(local_storage),
-        session_storage: std::mem::take(&mut frame.session_storage),
-        child_frames: std::mem::take(&mut frame.child_frames),
-        frame_tree: std::mem::take(&mut frame.frame_tree),
-    };
-    let actor = frame
-        .js_actor
-        .get_or_insert_with(|| JsRealmActor::new(epoch));
-    if classic_scripts.len() > 1 {
-        classic_scripts = vec![classic_scripts.join("\n;\n")];
-    }
-    let (returned, outcome, err) = actor.run_child_iframe(
-        turn_state,
-        iframe_slot,
-        generation,
-        classic_scripts,
-        module_entries,
-        limits,
-        Some(frame.url.clone()),
-        Arc::clone(fetch_cache),
-        module_sources,
-        import_map,
-        raf_mode,
-        farbling_seed,
-    );
-    frame.dom = returned.dom;
-    *local_storage = returned.local_storage;
-    frame.session_storage = returned.session_storage;
-    frame.child_frames = returned.child_frames;
-    frame.frame_tree = returned.frame_tree;
-    if let Some(error) = err {
-        frame.last_script_error = Some(error.to_string());
-    }
-    apply_turn_side_effects(frame, &outcome);
-    append_pending_fetch_hints(
-        &mut frame.pending_tick_subresources,
-        &outcome.pending_fetches,
-    );
-    outcome
-}
-
 /// Resolve `raw` against `base_url` if possible, falling back to `raw`.
 pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
     let trimmed = raw.trim();
@@ -781,50 +730,47 @@ pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
 
 pub(super) use crate::js::http_cache::strip_url_fragment;
 
-fn register_ingested_script_source(
+fn attach_oopif_remote_child(
     frame: &mut super::frame_state::FrameState,
-    raw_url: &str,
-    source: &str,
-    allow_origin: Option<String>,
-    max_hints: usize,
-) -> (bool, bool, bool) {
-    let resolved = resolve_url_against_base(&frame.url, raw_url);
-    let is_dom_mod = is_module_script_url(&frame.dom, &frame.url, raw_url)
-        || is_module_script_url(&frame.dom, &frame.url, &resolved);
-    let is_mod = is_dom_mod
-        || frame.module_script_urls.contains(&resolved)
-        || (frame.pending_script_urls.contains(&resolved)
-            && !is_tracked_script_url(frame, raw_url));
-    let module_sources = Arc::make_mut(&mut frame.module_sources);
-    module_sources.insert(
-        resolved.clone(),
-        ModuleFetchResponse {
-            source: source.to_owned(),
-            allow_origin: allow_origin.clone(),
-        },
-    );
-    module_sources.insert(
-        raw_url.to_owned(),
-        ModuleFetchResponse {
-            source: source.to_owned(),
-            allow_origin,
-        },
-    );
-    frame
-        .script_sources
-        .insert(resolved.clone(), source.to_owned());
-    frame
-        .script_sources
-        .insert(raw_url.to_owned(), source.to_owned());
-    let tracked =
-        is_tracked_script_url(frame, raw_url) || frame.pending_script_urls.contains(&resolved);
-    frame.pending_script_urls.remove(&resolved);
-    frame.pending_script_urls.remove(raw_url);
-    let iframe_tracked = mark_iframe_script_completed(frame, &resolved, raw_url, source, max_hints);
-    if is_mod {
-        queue_module_static_imports(frame, &resolved, source, max_hints);
+    headers: &[(String, String)],
+    matching_slots: &[(u32, u32, String, Option<String>)],
+    oopif_fid: u64,
+    effective_base_url: &str,
+) {
+    let oopif_origin = headers
+        .iter()
+        .find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("x-axp-oopif-origin")
+                .then(|| v.trim().to_owned())
+        })
+        .unwrap_or_else(|| normalized_origin(effective_base_url));
+    let oopif_slot = headers
+        .iter()
+        .find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("x-axp-oopif-slot")
+                .then(|| v.trim().parse::<u32>().ok())
+                .flatten()
+        })
+        .or_else(|| matching_slots.first().map(|s| s.0));
+    if let Some(iframe_slot) = oopif_slot {
+        let name = frame
+            .dom
+            .get(iframe_slot)
+            .and_then(|n| n.attr("name"))
+            .unwrap_or("")
+            .to_owned();
+        let parent_fid = frame.frame_tree.current_doc_frame_id();
+        frame.child_frames.remove(&iframe_slot);
+        frame.pending_iframes.remove(&iframe_slot);
+        frame.frame_tree.attach_remote_child_frame(
+            parent_fid,
+            oopif_fid,
+            iframe_slot,
+            &name,
+            effective_base_url,
+            &oopif_origin,
+        );
     }
-    (is_dom_mod, is_mod, tracked || iframe_tracked)
 }
 
 #[cfg(test)]

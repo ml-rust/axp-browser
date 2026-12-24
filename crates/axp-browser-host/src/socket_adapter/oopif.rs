@@ -159,6 +159,7 @@ impl SocketPairAdapter {
 }
 
 /// Blit a child RGBA8 image onto a parent RGBA8 buffer at `(dst_x, dst_y)`, clipping cleanly.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn blit_rgba_rect(
     parent_rgba: &mut [u8],
     parent_w: u32,

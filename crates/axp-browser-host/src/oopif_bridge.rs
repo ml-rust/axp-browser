@@ -466,58 +466,19 @@ impl OopifProcessPoolBridge {
                 parent_pid,
             )
             .await?;
-
-        let origin = origin_from_url(final_url);
-        let (binding, sibling_updates) = {
-            let mut state = self.state.lock().await;
-            state
-                .slot_origins
-                .entry(slot_id)
-                .or_default()
-                .insert(origin.clone());
-            state.frame_tree.remove(child_frame_id);
-            state.frame_tree.attach_child_frame(
-                child_frame_id,
-                build_frame_entry(
-                    tab_id,
-                    Some(parent_frame_id),
-                    renderer_pid,
-                    slot_id.as_u64(),
-                ),
-            )?;
-            let binding = OopifFrameBinding {
-                parent_frame_id,
-                iframe_slot,
-                child_frame_id,
-                remote_frame_id,
-                slot_id,
-                site_key: key,
-                raw_url: raw_url.to_owned(),
-                final_url: final_url.to_owned(),
-                origin,
-                renderer_pid,
-                crashed: false,
-            };
-            state
-                .parent_slot_to_child
-                .insert((parent_frame_id, iframe_slot), child_frame_id);
-            state.bindings.insert(child_frame_id, binding.clone());
-            let new_len = state
-                .bindings
-                .values()
-                .filter(|b| b.parent_frame_id == parent_frame_id && !b.crashed)
-                .count() as u32;
-            let updates: Vec<WireCrossProcessMessage> = state
-                .bindings
-                .values()
-                .filter(|b| b.parent_frame_id == parent_frame_id && !b.crashed)
-                .map(|b| WireCrossProcessMessage::TreeChanged {
-                    target_frame_id: b.child_frame_id,
-                    parent_length: new_len,
-                })
-                .collect();
-            (binding, updates)
-        };
+        let (binding, sibling_updates) = record_committed_binding(
+            &mut *self.state.lock().await,
+            tab_id,
+            parent_frame_id,
+            iframe_slot,
+            child_frame_id,
+            remote_frame_id,
+            slot_id,
+            key,
+            raw_url,
+            final_url,
+            renderer_pid,
+        )?;
         let mut to_route = sibling_updates;
         to_route.extend(child_outbound);
         to_route.push(WireCrossProcessMessage::FrameLoaded {
@@ -694,6 +655,70 @@ impl OopifProcessPoolBridge {
         };
         drop(procs);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_committed_binding(
+    state: &mut BridgeState,
+    tab_id: u64,
+    parent_frame_id: u64,
+    iframe_slot: u32,
+    child_frame_id: u64,
+    remote_frame_id: u64,
+    slot_id: ProcessSlotId,
+    key: SiteInstanceKey,
+    raw_url: &str,
+    final_url: &str,
+    renderer_pid: u32,
+) -> Result<(OopifFrameBinding, Vec<WireCrossProcessMessage>), HostError> {
+    let origin = origin_from_url(final_url);
+    state
+        .slot_origins
+        .entry(slot_id)
+        .or_default()
+        .insert(origin.clone());
+    state.frame_tree.remove(child_frame_id);
+    state.frame_tree.attach_child_frame(
+        child_frame_id,
+        build_frame_entry(
+            tab_id,
+            Some(parent_frame_id),
+            renderer_pid,
+            slot_id.as_u64(),
+        ),
+    )?;
+    let binding = OopifFrameBinding {
+        parent_frame_id,
+        iframe_slot,
+        child_frame_id,
+        remote_frame_id,
+        slot_id,
+        site_key: key,
+        raw_url: raw_url.to_owned(),
+        final_url: final_url.to_owned(),
+        origin,
+        renderer_pid,
+        crashed: false,
+    };
+    state
+        .parent_slot_to_child
+        .insert((parent_frame_id, iframe_slot), child_frame_id);
+    state.bindings.insert(child_frame_id, binding.clone());
+    let new_len = state
+        .bindings
+        .values()
+        .filter(|b| b.parent_frame_id == parent_frame_id && !b.crashed)
+        .count() as u32;
+    let updates = state
+        .bindings
+        .values()
+        .filter(|b| b.parent_frame_id == parent_frame_id && !b.crashed)
+        .map(|b| WireCrossProcessMessage::TreeChanged {
+            target_frame_id: b.child_frame_id,
+            parent_length: new_len,
+        })
+        .collect();
+    Ok((binding, updates))
 }
 
 #[cfg(test)]

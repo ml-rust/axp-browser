@@ -153,7 +153,7 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-fn current_scan_epoch(frame: &FrameState) -> SubresourceScanEpoch {
+fn current_scan_epoch(frame: &mut FrameState) -> SubresourceScanEpoch {
     let mut child_digest = 0u64;
     for (&slot, child) in &frame.child_frames {
         let mut h = DefaultHasher::new();
@@ -166,14 +166,14 @@ fn current_scan_epoch(frame: &FrameState) -> SubresourceScanEpoch {
             .hash(&mut h);
         child_digest = child_digest.wrapping_add(h.finish());
     }
+    let (agent_doc_count, agent_digest) =
+        super::agent_routing::agent_pool_scan_digest(&mut frame.agent_pool);
+    child_digest = child_digest.wrapping_add(agent_digest);
     SubresourceScanEpoch {
         frame_addr: std::ptr::from_ref(frame) as usize,
         document_epoch: frame.document_epoch,
         root_epoch: frame.dom.mutation_epoch(),
-        child_count: frame
-            .child_frames
-            .len()
-            .saturating_add(frame.agent_pool.agent_count()),
+        child_count: frame.child_frames.len().saturating_add(agent_doc_count),
         child_digest,
     }
 }
@@ -233,8 +233,12 @@ fn queue_dynamic_modulepreload_hint(
 }
 
 /// Scan the live DOM tree (skipping inert `<template>` subtrees and `<script nomodule>`)
-/// for any newly added `<script src>`, `<link rel="modulepreload">`, or `<iframe src>` elements.
-pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hints: usize) {
+/// for any newly added `<script src>`, `<link rel="modulepreload">`, `<img src>`, or `<iframe>` elements.
+/// Returns any newly discovered `<iframe srcdoc>` elements inside cross-origin agent docs.
+pub(super) fn discover_dynamic_dom_subresources(
+    frame: &mut FrameState,
+    max_hints: usize,
+) -> Vec<super::agent_nested::PendingAgentSrcdoc> {
     let scan_epoch = current_scan_epoch(frame);
     let unchanged = SUBRESOURCE_SCAN_EPOCHS.with(|c| {
         c.borrow()
@@ -242,7 +246,7 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
             .is_some_and(|p| *p == scan_epoch)
     });
     if unchanged {
-        return;
+        return Vec::new();
     }
     prune_stale_iframe_seen_urls(frame);
     let mut newly_found = Vec::new();
@@ -255,8 +259,20 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
         visited = visited.saturating_add(1);
         scan_dom_node_for_subresources(frame, idx, max_hints, &mut stack, &mut newly_found);
     }
+    let detached_imgs: Vec<u32> = frame
+        .dom
+        .iter_slots()
+        .filter(|s| {
+            s.tag().is_some_and(|t| t.eq_ignore_ascii_case("img"))
+                && !frame.dom.is_connected(s.slot_index)
+        })
+        .map(|s| s.slot_index)
+        .collect();
+    for idx in detached_imgs {
+        maybe_queue_dynamic_img(frame, idx, &mut newly_found);
+    }
     super::agent_nested::collect_nested_iframe_hints(frame, &mut newly_found);
-    super::agent_routing::collect_agent_iframe_hints(
+    let agent_srcdocs = super::agent_routing::collect_agent_iframe_hints(
         &mut frame.agent_pool,
         &frame.url,
         &mut frame.seen_subresource_urls,
@@ -264,6 +280,7 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
         &mut newly_found,
     );
     commit_dynamic_subresource_hints(frame, newly_found, max_hints, scan_epoch);
+    agent_srcdocs
 }
 
 fn scan_dom_node_for_subresources(
@@ -729,7 +746,8 @@ pub(super) fn find_matching_dynamic_tag_slots(
         .iter_slots()
         .filter_map(|slot| {
             if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag_name))
-                || !frame.dom.is_connected(slot.slot_index)
+                || (!tag_name.eq_ignore_ascii_case("img")
+                    && !frame.dom.is_connected(slot.slot_index))
                 || frame
                     .completed_script_slots
                     .contains(&(slot.slot_index, slot.generation))

@@ -140,6 +140,17 @@ impl CoreRenderer {
                 query,
                 limit,
             } => self.find(frame_id, &query, limit),
+            other => self.handle_aux_command_sync(other),
+        };
+
+        result.unwrap_or_else(error_to_reply)
+    }
+
+    fn handle_aux_command_sync(
+        &mut self,
+        command: HostToRenderer,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        match command {
             HostToRenderer::Act {
                 frame_id,
                 origin_id,
@@ -192,13 +203,11 @@ impl CoreRenderer {
                 bytes,
                 eof,
             } => Ok(self.handle_subresource_chunk(stream_id, seq, bytes, eof)),
-            other => self.handle_aux_command_sync(other),
-        };
-
-        result.unwrap_or_else(error_to_reply)
+            other => self.handle_tail_command_sync(other),
+        }
     }
 
-    fn handle_aux_command_sync(
+    fn handle_tail_command_sync(
         &mut self,
         command: HostToRenderer,
     ) -> Result<RendererToHost, CoreEngineError> {

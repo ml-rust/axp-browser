@@ -190,7 +190,17 @@ impl CoreRenderer {
         }
 
         super::bench_subresources::append_missing_module_hints(frame, &missing_modules, max_hints);
-        discover_dynamic_dom_subresources(frame, max_hints);
+        let agent_srcdocs = discover_dynamic_dom_subresources(frame, max_hints);
+        if !agent_srcdocs.is_empty() {
+            super::agent_routing::finalize_agent_srcdoc_iframes(
+                frame,
+                agent_srcdocs,
+                limits,
+                &self.fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
+            );
+        }
         let has_ready_iframes = frame
             .pending_iframes
             .values()
@@ -202,6 +212,28 @@ impl CoreRenderer {
         if has_ready_iframes {
             let _ = self.try_finalize_pending_iframes(frame_id);
         }
+        self.build_tick_frame_result(
+            frame_id,
+            max_hints,
+            pending_timers,
+            pending_raf,
+            next_due_ms,
+            &pending_fetches,
+            &settled_fetch_ids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_tick_frame_result(
+        &mut self,
+        frame_id: u64,
+        max_hints: usize,
+        pending_timers: u32,
+        pending_raf: u32,
+        next_due_ms: Option<u64>,
+        pending_fetches: &[crate::js::JsPendingFetch],
+        settled_fetch_ids: &[u64],
+    ) -> Result<RendererToHost, CoreEngineError> {
         let frame = self
             .frames
             .get_mut(&frame_id)
@@ -224,7 +256,7 @@ impl CoreRenderer {
         let mutation_seq = frame.mutation_seq;
         let last_script_error = frame.last_script_error.clone();
         let default_origin = normalized_origin(&frame.url);
-        self.record_tick_fetch_meta(&default_origin, &pending_fetches, &settled_fetch_ids);
+        self.record_tick_fetch_meta(&default_origin, pending_fetches, settled_fetch_ids);
         Ok(RendererToHost::TickFrameResult {
             frame_id,
             pending_subresources,

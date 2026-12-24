@@ -235,6 +235,55 @@ impl AgentPool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_hosted_agent_doc(
+    frame_id: u64,
+    local_doc_id: u32,
+    iframe_slot: u32,
+    generation: u32,
+    url: &str,
+    origin: &str,
+    opaque_origin: bool,
+    allow_scripts: bool,
+    epoch: u64,
+    dom: SlabDom,
+    import_map: &Arc<ImportMap>,
+) -> HostedAgentDoc {
+    HostedAgentDoc {
+        frame_id,
+        doc_id: Some(local_doc_id),
+        iframe_slot,
+        generation,
+        url: url.to_owned(),
+        origin: origin.to_owned(),
+        opaque_origin,
+        allow_scripts,
+        epoch,
+        dom,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        session_storage: HashMap::new(),
+        pending_cookie_writes: Vec::new(),
+        module_sources: Arc::new(HashMap::new()),
+        import_map: Arc::clone(import_map),
+    }
+}
+
+pub(super) fn error_document_dom(message: &str) -> SlabDom {
+    let mut dom = SlabDom::new();
+    let body = dom.alloc_slot(
+        crate::dom::NodeKind::Element {
+            tag: "body".to_owned(),
+        },
+        Vec::new(),
+    );
+    let text = dom.alloc_slot(crate::dom::NodeKind::Text(message.to_owned()), Vec::new());
+    dom.append_child(body, text);
+    let root = dom.document_slot();
+    dom.append_child(root, body);
+    dom
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

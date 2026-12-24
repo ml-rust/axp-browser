@@ -778,6 +778,7 @@ fn fire_parent_iframe_onload(vm: &mut Vm, doc_id: u32, generation: u32) -> EcmaR
             store
                 .onload_handlers
                 .get(&doc_id)
+                .or_else(|| store.onload_handlers.get(&iframe_slot))
                 .filter(|(g, _)| *g == generation)
                 .map(|(_, cb)| *cb)
         });
