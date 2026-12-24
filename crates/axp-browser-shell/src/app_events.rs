@@ -151,6 +151,13 @@ fn apply_host_event(
             *chrome_dirty = true;
             UserEventOutcome::CompositeAndRedraw
         }
+        HostEvent::StateChanged { uri, revision } => {
+            if uri == "state://browser/sync" {
+                state.sync_ui.status_text = format!("Synced (rev {revision})");
+            }
+            *chrome_dirty = true;
+            UserEventOutcome::CompositeAndRedraw
+        }
     }
 }
 
@@ -393,5 +400,40 @@ mod tests {
             state.update_ready,
             Some(("1.2.3".to_owned(), "stable".to_owned()))
         );
+    }
+
+    #[test]
+    fn state_changed_sync_event_updates_sync_status_and_marks_dirty() {
+        let mut state = ShellState::new("default", None);
+        let mut chrome_dirty = false;
+        let outcome = apply_host_event(
+            HostEvent::StateChanged {
+                uri: "state://browser/sync".to_owned(),
+                revision: 42,
+            },
+            &mut state,
+            &mut chrome_dirty,
+        );
+        assert_eq!(outcome, UserEventOutcome::CompositeAndRedraw);
+        assert!(chrome_dirty);
+        assert_eq!(state.sync_ui.status_text, "Synced (rev 42)");
+    }
+
+    #[test]
+    fn state_changed_other_uri_marks_chrome_dirty_without_overwriting_sync_status() {
+        let mut state = ShellState::new("default", None);
+        let initial_status = state.sync_ui.status_text.clone();
+        let mut chrome_dirty = false;
+        let outcome = apply_host_event(
+            HostEvent::StateChanged {
+                uri: "state://browser/settings".to_owned(),
+                revision: 7,
+            },
+            &mut state,
+            &mut chrome_dirty,
+        );
+        assert_eq!(outcome, UserEventOutcome::CompositeAndRedraw);
+        assert!(chrome_dirty);
+        assert_eq!(state.sync_ui.status_text, initial_status);
     }
 }

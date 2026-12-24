@@ -640,10 +640,11 @@ fn ce_when_defined(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
         return make_resolved_promise(vm, ctor);
     }
     let over_limit = get_vm_data::<CustomElementRegistry>(vm).is_some_and(|reg| {
-        reg.pending.get(&reg_key).map_or_else(
-            || reg.pending.len() >= MAX_PENDING_CE_TAGS,
-            |w| w.len() >= MAX_PENDING_CE_WAITERS,
-        )
+        reg.pending
+            .get(&reg_key)
+            .map_or(reg.pending.len() >= MAX_PENDING_CE_TAGS, |w| {
+                w.len() >= MAX_PENDING_CE_WAITERS
+            })
     });
     if over_limit {
         let reason = js_str(vm, "customElements pending waiter limit exceeded")?;

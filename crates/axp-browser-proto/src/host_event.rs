@@ -102,6 +102,13 @@ pub enum HostEvent {
         /// Release channel of the staged update.
         channel: String,
     },
+    /// Host state under `uri` advanced to `revision`.
+    StateChanged {
+        /// Canonical state URI whose contents changed (e.g. `state://browser/tabs`).
+        uri: String,
+        /// Monotonic host revision associated with the change.
+        revision: u64,
+    },
 }
 
 #[cfg(test)]
@@ -158,6 +165,10 @@ mod tests {
             HostEvent::UpdateReady {
                 version: "1.2.3".to_owned(),
                 channel: "stable".to_owned(),
+            },
+            HostEvent::StateChanged {
+                uri: "state://browser/tabs".to_owned(),
+                revision: 42,
             },
         ];
 

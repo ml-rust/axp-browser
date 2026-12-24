@@ -121,6 +121,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     next_tab_id: AtomicU64,
     rev: AtomicU64,
     pub(crate) domain_revs: crate::server::domain_revs::DomainRevTracker,
+    pub(super) host_event_tx: Option<tokio::sync::mpsc::Sender<axp_browser_proto::HostEvent>>,
     pub(super) state_store: StdMutex<Option<HostStateStore>>,
     pub(super) durable_store: Option<Arc<BrowserStore>>,
     persistent_store: crate::server::persistent_store::PersistentStoreHandle,
@@ -204,7 +205,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             download_dir,
             options.state_dir.as_deref(),
             options.allow_loopback_downloads,
-            options.download_event_tx,
+            options.download_event_tx.clone(),
         )?;
         let permissions = SitePermissionBroker::in_memory()?;
         let mut windows = HashMap::new();
@@ -245,6 +246,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             next_tab_id: AtomicU64::new(hydrated.next_tab_id),
             rev: AtomicU64::new(initial_rev.max(1)),
             domain_revs: crate::server::domain_revs::DomainRevTracker::with_baseline(initial_rev),
+            host_event_tx: options.download_event_tx,
             state_store: StdMutex::new(None),
             durable_store: options.durable_store,
             persistent_store,

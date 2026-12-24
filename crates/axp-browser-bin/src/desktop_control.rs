@@ -302,28 +302,99 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
     }
 }
 
-async fn apply_control_command<A: EngineAdapter + 'static>(
+fn normalize_setting_for_host(
+    key: &str,
+    value: &str,
+) -> Result<Option<(&'static str, serde_json::Value)>, String> {
+    match key {
+        "theme" => match value.to_ascii_lowercase().as_str() {
+            "dark" | "true" => Ok(Some(("theme_dark", serde_json::Value::Bool(true)))),
+            "light" | "false" => Ok(Some(("theme_dark", serde_json::Value::Bool(false)))),
+            "system" => Ok(None),
+            _ => Err(format!("unsupported theme value `{value}`")),
+        },
+        "theme_dark" => parse_bool_setting("theme_dark", value),
+        "default_zoom_percent" | "default_zoom" => {
+            let zoom: u64 = value
+                .parse()
+                .map_err(|err| format!("invalid zoom value `{value}`: {err}"))?;
+            Ok(Some(("default_zoom", serde_json::Value::from(zoom))))
+        }
+        "search_suggestions" => parse_bool_setting("search_suggestions", value),
+        "show_home_button" => parse_bool_setting("show_home_button", value),
+        "check_for_updates" => parse_bool_setting("check_for_updates", value),
+        "ask_download_location" => parse_bool_setting("ask_download_location", value),
+        "javascript_enabled" => parse_bool_setting("javascript_enabled", value),
+        "do_not_track" => parse_bool_setting("do_not_track", value),
+        "onboarding_completed" => parse_bool_setting("onboarding_completed", value),
+        "max_concurrent_downloads" => {
+            let max: u64 = value
+                .parse()
+                .map_err(|err| format!("invalid max_concurrent_downloads `{value}`: {err}"))?;
+            Ok(Some((
+                "max_concurrent_downloads",
+                serde_json::Value::from(max),
+            )))
+        }
+        "home_url" => Ok(Some((
+            "home_url",
+            serde_json::Value::String(value.to_owned()),
+        ))),
+        "download_dir" => {
+            let v = if value.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(value.to_owned())
+            };
+            Ok(Some(("download_dir", v)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn parse_bool_setting(
+    key: &'static str,
+    value: &str,
+) -> Result<Option<(&'static str, serde_json::Value)>, String> {
+    let parsed: bool = value
+        .parse()
+        .map_err(|err| format!("invalid boolean value `{value}` for `{key}`: {err}"))?;
+    Ok(Some((key, serde_json::Value::Bool(parsed))))
+}
+
+async fn apply_agent_action<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
-    command: ShellControlCommand,
+    tab_id: u64,
+    action: &str,
 ) {
-    let (tab_id, res) = match command {
-        ShellControlCommand::TakeOver { tab_id } => {
-            let res = state
+    let res = match action {
+        "takeover" | "pause" => {
+            state
                 .mutate_tab(tab_id, |tab| {
                     let next_gen = tab.arbiter.request_human_control();
                     tab.arbiter.finish_takeover();
                     next_gen
                 })
-                .await;
-            (tab_id, res)
+                .await
         }
-        ShellControlCommand::ResumeAgent { tab_id } => {
-            let res = state
+        "resume" => {
+            state
                 .mutate_tab(tab_id, |tab| tab.arbiter.release_human_control(true))
-                .await;
-            (tab_id, res)
+                .await
         }
-        _ => return,
+        "disconnect" => {
+            state
+                .mutate_tab(tab_id, |tab| {
+                    tab.arbiter.detach();
+                    tab.surface_token = None;
+                    tab.arbiter.control_generation()
+                })
+                .await
+        }
+        other => {
+            eprintln!("axp-browser desktop: unsupported AgentControl action `{other}`");
+            return;
+        }
     };
     match res {
         Ok(next_gen) => {
@@ -334,8 +405,106 @@ async fn apply_control_command<A: EngineAdapter + 'static>(
             }
         }
         Err(err) => {
-            eprintln!("axp-browser desktop: control transfer failed for tab {tab_id}: {err}");
+            eprintln!(
+                "axp-browser desktop: agent control `{action}` failed for tab {tab_id}: {err}"
+            );
         }
+    }
+}
+
+async fn apply_control_command<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    command: ShellControlCommand,
+) {
+    match command {
+        ShellControlCommand::TakeOver { tab_id } => {
+            apply_agent_action(state, tab_id, "takeover").await;
+        }
+        ShellControlCommand::ResumeAgent { tab_id } => {
+            apply_agent_action(state, tab_id, "resume").await;
+        }
+        ShellControlCommand::AgentControl { action } => {
+            let Some(tab_id) = state.active_tab_id(DESKTOP_WINDOW_ID) else {
+                eprintln!("axp-browser desktop: AgentControl({action}) with no active tab");
+                return;
+            };
+            apply_agent_action(state, tab_id, &action).await;
+        }
+        ShellControlCommand::SettingsUpdate { key, value } => {
+            let normalized = match normalize_setting_for_host(&key, &value) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    eprintln!(
+                        "axp-browser desktop: SettingsUpdate({key}={value}) has no host mapping"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("axp-browser desktop: SettingsUpdate({key}={value}) invalid: {err}");
+                    return;
+                }
+            };
+            if let Err(err) = state.commands().set_setting(
+                &ActorContext::Human,
+                normalized.0,
+                normalized.1,
+                &ExecOptions::default(),
+            ) {
+                eprintln!(
+                    "axp-browser desktop: set_setting({}) failed: {err}",
+                    normalized.0
+                );
+            }
+        }
+        ShellControlCommand::SyncConfigure { enabled, backend } => {
+            match state.commands().sync_status() {
+                Ok(status) => {
+                    if enabled && !status.configured {
+                        eprintln!(
+                            "axp-browser desktop: SyncConfigure(enabled={enabled}, backend={backend}): sync engine not configured"
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "axp-browser desktop: SyncConfigure({enabled}, {backend}) status check failed: {err}"
+                    );
+                }
+            }
+        }
+        ShellControlCommand::SyncTrigger => {
+            if let Err(err) = state
+                .commands()
+                .sync_push(&ActorContext::Human, &ExecOptions::default())
+            {
+                eprintln!("axp-browser desktop: SyncTrigger failed: {err}");
+            }
+        }
+        ShellControlCommand::ExtensionSetEnabled { id, enabled } => {
+            let Some(store) = state.durable_store() else {
+                eprintln!(
+                    "axp-browser desktop: ExtensionSetEnabled({id}={enabled}): no durable store configured"
+                );
+                return;
+            };
+            match store.get_extension(&id) {
+                Ok(Some(mut record)) => {
+                    record.enabled = enabled;
+                    if let Err(err) = store.put_extension(&record) {
+                        eprintln!("axp-browser desktop: put_extension({id}) failed: {err}");
+                    }
+                }
+                Ok(None) => {
+                    eprintln!(
+                        "axp-browser desktop: ExtensionSetEnabled: extension `{id}` not found"
+                    );
+                }
+                Err(err) => {
+                    eprintln!("axp-browser desktop: get_extension({id}) failed: {err}");
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -448,4 +617,142 @@ pub(crate) async fn send_captured_frame<A: EngineAdapter + 'static>(
         devtools,
     };
     server.send_frame(&meta, &capture.rgba).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axp_browser_host::{BrowserServerOptions, InProcessTestAdapter};
+    use axp_browser_proto::{ControlOwner, HostEvent};
+
+    fn test_state() -> (
+        Arc<BrowserServerState<InProcessTestAdapter>>,
+        tokio::sync::mpsc::Receiver<HostEvent>,
+    ) {
+        let adapter = Arc::new(InProcessTestAdapter::new());
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let mut opts = BrowserServerOptions::insecure_for_tests();
+        opts.download_event_tx = Some(tx);
+        let state = Arc::new(
+            BrowserServerState::with_options(adapter, opts).expect("create test server state"),
+        );
+        (state, rx)
+    }
+
+    #[tokio::test]
+    async fn settings_update_persists_and_emits_state_changed() {
+        let (state, mut rx) = test_state();
+
+        apply_control_command(
+            &state,
+            ShellControlCommand::SettingsUpdate {
+                key: "theme".to_owned(),
+                value: "Dark".to_owned(),
+            },
+        )
+        .await;
+        let snap = state.commands().get_settings().expect("get_settings");
+        assert!(snap.theme_dark);
+
+        let mut saw_settings = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, HostEvent::StateChanged { ref uri, revision } if uri == "state://browser/settings" && revision > 0)
+            {
+                saw_settings = true;
+            }
+        }
+        assert!(
+            saw_settings,
+            "expected HostEvent::StateChanged for settings"
+        );
+
+        apply_control_command(
+            &state,
+            ShellControlCommand::SettingsUpdate {
+                key: "default_zoom_percent".to_owned(),
+                value: "120".to_owned(),
+            },
+        )
+        .await;
+        let snap = state.commands().get_settings().expect("get_settings");
+        assert_eq!(snap.settings.default_zoom_percent, 120);
+    }
+
+    #[tokio::test]
+    async fn agent_control_takeover_pause_resume_disconnect_updates_arbiter() {
+        let (state, _rx) = test_state();
+        let tab = state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                DESKTOP_WINDOW_ID,
+                None,
+                "about:blank",
+                &ExecOptions::default(),
+            )
+            .await
+            .expect("create_tab");
+
+        apply_control_command(
+            &state,
+            ShellControlCommand::AgentControl {
+                action: "takeover".to_owned(),
+            },
+        )
+        .await;
+        let after_takeover = state.get_tab(tab.tab_id).await.expect("get_tab");
+        assert_eq!(after_takeover.arbiter.owner(), ControlOwner::Human);
+
+        apply_control_command(
+            &state,
+            ShellControlCommand::AgentControl {
+                action: "resume".to_owned(),
+            },
+        )
+        .await;
+        let after_resume = state.get_tab(tab.tab_id).await.expect("get_tab");
+        assert_ne!(after_resume.arbiter.owner(), ControlOwner::Human);
+
+        apply_control_command(
+            &state,
+            ShellControlCommand::AgentControl {
+                action: "pause".to_owned(),
+            },
+        )
+        .await;
+        let after_pause = state.get_tab(tab.tab_id).await.expect("get_tab");
+        assert_eq!(after_pause.arbiter.owner(), ControlOwner::Human);
+
+        apply_control_command(
+            &state,
+            ShellControlCommand::AgentControl {
+                action: "disconnect".to_owned(),
+            },
+        )
+        .await;
+        let after_disconnect = state.get_tab(tab.tab_id).await.expect("get_tab");
+        assert!(after_disconnect.surface_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn sync_and_extension_commands_dispatch_without_panicking() {
+        let (state, _rx) = test_state();
+        apply_control_command(
+            &state,
+            ShellControlCommand::SyncConfigure {
+                enabled: true,
+                backend: "local_dir".to_owned(),
+            },
+        )
+        .await;
+        apply_control_command(&state, ShellControlCommand::SyncTrigger).await;
+        apply_control_command(
+            &state,
+            ShellControlCommand::ExtensionSetEnabled {
+                id: "missing-ext".to_owned(),
+                enabled: false,
+            },
+        )
+        .await;
+    }
 }

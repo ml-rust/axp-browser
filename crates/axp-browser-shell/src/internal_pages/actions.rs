@@ -187,11 +187,11 @@ pub fn control_command_for_internal_target(
         }
         InternalHitTarget::ClearFinishedDownloads => Some(ShellControlCommand::ClearDownloads),
         InternalHitTarget::RevokeSitePermission(idx) => {
-            let entry = state.stored_permissions.get(*idx)?;
+            let e = state.stored_permissions.get(*idx)?;
             Some(ShellControlCommand::RevokePermission {
-                top_site: entry.top_site.clone(),
-                origin: entry.origin.clone(),
-                kind: entry.kind,
+                top_site: e.top_site.clone(),
+                origin: e.origin.clone(),
+                kind: e.kind,
             })
         }
         InternalHitTarget::ClearSitePermissions => Some(ShellControlCommand::ClearPermissions),
@@ -199,14 +199,104 @@ pub fn control_command_for_internal_target(
             Some(ShellControlCommand::OpenDownloadFolder { id: *id })
         }
         InternalHitTarget::DeleteCrashReport(idx) => {
-            let report = state.crash_reports.get(*idx)?;
+            let r = state.crash_reports.get(*idx)?;
             Some(ShellControlCommand::DeleteCrashReport {
-                report_id: report.report_id.clone(),
+                report_id: r.report_id.clone(),
             })
         }
         InternalHitTarget::ClearCrashReports => Some(ShellControlCommand::ClearCrashReports),
-        _ => None,
+        InternalHitTarget::ToggleSyncEnabled => Some(ShellControlCommand::SyncConfigure {
+            enabled: !state.sync_ui.enabled,
+            backend: sync_backend_id(state.sync_ui.backend).to_owned(),
+        }),
+        InternalHitTarget::SelectSyncBackend(b) => Some(ShellControlCommand::SyncConfigure {
+            enabled: state.sync_ui.enabled,
+            backend: sync_backend_id(*b).to_owned(),
+        }),
+        InternalHitTarget::SyncNow => Some(ShellControlCommand::SyncTrigger),
+        InternalHitTarget::ToggleExtensionEnabled(idx) => {
+            let ext = state.extensions.get(*idx)?;
+            Some(ShellControlCommand::ExtensionSetEnabled {
+                id: ext.id.clone(),
+                enabled: !ext.enabled,
+            })
+        }
+        InternalHitTarget::AgentPause => agent_ctrl("pause"),
+        InternalHitTarget::AgentResume => agent_ctrl("resume"),
+        InternalHitTarget::AgentTakeover => agent_ctrl("takeover"),
+        InternalHitTarget::AgentDisconnect => agent_ctrl("disconnect"),
+        other => settings_control_command_for_target(state, other),
     }
+}
+
+fn agent_ctrl(action: &str) -> Option<ShellControlCommand> {
+    Some(ShellControlCommand::AgentControl {
+        action: action.to_owned(),
+    })
+}
+
+const fn sync_backend_id(backend: SyncBackendOption) -> &'static str {
+    match backend {
+        SyncBackendOption::LocalDir => "local_dir",
+        SyncBackendOption::WebDav => "webdav",
+        SyncBackendOption::Http => "http",
+        SyncBackendOption::LanPairing => "lan_pairing",
+    }
+}
+
+fn settings_control_command_for_target(
+    state: &ShellState,
+    target: &InternalHitTarget,
+) -> Option<ShellControlCommand> {
+    let s = &state.settings;
+    let (key, value) = match target {
+        InternalHitTarget::SelectSearchEngine(e) => ("search_engine".to_owned(), format!("{e:?}")),
+        InternalHitTarget::ToggleSearchSuggestions => (
+            "search_suggestions".to_owned(),
+            (!s.search_suggestions).to_string(),
+        ),
+        InternalHitTarget::SelectLayout(l) => ("layout".to_owned(), format!("{l:?}")),
+        InternalHitTarget::SelectAccent([r, g, b]) => {
+            ("accent_rgb".to_owned(), format!("#{r:02x}{g:02x}{b:02x}"))
+        }
+        InternalHitTarget::ToggleShield => {
+            let next = if s.content_blocking.shield_mode == ShieldMode::Off {
+                "Standard"
+            } else {
+                "Off"
+            };
+            ("shield_mode".to_owned(), next.to_owned())
+        }
+        InternalHitTarget::ToggleCheckForUpdates => (
+            "check_for_updates".to_owned(),
+            (!s.check_for_updates).to_string(),
+        ),
+        InternalHitTarget::SelectTheme(t) => ("theme".to_owned(), format!("{t:?}")),
+        InternalHitTarget::ZoomOut => (
+            "default_zoom_percent".to_owned(),
+            s.clamped_zoom()
+                .saturating_sub(ZOOM_STEP)
+                .max(ZOOM_MIN)
+                .to_string(),
+        ),
+        InternalHitTarget::ZoomIn => (
+            "default_zoom_percent".to_owned(),
+            s.clamped_zoom()
+                .saturating_add(ZOOM_STEP)
+                .min(ZOOM_MAX)
+                .to_string(),
+        ),
+        InternalHitTarget::ToggleFilterList(list) => {
+            let enabled = !s.content_blocking.enabled_lists.contains(list);
+            (format!("filter_list.{list:?}"), enabled.to_string())
+        }
+        InternalHitTarget::ToggleAskDownloadLocation => (
+            "ask_download_location".to_owned(),
+            (!s.ask_download_location).to_string(),
+        ),
+        _ => return None,
+    };
+    Some(ShellControlCommand::SettingsUpdate { key, value })
 }
 
 /// Normalize a `browsr://` or `axp://` URL into a canonical route identifier.
@@ -927,6 +1017,109 @@ mod tests {
         assert_eq!(
             control_command_for_internal_target(&state, &InternalHitTarget::ClearCrashReports),
             Some(ShellControlCommand::ClearCrashReports)
+        );
+    }
+
+    #[test]
+    fn control_command_maps_sync_extension_agent_and_settings_actions() {
+        let mut state = ShellState::new("default", Some(SETTINGS_URL));
+        state.extensions.push(axp_browser_proto::ExtensionEntry {
+            id: "ext-alpha".to_owned(),
+            name: "Alpha".to_owned(),
+            version: "1.0.0".to_owned(),
+            enabled: true,
+            permissions: Vec::new(),
+        });
+
+        assert_eq!(
+            control_command_for_internal_target(&state, &InternalHitTarget::ToggleSyncEnabled),
+            Some(ShellControlCommand::SyncConfigure {
+                enabled: true,
+                backend: "local_dir".to_owned(),
+            })
+        );
+        assert_eq!(
+            control_command_for_internal_target(
+                &state,
+                &InternalHitTarget::SelectSyncBackend(SyncBackendOption::WebDav)
+            ),
+            Some(ShellControlCommand::SyncConfigure {
+                enabled: false,
+                backend: "webdav".to_owned(),
+            })
+        );
+        assert_eq!(
+            control_command_for_internal_target(&state, &InternalHitTarget::SyncNow),
+            Some(ShellControlCommand::SyncTrigger)
+        );
+        assert_eq!(
+            control_command_for_internal_target(
+                &state,
+                &InternalHitTarget::ToggleExtensionEnabled(0)
+            ),
+            Some(ShellControlCommand::ExtensionSetEnabled {
+                id: "ext-alpha".to_owned(),
+                enabled: false,
+            })
+        );
+        assert_eq!(
+            control_command_for_internal_target(
+                &state,
+                &InternalHitTarget::ToggleExtensionEnabled(9)
+            ),
+            None
+        );
+
+        for (target, action) in [
+            (InternalHitTarget::AgentPause, "pause"),
+            (InternalHitTarget::AgentResume, "resume"),
+            (InternalHitTarget::AgentTakeover, "takeover"),
+            (InternalHitTarget::AgentDisconnect, "disconnect"),
+        ] {
+            assert_eq!(
+                control_command_for_internal_target(&state, &target),
+                Some(ShellControlCommand::AgentControl {
+                    action: action.to_owned(),
+                })
+            );
+        }
+
+        assert_eq!(
+            control_command_for_internal_target(
+                &state,
+                &InternalHitTarget::SelectTheme(ThemePreference::Dark)
+            ),
+            Some(ShellControlCommand::SettingsUpdate {
+                key: "theme".to_owned(),
+                value: "Dark".to_owned(),
+            })
+        );
+        assert_eq!(
+            control_command_for_internal_target(&state, &InternalHitTarget::ZoomIn),
+            Some(ShellControlCommand::SettingsUpdate {
+                key: "default_zoom_percent".to_owned(),
+                value: "110".to_owned(),
+            })
+        );
+        assert_eq!(
+            control_command_for_internal_target(
+                &state,
+                &InternalHitTarget::SelectSearchEngine(SearchEngine::DuckDuckGo)
+            ),
+            Some(ShellControlCommand::SettingsUpdate {
+                key: "search_engine".to_owned(),
+                value: "DuckDuckGo".to_owned(),
+            })
+        );
+        assert_eq!(
+            control_command_for_internal_target(
+                &state,
+                &InternalHitTarget::SelectAccent([0x08, 0x69, 0x5f])
+            ),
+            Some(ShellControlCommand::SettingsUpdate {
+                key: "accent_rgb".to_owned(),
+                value: "#08695f".to_owned(),
+            })
         );
     }
 }

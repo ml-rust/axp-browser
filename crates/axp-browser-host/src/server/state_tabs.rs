@@ -292,13 +292,33 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         true
     }
 
-    /// Emit a state-change SSE notification for `uri` on the attached `HostStateStore`.
+    /// Emit a state-change SSE notification for `uri` on the attached `HostStateStore`
+    /// and publish a non-blocking [`axp_browser_proto::HostEvent::StateChanged`] sideband event.
     pub(crate) fn notify_state_changed(&self, uri: &str, revision: u64) {
         self.domain_revs.record(uri, revision);
         self.persistent_store().record_revision(revision);
         if let Some(store) = self.clone_state_store() {
             store.notify_changed(uri.to_owned(), "application/json", revision);
         }
+        if let Some(tx) = &self.host_event_tx {
+            let _ = tx.try_send(axp_browser_proto::HostEvent::StateChanged {
+                uri: uri.to_owned(),
+                revision,
+            });
+        }
+    }
+
+    /// Return a lock-friendly snapshot of open tabs as `(tab_id, title, url)` tuples
+    /// alongside the authoritative active tab ID for the primary window.
+    #[must_use]
+    pub fn desktop_tabs_snapshot(&self) -> (Vec<(u64, String, String)>, Option<u64>) {
+        let tabs = self
+            .list_snapshots()
+            .into_iter()
+            .map(|snap| (snap.tab_id, snap.url.clone(), snap.url))
+            .collect();
+        let active_tab_id = self.active_tab_id(DEFAULT_WINDOW_ID);
+        (tabs, active_tab_id)
     }
 
     /// Subscribe to live host state-change events emitted via `Self::notify_state_changed`.

@@ -185,6 +185,34 @@ pub enum ShellControlCommand {
         /// Target tab identifier.
         tab_id: u64,
     },
+    /// Configure opt-in encrypted sync settings (privileged shell only).
+    SyncConfigure {
+        /// Whether opt-in encrypted sync is enabled.
+        enabled: bool,
+        /// Canonical sync backend identifier (`"local_dir"`, `"webdav"`, `"http"`, `"lan_pairing"`).
+        backend: String,
+    },
+    /// Trigger an immediate sync cycle (privileged shell only).
+    SyncTrigger,
+    /// Enable or disable an installed extension (privileged shell only).
+    ExtensionSetEnabled {
+        /// Target extension identifier.
+        id: String,
+        /// Desired enabled state.
+        enabled: bool,
+    },
+    /// Control the active agent session (privileged shell only).
+    AgentControl {
+        /// Control action: `"pause"`, `"resume"`, `"takeover"`, or `"disconnect"`.
+        action: String,
+    },
+    /// Update a browser setting key/value pair via the host (privileged shell only).
+    SettingsUpdate {
+        /// Canonical setting key name.
+        key: String,
+        /// Canonical string-encoded setting value.
+        value: String,
+    },
 }
 
 impl ShellControlCommand {
@@ -226,6 +254,11 @@ impl ShellControlCommand {
             Self::ClearCrashReports => "ClearCrashReports",
             Self::ApplyUpdateOnRestart => "ApplyUpdateOnRestart",
             Self::SetDevToolsOpen { .. } => "SetDevToolsOpen",
+            Self::SyncConfigure { .. } => "SyncConfigure",
+            Self::SyncTrigger => "SyncTrigger",
+            Self::ExtensionSetEnabled { .. } => "ExtensionSetEnabled",
+            Self::AgentControl { .. } => "AgentControl",
+            Self::SettingsUpdate { .. } => "SettingsUpdate",
         }
     }
 }
@@ -513,6 +546,22 @@ mod tests {
             },
             ShellControlCommand::ClearCrashReports,
             ShellControlCommand::ApplyUpdateOnRestart,
+            ShellControlCommand::SyncConfigure {
+                enabled: true,
+                backend: "local_dir".to_owned(),
+            },
+            ShellControlCommand::SyncTrigger,
+            ShellControlCommand::ExtensionSetEnabled {
+                id: "ext-1".to_owned(),
+                enabled: false,
+            },
+            ShellControlCommand::AgentControl {
+                action: "pause".to_owned(),
+            },
+            ShellControlCommand::SettingsUpdate {
+                key: "theme".to_owned(),
+                value: "Dark".to_owned(),
+            },
         ];
         for cmd in &cmds {
             assert!(cmd.requires_privileged_shell());

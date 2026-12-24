@@ -5866,3 +5866,61 @@ async fn assert_sideband_rejected(sb_sock: &Path, token: &str) -> TestResult<()>
     assert!(client.recv_frame().await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn host_state_changed_and_desktop_tabs_snapshot_reflect_mutations() -> TestResult<()> {
+    use axp_browser_host::{
+        ActorContext, BrowserServerOptions, BrowserServerState, ExecOptions, InProcessTestAdapter,
+    };
+    use axp_browser_proto::HostEvent;
+
+    let adapter = Arc::new(InProcessTestAdapter::new());
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(32);
+    let mut options = BrowserServerOptions::insecure_for_tests();
+    options.download_event_tx = Some(event_tx);
+    let state = BrowserServerState::with_options(adapter, options)?;
+
+    let created = state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            1,
+            None,
+            "about:blank",
+            &ExecOptions::default(),
+        )
+        .await?;
+    let (tabs, active_id) = state.desktop_tabs_snapshot();
+    assert_eq!(active_id, Some(created.tab_id));
+    assert!(
+        tabs.iter()
+            .any(|(id, _, url)| *id == created.tab_id && url == "about:blank")
+    );
+
+    let updated = state.commands().set_setting(
+        &ActorContext::Human,
+        "theme_dark",
+        json!(true),
+        &ExecOptions::default(),
+    )?;
+    assert_eq!(updated.key, "theme_dark");
+
+    let mut saw_ui_event = false;
+    let mut saw_settings_event = false;
+    while let Ok(ev) = event_rx.try_recv() {
+        if let HostEvent::StateChanged { uri, revision } = ev {
+            if uri == "state://browser/ui" && revision > 0 {
+                saw_ui_event = true;
+            }
+            if uri == "state://browser/settings" && revision == updated.revision {
+                saw_settings_event = true;
+            }
+        }
+    }
+    assert!(saw_ui_event, "expected StateChanged for state://browser/ui");
+    assert!(
+        saw_settings_event,
+        "expected StateChanged for state://browser/settings"
+    );
+    Ok(())
+}
