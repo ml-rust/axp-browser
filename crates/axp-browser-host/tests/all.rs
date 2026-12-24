@@ -6552,6 +6552,79 @@ async fn capture_target_ref_crops_element_and_rejects_forged_or_mutual_exclusion
     srv.finish().await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_chrome_and_window_redact_omnibox_sensitive_rect() -> TestResult {
+    use axp_browser_ui::{LayoutInput, TabLayoutItem, compute_chrome_layout};
+    use serde_json::json;
+
+    let srv = CaptureTestServer::start("chrome-mask").await?;
+    let layout_input = LayoutInput {
+        window_id: 1,
+        tabs: vec![TabLayoutItem {
+            tab_id: srv.tab_id,
+            title: "https://example.test".to_owned(),
+            url: "https://example.test".to_owned(),
+            active: true,
+            agent_active: false,
+        }],
+        ..LayoutInput::default()
+    };
+    let omnibox = compute_chrome_layout(&layout_input, 1280, 800).omnibox;
+    let pixel_count = (omnibox.width as usize) * (omnibox.height as usize);
+    let mut expected_all_redacted = Vec::with_capacity(pixel_count * 4);
+    for _ in 0..pixel_count {
+        expected_all_redacted.extend_from_slice(&[0x18, 0x18, 0x18, 0xFF]);
+    }
+    let expected_digest = axp_browser_net::sha256_hex(&expected_all_redacted);
+
+    for target in ["chrome", "window"] {
+        let full = run_cap_job(
+            &srv.socket_path,
+            &srv.sid,
+            &srv.token,
+            "browser.capture",
+            json!({ "tab_id": srv.tab_id, "target": target }),
+        )
+        .await?;
+        assert_eq!(full["status"], "exited", "{target} capture failed: {full}");
+        let redacted_regions = full["result"]["redacted_regions"]
+            .as_u64()
+            .ok_or("missing redacted_regions")?;
+        assert!(
+            redacted_regions >= 1,
+            "{target} expected redacted_regions >= 1, got {redacted_regions}"
+        );
+
+        let omnibox_crop = run_cap_job(
+            &srv.socket_path,
+            &srv.sid,
+            &srv.token,
+            "browser.capture",
+            json!({
+                "tab_id": srv.tab_id,
+                "target": target,
+                "region": {
+                    "x": omnibox.x,
+                    "y": omnibox.y,
+                    "width": omnibox.width,
+                    "height": omnibox.height,
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(
+            omnibox_crop["status"], "exited",
+            "{target} omnibox crop failed: {omnibox_crop}"
+        );
+        assert_eq!(
+            omnibox_crop["result"]["digest_hex"], expected_digest,
+            "{target} omnibox pixels were not 100% redacted to [0x18, 0x18, 0x18, 0xFF]"
+        );
+    }
+
+    srv.finish().await
+}
+
 struct DialogAdapter;
 
 impl EngineAdapter for DialogAdapter {

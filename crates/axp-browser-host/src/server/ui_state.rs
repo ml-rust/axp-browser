@@ -8,7 +8,7 @@ use axp_browser_present::{
 use axp_browser_proto::ControlOwner;
 use axp_browser_ui::{
     ActorOrigin, CommandDispatcher, CommandOutcome, ControlNode, ControlRegistry, DevToolsTab,
-    LayoutInput, ProfileRowInput, TabLayoutItem, UiCommand, UiError, UiState,
+    LayoutInput, ProfileRowInput, TabLayoutItem, UiCommand, UiError, UiSensitiveReason, UiState,
     build_chrome_control_tree, compute_chrome_layout, opaque_control_id,
 };
 use bytes::Bytes;
@@ -190,15 +190,12 @@ impl HostUiState {
             )
             .ok()?;
 
-        let rect = sensitive_rect_for_controls(&controls);
+        let sensitive_rects = ui_sensitive_rects_to_present(&controls, 1.0);
         mask_rgba_for_agent(
             composited.width,
             composited.height,
             &mut composited.rgba,
-            &[SensitiveRect {
-                rect,
-                reason: SensitiveReason::HostPolicyRule,
-            }],
+            &sensitive_rects,
         )
         .ok()?;
 
@@ -564,35 +561,49 @@ impl HostUiState {
     }
 }
 
-fn sensitive_rect_for_controls(controls: &ControlRegistry) -> DamageRect {
+/// Convert chrome [`ControlRegistry`] sensitive rectangles into presentation
+/// [`SensitiveRect`]s, scaling outward with `floor`/`ceil` so no 1px unmasked fringe remains.
+#[must_use]
+pub fn ui_sensitive_rects_to_present(
+    controls: &ControlRegistry,
+    scale_factor: f32,
+) -> Vec<SensitiveRect> {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
     controls
-        .nodes()
-        .iter()
-        .find(|n| {
-            n.bounds.width > 0
-                && n.bounds.height > 0
-                && n.command.as_deref() == Some("omnibox.focus")
+        .sensitive_rects()
+        .into_iter()
+        .map(|entry| {
+            let x0 = (entry.rect.x as f32 * scale).floor().max(0.0) as u32;
+            let y0 = (entry.rect.y as f32 * scale).floor().max(0.0) as u32;
+            let x1 = (entry.rect.x.saturating_add(entry.rect.width) as f32 * scale)
+                .ceil()
+                .max(x0 as f32) as u32;
+            let y1 = (entry.rect.y.saturating_add(entry.rect.height) as f32 * scale)
+                .ceil()
+                .max(y0 as f32) as u32;
+            let reason = match entry.reason {
+                UiSensitiveReason::PasswordInput => SensitiveReason::PasswordInput,
+                UiSensitiveReason::PasswordManagerField
+                | UiSensitiveReason::SyncSecret
+                | UiSensitiveReason::AiByokKey
+                | UiSensitiveReason::SensitiveOmniboxToken
+                | UiSensitiveReason::HostPolicyRule => SensitiveReason::HostPolicyRule,
+            };
+            SensitiveRect {
+                rect: DamageRect {
+                    x: x0,
+                    y: y0,
+                    width: x1.saturating_sub(x0),
+                    height: y1.saturating_sub(y0),
+                },
+                reason,
+            }
         })
-        .or_else(|| {
-            controls
-                .nodes()
-                .iter()
-                .find(|n| n.bounds.width > 0 && n.bounds.height > 0)
-        })
-        .map_or(
-            DamageRect {
-                x: 8,
-                y: 8,
-                width: 64,
-                height: 24,
-            },
-            |n| DamageRect {
-                x: n.bounds.x,
-                y: n.bounds.y,
-                width: n.bounds.width,
-                height: n.bounds.height,
-            },
-        )
+        .collect()
 }
 
 fn ordered_control_values(ui: &HostUiState, controls: &ControlRegistry) -> Vec<Value> {

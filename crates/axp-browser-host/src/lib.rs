@@ -144,7 +144,8 @@ pub use server::{
     build_browser_app_state_with_options, build_browser_provider, build_browser_runtime,
     build_browser_runtime_with_options, decode_hex_opaque_ref, detect_challenge_interstitial,
     detect_challenge_interstitial_multi, dispatch_browser_capability, encode_hex,
-    mint_surface_token, serve_browser_unix, serve_browser_unix_with_shutdown, validate_profile_id,
+    mint_surface_token, serve_browser_unix, serve_browser_unix_with_shutdown,
+    ui_sensitive_rects_to_present, validate_profile_id,
 };
 #[cfg(target_os = "linux")]
 pub use server::{

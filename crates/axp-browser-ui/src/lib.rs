@@ -15,8 +15,9 @@ pub use commands::{
     ActorOrigin, CommandDispatcher, CommandOutcome, UiCommand, UiCommandHandler, UiState,
 };
 pub use controls::{
-    ControlNode, ControlNodeAction, ControlRegistry, ControlSurface, build_chrome_control_tree,
-    command_for_hit, opaque_control_id,
+    ControlLayer, ControlNode, ControlNodeAction, ControlRegistry, ControlSurface,
+    UiSensitiveReason, UiSensitiveRect, build_chrome_control_tree, command_for_hit,
+    opaque_control_id,
 };
 pub use error::UiError;
 pub use input::{
