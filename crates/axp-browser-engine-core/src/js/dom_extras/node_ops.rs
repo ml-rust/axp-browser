@@ -423,6 +423,81 @@ fn root_to_node_chain(dom: &SlabDom, slot: u32) -> Vec<u32> {
     chain
 }
 
+/// Implementation of `node.isSameNode(other)`.
+pub(super) fn el_is_same_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let Some(other) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_bool(false));
+    };
+    Ok(js_bool(
+        handle.doc_id == other.doc_id
+            && handle.slot == other.slot
+            && handle.generation == other.generation,
+    ))
+}
+
+fn nodes_equal_same_dom(dom: &SlabDom, a_slot: u32, b_slot: u32, depth: usize) -> bool {
+    if depth > 256 {
+        return false;
+    }
+    if a_slot == b_slot {
+        return true;
+    }
+    let (Some(a), Some(b)) = (dom.get(a_slot), dom.get(b_slot)) else {
+        return false;
+    };
+    if a.kind != b.kind || a.attrs.len() != b.attrs.len() || a.children.len() != b.children.len() {
+        return false;
+    }
+    for (k, v) in &a.attrs {
+        if !b.attrs.iter().any(|(bk, bv)| bk == k && bv == v) {
+            return false;
+        }
+    }
+    for (&ac, &bc) in a.children.iter().zip(b.children.iter()) {
+        if !nodes_equal_same_dom(dom, ac, bc, depth + 1) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Implementation of `node.isEqualNode(other)`.
+pub(super) fn el_is_equal_node(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let Some(other) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_bool(false));
+    };
+    if handle.doc_id == other.doc_id
+        && handle.slot == other.slot
+        && handle.generation == other.generation
+    {
+        return Ok(js_bool(true));
+    }
+    if handle.doc_id != other.doc_id {
+        return Ok(js_bool(false));
+    }
+    let eq = with_doc_dom(vm, handle.doc_id, |state| {
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_none()
+            || state
+                .dom
+                .get_checked(other.slot, other.generation)
+                .is_none()
+        {
+            return false;
+        }
+        nodes_equal_same_dom(&state.dom, handle.slot, other.slot, 0)
+    })?;
+    Ok(js_bool(eq))
+}
+
 /// Implementation of `node.compareDocumentPosition(other)`.
 pub(super) fn el_compare_document_position(
     vm: &mut Vm,

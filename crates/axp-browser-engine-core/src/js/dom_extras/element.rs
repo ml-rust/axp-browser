@@ -25,6 +25,7 @@ use crate::js::web_apis::arg_str_cow;
 use super::attributes::element_get_attributes;
 use super::node_ops::{
     el_clone_node, el_compare_document_position, el_contains, el_insert_adjacent_html,
+    el_is_equal_node, el_is_same_node,
 };
 use super::style::element_get_style;
 use super::traversal::{
@@ -217,6 +218,8 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "compareDocumentPosition",
         Box::new(el_compare_document_position),
     )?;
+    define_method(vm, proto, "isSameNode", Box::new(el_is_same_node))?;
+    define_method(vm, proto, "isEqualNode", Box::new(el_is_equal_node))?;
     Ok(())
 }
 

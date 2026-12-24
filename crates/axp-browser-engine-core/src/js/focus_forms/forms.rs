@@ -45,7 +45,7 @@ pub(crate) fn install_forms_media_table_apis(vm: &mut Vm, el_proto: Handle) -> E
         el_proto,
         "content",
         Some(Box::new(template_get_content)),
-        None,
+        Some(Box::new(element_set_content)),
     )?;
 
     define_accessor(
@@ -138,13 +138,24 @@ fn is_form_control_tag(tag: &str) -> bool {
 
 fn template_get_content(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let is_template = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|n| n.tag())
-            .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+    let (is_template, meta_content) = with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return (false, None);
+        };
+        let Some(tag) = node.tag() else {
+            return (false, None);
+        };
+        if tag.eq_ignore_ascii_case("template") {
+            (true, None)
+        } else if tag.eq_ignore_ascii_case("meta") {
+            (false, Some(node.attr("content").unwrap_or("").to_owned()))
+        } else {
+            (false, None)
+        }
     })?;
+    if let Some(val) = meta_content {
+        return js_str(vm, &val);
+    }
     if !is_template {
         return Ok(js_undef());
     }
@@ -180,6 +191,35 @@ fn template_get_content(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         st.template_fragments.insert(key, frag.clone());
     }
     Ok(JsValue::from_handle(make_element_object(frag, vm)?))
+}
+
+fn element_set_content(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = arg_str(vm, args, 0);
+    let is_meta_or_template = with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state
+            .dom
+            .get_mut(handle.slot)
+            .filter(|n| n.generation == handle.generation)
+        else {
+            return false;
+        };
+        let Some(tag) = node.tag() else {
+            return false;
+        };
+        if tag.eq_ignore_ascii_case("meta") {
+            node.set_attr("content", val.clone());
+            state.dom_mutated = true;
+            true
+        } else {
+            tag.eq_ignore_ascii_case("template")
+        }
+    })?;
+    if !is_meta_or_template && let Some(h) = this.as_handle() {
+        let v = args.first().copied().unwrap_or_else(js_undef);
+        vm.define_property(h, "content", v, ecmar::PropertyAttributes::DATA_DEFAULT)?;
+    }
+    Ok(js_undef())
 }
 
 fn collect_descendants(
