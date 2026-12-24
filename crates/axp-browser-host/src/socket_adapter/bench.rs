@@ -475,72 +475,76 @@ impl SocketPairAdapter {
         }
     }
 
+    async fn record_and_prepare_document_headers(
+        &self,
+        frame_id: u64,
+        base_url: &str,
+        item: &FetchedSubresource,
+        headers: &mut Vec<(String, String)>,
+    ) -> bool {
+        if item.kind != WireSubresourceKind::Document || !(200..300).contains(&item.status) {
+            return false;
+        }
+        if item.sandboxed {
+            self.record_committed_opaque_origin(frame_id).await;
+            return false;
+        }
+        let effective = item
+            .final_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+            .or_else(|| super::net_bridge::resolve_subresource_url(base_url, &item.raw_url));
+        let Some(child_url) = effective else {
+            return false;
+        };
+        self.record_committed_frame_origin(frame_id, &child_url)
+            .await;
+        if let Some(bridge) = self.oopif_bridge.as_ref() {
+            let tab_id = self.frame_tab_id(frame_id).await;
+            let html = std::str::from_utf8(&item.body).unwrap_or("");
+            if Box::pin(bridge.route_and_commit_child(
+                tab_id,
+                frame_id,
+                base_url,
+                &item.raw_url,
+                &child_url,
+                html,
+            ))
+            .await
+            .is_err()
+            {
+                let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                let mut h = build_subresource_headers(item, frame_id);
+                h.push(("content-type".to_owned(), "text/html".to_owned()));
+                let body = crate::oopif_bridge::CRASHED_SITE_ERROR_HTML.as_bytes();
+                let _ = self.push_subresource_with_headers(sid, 200, h, body).await;
+                return true;
+            }
+        }
+        let child_seed = self.load_child_local_storage_seed(base_url, &child_url);
+        if !child_seed.is_empty()
+            && let Ok(encoded) = serde_json::to_string(&child_seed)
+            && encoded.len() <= 32 * 1024
+        {
+            headers.push(("x-axp-child-storage".to_owned(), encoded));
+        }
+        false
+    }
+
     async fn push_fetched_subresource(
         &self,
         frame_id: u64,
         base_url: &str,
         item: &FetchedSubresource,
     ) -> bool {
-        if item.kind == WireSubresourceKind::Document && (200..300).contains(&item.status) {
-            if item.sandboxed {
-                self.record_committed_opaque_origin(frame_id).await;
-            } else {
-                let effective = item
-                    .final_url
-                    .as_deref()
-                    .filter(|u| !u.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        super::net_bridge::resolve_subresource_url(base_url, &item.raw_url)
-                    });
-                if let Some(url) = effective {
-                    self.record_committed_frame_origin(frame_id, &url).await;
-                }
-            }
-        }
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let mut headers = build_subresource_headers(item, frame_id);
-        if item.kind == WireSubresourceKind::Document
-            && (200..300).contains(&item.status)
-            && !item.sandboxed
+        if self
+            .record_and_prepare_document_headers(frame_id, base_url, item, &mut headers)
+            .await
         {
-            let effective = item
-                .final_url
-                .as_deref()
-                .filter(|u| !u.is_empty())
-                .map(str::to_owned)
-                .or_else(|| super::net_bridge::resolve_subresource_url(base_url, &item.raw_url));
-            if let Some(child_url) = effective {
-                if let Some(bridge) = self.oopif_bridge.as_ref() {
-                    let tab_id = self.frame_tab_id(frame_id).await;
-                    let html = std::str::from_utf8(&item.body).unwrap_or("");
-                    if Box::pin(bridge.route_and_commit_child(
-                        tab_id,
-                        frame_id,
-                        base_url,
-                        &item.raw_url,
-                        &child_url,
-                        html,
-                    ))
-                    .await
-                    .is_err()
-                    {
-                        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-                        let mut h = build_subresource_headers(item, frame_id);
-                        h.push(("content-type".to_owned(), "text/html".to_owned()));
-                        let body = crate::oopif_bridge::CRASHED_SITE_ERROR_HTML.as_bytes();
-                        let _ = self.push_subresource_with_headers(sid, 200, h, body).await;
-                        return true;
-                    }
-                }
-                let child_seed = self.load_child_local_storage_seed(base_url, &child_url);
-                if !child_seed.is_empty()
-                    && let Ok(encoded) = serde_json::to_string(&child_seed)
-                    && encoded.len() <= 32 * 1024
-                {
-                    headers.push(("x-axp-child-storage".to_owned(), encoded));
-                }
-            }
+            return true;
         }
         if let Some(lines) = self.cookie_snapshot_lines(base_url) {
             headers.push(("x-axp-cookie-sync".to_owned(), "1".to_owned()));

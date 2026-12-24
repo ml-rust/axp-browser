@@ -30,7 +30,7 @@ use crate::js::ecmar_rt::{
 };
 use crate::js::element::{ElementHandle, install_dom_prototypes, make_element_object};
 use crate::js::events::{ListenerStore, install_event_constructors};
-use crate::js::iframe::{ChildFrameDoc, ChildRealmStore, read_doc_id, with_doc_dom};
+use crate::js::iframe::{ChildFrameDoc, read_doc_id, with_doc_dom};
 use crate::js::location::{
     install_dom_parser_api, install_post_message_queue, window_post_message,
 };
@@ -441,7 +441,6 @@ pub(crate) fn install_dom_globals(
     set_vm_data(vm, ListenerStore::default());
     set_vm_data(vm, LifecycleListenerStore::default());
     let _ = crate::js::iframe::ensure_child_window_store_root(vm);
-    set_vm_data(vm, ChildRealmStore::default());
     let _ = install_dom_prototypes(vm)?;
     if let Some(node_proto) = crate::js::element::dom_prototypes(vm).map(|p| p.node_proto) {
         define_stateless_method(

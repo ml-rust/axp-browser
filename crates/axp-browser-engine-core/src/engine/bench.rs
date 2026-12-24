@@ -155,49 +155,14 @@ impl CoreRenderer {
             settled_fetch_ids,
             missing_modules,
             mut outbound_agent_messages,
-        ) = if frame.js_actor.is_some() {
-            let key = (
-                super::frame_state::schemeful_site(&frame.url),
-                normalized_origin(&frame.url),
-            );
-            let local_storage = self.local_storage_by_origin.entry(key).or_default();
-            let turn_state = take_turn_state(frame, local_storage);
-            let url = frame.url.clone();
-            let raf_mode = frame.js_raf_mode;
-            let farbling_seed = frame.js_farbling_seed;
-            let module_sources = Arc::clone(&frame.module_sources);
-            let fetch_cache = Arc::clone(&self.fetch_cache);
-            let (returned, tick, err) = match frame.js_actor.as_mut() {
-                Some(actor) => actor.tick_frame(
-                    turn_state,
-                    advance_ms,
-                    run_raf,
-                    limits,
-                    Some(url),
-                    fetch_cache,
-                    module_sources,
-                    raf_mode,
-                    farbling_seed,
-                ),
-                None => (turn_state, Default::default(), None),
-            };
-            restore_turn_state(frame, local_storage, returned);
-            if let Some(error) = err {
-                frame.last_script_error = Some(error.to_string());
-            }
-            apply_turn_side_effects(frame, &tick.outcome);
-            (
-                tick.pending_timers,
-                tick.pending_raf,
-                tick.next_due_ms,
-                tick.outcome.pending_fetches,
-                tick.outcome.settled_fetch_ids,
-                tick.outcome.missing_module_urls,
-                tick.outcome.outbound_agent_messages,
-            )
-        } else {
-            (0, 0, None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
-        };
+        ) = run_top_agent_tick(
+            frame,
+            advance_ms,
+            run_raf,
+            limits,
+            &self.fetch_cache,
+            &mut self.local_storage_by_origin,
+        );
 
         if !outbound_agent_messages.is_empty() {
             super::agent_routing::drain_agent_messages(
@@ -658,6 +623,67 @@ struct QueryTextCacheEntry {
     text: Option<String>,
 }
 thread_local! { static QUERY_TEXT_CACHE: RefCell<HashMap<(u64, String), QueryTextCacheEntry>> = RefCell::new(HashMap::new()); }
+type TopAgentTickResult = (
+    u32,
+    u32,
+    Option<u64>,
+    Vec<crate::js::JsPendingFetch>,
+    Vec<u64>,
+    Vec<String>,
+    Vec<super::agent_pool::CrossAgentMessage>,
+);
+
+fn run_top_agent_tick(
+    frame: &mut FrameState,
+    advance_ms: u64,
+    run_raf: bool,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage_by_origin: &mut HashMap<(String, String), HashMap<String, String>>,
+) -> TopAgentTickResult {
+    if frame.js_actor.is_none() {
+        return (0, 0, None, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+    let key = (
+        super::frame_state::schemeful_site(&frame.url),
+        normalized_origin(&frame.url),
+    );
+    let local_storage = local_storage_by_origin.entry(key).or_default();
+    let turn_state = take_turn_state(frame, local_storage);
+    let url = frame.url.clone();
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let module_sources = Arc::clone(&frame.module_sources);
+    let (returned, tick, err) = match frame.js_actor.as_mut() {
+        Some(actor) => actor.tick_frame(
+            turn_state,
+            advance_ms,
+            run_raf,
+            limits,
+            Some(url),
+            Arc::clone(fetch_cache),
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        ),
+        None => (turn_state, Default::default(), None),
+    };
+    restore_turn_state(frame, local_storage, returned);
+    if let Some(error) = err {
+        frame.last_script_error = Some(error.to_string());
+    }
+    apply_turn_side_effects(frame, &tick.outcome);
+    (
+        tick.pending_timers,
+        tick.pending_raf,
+        tick.next_due_ms,
+        tick.outcome.pending_fetches,
+        tick.outcome.settled_fetch_ids,
+        tick.outcome.missing_module_urls,
+        tick.outcome.outbound_agent_messages,
+    )
+}
+
 fn finish_turn_outcome(
     frame: &mut FrameState,
     outcome: &crate::js::JsRunOutcome,

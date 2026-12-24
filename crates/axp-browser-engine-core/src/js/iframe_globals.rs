@@ -432,11 +432,7 @@ fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<Cow<'static, str>> 
         .collect()
 }
 
-fn collect_swap_extras(
-    vm: &mut Vm,
-    child_win: Handle,
-    hide_parent_globals: bool,
-) -> Vec<ExtraGlobalEntry> {
+fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> {
     let child_keys = collect_child_win_keys(vm, child_win);
     let mut extra = Vec::with_capacity(child_keys.len() + PATCHABLE_GLOBALS.len());
     let mut seen_patchable = [false; PATCHABLE_GLOBALS.len()];
@@ -469,28 +465,6 @@ fn collect_swap_extras(
                 write_back: !is_fixed_child_prop(key),
                 is_decl: false,
             });
-        }
-    }
-    // Hide parent-defined non-builtin globals in cross-origin / sandboxed iframes so bare
-    // identifiers in the iframe cannot reach parent variables or functions.
-    if hide_parent_globals {
-        let existing: std::collections::HashSet<String> =
-            extra.iter().map(|e| e.key.to_string()).collect();
-        for name in crate::js::iframe_prototypes::non_builtin_global_names(vm) {
-            if name.starts_with("__axp_") || is_fixed_child_prop(&name) || existing.contains(&name)
-            {
-                continue;
-            }
-            if let Some(prev) = vm.get_global(&name).filter(|v| !v.is_undefined()) {
-                vm.remove_global(&name);
-                extra.push(ExtraGlobalEntry {
-                    key: Cow::Owned(name),
-                    prev: Some(prev),
-                    pushed: None,
-                    write_back: true,
-                    is_decl: false,
-                });
-            }
         }
     }
     extra
@@ -597,13 +571,8 @@ pub(crate) fn swap_window_globals(
     let (target_child_win, extra) = if let Some(doc_id) = target_doc_id
         && prev_doc_id != Some(doc_id)
     {
-        let hide_parent_globals =
-            !with_bridge(vm, |st| st.is_same_origin_docs(None, Some(doc_id))).unwrap_or(true);
         match unwrap_window_target(vm, target_win) {
-            Some(child_win) => (
-                Some(child_win),
-                collect_swap_extras(vm, child_win, hide_parent_globals),
-            ),
+            Some(child_win) => (Some(child_win), collect_swap_extras(vm, child_win)),
             None => (None, Vec::new()),
         }
     } else {

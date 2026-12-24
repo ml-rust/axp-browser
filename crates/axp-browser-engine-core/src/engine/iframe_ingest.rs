@@ -11,6 +11,87 @@ use super::bench::PendingScriptEntry;
 use super::frame_state::FrameState;
 use super::subresource_ingest::{resolve_url_against_base, strip_url_fragment};
 
+/// Register matching `<iframe src>` slots in `frame` as pending loads.
+pub(super) fn register_matching_iframe_slots(
+    frame: &mut FrameState,
+    matching_slots: Vec<(u32, u32, String, Option<String>)>,
+    html: &str,
+    resolved_no_frag: &str,
+    effective_no_frag: &str,
+    effective_base_url: &str,
+    max_hints: usize,
+) {
+    for (iframe_slot, generation, slot_resolved, sandbox_attr) in matching_slots {
+        let loaded =
+            frame.child_frames.get(&iframe_slot).is_some_and(|c| {
+                c.generation == generation
+                    && c.loaded
+                    && (strip_url_fragment(&c.url) == resolved_no_frag
+                        || strip_url_fragment(&c.url) == effective_no_frag)
+            }) || frame
+                .agent_pool
+                .is_slot_loaded(iframe_slot, generation, resolved_no_frag)
+                || frame
+                    .agent_pool
+                    .is_slot_loaded(iframe_slot, generation, effective_no_frag);
+        let pending = frame.pending_iframes.get(&iframe_slot).is_some_and(|p| {
+            p.generation == generation
+                && (strip_url_fragment(&p.resolved_url) == resolved_no_frag
+                    || strip_url_fragment(&p.resolved_url) == effective_no_frag)
+        });
+        if loaded || pending {
+            continue;
+        }
+        let effective_url = if !effective_base_url.contains('#')
+            && let Some(frag_idx) = slot_resolved.find('#')
+        {
+            format!("{effective_base_url}{}", &slot_resolved[frag_idx..])
+        } else {
+            effective_base_url.to_owned()
+        };
+        let (opaque_origin, allow_scripts) =
+            crate::js::parse_iframe_sandbox_flags(sandbox_attr.as_deref());
+        let child_dom = crate::dom::parse_html_chunked(html);
+        let (missing_scripts, pending_script_order, iframe_import_map) = if allow_scripts {
+            let manifest = super::bench::collect_ordered_scripts(&child_dom, &effective_url);
+            let im = Arc::new(manifest.import_map);
+            let missing = collect_iframe_missing_scripts(
+                frame,
+                &im,
+                &manifest.entries,
+                &effective_url,
+                max_hints,
+            );
+            (missing, manifest.entries, im)
+        } else {
+            (HashSet::new(), Vec::new(), Arc::new(ImportMap::default()))
+        };
+        frame.child_frames.insert(
+            iframe_slot,
+            crate::js::ChildFrameDoc {
+                dom: child_dom,
+                url: effective_url.clone(),
+                generation,
+                loaded: false,
+                write_buf: String::new(),
+                opaque_origin,
+                allow_scripts,
+                inherited_origin_url: None,
+            },
+        );
+        frame.pending_iframes.insert(
+            iframe_slot,
+            super::frame_state::PendingIframeLoad {
+                generation,
+                resolved_url: effective_url,
+                pending_script_urls: missing_scripts,
+                pending_script_order,
+                import_map: iframe_import_map,
+            },
+        );
+    }
+}
+
 /// Replace matching iframe slots with a static, sandboxed crashed-site error document.
 pub(super) fn replace_crashed_iframe_slots(
     frame: &mut FrameState,

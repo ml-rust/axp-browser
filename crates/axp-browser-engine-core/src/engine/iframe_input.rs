@@ -12,8 +12,8 @@ use crate::layout::{HitTestOutcome, Viewport, compute_layout};
 
 use super::agent_pool::{AgentKey, CrossAgentMessage};
 use super::agent_routing::{
-    child_agent_limits, drain_agent_messages, record_child_outcome, restore_agent_turn_state,
-    sync_agent_local_storage, take_agent_turn_state,
+    PendingFetchMetaMap, child_agent_limits, drain_agent_messages, record_child_outcome,
+    restore_agent_turn_state, sync_agent_local_storage, take_agent_turn_state,
 };
 use super::frame_state::{FetchCacheMap, FrameState};
 use super::iframe_paint::iframe_content_box;
@@ -27,10 +27,7 @@ pub(super) fn try_route_iframe_input(
     event: &WireInputEvent,
     fetch_cache: &Arc<FetchCacheMap>,
     storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
-    pending_fetch_meta: &mut HashMap<
-        u64,
-        (crate::js::FetchCacheMode, Vec<(String, String)>, String),
-    >,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
 ) -> Option<WireInputOutcome> {
     match event {
         WireInputEvent::PointerMove { x, y } => {
@@ -151,62 +148,22 @@ pub(super) fn hit_test_iframe(
     })
 }
 
-/// Route `PointerDown` / `PointerUp` into a cross-origin child agent.
-///
-/// Returns `Some(outcome)` when the hit landed inside a cross-origin iframe (so the parent
-/// document MUST NOT receive the event), or `None` for non-cross-origin targets.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn route_pointer_to_child_agent(
+fn dispatch_child_dom_event(
     frame: &mut FrameState,
-    hit: &IframeHit,
+    key: &AgentKey,
+    child_fid: u64,
+    target_slot: u32,
+    target_gen: u32,
     event_type: &str,
     bubbles: bool,
     cancelable: bool,
-    update_focus: bool,
+    key_name: Option<String>,
+    record_activation: bool,
     fetch_cache: &Arc<FetchCacheMap>,
     storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
-    pending_fetch_meta: &mut HashMap<
-        u64,
-        (crate::js::FetchCacheMode, Vec<(String, String)>, String),
-    >,
-) -> Option<WireInputOutcome> {
-    let child_fid = hit.child_frame_id?;
-    let key = frame.agent_pool.key_for_frame(child_fid)?.clone();
-
-    let (target_slot, target_gen) = {
-        let agent = frame.agent_pool.get_agent(&key)?;
-        let doc = agent.docs.get(&child_fid)?;
-        let child_vp = Viewport {
-            width: hit.content_w.max(1.0),
-            height: hit.content_h.max(1.0),
-            scroll_x: doc.scroll_x,
-            scroll_y: doc.scroll_y,
-        };
-        let styles = compute_styles(&doc.dom);
-        let layout = compute_layout(&doc.dom, &styles, child_vp);
-        match layout.hit_test_point(hit.local_x + doc.scroll_x, hit.local_y + doc.scroll_y) {
-            HitTestOutcome::Hit { slot_index } => {
-                let slot_gen = doc.dom.get(slot_index).map_or(0, |s| s.generation);
-                (slot_index, slot_gen)
-            }
-            HitTestOutcome::Miss | HitTestOutcome::BlockedByInert { .. } => {
-                let body = doc
-                    .dom
-                    .iter_slots()
-                    .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
-                    .map_or(0, |s| s.slot_index);
-                let slot_gen = doc.dom.get(body).map_or(0, |s| s.generation);
-                (body, slot_gen)
-            }
-        }
-    };
-
-    if update_focus {
-        frame.focused_frame_id = Some(child_fid);
-        frame.focused_slot = None;
-        frame.pointer_down_slot = None;
-    }
-
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+) -> WireInputOutcome {
     let limits = JsLimits {
         allow_jit: frame.allow_jit,
         ..JsLimits::default()
@@ -215,13 +172,12 @@ pub(super) fn route_pointer_to_child_agent(
     let parent_tree = frame.frame_tree.clone();
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
-
     let mut outbound: Vec<CrossAgentMessage> = Vec::new();
     let mut ls_snap = None;
     let mut child_origin = String::new();
     let mut child_opaque = false;
 
-    if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
+    if let Some(agent) = frame.agent_pool.get_agent_mut(key) {
         if let Some(doc) = agent.docs.get(&child_fid) {
             child_origin = doc.origin.clone();
             child_opaque = doc.opaque_origin;
@@ -231,9 +187,11 @@ pub(super) fn route_pointer_to_child_agent(
             .get(&child_fid)
             .map(|d| d.url.clone())
             .unwrap_or_default();
-        agent
-            .actor
-            .record_user_activation(crate::js::monotonic_now_ms());
+        if record_activation {
+            agent
+                .actor
+                .record_user_activation(crate::js::monotonic_now_ms());
+        }
         let before_ls = agent.local_storage.clone();
         let turn_state = take_agent_turn_state(agent, &parent_tree);
         let (returned, result) = agent.actor.dispatch_dom_event(
@@ -243,7 +201,7 @@ pub(super) fn route_pointer_to_child_agent(
             event_type.to_owned(),
             bubbles,
             cancelable,
-            None,
+            key_name,
             child_limits,
             Some(child_url),
             Arc::clone(fetch_cache),
@@ -286,13 +244,83 @@ pub(super) fn route_pointer_to_child_agent(
 
     frame.mutation_seq = frame.mutation_seq.saturating_add(1);
     frame.cursor = frame.cursor.saturating_add(1);
-    Some(WireInputOutcome {
+    WireInputOutcome {
         applied: true,
         navigate_url: None,
         navigate_replace: false,
         mutation_seq: frame.mutation_seq,
         cursor: frame.cursor,
-    })
+    }
+}
+
+/// Route `PointerDown` / `PointerUp` into a cross-origin child agent.
+///
+/// Returns `Some(outcome)` when the hit landed inside a cross-origin iframe (so the parent
+/// document MUST NOT receive the event), or `None` for non-cross-origin targets.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn route_pointer_to_child_agent(
+    frame: &mut FrameState,
+    hit: &IframeHit,
+    event_type: &str,
+    bubbles: bool,
+    cancelable: bool,
+    update_focus: bool,
+    fetch_cache: &Arc<FetchCacheMap>,
+    storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+) -> Option<WireInputOutcome> {
+    let child_fid = hit.child_frame_id?;
+    let key = frame.agent_pool.key_for_frame(child_fid)?.clone();
+
+    let (target_slot, target_gen) = {
+        let agent = frame.agent_pool.get_agent(&key)?;
+        let doc = agent.docs.get(&child_fid)?;
+        let child_vp = Viewport {
+            width: hit.content_w.max(1.0),
+            height: hit.content_h.max(1.0),
+            scroll_x: doc.scroll_x,
+            scroll_y: doc.scroll_y,
+        };
+        let styles = compute_styles(&doc.dom);
+        let layout = compute_layout(&doc.dom, &styles, child_vp);
+        match layout.hit_test_point(hit.local_x + doc.scroll_x, hit.local_y + doc.scroll_y) {
+            HitTestOutcome::Hit { slot_index } => {
+                let slot_gen = doc.dom.get(slot_index).map_or(0, |s| s.generation);
+                (slot_index, slot_gen)
+            }
+            HitTestOutcome::Miss | HitTestOutcome::BlockedByInert { .. } => {
+                let body = doc
+                    .dom
+                    .iter_slots()
+                    .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
+                    .map_or(0, |s| s.slot_index);
+                let slot_gen = doc.dom.get(body).map_or(0, |s| s.generation);
+                (body, slot_gen)
+            }
+        }
+    };
+
+    if update_focus {
+        frame.focused_frame_id = Some(child_fid);
+        frame.focused_slot = None;
+        frame.pointer_down_slot = None;
+    }
+
+    Some(dispatch_child_dom_event(
+        frame,
+        &key,
+        child_fid,
+        target_slot,
+        target_gen,
+        event_type,
+        bubbles,
+        cancelable,
+        None,
+        true,
+        fetch_cache,
+        storage_store,
+        pending_fetch_meta,
+    ))
 }
 
 /// Route `KeyDown` or `TextInput` to the currently focused cross-origin child frame, if any.
@@ -304,10 +332,7 @@ pub(super) fn route_key_or_text_to_focused_child(
     text: Option<&str>,
     fetch_cache: &Arc<FetchCacheMap>,
     storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
-    pending_fetch_meta: &mut HashMap<
-        u64,
-        (crate::js::FetchCacheMode, Vec<(String, String)>, String),
-    >,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
 ) -> Option<WireInputOutcome> {
     let child_fid = frame.focused_frame_id?;
     let key_id: AgentKey = frame.agent_pool.key_for_frame(child_fid)?.clone();
@@ -347,88 +372,21 @@ pub(super) fn route_key_or_text_to_focused_child(
         (input_slot, slot_gen)
     };
 
-    let limits = JsLimits {
-        allow_jit: frame.allow_jit,
-        ..JsLimits::default()
-    };
-    let child_limits = child_agent_limits(limits);
-    let parent_tree = frame.frame_tree.clone();
-    let raf_mode = frame.js_raf_mode;
-    let farbling_seed = frame.js_farbling_seed;
-    let mut outbound = Vec::new();
-    let mut ls_snap = None;
-    let mut child_origin = String::new();
-    let mut child_opaque = false;
-
-    if let Some(agent) = frame.agent_pool.get_agent_mut(&key_id) {
-        if let Some(doc) = agent.docs.get(&child_fid) {
-            child_origin = doc.origin.clone();
-            child_opaque = doc.opaque_origin;
-        }
-        let child_url = agent
-            .docs
-            .get(&child_fid)
-            .map(|d| d.url.clone())
-            .unwrap_or_default();
-        let before_ls = agent.local_storage.clone();
-        let turn_state = take_agent_turn_state(agent, &parent_tree);
-        let (returned, result) = agent.actor.dispatch_dom_event(
-            turn_state,
-            target_slot,
-            target_gen,
-            event_type.to_owned(),
-            true,
-            event_type == "keydown",
-            key.map(str::to_owned),
-            child_limits,
-            Some(child_url),
-            Arc::clone(fetch_cache),
-            raf_mode,
-            farbling_seed,
-        );
-        restore_agent_turn_state(agent, returned);
-        ls_snap = Some((before_ls, agent.local_storage.clone()));
-        if let Ok(outcome) = result {
-            record_child_outcome(
-                frame,
-                &child_origin,
-                &outcome,
-                pending_fetch_meta,
-                &mut outbound,
-            );
-        }
-    }
-
-    if let Some((before_ls, after_ls)) = ls_snap {
-        sync_agent_local_storage(
-            frame,
-            &child_origin,
-            child_opaque,
-            &before_ls,
-            &after_ls,
-            storage_store,
-        );
-    }
-    if !outbound.is_empty() {
-        drain_agent_messages(
-            frame,
-            &mut outbound,
-            limits,
-            fetch_cache,
-            storage_store,
-            pending_fetch_meta,
-        );
-    }
-
-    frame.mutation_seq = frame.mutation_seq.saturating_add(1);
-    frame.cursor = frame.cursor.saturating_add(1);
-    Some(WireInputOutcome {
-        applied: true,
-        navigate_url: None,
-        navigate_replace: false,
-        mutation_seq: frame.mutation_seq,
-        cursor: frame.cursor,
-    })
+    Some(dispatch_child_dom_event(
+        frame,
+        &key_id,
+        child_fid,
+        target_slot,
+        target_gen,
+        event_type,
+        true,
+        event_type == "keydown",
+        key.map(str::to_owned),
+        false,
+        fetch_cache,
+        storage_store,
+        pending_fetch_meta,
+    ))
 }
 
 fn route_wheel_to_child_agent(

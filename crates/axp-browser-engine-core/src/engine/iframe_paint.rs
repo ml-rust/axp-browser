@@ -158,16 +158,7 @@ pub(super) fn capture_frame_with_iframes<'f, F>(
 where
     F: Fn(Option<&str>, u16, bool) -> Option<&'f [u8]>,
 {
-    let cap_vp = Viewport {
-        width: max_width.max(1) as f32,
-        height: max_height.max(1) as f32,
-        scroll_x: frame.viewport.scroll_x,
-        scroll_y: frame.viewport.scroll_y,
-    };
-    let owned_layout = ((frame.viewport.width - cap_vp.width).abs() > 0.5
-        || (frame.viewport.height - cap_vp.height).abs() > 0.5)
-        .then(|| compute_layout(&frame.dom, &frame.styles, cap_vp));
-    let capture_layout = owned_layout.as_ref().unwrap_or(&frame.layout);
+    let capture_layout = &frame.layout;
     let mut raster = render_rgba_with_font_resolver(
         &frame.dom,
         capture_layout,
@@ -292,7 +283,7 @@ fn composite_child_iframes_inner<'f, F>(
             &child_layout,
             &child_styles,
             paint_ctx,
-            |fam, w, italic| resolve_font(fam, w, italic),
+            resolve_font,
             dst_w,
             dst_h,
         ) else {
@@ -603,7 +594,7 @@ mod tests {
             RendererToHost::Navigated { frame_id, .. } => frame_id,
             other => panic!("unexpected reply: {other:?}"),
         };
-        let cap = renderer.capture(frame_id, 320, 240).expect("capture");
+        let cap = renderer.capture(frame_id, 1280, 720).expect("capture");
         let (w, rgba) = match cap {
             RendererToHost::CaptureFrame { width, rgba, .. } => (width as usize, rgba),
             other => panic!("unexpected reply: {other:?}"),

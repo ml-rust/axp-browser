@@ -617,7 +617,7 @@ async fn frame_isolation_r_top_paints_red_srcdoc_box_below_green() {
 
     let frame = state
         .adapter()
-        .capture(fid, 320, 240)
+        .capture(fid, 1280, 720)
         .await
         .expect("capture");
     let _ = shutdown_tx.send(true);
@@ -714,28 +714,18 @@ window.addEventListener('message', function(e) {{
     let loop_task = spawn_headless_live_loop(Arc::clone(&state), shutdown_rx);
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    let _ = state
-        .adapter()
-        .send_input(
-            fid,
-            WireInputEvent::PointerDown {
-                x: 40,
-                y: 20,
-                button: 0,
-            },
-        )
-        .await;
-    let _ = state
-        .adapter()
-        .send_input(
-            fid,
-            WireInputEvent::PointerUp {
-                x: 40,
-                y: 20,
-                button: 0,
-            },
-        )
-        .await;
+    let pointer_down = WireInputEvent::PointerDown {
+        x: 40,
+        y: 20,
+        button: 0,
+    };
+    let pointer_up = WireInputEvent::PointerUp {
+        x: 40,
+        y: 20,
+        button: 0,
+    };
+    let _ = state.adapter().send_input(fid, pointer_down).await;
+    let _ = state.adapter().send_input(fid, pointer_up).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     let q = state
         .adapter()
@@ -762,9 +752,7 @@ window.addEventListener('message', function(e) {{
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frame_isolation_kill_child_process_shows_error_doc_and_parent_survives() {
-    use std::path::PathBuf;
-
-    use axp_browser_host::{ChildRendererConfig, OopifProcessPoolBridge, spawn_renderer_child};
+    use axp_browser_host::{OopifProcessPoolBridge, spawn_renderer_child};
     use axp_browser_net::CookieJar;
 
     let (_child_origin_ip, child_port, srv_child) = spawn_http_router_headers(|_path, _req| {
@@ -790,16 +778,7 @@ async fn frame_isolation_kill_child_process_shows_error_doc_and_parent_survives(
         })
         .await;
 
-    let config = ChildRendererConfig {
-        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
-        sandbox: false,
-        allow_degraded_sandbox: false,
-        allow_jit: false,
-        open_timeout: Duration::from_secs(10),
-        allow_loopback: true,
-        proxy_url: None,
-        browser_headers: false,
-    };
+    let config = test_child_renderer_config();
     let cookie_jar = Arc::new(std::sync::Mutex::new(CookieJar::new()));
     let bridge = Arc::new(OopifProcessPoolBridge::new(
         "default",
@@ -835,20 +814,46 @@ async fn frame_isolation_kill_child_process_shows_error_doc_and_parent_survives(
         "OOPIF frame must be tracked in SiteProcessPool"
     );
 
+    kill_and_verify_child_crash(&bridge, &adapter, &mut parent_child, parent_fid, binding).await;
+
+    bridge.terminate_all().await;
+    let _ = parent_child.kill_now();
+    srv_parent.abort();
+    srv_child.abort();
+}
+
+fn test_child_renderer_config() -> axp_browser_host::ChildRendererConfig {
+    axp_browser_host::ChildRendererConfig {
+        binary: std::path::PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: false,
+        allow_degraded_sandbox: false,
+        allow_jit: false,
+        open_timeout: Duration::from_secs(10),
+        allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
+    }
+}
+
+#[allow(clippy::expect_used)]
+async fn kill_and_verify_child_crash(
+    bridge: &Arc<axp_browser_host::OopifProcessPoolBridge>,
+    adapter: &axp_browser_host::SocketPairAdapter,
+    parent_child: &mut axp_browser_host::ChildRendererHandle,
+    parent_fid: u64,
+    binding: &axp_browser_host::OopifFrameBinding,
+) {
     let kill_status = std::process::Command::new("kill")
         .arg("-9")
         .arg(binding.renderer_pid.to_string())
         .status()
         .expect("send SIGKILL to child renderer");
     assert!(kill_status.success(), "kill -9 failed on child renderer");
-
-    // Wait briefly for the kernel to reap/mark exit status, then tick the parent frame.
     tokio::time::sleep(Duration::from_millis(150)).await;
     let _ = adapter
         .tick_frame(parent_fid, 50)
         .await
         .expect("parent tick_frame after child SIGKILL");
-
     assert!(
         parent_child
             .try_exited_status()
@@ -864,9 +869,8 @@ async fn frame_isolation_kill_child_process_shows_error_doc_and_parent_survives(
         alive.found && alive.text.as_deref() == Some("PARENT_TICKED"),
         "parent page must keep running and ticking timers, got {alive:?}"
     );
-    let after_bindings = bridge.child_bindings_for_parent(parent_fid).await;
     assert!(
-        after_bindings[0].crashed,
+        bridge.child_bindings_for_parent(parent_fid).await[0].crashed,
         "killed child binding must be marked crashed"
     );
     assert!(
@@ -884,9 +888,4 @@ async fn frame_isolation_kill_child_process_shows_error_doc_and_parent_survives(
         !crashed_matches.is_empty(),
         "parent iframe slot must render Site process crashed error document"
     );
-
-    bridge.terminate_all().await;
-    let _ = parent_child.kill_now();
-    srv_parent.abort();
-    srv_child.abort();
 }

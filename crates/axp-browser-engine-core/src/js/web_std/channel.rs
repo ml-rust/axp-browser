@@ -250,12 +250,15 @@ pub(super) fn complete_port_transfer(vm: &mut Vm, src: Handle, dst: Handle) {
     }
 }
 
+/// Message queued for a remote port transferred across agents.
+pub(super) type QueuedRemotePortMessage = (u64, SerializedValue, Vec<u64>);
+
 /// Prepare `port_handle` for cross-agent transfer, neutering it locally and draining
 /// any messages already buffered for it in exact FIFO order.
 pub(super) fn prepare_port_for_cross_agent_transfer(
     vm: &mut Vm,
     port_handle: Handle,
-) -> EcmaResult<(u64, Vec<(u64, SerializedValue, Vec<u64>)>)> {
+) -> EcmaResult<(u64, Vec<QueuedRemotePortMessage>)> {
     let extracted = vm.host_data::<MessagePortData>(port_handle).and_then(|d| {
         let mut inner = d.inner.try_borrow_mut().ok()?;
         let port_id = inner.port_id;

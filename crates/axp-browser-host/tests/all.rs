@@ -2363,6 +2363,12 @@ async fn socketpair_push_subresource_streams_headers_and_chunks() -> TestResult 
         let mut received_chunks: Vec<(u32, usize, bool)> = Vec::new();
         let mut cancelled_stream = false;
 
+        let ack = |stream_id| RendererToHost::SubresourceAck {
+            stream_id,
+            credits: 4,
+            local_storage_writes: Vec::new(),
+            child_storage_writes: Vec::new(),
+        };
         while let Ok(req) = renderer_tx.recv_request().await {
             let reply = match req.command {
                 HostToRenderer::SubresourceHeaders { stream_id: 99, .. } => {
@@ -2381,12 +2387,7 @@ async fn socketpair_push_subresource_streams_headers_and_chunks() -> TestResult 
                         headers,
                         total_len,
                     });
-                    RendererToHost::SubresourceAck {
-                        stream_id,
-                        credits: 4,
-                        local_storage_writes: Vec::new(),
-                        child_storage_writes: Vec::new(),
-                    }
+                    ack(stream_id)
                 }
                 HostToRenderer::SubresourceChunk {
                     stream_id,
@@ -2395,12 +2396,7 @@ async fn socketpair_push_subresource_streams_headers_and_chunks() -> TestResult 
                     eof,
                 } => {
                     received_chunks.push((seq, bytes.len(), eof));
-                    RendererToHost::SubresourceAck {
-                        stream_id,
-                        credits: 4,
-                        local_storage_writes: Vec::new(),
-                        child_storage_writes: Vec::new(),
-                    }
+                    ack(stream_id)
                 }
                 _ => RendererToHost::Error {
                     code: 4,

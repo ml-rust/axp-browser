@@ -1,10 +1,9 @@
 //! Same-origin `<iframe>` child browsing contexts for `ecmar`.
 //!
-//! Each child iframe owns an isolated [`SlabDom`] tree and URL inside [`DomBridgeState`],
-//! a dedicated child `window`/`document` JS object pair inside the parent VM (preserving
+//! Each child iframe owns an isolated [`SlabDom`] tree and URL inside [`DomBridgeState`]
+//! and a dedicated child `window`/`document` JS object pair inside the parent VM (preserving
 //! cross-frame identity for `window.parent`, `window.top`, `contentWindow`, and
-//! `contentDocument`), and an optional isolated [`ecmar::Realm`] stored inside
-//! [`ChildRealmStore`] for sandboxed or realm-isolated evaluation.
+//! `contentDocument`). Cross-origin and opaque-origin frames run in separate VM agents.
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
@@ -28,10 +27,9 @@ pub(crate) use crate::js::iframe_lifecycle::{
 };
 use crate::js::iframe_nav::{build_child_location, reset_iframe_for_src, wrap_frame_window_proxy};
 pub(crate) use crate::js::iframe_store::{
-    ABOUT_BLANK_HTML, ChildFrameDoc, ChildListener, ChildRealmStore, ChildWindowHandle,
-    DocumentHandle, NESTED_DOC_ID_BASE, child_window_store, child_window_store_mut,
-    ensure_child_frame_doc, ensure_child_window_store_root, lookup_frame_origin,
-    resolve_child_doc_id, swap_active_doc,
+    ABOUT_BLANK_HTML, ChildFrameDoc, ChildListener, ChildWindowHandle, DocumentHandle,
+    NESTED_DOC_ID_BASE, child_window_store, child_window_store_mut, ensure_child_frame_doc,
+    ensure_child_window_store_root, lookup_frame_origin, resolve_child_doc_id, swap_active_doc,
 };
 
 /// Parse `<iframe sandbox="...">` attribute into `(opaque_origin, allow_scripts)`.

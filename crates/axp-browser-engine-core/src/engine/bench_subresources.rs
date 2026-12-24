@@ -250,83 +250,8 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
         if visited >= 200_000 {
             break;
         }
-        let Some(slot) = frame.dom.get(idx) else {
-            continue;
-        };
         visited = visited.saturating_add(1);
-        if slot
-            .tag()
-            .is_some_and(|t| t.eq_ignore_ascii_case("template"))
-        {
-            continue;
-        }
-        if matches!(slot.kind, NodeKind::Element { .. } | NodeKind::Document) {
-            for &child in slot.children.iter().rev() {
-                stack.push(child);
-            }
-        }
-        let Some(tag) = slot.tag() else {
-            continue;
-        };
-        if tag.eq_ignore_ascii_case("link") && is_modulepreload_rel(slot.attr("rel")) {
-            if let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty()) {
-                let href_owned = href.to_owned();
-                queue_dynamic_modulepreload_hint(frame, &href_owned, &mut newly_found);
-            }
-            continue;
-        }
-        let is_script = tag.eq_ignore_ascii_case("script");
-        let is_iframe = tag.eq_ignore_ascii_case("iframe");
-        if tag.eq_ignore_ascii_case("img") {
-            maybe_queue_dynamic_img(frame, idx, &mut newly_found);
-            continue;
-        }
-        if (!is_script && !is_iframe) || (is_script && slot.attr("nomodule").is_some()) {
-            continue;
-        }
-        if is_iframe && let Some(srcdoc) = slot.attr("srcdoc") {
-            let (slot_index, generation) = (slot.slot_index, slot.generation);
-            let (sb, sd) = (slot.attr("sandbox").map(str::to_owned), srcdoc.to_owned());
-            queue_dynamic_srcdoc_iframe(
-                frame,
-                slot_index,
-                generation,
-                &sd,
-                sb.as_deref(),
-                max_hints,
-            );
-            continue;
-        }
-        let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
-            if is_script {
-                let (slot_index, generation) = (slot.slot_index, slot.generation);
-                let raw_type = slot.attr("type").map(str::trim).unwrap_or("").to_owned();
-                maybe_queue_inline_script_module(
-                    frame,
-                    slot_index,
-                    generation,
-                    &raw_type,
-                    &mut newly_found,
-                );
-            }
-            continue;
-        };
-        if should_skip_subresource_src(src, is_iframe) {
-            continue;
-        }
-        let (slot_index, generation, src_owned) =
-            (slot.slot_index, slot.generation, src.to_owned());
-        let sandbox_opaque =
-            is_iframe && crate::js::parse_iframe_sandbox_flags(slot.attr("sandbox")).0;
-        queue_dynamic_src_hint(
-            frame,
-            is_iframe,
-            slot_index,
-            generation,
-            src_owned,
-            sandbox_opaque,
-            &mut newly_found,
-        );
+        scan_dom_node_for_subresources(frame, idx, max_hints, &mut stack, &mut newly_found);
     }
     super::agent_nested::collect_nested_iframe_hints(frame, &mut newly_found);
     super::agent_routing::collect_agent_iframe_hints(
@@ -337,6 +262,76 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
         &mut newly_found,
     );
     commit_dynamic_subresource_hints(frame, newly_found, max_hints, scan_epoch);
+}
+
+fn scan_dom_node_for_subresources(
+    frame: &mut FrameState,
+    idx: u32,
+    max_hints: usize,
+    stack: &mut Vec<u32>,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    let Some(slot) = frame.dom.get(idx) else {
+        return;
+    };
+    if slot
+        .tag()
+        .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+    {
+        return;
+    }
+    if matches!(slot.kind, NodeKind::Element { .. } | NodeKind::Document) {
+        for &child in slot.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    let Some(tag) = slot.tag() else {
+        return;
+    };
+    if tag.eq_ignore_ascii_case("link") && is_modulepreload_rel(slot.attr("rel")) {
+        if let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty()) {
+            let href_owned = href.to_owned();
+            queue_dynamic_modulepreload_hint(frame, &href_owned, newly_found);
+        }
+        return;
+    }
+    let is_script = tag.eq_ignore_ascii_case("script");
+    let is_iframe = tag.eq_ignore_ascii_case("iframe");
+    if tag.eq_ignore_ascii_case("img") {
+        maybe_queue_dynamic_img(frame, idx, newly_found);
+        return;
+    }
+    if (!is_script && !is_iframe) || (is_script && slot.attr("nomodule").is_some()) {
+        return;
+    }
+    if is_iframe && let Some(srcdoc) = slot.attr("srcdoc") {
+        let (slot_index, generation) = (slot.slot_index, slot.generation);
+        let (sb, sd) = (slot.attr("sandbox").map(str::to_owned), srcdoc.to_owned());
+        queue_dynamic_srcdoc_iframe(frame, slot_index, generation, &sd, sb.as_deref(), max_hints);
+        return;
+    }
+    let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+        if is_script {
+            let (slot_index, generation) = (slot.slot_index, slot.generation);
+            let raw_type = slot.attr("type").map(str::trim).unwrap_or("").to_owned();
+            maybe_queue_inline_script_module(frame, slot_index, generation, &raw_type, newly_found);
+        }
+        return;
+    };
+    if should_skip_subresource_src(src, is_iframe) {
+        return;
+    }
+    let (slot_index, generation, src_owned) = (slot.slot_index, slot.generation, src.to_owned());
+    let sandbox_opaque = is_iframe && crate::js::parse_iframe_sandbox_flags(slot.attr("sandbox")).0;
+    queue_dynamic_src_hint(
+        frame,
+        is_iframe,
+        slot_index,
+        generation,
+        src_owned,
+        sandbox_opaque,
+        newly_found,
+    );
 }
 
 fn maybe_queue_inline_script_module(

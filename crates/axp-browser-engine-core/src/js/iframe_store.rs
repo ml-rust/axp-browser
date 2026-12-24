@@ -3,11 +3,11 @@
 use std::any::Any;
 use std::collections::HashMap;
 
-use ecmar::{EcmaResult, Handle, HostData, JsValue, Realm, Vm, VmConfig};
+use ecmar::{Handle, HostData, JsValue, Vm};
 
 use crate::dom::{SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{DomBridgeState, with_bridge};
-use crate::js::ecmar_rt::{get_vm_data, pin_internal_gc_root, set_vm_data, type_error};
+use crate::js::ecmar_rt::{get_vm_data, pin_internal_gc_root, set_vm_data};
 
 /// Minimal HTML document created synchronously for `about:blank` / src-less `<iframe>`s.
 pub(crate) const ABOUT_BLANK_HTML: &str = "<!doctype html><html><head></head><body></body></html>";
@@ -96,8 +96,6 @@ pub(crate) struct ChildListener {
     pub(crate) event_type: String,
     pub(crate) callback: JsValue,
 }
-
-/// Global property name keeping [`ChildWindowStore`] rooted in mark-sweep GC.
 
 /// Cached heap handle pointing to the VM's GC-rooted [`ChildWindowStore`].
 struct ChildWindowStoreRoot(Handle);
@@ -188,38 +186,6 @@ pub(crate) struct ChildWindowStore {
     pub(crate) owned_globals: HashMap<u32, HashMap<String, Option<JsValue>>>,
 }
 
-/// Store of isolated per-iframe [`ecmar::Realm`] instances kept on the actor thread.
-///
-/// Lives outside `TurnState` so `TurnState` remains strictly `Send`.
-#[derive(Default)]
-pub(crate) struct ChildRealmStore {
-    realms: HashMap<u32, (u32, Realm)>,
-}
-
-impl ChildRealmStore {
-    /// Get or lazily allocate an isolated [`Realm`] for `(doc_id, generation)`.
-    #[allow(dead_code)]
-    pub(crate) fn get_or_create(
-        &mut self,
-        doc_id: u32,
-        generation: u32,
-        config: VmConfig,
-    ) -> EcmaResult<&mut Realm> {
-        let needs_new = self
-            .realms
-            .get(&doc_id)
-            .is_none_or(|(g, _)| *g != generation);
-        if needs_new {
-            let realm = Realm::with_config(config)?;
-            self.realms.insert(doc_id, (generation, realm));
-        }
-        self.realms
-            .get_mut(&doc_id)
-            .map(|(_, r)| r)
-            .ok_or_else(|| type_error("child iframe realm missing"))
-    }
-}
-
 /// Resolve the collision-free `doc_id` for an `<iframe>` at `(parent_doc_id, iframe_slot)`.
 pub(crate) fn resolve_child_doc_id(
     vm: &mut Vm,
@@ -239,7 +205,7 @@ pub(crate) fn resolve_child_doc_id(
                 .resolve_or_attach_child(parent_doc_id, iframe_slot, &name);
         doc_id
     })
-    .unwrap_or_else(|_| match parent_doc_id {
+    .unwrap_or(match parent_doc_id {
         None => iframe_slot,
         Some(_) => NESTED_DOC_ID_BASE | iframe_slot,
     })

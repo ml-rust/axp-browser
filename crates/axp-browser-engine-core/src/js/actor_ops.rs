@@ -379,6 +379,16 @@ fn execute_bench_command(
             );
             (out, None, err)
         }),
+        other => execute_messaging_command(realm, epoch, other),
+    }
+}
+
+fn execute_messaging_command(
+    realm: &mut FrameJsRealm,
+    epoch: &mut u64,
+    cmd: RealmCommand,
+) -> TurnReply {
+    match cmd {
         RealmCommand::DeliverRemoteMessage {
             state,
             target_frame_id,

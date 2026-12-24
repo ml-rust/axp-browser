@@ -1,5 +1,7 @@
 //! Shared HTTP, `bench-url`, `live-loop`, and screenshot harnesses for frame-isolation tests.
 
+#![allow(clippy::expect_used, clippy::panic)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

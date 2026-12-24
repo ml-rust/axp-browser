@@ -1,6 +1,6 @@
 //! Cross-origin agent routing, message delivery, ticking, and nested iframe discovery.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) use super::agent_nested::{
@@ -8,7 +8,7 @@ pub(super) use super::agent_nested::{
 };
 use super::agent_pool::{AgentKey, CrossAgentMessage, HostedAgentDoc, OriginAgent};
 use super::agent_ports::{
-    complete_transferred_ports, deliver_port_message_to_owner, register_outbound_ports,
+    complete_transferred_ports, deliver_port_message_to_owner, handle_post_message_msg,
 };
 use super::bench_subresources::{restore_turn_state, take_turn_state};
 use super::frame_state::{
@@ -24,6 +24,17 @@ use crate::js::{
 const MAX_AGENT_MESSAGE_HOPS: usize = 16;
 const MAX_CHILD_AGENT_LOOP_ITERS: u64 = 2_000_000;
 const MAX_CHILD_AGENT_TURN_MS: u64 = 250;
+
+pub(super) type PendingFetchMetaMap =
+    HashMap<u64, (crate::js::FetchCacheMode, Vec<(String, String)>, String)>;
+
+type PendingAgentOutcome = (
+    String,
+    bool,
+    JsRunOutcome,
+    HashMap<String, String>,
+    HashMap<String, String>,
+);
 
 /// Compute the serialized origin for a child iframe document.
 #[must_use]
@@ -136,10 +147,7 @@ pub(super) fn record_child_outcome(
     frame: &mut FrameState,
     child_origin: &str,
     outcome: &JsRunOutcome,
-    pending_fetch_meta: &mut HashMap<
-        u64,
-        (crate::js::FetchCacheMode, Vec<(String, String)>, String),
-    >,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
     outbound_queue: &mut Vec<CrossAgentMessage>,
 ) {
     for log in &outcome.console_logs {
@@ -198,27 +206,94 @@ pub(super) fn sync_agent_local_storage(
     }
 }
 
-/// Finalize a ready iframe load in either the parent agent (returning `None`) or a dedicated
-/// cross-origin / opaque [`OriginAgent`] (returning `Some(())`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn finalize_cross_origin_iframe(
+pub(super) fn run_child_agent_initial_scripts(
     frame: &mut FrameState,
-    iframe_slot: u32,
+    key: &AgentKey,
+    child_frame_id: u64,
+    local_doc_id: u32,
     generation: u32,
     iframe_url: &str,
+    child_origin: &str,
     opaque_origin: bool,
-    allow_scripts: bool,
+    spawned_new: bool,
     classic_scripts: Vec<String>,
     module_entries: Vec<(String, String)>,
     limits: JsLimits,
     fetch_cache: &Arc<FetchCacheMap>,
     import_map: Arc<ImportMap>,
     storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
-    pending_fetch_meta: &mut HashMap<
-        u64,
-        (crate::js::FetchCacheMode, Vec<(String, String)>, String),
-    >,
-) -> Option<()> {
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+    outbound: &mut Vec<CrossAgentMessage>,
+) {
+    let child_limits = child_agent_limits(limits);
+    let parent_tree = frame.frame_tree.clone();
+    let module_sources = Arc::clone(&frame.module_sources);
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let mut ls_snapshot: Option<(HashMap<String, String>, HashMap<String, String>)> = None;
+    if let Some(agent) = frame.agent_pool.get_agent_mut(key) {
+        let before_ls = agent.local_storage.clone();
+        let turn_state = take_agent_turn_state(agent, &parent_tree);
+        let is_primary = spawned_new || child_frame_id == agent.primary_frame_id;
+        let (returned, outcome, err) = if is_primary {
+            agent.actor.eval_document_scripts(
+                turn_state,
+                child_limits,
+                Some(iframe_url.to_owned()),
+                Some(0),
+                false,
+                Arc::clone(fetch_cache),
+                module_sources,
+                raf_mode,
+                farbling_seed,
+            )
+        } else {
+            let mut scripts = classic_scripts;
+            if scripts.len() > 1 {
+                scripts = vec![scripts.join("\n;\n")];
+            }
+            agent.actor.run_child_iframe(
+                turn_state,
+                local_doc_id,
+                generation,
+                scripts,
+                module_entries,
+                child_limits,
+                Some(iframe_url.to_owned()),
+                Arc::clone(fetch_cache),
+                module_sources,
+                import_map,
+                raf_mode,
+                farbling_seed,
+            )
+        };
+        restore_agent_turn_state(agent, returned);
+        ls_snapshot = Some((before_ls, agent.local_storage.clone()));
+        if let Some(error) = err {
+            frame.last_script_error = Some(error.to_string());
+        }
+        record_child_outcome(frame, child_origin, &outcome, pending_fetch_meta, outbound);
+    }
+    if let Some((before_ls, after_ls)) = ls_snapshot {
+        sync_agent_local_storage(
+            frame,
+            child_origin,
+            opaque_origin,
+            &before_ls,
+            &after_ls,
+            storage_store,
+        );
+    }
+}
+
+fn resolve_iframe_nav_target(
+    frame: &mut FrameState,
+    iframe_slot: u32,
+    iframe_url: &str,
+    opaque_origin: bool,
+    allow_scripts: bool,
+) -> Option<(u64, u32, String, u64)> {
     let top_origin = normalized_origin(&frame.url);
     let child_origin = child_origin_for(iframe_url, opaque_origin);
     let name = frame
@@ -238,7 +313,6 @@ pub(super) fn finalize_cross_origin_iframe(
         opaque_origin,
         allow_scripts,
     );
-
     if !opaque_origin && child_origin == top_origin {
         if let Some(dropped_key) = frame.agent_pool.detach_frame(child_frame_id) {
             frame
@@ -250,9 +324,30 @@ pub(super) fn finalize_cross_origin_iframe(
             .attach_local_doc(child_frame_id, local_doc_id);
         return None;
     }
-
-    // Cross-origin or opaque iframe: detach from parent's local lookup and host in its own agent.
     frame.frame_tree.detach_local_doc(child_frame_id);
+    Some((child_frame_id, local_doc_id, child_origin, epoch))
+}
+
+/// Finalize a ready iframe load in either the parent agent (returning `None`) or a dedicated
+/// cross-origin / opaque [`OriginAgent`] (returning `Some(())`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_cross_origin_iframe(
+    frame: &mut FrameState,
+    iframe_slot: u32,
+    generation: u32,
+    iframe_url: &str,
+    opaque_origin: bool,
+    allow_scripts: bool,
+    classic_scripts: Vec<String>,
+    module_entries: Vec<(String, String)>,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    import_map: Arc<ImportMap>,
+    storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+) -> Option<()> {
+    let (child_frame_id, local_doc_id, child_origin, epoch) =
+        resolve_iframe_nav_target(frame, iframe_slot, iframe_url, opaque_origin, allow_scripts)?;
     let child_dom = frame
         .child_frames
         .remove(&iframe_slot)
@@ -264,47 +359,31 @@ pub(super) fn finalize_cross_origin_iframe(
     } else {
         AgentKey::Origin(child_origin.clone())
     };
-    let doc = HostedAgentDoc {
-        frame_id: child_frame_id,
-        doc_id: Some(local_doc_id),
+    let doc = build_hosted_agent_doc(
+        child_frame_id,
+        local_doc_id,
         iframe_slot,
         generation,
-        url: iframe_url.to_owned(),
-        origin: child_origin.clone(),
+        iframe_url,
+        &child_origin,
         opaque_origin,
         allow_scripts,
         epoch,
-        dom: child_dom,
-        scroll_x: 0.0,
-        scroll_y: 0.0,
-        session_storage: HashMap::new(),
-        pending_cookie_writes: Vec::new(),
-        module_sources: Arc::new(HashMap::new()),
-        import_map: Arc::clone(&import_map),
-    };
-
+        child_dom,
+        &import_map,
+    );
+    let mut outbound = Vec::new();
     let spawned_new = match frame.agent_pool.attach_doc(key.clone(), doc) {
         Ok(is_new) => is_new,
         Err(_) => {
-            frame.child_frames.insert(
+            insert_agent_limit_error_doc(
+                frame,
                 iframe_slot,
-                ChildFrameDoc {
-                    dom: error_document_dom("Agent limit exceeded"),
-                    url: iframe_url.to_owned(),
-                    generation,
-                    loaded: true,
-                    write_buf: String::new(),
-                    opaque_origin: true,
-                    allow_scripts: false,
-                    inherited_origin_url: None,
-                },
-            );
-            let mut outbound = vec![CrossAgentMessage::FrameLoaded {
-                parent_frame_id: frame.frame_tree.root_frame_id(),
                 child_frame_id,
-                iframe_slot,
+                iframe_url,
                 generation,
-            }];
+                &mut outbound,
+            );
             drain_agent_messages(
                 frame,
                 &mut outbound,
@@ -316,84 +395,29 @@ pub(super) fn finalize_cross_origin_iframe(
             return Some(());
         }
     };
-
-    if spawned_new && !opaque_origin && child_origin != "null" {
-        let top_site = schemeful_site(&frame.url);
-        let seeded = storage_store
-            .get(&(top_site, child_origin.clone()))
-            .cloned()
-            .unwrap_or_default();
-        if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
-            agent.local_storage = seeded;
-        }
+    if spawned_new {
+        seed_child_agent_storage(frame, &key, &child_origin, opaque_origin, storage_store);
     }
 
-    let mut outbound = Vec::new();
-    let mut ls_snapshot: Option<(HashMap<String, String>, HashMap<String, String>)> = None;
     if allow_scripts {
-        let child_limits = child_agent_limits(limits);
-        let parent_tree = frame.frame_tree.clone();
-        let module_sources = Arc::clone(&frame.module_sources);
-        let raf_mode = frame.js_raf_mode;
-        let farbling_seed = frame.js_farbling_seed;
-        if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
-            let before_ls = agent.local_storage.clone();
-            let turn_state = take_agent_turn_state(agent, &parent_tree);
-            let is_primary = spawned_new || child_frame_id == agent.primary_frame_id;
-            let (returned, outcome, err) = if is_primary {
-                agent.actor.eval_document_scripts(
-                    turn_state,
-                    child_limits,
-                    Some(iframe_url.to_owned()),
-                    Some(0),
-                    false,
-                    Arc::clone(fetch_cache),
-                    module_sources,
-                    raf_mode,
-                    farbling_seed,
-                )
-            } else {
-                let mut scripts = classic_scripts;
-                if scripts.len() > 1 {
-                    scripts = vec![scripts.join("\n;\n")];
-                }
-                agent.actor.run_child_iframe(
-                    turn_state,
-                    local_doc_id,
-                    generation,
-                    scripts,
-                    module_entries,
-                    child_limits,
-                    Some(iframe_url.to_owned()),
-                    Arc::clone(fetch_cache),
-                    module_sources,
-                    import_map,
-                    raf_mode,
-                    farbling_seed,
-                )
-            };
-            restore_agent_turn_state(agent, returned);
-            ls_snapshot = Some((before_ls, agent.local_storage.clone()));
-            if let Some(error) = err {
-                frame.last_script_error = Some(error.to_string());
-            }
-            record_child_outcome(
-                frame,
-                &child_origin,
-                &outcome,
-                pending_fetch_meta,
-                &mut outbound,
-            );
-        }
-    }
-    if let Some((before_ls, after_ls)) = ls_snapshot {
-        sync_agent_local_storage(
+        run_child_agent_initial_scripts(
             frame,
+            &key,
+            child_frame_id,
+            local_doc_id,
+            generation,
+            iframe_url,
             &child_origin,
             opaque_origin,
-            &before_ls,
-            &after_ls,
+            spawned_new,
+            classic_scripts,
+            module_entries,
+            limits,
+            fetch_cache,
+            import_map,
             storage_store,
+            pending_fetch_meta,
+            &mut outbound,
         );
     }
 
@@ -414,6 +438,89 @@ pub(super) fn finalize_cross_origin_iframe(
     Some(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_hosted_agent_doc(
+    frame_id: u64,
+    local_doc_id: u32,
+    iframe_slot: u32,
+    generation: u32,
+    url: &str,
+    origin: &str,
+    opaque_origin: bool,
+    allow_scripts: bool,
+    epoch: u64,
+    dom: SlabDom,
+    import_map: &Arc<ImportMap>,
+) -> HostedAgentDoc {
+    HostedAgentDoc {
+        frame_id,
+        doc_id: Some(local_doc_id),
+        iframe_slot,
+        generation,
+        url: url.to_owned(),
+        origin: origin.to_owned(),
+        opaque_origin,
+        allow_scripts,
+        epoch,
+        dom,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        session_storage: HashMap::new(),
+        pending_cookie_writes: Vec::new(),
+        module_sources: Arc::new(HashMap::new()),
+        import_map: Arc::clone(import_map),
+    }
+}
+
+fn seed_child_agent_storage(
+    frame: &mut FrameState,
+    key: &AgentKey,
+    child_origin: &str,
+    opaque_origin: bool,
+    storage_store: &HashMap<(String, String), HashMap<String, String>>,
+) {
+    if opaque_origin || child_origin == "null" {
+        return;
+    }
+    let top_site = schemeful_site(&frame.url);
+    let seeded = storage_store
+        .get(&(top_site, child_origin.to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    if let Some(agent) = frame.agent_pool.get_agent_mut(key) {
+        agent.local_storage = seeded;
+    }
+}
+
+fn insert_agent_limit_error_doc(
+    frame: &mut FrameState,
+    iframe_slot: u32,
+    child_frame_id: u64,
+    iframe_url: &str,
+    generation: u32,
+    outbound: &mut Vec<CrossAgentMessage>,
+) {
+    frame.child_frames.insert(
+        iframe_slot,
+        ChildFrameDoc {
+            dom: error_document_dom("Agent limit exceeded"),
+            url: iframe_url.to_owned(),
+            generation,
+            loaded: true,
+            write_buf: String::new(),
+            opaque_origin: true,
+            allow_scripts: false,
+            inherited_origin_url: None,
+        },
+    );
+    outbound.push(CrossAgentMessage::FrameLoaded {
+        parent_frame_id: frame.frame_tree.root_frame_id(),
+        child_frame_id,
+        iframe_slot,
+        generation,
+    });
+}
+
 /// Drain cross-agent messages in both directions up to [`MAX_AGENT_MESSAGE_HOPS`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn drain_agent_messages(
@@ -422,10 +529,7 @@ pub(super) fn drain_agent_messages(
     limits: JsLimits,
     fetch_cache: &Arc<FetchCacheMap>,
     storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
-    pending_fetch_meta: &mut HashMap<
-        u64,
-        (crate::js::FetchCacheMode, Vec<(String, String)>, String),
-    >,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
 ) {
     let top_key = (schemeful_site(&frame.url), normalized_origin(&frame.url));
     let mut local_storage = storage_store.remove(&top_key).unwrap_or_default();
@@ -437,160 +541,16 @@ pub(super) fn drain_agent_messages(
         let batch = std::mem::take(&mut queue);
         for msg in batch {
             match msg {
-                CrossAgentMessage::PostMessage {
-                    target_frame_id,
-                    target_epoch,
-                    source_frame_id,
-                    source_origin: _,
-                    target_origin,
-                    payload,
-                    port_ids,
-                } => {
-                    let Some(target_node) = frame.frame_tree.node(target_frame_id) else {
-                        continue;
-                    };
-                    if target_node.closed
-                        || (target_epoch != 0 && target_node.epoch != target_epoch)
-                    {
-                        continue;
-                    }
-                    let sender_owner = frame
-                        .agent_pool
-                        .key_for_frame(source_frame_id)
-                        .cloned()
-                        .map_or(PortOwner::TopAgent, PortOwner::ChildAgent);
-                    for &pid in &port_ids {
-                        if pid != 0 {
-                            frame
-                                .port_table
-                                .ensure_registered(pid, sender_owner.clone());
-                            frame.port_table.begin_transfer(pid);
-                        }
-                    }
-                    // Always stamp source origin from the engine's authoritative frame tree.
-                    let auth_source_origin = frame
-                        .frame_tree
-                        .node(source_frame_id)
-                        .map_or_else(|| "null".to_owned(), |n| n.origin.clone());
-                    let target_key = frame.agent_pool.key_for_frame(target_frame_id).cloned();
-                    let child_origin = target_node.origin.clone();
-                    let child_opaque = target_node.opaque_origin;
-                    let child_url = target_node.url.clone();
-                    let (target_owner, forwarded) = if let Some(key) = target_key {
-                        let owner = PortOwner::ChildAgent(key.clone());
-                        let parent_tree = frame.frame_tree.clone();
-                        let child_limits = child_agent_limits(limits);
-                        let module_sources = Arc::clone(&frame.module_sources);
-                        let raf_mode = frame.js_raf_mode;
-                        let farbling_seed = frame.js_farbling_seed;
-                        let mut ls_snap = None;
-                        let forwarded = if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
-                            let before_ls = agent.local_storage.clone();
-                            let turn_state = take_agent_turn_state(agent, &parent_tree);
-                            let (returned, outcome, err) = agent.actor.deliver_remote_message(
-                                turn_state,
-                                target_frame_id,
-                                source_frame_id,
-                                auth_source_origin,
-                                target_origin,
-                                payload,
-                                port_ids.clone(),
-                                child_limits,
-                                Some(child_url),
-                                Arc::clone(fetch_cache),
-                                module_sources,
-                                raf_mode,
-                                farbling_seed,
-                            );
-                            restore_agent_turn_state(agent, returned);
-                            ls_snap = Some((before_ls, agent.local_storage.clone()));
-                            if let Some(error) = err {
-                                frame.last_script_error = Some(error.to_string());
-                            }
-                            let fwd = register_outbound_ports(
-                                &mut frame.port_table,
-                                &owner,
-                                &outcome.outbound_agent_messages,
-                            );
-                            record_child_outcome(
-                                frame,
-                                &child_origin,
-                                &outcome,
-                                pending_fetch_meta,
-                                &mut queue,
-                            );
-                            fwd
-                        } else {
-                            HashSet::new()
-                        };
-                        if let Some((before_ls, after_ls)) = ls_snap {
-                            sync_agent_local_storage(
-                                frame,
-                                &child_origin,
-                                child_opaque,
-                                &before_ls,
-                                &after_ls,
-                                storage_store,
-                            );
-                        }
-                        (owner, forwarded)
-                    } else if frame.js_actor.is_some() {
-                        let owner = PortOwner::TopAgent;
-                        let url = frame.url.clone();
-                        let raf_mode = frame.js_raf_mode;
-                        let farbling_seed = frame.js_farbling_seed;
-                        let module_sources = Arc::clone(&frame.module_sources);
-                        let turn_state = take_turn_state(frame, local_storage);
-                        let forwarded = if let Some(actor) = frame.js_actor.as_mut() {
-                            let (returned, outcome, err) = actor.deliver_remote_message(
-                                turn_state,
-                                target_frame_id,
-                                source_frame_id,
-                                auth_source_origin,
-                                target_origin,
-                                payload,
-                                port_ids.clone(),
-                                limits,
-                                Some(url),
-                                Arc::clone(fetch_cache),
-                                module_sources,
-                                raf_mode,
-                                farbling_seed,
-                            );
-                            restore_turn_state(frame, local_storage, returned);
-                            if let Some(error) = err {
-                                frame.last_script_error = Some(error.to_string());
-                            }
-                            apply_turn_side_effects(frame, &outcome);
-                            let fwd = register_outbound_ports(
-                                &mut frame.port_table,
-                                &owner,
-                                &outcome.outbound_agent_messages,
-                            );
-                            queue.extend(outcome.outbound_agent_messages.iter().cloned());
-                            fwd
-                        } else {
-                            restore_turn_state(frame, local_storage, turn_state);
-                            HashSet::new()
-                        };
-                        (owner, forwarded)
-                    } else {
-                        continue;
-                    };
-                    if !port_ids.is_empty() {
-                        complete_transferred_ports(
-                            frame,
-                            &port_ids,
-                            &target_owner,
-                            &forwarded,
-                            limits,
-                            fetch_cache,
-                            local_storage,
-                            pending_fetch_meta,
-                            &mut queue,
-                        );
-                    }
-                }
+                pm @ CrossAgentMessage::PostMessage { .. } => handle_post_message_msg(
+                    frame,
+                    pm,
+                    limits,
+                    fetch_cache,
+                    local_storage,
+                    storage_store,
+                    pending_fetch_meta,
+                    &mut queue,
+                ),
                 CrossAgentMessage::PortMessage {
                     port_id,
                     payload,
@@ -633,60 +593,22 @@ pub(super) fn drain_agent_messages(
                     replace,
                     source_frame_id,
                     source_origin: _,
-                } => {
-                    let src_origin = frame
-                        .frame_tree
-                        .node(source_frame_id)
-                        .map_or_else(|| "null".to_owned(), |n| n.origin.clone());
-                    let dst_origin = frame
-                        .frame_tree
-                        .node(target_frame_id)
-                        .map_or_else(|| "null".to_owned(), |n| n.origin.clone());
-                    if is_javascript_url(&url) && (src_origin == "null" || src_origin != dst_origin)
-                    {
-                        continue;
-                    }
-                    if target_frame_id == frame.frame_tree.root_frame_id() {
-                        frame.pending_navigation = Some((url, replace));
-                    }
-                }
+                } => handle_navigate_msg(frame, target_frame_id, url, replace, source_frame_id),
                 CrossAgentMessage::FrameLoaded {
                     parent_frame_id,
                     child_frame_id: _,
                     iframe_slot,
                     generation,
-                } => {
-                    if parent_frame_id == frame.frame_tree.root_frame_id()
-                        && frame.js_actor.is_some()
-                    {
-                        let url = frame.url.clone();
-                        let raf_mode = frame.js_raf_mode;
-                        let farbling_seed = frame.js_farbling_seed;
-                        let module_sources = Arc::clone(&frame.module_sources);
-                        let turn_state = take_turn_state(frame, local_storage);
-                        if let Some(actor) = frame.js_actor.as_mut() {
-                            let (returned, outcome, err) = actor.fire_iframe_onload(
-                                turn_state,
-                                iframe_slot,
-                                generation,
-                                limits,
-                                Some(url),
-                                Arc::clone(fetch_cache),
-                                module_sources,
-                                raf_mode,
-                                farbling_seed,
-                            );
-                            restore_turn_state(frame, local_storage, returned);
-                            if let Some(error) = err {
-                                frame.last_script_error = Some(error.to_string());
-                            }
-                            apply_turn_side_effects(frame, &outcome);
-                            queue.extend(outcome.outbound_agent_messages.iter().cloned());
-                        } else {
-                            restore_turn_state(frame, local_storage, turn_state);
-                        }
-                    }
-                }
+                } => handle_frame_loaded_msg(
+                    frame,
+                    parent_frame_id,
+                    iframe_slot,
+                    generation,
+                    limits,
+                    fetch_cache,
+                    local_storage,
+                    &mut queue,
+                ),
                 CrossAgentMessage::Focus { .. }
                 | CrossAgentMessage::Blur { .. }
                 | CrossAgentMessage::Close { .. } => {}
@@ -694,6 +616,71 @@ pub(super) fn drain_agent_messages(
         }
     }
     storage_store.insert(top_key, std::mem::take(local_storage));
+}
+
+fn handle_navigate_msg(
+    frame: &mut FrameState,
+    target_frame_id: u64,
+    url: String,
+    replace: bool,
+    source_frame_id: u64,
+) {
+    let src_origin = frame
+        .frame_tree
+        .node(source_frame_id)
+        .map_or_else(|| "null".to_owned(), |n| n.origin.clone());
+    let dst_origin = frame
+        .frame_tree
+        .node(target_frame_id)
+        .map_or_else(|| "null".to_owned(), |n| n.origin.clone());
+    if is_javascript_url(&url) && (src_origin == "null" || src_origin != dst_origin) {
+        return;
+    }
+    if target_frame_id == frame.frame_tree.root_frame_id() {
+        frame.pending_navigation = Some((url, replace));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_frame_loaded_msg(
+    frame: &mut FrameState,
+    parent_frame_id: u64,
+    iframe_slot: u32,
+    generation: u32,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage: &mut HashMap<String, String>,
+    queue: &mut Vec<CrossAgentMessage>,
+) {
+    if parent_frame_id != frame.frame_tree.root_frame_id() || frame.js_actor.is_none() {
+        return;
+    }
+    let url = frame.url.clone();
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let module_sources = Arc::clone(&frame.module_sources);
+    let turn_state = take_turn_state(frame, local_storage);
+    if let Some(actor) = frame.js_actor.as_mut() {
+        let (returned, outcome, err) = actor.fire_iframe_onload(
+            turn_state,
+            iframe_slot,
+            generation,
+            limits,
+            Some(url),
+            Arc::clone(fetch_cache),
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        );
+        restore_turn_state(frame, local_storage, returned);
+        if let Some(error) = err {
+            frame.last_script_error = Some(error.to_string());
+        }
+        apply_turn_side_effects(frame, &outcome);
+        queue.extend(outcome.outbound_agent_messages.iter().cloned());
+    } else {
+        restore_turn_state(frame, local_storage, turn_state);
+    }
 }
 
 /// Tick every live [`OriginAgent`] independently of the parent frame's fuel and drain messages.
@@ -705,10 +692,7 @@ pub(super) fn tick_agent_pool(
     limits: JsLimits,
     fetch_cache: &Arc<FetchCacheMap>,
     storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
-    pending_fetch_meta: &mut HashMap<
-        u64,
-        (crate::js::FetchCacheMode, Vec<(String, String)>, String),
-    >,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
 ) -> (u32, u32, Option<u64>) {
     if frame.agent_pool.agent_count() == 0 {
         return (0, 0, None);
@@ -722,13 +706,7 @@ pub(super) fn tick_agent_pool(
     let mut total_timers = 0u32;
     let mut total_raf = 0u32;
     let mut min_due: Option<u64> = None;
-    let mut pending_outcomes: Vec<(
-        String,
-        bool,
-        JsRunOutcome,
-        HashMap<String, String>,
-        HashMap<String, String>,
-    )> = Vec::new();
+    let mut pending_outcomes: Vec<PendingAgentOutcome> = Vec::new();
     let mut outbound = Vec::new();
 
     for (_key, agent) in frame.agent_pool.iter_mut() {

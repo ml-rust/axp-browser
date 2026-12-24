@@ -7,29 +7,30 @@ use url::Url;
 
 use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::parse_html_chunked;
-use crate::js::{ChildFrameDoc, JsFetchResponse, JsRealmActor, ModuleFetchResponse, TurnState};
+use crate::js::{JsFetchResponse, JsRealmActor, ModuleFetchResponse, TurnState};
 use crate::layout::compute_layout;
 use crate::subresource::CompletedSubresource;
 
-use super::bench::{collect_ordered_scripts, is_tracked_script_url, queue_module_static_imports};
+use super::bench::{is_tracked_script_url, queue_module_static_imports};
 use super::frame_state::{
-    PendingIframeLoad, SubresourceKind, append_external_stylesheet, append_pending_fetch_hints,
-    apply_script_to_frame, apply_turn_side_effects, classify_subresource, diff_local_storage,
-    is_module_script_url, normalized_origin, parse_fetch_subresource_meta, replay_document_scripts,
-    target_frame_id,
+    SubresourceKind, append_external_stylesheet, append_pending_fetch_hints, apply_script_to_frame,
+    apply_turn_side_effects, classify_subresource, diff_local_storage, is_module_script_url,
+    normalized_origin, parse_fetch_subresource_meta, replay_document_scripts, target_frame_id,
 };
 pub(super) use super::iframe_ingest::collect_iframe_missing_scripts;
 use super::iframe_ingest::{collect_iframe_scripts, mark_iframe_script_completed};
 use super::renderer::CoreRenderer;
 
+type SubresourceWrites = (
+    Vec<(String, Option<String>)>,
+    Vec<(String, String, Option<String>)>,
+);
+
 impl CoreRenderer {
     pub(super) fn ingest_completed_subresource(
         &mut self,
         completed: CompletedSubresource,
-    ) -> (
-        Vec<(String, Option<String>)>,
-        Vec<(String, String, Option<String>)>,
-    ) {
+    ) -> SubresourceWrites {
         let frame_id_opt = target_frame_id(&completed.headers, self.last_active_frame_id);
         let has_cookie_sync = completed
             .headers
@@ -460,79 +461,15 @@ impl CoreRenderer {
             return Vec::new();
         }
         let effective_no_frag = strip_url_fragment(&effective_base_url);
-        for (iframe_slot, generation, slot_resolved, sandbox_attr) in matching_slots {
-            let loaded =
-                frame.child_frames.get(&iframe_slot).is_some_and(|c| {
-                    c.generation == generation
-                        && c.loaded
-                        && (strip_url_fragment(&c.url) == resolved_no_frag
-                            || strip_url_fragment(&c.url) == effective_no_frag)
-                }) || frame
-                    .agent_pool
-                    .is_slot_loaded(iframe_slot, generation, resolved_no_frag)
-                    || frame
-                        .agent_pool
-                        .is_slot_loaded(iframe_slot, generation, effective_no_frag);
-            let pending = frame.pending_iframes.get(&iframe_slot).is_some_and(|p| {
-                p.generation == generation
-                    && (strip_url_fragment(&p.resolved_url) == resolved_no_frag
-                        || strip_url_fragment(&p.resolved_url) == effective_no_frag)
-            });
-            if loaded || pending {
-                continue;
-            }
-            let effective_url = if !effective_base_url.contains('#')
-                && let Some(frag_idx) = slot_resolved.find('#')
-            {
-                format!("{effective_base_url}{}", &slot_resolved[frag_idx..])
-            } else {
-                effective_base_url.clone()
-            };
-            let (opaque_origin, allow_scripts) =
-                crate::js::parse_iframe_sandbox_flags(sandbox_attr.as_deref());
-            let child_dom = parse_html_chunked(html);
-            let (missing_scripts, pending_script_order, iframe_import_map) = if allow_scripts {
-                let manifest = collect_ordered_scripts(&child_dom, &effective_url);
-                let im = Arc::new(manifest.import_map);
-                let missing = collect_iframe_missing_scripts(
-                    frame,
-                    &im,
-                    &manifest.entries,
-                    &effective_url,
-                    max_hints,
-                );
-                (missing, manifest.entries, im)
-            } else {
-                (
-                    std::collections::HashSet::new(),
-                    Vec::new(),
-                    Arc::new(crate::js::ImportMap::default()),
-                )
-            };
-            frame.child_frames.insert(
-                iframe_slot,
-                ChildFrameDoc {
-                    dom: child_dom,
-                    url: effective_url.clone(),
-                    generation,
-                    loaded: false,
-                    write_buf: String::new(),
-                    opaque_origin,
-                    allow_scripts,
-                    inherited_origin_url: None,
-                },
-            );
-            frame.pending_iframes.insert(
-                iframe_slot,
-                PendingIframeLoad {
-                    generation,
-                    resolved_url: effective_url,
-                    pending_script_urls: missing_scripts,
-                    pending_script_order,
-                    import_map: iframe_import_map,
-                },
-            );
-        }
+        super::iframe_ingest::register_matching_iframe_slots(
+            frame,
+            matching_slots,
+            html,
+            resolved_no_frag,
+            effective_no_frag,
+            &effective_base_url,
+            max_hints,
+        );
         let matching_agent_slots = super::agent_routing::match_agent_iframe_slots(
             &mut frame.agent_pool,
             resolved_no_frag,
@@ -540,55 +477,71 @@ impl CoreRenderer {
         );
         let mut writes = self.try_finalize_pending_iframes(frame_id);
         if !matching_agent_slots.is_empty() {
-            let limits = self.active_js_limits();
-            let fetch_cache = Arc::clone(&self.fetch_cache);
-            if let Some(frame) = self.frames.get_mut(&frame_id) {
-                let top_key = (
-                    super::frame_state::schemeful_site(&frame.url),
-                    normalized_origin(&frame.url),
-                );
-                let before_ls = self
-                    .local_storage_by_origin
-                    .get(&top_key)
-                    .cloned()
-                    .unwrap_or_default();
-                for (parent_fid, iframe_slot, generation, slot_resolved, sandbox_attr) in
-                    matching_agent_slots
-                {
-                    let effective_url = if !effective_base_url.contains('#')
-                        && let Some(frag_idx) = slot_resolved.find('#')
-                    {
-                        format!("{effective_base_url}{}", &slot_resolved[frag_idx..])
-                    } else {
-                        effective_base_url.clone()
-                    };
-                    let (opaque_origin, allow_scripts) =
-                        crate::js::parse_iframe_sandbox_flags(sandbox_attr.as_deref());
-                    let child_dom = parse_html_chunked(html);
-                    super::agent_routing::finalize_nested_agent_iframe(
-                        frame,
-                        parent_fid,
-                        iframe_slot,
-                        generation,
-                        &effective_url,
-                        child_dom,
-                        opaque_origin,
-                        allow_scripts,
-                        limits,
-                        &fetch_cache,
-                        &mut self.local_storage_by_origin,
-                        &mut self.pending_fetch_meta,
-                    );
-                }
-                let after_ls = self
-                    .local_storage_by_origin
-                    .get(&top_key)
-                    .cloned()
-                    .unwrap_or_default();
-                writes.extend(diff_local_storage(&before_ls, &after_ls));
-            }
+            writes.extend(self.finalize_matching_agent_slots(
+                frame_id,
+                matching_agent_slots,
+                &effective_base_url,
+                html,
+            ));
         }
         writes
+    }
+
+    fn finalize_matching_agent_slots(
+        &mut self,
+        frame_id: u64,
+        matching_agent_slots: Vec<(u64, u32, u32, String, Option<String>)>,
+        effective_base_url: &str,
+        html: &str,
+    ) -> Vec<(String, Option<String>)> {
+        let limits = self.active_js_limits();
+        let fetch_cache = Arc::clone(&self.fetch_cache);
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return Vec::new();
+        };
+        let top_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let before_ls = self
+            .local_storage_by_origin
+            .get(&top_key)
+            .cloned()
+            .unwrap_or_default();
+        for (parent_fid, iframe_slot, generation, slot_resolved, sandbox_attr) in
+            matching_agent_slots
+        {
+            let effective_url = if !effective_base_url.contains('#')
+                && let Some(frag_idx) = slot_resolved.find('#')
+            {
+                format!("{effective_base_url}{}", &slot_resolved[frag_idx..])
+            } else {
+                effective_base_url.to_owned()
+            };
+            let (opaque_origin, allow_scripts) =
+                crate::js::parse_iframe_sandbox_flags(sandbox_attr.as_deref());
+            let child_dom = parse_html_chunked(html);
+            super::agent_routing::finalize_nested_agent_iframe(
+                frame,
+                parent_fid,
+                iframe_slot,
+                generation,
+                &effective_url,
+                child_dom,
+                opaque_origin,
+                allow_scripts,
+                limits,
+                &fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
+            );
+        }
+        let after_ls = self
+            .local_storage_by_origin
+            .get(&top_key)
+            .cloned()
+            .unwrap_or_default();
+        diff_local_storage(&before_ls, &after_ls)
     }
 
     pub(super) fn try_finalize_pending_iframes(
@@ -620,108 +573,7 @@ impl CoreRenderer {
         let fetch_cache = Arc::clone(&self.fetch_cache);
 
         for iframe_slot in ready_slots {
-            let Some(pending) = frame.pending_iframes.remove(&iframe_slot) else {
-                continue;
-            };
-            let still_live = frame
-                .dom
-                .get_checked(iframe_slot, pending.generation)
-                .is_some()
-                && frame.dom.is_connected(iframe_slot);
-            if !still_live {
-                frame.child_frames.remove(&iframe_slot);
-                continue;
-            }
-            let iframe_url = pending.resolved_url.clone();
-            let (mut classic_scripts, module_entries) =
-                collect_iframe_scripts(frame, &iframe_url, pending.pending_script_order);
-            let (opaque_origin, allow_scripts) = frame
-                .child_frames
-                .get(&iframe_slot)
-                .map_or((false, true), |c| (c.opaque_origin, c.allow_scripts));
-            if let Some(child) = frame.child_frames.get_mut(&iframe_slot) {
-                child.loaded = true;
-                child.url = pending.resolved_url;
-            }
-            if super::agent_routing::finalize_cross_origin_iframe(
-                frame,
-                iframe_slot,
-                pending.generation,
-                &iframe_url,
-                opaque_origin,
-                allow_scripts,
-                classic_scripts.clone(),
-                module_entries.clone(),
-                limits,
-                &fetch_cache,
-                Arc::clone(&pending.import_map),
-                &mut self.local_storage_by_origin,
-                &mut self.pending_fetch_meta,
-            )
-            .is_some()
-            {
-                continue;
-            }
-            let epoch = frame.document_epoch;
-            let raf_mode = frame.js_raf_mode;
-            let farbling_seed = frame.js_farbling_seed;
-            let module_sources = Arc::clone(&frame.module_sources);
-            let local_storage = self
-                .local_storage_by_origin
-                .entry(top_key.clone())
-                .or_default();
-            let turn_state = TurnState {
-                dom: std::mem::take(&mut frame.dom),
-                local_storage: std::mem::take(local_storage),
-                session_storage: std::mem::take(&mut frame.session_storage),
-                child_frames: std::mem::take(&mut frame.child_frames),
-                frame_tree: std::mem::take(&mut frame.frame_tree),
-            };
-            let actor = frame
-                .js_actor
-                .get_or_insert_with(|| JsRealmActor::new(epoch));
-            if classic_scripts.len() > 1 {
-                let combined = classic_scripts.join("\n;\n");
-                classic_scripts = vec![combined];
-            }
-            let (returned, outcome, err) = actor.run_child_iframe(
-                turn_state,
-                iframe_slot,
-                pending.generation,
-                classic_scripts,
-                module_entries,
-                limits,
-                Some(frame.url.clone()),
-                Arc::clone(&fetch_cache),
-                module_sources,
-                pending.import_map,
-                raf_mode,
-                farbling_seed,
-            );
-            frame.dom = returned.dom;
-            *local_storage = returned.local_storage;
-            frame.session_storage = returned.session_storage;
-            frame.child_frames = returned.child_frames;
-            frame.frame_tree = returned.frame_tree;
-            if let Some(error) = err {
-                frame.last_script_error = Some(error.to_string());
-            }
-            apply_turn_side_effects(frame, &outcome);
-            append_pending_fetch_hints(
-                &mut frame.pending_tick_subresources,
-                &outcome.pending_fetches,
-            );
-            let default_origin = normalized_origin(&frame.url);
-            for pf in &outcome.pending_fetches {
-                let req_origin = pf
-                    .request_origin
-                    .clone()
-                    .unwrap_or_else(|| default_origin.clone());
-                self.pending_fetch_meta.insert(
-                    pf.request_id,
-                    (pf.cache_mode, pf.headers.clone(), req_origin),
-                );
-            }
+            self.finalize_one_pending_iframe(frame_id, iframe_slot, &top_key, limits, &fetch_cache);
         }
         let after_storage = self
             .local_storage_by_origin
@@ -730,6 +582,146 @@ impl CoreRenderer {
             .unwrap_or_default();
         diff_local_storage(&before_storage, &after_storage)
     }
+
+    fn finalize_one_pending_iframe(
+        &mut self,
+        frame_id: u64,
+        iframe_slot: u32,
+        top_key: &(String, String),
+        limits: crate::js::JsLimits,
+        fetch_cache: &Arc<crate::js::FetchCacheMap>,
+    ) {
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        let Some(pending) = frame.pending_iframes.remove(&iframe_slot) else {
+            return;
+        };
+        let still_live = frame
+            .dom
+            .get_checked(iframe_slot, pending.generation)
+            .is_some()
+            && frame.dom.is_connected(iframe_slot);
+        if !still_live {
+            frame.child_frames.remove(&iframe_slot);
+            return;
+        }
+        let iframe_url = pending.resolved_url.clone();
+        let (classic_scripts, module_entries) =
+            collect_iframe_scripts(frame, &iframe_url, pending.pending_script_order);
+        let (opaque_origin, allow_scripts) = frame
+            .child_frames
+            .get(&iframe_slot)
+            .map_or((false, true), |c| (c.opaque_origin, c.allow_scripts));
+        if let Some(child) = frame.child_frames.get_mut(&iframe_slot) {
+            child.loaded = true;
+            child.url = pending.resolved_url;
+        }
+        if super::agent_routing::finalize_cross_origin_iframe(
+            frame,
+            iframe_slot,
+            pending.generation,
+            &iframe_url,
+            opaque_origin,
+            allow_scripts,
+            classic_scripts.clone(),
+            module_entries.clone(),
+            limits,
+            fetch_cache,
+            Arc::clone(&pending.import_map),
+            &mut self.local_storage_by_origin,
+            &mut self.pending_fetch_meta,
+        )
+        .is_some()
+        {
+            return;
+        }
+        let local_storage = self
+            .local_storage_by_origin
+            .entry(top_key.clone())
+            .or_default();
+        let outcome = run_same_origin_iframe_turn(
+            frame,
+            local_storage,
+            iframe_slot,
+            pending.generation,
+            classic_scripts,
+            module_entries,
+            limits,
+            fetch_cache,
+            pending.import_map,
+        );
+        let default_origin = normalized_origin(&frame.url);
+        for pf in &outcome.pending_fetches {
+            let req_origin = pf
+                .request_origin
+                .clone()
+                .unwrap_or_else(|| default_origin.clone());
+            self.pending_fetch_meta.insert(
+                pf.request_id,
+                (pf.cache_mode, pf.headers.clone(), req_origin),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_same_origin_iframe_turn(
+    frame: &mut super::frame_state::FrameState,
+    local_storage: &mut std::collections::HashMap<String, String>,
+    iframe_slot: u32,
+    generation: u32,
+    mut classic_scripts: Vec<String>,
+    module_entries: Vec<(String, String)>,
+    limits: crate::js::JsLimits,
+    fetch_cache: &Arc<crate::js::FetchCacheMap>,
+    import_map: Arc<crate::js::ImportMap>,
+) -> crate::js::JsRunOutcome {
+    let epoch = frame.document_epoch;
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let module_sources = Arc::clone(&frame.module_sources);
+    let turn_state = TurnState {
+        dom: std::mem::take(&mut frame.dom),
+        local_storage: std::mem::take(local_storage),
+        session_storage: std::mem::take(&mut frame.session_storage),
+        child_frames: std::mem::take(&mut frame.child_frames),
+        frame_tree: std::mem::take(&mut frame.frame_tree),
+    };
+    let actor = frame
+        .js_actor
+        .get_or_insert_with(|| JsRealmActor::new(epoch));
+    if classic_scripts.len() > 1 {
+        classic_scripts = vec![classic_scripts.join("\n;\n")];
+    }
+    let (returned, outcome, err) = actor.run_child_iframe(
+        turn_state,
+        iframe_slot,
+        generation,
+        classic_scripts,
+        module_entries,
+        limits,
+        Some(frame.url.clone()),
+        Arc::clone(fetch_cache),
+        module_sources,
+        import_map,
+        raf_mode,
+        farbling_seed,
+    );
+    frame.dom = returned.dom;
+    *local_storage = returned.local_storage;
+    frame.session_storage = returned.session_storage;
+    frame.child_frames = returned.child_frames;
+    frame.frame_tree = returned.frame_tree;
+    if let Some(error) = err {
+        frame.last_script_error = Some(error.to_string());
+    }
+    apply_turn_side_effects(frame, &outcome);
+    append_pending_fetch_hints(
+        &mut frame.pending_tick_subresources,
+        &outcome.pending_fetches,
+    );
+    outcome
 }
 
 /// Resolve `raw` against `base_url` if possible, falling back to `raw`.
@@ -1089,6 +1081,32 @@ mod tests {
         }
     }
 
+    fn push_doc_subresource(
+        renderer: &mut CoreRenderer,
+        stream_id: u64,
+        frame_id: u64,
+        url: &str,
+        html: &str,
+        seed_json: Option<String>,
+    ) -> RendererToHost {
+        let mut headers = vec![
+            ("x-axp-kind".to_owned(), "document".to_owned()),
+            ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+            ("x-axp-url".to_owned(), url.to_owned()),
+            ("content-type".to_owned(), "text/html".to_owned()),
+        ];
+        if let Some(seed) = seed_json {
+            headers.push(("x-axp-child-storage".to_owned(), seed));
+        }
+        let _ = renderer.handle_command_sync(axp_browser_ipc::HostToRenderer::SubresourceHeaders {
+            stream_id,
+            status: 200,
+            headers,
+            total_len: Some(html.len() as u64),
+        });
+        renderer.handle_subresource_chunk(stream_id, 0, html.as_bytes().to_vec(), true)
+    }
+
     #[test]
     fn cross_origin_iframe_local_storage_is_double_keyed_and_emits_child_writes() {
         let mut renderer = CoreRenderer::new();
@@ -1103,47 +1121,6 @@ mod tests {
                 parent.postMessage(String(localStorage.getItem('cid')), '*');
             </script>
         </body></html>"#;
-
-        let RendererToHost::Navigated { frame_id: f_a, .. } = renderer
-            .open_url(1, "https://top-a.example/", Some(top_html), Vec::new())
-            .expect("open top-a")
-        else {
-            panic!("expected Navigated");
-        };
-        let _ = renderer.handle_command_sync(axp_browser_ipc::HostToRenderer::SubresourceHeaders {
-            stream_id: 1,
-            status: 200,
-            headers: vec![
-                ("x-axp-kind".to_owned(), "document".to_owned()),
-                ("x-axp-frame-id".to_owned(), f_a.to_string()),
-                (
-                    "x-axp-url".to_owned(),
-                    "https://child.example/frame.html".to_owned(),
-                ),
-                ("content-type".to_owned(), "text/html".to_owned()),
-            ],
-            total_len: Some(child_write_html.len() as u64),
-        });
-        let ack_a =
-            renderer.handle_subresource_chunk(1, 0, child_write_html.as_bytes().to_vec(), true);
-        match ack_a {
-            RendererToHost::SubresourceAck {
-                child_storage_writes,
-                ..
-            } => {
-                assert_eq!(
-                    child_storage_writes,
-                    vec![(
-                        "https://child.example".to_owned(),
-                        "cid".to_owned(),
-                        Some("from-a".to_owned())
-                    )]
-                );
-            }
-            other => panic!("expected SubresourceAck, got {other:?}"),
-        }
-
-        // Embedding the same child origin under top-b must see a separate partition.
         let top_b_html = r#"<!doctype html><html><body>
             <div id="msg">none</div>
             <script>
@@ -1153,39 +1130,59 @@ mod tests {
             </script>
             <iframe src="https://child.example/frame.html"></iframe>
         </body></html>"#;
+
+        let RendererToHost::Navigated { frame_id: f_a, .. } = renderer
+            .open_url(1, "https://top-a.example/", Some(top_html), Vec::new())
+            .expect("open top-a")
+        else {
+            panic!("expected Navigated");
+        };
+        let ack_a = push_doc_subresource(
+            &mut renderer,
+            1,
+            f_a,
+            "https://child.example/frame.html",
+            child_write_html,
+            None,
+        );
+        match ack_a {
+            RendererToHost::SubresourceAck {
+                child_storage_writes,
+                ..
+            } => assert_eq!(
+                child_storage_writes,
+                vec![(
+                    "https://child.example".to_owned(),
+                    "cid".to_owned(),
+                    Some("from-a".to_owned())
+                )]
+            ),
+            other => panic!("expected SubresourceAck, got {other:?}"),
+        }
+
         let RendererToHost::Navigated { frame_id: f_b, .. } = renderer
             .open_url(2, "https://top-b.example/", Some(top_b_html), Vec::new())
             .expect("open top-b")
         else {
             panic!("expected Navigated");
         };
-        let _ = renderer.handle_command_sync(axp_browser_ipc::HostToRenderer::SubresourceHeaders {
-            stream_id: 2,
-            status: 200,
-            headers: vec![
-                ("x-axp-kind".to_owned(), "document".to_owned()),
-                ("x-axp-frame-id".to_owned(), f_b.to_string()),
-                (
-                    "x-axp-url".to_owned(),
-                    "https://child.example/frame.html".to_owned(),
-                ),
-                ("content-type".to_owned(), "text/html".to_owned()),
-            ],
-            total_len: Some(child_read_html.len() as u64),
-        });
-        let _ = renderer.handle_subresource_chunk(2, 0, child_read_html.as_bytes().to_vec(), true);
-        match renderer
+        let _ = push_doc_subresource(
+            &mut renderer,
+            2,
+            f_b,
+            "https://child.example/frame.html",
+            child_read_html,
+            None,
+        );
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
             .query_selector_text(f_b, "#msg")
             .expect("query #msg")
-        {
-            RendererToHost::QuerySelectorTextResult { found, text } => {
-                assert!(found);
-                assert_eq!(text.as_deref(), Some("null"));
-            }
-            other => panic!("unexpected query result: {other:?}"),
-        }
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("null"));
 
-        // Reloading top-b with x-axp-child-storage seeds the child agent from disk.
         let RendererToHost::Navigated { frame_id: f_b2, .. } = renderer
             .open_url(3, "https://top-b.example/", Some(top_b_html), Vec::new())
             .expect("open top-b reload")
@@ -1194,31 +1191,21 @@ mod tests {
         };
         let seed_json =
             serde_json::to_string(&vec![("cid", "seeded-from-disk")]).expect("serialize seed");
-        let _ = renderer.handle_command_sync(axp_browser_ipc::HostToRenderer::SubresourceHeaders {
-            stream_id: 3,
-            status: 200,
-            headers: vec![
-                ("x-axp-kind".to_owned(), "document".to_owned()),
-                ("x-axp-frame-id".to_owned(), f_b2.to_string()),
-                (
-                    "x-axp-url".to_owned(),
-                    "https://child.example/frame.html".to_owned(),
-                ),
-                ("x-axp-child-storage".to_owned(), seed_json),
-                ("content-type".to_owned(), "text/html".to_owned()),
-            ],
-            total_len: Some(child_read_html.len() as u64),
-        });
-        let _ = renderer.handle_subresource_chunk(3, 0, child_read_html.as_bytes().to_vec(), true);
-        match renderer
+        let _ = push_doc_subresource(
+            &mut renderer,
+            3,
+            f_b2,
+            "https://child.example/frame.html",
+            child_read_html,
+            Some(seed_json),
+        );
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
             .query_selector_text(f_b2, "#msg")
             .expect("query #msg reloaded")
-        {
-            RendererToHost::QuerySelectorTextResult { found, text } => {
-                assert!(found);
-                assert_eq!(text.as_deref(), Some("seeded-from-disk"));
-            }
-            other => panic!("unexpected query result: {other:?}"),
-        }
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("seeded-from-disk"));
     }
 }

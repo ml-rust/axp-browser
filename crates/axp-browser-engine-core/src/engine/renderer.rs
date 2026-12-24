@@ -2294,7 +2294,7 @@ mod tests {
             renderer
                 .local_storage_by_origin
                 .get(&(
-                    "https://app.example.test".to_owned(),
+                    "https://example.test".to_owned(),
                     "https://app.example.test".to_owned(),
                 ))
                 .is_some_and(HashMap::is_empty)
