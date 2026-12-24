@@ -3402,98 +3402,7 @@ setTimeout(function(){
         srv.abort();
     }
 
-    async fn spawn_regression_servers() -> (
-        String,
-        String,
-        tokio::task::JoinHandle<()>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind a");
-        let port_a = listener_a.local_addr().expect("addr a").port();
-        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind b");
-        let port_b = listener_b.local_addr().expect("addr b").port();
-        let origin_a = format!("http://127.0.0.1:{port_a}");
-        let origin_b = format!("http://127.0.0.1:{port_b}");
-
-        let ob = origin_b.clone();
-        let oa_for_a = origin_a.clone();
-        let srv_a = tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener_a.accept().await else {
-                    break;
-                };
-                let ob = ob.clone();
-                let oa = oa_for_a.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    let origin_hdr = req
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.trim().eq_ignore_ascii_case("origin").then(|| v.trim())
-                        })
-                        .unwrap_or("none")
-                        .to_owned();
-                    let p_base = path.split('?').next().unwrap_or(path);
-                    if p_base == "/slow_req" {
-                        tokio::time::sleep(Duration::from_millis(2000)).await;
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow";
-                        let _ = s.write_all(resp.as_bytes()).await;
-                        return;
-                    }
-                    if p_base == "/redir_to_b" {
-                        let resp = format!(
-                            "HTTP/1.1 302 Found\r\nLocation: {ob}/redir_target.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = s.write_all(resp.as_bytes()).await;
-                        return;
-                    }
-                    let (status, ct, body) = match p_base {
-                        "/echo_origin" => ("200 OK", "text/plain", origin_hdr),
-                        "/xorig_parent.html" => (
-                            "200 OK",
-                            "text/html",
-                            format!(
-                                r#"<!doctype html><body><iframe id="f" src="{ob}/xorig_child.html"></iframe><script>
-window.parentSecret = 'top-secret';
-function finish(msg){{ var p=document.createElement('div'); p.id='done'; p.textContent=msg; document.body.appendChild(p); }}
-window.addEventListener('message', function(e){{
-  var r = [];
-  r.push('child=' + e.data);
-  var f = document.getElementById('f');
-  var cw = f.contentWindow;
-  var f0 = window.frames[0];
-  var es = e.source;
-  r.push('cdNull=' + (f.contentDocument === null));
-  r.push('len=' + window.length);
-  r.push('closed=' + (cw.closed === false));
-  r.push('hasAllowed=' + (typeof cw.postMessage === 'function' && typeof cw.close === 'function' && typeof cw.focus === 'function' && typeof cw.blur === 'function' && cw.opener !== undefined && cw.parent !== undefined && cw.self !== undefined && cw.top !== undefined && cw.window !== undefined && cw.frames !== undefined && typeof cw.location.replace === 'function'));
-  function isSec(fn){{ try{{ fn(); return false; }}catch(err){{ return err && err.name === 'SecurityError'; }} }}
-  r.push('pSecCw=' + isSec(function(){{ return cw.secret; }}));
-  r.push('pSecF0=' + isSec(function(){{ return f0.document; }}));
-  r.push('pSecEs=' + isSec(function(){{ return es.secret; }}));
-  r.push('pSecLoc=' + isSec(function(){{ return cw.location.pathname; }}));
-  finish(r.join('|'));
-}});
-</script></body>"#
-                            ),
-                        ),
-                        "/redir_parent.html" => (
-                            "200 OK",
-                            "text/html",
-                            r#"<!doctype html><body><iframe id="f" src="/redir_to_b"></iframe><script>
+    const REDIR_PARENT_HTML: &str = r#"<!doctype html><body><iframe id="f" src="/redir_to_b"></iframe><script>
 window.parentSecret = 'no-peek';
 window.addEventListener('message', function(e){
   var f = document.getElementById('f');
@@ -3503,35 +3412,9 @@ window.addEventListener('message', function(e){
   p.textContent = e.data + '|cdNull=' + cdNull;
   document.body.appendChild(p);
 });
-</script></body>"#
-                                .to_owned(),
-                        ),
-                        "/sb_parent.html" => (
-                            "200 OK",
-                            "text/html",
-                            format!(
-                                r#"<!doctype html><body>
-<iframe id="sb1" sandbox="allow-scripts" src="{oa}/sb_scripts.html"></iframe>
-<iframe id="sb2" sandbox="" src="{oa}/sb_noscripts.html"></iframe>
-<script>
-window.parentSecret = 'sb-secret';
-window.noscriptRan = false;
-window.addEventListener('message', function(e){{
-  if (e.data === 'NO_SCRIPTS_RAN') {{ window.noscriptRan = true; return; }}
-  setTimeout(function(){{
-    var p = document.createElement('div');
-    p.id = 'done';
-    p.textContent = 'evOrigin=' + e.origin + '|' + e.data + '|noscript=' + window.noscriptRan;
-    document.body.appendChild(p);
-  }}, 120);
-}});
-</script></body>"#
-                            ),
-                        ),
-                        "/sb_scripts.html" => (
-                            "200 OK",
-                            "text/html",
-                            r#"<!doctype html><body><script>
+</script></body>"#;
+
+    const SB_SCRIPTS_HTML: &str = r#"<!doctype html><body><script>
 (async function(){
   function isSec(fn){ try{ fn(); return false; }catch(e){ return e && e.name === 'SecurityError'; } }
   var pBlocked = isSec(function(){ return window.parent.parentSecret; });
@@ -3539,19 +3422,11 @@ window.addEventListener('message', function(e){{
   var fetched = await fetch('/echo_origin').then(function(r){ return r.text(); }).catch(function(e){ return 'ERR:' + e; });
   window.parent.postMessage('locOrigin=' + location.origin + '|pBlk=' + pBlocked + '|lsBlk=' + lsBlocked + '|hdr=' + fetched, '*');
 })();
-</script></body>"#
-                                .to_owned(),
-                        ),
-                        "/sb_noscripts.html" => (
-                            "200 OK",
-                            "text/html",
-                            r#"<!doctype html><body><script>window.parent.postMessage('NO_SCRIPTS_RAN', '*');</script></body>"#
-                                .to_owned(),
-                        ),
-                        "/srcdoc_parent.html" => (
-                            "200 OK",
-                            "text/html",
-                            r#"<!doctype html><body>
+</script></body>"#;
+
+    const SB_NOSCRIPTS_HTML: &str = r#"<!doctype html><body><script>window.parent.postMessage('NO_SCRIPTS_RAN', '*');</script></body>"#;
+
+    const SRCDOC_PARENT_HTML: &str = r#"<!doctype html><body>
 <iframe id="sd" srcdoc="<!doctype html><body><script>(async function(){var t=await fetch('/echo_origin').then(function(r){return r.text();}); window.parent.postMessage('sd='+location.origin+'|'+t, '*');})();</script></body>"></iframe>
 <iframe id="ab" src="about:blank"></iframe>
 <script>
@@ -3575,32 +3450,9 @@ var ad = document.getElementById('ab').contentDocument;
 ad.open();
 ad.write("<!doctype html><body><script>(async function(){var t=await fetch('/echo_origin').then(function(r){return r.text();}); window.parent.postMessage('ab='+t, '*');})();<\/script></body>");
 ad.close();
-</script></body>"#
-                                .to_owned(),
-                        ),
-                        "/limits_parent.html" => (
-                            "200 OK",
-                            "text/html",
-                            format!(
-                                r#"<!doctype html><body><script>
-(function(){{
-  for (var i = 0; i < 64; i++) {{ fetch('/slow_req?i=' + i).catch(function(){{}}); }}
-  var t0 = Date.now();
-  fetch('{ob}/fast_req').then(function(r){{ return r.text(); }}).then(function(t){{
-    var dt = Date.now() - t0;
-    var p = document.createElement('div');
-    p.id = 'done';
-    p.textContent = t + '|fast=' + (dt < 500);
-    document.body.appendChild(p);
-  }});
-}})();
-</script></body>"#
-                            ),
-                        ),
-                        "/pm_parent.html" => (
-                            "200 OK",
-                            "text/html",
-                            r#"<!doctype html><body><iframe id="c" srcdoc="<!doctype html><body><script>
+</script></body>"#;
+
+    const PM_PARENT_HTML: &str = r#"<!doctype html><body><iframe id="c" srcdoc="<!doctype html><body><script>
 window.addEventListener('message', function(e){
   var d = e.data;
   if (d && d.kind === 'clone') { window.parent.postMessage({kind:'ackClone', v:d.v}, '*'); }
@@ -3635,46 +3487,9 @@ window.addEventListener('message', function(e){
     document.body.appendChild(p);
   }
 });
-</script></body>"#
-                                .to_owned(),
-                        ),
-                        _ => ("404 Not Found", "text/plain", "nf".to_owned()),
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
-                    let _ = s.shutdown().await;
-                });
-            }
-        });
+</script></body>"#;
 
-        let oa_for_b = origin_a.clone();
-        let ob_for_b = origin_b.clone();
-        let srv_b = tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener_b.accept().await else {
-                    break;
-                };
-                let oa = oa_for_b.clone();
-                let ob = ob_for_b.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    let p_base = path.split('?').next().unwrap_or(path);
-                    let (status, ct, body) = match p_base {
-                        "/fast_req" => ("200 OK", "text/plain", "fast-ok".to_owned()),
-                        "/xorig_child.html" => (
-                            "200 OK",
-                            "text/html",
-                            r#"<!doctype html><body><script>
+    const XORIG_CHILD_HTML: &str = r#"<!doctype html><body><script>
 window.secret = 'child-secret';
 function isSec(fn){ try{ fn(); return false; }catch(err){ return err && err.name === 'SecurityError'; } }
 var out = [];
@@ -3684,14 +3499,77 @@ out.push('cSecP=' + isSec(function(){ return window.parent.parentSecret; }));
 out.push('cSecTop=' + isSec(function(){ return window.top.document; }));
 out.push('cSecPP=' + isSec(function(){ return window.parent.parent.parentSecret; }));
 window.parent.postMessage(out.join(','), '*');
+</script></body>"#;
+
+    fn regression_xorig_parent_html(ob: &str) -> String {
+        format!(
+            r#"<!doctype html><body><iframe id="f" src="{ob}/xorig_child.html"></iframe><script>
+window.parentSecret = 'top-secret';
+function finish(msg){{ var p=document.createElement('div'); p.id='done'; p.textContent=msg; document.body.appendChild(p); }}
+window.addEventListener('message', function(e){{
+  var r = [];
+  r.push('child=' + e.data);
+  var f = document.getElementById('f');
+  var cw = f.contentWindow;
+  var f0 = window.frames[0];
+  var es = e.source;
+  r.push('cdNull=' + (f.contentDocument === null));
+  r.push('len=' + window.length);
+  r.push('closed=' + (cw.closed === false));
+  r.push('hasAllowed=' + (typeof cw.postMessage === 'function' && typeof cw.close === 'function' && typeof cw.focus === 'function' && typeof cw.blur === 'function' && cw.opener !== undefined && cw.parent !== undefined && cw.self !== undefined && cw.top !== undefined && cw.window !== undefined && cw.frames !== undefined && typeof cw.location.replace === 'function'));
+  function isSec(fn){{ try{{ fn(); return false; }}catch(err){{ return err && err.name === 'SecurityError'; }} }}
+  r.push('pSecCw=' + isSec(function(){{ return cw.secret; }}));
+  r.push('pSecF0=' + isSec(function(){{ return f0.document; }}));
+  r.push('pSecEs=' + isSec(function(){{ return es.secret; }}));
+  r.push('pSecLoc=' + isSec(function(){{ return cw.location.pathname; }}));
+  finish(r.join('|'));
+}});
 </script></body>"#
-                                .to_owned(),
-                        ),
-                        "/redir_target.html" => (
-                            "200 OK",
-                            "text/html",
-                            format!(
-                                r#"<!doctype html><body><script>
+        )
+    }
+
+    fn regression_sb_parent_html(oa: &str) -> String {
+        format!(
+            r#"<!doctype html><body>
+<iframe id="sb1" sandbox="allow-scripts" src="{oa}/sb_scripts.html"></iframe>
+<iframe id="sb2" sandbox="" src="{oa}/sb_noscripts.html"></iframe>
+<script>
+window.parentSecret = 'sb-secret';
+window.noscriptRan = false;
+window.addEventListener('message', function(e){{
+  if (e.data === 'NO_SCRIPTS_RAN') {{ window.noscriptRan = true; return; }}
+  setTimeout(function(){{
+    var p = document.createElement('div');
+    p.id = 'done';
+    p.textContent = 'evOrigin=' + e.origin + '|' + e.data + '|noscript=' + window.noscriptRan;
+    document.body.appendChild(p);
+  }}, 120);
+}});
+</script></body>"#
+        )
+    }
+
+    fn regression_limits_parent_html(ob: &str) -> String {
+        format!(
+            r#"<!doctype html><body><script>
+(function(){{
+  for (var i = 0; i < 64; i++) {{ fetch('/slow_req?i=' + i).catch(function(){{}}); }}
+  var t0 = Date.now();
+  fetch('{ob}/fast_req').then(function(r){{ return r.text(); }}).then(function(t){{
+    var dt = Date.now() - t0;
+    var p = document.createElement('div');
+    p.id = 'done';
+    p.textContent = t + '|fast=' + (dt < 500);
+    document.body.appendChild(p);
+  }});
+}})();
+</script></body>"#
+        )
+    }
+
+    fn regression_redir_target_html(oa: &str, ob: &str) -> String {
+        format!(
+            r#"<!doctype html><body><script>
 (async function(){{
   var sec = false;
   try {{ window.parent.parentSecret; }} catch(e) {{ sec = e && e.name === 'SecurityError'; }}
@@ -3701,17 +3579,139 @@ window.parent.postMessage(out.join(','), '*');
   window.parent.postMessage('okHref=' + okHref + '|okOrig=' + okOrig + '|sec=' + sec + '|hdr=' + (hdr === '{ob}'), '*');
 }})();
 </script></body>"#
-                            ),
-                        ),
-                        _ => ("404 Not Found", "text/plain", "nf".to_owned()),
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
-                    let _ = s.shutdown().await;
-                });
+        )
+    }
+
+    fn parse_regression_request(req: &str) -> (&str, String) {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let origin_hdr = req
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("origin").then(|| v.trim())
+            })
+            .unwrap_or("none")
+            .to_owned();
+        let p_base = path.split('?').next().unwrap_or(path);
+        (p_base, origin_hdr)
+    }
+
+    fn regression_server_a_route(
+        p_base: &str,
+        origin_hdr: String,
+        oa: &str,
+        ob: &str,
+    ) -> (&'static str, &'static str, String) {
+        match p_base {
+            "/echo_origin" => ("200 OK", "text/plain", origin_hdr),
+            "/xorig_parent.html" => ("200 OK", "text/html", regression_xorig_parent_html(ob)),
+            "/redir_parent.html" => ("200 OK", "text/html", REDIR_PARENT_HTML.to_owned()),
+            "/sb_parent.html" => ("200 OK", "text/html", regression_sb_parent_html(oa)),
+            "/sb_scripts.html" => ("200 OK", "text/html", SB_SCRIPTS_HTML.to_owned()),
+            "/sb_noscripts.html" => ("200 OK", "text/html", SB_NOSCRIPTS_HTML.to_owned()),
+            "/srcdoc_parent.html" => ("200 OK", "text/html", SRCDOC_PARENT_HTML.to_owned()),
+            "/limits_parent.html" => ("200 OK", "text/html", regression_limits_parent_html(ob)),
+            "/pm_parent.html" => ("200 OK", "text/html", PM_PARENT_HTML.to_owned()),
+            _ => ("404 Not Found", "text/plain", "nf".to_owned()),
+        }
+    }
+
+    fn regression_server_b_route(
+        p_base: &str,
+        oa: &str,
+        ob: &str,
+    ) -> (&'static str, &'static str, String) {
+        match p_base {
+            "/fast_req" => ("200 OK", "text/plain", "fast-ok".to_owned()),
+            "/xorig_child.html" => ("200 OK", "text/html", XORIG_CHILD_HTML.to_owned()),
+            "/redir_target.html" => ("200 OK", "text/html", regression_redir_target_html(oa, ob)),
+            _ => ("404 Not Found", "text/plain", "nf".to_owned()),
+        }
+    }
+
+    async fn serve_regression_a(mut s: tokio::net::TcpStream, oa: String, ob: String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).await.unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let (p_base, origin_hdr) = parse_regression_request(&req);
+        if p_base == "/slow_req" {
+            tokio::time::sleep(Duration::from_millis(2000)).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow";
+            let _ = s.write_all(resp.as_bytes()).await;
+            return;
+        }
+        if p_base == "/redir_to_b" {
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {ob}/redir_target.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            return;
+        }
+        let (status, ct, body) = regression_server_a_route(p_base, origin_hdr, &oa, &ob);
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = s.write_all(resp.as_bytes()).await;
+        let _ = s.shutdown().await;
+    }
+
+    async fn serve_regression_b(mut s: tokio::net::TcpStream, oa: String, ob: String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).await.unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let (p_base, _origin_hdr) = parse_regression_request(&req);
+        let (status, ct, body) = regression_server_b_route(p_base, &oa, &ob);
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = s.write_all(resp.as_bytes()).await;
+        let _ = s.shutdown().await;
+    }
+
+    async fn spawn_regression_servers() -> (
+        String,
+        String,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a");
+        let port_a = listener_a.local_addr().expect("addr a").port();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind b");
+        let port_b = listener_b.local_addr().expect("addr b").port();
+        let origin_a = format!("http://127.0.0.1:{port_a}");
+        let origin_b = format!("http://127.0.0.1:{port_b}");
+
+        let ob_for_a = origin_b.clone();
+        let oa_for_a = origin_a.clone();
+        let srv_a = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener_a.accept().await else {
+                    break;
+                };
+                tokio::spawn(serve_regression_a(s, oa_for_a.clone(), ob_for_a.clone()));
+            }
+        });
+
+        let oa_for_b = origin_a.clone();
+        let ob_for_b = origin_b.clone();
+        let srv_b = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener_b.accept().await else {
+                    break;
+                };
+                tokio::spawn(serve_regression_b(s, oa_for_b.clone(), ob_for_b.clone()));
             }
         });
 

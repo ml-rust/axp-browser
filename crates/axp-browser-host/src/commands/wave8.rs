@@ -25,6 +25,7 @@ pub(crate) const AI_URI: &str = "state://browser/ai";
 /// Canonical state URI exposing live crash store and action receipt recovery status.
 pub(crate) const RECOVERY_URI: &str = "state://browser/recovery";
 
+#[cfg(feature = "ai")]
 const DEFAULT_AI_MAX_TOKENS: u32 = 256;
 const AI_APPROVAL_QUEUE_KEY: &str = "ai.approval_queue";
 
