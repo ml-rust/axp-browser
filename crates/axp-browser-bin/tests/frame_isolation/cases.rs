@@ -1123,3 +1123,130 @@ function fin(){clearInterval(iv);D(P_o.join('\n')+'\npongs='+P_pong.join()+' por
     srv_a.abort();
     srv_b.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_t_heap_256m_and_oom_script_error() {
+    let heap_html = r#"<!doctype html><body><script>
+function D(x){var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p)}
+var mode=location.search.slice(1),keep=[],n=0,err='none';
+setTimeout(function(){try{for(var i=0;i<40;i++){var a=[];for(var j=0;j<20000;j++)a.push(mode=='str'?('row '+i+' '+j+' lorem ipsum dolor sit amet consectetur'):{id:j,name:'n'+j,v:j*1.5,next:null,tags:[i]});keep.push(a);n=i+1}}catch(e){err=String(e)}},0);
+setTimeout(function(){D('rows='+n*20000+' err='+err)},500);
+</script></body>"#;
+    let oom_html = r#"<!doctype html><body><script>
+var keep=[];
+setTimeout(function(){
+  for(var i=0;i<5000;i++){
+    keep.push('x'.repeat(256*1024) + i);
+  }
+},0);
+setTimeout(function(){
+  var p=document.createElement('div');p.id='done';p.textContent='after='+keep.length;document.body.appendChild(p);
+},120);
+</script></body>"#;
+    let (origin, _port, srv) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        let body = match p {
+            "/t_heap.html" => heap_html.to_owned(),
+            "/oom.html" => oom_html.to_owned(),
+            _ => "nf".to_owned(),
+        };
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    // 1. 256 MiB heap limit completes all 800,000 objects in bench-url without OOM.
+    let heap_report = axp_browser_bin::bench_url_async(axp_browser_bin::BenchUrlOptions {
+        url: format!("{origin}/t_heap.html?obj"),
+        click: None,
+        wait_for: Some("#done".to_owned()),
+        numeric: false,
+        timeout_secs: 30,
+        allow_loopback: true,
+        proxy: None,
+        browser_headers: false,
+    })
+    .await
+    .expect("bench-url t_heap.html?obj");
+    assert_eq!(
+        heap_report.result.as_deref(),
+        Some("rows=800000 err=none"),
+        "t_heap.html?obj must allocate 800,000 objects under 256 MiB limit: {heap_report:?}"
+    );
+    assert_eq!(heap_report.last_script_error, None);
+
+    // 2. OOM inside setTimeout is reported as last_script_error in bench-url.
+    let oom_report = axp_browser_bin::bench_url_async(axp_browser_bin::BenchUrlOptions {
+        url: format!("{origin}/oom.html"),
+        click: None,
+        wait_for: Some("#done".to_owned()),
+        numeric: false,
+        timeout_secs: 15,
+        allow_loopback: true,
+        proxy: None,
+        browser_headers: false,
+    })
+    .await
+    .expect("bench-url oom.html");
+    assert!(
+        oom_report
+            .last_script_error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("memory")),
+        "expected OOM to be reported in bench-url last_script_error, got: {oom_report:?}"
+    );
+
+    // 3. OOM inside setTimeout is also reported as last_script_error in live-loop.
+    let (host_tx, renderer_tx) = FramedTransport::pair().expect("pair");
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let _ = renderer.serve_loop(renderer_tx, "oom-live-test").await;
+    });
+    let adapter = Arc::new(
+        SocketPairAdapter::connect_loopback(host_tx, "oom-live-test")
+            .await
+            .expect("connect"),
+    );
+    let state = Arc::new(
+        BrowserServerState::with_options(adapter, BrowserServerOptions::default()).expect("state"),
+    );
+    let created = state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            1,
+            None,
+            &format!("{origin}/oom.html"),
+            &ExecOptions::default(),
+        )
+        .await
+        .expect("create_tab");
+    let fid = created.frame_id;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let loop_task = spawn_headless_live_loop(Arc::clone(&state), shutdown_rx);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut live_err = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(t) = state.adapter().tick_frame(fid, 0).await
+            && let Some(err) = t.last_script_error
+        {
+            live_err = Some(err);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let _ = shutdown_tx.send(true);
+    let _ = loop_task.await;
+    renderer_task.abort();
+    srv.abort();
+
+    assert!(
+        live_err
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("memory")),
+        "expected OOM to be reported in live-loop last_script_error, got: {live_err:?}"
+    );
+}

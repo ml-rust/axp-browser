@@ -584,6 +584,10 @@ fn invoke_timer_callback(
         store.nesting_level = prev;
     }
     if let Err(err) = res {
+        if matches!(err, ecmar::EcmaError::OutOfMemory) {
+            restore_gc_roots(vm, mark);
+            return Err(CoreEngineError::Script(err.to_string()));
+        }
         report_timer_error(vm, entry.doc_id, &err.to_string());
     }
     drain_unhandled_rejections(vm, entry.doc_id);
