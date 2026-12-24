@@ -121,6 +121,9 @@ pub enum Command {
         /// Allow fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Permit degraded sandbox mode for site processes if Landlock is unsupported.
+        #[arg(long)]
+        allow_degraded_sandbox: bool,
         /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
         #[arg(long)]
         proxy: Option<String>,
@@ -224,6 +227,9 @@ pub enum Command {
         /// Allow fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Permit degraded sandbox mode for site processes if Landlock is unsupported.
+        #[arg(long)]
+        allow_degraded_sandbox: bool,
         /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
         #[arg(long)]
         proxy: Option<String>,
@@ -269,6 +275,9 @@ pub enum Command {
         /// Allow host fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Permit degraded sandbox mode for site processes if Landlock is unsupported.
+        #[arg(long)]
+        allow_degraded_sandbox: bool,
     },
     /// Export a redacted single-page PDF 1.4 capture of a URL.
     Pdf {
@@ -493,6 +502,7 @@ fn dispatch_capture(command: Command) -> ExitCode {
             height,
             output,
             allow_loopback,
+            allow_degraded_sandbox,
             proxy,
             browser_headers,
         } => crate::screenshot::run_screenshot(
@@ -504,6 +514,7 @@ fn dispatch_capture(command: Command) -> ExitCode {
             height,
             output,
             allow_loopback,
+            allow_degraded_sandbox,
             proxy,
             browser_headers,
         ),
@@ -521,7 +532,15 @@ fn dispatch_capture(command: Command) -> ExitCode {
             width,
             height,
             allow_loopback,
-        } => run_desktop(profile, url, width, height, allow_loopback),
+            allow_degraded_sandbox,
+        } => run_desktop(
+            profile,
+            url,
+            width,
+            height,
+            allow_loopback,
+            allow_degraded_sandbox,
+        ),
         Command::Viewer {
             sideband,
             token,
@@ -548,6 +567,7 @@ fn dispatch_capture(command: Command) -> ExitCode {
             numeric,
             timeout_secs,
             allow_loopback,
+            allow_degraded_sandbox,
             proxy,
             browser_headers,
         } => crate::bench_url::run_bench_url(crate::bench_url::BenchUrlOptions {
@@ -557,6 +577,7 @@ fn dispatch_capture(command: Command) -> ExitCode {
             numeric,
             timeout_secs,
             allow_loopback,
+            allow_degraded_sandbox,
             proxy,
             browser_headers,
         }),
@@ -696,8 +717,16 @@ fn run_desktop(
     width: u32,
     height: u32,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
 ) -> ExitCode {
-    crate::desktop::run_desktop(profile, url, width, height, allow_loopback)
+    crate::desktop::run_desktop(
+        profile,
+        url,
+        width,
+        height,
+        allow_loopback,
+        allow_degraded_sandbox,
+    )
 }
 
 #[cfg(not(feature = "desktop"))]
@@ -707,6 +736,7 @@ fn run_desktop(
     _width: u32,
     _height: u32,
     _allow_loopback: bool,
+    _allow_degraded_sandbox: bool,
 ) -> ExitCode {
     eprintln!("desktop shell is disabled in this headless build; rebuild with --features desktop");
     ExitCode::from(2)
@@ -1059,6 +1089,7 @@ mod tests {
                 height: 600,
                 output: PathBuf::from("/tmp/shot.png"),
                 allow_loopback: true,
+                allow_degraded_sandbox: false,
                 proxy: Some("http://127.0.0.1:8888".to_owned()),
                 browser_headers: true,
             }
@@ -1156,6 +1187,7 @@ mod tests {
                 width: 1280,
                 height: 720,
                 allow_loopback: false,
+                allow_degraded_sandbox: false,
             }
         );
 
@@ -1180,6 +1212,7 @@ mod tests {
                 width: 1440,
                 height: 900,
                 allow_loopback: true,
+                allow_degraded_sandbox: false,
             }
         );
         Ok(())
@@ -1270,6 +1303,7 @@ mod tests {
                 numeric: false,
                 timeout_secs: 120,
                 allow_loopback: false,
+                allow_degraded_sandbox: false,
                 proxy: Some("http://127.0.0.1:8888".to_owned()),
                 browser_headers: true,
             }

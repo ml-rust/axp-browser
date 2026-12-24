@@ -70,6 +70,7 @@ pub(super) async fn run_bench_url_done(url: &str, timeout_secs: u64) -> String {
         numeric: false,
         timeout_secs,
         allow_loopback: true,
+        allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
     })

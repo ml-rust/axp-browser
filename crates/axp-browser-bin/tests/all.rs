@@ -5485,6 +5485,7 @@ async fn bench_mode_defer_script_click_and_tick_loop_updates_score() -> TestResu
         numeric: true,
         timeout_secs: 10,
         allow_loopback: true,
+        allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
     })

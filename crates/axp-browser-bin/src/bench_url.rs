@@ -52,6 +52,8 @@ pub struct BenchUrlOptions {
     pub timeout_secs: u64,
     /// Allow fetches to loopback `http://` targets.
     pub allow_loopback: bool,
+    /// Permit degraded sandbox mode for site processes if Landlock is unsupported.
+    pub allow_degraded_sandbox: bool,
     /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
     pub proxy: Option<String>,
     /// Emit standard browser `User-Agent`, `Accept`, `Accept-Language`, and `sec-ch-ua*` headers.
@@ -124,7 +126,7 @@ pub async fn bench_url_async(opts: BenchUrlOptions) -> Result<BenchUrlReport, St
                     "default",
                     cookie_jar,
                     opts.allow_loopback,
-                    false,
+                    opts.allow_degraded_sandbox,
                     opts.proxy.clone(),
                     opts.browser_headers,
                 );
@@ -496,6 +498,7 @@ mod tests {
             numeric: false,
             timeout_secs: 10,
             allow_loopback: true,
+            allow_degraded_sandbox: false,
             proxy: None,
             browser_headers: false,
         })
@@ -512,6 +515,7 @@ mod tests {
             numeric: false,
             timeout_secs: 10,
             allow_loopback: true,
+            allow_degraded_sandbox: false,
             proxy: None,
             browser_headers: false,
         })

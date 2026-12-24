@@ -86,7 +86,7 @@ pub fn run_serve_with_sideband(
         );
         return ExitCode::from(2);
     }
-    if allow_degraded_sandbox && !sandbox {
+    if allow_degraded_sandbox && multiprocess && !sandbox {
         eprintln!("axp-browser serve: --allow-degraded-sandbox requires --sandbox");
         return ExitCode::from(2);
     }
@@ -322,6 +322,7 @@ async fn serve_until_ctrl_c(
         serve_in_process(
             socket_path,
             sideband_socket,
+            allow_degraded_sandbox,
             allow_loopback,
             proxy,
             browser_headers,
@@ -339,6 +340,7 @@ async fn connect_in_process_adapter(
     host_tx: FramedTransport,
     cookie_jar: Option<Arc<std::sync::Mutex<CookieJar>>>,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
     proxy: Option<&str>,
     browser_headers: bool,
 ) -> Result<SocketPairAdapter, String> {
@@ -377,7 +379,7 @@ async fn connect_in_process_adapter(
             "default",
             Arc::new(std::sync::Mutex::new(CookieJar::new())),
             allow_loopback,
-            false,
+            allow_degraded_sandbox,
             proxy.map(str::to_owned),
             browser_headers,
         );
@@ -390,6 +392,7 @@ async fn connect_in_process_adapter(
 async fn serve_in_process(
     socket_path: PathBuf,
     sideband_socket: Option<PathBuf>,
+    allow_degraded_sandbox: bool,
     allow_loopback: bool,
     proxy: Option<String>,
     browser_headers: bool,
@@ -425,6 +428,7 @@ async fn serve_in_process(
         host_tx,
         cookie_jar,
         allow_loopback,
+        allow_degraded_sandbox,
         proxy.as_deref(),
         browser_headers,
     )

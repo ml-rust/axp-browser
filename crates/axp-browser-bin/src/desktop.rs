@@ -35,6 +35,7 @@ pub fn run_desktop(
     width: u32,
     height: u32,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
 ) -> ExitCode {
     crate::panic_hook::install_host_panic_hook(crate::panic_hook::default_crashes_dir(None));
     let target_url = url.unwrap_or_else(|| WELCOME_URL.to_owned());
@@ -44,6 +45,7 @@ pub fn run_desktop(
         width,
         height,
         allow_loopback,
+        allow_degraded_sandbox,
         DesktopTransportConfig::platform_default(),
     )
 }
@@ -72,6 +74,7 @@ fn run_desktop_with_transport(
     width: u32,
     height: u32,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
     transport: DesktopTransportConfig,
 ) -> ExitCode {
     if let Err(err) = validate_canvas_budget(width, height) {
@@ -93,6 +96,7 @@ fn run_desktop_with_transport(
                 width,
                 height,
                 allow_loopback,
+                allow_degraded_sandbox,
                 shutdown_rx,
                 ready_tx,
             );
@@ -153,6 +157,7 @@ fn run_host_thread(
     width: u32,
     height: u32,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
     shutdown: tokio::sync::watch::Receiver<bool>,
     ready_tx: std::sync::mpsc::Sender<Result<DesktopLaunchEndpoints, String>>,
 ) {
@@ -176,6 +181,7 @@ fn run_host_thread(
         width,
         height,
         allow_loopback,
+        allow_degraded_sandbox,
         shutdown,
         ready_tx,
     ));
@@ -262,6 +268,7 @@ async fn init_desktop_session(
     width: u32,
     height: u32,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
 ) -> Result<DesktopSessionInit, String> {
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
@@ -282,7 +289,7 @@ async fn init_desktop_session(
                     profile_id,
                     Arc::new(std::sync::Mutex::new(axp_browser_net::CookieJar::new())),
                     allow_loopback,
-                    false,
+                    allow_degraded_sandbox,
                     None,
                     false,
                 );
@@ -354,6 +361,7 @@ async fn host_session_loop(
     width: u32,
     height: u32,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
     shutdown: tokio::sync::watch::Receiver<bool>,
     ready_tx: std::sync::mpsc::Sender<Result<DesktopLaunchEndpoints, String>>,
 ) -> Result<(), String> {
@@ -371,6 +379,7 @@ async fn host_session_loop(
         width,
         height,
         allow_loopback,
+        allow_degraded_sandbox,
     ))
     .await
     {
@@ -761,6 +770,7 @@ mod tests {
                 320,
                 200,
                 true,
+                false,
                 shutdown_rx,
                 ready_tx,
             );
@@ -864,6 +874,7 @@ mod tests {
                 320,
                 200,
                 true,
+                false,
                 shutdown_rx,
                 ready_tx,
             );
@@ -2779,6 +2790,7 @@ setTimeout(function(){
             numeric: false,
             timeout_secs: 6,
             allow_loopback: true,
+            allow_degraded_sandbox: false,
             proxy: None,
             browser_headers: false,
         })

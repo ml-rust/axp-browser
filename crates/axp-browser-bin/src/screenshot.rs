@@ -62,6 +62,7 @@ pub fn run_screenshot(
     height: u32,
     output: PathBuf,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
     proxy: Option<String>,
     browser_headers: bool,
 ) -> ExitCode {
@@ -112,6 +113,7 @@ pub fn run_screenshot(
         &output,
         format,
         allow_loopback,
+        allow_degraded_sandbox,
         proxy.as_deref(),
         browser_headers,
     )) {
@@ -165,6 +167,7 @@ pub async fn screenshot_async(
         output,
         format,
         allow_loopback,
+        false,
         None,
         false,
     )
@@ -182,6 +185,7 @@ pub async fn screenshot_async_with_options(
     output: &Path,
     format: ScreenshotFormat,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
     proxy: Option<&str>,
     browser_headers: bool,
 ) -> Result<ScreenshotSummary, String> {
@@ -189,14 +193,29 @@ pub async fn screenshot_async_with_options(
 
     let (cap_w, cap_h, rgba) = match target {
         ScreenshotTarget::Viewport => {
-            capture_viewport_rgba(url, width, height, allow_loopback, proxy, browser_headers)
-                .await?
+            capture_viewport_rgba(
+                url,
+                width,
+                height,
+                allow_loopback,
+                allow_degraded_sandbox,
+                proxy,
+                browser_headers,
+            )
+            .await?
         }
         ScreenshotTarget::Chrome => composite_and_mask_chrome(url, width, height, &[])?,
         ScreenshotTarget::Window => {
-            let (pw, ph, pane_rgba) =
-                capture_viewport_rgba(url, width, height, allow_loopback, proxy, browser_headers)
-                    .await?;
+            let (pw, ph, pane_rgba) = capture_viewport_rgba(
+                url,
+                width,
+                height,
+                allow_loopback,
+                allow_degraded_sandbox,
+                proxy,
+                browser_headers,
+            )
+            .await?;
             let pane = WebPaneSurface {
                 tab_id: SCREENSHOT_TAB_ID,
                 width: pw,
@@ -236,6 +255,7 @@ async fn capture_viewport_rgba(
     width: u32,
     height: u32,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
     proxy: Option<&str>,
     browser_headers: bool,
 ) -> Result<(u32, u32, Vec<u8>), String> {
@@ -263,7 +283,7 @@ async fn capture_viewport_rgba(
                     "default",
                     cookie_jar,
                     allow_loopback,
-                    false,
+                    allow_degraded_sandbox,
                     proxy.map(str::to_owned),
                     browser_headers,
                 );

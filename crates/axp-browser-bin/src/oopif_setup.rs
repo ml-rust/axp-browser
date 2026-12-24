@@ -48,7 +48,11 @@ fn resolve_renderer_child_binary_from(
 }
 
 /// Construct a default [`OopifProcessPoolBridge`] sharing `cookie_jar` and matching
-/// the parent command's loopback, sandbox, proxy, and header settings.
+/// the parent command's loopback, degraded-sandbox, proxy, and header settings.
+///
+/// Enables the Linux renderer sandbox by default (`sandbox: cfg!(target_os = "linux")`).
+/// When `allow_degraded_sandbox` is `false`, a child site process refuses to start if
+/// the sandbox cannot be applied.
 ///
 /// Never returns `None`: if spawning a child site process fails, the host renders
 /// an error document in that iframe rather than falling back to the parent process.
@@ -57,15 +61,15 @@ pub(crate) fn default_oopif_bridge(
     profile_id: &str,
     cookie_jar: Arc<Mutex<CookieJar>>,
     allow_loopback: bool,
-    enable_sandbox: bool,
+    allow_degraded_sandbox: bool,
     proxy_url: Option<String>,
     browser_headers: bool,
 ) -> Arc<OopifProcessPoolBridge> {
     let binary = resolve_renderer_child_binary();
     let config = ChildRendererConfig {
         binary,
-        sandbox: enable_sandbox,
-        allow_degraded_sandbox: !enable_sandbox,
+        sandbox: cfg!(target_os = "linux"),
+        allow_degraded_sandbox,
         allow_jit: true,
         open_timeout: DEFAULT_OOPIF_OPEN_TIMEOUT,
         allow_loopback,

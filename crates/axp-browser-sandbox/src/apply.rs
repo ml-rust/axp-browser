@@ -476,6 +476,44 @@ fn close_extra_fds(max_kept_fd: u32) -> Result<(), SandboxError> {
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
+fn clear_capability_sets() -> Result<(), SandboxError> {
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    let header = CapUserHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapUserData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+
+    // SAFETY: `header` and `data` match the Linux `capset(2)` v3 ABI and remain
+    // valid for the duration of the syscall.
+    let rc = unsafe { libc::syscall(libc::SYS_capset, &raw const header, data.as_ptr()) };
+    if rc != 0 {
+        return Err(last_syscall_error("drop_privileges.capset_zero"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 fn drop_privileges(expected_parent_pid: Option<u32>) -> Result<(), SandboxError> {
     // SAFETY: `PR_CAP_AMBIENT` with `PR_CAP_AMBIENT_CLEAR_ALL` takes integer arguments only.
     let rc = unsafe {
@@ -502,6 +540,8 @@ fn drop_privileges(expected_parent_pid: Option<u32>) -> Result<(), SandboxError>
             return Err(err);
         }
     }
+
+    clear_capability_sets()?;
 
     // SAFETY: `PR_SET_NO_NEW_PRIVS` takes integer arguments only.
     let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };

@@ -1178,6 +1178,7 @@ setTimeout(function(){
         numeric: false,
         timeout_secs: 30,
         allow_loopback: true,
+        allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
     })
@@ -1198,6 +1199,7 @@ setTimeout(function(){
         numeric: false,
         timeout_secs: 15,
         allow_loopback: true,
+        allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
     })
@@ -1950,4 +1952,165 @@ setTimeout(function() {{
         !matches.is_empty(),
         "expected crashed/failed error document in iframe slot"
     );
+}
+
+#[cfg(target_os = "linux")]
+fn proc_status_value(status: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}:");
+    status
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .map(|line| line[prefix.len()..].trim().to_owned())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn frame_isolation_sandboxed_site_process_proc_status_layers() {
+    let (_origin_b, port_b, srv_b) = spawn_http_router_headers(move |_path, _req| {
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            "<!doctype html><body><script>parent.postMessage('FROM_SANDBOXED_OOPIF','*');</script></body>".to_owned(),
+        )
+    })
+    .await;
+    let (origin_a, _port_a, srv_a) = spawn_http_router_headers(move |_path, _req| {
+        let body = format!(
+            r#"<!doctype html><body><iframe src="http://localhost:{port_b}/child.html"></iframe><script>
+window.addEventListener('message', function(e) {{
+  var d = document.createElement('div');
+  d.id = 'done';
+  d.textContent = 'got=' + String(e.data);
+  document.body.appendChild(d);
+}});
+</script></body>"#
+        );
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    let (host_tx, renderer_tx) = FramedTransport::pair().expect("pair");
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let _ = renderer
+            .serve_loop(renderer_tx, "oopif-sandbox-layers-test")
+            .await;
+    });
+    let cfg = axp_browser_host::ChildRendererConfig {
+        binary: std::path::PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: true,
+        allow_degraded_sandbox: false,
+        allow_jit: true,
+        open_timeout: Duration::from_secs(15),
+        allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
+    };
+    let bridge = Arc::new(axp_browser_host::OopifProcessPoolBridge::new(
+        "default",
+        cfg,
+        Arc::new(std::sync::Mutex::new(axp_browser_net::CookieJar::new())),
+        None,
+    ));
+    let adapter = Arc::new(
+        SocketPairAdapter::connect_loopback(host_tx, "oopif-sandbox-layers-test")
+            .await
+            .expect("connect")
+            .with_oopif_bridge(Arc::clone(&bridge)),
+    );
+    let state = Arc::new(
+        BrowserServerState::with_options(adapter, BrowserServerOptions::default()).expect("state"),
+    );
+    let created = state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            1,
+            None,
+            &format!("{origin_a}/top.html"),
+            &ExecOptions::default(),
+        )
+        .await
+        .expect("create_tab");
+    let fid = created.frame_id;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let loop_task = spawn_headless_live_loop(Arc::clone(&state), shutdown_rx);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut done_text = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(q) = state.adapter().query_selector_text(fid, "#done").await
+            && q.found
+        {
+            done_text = q.text;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let bindings = bridge.child_bindings_for_parent(fid).await;
+    let child_pid = bindings
+        .iter()
+        .find(|b| !b.crashed)
+        .map(|b| b.renderer_pid)
+        .expect("live sandboxed OOPIF child binding");
+    assert_ne!(
+        child_pid,
+        std::process::id(),
+        "child must be a separate process"
+    );
+
+    let status = std::fs::read_to_string(format!("/proc/{child_pid}/status"))
+        .unwrap_or_else(|e| panic!("failed to read /proc/{child_pid}/status: {e}"));
+    let no_new_privs = proc_status_value(&status, "NoNewPrivs").unwrap_or_default();
+    let seccomp = proc_status_value(&status, "Seccomp").unwrap_or_default();
+    let seccomp_filters = proc_status_value(&status, "Seccomp_filters").unwrap_or_default();
+    let cap_prm = proc_status_value(&status, "CapPrm").unwrap_or_default();
+    let cap_eff = proc_status_value(&status, "CapEff").unwrap_or_default();
+    let uid = proc_status_value(&status, "Uid").unwrap_or_default();
+    let gid = proc_status_value(&status, "Gid").unwrap_or_default();
+
+    eprintln!("=== /proc/{child_pid}/status security layers ===");
+    eprintln!("NoNewPrivs: {no_new_privs}");
+    eprintln!("Seccomp: {seccomp}");
+    eprintln!("Seccomp_filters: {seccomp_filters}");
+    eprintln!("CapPrm: {cap_prm}");
+    eprintln!("CapEff: {cap_eff}");
+    eprintln!("Uid: {uid}");
+    eprintln!("Gid: {gid}");
+
+    let mut ns_diffs = Vec::new();
+    for ns in ["user", "mnt", "net"] {
+        let parent_ns = std::fs::read_link(format!("/proc/self/ns/{ns}")).ok();
+        let child_ns = std::fs::read_link(format!("/proc/{child_pid}/ns/{ns}")).ok();
+        let differs = parent_ns.is_some() && child_ns.is_some() && parent_ns != child_ns;
+        eprintln!("ns/{ns}: parent={parent_ns:?} child={child_ns:?} differs={differs}");
+        ns_diffs.push((ns, differs));
+    }
+
+    bridge.terminate_all().await;
+    let _ = shutdown_tx.send(true);
+    let _ = loop_task.await;
+    renderer_task.abort();
+    srv_a.abort();
+    srv_b.abort();
+
+    assert_eq!(done_text.as_deref(), Some("got=FROM_SANDBOXED_OOPIF"));
+    assert_eq!(no_new_privs, "1", "NoNewPrivs must be 1");
+    assert_eq!(seccomp, "2", "Seccomp must be 2 (filter mode)");
+    let filter_count: usize = seccomp_filters.parse().unwrap_or(0);
+    assert!(
+        filter_count >= 1,
+        "Seccomp_filters must be >= 1, got {seccomp_filters}"
+    );
+    assert_eq!(cap_eff, "0000000000000000", "CapEff must be zeroed");
+    for (ns, differs) in ns_diffs {
+        assert!(
+            differs,
+            "expected /proc/{child_pid}/ns/{ns} to differ from parent"
+        );
+    }
 }
