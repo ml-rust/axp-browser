@@ -488,11 +488,11 @@ fn build_sync_status_section(
         11.0,
         UiFont::SemiBold,
         pal.text_muted,
-        "SYNC STATUS & CONNECTED DEVICES",
+        "SYNC STATUS & DATA TYPES",
     );
     y = y.saturating_add(24);
     let card = rect(x, y, w, 88);
-    let div_x = card.x + 185;
+    let div_x = card.x + 196;
     if let Some(vp) = p.as_deref_mut() {
         vp.fill_rounded_rect(card, 12.0, pal.panel);
         vp.stroke_rounded_rect(card, 12.0, 1.0, pal.divider);
@@ -506,7 +506,7 @@ fn build_sync_status_section(
         );
     }
     let headline = if sync.enabled {
-        "Last Synced 2m ago"
+        "Sync Active"
     } else {
         "Sync Paused"
     };
@@ -515,7 +515,7 @@ fn build_sync_status_section(
         st,
         card.x + 18,
         card.y + 18,
-        157,
+        168,
         14.5,
         UiFont::SemiBold,
         pal.text,
@@ -526,49 +526,69 @@ fn build_sync_status_section(
         st,
         card.x + 18,
         card.y + 41,
-        157,
+        168,
         11.5,
         UiFont::Regular,
         pal.text_muted,
-        format!("{} manual runs today", sync.sync_now_count),
+        format!("Backend: {}", sync.backend.label()),
     );
     emit_text(
         sc,
         st,
         card.x + 18,
         card.y + 58,
-        157,
+        168,
         11.5,
         UiFont::Regular,
         pal.text_muted,
-        "4 Connected Devices",
+        format!("Manual sync runs: {}", sync.sync_now_count),
     );
 
     let rx = div_x + 18;
     let max_r = (card.x + card.width).saturating_sub(16);
-    paint_device_chips(p.as_deref_mut(), sc, st, rx, card.y + 16, max_r, pal);
-    paint_syncing_items_row(p, sc, st, rx, card.y + 54, max_r, pal, acc);
+    paint_sync_data_chips(p, sc, st, rx, card.y + 16, max_r, sync.enabled, pal, acc);
+    let note = if sync.enabled {
+        "Zero-knowledge E2E \u{00b7} Account-free \u{00b7} Encryption key stays on your device"
+    } else {
+        "Enable E2E sync above to synchronize encrypted state across your devices"
+    };
+    emit_text(
+        sc,
+        st,
+        rx,
+        card.y + 54,
+        max_r.saturating_sub(rx),
+        11.5,
+        UiFont::Regular,
+        pal.text_muted,
+        note,
+    );
     card.y.saturating_add(card.height + 20)
 }
 
-fn paint_device_chips(
+#[allow(clippy::too_many_arguments)]
+fn paint_sync_data_chips(
     mut p: Option<&mut VectorPainter>,
     sc: &mut PageScene,
     st: &mut Vec<StyledLabel>,
     mut cx: u32,
     cy: u32,
     max_r: u32,
+    enabled: bool,
     pal: &ShellPalette,
+    acc: [u8; 4],
 ) {
-    let devices = [
-        "MacBook Pro",
-        "iPhone 15",
-        "Linux Workstation",
-        "iPad Air",
-        "+ Pair New Device",
+    let items = [
+        "Bookmarks",
+        "Tabs",
+        "History",
+        "Passwords",
+        "Settings",
+        "Extensions",
     ];
-    for label in devices {
-        let cw = measure_text_styled(11.5, UiFont::Regular, label) + 20;
+    for label in items {
+        let tw = measure_text_styled(11.5, UiFont::Regular, label);
+        let cw = tw + 30;
         if cx + cw > max_r {
             break;
         }
@@ -576,87 +596,30 @@ fn paint_device_chips(
         if let Some(vp) = p.as_deref_mut() {
             vp.fill_rounded_rect(chip, 7.0, pal.bg);
             vp.stroke_rounded_rect(chip, 7.0, 1.0, pal.divider);
-        }
-        emit_text_centered(sc, st, chip, 11.5, UiFont::Regular, pal.text, label);
-        cx += cw + 8;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_syncing_items_row(
-    mut p: Option<&mut VectorPainter>,
-    sc: &mut PageScene,
-    st: &mut Vec<StyledLabel>,
-    mut cx: u32,
-    cy: u32,
-    max_r: u32,
-    pal: &ShellPalette,
-    acc: [u8; 4],
-) {
-    let pw = measure_text_styled(11.5, UiFont::Regular, "Syncing:");
-    emit_text(
-        sc,
-        st,
-        cx,
-        cy,
-        max_r.saturating_sub(cx),
-        11.5,
-        UiFont::Regular,
-        pal.text_muted,
-        "Syncing:",
-    );
-    cx += pw + 10;
-    let items = [
-        "Bookmarks",
-        "Tabs",
-        "Passwords",
-        "History",
-        "Settings",
-        "Extensions",
-    ];
-    for (idx, item) in items.iter().enumerate() {
-        let tw = measure_text_styled(11.5, UiFont::Regular, item);
-        if cx + tw + if idx == 0 { 14 } else { 26 } > max_r {
-            break;
-        }
-        if idx > 0 {
-            emit_text(
-                sc,
-                st,
-                cx,
-                cy,
-                10,
-                11.5,
-                UiFont::Regular,
-                pal.text_muted,
-                "\u{00b7}",
-            );
-            cx += 10;
-        }
-        emit_text(
-            sc,
-            st,
-            cx,
-            cy,
-            tw + 2,
-            11.5,
-            UiFont::Regular,
-            pal.text_muted,
-            *item,
-        );
-        cx += tw + 8;
-        if let Some(vp) = p.as_deref_mut() {
+            let icon_color = if enabled { acc } else { pal.text_muted };
             draw_icon(
                 vp,
                 UiIcon::Check,
-                f64::from(cx),
-                f64::from(cy + 7),
-                10.0,
+                f64::from(chip.x + 12),
+                f64::from(chip.y) + 13.0,
+                11.0,
                 2.0,
-                acc,
+                icon_color,
             );
         }
-        cx += 10;
+        let ty = vertical_center_text_y(chip.y, chip.height, 11.5, UiFont::Regular);
+        emit_text(
+            sc,
+            st,
+            chip.x + 21,
+            ty,
+            tw + 4,
+            11.5,
+            UiFont::Regular,
+            pal.text,
+            label,
+        );
+        cx += cw + 8;
     }
 }
 
