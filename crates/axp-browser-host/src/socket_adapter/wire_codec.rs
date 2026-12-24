@@ -70,7 +70,16 @@ pub(crate) fn host_error_to_wire(err: HostError) -> RendererToHost {
     }
 }
 
-pub(crate) type SubresourceAckData = (u32, Vec<(String, Option<String>)>);
+pub(crate) type SubresourceWrites = (
+    Vec<(String, Option<String>)>,
+    Vec<(String, String, Option<String>)>,
+);
+
+pub(crate) type SubresourceAckData = (
+    u32,
+    Vec<(String, Option<String>)>,
+    Vec<(String, String, Option<String>)>,
+);
 
 pub(crate) fn check_subresource_ack(
     reply: RendererToHost,
@@ -81,7 +90,8 @@ pub(crate) fn check_subresource_ack(
             stream_id: ack_id,
             credits,
             local_storage_writes,
-        } if ack_id == stream_id => Ok((credits, local_storage_writes)),
+            child_storage_writes,
+        } if ack_id == stream_id => Ok((credits, local_storage_writes, child_storage_writes)),
         RendererToHost::SubresourceAck {
             stream_id: ack_id, ..
         } => Err(HostError::RendererError {
@@ -257,6 +267,7 @@ fn dispatch_bench_or_stream(command: HostToRenderer) -> Result<RendererToHost, H
             navigate_replace: false,
             cancelled_fetch_ids: Vec::new(),
             cookie_writes: Vec::new(),
+            child_storage_writes: Vec::new(),
         }),
         HostToRenderer::ClickSelector { .. } => Ok(RendererToHost::ClickSelectorResult {
             clicked: false,

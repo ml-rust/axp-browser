@@ -1560,23 +1560,26 @@ mod tests {
             ("k1".to_owned(), Some("v1".to_owned())),
             ("k2".to_owned(), None),
         ];
-        let (credits, ok_writes) = check_subresource_ack(
+        let (credits, ok_writes, ok_child_writes) = check_subresource_ack(
             RendererToHost::SubresourceAck {
                 stream_id: 7,
                 credits: 3,
                 local_storage_writes: writes.clone(),
+                child_storage_writes: Vec::new(),
             },
             7,
         )
         .expect("matching stream_id ack");
         assert_eq!(credits, 3);
         assert_eq!(ok_writes, writes);
+        assert!(ok_child_writes.is_empty());
 
         let mismatch = check_subresource_ack(
             RendererToHost::SubresourceAck {
                 stream_id: 8,
                 credits: 1,
                 local_storage_writes: Vec::new(),
+                child_storage_writes: Vec::new(),
             },
             7,
         );

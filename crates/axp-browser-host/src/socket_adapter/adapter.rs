@@ -339,7 +339,7 @@ impl SocketPairAdapter {
         status: u16,
         headers: Vec<(String, String)>,
         bytes: &[u8],
-    ) -> Result<Vec<(String, Option<String>)>, HostError> {
+    ) -> Result<super::wire_codec::SubresourceWrites, HostError> {
         let reply = self
             .call(HostToRenderer::SubresourceHeaders {
                 stream_id,
@@ -348,8 +348,9 @@ impl SocketPairAdapter {
                 total_len: Some(bytes.len() as u64),
             })
             .await?;
-        let (hdr_credits, mut writes) = check_subresource_ack(reply, stream_id)?;
+        let (hdr_credits, mut writes, mut child_writes) = check_subresource_ack(reply, stream_id)?;
         writes.truncate(MAX_LOCAL_STORAGE_WRITES);
+        child_writes.truncate(MAX_LOCAL_STORAGE_WRITES);
 
         let mut remaining_credits = hdr_credits;
         let chunks: Vec<&[u8]> = if bytes.is_empty() {
@@ -375,12 +376,14 @@ impl SocketPairAdapter {
                     eof: idx == last_idx,
                 })
                 .await?;
-            let (chunk_credits, ack) = check_subresource_ack(reply, stream_id)?;
+            let (chunk_credits, ack, child_ack) = check_subresource_ack(reply, stream_id)?;
             remaining_credits = remaining_credits.saturating_add(chunk_credits);
             let cap = MAX_LOCAL_STORAGE_WRITES.saturating_sub(writes.len());
             writes.extend(ack.into_iter().take(cap));
+            let child_cap = MAX_LOCAL_STORAGE_WRITES.saturating_sub(child_writes.len());
+            child_writes.extend(child_ack.into_iter().take(child_cap));
         }
-        Ok(writes)
+        Ok((writes, child_writes))
     }
 
     pub(super) async fn fetch_html_for_url(
@@ -871,6 +874,7 @@ mod tests {
                             stream_id,
                             credits: 1,
                             local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
                         }
                     } else {
                         RendererToHost::SubresourceCancel { stream_id }
@@ -882,6 +886,7 @@ mod tests {
                             stream_id,
                             credits: 1,
                             local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
                         }
                     } else {
                         RendererToHost::SubresourceCancel { stream_id }
@@ -1358,7 +1363,7 @@ mod tests {
         let storage = Arc::new(PartitionedStorage::open(&db_path).expect("open storage"));
         storage
             .set(
-                "default",
+                "default\0https://example.test",
                 "https://corrupt.example.test",
                 super::LOCAL_STORAGE_KEY,
                 b"{not valid json",
@@ -1386,7 +1391,7 @@ mod tests {
 
         let raw_after_nav = storage
             .get(
-                "default",
+                "default\0https://example.test",
                 "https://corrupt.example.test",
                 super::LOCAL_STORAGE_KEY,
             )
@@ -1403,7 +1408,7 @@ mod tests {
         assert_eq!(adapter.storage_error_count(), 3);
         let raw_after_write = storage
             .get(
-                "default",
+                "default\0https://example.test",
                 "https://corrupt.example.test",
                 super::LOCAL_STORAGE_KEY,
             )
@@ -1441,6 +1446,7 @@ mod tests {
                             stream_id,
                             credits: 0,
                             local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
                         }
                     }
                     _ => RendererToHost::Error {
@@ -1526,6 +1532,7 @@ mod tests {
                             stream_id,
                             credits: 1,
                             local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
                         }
                     }
                     HostToRenderer::SubresourceChunk { stream_id, eof, .. } => {
@@ -1541,6 +1548,7 @@ mod tests {
                             stream_id,
                             credits: 1,
                             local_storage_writes,
+                            child_storage_writes: Vec::new(),
                         }
                     }
                     _ => RendererToHost::Error {
@@ -1711,6 +1719,7 @@ mod tests {
                             stream_id,
                             credits: 4,
                             local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
                         }
                     }
                     HostToRenderer::SubresourceChunk { stream_id, .. } => {
@@ -1718,6 +1727,7 @@ mod tests {
                             stream_id,
                             credits: 4,
                             local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
                         }
                     }
                     _ => RendererToHost::Error {

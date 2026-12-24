@@ -1,6 +1,7 @@
 //! Script and module graph tracking helpers for pending `<iframe>` loads.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
 
@@ -277,4 +278,46 @@ pub(super) fn collect_iframe_scripts(
         }
     }
     (classic, modules)
+}
+
+pub(super) fn eval_dynamic_module_script(
+    frame: &mut FrameState,
+    url_opt: Option<&str>,
+    source: &str,
+    limits: crate::js::JsLimits,
+    fetch_cache: &Arc<crate::js::FetchCacheMap>,
+    local_storage: &mut std::collections::HashMap<String, String>,
+) -> Result<(), crate::error::CoreEngineError> {
+    let entry_url = url_opt
+        .map(|u| resolve_url_against_base(&frame.url, u))
+        .unwrap_or_else(|| frame.url.clone());
+    let epoch = frame.document_epoch;
+    let frame_url = frame.url.clone();
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let module_sources = Arc::clone(&frame.module_sources);
+    let import_map = Arc::clone(&frame.import_map);
+    let turn_state = super::bench_subresources::take_turn_state(frame, local_storage);
+    let actor = frame
+        .js_actor
+        .get_or_insert_with(|| crate::js::JsRealmActor::new(epoch));
+    let (returned, outcome, err) = actor.eval_module_graph(
+        turn_state,
+        entry_url,
+        source.to_owned(),
+        limits,
+        Some(frame_url),
+        Arc::clone(fetch_cache),
+        module_sources,
+        import_map,
+        raf_mode,
+        farbling_seed,
+    );
+    super::bench_subresources::restore_turn_state(frame, local_storage, returned);
+    super::frame_state::apply_turn_side_effects(frame, &outcome);
+    super::frame_state::append_pending_fetch_hints(
+        &mut frame.pending_tick_subresources,
+        &outcome.pending_fetches,
+    );
+    err.map_or(Ok(()), Err)
 }

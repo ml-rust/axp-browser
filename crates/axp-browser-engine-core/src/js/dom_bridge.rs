@@ -531,6 +531,36 @@ fn install_window_global_bindings(
     vm.set_global("opener", JsValue::null());
     set_prop(vm, window_obj, "closed", js_bool(false))?;
     vm.set_global("closed", js_bool(false));
+    crate::js::ecmar_rt::define_accessor(
+        vm,
+        window_obj,
+        "name",
+        Some(Box::new(|vm, _this, _args| {
+            let name = with_bridge(vm, |state| {
+                let fid = state
+                    .frame_tree
+                    .frame_id_for_doc(state.active_doc)
+                    .unwrap_or_else(|| state.frame_tree.root_frame_id());
+                state
+                    .frame_tree
+                    .node(fid)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_default()
+            })?;
+            crate::js::ecmar_rt::js_str(vm, &name)
+        })),
+        Some(Box::new(|vm, _this, args| {
+            let name = arg_str(vm, args, 0);
+            with_bridge(vm, |state| {
+                let fid = state
+                    .frame_tree
+                    .frame_id_for_doc(state.active_doc)
+                    .unwrap_or_else(|| state.frame_tree.root_frame_id());
+                state.frame_tree.set_name(fid, &name);
+            })?;
+            Ok(js_undef())
+        })),
+    )?;
     for name in ["close", "focus", "blur"] {
         let f = vm.alloc_stateless_method(crate::js::cross_origin::cross_origin_noop_fn)?;
         set_prop(vm, window_obj, name, f)?;

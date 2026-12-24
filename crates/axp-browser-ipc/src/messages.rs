@@ -666,6 +666,8 @@ pub enum RendererToHost {
         credits: u32,
         /// Bounded `localStorage` write diffs produced when a completed subresource triggers script replay.
         local_storage_writes: Vec<(String, Option<String>)>,
+        /// Bounded child-origin `localStorage` write diffs `(origin, key, value)` from isolated agents.
+        child_storage_writes: Vec<(String, String, Option<String>)>,
     },
     /// Typed renderer-side error reply.
     Error {
@@ -703,6 +705,8 @@ pub enum RendererToHost {
         cancelled_fetch_ids: Vec<u64>,
         /// Pending `document.cookie` writes `(document_url, raw_assignment)` recorded during this tick.
         cookie_writes: Vec<(String, String)>,
+        /// Bounded child-origin `localStorage` write diffs `(origin, key, value)` from isolated agents.
+        child_storage_writes: Vec<(String, String, Option<String>)>,
     },
     /// Result of `ClickSelector`.
     ClickSelectorResult {
@@ -1065,6 +1069,11 @@ mod tests {
                     ("async_token".to_owned(), Some("TOK-W15".to_owned())),
                     ("stale_key".to_owned(), None),
                 ],
+                child_storage_writes: vec![(
+                    "https://child.example".to_owned(),
+                    "k".to_owned(),
+                    Some("v".to_owned()),
+                )],
             },
         };
 

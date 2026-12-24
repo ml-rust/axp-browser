@@ -26,7 +26,10 @@ impl CoreRenderer {
     pub(super) fn ingest_completed_subresource(
         &mut self,
         completed: CompletedSubresource,
-    ) -> Vec<(String, Option<String>)> {
+    ) -> (
+        Vec<(String, Option<String>)>,
+        Vec<(String, String, Option<String>)>,
+    ) {
         let frame_id_opt = target_frame_id(&completed.headers, self.last_active_frame_id);
         let has_cookie_sync = completed
             .headers
@@ -60,6 +63,7 @@ impl CoreRenderer {
             Some(SubresourceKind::Document) => self.ingest_document_subresource(&completed),
             None => Vec::new(),
         };
+        let mut child_writes = Vec::new();
         if let Some(fid) = frame_id_opt
             && let Some(frame) = self.frames.get_mut(&fid)
         {
@@ -72,8 +76,9 @@ impl CoreRenderer {
                     Some(format!("{doc_url}\t{raw}")),
                 ));
             }
+            child_writes = std::mem::take(&mut frame.pending_child_storage_writes);
         }
-        writes
+        (writes, child_writes)
     }
 
     fn ingest_fetch_subresource(
@@ -129,7 +134,7 @@ impl CoreRenderer {
         let Some(frame_id) = frame_id_opt else {
             return Vec::new();
         };
-        let (initial_done, origin) = {
+        let (initial_done, top_site, origin) = {
             let Some(frame) = self.frames.get_mut(&frame_id) else {
                 return Vec::new();
             };
@@ -140,16 +145,23 @@ impl CoreRenderer {
                 meta.credentials,
             ));
             let done = was_pending && frame.pending_fetch_urls.is_empty();
-            (done, normalized_origin(&frame.url))
+            (
+                done,
+                super::frame_state::schemeful_site(&frame.url),
+                normalized_origin(&frame.url),
+            )
         };
         if initial_done {
             if meta.request_id.is_some() {
-                return self.settle_initial_fetch_turn(frame_id, &origin);
+                return self.settle_initial_fetch_turn(frame_id, &top_site, &origin);
             }
             if let Some(frame) = self.frames.get_mut(&frame_id)
                 && let Some(html) = frame.initial_html.take()
             {
-                let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+                let local_storage = self
+                    .local_storage_by_origin
+                    .entry((top_site, origin))
+                    .or_default();
                 let before_local_storage = local_storage.clone();
                 replay_document_scripts(frame, &html, &self.fetch_cache, local_storage);
                 return diff_local_storage(&before_local_storage, local_storage);
@@ -161,14 +173,16 @@ impl CoreRenderer {
     fn settle_initial_fetch_turn(
         &mut self,
         frame_id: u64,
+        top_site: &str,
         origin: &str,
     ) -> Vec<(String, Option<String>)> {
         if let Some(frame) = self.frames.get_mut(&frame_id) {
             frame.initial_html = None;
         }
+        let ls_key = (top_site.to_owned(), origin.to_owned());
         let before_ls = self
             .local_storage_by_origin
-            .get(origin)
+            .get(&ls_key)
             .cloned()
             .unwrap_or_default();
         if let Ok(axp_browser_ipc::RendererToHost::TickFrameResult {
@@ -186,7 +200,7 @@ impl CoreRenderer {
         }
         let after_ls = self
             .local_storage_by_origin
-            .get(origin)
+            .get(&ls_key)
             .cloned()
             .unwrap_or_default();
         diff_local_storage(&before_ls, &after_ls)
@@ -207,11 +221,12 @@ impl CoreRenderer {
                     super::bench_subresources::subresource_url_header(&completed.headers)
                 && let Some(frame) = self.frames.get_mut(&frame_id)
             {
-                let origin = normalized_origin(&frame.url);
-                let local_storage = self
-                    .local_storage_by_origin
-                    .entry(origin.clone())
-                    .or_default();
+                let ls_key = (
+                    super::frame_state::schemeful_site(&frame.url),
+                    normalized_origin(&frame.url),
+                );
+                let origin = ls_key.1.clone();
+                let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
                 super::bench_subresources_dynamic::dispatch_dynamic_image_event_on_frame(
                     frame,
                     &raw_url,
@@ -325,12 +340,15 @@ impl CoreRenderer {
             }
             return writes;
         }
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let before_local_storage = local_storage.clone();
         if !source.trim().is_empty() {
             let res = if is_dom_module_script {
-                eval_dynamic_module_script(
+                super::iframe_ingest::eval_dynamic_module_script(
                     frame,
                     url_opt.as_deref(),
                     source,
@@ -351,8 +369,11 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get(&frame_id) else {
             return Vec::new();
         };
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         diff_local_storage(&before_local_storage, local_storage)
     }
 
@@ -366,11 +387,12 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return;
         };
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self
-            .local_storage_by_origin
-            .entry(origin.clone())
-            .or_default();
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let origin = ls_key.1.clone();
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         super::bench_subresources_dynamic::dispatch_dynamic_script_event_on_frame(
             frame,
             raw_url,
@@ -409,6 +431,13 @@ impl CoreRenderer {
         });
         let resolved_url = resolve_url_against_base(&frame.url, &raw_url);
         let effective_base_url = final_url_header.unwrap_or_else(|| resolved_url.clone());
+        let top_url = frame.url.clone();
+        super::navigation::apply_child_storage_header(
+            &mut self.local_storage_by_origin,
+            &completed.headers,
+            &top_url,
+            &effective_base_url,
+        );
         let resolved_no_frag = strip_url_fragment(&resolved_url);
         let raw_no_frag = strip_url_fragment(&raw_url);
         let matching_slots = super::iframe_ingest::collect_matching_iframe_slots(
@@ -501,9 +530,15 @@ impl CoreRenderer {
             let limits = self.active_js_limits();
             let fetch_cache = Arc::clone(&self.fetch_cache);
             if let Some(frame) = self.frames.get_mut(&frame_id) {
-                let origin = normalized_origin(&frame.url);
-                let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-                let before_ls = local_storage.clone();
+                let top_key = (
+                    super::frame_state::schemeful_site(&frame.url),
+                    normalized_origin(&frame.url),
+                );
+                let before_ls = self
+                    .local_storage_by_origin
+                    .get(&top_key)
+                    .cloned()
+                    .unwrap_or_default();
                 for (parent_fid, iframe_slot, generation, slot_resolved, sandbox_attr) in
                     matching_agent_slots
                 {
@@ -528,11 +563,16 @@ impl CoreRenderer {
                         allow_scripts,
                         limits,
                         &fetch_cache,
-                        local_storage,
+                        &mut self.local_storage_by_origin,
                         &mut self.pending_fetch_meta,
                     );
                 }
-                writes.extend(diff_local_storage(&before_ls, local_storage));
+                let after_ls = self
+                    .local_storage_by_origin
+                    .get(&top_key)
+                    .cloned()
+                    .unwrap_or_default();
+                writes.extend(diff_local_storage(&before_ls, &after_ls));
             }
         }
         writes
@@ -555,9 +595,15 @@ impl CoreRenderer {
             return Vec::new();
         }
         ready_slots.sort_unstable();
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-        let before_storage = local_storage.clone();
+        let top_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let before_storage = self
+            .local_storage_by_origin
+            .get(&top_key)
+            .cloned()
+            .unwrap_or_default();
         let fetch_cache = Arc::clone(&self.fetch_cache);
 
         for iframe_slot in ready_slots {
@@ -596,7 +642,7 @@ impl CoreRenderer {
                 limits,
                 &fetch_cache,
                 Arc::clone(&pending.import_map),
-                local_storage,
+                &mut self.local_storage_by_origin,
                 &mut self.pending_fetch_meta,
             )
             .is_some()
@@ -607,6 +653,10 @@ impl CoreRenderer {
             let raf_mode = frame.js_raf_mode;
             let farbling_seed = frame.js_farbling_seed;
             let module_sources = Arc::clone(&frame.module_sources);
+            let local_storage = self
+                .local_storage_by_origin
+                .entry(top_key.clone())
+                .or_default();
             let turn_state = TurnState {
                 dom: std::mem::take(&mut frame.dom),
                 local_storage: std::mem::take(local_storage),
@@ -660,7 +710,12 @@ impl CoreRenderer {
                 );
             }
         }
-        diff_local_storage(&before_storage, local_storage)
+        let after_storage = self
+            .local_storage_by_origin
+            .get(&top_key)
+            .cloned()
+            .unwrap_or_default();
+        diff_local_storage(&before_storage, &after_storage)
     }
 }
 
@@ -722,48 +777,6 @@ fn register_ingested_script_source(
         queue_module_static_imports(frame, &resolved, source, max_hints);
     }
     (is_dom_mod, is_mod, tracked || iframe_tracked)
-}
-
-fn eval_dynamic_module_script(
-    frame: &mut super::frame_state::FrameState,
-    url_opt: Option<&str>,
-    source: &str,
-    limits: crate::js::JsLimits,
-    fetch_cache: &Arc<crate::js::FetchCacheMap>,
-    local_storage: &mut std::collections::HashMap<String, String>,
-) -> Result<(), crate::error::CoreEngineError> {
-    let entry_url = url_opt
-        .map(|u| resolve_url_against_base(&frame.url, u))
-        .unwrap_or_else(|| frame.url.clone());
-    let epoch = frame.document_epoch;
-    let frame_url = frame.url.clone();
-    let raf_mode = frame.js_raf_mode;
-    let farbling_seed = frame.js_farbling_seed;
-    let module_sources = Arc::clone(&frame.module_sources);
-    let import_map = Arc::clone(&frame.import_map);
-    let turn_state = super::bench_subresources::take_turn_state(frame, local_storage);
-    let actor = frame
-        .js_actor
-        .get_or_insert_with(|| JsRealmActor::new(epoch));
-    let (returned, outcome, err) = actor.eval_module_graph(
-        turn_state,
-        entry_url,
-        source.to_owned(),
-        limits,
-        Some(frame_url),
-        Arc::clone(fetch_cache),
-        module_sources,
-        import_map,
-        raf_mode,
-        farbling_seed,
-    );
-    super::bench_subresources::restore_turn_state(frame, local_storage, returned);
-    apply_turn_side_effects(frame, &outcome);
-    append_pending_fetch_hints(
-        &mut frame.pending_tick_subresources,
-        &outcome.pending_fetches,
-    );
-    err.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -1058,6 +1071,139 @@ mod tests {
             RendererToHost::QuerySelectorTextResult { found, text } => {
                 assert!(found);
                 assert_eq!(text.as_deref(), Some("hello:a-world"));
+            }
+            other => panic!("unexpected query result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cross_origin_iframe_local_storage_is_double_keyed_and_emits_child_writes() {
+        let mut renderer = CoreRenderer::new();
+        let top_html = r#"<!doctype html><html><body>
+            <iframe src="https://child.example/frame.html"></iframe>
+        </body></html>"#;
+        let child_write_html = r#"<!doctype html><html><body>
+            <script>localStorage.setItem('cid', 'from-a');</script>
+        </body></html>"#;
+        let child_read_html = r#"<!doctype html><html><body>
+            <script>
+                parent.postMessage(String(localStorage.getItem('cid')), '*');
+            </script>
+        </body></html>"#;
+
+        let RendererToHost::Navigated { frame_id: f_a, .. } = renderer
+            .open_url(1, "https://top-a.example/", Some(top_html), Vec::new())
+            .expect("open top-a")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.handle_command_sync(axp_browser_ipc::HostToRenderer::SubresourceHeaders {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "document".to_owned()),
+                ("x-axp-frame-id".to_owned(), f_a.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://child.example/frame.html".to_owned(),
+                ),
+                ("content-type".to_owned(), "text/html".to_owned()),
+            ],
+            total_len: Some(child_write_html.len() as u64),
+        });
+        let ack_a =
+            renderer.handle_subresource_chunk(1, 0, child_write_html.as_bytes().to_vec(), true);
+        match ack_a {
+            RendererToHost::SubresourceAck {
+                child_storage_writes,
+                ..
+            } => {
+                assert_eq!(
+                    child_storage_writes,
+                    vec![(
+                        "https://child.example".to_owned(),
+                        "cid".to_owned(),
+                        Some("from-a".to_owned())
+                    )]
+                );
+            }
+            other => panic!("expected SubresourceAck, got {other:?}"),
+        }
+
+        // Embedding the same child origin under top-b must see a separate partition.
+        let top_b_html = r#"<!doctype html><html><body>
+            <div id="msg">none</div>
+            <script>
+                window.addEventListener('message', function(e) {
+                    document.getElementById('msg').textContent = String(e.data);
+                });
+            </script>
+            <iframe src="https://child.example/frame.html"></iframe>
+        </body></html>"#;
+        let RendererToHost::Navigated { frame_id: f_b, .. } = renderer
+            .open_url(2, "https://top-b.example/", Some(top_b_html), Vec::new())
+            .expect("open top-b")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.handle_command_sync(axp_browser_ipc::HostToRenderer::SubresourceHeaders {
+            stream_id: 2,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "document".to_owned()),
+                ("x-axp-frame-id".to_owned(), f_b.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://child.example/frame.html".to_owned(),
+                ),
+                ("content-type".to_owned(), "text/html".to_owned()),
+            ],
+            total_len: Some(child_read_html.len() as u64),
+        });
+        let _ = renderer.handle_subresource_chunk(2, 0, child_read_html.as_bytes().to_vec(), true);
+        match renderer
+            .query_selector_text(f_b, "#msg")
+            .expect("query #msg")
+        {
+            RendererToHost::QuerySelectorTextResult { found, text } => {
+                assert!(found);
+                assert_eq!(text.as_deref(), Some("null"));
+            }
+            other => panic!("unexpected query result: {other:?}"),
+        }
+
+        // Reloading top-b with x-axp-child-storage seeds the child agent from disk.
+        let RendererToHost::Navigated { frame_id: f_b2, .. } = renderer
+            .open_url(3, "https://top-b.example/", Some(top_b_html), Vec::new())
+            .expect("open top-b reload")
+        else {
+            panic!("expected Navigated");
+        };
+        let seed_json =
+            serde_json::to_string(&vec![("cid", "seeded-from-disk")]).expect("serialize seed");
+        let _ = renderer.handle_command_sync(axp_browser_ipc::HostToRenderer::SubresourceHeaders {
+            stream_id: 3,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "document".to_owned()),
+                ("x-axp-frame-id".to_owned(), f_b2.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://child.example/frame.html".to_owned(),
+                ),
+                ("x-axp-child-storage".to_owned(), seed_json),
+                ("content-type".to_owned(), "text/html".to_owned()),
+            ],
+            total_len: Some(child_read_html.len() as u64),
+        });
+        let _ = renderer.handle_subresource_chunk(3, 0, child_read_html.as_bytes().to_vec(), true);
+        match renderer
+            .query_selector_text(f_b2, "#msg")
+            .expect("query #msg reloaded")
+        {
+            RendererToHost::QuerySelectorTextResult { found, text } => {
+                assert!(found);
+                assert_eq!(text.as_deref(), Some("seeded-from-disk"));
             }
             other => panic!("unexpected query result: {other:?}"),
         }

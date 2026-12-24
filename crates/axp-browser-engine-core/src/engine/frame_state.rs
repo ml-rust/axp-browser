@@ -76,6 +76,7 @@ pub(super) struct FrameState {
     pub(super) pending_tick_subresources: Vec<WireSubresourceHint>,
     pub(super) pending_cancelled_fetch_ids: Vec<u64>,
     pub(super) pending_cookie_writes: Vec<(String, String)>,
+    pub(super) pending_child_storage_writes: Vec<(String, String, Option<String>)>,
     pub(super) pending_cookie_sync: Option<Vec<String>>,
     pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(super) frame_tree: EngineFrameTree,
@@ -146,7 +147,7 @@ pub(super) fn normalized_origin(url: &str) -> String {
         .unwrap_or_else(|_| "null".to_owned())
 }
 
-pub(super) use super::navigation::{diff_local_storage, merge_local_storage_seed};
+pub(super) use super::navigation::{diff_local_storage, merge_local_storage_seed, schemeful_site};
 
 pub(super) fn collect_pending_fetch_keys(
     subresources: &[WireSubresourceHint],
@@ -196,6 +197,7 @@ fn take_frame_turn(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_document_state(
     url: &str,
     mut dom: SlabDom,
@@ -205,11 +207,18 @@ pub(super) fn build_document_state(
     skip_modules: bool,
     local_storage: &mut HashMap<String, String>,
     session_storage: &mut HashMap<String, String>,
+    preserved_root_name: Option<&str>,
 ) -> BuiltDocumentState {
     let mut viewport = Viewport::default();
     let has_scripts =
         !defer_scripts && (!collect_script_items(&dom).is_empty() || has_body_onload_attr(&dom));
     let script_start = std::time::Instant::now();
+    let mut initial_tree = EngineFrameTree::new(0, url);
+    if let Some(name) = preserved_root_name
+        && !name.is_empty()
+    {
+        initial_tree.set_name(0, name);
+    }
     let (outcome, last_script_error, child_frames, frame_tree, js_actor) = if has_scripts {
         let mut actor = JsRealmActor::new(document_epoch);
         let turn_state = TurnState {
@@ -217,7 +226,7 @@ pub(super) fn build_document_state(
             local_storage: std::mem::take(local_storage),
             session_storage: std::mem::take(session_storage),
             child_frames: HashMap::new(),
-            frame_tree: EngineFrameTree::new(0, url),
+            frame_tree: initial_tree,
         };
         let (returned, outcome, err) = actor.eval_document_scripts(
             turn_state,
@@ -241,8 +250,13 @@ pub(super) fn build_document_state(
             Some(actor),
         )
     } else {
-        let tree = EngineFrameTree::new(0, url);
-        (JsRunOutcome::default(), None, HashMap::new(), tree, None)
+        (
+            JsRunOutcome::default(),
+            None,
+            HashMap::new(),
+            initial_tree,
+            None,
+        )
     };
     let script_us = if has_scripts {
         elapsed_us(script_start)

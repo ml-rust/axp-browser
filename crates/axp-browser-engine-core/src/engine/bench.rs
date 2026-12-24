@@ -156,8 +156,11 @@ impl CoreRenderer {
             missing_modules,
             mut outbound_agent_messages,
         ) = if frame.js_actor.is_some() {
-            let origin = normalized_origin(&frame.url);
-            let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+            let key = (
+                super::frame_state::schemeful_site(&frame.url),
+                normalized_origin(&frame.url),
+            );
+            let local_storage = self.local_storage_by_origin.entry(key).or_default();
             let turn_state = take_turn_state(frame, local_storage);
             let url = frame.url.clone();
             let raf_mode = frame.js_raf_mode;
@@ -196,15 +199,13 @@ impl CoreRenderer {
             (0, 0, None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
         if !outbound_agent_messages.is_empty() {
             super::agent_routing::drain_agent_messages(
                 frame,
                 &mut outbound_agent_messages,
                 limits,
                 &self.fetch_cache,
-                local_storage,
+                &mut self.local_storage_by_origin,
                 &mut self.pending_fetch_meta,
             );
         }
@@ -214,7 +215,7 @@ impl CoreRenderer {
             run_raf,
             limits,
             &self.fetch_cache,
-            local_storage,
+            &mut self.local_storage_by_origin,
             &mut self.pending_fetch_meta,
         );
         pending_timers = pending_timers.saturating_add(agent_timers);
@@ -252,6 +253,7 @@ impl CoreRenderer {
         let (navigate_url, navigate_replace) = take_pending_nav(frame, true);
         let cancelled_fetch_ids = std::mem::take(&mut frame.pending_cancelled_fetch_ids);
         let cookie_writes = std::mem::take(&mut frame.pending_cookie_writes);
+        let child_storage_writes = std::mem::take(&mut frame.pending_child_storage_writes);
         let mutation_seq = frame.mutation_seq;
         let last_script_error = frame.last_script_error.clone();
         let default_origin = normalized_origin(&frame.url);
@@ -268,6 +270,7 @@ impl CoreRenderer {
             navigate_replace,
             cancelled_fetch_ids,
             cookie_writes,
+            child_storage_writes,
         })
     }
 
@@ -305,8 +308,11 @@ impl CoreRenderer {
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         frame.pending_navigation = None;
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(key).or_default();
         let turn_state = take_turn_state(frame, local_storage);
         let url = frame.url.clone();
         let epoch = frame.document_epoch;
@@ -419,8 +425,11 @@ impl CoreRenderer {
         if entries.is_empty() {
             return Vec::new();
         }
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(key).or_default();
         let before_storage = local_storage.clone();
         let fetch_cache = Arc::clone(&self.fetch_cache);
 

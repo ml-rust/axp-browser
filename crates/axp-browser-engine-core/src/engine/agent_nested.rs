@@ -8,10 +8,10 @@ use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
 use super::agent_pool::{AgentKey, AgentPool, HostedAgentDoc};
 use super::agent_routing::{
     child_agent_limits, child_origin_for, drain_agent_messages, record_child_outcome,
-    restore_agent_turn_state, take_agent_turn_state,
+    restore_agent_turn_state, sync_agent_local_storage, take_agent_turn_state,
 };
 use super::bench_subresources::{restore_turn_state, take_turn_state};
-use super::frame_state::{FrameState, apply_turn_side_effects, normalized_origin};
+use super::frame_state::{FrameState, apply_turn_side_effects, normalized_origin, schemeful_site};
 use super::subresource_ingest::{resolve_url_against_base, strip_url_fragment};
 use crate::dom::SlabDom;
 use crate::js::{ChildFrameDoc, FetchCacheMap, ImportMap, JsLimits};
@@ -76,7 +76,7 @@ pub(super) fn finalize_nested_agent_iframe(
     allow_scripts: bool,
     limits: JsLimits,
     fetch_cache: &Arc<FetchCacheMap>,
-    local_storage: &mut HashMap<String, String>,
+    storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
     pending_fetch_meta: &mut HashMap<
         u64,
         (crate::js::FetchCacheMode, Vec<(String, String)>, String),
@@ -158,7 +158,9 @@ pub(super) fn finalize_nested_agent_iframe(
             if classic_scripts.len() > 1 {
                 classic_scripts = vec![classic_scripts.join("\n;\n")];
             }
-            let turn_state = take_turn_state(frame, local_storage);
+            let top_key = (schemeful_site(&frame.url), normalized_origin(&frame.url));
+            let mut local_storage = storage_store.remove(&top_key).unwrap_or_default();
+            let turn_state = take_turn_state(frame, &mut local_storage);
             let url = frame.url.clone();
             let raf_mode = frame.js_raf_mode;
             let farbling_seed = frame.js_farbling_seed;
@@ -179,22 +181,23 @@ pub(super) fn finalize_nested_agent_iframe(
                     raf_mode,
                     farbling_seed,
                 );
-                restore_turn_state(frame, local_storage, returned);
+                restore_turn_state(frame, &mut local_storage, returned);
                 if let Some(error) = err {
                     frame.last_script_error = Some(error.to_string());
                 }
                 apply_turn_side_effects(frame, &outcome);
                 outbound.extend(outcome.outbound_agent_messages);
             } else {
-                restore_turn_state(frame, local_storage, turn_state);
+                restore_turn_state(frame, &mut local_storage, turn_state);
             }
+            storage_store.insert(top_key, local_storage);
         }
         drain_agent_messages(
             frame,
             &mut outbound,
             limits,
             fetch_cache,
-            local_storage,
+            storage_store,
             pending_fetch_meta,
         );
         return;
@@ -226,7 +229,18 @@ pub(super) fn finalize_nested_agent_iframe(
     let Ok(spawned_new) = frame.agent_pool.attach_doc(key.clone(), doc) else {
         return;
     };
+    if spawned_new && !opaque_origin && child_origin != "null" {
+        let top_site = schemeful_site(&frame.url);
+        let seeded = storage_store
+            .get(&(top_site, child_origin.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
+            agent.local_storage = seeded;
+        }
+    }
     let mut outbound = Vec::new();
+    let mut ls_snapshot: Option<(HashMap<String, String>, HashMap<String, String>)> = None;
     if allow_scripts {
         let child_limits = child_agent_limits(limits);
         let parent_tree = frame.frame_tree.clone();
@@ -234,6 +248,7 @@ pub(super) fn finalize_nested_agent_iframe(
         let raf_mode = frame.js_raf_mode;
         let farbling_seed = frame.js_farbling_seed;
         if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
+            let before_ls = agent.local_storage.clone();
             let turn_state = take_agent_turn_state(agent, &parent_tree);
             let is_primary = spawned_new || child_frame_id == agent.primary_frame_id;
             let (returned, outcome, err) = if is_primary {
@@ -268,6 +283,7 @@ pub(super) fn finalize_nested_agent_iframe(
                 )
             };
             restore_agent_turn_state(agent, returned);
+            ls_snapshot = Some((before_ls, agent.local_storage.clone()));
             if let Some(error) = err {
                 frame.last_script_error = Some(error.to_string());
             }
@@ -280,12 +296,22 @@ pub(super) fn finalize_nested_agent_iframe(
             );
         }
     }
+    if let Some((before_ls, after_ls)) = ls_snapshot {
+        sync_agent_local_storage(
+            frame,
+            &child_origin,
+            opaque_origin,
+            &before_ls,
+            &after_ls,
+            storage_store,
+        );
+    }
     drain_agent_messages(
         frame,
         &mut outbound,
         limits,
         fetch_cache,
-        local_storage,
+        storage_store,
         pending_fetch_meta,
     );
 }

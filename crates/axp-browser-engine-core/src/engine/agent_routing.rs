@@ -12,7 +12,8 @@ use super::agent_ports::{
 };
 use super::bench_subresources::{restore_turn_state, take_turn_state};
 use super::frame_state::{
-    FrameState, append_pending_fetch_hints, apply_turn_side_effects, normalized_origin,
+    FrameState, append_pending_fetch_hints, apply_turn_side_effects, diff_local_storage,
+    normalized_origin, schemeful_site,
 };
 use super::port_table::PortOwner;
 use crate::dom::{NodeKind, SlabDom};
@@ -173,8 +174,36 @@ pub(super) fn record_child_outcome(
     outbound_queue.extend(outcome.outbound_agent_messages.iter().cloned());
 }
 
+/// Sync an [`OriginAgent`]'s `localStorage` into the engine's double-keyed store
+/// and record `(child_origin, key, value)` diffs for host persistence.
+pub(super) fn sync_agent_local_storage(
+    frame: &mut FrameState,
+    child_origin: &str,
+    opaque_origin: bool,
+    before: &HashMap<String, String>,
+    after: &HashMap<String, String>,
+    storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
+) {
+    if opaque_origin || child_origin == "null" {
+        return;
+    }
+    let key = (schemeful_site(&frame.url), child_origin.to_owned());
+    let diffs = diff_local_storage(before, after);
+    if !diffs.is_empty() {
+        storage_store.insert(key, after.clone());
+        for (k, v) in diffs {
+            if frame.pending_child_storage_writes.len() < axp_browser_ipc::MAX_LOCAL_STORAGE_WRITES
+            {
+                frame
+                    .pending_child_storage_writes
+                    .push((child_origin.to_owned(), k, v));
+            }
+        }
+    }
+}
+
 /// Finalize a ready iframe load in either the parent agent (returning `None`) or a dedicated
-/// cross-origin / opaque [`OriginAgent`] (returning `Some(local_storage_writes)`).
+/// cross-origin / opaque [`OriginAgent`] (returning `Some(())`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_cross_origin_iframe(
     frame: &mut FrameState,
@@ -188,7 +217,7 @@ pub(super) fn finalize_cross_origin_iframe(
     limits: JsLimits,
     fetch_cache: &Arc<FetchCacheMap>,
     import_map: Arc<ImportMap>,
-    local_storage: &mut HashMap<String, String>,
+    storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
     pending_fetch_meta: &mut HashMap<
         u64,
         (crate::js::FetchCacheMode, Vec<(String, String)>, String),
@@ -283,14 +312,26 @@ pub(super) fn finalize_cross_origin_iframe(
                 &mut outbound,
                 limits,
                 fetch_cache,
-                local_storage,
+                storage_store,
                 pending_fetch_meta,
             );
             return Some(());
         }
     };
 
+    if spawned_new && !opaque_origin && child_origin != "null" {
+        let top_site = schemeful_site(&frame.url);
+        let seeded = storage_store
+            .get(&(top_site, child_origin.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
+            agent.local_storage = seeded;
+        }
+    }
+
     let mut outbound = Vec::new();
+    let mut ls_snapshot: Option<(HashMap<String, String>, HashMap<String, String>)> = None;
     if allow_scripts {
         let child_limits = child_agent_limits(limits);
         let parent_tree = frame.frame_tree.clone();
@@ -298,6 +339,7 @@ pub(super) fn finalize_cross_origin_iframe(
         let raf_mode = frame.js_raf_mode;
         let farbling_seed = frame.js_farbling_seed;
         if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
+            let before_ls = agent.local_storage.clone();
             let turn_state = take_agent_turn_state(agent, &parent_tree);
             let is_primary = spawned_new || child_frame_id == agent.primary_frame_id;
             let (returned, outcome, err) = if is_primary {
@@ -333,6 +375,7 @@ pub(super) fn finalize_cross_origin_iframe(
                 )
             };
             restore_agent_turn_state(agent, returned);
+            ls_snapshot = Some((before_ls, agent.local_storage.clone()));
             if let Some(error) = err {
                 frame.last_script_error = Some(error.to_string());
             }
@@ -344,6 +387,16 @@ pub(super) fn finalize_cross_origin_iframe(
                 &mut outbound,
             );
         }
+    }
+    if let Some((before_ls, after_ls)) = ls_snapshot {
+        sync_agent_local_storage(
+            frame,
+            &child_origin,
+            opaque_origin,
+            &before_ls,
+            &after_ls,
+            storage_store,
+        );
     }
 
     outbound.push(CrossAgentMessage::FrameLoaded {
@@ -357,7 +410,7 @@ pub(super) fn finalize_cross_origin_iframe(
         &mut outbound,
         limits,
         fetch_cache,
-        local_storage,
+        storage_store,
         pending_fetch_meta,
     );
     Some(())
@@ -370,12 +423,15 @@ pub(super) fn drain_agent_messages(
     initial_messages: &mut Vec<CrossAgentMessage>,
     limits: JsLimits,
     fetch_cache: &Arc<FetchCacheMap>,
-    local_storage: &mut HashMap<String, String>,
+    storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
     pending_fetch_meta: &mut HashMap<
         u64,
         (crate::js::FetchCacheMode, Vec<(String, String)>, String),
     >,
 ) {
+    let top_key = (schemeful_site(&frame.url), normalized_origin(&frame.url));
+    let mut local_storage = storage_store.remove(&top_key).unwrap_or_default();
+    let local_storage = &mut local_storage;
     let mut queue = std::mem::take(initial_messages);
     let mut hops = 0usize;
     while !queue.is_empty() && hops < MAX_AGENT_MESSAGE_HOPS {
@@ -420,6 +476,7 @@ pub(super) fn drain_agent_messages(
                         .map_or_else(|| "null".to_owned(), |n| n.origin.clone());
                     let target_key = frame.agent_pool.key_for_frame(target_frame_id).cloned();
                     let child_origin = target_node.origin.clone();
+                    let child_opaque = target_node.opaque_origin;
                     let child_url = target_node.url.clone();
                     let (target_owner, forwarded) = if let Some(key) = target_key {
                         let owner = PortOwner::ChildAgent(key.clone());
@@ -428,7 +485,9 @@ pub(super) fn drain_agent_messages(
                         let module_sources = Arc::clone(&frame.module_sources);
                         let raf_mode = frame.js_raf_mode;
                         let farbling_seed = frame.js_farbling_seed;
+                        let mut ls_snap = None;
                         let forwarded = if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
+                            let before_ls = agent.local_storage.clone();
                             let turn_state = take_agent_turn_state(agent, &parent_tree);
                             let (returned, outcome, err) = agent.actor.deliver_remote_message(
                                 turn_state,
@@ -446,6 +505,7 @@ pub(super) fn drain_agent_messages(
                                 farbling_seed,
                             );
                             restore_agent_turn_state(agent, returned);
+                            ls_snap = Some((before_ls, agent.local_storage.clone()));
                             if let Some(error) = err {
                                 frame.last_script_error = Some(error.to_string());
                             }
@@ -465,6 +525,16 @@ pub(super) fn drain_agent_messages(
                         } else {
                             HashSet::new()
                         };
+                        if let Some((before_ls, after_ls)) = ls_snap {
+                            sync_agent_local_storage(
+                                frame,
+                                &child_origin,
+                                child_opaque,
+                                &before_ls,
+                                &after_ls,
+                                storage_store,
+                            );
+                        }
                         (owner, forwarded)
                     } else if frame.js_actor.is_some() {
                         let owner = PortOwner::TopAgent;
@@ -625,6 +695,7 @@ pub(super) fn drain_agent_messages(
             }
         }
     }
+    storage_store.insert(top_key, std::mem::take(local_storage));
 }
 
 /// Tick every live [`OriginAgent`] independently of the parent frame's fuel and drain messages.
@@ -635,7 +706,7 @@ pub(super) fn tick_agent_pool(
     run_raf: bool,
     limits: JsLimits,
     fetch_cache: &Arc<FetchCacheMap>,
-    local_storage: &mut HashMap<String, String>,
+    storage_store: &mut HashMap<(String, String), HashMap<String, String>>,
     pending_fetch_meta: &mut HashMap<
         u64,
         (crate::js::FetchCacheMode, Vec<(String, String)>, String),
@@ -653,18 +724,25 @@ pub(super) fn tick_agent_pool(
     let mut total_timers = 0u32;
     let mut total_raf = 0u32;
     let mut min_due: Option<u64> = None;
-    let mut pending_outcomes: Vec<(String, JsRunOutcome)> = Vec::new();
+    let mut pending_outcomes: Vec<(
+        String,
+        bool,
+        JsRunOutcome,
+        HashMap<String, String>,
+        HashMap<String, String>,
+    )> = Vec::new();
     let mut outbound = Vec::new();
 
     for (_key, agent) in frame.agent_pool.iter_mut() {
         let primary_fid = agent.primary_frame_id;
-        let Some((child_url, child_origin)) = agent
+        let Some((child_url, child_origin, child_opaque)) = agent
             .docs
             .get(&primary_fid)
-            .map(|d| (d.url.clone(), d.origin.clone()))
+            .map(|d| (d.url.clone(), d.origin.clone(), d.opaque_origin))
         else {
             continue;
         };
+        let before_ls = agent.local_storage.clone();
         let turn_state = take_agent_turn_state(agent, &parent_tree);
         let (returned, tick, _err) = agent.actor.tick_frame(
             turn_state,
@@ -678,15 +756,30 @@ pub(super) fn tick_agent_pool(
             farbling_seed,
         );
         restore_agent_turn_state(agent, returned);
+        let after_ls = agent.local_storage.clone();
         total_timers = total_timers.saturating_add(tick.pending_timers);
         total_raf = total_raf.saturating_add(tick.pending_raf);
         if let Some(due) = tick.next_due_ms {
             min_due = Some(min_due.map_or(due, |cur| cur.min(due)));
         }
-        pending_outcomes.push((child_origin, tick.outcome));
+        pending_outcomes.push((
+            child_origin,
+            child_opaque,
+            tick.outcome,
+            before_ls,
+            after_ls,
+        ));
     }
 
-    for (child_origin, outcome) in pending_outcomes {
+    for (child_origin, child_opaque, outcome, before_ls, after_ls) in pending_outcomes {
+        sync_agent_local_storage(
+            frame,
+            &child_origin,
+            child_opaque,
+            &before_ls,
+            &after_ls,
+            storage_store,
+        );
         record_child_outcome(
             frame,
             &child_origin,
@@ -700,7 +793,7 @@ pub(super) fn tick_agent_pool(
         &mut outbound,
         limits,
         fetch_cache,
-        local_storage,
+        storage_store,
         pending_fetch_meta,
     );
     (total_timers, total_raf, min_due)

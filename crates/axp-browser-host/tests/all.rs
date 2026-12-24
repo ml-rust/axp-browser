@@ -2385,6 +2385,7 @@ async fn socketpair_push_subresource_streams_headers_and_chunks() -> TestResult 
                         stream_id,
                         credits: 4,
                         local_storage_writes: Vec::new(),
+                        child_storage_writes: Vec::new(),
                     }
                 }
                 HostToRenderer::SubresourceChunk {
@@ -2398,6 +2399,7 @@ async fn socketpair_push_subresource_streams_headers_and_chunks() -> TestResult 
                         stream_id,
                         credits: 4,
                         local_storage_writes: Vec::new(),
+                        child_storage_writes: Vec::new(),
                     }
                 }
                 _ => RendererToHost::Error {

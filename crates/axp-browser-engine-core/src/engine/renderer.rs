@@ -48,7 +48,7 @@ pub struct CoreRenderer {
     pub(super) image_cache: DecodedImageCache,
     pub(super) fetch_cache: Arc<crate::js::FetchCacheMap>,
     pub(super) pending_fetch_meta: HashMap<u64, PendingFetchMeta>,
-    pub(super) local_storage_by_origin: HashMap<String, HashMap<String, String>>,
+    pub(super) local_storage_by_origin: HashMap<(String, String), HashMap<String, String>>,
     pub(super) bench_mode: bool,
     pub(super) allow_jit: bool,
     pub(super) autoplay_overrides: HashMap<String, PermissionDecision>,
@@ -297,8 +297,11 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(key).or_default();
         apply_script_to_frame(frame, source, &self.fetch_cache, local_storage)
     }
 
@@ -333,6 +336,7 @@ impl CoreRenderer {
             local_storage_seed,
             &mut session_storage,
             HashMap::new(),
+            None,
         )?;
         self.next_frame_id = self.next_frame_id.saturating_add(1);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
@@ -379,6 +383,7 @@ impl CoreRenderer {
             pending_tick_subresources: prep.overflow_subresources,
             pending_cancelled_fetch_ids: Vec::new(),
             pending_cookie_writes: Vec::new(),
+            pending_child_storage_writes: Vec::new(),
             pending_cookie_sync: None,
             child_frames: prep.built.child_frames,
             frame_tree: prep.built.frame_tree,
@@ -419,17 +424,28 @@ impl CoreRenderer {
         html: Option<&str>,
         local_storage_seed: Vec<(String, String)>,
     ) -> Result<RendererToHost, CoreEngineError> {
-        let (old_origin, next_epoch) = {
+        let (old_url, old_origin, old_root_name, next_epoch) = {
             let f = self
                 .frames
                 .get(&frame_id)
                 .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+            let root_fid = f.frame_tree.root_frame_id();
+            let root_name = f
+                .frame_tree
+                .node(root_fid)
+                .map(|n| n.name.clone())
+                .unwrap_or_default();
             (
+                f.url.clone(),
                 normalized_origin(&f.url),
+                root_name,
                 f.document_epoch.saturating_add(1),
             )
         };
         let same_origin = old_origin != "null" && old_origin == normalized_origin(url);
+        let old_site = super::frame_state::schemeful_site(&old_url);
+        let new_site = super::frame_state::schemeful_site(url);
+        let same_site = old_site != "null" && old_site == new_site;
         let mut session_storage = if same_origin {
             self.frames
                 .get_mut(&frame_id)
@@ -439,6 +455,7 @@ impl CoreRenderer {
             HashMap::new()
         };
         let before_session_storage = session_storage.clone();
+        let preserved_name = same_site.then_some(old_root_name.as_str());
         let prep = self.prepare_navigation(
             url,
             html,
@@ -446,6 +463,7 @@ impl CoreRenderer {
             local_storage_seed,
             &mut session_storage,
             before_session_storage,
+            preserved_name,
         )?;
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let origin_id = self.next_origin_id;
@@ -474,6 +492,10 @@ impl CoreRenderer {
                 session_storage,
             },
         );
+        let root_fid = frame.frame_tree.root_frame_id();
+        if !same_site {
+            frame.frame_tree.set_name(root_fid, "");
+        }
         let (doc_epoch, frame_url) = (frame.document_epoch, frame.url.clone());
         self.last_active_frame_id = Some(frame_id);
         Ok(RendererToHost::Navigated {
@@ -487,6 +509,7 @@ impl CoreRenderer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_navigation(
         &mut self,
         url: &str,
@@ -495,6 +518,7 @@ impl CoreRenderer {
         local_storage_seed: Vec<(String, String)>,
         session_storage: &mut HashMap<String, String>,
         before_session_storage: HashMap<String, String>,
+        preserved_root_name: Option<&str>,
     ) -> Result<PreparedNavigation, CoreEngineError> {
         let raw_html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
             url: url.to_owned(),
@@ -508,10 +532,11 @@ impl CoreRenderer {
         self.pending_fetch_meta.clear();
         let limits = self.active_js_limits();
         let max_hints = self.max_subresource_hints();
-        let local_storage = self
-            .local_storage_by_origin
-            .entry(normalized_origin(url))
-            .or_default();
+        let key = (
+            super::frame_state::schemeful_site(url),
+            normalized_origin(url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(key).or_default();
         merge_local_storage_seed(local_storage, local_storage_seed);
         let before_local_storage = local_storage.clone();
         let parsed_dom = crate::dom::parse_html_chunked(html);
@@ -527,6 +552,7 @@ impl CoreRenderer {
             skip_initial_modules,
             local_storage,
             session_storage,
+            preserved_root_name,
         );
         for missing_url in &built.missing_module_urls {
             if manifest.module_urls.len() >= super::bench::MAX_MODULE_GRAPH_SCRIPTS {
@@ -725,13 +751,15 @@ impl CoreRenderer {
     ) -> RendererToHost {
         let mut reply = self.subresources.append_chunk(stream_id, seq, bytes, eof);
         if eof && let Some(completed) = self.subresources.take_completed(stream_id) {
-            let writes = self.ingest_completed_subresource(completed);
+            let (writes, child_writes) = self.ingest_completed_subresource(completed);
             if let RendererToHost::SubresourceAck {
                 ref mut local_storage_writes,
+                ref mut child_storage_writes,
                 ..
             } = reply
             {
                 *local_storage_writes = writes;
+                *child_storage_writes = child_writes;
             }
         }
         reply
@@ -2272,7 +2300,10 @@ mod tests {
         assert!(
             renderer
                 .local_storage_by_origin
-                .get("https://app.example.test")
+                .get(&(
+                    "https://app.example.test".to_owned(),
+                    "https://app.example.test".to_owned(),
+                ))
                 .is_some_and(HashMap::is_empty)
         );
     }
@@ -2445,6 +2476,7 @@ mod tests {
                 stream_id: 77,
                 credits: 0,
                 local_storage_writes: vec![("async_token".to_owned(), Some("TOK-W15".to_owned()))],
+                child_storage_writes: Vec::new(),
             }
         );
 
@@ -2735,5 +2767,72 @@ mod tests {
             .expect("#val")
             .slot_index;
         assert_eq!(dom_b2.text_content(val_slot), "site-b-secret");
+    }
+
+    #[test]
+    fn window_name_persists_same_site_and_clears_cross_site() {
+        let mut renderer = CoreRenderer::new();
+        let page1 = r#"<!doctype html><html><body>
+            <div id="out"></div>
+            <script>
+                window.name = 'kept-name';
+                document.getElementById('out').textContent = window.name;
+            </script>
+        </body></html>"#;
+        let read_page = r#"<!doctype html><html><body>
+            <div id="out"></div>
+            <script>
+                document.getElementById('out').textContent = window.name;
+            </script>
+        </body></html>"#;
+
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/one", Some(page1), Vec::new())
+            .expect("open page1")
+        else {
+            panic!("expected Navigated");
+        };
+        assert_eq!(
+            renderer
+                .frames
+                .get(&frame_id)
+                .and_then(|f| f.frame_tree.node(f.frame_tree.root_frame_id()))
+                .map(|n| n.name.as_str()),
+            Some("kept-name")
+        );
+
+        let _ = renderer
+            .navigate(
+                1,
+                frame_id,
+                "https://sub.example.test/two",
+                Some(read_page),
+                Vec::new(),
+            )
+            .expect("same-site navigate");
+        let dom2 = renderer.dom(frame_id).expect("dom2");
+        let out2 = dom2
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out")
+            .slot_index;
+        assert_eq!(dom2.text_content(out2), "kept-name");
+
+        let _ = renderer
+            .navigate(
+                1,
+                frame_id,
+                "https://other.example/three",
+                Some(read_page),
+                Vec::new(),
+            )
+            .expect("cross-site navigate");
+        let dom3 = renderer.dom(frame_id).expect("dom3");
+        let out3 = dom3
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out")
+            .slot_index;
+        assert_eq!(dom3.text_content(out3), "");
     }
 }

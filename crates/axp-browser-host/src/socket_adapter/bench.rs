@@ -48,6 +48,8 @@ pub struct TickFrameOutcome {
     pub cancelled_fetch_ids: Vec<u64>,
     /// Pending `document.cookie` writes `(document_url, raw_assignment)` recorded during this tick.
     pub cookie_writes: Vec<(String, String)>,
+    /// Bounded child-origin `localStorage` write diffs `(origin, key, value)` from isolated agents.
+    pub child_storage_writes: Vec<(String, String, Option<String>)>,
 }
 
 /// Result returned by [`SocketPairAdapter::click_selector`].
@@ -148,8 +150,18 @@ impl SocketPairAdapter {
                 navigate_replace,
                 cancelled_fetch_ids,
                 cookie_writes,
+                child_storage_writes,
             } => {
                 self.apply_script_cookie_writes(&cookie_writes);
+                if !child_storage_writes.is_empty() {
+                    let base_url = self.frame_url(frame_id).await.unwrap_or_default();
+                    let committed = self.frame_committed_origins(frame_id).await;
+                    let _ = self.persist_child_local_storage_writes(
+                        &base_url,
+                        &committed,
+                        child_storage_writes.clone(),
+                    );
+                }
                 Ok(TickFrameOutcome {
                     frame_id,
                     pending_subresources,
@@ -162,6 +174,7 @@ impl SocketPairAdapter {
                     navigate_replace,
                     cancelled_fetch_ids,
                     cookie_writes,
+                    child_storage_writes,
                 })
             }
             other => Err(unexpected_or_error(other, "TickFrameResult")),
@@ -486,6 +499,26 @@ impl SocketPairAdapter {
         }
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let mut headers = build_subresource_headers(item, frame_id);
+        if item.kind == WireSubresourceKind::Document
+            && (200..300).contains(&item.status)
+            && !item.sandboxed
+        {
+            let effective = item
+                .final_url
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned)
+                .or_else(|| super::net_bridge::resolve_subresource_url(base_url, &item.raw_url));
+            if let Some(child_url) = effective {
+                let child_seed = self.load_child_local_storage_seed(base_url, &child_url);
+                if !child_seed.is_empty()
+                    && let Ok(encoded) = serde_json::to_string(&child_seed)
+                    && encoded.len() <= 32 * 1024
+                {
+                    headers.push(("x-axp-child-storage".to_owned(), encoded));
+                }
+            }
+        }
         if let Some(lines) = self.cookie_snapshot_lines(base_url) {
             headers.push(("x-axp-cookie-sync".to_owned(), "1".to_owned()));
             for line in lines {
@@ -496,8 +529,13 @@ impl SocketPairAdapter {
             .push_subresource_with_headers(stream_id, item.status, headers, &item.body)
             .await
         {
-            Ok(writes) => {
+            Ok((writes, child_writes)) => {
                 self.persist_local_storage_writes(base_url, writes);
+                if !child_writes.is_empty() {
+                    let committed = self.frame_committed_origins(frame_id).await;
+                    let _ =
+                        self.persist_child_local_storage_writes(base_url, &committed, child_writes);
+                }
                 true
             }
             Err(_) => {
